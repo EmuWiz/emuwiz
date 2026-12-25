@@ -72,10 +72,16 @@ impl Request {
     pub(crate) fn execute(self) -> Result<WatchedProcess, String> {
         let mut roots = StellaProfileDiscoveryRoots::from_environment();
         // The installation the player confirmed with "Use this installation".
-        if let Some(executable) = crate::emulator_setup_overrides::EmulatorPathOverrides::load()
-            .executable(crate::emulator_setup_overrides::OverridableEmulator::Stella)
+        // A hand-set path is the player's choice; two different programs named
+        // (by hand and in Emulator Setup) start neither.
+        match crate::emulator_setup_overrides::EmulatorPathOverrides::load()
+            .program_blocking(crate::emulator_setup_overrides::OverridableEmulator::Stella)
         {
-            roots.explicit_executables.push(executable.to_path_buf());
+            crate::emulator_setup_overrides::ProgramState::Use(Some(executable)) => {
+                roots.explicit_executables.push(executable);
+            }
+            crate::emulator_setup_overrides::ProgramState::Use(None) => {}
+            held => return Err(held.hold_words("Stella").unwrap_or_default()),
         }
         self.execute_with_roots(roots)
     }

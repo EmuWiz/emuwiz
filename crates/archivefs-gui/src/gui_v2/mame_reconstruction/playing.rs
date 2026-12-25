@@ -8,7 +8,8 @@ use super::{
 };
 use crate::launch_readiness_page::launch_choice::ClaimedStart;
 use crate::{
-    emulator_setup_overrides::EmulatorPathOverrides, launch_readiness_page::StandaloneLaunchState,
+    emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator, ProgramState},
+    launch_readiness_page::StandaloneLaunchState,
 };
 use archivefs_core::{
     arcade_mame_compatibility::{MameCollectionLayout, MameExpectationIndex},
@@ -670,9 +671,37 @@ impl Panel {
                 self.cheat_message = None;
             }
             if let Some(machine) = report.machines.iter().find(|m| m.name == self.selected) {
-                let executable = EmulatorPathOverrides::load().mame_executable;
+                // The program the player chose: a hand-set path is their choice
+                // (never beside a different saved one: that is asked, and
+                // nothing starts until they answer).
+                let mut overrides = EmulatorPathOverrides::load();
+                let program = overrides.program(OverridableEmulator::Mame);
+                let executable = match &program {
+                    ProgramState::Use(path) => path.clone(),
+                    _ => None,
+                };
                 self.bind_executable(executable.clone());
-                let (readiness, review) = readiness(&report, &self.selected, executable.clone());
+                let (readiness, mut review) =
+                    readiness(&report, &self.selected, executable.clone());
+                if let Some(words) = program.hold_words("MAME") {
+                    review = Err(words);
+                    if matches!(program, ProgramState::Checking) {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                }
+                if let ProgramState::Conflict { by_hand, saved } = &program {
+                    ui.horizontal(|ui| {
+                        for (label, keep) in [
+                            ("Use the one I set", by_hand),
+                            ("Use the one I chose", saved),
+                        ] {
+                            if ui.button(label).clicked() {
+                                overrides.settle_program(OverridableEmulator::Mame, keep);
+                            }
+                        }
+                    });
+                }
                 ui.strong(format!("Readiness: {}", readiness.label()));
                 ui.small("Storage evidence and native preflight only; actual machine boot is not verified.");
                 ui.collapsing("ROM, BIOS, device and CHD evidence", |ui| {
