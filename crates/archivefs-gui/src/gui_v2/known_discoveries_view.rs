@@ -931,6 +931,11 @@ fn explore_section(
         );
     }
     let mine = env.explore.entry() == Some(entry.id.as_str());
+    // Said before the start, not only after: a controller cannot be passed
+    // into the protected session by an older Flatpak.
+    if let Some(note) = super::museum_explore::controller_note_before_start(entry) {
+        quiet(ui, note.to_string());
+    }
     let thing = checked_thing(entry);
     let button = if checked_first {
         quiet(
@@ -1114,6 +1119,8 @@ fn row(
             }
             let standing = Standing::of(entry);
             wrap_chip(ui, standing.label(), standing.tone());
+            let here = crate::gui_v2::museum_starts::of(entry);
+            wrap_chip(ui, &here.label(), here.tone());
             if entry.has_kind(MuseumKind::Mystery) {
                 wrap_chip(ui, "Unsolved mystery", Chip::Attention);
             }
@@ -1173,6 +1180,17 @@ fn row(
                 .size(kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
         );
+        if let Some(why) = crate::gui_v2::museum_starts::of(entry).reason() {
+            // A "no" is never a dead end: the reason, then what can be done.
+            ui.label(
+                egui::RichText::new(format!(
+                    "It did not start on this computer: {why} You can press Explore again \
+                     once that is put right, or follow the steps below by hand."
+                ))
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
         how_tested(ui, entry);
         if !entry.text.is_empty() {
             long_text(

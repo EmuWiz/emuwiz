@@ -80,6 +80,10 @@ impl Explore {
         let entry = self.entry().map(str::to_string).unwrap_or_default();
         match latest {
             Some(Update::Running { instructions, .. }) => {
+                // It opened on this computer: said beside the research verdict.
+                if matches!(self, Self::Preparing { .. }) {
+                    super::museum_starts::note(&entry, None);
+                }
                 let (Self::Preparing { updates, .. } | Self::Running { updates, .. }) =
                     std::mem::take(self)
                 else {
@@ -91,7 +95,10 @@ impl Explore {
                     updates,
                 };
             }
-            Some(Update::Failed(message)) => *self = Self::Failed { entry, message },
+            Some(Update::Failed(message)) => {
+                super::museum_starts::note(&entry, Some(&message));
+                *self = Self::Failed { entry, message }
+            }
             Some(Update::Ended) => *self = Self::Idle,
             None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
         }
@@ -309,6 +316,24 @@ fn find_scummvm() -> Result<(PathBuf, Runner), String> {
     let program = archivefs_core::scummvm_detection::resolve_scummvm_executable()
         .ok_or("ScummVM was not found. Install it (version 2.8.0 or newer), then try again.")?;
     Ok((program.clone(), Runner::Native { program }))
+}
+
+/// What to say on the exhibit before a start about controllers. Only for an
+/// exhibit that RetroArch from Flatpak may run, on a computer whose Flatpak
+/// has been asked (once, on a thread of its own) and cannot pass a controller
+/// in. `None` while that is still being asked, and for everything else.
+pub(super) fn controller_note_before_start(entry: &KnownDiscovery) -> Option<&'static str> {
+    let launch = entry.launch.as_ref()?;
+    if launch.core == EXPLORE_MAME || ["pcsx2", "scummvm"].contains(&launch.core.as_str()) {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    runners(home.as_deref())[0].as_ref()?;
+    (archivefs_core::research_launch::flatpak_controller_support() == Some(false)).then_some(
+        "When RetroArch comes from Flatpak, a controller cannot be used in this protected \
+         session on this computer (its Flatpak is too old to pass one in safely). The \
+         keyboard works.",
+    )
 }
 
 /// The installed RetroArch programs: the Flatpak, and the system's own.

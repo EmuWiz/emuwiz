@@ -711,6 +711,8 @@ impl KnownView {
         }
         let standing = Standing::of(entry);
         kit::status_chip(ui, standing.label(), standing.tone());
+        let here = crate::gui_v2::museum_starts::of(entry);
+        kit::status_chip(ui, &here.label(), here.tone());
         // A restoration's own chip already says what it is. The others say
         // how they are switched on: by Explore, with the last steps yours, or
         // by hand.
