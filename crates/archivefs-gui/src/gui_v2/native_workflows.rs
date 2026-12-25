@@ -8021,6 +8021,41 @@ mod lifecycle_setup_journey_tests {
     /// A card that needs the person never hides that behind a shut face: a
     /// chosen copy that has gone starts open, and one Play cannot start says
     /// so in words on its shut face.
+    /// A card never says "Not installed" when something was found: Play's
+    /// "nothing it can start" becomes "found, cannot be used" with Play's reason.
+    #[test]
+    fn a_found_copy_play_refuses_is_never_called_not_installed() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let play = BTreeMap::from([(
+            emulator_id.to_ascii_lowercase(),
+            super::super::environment::PlayState {
+                kind: super::super::environment::PlayStateKind::NotInstalled,
+                sentence: "No PCSX2 that Play can start was found. Set one up in Emulator Setup."
+                    .into(),
+                starts: None,
+            },
+        )]);
+        let found = [native_and_flatpak(emulator_id, app_id)];
+        let (face, _) = frames_as_a_person(&found, &BTreeMap::new(), &play, false);
+        assert!(!face.contains("Not installed"), "{face}");
+        assert!(
+            face.contains(
+                "EmuWiz found copies of this emulator on this computer, but Play cannot start them."
+            ),
+            "{face}"
+        );
+        assert!(
+            face.contains("No PCSX2 that Play can start was found"),
+            "{face}"
+        );
+        // Nothing found at all is still plainly "Not installed".
+        let mut none = native_and_flatpak(emulator_id, app_id);
+        none.installations.clear();
+        let (face, _) = frames_as_a_person(&[none], &BTreeMap::new(), &play, false);
+        assert!(face.contains("Not installed"), "{face}");
+        assert!(!face.contains("EmuWiz found"), "{face}");
+    }
+
     #[test]
     fn a_card_that_needs_the_person_is_never_shut_on_a_silent_face() {
         let (emulator_id, app_id) = ASSESSED[0];
@@ -8420,6 +8455,23 @@ fn lifecycle_setup_installations(
             if let Some(play) = play_states.get(&projection.emulator_id.to_lowercase())
                 && !play.sentence.is_empty()
             {
+                if play.kind == super::environment::PlayStateKind::NotInstalled
+                    && !projection.installations.is_empty()
+                {
+                    ui.label(format!(
+                        "EmuWiz found {} on this computer, but Play cannot start {}.",
+                        if projection.installations.len() == 1 {
+                            "a copy of this emulator"
+                        } else {
+                            "copies of this emulator"
+                        },
+                        if projection.installations.len() == 1 {
+                            "it"
+                        } else {
+                            "them"
+                        },
+                    ));
+                }
                 ui.label(&play.sentence);
             }
             // One card per emulator, shut to its name and one state word; it
