@@ -17,7 +17,7 @@ use archivefs_core::game_identity::inspect_game_identity;
 use archivefs_core::patch_manager::{Pcsx2GameIdentity, Pcsx2IdentityState};
 use eframe::egui;
 
-use crate::ui::components::{StatusTone, banner};
+use crate::ui::components::{StatusTone, banner, technical_details};
 
 /// Everything the panel needs about one game, found off the interface thread.
 #[derive(Debug, Clone)]
@@ -211,43 +211,30 @@ pub(super) fn show(
         }
     }
 
-    ui.label(format!(
-        "Saved in PCSX2's own settings for this game ({}).",
-        setup.serial
-    ));
-    ui.label(egui::RichText::new(pcsx2::explain(setup.context)).weak());
-    if setup.context.weight == GameWeight::Heavy
-        && setup.context.basis == pcsx2::WeightBasis::Estimated
-    {
-        ui.small("This game is thought to be demanding, so sizes below allow for that. This is an estimate until it has been measured on your computer.");
-    }
-
     let mut changed = false;
     if ui
-        .radio(
-            state.look.is_none(),
-            "Leave this game's PCSX2 settings alone",
-        )
+        .radio(state.look.is_none(), "PCSX2's own settings")
+        .on_hover_text("Play with your own emulator settings, unchanged.")
         .clicked()
     {
         state.look = None;
         changed = true;
     }
     for look in Ps2Look::ALL {
-        ui.horizontal_wrapped(|ui| {
-            if ui.radio(state.look == Some(look), look.label()).clicked() {
-                state.look = Some(look);
-                changed = true;
-            }
+        if ui.radio(state.look == Some(look), look.label()).clicked() {
+            state.look = Some(look);
+            changed = true;
+        }
+        // Under its name, so it wraps inside a narrow side panel.
+        ui.indent(look.label(), |ui| {
             ui.label(egui::RichText::new(look.summary()).weak());
         });
     }
     changed |= ui
-        .checkbox(
-            &mut state.keep_mine,
-            "Keep values I have already set for this game",
+        .checkbox(&mut state.keep_mine, "Keep my own settings for this game")
+        .on_hover_text(
+            "Leaves any setting this game's PCSX2 file already has exactly as you set it.",
         )
-        .on_hover_text("Skips any setting this game's PCSX2 file already has.")
         .changed();
     let plan = pcsx2::plan(state.look, setup.context);
     // The file is looked at on a worker thread, once per change, never in the
@@ -279,42 +266,27 @@ pub(super) fn show(
         }
     }
 
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Preview").strong());
-    match &state.preview {
-        Some(Ok(rows)) if rows.is_empty() => {
-            ui.label("Nothing would change.");
-        }
-        Some(Ok(rows)) => {
-            // One wrapping entry per setting (not a table): the side panel is
-            // narrow and a table clips its right-hand columns.
-            ui.push_id(("apollo_ps2_preview", game_id), |ui| {
-                for row in rows {
-                    let now = row.current.as_deref().unwrap_or("PCSX2's own");
-                    let new = if row.unchanged {
-                        format!("{} (same)", row.new)
-                    } else if row.overrides_yours && !state.keep_mine {
-                        format!("{} (replaces your value)", row.new)
-                    } else if row.overrides_yours {
-                        format!("{} (skipped: yours kept)", row.new)
-                    } else {
-                        row.new.clone()
-                    };
-                    ui.label(egui::RichText::new(label(row.key)).strong());
-                    ui.add(egui::Label::new(format!("Now: {now}    New: {new}")).wrap());
-                    ui.add_space(2.0);
-                }
-            });
-        }
-        Some(Err(error)) => {
-            ui.label(
-                egui::RichText::new(format!(
-                    "This game's settings file can't be changed safely: {error}"
-                ))
-                .color(ui.visuals().warn_fg_color),
-            );
-        }
-        None => {}
+    if let Some(Ok(rows)) = &state.preview
+        && state.keep_mine
+        && rows.iter().any(|r| r.overrides_yours)
+    {
+        let own: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.overrides_yours)
+            .map(|r| label(r.key))
+            .collect();
+        ui.label(format!(
+            "Your own settings for this game in PCSX2 already set the {}. They are kept as you set them.",
+            own.join(" and the ")
+        ));
+    }
+    if let Some(Err(error)) = &state.preview {
+        ui.label(
+            egui::RichText::new(format!(
+                "This game's settings file can't be changed safely: {error}"
+            ))
+            .color(ui.visuals().warn_fg_color),
+        );
     }
 
     let blocked =
@@ -328,7 +300,7 @@ pub(super) fn show(
         let nothing = state.look.is_none();
         if ui
             .add_enabled(!blocked && !nothing, egui::Button::new("Apply"))
-            .on_hover_text("Backs up this game's PCSX2 settings file, then saves the changes above.")
+            .on_hover_text("Saves the style into this game's PCSX2 settings, after backing them up. Press Play to see it.")
             .clicked()
         {
             let (tx, rx) = mpsc::channel();
@@ -347,13 +319,13 @@ pub(super) fn show(
                     let outcome = match pcsx2::apply(&stores, &setup.game_ini, look, &plan, keep, &run) {
                         Ok(r) if r.written == 0 => (
                             StatusTone::Info,
-                            "Nothing needed changing: PCSX2 already has these settings.".to_string(),
+                            "Nothing needed changing: PCSX2 already has this style.".to_string(),
                         ),
                         Ok(r) => (
                             StatusTone::Success,
                             format!(
-                                "{} setting(s) saved for this game. They apply from the next start.{}",
-                                r.written,
+                                "{} applied to this game. Press Play to see it.{}",
+                                look.map_or("The style", Ps2Look::label),
                                 r.backup
                                     .map(|b| format!(" The file as it was is kept at {}.", b.display()))
                                     .unwrap_or_default()
@@ -420,9 +392,44 @@ pub(super) fn show(
         };
         ui.label(egui::RichText::new(text).color(colour));
     }
-    if let Some(adapter) = &setup.adapter {
-        ui.small(format!("Graphics card PCSX2 uses: {adapter}"));
-    }
+
+    technical_details(ui, ("apollo_ps2_details", game_id), |ui| {
+        ui.label(format!(
+            "Saved in PCSX2's own settings for this game ({}).",
+            setup.serial
+        ));
+        ui.label(egui::RichText::new(pcsx2::explain(setup.context)).weak());
+        if setup.context.weight == GameWeight::Heavy
+            && setup.context.basis == pcsx2::WeightBasis::Estimated
+        {
+            ui.small("This game is thought to be demanding, so sizes below allow for that. This is an estimate until it has been measured on your computer.");
+        }
+        if let Some(adapter) = &setup.adapter {
+            ui.small(format!("Graphics card PCSX2 uses: {adapter}"));
+        }
+        match &state.preview {
+            Some(Ok(rows)) if rows.is_empty() => {
+                ui.label("Nothing would change.");
+            }
+            Some(Ok(rows)) => {
+                for row in rows {
+                    let now = row.current.as_deref().unwrap_or("PCSX2's own");
+                    let new = if row.unchanged {
+                        format!("{} (same)", row.new)
+                    } else if row.overrides_yours && !state.keep_mine {
+                        format!("{} (replaces your value)", row.new)
+                    } else if row.overrides_yours {
+                        format!("{} (skipped: yours kept)", row.new)
+                    } else {
+                        row.new.clone()
+                    };
+                    ui.label(egui::RichText::new(label(row.key)).strong());
+                    ui.add(egui::Label::new(format!("Now: {now}    New: {new}")).wrap());
+                }
+            }
+            _ => {}
+        }
+    });
 }
 
 #[cfg(test)]
