@@ -179,7 +179,7 @@ pub(crate) fn judge_path(path: &Path, root_ok: bool) -> Verdict {
     }
 }
 
-/// [`judge`] for an open file, from its descriptor, as this process.
+/// [`judge`] for an open file or folder, from its descriptor, as this process.
 pub(crate) fn judge_open_file(file: &std::fs::File, root_ok: bool) -> Verdict {
     match file.metadata() {
         Ok(metadata) => judge(
@@ -225,16 +225,9 @@ pub(crate) fn acl_of_path(path: &Path) -> Acl {
 }
 
 pub(crate) fn acl_of_fd(file: &impl AsRawFd) -> Acl {
-    // SAFETY: the descriptor is open for the duration of the call.
-    let result = unsafe {
-        libc::fgetxattr(
-            file.as_raw_fd(),
-            ACL_ATTRIBUTE.as_ptr().cast(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    acl_from(result)
+    // Through the descriptor's own link, so it also works for a descriptor
+    // opened only to name the object (O_PATH), which `fgetxattr` refuses.
+    acl_of_path(Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())))
 }
 
 enum Private {

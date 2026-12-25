@@ -583,11 +583,11 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
     let accounts = account_files(process);
     for directory in [folder, folder.parent().unwrap_or(folder)] {
         match std::fs::metadata(directory) {
-            Ok(meta) if meta.is_dir() && only_owner_can_write(&meta, &accounts) => {}
+            Ok(meta) if meta.is_dir() && only_owner_can_write(directory, &accounts) => {}
             _ => return false,
         }
     }
-    if !metadata.is_file() || !only_owner_can_write(&metadata, &accounts) {
+    if !metadata.is_file() || !only_owner_can_write(&real, &accounts) {
         return false;
     }
     let mut head = [0u8; 128];
@@ -604,63 +604,35 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
 /// The group and passwd files used to prove a group private. A test's fake
 /// process table carries its own copies; a missing or unreadable file means
 /// "cannot show it", which refuses.
-fn account_files(process: &Path) -> (PathBuf, PathBuf) {
+fn account_files(process: &Path) -> crate::only_owner_writes::Accounts {
     if process_root_overridden() {
         let root = process.parent().unwrap_or(process);
-        (root.join(".etc-group"), root.join(".etc-passwd"))
-    } else {
-        (PathBuf::from("/etc/group"), PathBuf::from("/etc/passwd"))
-    }
-}
-
-/// Whether nobody but this user can change the file or folder: it is owned by
-/// this user, never world-writable, and group-writable only when its group is
-/// this user's own effective group and that group is provably private.
-fn only_owner_can_write(meta: &std::fs::Metadata, accounts: &(PathBuf, PathBuf)) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    if meta.uid() != euid || meta.mode() & 0o002 != 0 {
-        return false;
-    }
-    meta.mode() & 0o020 == 0 || (meta.gid() == egid && group_is_private(egid, euid, accounts))
-}
-
-/// A user-private group: no other member is listed for it in the group file and
-/// no other account has it as its primary group. Unreadable files, or no entry
-/// for the group, mean it cannot be shown.
-fn group_is_private(gid: u32, uid: u32, (group_file, passwd_file): &(PathBuf, PathBuf)) -> bool {
-    let (Ok(groups), Ok(passwd)) = (
-        std::fs::read_to_string(group_file),
-        std::fs::read_to_string(passwd_file),
-    ) else {
-        return false;
-    };
-    // The user's own name, from the passwd entry for this uid.
-    let own_name = passwd.lines().find_map(|line| {
-        let f: Vec<&str> = line.split(':').collect();
-        (f.len() >= 4 && f[2].parse() == Ok(uid)).then_some(f[0])
-    });
-    let Some(own_name) = own_name else {
-        return false;
-    };
-    let mut listed = false;
-    for line in groups.lines() {
-        let f: Vec<&str> = line.split(':').collect();
-        if f.len() >= 4 && f[2].parse() == Ok(gid) {
-            listed = true;
-            if f[3]
-                .split(',')
-                .any(|member| !member.is_empty() && member != own_name)
-            {
-                return false;
-            }
+        crate::only_owner_writes::Accounts {
+            group_file: root.join(".etc-group"),
+            passwd_file: root.join(".etc-passwd"),
         }
+    } else {
+        crate::only_owner_writes::Accounts::system()
     }
-    let others_with_primary = passwd.lines().any(|line| {
-        let f: Vec<&str> = line.split(':').collect();
-        f.len() >= 4 && f[3].parse() == Ok(gid) && f[2].parse() != Ok(uid)
-    });
-    listed && !others_with_primary
+}
+
+/// Whether nobody but this user can change the file or folder at `path`:
+/// the one shared rule (owned by this user, never world-writable, and
+/// group-writable only through the user's own provably private group with no
+/// access list).
+fn only_owner_can_write(path: &Path, accounts: &crate::only_owner_writes::Accounts) -> bool {
+    use crate::only_owner_writes::{Facts, Who, acl_of_path, judge};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    judge(
+        Facts::of(&meta),
+        || acl_of_path(path),
+        false,
+        Who::this_process(),
+        accounts,
+    )
+    .is_safe()
 }
 
 /// A strict `#!` line: the interpreter is `python*` (or `env` followed by a
