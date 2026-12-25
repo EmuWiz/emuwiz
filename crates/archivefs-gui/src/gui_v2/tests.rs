@@ -14559,9 +14559,9 @@ fn a_location_that_did_not_answer_with_kept_saves_says_they_stay_listed() {
     app.router.current = Route::Section(Section::Saves);
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
     assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("The 1 save EmuWiz last found there stays listed, marked")),
+        strings.iter().any(|value| value.contains(
+            "The 1 save, save state or memory card EmuWiz last found there stays listed, marked"
+        )),
         "{strings:?}"
     );
     assert!(
