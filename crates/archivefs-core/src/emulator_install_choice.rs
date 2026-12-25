@@ -111,6 +111,9 @@ pub fn save_layers_changed(
 
 static CACHE: Mutex<Option<Layers>> = Mutex::new(None);
 
+/// The kept copy of each unreadable choices file: `[old file, separate file]`.
+static KEPT: Mutex<[Option<PathBuf>; 2]> = Mutex::new([None, None]);
+
 /// The separate-choices file could not be read (the old one may be fine).
 static SEPARATE_UNREADABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -207,17 +210,21 @@ pub fn save_at(file: &Path, choices: &BTreeMap<String, Choice>) -> std::io::Resu
 /// kept, the settings folder cannot be found, or the new file cannot be
 /// saved; the choices then stay unreadable, so Play still guesses nothing.
 pub fn start_fresh_choices() -> Result<(), String> {
-    let Some(kept) = unreadable_choices_file() else {
+    if unreadable_choices_file().is_none() {
         return Ok(());
-    };
-    let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
+    }
+    let (Ok(old_file), Ok(separate_file)) = (
+        crate::app_dirs::config_path(FILE_NAME),
+        crate::app_dirs::config_path(SEPARATE_FILE_NAME),
+    ) else {
         return Err(
             "EmuWiz could not find its settings folder, so it cannot save your choices.".into(),
         );
     };
-    if kept == file {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kept.iter().all(Option::is_none) {
         return Err(
-            "EmuWiz could not keep a copy of the old choices file, so it will not save over it."
+            "EmuWiz could not tell which choices file to start afresh, so it will not save over anything."
                 .into(),
         );
     }
@@ -228,19 +235,31 @@ pub fn start_fresh_choices() -> Result<(), String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .unwrap_or_default();
-    if SEPARATE_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
-        let separate = crate::app_dirs::config_path(SEPARATE_FILE_NAME)
-            .map_err(|_| "EmuWiz could not find its settings folder.".to_string())?;
-        save_at(&separate, &layers.separate)
+    // Each unreadable file needs its own kept copy first; a file whose copy
+    // could not be made is never saved over, and one repaired file does not
+    // clear the other's refusal.
+    for (index, file, layer) in [
+        (0, &old_file, &layers.old),
+        (1, &separate_file, &layers.separate),
+    ] {
+        let Some(copy) = kept[index].clone() else {
+            continue;
+        };
+        if &copy == file {
+            return Err(
+                "EmuWiz could not keep a copy of the old choices file, so it will not save over it."
+                    .into(),
+            );
+        }
+        save_at(file, layer)
             .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
-        SEPARATE_UNREADABLE.store(false, std::sync::atomic::Ordering::Relaxed);
-    } else {
-        save_at(&file, &layers.old)
-            .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
+        kept[index] = None;
     }
     *UNREADABLE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = kept.iter().flatten().next().cloned();
+    SEPARATE_UNREADABLE.store(kept[1].is_some(), std::sync::atomic::Ordering::Relaxed);
+    drop(kept);
     choices_changed();
     Ok(())
 }
@@ -321,6 +340,7 @@ fn load_saved() -> Layers {
         Ok(choices) => layers.old = choices,
         Err(UnreadableChoices) => {
             let kept = keep_unreadable_copy(&file).unwrap_or(file);
+            KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[0] = Some(kept.clone());
             *UNREADABLE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(kept);
@@ -333,6 +353,7 @@ fn load_saved() -> Layers {
             // old file is not saved over either until this is dealt with.
             let kept = keep_unreadable_copy(&separate_file).unwrap_or(separate_file);
             SEPARATE_UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[1] = Some(kept.clone());
             let mut slot = UNREADABLE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
