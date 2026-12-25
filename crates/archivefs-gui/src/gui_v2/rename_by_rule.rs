@@ -1540,7 +1540,7 @@ pub(super) const KEEP_HOVER: &str = "Nothing changes on your disk and EmuWiz sto
 /// What the person decides from, built from the journal: how many games
 /// have new names, when it stopped, what the rest is, what each choice does.
 pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRename) -> String {
-    let when = archivefs_core::database::format_unix_timestamp_utc(rename.stopped_at_unix as i64);
+    let when = archivefs_core::format_unix_timestamp_utc(rename.stopped_at_unix as i64);
     let when = when.get(..16).unwrap_or(&when).replace('T', " ");
     let rest = match rename.not_reached {
         0 => String::new(),
