@@ -138,6 +138,12 @@ impl Fixture {
             working,
             // The fake host table has one mount.
             mount_of: &|_| Some(22),
+            own_user_chain: &|| Some(vec![(0, 4_026_531_837), (0, 4_026_531_000)]),
+            user_identity: &|handle| {
+                let link = std::fs::read_link(handle).ok()?;
+                let number = link.to_str()?.trim_end_matches(']').rsplit(':').next()?;
+                Some((0, number.trim_start_matches('[').parse().ok()?))
+            },
         }
         .confined(PEER, between)
         .is_some()
@@ -426,6 +432,8 @@ fn a_place_of_ours_on_a_fuse_or_union_filesystem_closes_the_gate() {
             environment: &environment,
             working: std::slice::from_ref(&games),
             mount_of: &games_mount,
+            own_user_chain: &|| Some(vec![(0, 4_026_531_837)]),
+            user_identity: &|_| Some((0, 1)),
         }
         .confined(PEER, || {})
         .is_some();
@@ -594,4 +602,26 @@ fn a_capable_jail_whose_mounts_change_while_they_are_read_closes_the_gate() {
     assert!(!f.confined_with(&[], || f.status("0000000000000000", "1")));
     fuse_jail(&f, "user:[4026539000]");
     assert!(f.confined());
+}
+
+#[test]
+fn a_capable_process_in_a_user_namespace_above_ours_closes_the_gate() {
+    let f = Fixture::new();
+    // We may run inside a container: the namespace outside it is above ours,
+    // and capabilities held there reach everything below.
+    fuse_jail(&f, "user:[4026531000]");
+    assert!(!f.confined());
+    // A sibling or a child namespace is the jail case and passes.
+    fuse_jail(&f, "user:[4026539000]");
+    assert!(f.confined());
+}
+
+#[test]
+fn a_capable_peer_that_changes_its_network_namespace_between_the_reads_closes_the_gate() {
+    let f = Fixture::new();
+    fuse_jail(&f, "user:[4026539000]");
+    assert!(!f.confined_with(&[], || {
+        std::fs::remove_file(f.peer().join("ns/net")).unwrap();
+        symlink("net:[4026539222]", f.peer().join("ns/net")).unwrap();
+    }));
 }
