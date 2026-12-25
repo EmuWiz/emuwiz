@@ -12651,6 +12651,8 @@ fn scan_and_persist_folders_transaction(
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
 
+    // Files looked at in the folders read so far, for the progress line.
+    let mut files_looked_at = 0_u64;
     let mut stopped = false;
     for (index, folder) in folders.iter().enumerate() {
         if control.stopped() {
@@ -12661,12 +12663,6 @@ fn scan_and_persist_folders_transaction(
             ));
             break;
         }
-        control.report(
-            crate::job_progress::JobProgress::new("Scanning game folders", "folders")
-                .with_total(folders.len() as u64)
-                .at(index as u64)
-                .with_message(folder.path.display().to_string()),
-        );
         let covered = coverage
             .iter_mut()
             .find(|c| c.source_id == folder.id)
@@ -12689,6 +12685,25 @@ fn scan_and_persist_folders_transaction(
             // ingestion, or reconcile existing archives for this source.
             continue;
         }
+
+        // What the person watching is told while this folder is read: which
+        // folder it is and how many files the scan has looked at so far, a
+        // number that is measured. How many files there are is not known
+        // before the walk ends, so no total and no percentage is given.
+        let folder_name = folder
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| folder.path.display().to_string());
+        let reading = |files: u64| {
+            crate::job_progress::JobProgress::reading_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                files,
+            )
+        };
+        control.report(reading(files_looked_at));
 
         covered.root_identity = crate::catalogue_health::source_root_identity(&folder.path);
         if let Some(identity) = covered.root_identity
@@ -12779,8 +12794,13 @@ fn scan_and_persist_folders_transaction(
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
             .with_listed_discs(database.listed_disc_paths(folder)?)
             .with_stop(control.cancel)
-            .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
-        {
+            .scan_archives_watched(
+                &fingerprint_refs,
+                &excluded_roots,
+                &mut |in_this_folder: u64| {
+                    (control.progress)(reading(files_looked_at + in_this_folder))
+                },
+            ) {
             Ok(discovery) => discovery,
             Err(error) => {
                 counts.errors_count += 1;
@@ -12803,6 +12823,9 @@ fn scan_and_persist_folders_transaction(
                 continue;
             }
         };
+        // The walk of this folder has ended: its final count, told once.
+        files_looked_at += discovery.timings.candidates;
+        control.report(reading(files_looked_at));
         #[cfg(test)]
         nested_scan::test_hook::run();
         // Every nested mount is its own ownership boundary, settled against
@@ -13380,6 +13403,21 @@ fn scan_and_persist_folders_transaction(
         }
         database.record_scan_coverage(scan_run_id, covered)?;
         database.begin_folder_refresh()?;
+        // Saving this folder begins. When it is not wholly reused, every game
+        // found in it is looked at again and that can take minutes: the
+        // person watching is told how many of them are saved so far, at most
+        // twice a second.
+        let games_found = archives.len() as u64;
+        let mut tell_saved = |saved: u64| {
+            (control.progress)(crate::job_progress::JobProgress::saving_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                saved,
+                games_found,
+            ))
+        };
+        let mut saving = crate::ScanWatch::new(&mut tell_saved);
         let identities_recorded = match crate::catalogue_health::BoundRoot::open(&folder.path)
             .filter(|root| Some(root.identity) == covered.root_identity)
         {
@@ -13420,7 +13458,7 @@ fn scan_and_persist_folders_transaction(
                         &archives,
                         persist_complete,
                         withheld_missing_kinds,
-                        (&settled_areas, control.cancel),
+                        (&settled_areas, control.cancel, &mut saving),
                     )
                 }),
             Ok(()) => persist_one_folder(
@@ -13430,7 +13468,7 @@ fn scan_and_persist_folders_transaction(
                 &archives,
                 persist_complete,
                 withheld_missing_kinds,
-                (&settled_areas, control.cancel),
+                (&settled_areas, control.cancel, &mut saving),
             ),
         };
         let persisted = persisted.and_then(|result| {
@@ -13782,8 +13820,13 @@ fn persist_one_folder(
     archives: &[Archive],
     complete: bool,
     withheld_missing_kinds: &[&str],
-    // The settled scan areas, and Cancel for the disc reads after the rows.
-    (areas, cancel): (&nested_scan::SettledAreas, &std::sync::atomic::AtomicBool),
+    // The settled scan areas, Cancel for the disc reads after the rows, and
+    // whoever is told how many games are saved so far.
+    (areas, cancel, saving): (
+        &nested_scan::SettledAreas,
+        &std::sync::atomic::AtomicBool,
+        &mut crate::ScanWatch<'_>,
+    ),
 ) -> Result<ScanRunCounts> {
     let mut counts = ScanRunCounts::default();
     let mut seen_archive_ids = Vec::with_capacity(archives.len());
@@ -13791,6 +13834,7 @@ fn persist_one_folder(
 
     let identity = crate::catalogue_health::source_root_identity(&folder.path);
     for archive in archives {
+        saving.count(seen_archive_ids.len() as u64);
         // Inside a nested mount, ownership is proven from that mount's own
         // pinned root (still no crossing of any further mount); elsewhere
         // from the source root. A game in an unsaved mount never gets here.

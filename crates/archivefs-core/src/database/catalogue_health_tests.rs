@@ -90,12 +90,27 @@ fn a_scan_stopped_after_the_first_source_keeps_it_and_leaves_the_rest_untouched(
     );
     drop(control);
 
-    let scanning: Vec<_> = seen
+    // Only the first source was read: its place among the three, its name,
+    // and the files looked at when its walk began (none) and when it ended
+    // (its two games). Reading never gives a total, so never a percentage.
+    let reading: Vec<_> = seen
         .iter()
-        .filter(|p| p.phase == "Scanning game folders")
-        .map(|p| (p.completed, p.total))
+        .filter_map(|p| p.reading_folder_now().map(|now| (now, p.total)))
         .collect();
-    assert_eq!(scanning, [(0, Some(3))]);
+    assert_eq!(
+        reading.first(),
+        Some(&(("Reading folder 1 of 3: arcade", 0), None))
+    );
+    assert_eq!(
+        reading.last(),
+        Some(&(("Reading folder 1 of 3: arcade", 2), None))
+    );
+    assert!(
+        reading.iter().all(
+            |((folder, _), total)| *folder == "Reading folder 1 of 3: arcade" && total.is_none()
+        ),
+        "{reading:?}"
+    );
     assert_eq!(seen.last().unwrap().phase, "Saving the library");
     let coverage = db.scan_coverage(scan.scan_run_id).unwrap();
     let states: Vec<_> = coverage.iter().map(|c| c.state).collect();
@@ -124,6 +139,93 @@ fn a_scan_stopped_after_the_first_source_keeps_it_and_leaves_the_rest_untouched(
     {
         assert!(after.contains(archive), "{archive:?}");
     }
+}
+
+#[test]
+fn a_long_scan_says_how_many_files_it_has_looked_at_and_how_many_games_it_has_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("snes");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["a.zip", "b.zip", "c.zip"] {
+        fs::write(root.join(name), name.as_bytes()).unwrap();
+    }
+    let mut db = Database::open_or_create(temp.path().join("library.sqlite3")).unwrap();
+    let folders = db
+        .register_source_folders(std::slice::from_ref(&root))
+        .unwrap();
+
+    // Both the walk and the save take longer than the half second between
+    // two reports: the walk waits once, after the first game it finds, and
+    // the save waits before its first game.
+    let slow = std::time::Duration::from_millis(600);
+    let mut waited = false;
+    crate::scan_test_hook::on_archive_found(move || {
+        if !std::mem::replace(&mut waited, true) {
+            std::thread::sleep(slow);
+        }
+    });
+    nested_scan::test_hook::before_persist(move || std::thread::sleep(slow));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let mut sink = |progress: crate::job_progress::JobProgress| seen.push(progress);
+    let mut control = crate::ScanControl::new(&cancel, &mut sink);
+    let scan = scan_and_persist_folders_controlled(
+        &mut db,
+        &folders,
+        "watched",
+        &[],
+        Path::new(""),
+        &mut control,
+    );
+    crate::scan_test_hook::clear();
+    let scan = scan.unwrap();
+    drop(control);
+    assert_eq!(scan.counts.archives_added, 3);
+
+    // Reading: none when the walk began, one while it was still reading
+    // (told by the walk itself), all three when it had ended.
+    let reading: Vec<_> = seen.iter().filter_map(|p| p.reading_folder_now()).collect();
+    let folder = "Reading folder 1 of 1: snes";
+    assert_eq!(reading.first(), Some(&(folder, 0)));
+    assert!(reading.contains(&(folder, 1)), "{reading:?}");
+    assert_eq!(reading.last(), Some(&(folder, 3)));
+    assert!(
+        reading.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+        "{reading:?}"
+    );
+    // No total is known while reading, so nothing can show a percentage.
+    assert!(
+        seen.iter()
+            .filter(|p| p.reading_folder_now().is_some())
+            .all(|p| p.total.is_none() && p.percent().is_none())
+    );
+
+    // Saving: how many of the three games found are saved so far.
+    let saving: Vec<_> = seen.iter().filter_map(|p| p.saving_folder_now()).collect();
+    assert_eq!(
+        saving.first(),
+        Some(&("Saving folder 1 of 1: snes", 0, 3)),
+        "{saving:?}"
+    );
+    assert!(
+        saving.iter().all(
+            |(folder, saved, games)| *folder == "Saving folder 1 of 1: snes"
+                && saved <= games
+                && *games == 3
+        ),
+        "{saving:?}"
+    );
+    // Reading comes before saving, and the scan still ends by saving the library.
+    let first_saving = seen
+        .iter()
+        .position(|p| p.saving_folder_now().is_some())
+        .unwrap();
+    assert!(
+        seen[first_saving..]
+            .iter()
+            .all(|p| p.reading_folder_now().is_none())
+    );
+    assert_eq!(seen.last().unwrap().phase, "Saving the library");
 }
 
 #[test]
