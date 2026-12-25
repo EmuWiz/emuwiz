@@ -1020,3 +1020,66 @@ fn the_backup_of_a_shared_copy_is_made_once_recorded_and_changes_nothing_of_the_
     // Undo says it leaves the settings and saves alone.
     assert!(undo_preview(&registered_beside(&root)[0], &root).contains("left as they are"));
 }
+
+#[test]
+fn a_damaged_record_or_an_unsafe_folder_means_no_start_never_the_ordinary_folder() {
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = separate_copy(&root, &bytes);
+    let installs = installs(&root);
+    let record = journal_path(&installs, &own.install_id.0);
+    // Healthy: the copy's own folder is used.
+    assert!(
+        !separate_start_environment_in(&root, &own.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+    // Damaged record: no start (not "an ordinary program").
+    let good = fs::read(&record).unwrap();
+    fs::write(&record, b"{ not json").unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(why.contains("was not started"), "{why}");
+    fs::write(&record, &good).unwrap();
+    // Unsafe folder (others may write there): no start.
+    fs::set_permissions(&installs, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+    fs::set_permissions(&installs, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_ok());
+    // A program that is not under a copy's folder is not asked.
+    assert!(separate_start_environment_in(&root, Path::new("/usr/bin/other")).is_ok());
+}
+
+#[test]
+fn shared_is_offered_only_when_the_version_play_uses_keeps_the_ordinary_folder() {
+    use crate::emulator_install_choice::Choice;
+    let home = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(home.path()).unwrap();
+    // Ordinary: nothing special, or a plain program.
+    assert!(shared_version_check_in("ppsspp", &home, None).is_ok());
+    let plain = home.join("bin/ppsspp");
+    fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    fs::write(&plain, b"x").unwrap();
+    let chose = |path: &Path| Choice::Path {
+        path: path.to_path_buf(),
+    };
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_ok());
+    // A Flatpak chosen: refused, saying why and what to do instead.
+    let why = shared_version_check_in(
+        "ppsspp",
+        &home,
+        Some(&Choice::Flatpak {
+            app_id: "org.ppsspp.PPSSPP".into(),
+        }),
+    )
+    .unwrap_err();
+    assert!(why.contains("Flatpak") && why.contains("separate settings and saves"));
+    // Portable beside the program: refused.
+    fs::create_dir(home.join("bin/.config")).unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_err());
+    // Nothing chosen and a Flatpak of it installed: unclear, refused.
+    let other = tempfile::tempdir().unwrap();
+    let other = fs::canonicalize(other.path()).unwrap();
+    fs::create_dir_all(other.join(".var/app/org.ppsspp.PPSSPP")).unwrap();
+    let why = shared_version_check_in("ppsspp", &other, None).unwrap_err();
+    assert!(why.contains("cannot tell which"));
+}

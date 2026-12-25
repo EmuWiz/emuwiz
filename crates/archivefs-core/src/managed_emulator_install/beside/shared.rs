@@ -218,3 +218,112 @@ pub fn put_back_saves(
 ) -> Result<EmulatorRestore, EmulatorBackupError> {
     restore_emulator_backup(backup, storage_root, emulator_use, RestoreScope::SavesOnly)
 }
+
+fn flatpak_id(emulator_id: &str) -> Option<&'static str> {
+    match emulator_id.to_ascii_lowercase().as_str() {
+        "ppsspp" => Some("org.ppsspp.PPSSPP"),
+        "cemu" => Some("info.cemu.Cemu"),
+        "pcsx2" => Some("net.pcsx2.PCSX2"),
+        "duckstation" => Some("org.duckstation.DuckStation"),
+        "rpcs3" => Some("net.rpcs3.RPCS3"),
+        _ => None,
+    }
+}
+
+/// "Shared" is only shared when the version Play uses now keeps its settings
+/// and saves in the ordinary folder, the one a second version will use too.
+/// A Flatpak keeps them in its own folder and a portable program beside
+/// itself; the person's choice decides, and when nothing is chosen a Flatpak
+/// of the emulator that exists makes it unclear. Never links or copies
+/// folders to make it so.
+pub fn shared_version_check_in(
+    emulator_id: &str,
+    home: &Path,
+    choice: Option<&crate::emulator_install_choice::Choice>,
+) -> Result<(), String> {
+    use crate::emulator_install_choice::Choice;
+    let name = shared_state_emulator(emulator_id)
+        .map(|e| e.as_str().to_string())
+        .unwrap_or_else(|| emulator_id.to_string());
+    match choice {
+        Some(Choice::Flatpak { .. }) => Err(format!(
+            "Your {name} is a Flatpak and keeps its settings and saves in its own folder, which a second version cannot use. You can install one with separate settings and saves."
+        )),
+        Some(Choice::Path { path }) => {
+            let portable = path.parent().is_some_and(|dir| {
+                [".home", ".config", ".local", "portable", "portable.txt"]
+                    .iter()
+                    .any(|n| fs::symlink_metadata(dir.join(n)).is_ok())
+            });
+            if portable {
+                Err(format!(
+                    "Your {name} keeps its settings and saves beside the program, not in the ordinary folder, so a second version cannot share them. You can install one with separate settings and saves."
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        None => {
+            let flatpak = flatpak_id(emulator_id)
+                .is_some_and(|id| fs::symlink_metadata(home.join(".var/app").join(id)).is_ok());
+            if flatpak {
+                Err(format!(
+                    "EmuWiz cannot tell which {name} you use: a Flatpak of it is installed, and it keeps its settings and saves in its own folder. Choose your version first, or install one with separate settings and saves."
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// [`shared_version_check_in`] for this person's home and saved choice.
+pub fn shared_version_check(emulator_id: &str) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| "EmuWiz could not find your home folder.".to_string())?;
+    if crate::emulator_install_choice::choices_unreadable().is_some() {
+        return Err("EmuWiz cannot read which version you chose, so it cannot say whether a second version would share its settings.".into());
+    }
+    shared_version_check_in(
+        emulator_id,
+        &home,
+        crate::emulator_install_choice::get(emulator_id).as_ref(),
+    )
+}
+
+/// A program under a copy's own folder whose record cannot be read, is not
+/// finished, or whose tree is unsafe never starts: the one start must not
+/// take "no record found" for "an ordinary program".
+pub(super) fn record_check(data_root: &Path, executable: &Path) -> Result<(), String> {
+    let refuse = || {
+        "This version was installed by EmuWiz beside yours, but its record cannot be read or its folder is not safe, so it was not started. Nothing was changed.".to_string()
+    };
+    let Ok(rest) = executable.strip_prefix(data_root.join("emulators")) else {
+        return Ok(());
+    };
+    let parts: Vec<_> = rest.components().collect();
+    if parts.len() < 4 || parts[1].as_os_str() != "installs" {
+        return Ok(());
+    }
+    let installs = data_root
+        .join("emulators")
+        .join(parts[0].as_os_str())
+        .join("installs");
+    let id = parts[2].as_os_str().to_string_lossy().into_owned();
+    if validate_component(&id).is_err() {
+        return Ok(());
+    }
+    let record = journal_path(&installs, &id);
+    if fs::symlink_metadata(&record).is_err() {
+        return Ok(());
+    }
+    check_tree(data_root, &installs).map_err(|_| refuse())?;
+    match load(&record) {
+        Ok(journal) if journal.state == BesideState::Registered && journal.install_id == id => {
+            Ok(())
+        }
+        _ => Err(refuse()),
+    }
+}

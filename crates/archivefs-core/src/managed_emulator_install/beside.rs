@@ -297,7 +297,10 @@ pub fn beside_offer_at(
     match profile {
         BesideProfile::Shared => match shared_root {
             Some(root) => shared_offer_at(spec.id, root),
-            None => shared_offer_at(spec.id, &shared_profile_root(spec.id)?),
+            None => {
+                shared_version_check(spec.id)?;
+                shared_offer_at(spec.id, &shared_profile_root(spec.id)?)
+            }
         },
         BesideProfile::Separate if SEPARATE_MEASURED.contains(&spec.id) && SEPARATE_PROTECTED => {
             Ok(())
@@ -852,6 +855,7 @@ pub fn separate_start_environment_in(
 ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
     use crate::emulator_install_choice::same_program;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    record_check(data_root, executable)?;
     // A shared copy starts only when the backup of the ordinary settings and
     // saves it needs is recorded (the same check for Play and "open once").
     if registered_beside(data_root).iter().any(|j| {
