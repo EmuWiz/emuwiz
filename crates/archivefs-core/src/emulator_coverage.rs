@@ -191,6 +191,20 @@ pub fn is_bulk_fetchable(emulator: &str) -> bool {
     BULK_FETCHABLE.contains(&id.as_str()) && is_automatic(&id)
 }
 
+/// Adds EmuWiz's own fetched copies (found by name in the managed-install
+/// scan) to what counts as installed, for the emulators the one-click plan
+/// may fetch. Play finds those copies, so their systems are playable and the
+/// plan must not offer them again.
+#[must_use]
+pub fn with_fetched_copies(mut installed: InstalledSet, fetched: &[String]) -> InstalledSet {
+    for name in fetched {
+        if is_bulk_fetchable(name) && !installed.has_standalone(name) {
+            installed.standalone.insert(name.clone());
+        }
+    }
+    installed
+}
+
 /// Coverage for every library system, most games first. Systems with no
 /// preference row are reported `Unsupported` rather than hidden.
 #[must_use]
@@ -428,7 +442,7 @@ pub fn bulk_install(
                     journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "installed", "path": receipt.installed_path, "sha256": receipt.sha256, "digest_verified": receipt.digest_verified}));
                     BulkOutcome {
                         emulator,
-                        result: Ok(format!("{} installed", receipt.release_tag)),
+                        result: Ok(format!("{} installed; Play will use it", receipt.release_tag)),
                     }
                 }
                 Err(e) => {
@@ -759,6 +773,23 @@ mod tests {
             automatic: true,
         });
         assert!(text.contains("can be set up for you"));
+    }
+
+    #[test]
+    fn a_fetched_copy_counts_as_installed_so_it_is_not_offered_again() {
+        let lib = library(&[("Xbox", 1), ("PS2", 1)]);
+        let none = installed(&[], false, &[]);
+        let before = bulk_setup_plan(&coverage(&lib, &none), &none);
+        assert!(before.iter().any(|p| p.emulator == "xemu"));
+        let have = with_fetched_copies(none, &["xemu".to_string(), "Flycast".to_string()]);
+        let c = coverage(&lib, &have);
+        let plan = bulk_setup_plan(&c, &have);
+        assert!(plan.iter().all(|p| p.emulator != "xemu"));
+        assert!(plan.iter().any(|p| p.emulator == "PCSX2"));
+        let xbox = c.iter().find(|r| r.system == "Xbox").unwrap();
+        assert!(matches!(&xbox.state, CoverageState::Working { via } if via == "xemu"));
+        // A fetched copy of an emulator the plan may not fetch is not counted.
+        assert!(!have.standalone.contains("Flycast"));
     }
 
     struct Offline;

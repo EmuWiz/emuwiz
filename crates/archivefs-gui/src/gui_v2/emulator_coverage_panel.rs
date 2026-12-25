@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use archivefs_core::emulator_coverage::{
     BulkSetupItem, CoverageState, InstalledSet, SystemCoverage, bulk_setup_plan, coverage,
-    describe, manual_line, manual_suggestions,
+    describe, manual_line, manual_suggestions, with_fetched_copies,
 };
 use eframe::egui;
 
@@ -28,7 +28,7 @@ pub(super) fn installed_set(environment: &EnvironmentSnapshot) -> InstalledSet {
     let retroarch = environment.lifecycle.iter().any(|projection| {
         projection.emulator_id == "RetroArch" && !projection.installations.is_empty()
     });
-    InstalledSet {
+    let installed = InstalledSet {
         standalone,
         retroarch,
         // Only the cores the RetroArch EmuWiz starts can load.
@@ -37,7 +37,15 @@ pub(super) fn installed_set(environment: &EnvironmentSnapshot) -> InstalledSet {
             &environment.retroarch_cores_by_install,
         ),
         missing_rom_zip: missing_rom_zips(),
-    }
+    };
+    // A copy the one-click setup fetched is not in the lifecycle list, but
+    // Play finds it (a bounded, read-only look at a few files).
+    let fetched: Vec<String> =
+        archivefs_core::diagnostics::profiles::discover_managed_appimage_installations()
+            .into_iter()
+            .map(|found| found.emulator)
+            .collect();
+    with_fetched_copies(installed, &fetched)
 }
 
 /// Systems MAME plays through a machine whose ROM zip is not in a ROM folder,
@@ -95,7 +103,19 @@ fn summary(rows: &[SystemCoverage]) -> String {
 fn plan_line(item: &BulkSetupItem) -> String {
     let games: usize = item.systems.iter().map(|s| s.1).sum();
     let names: Vec<&str> = item.systems.iter().map(|s| s.0.as_str()).collect();
-    format!("{} for {} ({games} games)", item.emulator, names.join(", "))
+    let games_text = if games == 1 {
+        "1 game".to_string()
+    } else {
+        format!("{games} games")
+    };
+    format!("{} for {} ({games_text})", item.emulator, names.join(", "))
+}
+
+/// The plan items the one-click setup will really fetch (their system has no
+/// working option today). The rest are optional extras: offered one at a
+/// time, never listed as something the one-click setup does.
+pub(super) fn offered_by_one_click(plan: &[BulkSetupItem]) -> Vec<&BulkSetupItem> {
+    plan.iter().filter(|item| item.fills_a_gap).collect()
 }
 
 impl App {
@@ -110,34 +130,37 @@ impl App {
         let rows = coverage(&counts, &installed);
         let plan = bulk_setup_plan(&rows, &installed);
         let manual = manual_suggestions(&rows, &installed);
+        let offered = offered_by_one_click(&plan);
         let mut go = None;
         ui.add_space(page_kit::GAP);
         collapsible_section(
             ui,
             "emulator_centre_coverage",
             "What your emulators cover",
-            !plan.is_empty(),
+            !offered.is_empty(),
             |ui| {
                 ui.label(egui::RichText::new(summary(&rows)).size(page_kit::BODY));
                 if !plan.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("EmuWiz can set these up for you:")
-                            .size(page_kit::BODY)
-                            .strong(),
-                    );
-                    for item in &plan {
+                    if !offered.is_empty() {
+                        ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(format!("- {}", plan_line(item)))
-                                .size(page_kit::SMALL),
+                            egui::RichText::new("EmuWiz can set these up for you:")
+                                .size(page_kit::BODY)
+                                .strong(),
+                        );
+                        for item in &offered {
+                            ui.label(
+                                egui::RichText::new(format!("- {}", plan_line(item)))
+                                    .size(page_kit::SMALL),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Only emulators you do not have yet. Nothing already installed is replaced and your settings are not touched. You see the exact releases and confirm before anything downloads.",
+                            )
+                            .size(page_kit::SMALL),
                         );
                     }
-                    ui.label(
-                        egui::RichText::new(
-                            "Only emulators you do not have yet. Nothing already installed is replaced and your settings are not touched. You see the exact releases and confirm before anything downloads.",
-                        )
-                        .size(page_kit::SMALL),
-                    );
                     self.bulk_setup.show(ui, &plan);
                     if page_kit::secondary_button(ui, "Choose one at a time").clicked() {
                         go = Some(Route::Section(Section::Emulators));
@@ -190,6 +213,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(name: &str, games: usize, fills_a_gap: bool) -> BulkSetupItem {
+        BulkSetupItem {
+            emulator: name.to_string(),
+            systems: vec![("Demo".to_string(), games)],
+            fills_a_gap,
+        }
+    }
+
+    #[test]
+    fn a_plan_with_only_optional_items_offers_nothing_to_set_up() {
+        let plan = [item("One", 3, false), item("Two", 1, false)];
+        assert!(offered_by_one_click(&plan).is_empty());
+    }
+
+    #[test]
+    fn a_mixed_plan_offers_only_the_items_that_fill_a_gap() {
+        let plan = [item("One", 3, false), item("Two", 1, true)];
+        let offered = offered_by_one_click(&plan);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].emulator, "Two");
+    }
+
+    #[test]
+    fn one_game_is_not_called_one_games() {
+        assert_eq!(plan_line(&item("Two", 1, true)), "Two for Demo (1 game)");
+        assert_eq!(plan_line(&item("Two", 2, true)), "Two for Demo (2 games)");
+    }
 
     #[test]
     fn counts_group_games_by_system_and_skip_blanks() {
