@@ -339,8 +339,26 @@ pub fn listed_programs<T: Copy>(
 /// refusal and Emulator Setup's explanation all follow this one list; a
 /// test checks that each finder named here really asks with its id.
 pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
-    "Amiberry", "Azahar", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX",
-    "RMG", "SameBoy", "shadPS4", "Snes9x", "Stella", "VICE", "Vita3K", "xemu",
+    "Amiberry",
+    "Atari800",
+    "Azahar",
+    "Caprice32",
+    "DeSmuME",
+    "FS-UAE",
+    "Flycast",
+    "Hatari",
+    "Mesen",
+    "mGBA",
+    "openMSX",
+    "RMG",
+    "SameBoy",
+    "shadPS4",
+    "Snes9x",
+    "Stella",
+    "VICE",
+    "Vita3K",
+    "beebjit",
+    "xemu",
 ];
 
 /// How far EmuWiz can start one emulator's Flatpak yet.
@@ -1281,6 +1299,58 @@ mod tests {
         assert!(allowed && unchosen && !unreadable);
     }
 
+    /// Atari800 and Caprice32 (one finder, `discover_executables_choosing`):
+    /// two installed copies and no choice offer both; the second chosen
+    /// offers exactly it; a chosen copy that has gone offers none (never the
+    /// other one).
+    #[test]
+    fn a_chosen_copy_of_the_shared_native_finder_is_the_only_one_offered() {
+        use crate::launch::native_support::discover_executables_choosing;
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        for (id, name) in [("Atari800", "atari800"), ("Caprice32", "caprice32")] {
+            let folder = tempfile::TempDir::new().unwrap();
+            let make = |dir: &str| {
+                let path = folder.path().join(dir).join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            let (first, second) = (make("a"), make("b"));
+            let search =
+                std::env::join_paths([first.parent().unwrap(), second.parent().unwrap()]).unwrap();
+            let offered = |id: &str| {
+                discover_executables_choosing(id, &[], Some(search.as_os_str()), &[name])
+                    .executables
+            };
+            set_in_memory_for_test(id, None);
+            assert_eq!(offered(id).len(), 2, "{id}: no choice offers both");
+            set_in_memory_for_test(
+                id,
+                Some(Choice::Path {
+                    path: second.clone(),
+                }),
+            );
+            assert_eq!(
+                offered(id),
+                std::slice::from_ref(&second),
+                "{id}: exactly the chosen one"
+            );
+            set_in_memory_for_test(
+                id,
+                Some(Choice::Path {
+                    path: folder.path().join("gone").join(name),
+                }),
+            );
+            assert!(
+                offered(id).is_empty(),
+                "{id}: a gone choice offers no other"
+            );
+            set_in_memory_for_test(id, None);
+        }
+    }
+
     /// Each emulator in [`PROGRAM_CHOICE_EMULATORS`] has a finder that asks
     /// [`prefer_chosen`] with exactly that id, so the list above is the one
     /// Play follows.
@@ -1291,7 +1361,9 @@ mod tests {
                 "Amiberry",
                 include_str!("patch_manager/amiga_whdload_local.rs"),
             ),
+            ("Atari800", include_str!("launch/atari800.rs")),
             ("Azahar", include_str!("patch_manager/azahar_local.rs")),
+            ("Caprice32", include_str!("launch/caprice32.rs")),
             ("DeSmuME", include_str!("launch/desmume_profile.rs")),
             (
                 "FS-UAE",
@@ -1312,6 +1384,7 @@ mod tests {
             ("Stella", include_str!("patch_manager/stella_local.rs")),
             ("VICE", include_str!("patch_manager/vice_local.rs")),
             ("Vita3K", include_str!("patch_manager/vita3k_local.rs")),
+            ("beebjit", include_str!("launch/beebjit.rs")),
             ("xemu", include_str!("patch_manager/xemu_local.rs")),
         ];
         let ids: Vec<&str> = finders.iter().map(|&(id, _)| id).collect();
@@ -1319,7 +1392,8 @@ mod tests {
         for &(id, source) in finders {
             let compact: String = source.split_whitespace().collect();
             assert!(
-                compact.contains(&format!("emulator_install_choice::prefer_chosen(\"{id}\",")),
+                compact.contains(&format!("emulator_install_choice::prefer_chosen(\"{id}\","))
+                    || compact.contains(&format!("discover_executables_choosing(\"{id}\",")),
                 "{id}'s finder does not keep only the chosen program"
             );
         }

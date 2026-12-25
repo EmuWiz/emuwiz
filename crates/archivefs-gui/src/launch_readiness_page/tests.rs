@@ -5669,3 +5669,42 @@ fn a_mame_library_start_takes_the_offered_claim_and_a_refusal_drops_it() {
     });
     assert!(second.claim.is_none());
 }
+
+/// A start refused because one is already running drops what was offered for
+/// it: a later start can never use up another game's one-time choice.
+#[test]
+fn a_refused_start_drops_its_offered_claim() {
+    use launch_choice::{ClaimedStart, StartPhase};
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let mut state = StandaloneLaunchState::default();
+    state.offer_claim(Some(claim_a()));
+    state.start_mame_revalidated(PathBuf::from("/nonexistent/mame-first.zip"), move || {
+        let _ = wait.recv();
+        Err("refused".into())
+    });
+    assert!(state.is_active());
+    let other = launch_choice::UseClaim {
+        game_key: "another".into(),
+        option_id: "standalone/mame/mame:/x/mame".into(),
+    };
+    state.offer_claim(Some(other));
+    state.start_mame_revalidated(PathBuf::from("/nonexistent/mame-second.zip"), || {
+        Err("refused".into())
+    });
+    assert_eq!(
+        state.claim,
+        Some(claim_a()),
+        "the running start keeps its own"
+    );
+    assert!(
+        state.offer_slot().is_none(),
+        "the refused start left its offer behind"
+    );
+    drop(release);
+    let mut frames = 0;
+    while state.start_phase() == StartPhase::Starting && frames < 600 {
+        state.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        frames += 1;
+    }
+}
