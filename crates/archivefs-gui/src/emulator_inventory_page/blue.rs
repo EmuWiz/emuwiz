@@ -719,7 +719,11 @@ impl EmulatorInventoryPageState {
                         }
                         ui.colored_label(
                             status_colour(result.status),
-                            update_status_label(result.status),
+                            if r_unknown(result) {
+                                "Differs from the newest release"
+                            } else {
+                                update_status_label(result.status)
+                            },
                         );
                     });
                     ui.label(format!(
@@ -752,7 +756,11 @@ impl EmulatorInventoryPageState {
                         match &row.auto_unavailable_reason {
                             None => {
                                 if ui
-                                    .add_enabled(!busy, egui::Button::new("Review update"))
+                                    .add_enabled(!busy, egui::Button::new(if r_unknown(result) {
+                                        "Replace with the newest release…"
+                                    } else {
+                                        "Review update"
+                                    }))
                                     .on_hover_text(
                                         "Shows exactly what will change. Nothing changes until you confirm.",
                                     )
@@ -1119,7 +1127,7 @@ fn check_summary(results: &[UpdateResult]) -> String {
     }
     let updates = results
         .iter()
-        .filter(|r| r.status == UpdateStatus::UpdateAvailable)
+        .filter(|r| r.status == UpdateStatus::UpdateAvailable && r.installed_version.is_some())
         .count();
     let mut reasons: Vec<&'static str> = Vec::new();
     let mut unchecked = 0;
@@ -1128,6 +1136,9 @@ fn check_summary(results: &[UpdateResult]) -> String {
             UpdateStatus::Offline => "no internet connection",
             UpdateStatus::LatestUnknown => "no release information could be read",
             UpdateStatus::VersionUnknown => "the installed version could not be read",
+            UpdateStatus::UpdateAvailable if r_unknown(result) => {
+                "the installed version could not be read"
+            }
             UpdateStatus::ComparisonUnsupported | UpdateStatus::ChannelMismatch => {
                 "its version cannot be compared with the release"
             }
@@ -1155,6 +1166,12 @@ fn check_summary(results: &[UpdateResult]) -> String {
     } else {
         parts.join(" ")
     }
+}
+
+/// A "newer release" claim with no known installed version is not a confirmed
+/// update: the file only differs from the newest official release.
+fn r_unknown(result: &UpdateResult) -> bool {
+    result.status == UpdateStatus::UpdateAvailable && result.installed_version.is_none()
 }
 
 fn status_colour(status: UpdateStatus) -> egui::Color32 {

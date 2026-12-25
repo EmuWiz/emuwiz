@@ -121,11 +121,6 @@ fn cannot_prepare(emulator: InventoryEmulator) -> Option<String> {
         || "from the emulator's own website".to_string(),
         |page| format!("from its official page, {page}"),
     );
-    if emulator == InventoryEmulator::Mgba {
-        return Some(format!(
-            "mGBA publishes no checksum EmuWiz could check a download against, so EmuWiz will not replace it. Get a newer version {where_to}."
-        ));
-    }
     let can_fetch =
         emulator_download_spec(&emulator.label().to_ascii_lowercase()).is_some_and(|spec| {
             spec.distribution == crate::emulator_download::EmulatorDistribution::GithubAppImage
