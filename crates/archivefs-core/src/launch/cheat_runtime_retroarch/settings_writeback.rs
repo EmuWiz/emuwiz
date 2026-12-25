@@ -141,21 +141,14 @@ pub fn override_paths_for(
         Some(v) if v.is_empty() || v == "default" => fallback,
         Some(v) => expand_directory(&v, home).ok(),
     };
-    // Not named: RetroArch uses <XDG_CONFIG_HOME>/retroarch/config wherever
-    // `--config` points (measured with 1.21.0), which is also the settings
-    // file's own `config` folder in a normal install. Both are looked at when
-    // they differ, never one guessed.
-    let named = matches!(get("rgui_config_directory"), Some(v) if !v.is_empty() && v != "default");
-    let mut config_dirs = vec![folder_of(
+    // Not named: the folder beside the player's own settings file is
+    // RetroArch's default for every installation EmuWiz picks (native under
+    // XDG_CONFIG_HOME, or the Flatpak's own config folder), so it is the only
+    // one looked at; another installation's folders never count.
+    let config_dirs = [folder_of(
         "rgui_config_directory",
         real.parent().map(|p| p.join("config")),
     )?];
-    if !named && let Some(home) = home.filter(|h| h.is_absolute()) {
-        let xdg = home.join(".config/retroarch/config");
-        if !config_dirs.contains(&xdg) {
-            config_dirs.push(xdg);
-        }
-    }
     let config_dir = config_dirs[0].clone();
     let remap_dir = folder_of("input_remapping_directory", Some(config_dir.join("remaps")))?;
     let off = |key: &str| get(key).is_some_and(|v| v == "false");

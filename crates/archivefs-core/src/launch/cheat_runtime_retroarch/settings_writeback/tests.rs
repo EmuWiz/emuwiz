@@ -1145,7 +1145,7 @@ fn a_write_protected_settings_file_is_never_replaced() {
 }
 
 #[test]
-fn with_no_folder_named_the_default_xdg_folder_is_looked_at_too() {
+fn only_the_folder_beside_the_players_own_file_is_looked_at_never_another_installations() {
     let c = case();
     let home = Path::new("/home/someone");
     let paths = override_paths_for(
@@ -1156,13 +1156,7 @@ fn with_no_folder_named_the_default_xdg_folder_is_looked_at_too() {
         Some(home),
     )
     .unwrap();
-    let xdg = home.join(".config/retroarch/config/Core/Core.cfg");
-    assert!(paths.contains(&xdg), "{paths:?}");
     assert!(paths.contains(&c.w.real.parent().unwrap().join("config/Core/Core.cfg")));
-    // A folder the person named is the only one.
-    let named = format!("{}rgui_config_directory = \"/x/cfg\"\n", c.w.launched);
-    let paths =
-        override_paths_for(&c.w.real, &named, "Core", Path::new("/g/G.zip"), Some(home)).unwrap();
     assert!(paths.iter().all(|p| !p.starts_with(home.join(".config"))));
 }
 
