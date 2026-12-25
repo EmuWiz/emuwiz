@@ -2376,6 +2376,14 @@ fn games_played_before_settling_go_back_with_their_newest_save_or_hold_only_them
     // Played before EmuWiz settled anything.
     std::fs::write(folder.join("B (USA).srm"), b"b played since, longer").unwrap();
     std::fs::write(folder.join("D (USA).srm"), b"d played since").unwrap();
+    // The played save an hour later: "newer by date" is said only when the
+    // dates as shown differ (the old save is left exactly as recorded).
+    std::fs::File::options()
+        .write(true)
+        .open(folder.join("D (USA).srm"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .unwrap();
 
     let (said, _) =
         super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
@@ -2414,7 +2422,10 @@ fn games_played_before_settling_go_back_with_their_newest_save_or_hold_only_them
         said.contains("D (USA).sfc") && said.contains("d.srm") && said.contains("D (USA).srm"),
         "{said}"
     );
-    assert!(said.contains("newer one by date"), "{said}");
+    assert!(
+        said.contains("the newer one by date is D (USA).srm"),
+        "{said}"
+    );
     assert!(!said.contains("not reached yet"), "{said}");
     assert!(
         !said.contains("every name, save and sheet is back"),
@@ -2934,4 +2945,161 @@ fn a_played_save_is_recorded_on_the_entry_that_moved_it_not_a_failed_one() {
         Some(&b"b save, played longer"[..]),
         "the newest save went back with its game: {text}"
     );
+}
+
+/// Window C (2026-12-24): a game held because the old name of its save is
+/// taken was described as "not reached yet". The save is named first with
+/// what to put right; the game says it stays with that save.
+#[test]
+fn a_game_held_with_its_save_says_why_and_names_what_to_put_right_first() {
+    let mut lib = Lib::new();
+    let (journal, id, folder, _) = applied_pair(&mut lib);
+    std::fs::write(folder.join("b.srm"), b"made since under the old name").unwrap();
+    let (said, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let said = match said {
+        Ok(text) | Err(text) => text,
+    };
+    assert!(folder.join("a.sfc").exists(), "{said}");
+    assert!(folder.join("B (USA).sfc").exists(), "b held: {said}");
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let recorded = crate::dat::rename_apply::read_journal(&path).unwrap();
+    let text = super::game_rename::files_left_renamed_message(&recorded);
+    assert!(!text.contains("not reached yet"), "{text}");
+    let save = text.find("B (USA).srm: something else now has its old name");
+    let game = text.find("B (USA).sfc: kept where it is so it stays with B (USA).srm");
+    assert!(save.is_some() && game.is_some() && save < game, "{text}");
+}
+
+/// Review (2026-12-24): two saves with the same date as shown are never
+/// called "newer"; the words say they carry the same date.
+#[test]
+fn two_saves_with_the_same_date_are_not_called_newer() {
+    let mut lib = Lib::new();
+    let (journal, id, folder, _) = applied_pair(&mut lib);
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let mut recorded = crate::dat::rename_apply::read_journal(&path).unwrap();
+    for entry in &mut recorded.entries {
+        if entry.source_path.ends_with("b.srm") || entry.source_path.ends_with("b.sfc") {
+            entry.state = crate::dat::rename_apply::model::EntryState::Applying;
+        }
+    }
+    recorded.state = crate::dat::rename_apply::model::TransactionState::Applying;
+    crate::dat::rename_apply::journal::write_journal(&journal, &recorded).unwrap();
+    std::fs::write(folder.join("b.srm"), b"played under the old name").unwrap();
+    let stamp = std::time::SystemTime::now();
+    for name in ["b.srm", "B (USA).srm"] {
+        std::fs::File::options()
+            .write(true)
+            .open(folder.join(name))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    }
+    let (said, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let said = match said {
+        Ok(text) | Err(text) => text,
+    };
+    assert!(said.contains("there twice"), "{said}");
+    assert!(!said.contains("newer"), "{said}");
+    assert!(said.contains("both carry the same date"), "{said}");
+    assert!(!said.contains("save held:"), "{said}");
+}
+
+/// Review (2026-12-24): next to a game held for its save, a game that could
+/// not go back for another reason is named with why, never only counted.
+#[test]
+fn a_game_left_for_another_reason_is_named_beside_a_held_save() {
+    let mut lib = Lib::new();
+    let (journal, id, folder, _) = applied_pair(&mut lib);
+    let path = crate::dat::rename_apply::journal_path(&journal, &id).unwrap();
+    let mut recorded = crate::dat::rename_apply::read_journal(&path).unwrap();
+    for entry in &mut recorded.entries {
+        if entry.source_path.ends_with("b.srm") || entry.source_path.ends_with("b.sfc") {
+            entry.state = crate::dat::rename_apply::model::EntryState::Applying;
+        }
+    }
+    recorded.state = crate::dat::rename_apply::model::TransactionState::Applying;
+    crate::dat::rename_apply::journal::write_journal(&journal, &recorded).unwrap();
+    // b: its save under both names (held). a: its old name taken by another file.
+    std::fs::write(folder.join("b.srm"), b"played under the old name").unwrap();
+    std::fs::write(folder.join("a.sfc"), b"another file under a's old name").unwrap();
+    let (said, _) =
+        super::game_rename::undo_rename_by_id_with_held(&journal, &id, &AtomicBool::new(false));
+    let said = match said {
+        Ok(text) | Err(text) => text,
+    };
+    assert!(said.contains("there twice"), "b held and said: {said}");
+    assert!(
+        said.contains("a.sfc:") || said.contains("A (USA).sfc:"),
+        "a named with why: {said}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("a.sfc")).ok().as_deref(),
+        Some(&b"another file under a's old name"[..]),
+        "never overwritten"
+    );
+}
+
+/// Window C (2026-12-24): Organise Undo's bar stood at "0 of 150" until the
+/// whole organisation was back. Each entry is told as it goes back, once, and
+/// the Undo itself is unchanged.
+#[test]
+fn each_entry_put_back_is_told_as_it_goes_for_the_progress_count() {
+    let mut lib = Lib::new();
+    let (journal, _, folder, mut transaction) = applied_pair(&mut lib);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&seen);
+    let counting = crate::dat::rename_apply::progress::observe_entries_done(Some(
+        std::sync::Arc::new(move |entry| {
+            record.lock().unwrap().push(entry.source_path.clone());
+        }),
+    ));
+    let done = super::rollback_organisation_transaction(
+        &mut transaction,
+        &journal,
+        &AtomicBool::new(false),
+        &lib.root,
+    )
+    .unwrap();
+    assert_eq!(
+        done.rollback.result,
+        crate::dat::rename_apply::RollbackResult::FullyRolledBack
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "a, b and b's save, each once: {seen:?}");
+    for name in ["a.sfc", "b.sfc", "b.srm"] {
+        assert!(folder.join(name).exists());
+        assert!(
+            seen.iter().any(|path| path.ends_with(name)),
+            "{name}: {seen:?}"
+        );
+    }
+    drop(counting);
+}
+
+/// ORACLE (2026-12-25): the same count while applying. Each entry is told once
+/// as it is applied, so Organise's bar moves while files move.
+#[test]
+fn each_entry_applied_is_told_as_it_goes_for_the_progress_count() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&seen);
+    let counting = crate::dat::rename_apply::progress::observe_entries_done(Some(
+        std::sync::Arc::new(move |entry| {
+            record.lock().unwrap().push(entry.destination_path.clone());
+        }),
+    ));
+    let mut lib = Lib::new();
+    let (_, _, folder, _) = applied_pair(&mut lib);
+    drop(counting);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "a, b and b's save, each once: {seen:?}");
+    for name in ["A (USA).sfc", "B (USA).sfc", "B (USA).srm"] {
+        assert!(folder.join(name).exists());
+        assert!(
+            seen.iter().any(|path| path.ends_with(name)),
+            "{name}: {seen:?}"
+        );
+    }
 }

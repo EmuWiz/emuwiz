@@ -47,8 +47,9 @@ pub fn sandbox_diagnostic(pid: u32, folders: &[std::path::PathBuf]) -> Option<&'
 pub const PROC_ROOT_ENV: &str = "EMUWIZ_WRITER_GATE_PROC_ROOT";
 /// Folder (in the data directory) holding sealing-writer registrations.
 pub const SEALED_WRITERS_DIR: &str = "sealed-writers";
-/// Prefix of the refusal while an older writer is running.
-pub const OLDER_WRITER_RUNNING: &str = "an older EmuWiz is running";
+/// Prefix of the refusal while a writer that has not registered as sealing
+/// is running: an older version, or a window still starting.
+pub const OLDER_WRITER_RUNNING: &str = "another EmuWiz is running";
 
 /// Executable names of EmuWiz builds that can write journals.
 const EMUWIZ_EXECUTABLES: &[&str] = &[
@@ -1262,8 +1263,9 @@ pub fn check() -> Result<(), String> {
         .collect::<Vec<_>>()
         .join(", ");
     Err(format!(
-        "{OLDER_WRITER_RUNNING}: {list}. It does not seal its Undo records and could rewrite \
-         them, so organising, renaming and Undo are disabled here until it is closed. Nothing was \
+        "{OLDER_WRITER_RUNNING}: {list}. EmuWiz cannot confirm that it seals its Undo records \
+         (an older version, or a window still starting), so it could rewrite them: organising, \
+         renaming and Undo wait here until it is closed or has finished starting. Nothing was \
          changed"
     ))
 }

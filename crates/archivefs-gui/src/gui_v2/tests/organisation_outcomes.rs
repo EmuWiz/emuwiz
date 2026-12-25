@@ -667,7 +667,7 @@ fn an_older_emuwiz_disables_organisation_and_undo_without_any_change() {
     let job = &app.activity.jobs[&id];
     assert_eq!(job.phase, Phase::Failed);
     assert!(
-        job.technical.contains("an older EmuWiz is running"),
+        job.technical.contains("another EmuWiz is running"),
         "{}",
         job.technical
     );

@@ -1343,7 +1343,7 @@ fn run_undo(
     transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
     notes: Vec<String>,
     journal: &std::path::Path,
-    progress: &Progress,
+    progress: &Arc<Progress>,
 ) -> UndoOutcome {
     let mut restored = 0;
     // Whether anything was really put back (never decided by a count, which
@@ -1403,6 +1403,17 @@ fn run_undo(
         let before = transaction.clone();
         let mut keep = false;
         use archivefs_core::dat::rename_apply::RollbackResult;
+        // Counted live as each game goes back (the bar moved only when a
+        // whole organisation was done); the count is set exactly once it ends.
+        let base = progress.done.load(Ordering::Relaxed);
+        let counter = Arc::clone(progress);
+        let _counting = archivefs_core::dat::rename_apply::progress::observe_entries_done(Some(
+            Arc::new(move |entry| {
+                if is_game_entry(entry) {
+                    counter.done.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        ));
         match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
             &mut transaction,
             journal,
@@ -1413,7 +1424,7 @@ fn run_undo(
                 RollbackResult::FullyRolledBack => {
                     rolled_any = true;
                     restored += moved;
-                    progress.done.fetch_add(moved.max(1), Ordering::Relaxed);
+                    progress.done.store(base + moved.max(1), Ordering::Relaxed);
                 }
                 RollbackResult::PartiallyRolledBack {
                     rolled_back,
@@ -1423,7 +1434,7 @@ fn run_undo(
                     rolled_any |= !rolled_back.is_empty();
                     progress
                         .done
-                        .fetch_add(rolled_back.len().max(1), Ordering::Relaxed);
+                        .store(base + rolled_back.len().max(1), Ordering::Relaxed);
                     keep = true;
                     // A game a stop did not reach is counted, never named
                     // (thousands of paths); only a real failure is named.
@@ -1431,25 +1442,33 @@ fn run_undo(
                         if why.starts_with("rollback cancelled") {
                             not_reached_games += 1;
                         } else {
-                            problems.push(format!("{}: {why}", path.display()));
+                            problems.push(format!(
+                                "{}: {}",
+                                path.display(),
+                                archivefs_core::dat::rename_apply::rollback::shown_reason(&why)
+                            ));
                         }
                     }
                 }
                 RollbackResult::RollbackFailed { failed } => {
                     keep = true;
-                    progress.done.fetch_add(1, Ordering::Relaxed);
+                    progress.done.store(base + 1, Ordering::Relaxed);
                     for (path, why) in failed {
                         if why.starts_with("rollback cancelled") {
                             not_reached_games += 1;
                         } else {
-                            problems.push(format!("{}: {why}", path.display()));
+                            problems.push(format!(
+                                "{}: {}",
+                                path.display(),
+                                archivefs_core::dat::rename_apply::rollback::shown_reason(&why)
+                            ));
                         }
                     }
                 }
             },
             Err(error) => {
                 keep = true;
-                progress.done.fetch_add(1, Ordering::Relaxed);
+                progress.done.store(base + 1, Ordering::Relaxed);
                 problems.push(error);
             }
         }

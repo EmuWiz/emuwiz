@@ -1829,16 +1829,25 @@ fn show_undo_result(ui: &mut egui::Ui, state: &RepairHistoryPageState) {
                     ));
                     for (path, reason) in failed {
                         ui.label(
-                            egui::RichText::new(format!("{}: {reason}", path.display()))
-                                .small()
-                                .color(theme::muted(ui)),
+                            egui::RichText::new(format!(
+                                "{}: {}",
+                                path.display(),
+                                archivefs_core::dat::rename_apply::rollback::shown_reason(&reason)
+                            ))
+                            .small()
+                            .color(theme::muted(ui)),
                         );
                     }
                 }
                 RollbackResult::RollbackFailed { failed } => {
                     for (path, reason) in failed {
                         ui.label(
-                            egui::RichText::new(format!("{}: {reason}", path.display())).small(),
+                            egui::RichText::new(format!(
+                                "{}: {}",
+                                path.display(),
+                                archivefs_core::dat::rename_apply::rollback::shown_reason(&reason)
+                            ))
+                            .small(),
                         );
                     }
                 }

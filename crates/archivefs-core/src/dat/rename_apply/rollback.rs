@@ -352,6 +352,12 @@ fn set_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
 /// It is a marker, never shown: Undo's message takes the words after it.
 pub const PLAYED_SINCE_HOLD: &str = "save held: ";
 
+/// A reason from Undo as a person reads it: the internal marker of a held
+/// save is never shown.
+pub fn shown_reason(why: &str) -> &str {
+    why.strip_prefix(PLAYED_SINCE_HOLD).unwrap_or(why)
+}
+
 /// The games to hold, with why, when every unsettled entry is a save that
 /// its place on disk could not settle (both names there, neither, or the
 /// save and its game apart). `None` when any unsettled entry is something
@@ -443,14 +449,22 @@ fn held_save_words(
                     })
                     .unwrap_or_default()
             };
-            let newer = match (before.modified(), after.modified()) {
-                (Ok(a), Ok(b)) if a > b => &old,
-                _ => &new,
+            let (shown_before, shown_after) = (when(&before), when(&after));
+            // "Newer" only when the dates as shown really differ; otherwise
+            // the words would contradict the dates beside them.
+            let newer = if shown_before.is_empty() || shown_after.is_empty() {
+                String::new()
+            } else if shown_before == shown_after {
+                "; both carry the same date".to_string()
+            } else {
+                let newer = match (before.modified(), after.modified()) {
+                    (Ok(a), Ok(b)) if a > b => &old,
+                    _ => &new,
+                };
+                format!("; the newer one by date is {newer}")
             };
             format!(
-                "The game is {game_words}. Its save is there twice: {old}{} and {new}{}; the newer one by date is {newer}. Both are kept and nothing was changed for this game. Move aside the save you do not want, then press Try Undo again",
-                when(&before),
-                when(&after)
+                "The game is {game_words}. Its save is there twice: {old}{shown_before} and {new}{shown_after}{newer}. Both are kept and nothing was changed for this game. Move aside the save you do not want, then press Try Undo again"
             )
         }
         (None, Some(_)) => format!(

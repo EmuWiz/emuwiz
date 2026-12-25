@@ -67,7 +67,7 @@ fn an_older_writer_in_the_isolated_process_table_still_refuses_journal_work() {
         String::from_utf8_lossy(&output.stdout)
     );
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("an older EmuWiz is running"), "{error}");
+    assert!(error.contains("another EmuWiz is running"), "{error}");
     assert!(error.contains("PID 4000001"), "{error}");
     assert_eq!(
         fs::read(Path::new(&root).join("a.bin")).unwrap(),

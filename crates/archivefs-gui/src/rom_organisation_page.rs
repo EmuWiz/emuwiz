@@ -1933,7 +1933,7 @@ impl RomOrganisationPageState {
     }
 }
 
-/// Why journal work is disabled while an older EmuWiz runs, for display. Read
+/// Why journal work waits while another EmuWiz (older, or still starting) runs, for display. Read
 /// only and refreshed at most every two seconds; the engine re-checks before
 /// any write.
 pub(crate) fn older_writer_notice() -> Option<String> {
@@ -1956,8 +1956,9 @@ pub(crate) fn older_writer_notice() -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "An older EmuWiz is running: {list}. It does not seal its Undo records, so \
-             organising, renaming and Undo stay disabled here until it is closed."
+            "Another EmuWiz is running: {list}. EmuWiz cannot confirm that it seals its Undo \
+             records (an older version, or a window still starting), so organising, renaming and \
+             Undo wait here until it is closed or has finished starting."
         )
     });
     if cacheable && let Ok(mut guard) = CACHE.lock() {

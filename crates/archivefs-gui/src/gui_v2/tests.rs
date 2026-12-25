@@ -14635,3 +14635,36 @@ fn a_save_check_that_runs_long_says_a_drive_may_not_be_answering() {
         "after the time, the page says why it may take long"
     );
 }
+
+/// Window C (2026-12-24): after a complete Undo, the "A rename was
+/// interrupted" notice stayed until dismissed. It goes by itself once History
+/// no longer has that rename as interrupted; another notice is never touched.
+#[test]
+fn the_interrupted_rename_notice_goes_by_itself_after_a_complete_undo() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let found = |id: &str| super::organise::InterruptedRename {
+        transaction_id: id.into(),
+        line: "A rename was interrupted. Undo puts the names back.".into(),
+    };
+    app.interrupted_renames_read(vec![found("1-1000")]);
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|notice| notice.message.contains("A rename was interrupted"))
+    );
+    // History read again with the rename still interrupted: it stays.
+    app.interrupted_renames_read(vec![found("1-1000")]);
+    assert!(app.notice.is_some(), "still interrupted: still told");
+    // Undo finished: History no longer has it.
+    app.interrupted_renames_read(Vec::new());
+    assert!(app.notice.is_none(), "goes by itself");
+    // Any other notice is left alone.
+    app.notice = Some(super::Notice {
+        message: "Something else happened.".into(),
+        done: false,
+        technical: "Transaction 1-1000".into(),
+    });
+    app.interrupted_renames_read(Vec::new());
+    assert!(app.notice.is_some());
+}

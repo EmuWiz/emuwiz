@@ -2951,6 +2951,30 @@ fn played_since_message(
             said.push(reason);
         }
     }
+    // A game left for another reason is named too, never only counted:
+    // the first few by file name with why, then how many more.
+    let other: Vec<String> = failed
+        .iter()
+        .filter(|(_, why)| {
+            !why.starts_with(crate::dat::rename_apply::rollback::PLAYED_SINCE_HOLD)
+                && !why.starts_with("rollback cancelled")
+        })
+        .map(|(path, why)| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            format!("{name}: {}.", why.trim_end_matches('.'))
+        })
+        .collect();
+    for reason in other.iter().take(3) {
+        if !said.contains(reason) {
+            said.push(reason.clone());
+        }
+    }
+    if other.len() > 3 {
+        said.push(format!("And {} more could not go back.", other.len() - 3));
+    }
     format!(
         "{head}{} The rest stays in History.{notice}",
         said.join(" ")
@@ -3011,20 +3035,61 @@ pub fn files_left_renamed_message(transaction: &RenameTransaction) -> String {
             )
         })
         .collect();
-    let mut message = format!("{} file(s) could not be put back.", left.len());
-    for entry in left.iter().take(3) {
-        let why = if std::fs::symlink_metadata(&entry.destination_path).is_err() {
-            "it was moved or deleted"
+    let groups = crate::dat::rename_apply::rollback::undo_groups(transaction);
+    let group_of = |wanted: &crate::dat::rename_apply::model::TransactionEntry| {
+        transaction
+            .entries
+            .iter()
+            .position(|entry| std::ptr::eq(entry, wanted))
+            .and_then(|index| groups.get(index).cloned().flatten())
+    };
+    // What is wrong with the file itself, if anything; `None` when it only
+    // waits (it was not reached, or stays with something of its game).
+    let own_reason = |entry: &crate::dat::rename_apply::model::TransactionEntry| {
+        if std::fs::symlink_metadata(&entry.destination_path).is_err() {
+            Some("it was moved or deleted")
         } else if std::fs::symlink_metadata(&entry.source_path).is_ok() {
-            "something else now has its old name"
+            Some("something else now has its old name")
         } else if matches!(entry.state, EntryState::Applying | EntryState::RollingBack) {
-            "its rename was cut short and EmuWiz cannot tell yet where it is"
+            Some("its rename was cut short and EmuWiz cannot tell yet where it is")
         } else if entry.state == EntryState::Applied && entry.failure_reason.is_none() {
-            "not reached yet"
+            None
         } else {
-            "it has changed since the rename, or could not be checked"
-        };
-        message.push_str(&format!(" {}: {why}.", entry.proposed_basename));
+            Some("it has changed since the rename, or could not be checked")
+        }
+    };
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut waiting: Vec<(String, String)> = Vec::new();
+    for entry in &left {
+        let name = entry.proposed_basename.clone();
+        match own_reason(entry) {
+            Some(why) => named.push((name, why.to_string())),
+            None => {
+                // Held with a file of the same game that needs the user,
+                // named so the text says what to put right; never "not
+                // reached yet" for a game that is only held.
+                let blocker = group_of(entry).and_then(|group| {
+                    left.iter().find(|other| {
+                        !std::ptr::eq(**other, *entry)
+                            && group_of(other).as_deref() == Some(group.as_str())
+                            && own_reason(other).is_some()
+                    })
+                });
+                let why = match blocker {
+                    Some(other) => format!(
+                        "kept where it is so it stays with {}, which goes back once that is put right",
+                        other.proposed_basename
+                    ),
+                    None => "not put back yet; press Undo again".to_string(),
+                };
+                waiting.push((name, why));
+            }
+        }
+    }
+    let mut message = format!("{} file(s) could not be put back.", left.len());
+    // What the user has to put right first, then what only waits for it.
+    for (name, why) in named.iter().chain(&waiting).take(3) {
+        message.push_str(&format!(" {name}: {why}."));
     }
     if left.len() > 3 {
         message.push_str(&format!(" And {} more.", left.len() - 3));

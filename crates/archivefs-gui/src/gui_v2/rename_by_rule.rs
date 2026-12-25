@@ -1260,6 +1260,9 @@ impl App {
     }
 }
 
+/// The end of the notice for an interrupted rename (how it is recognised).
+const INTERRUPTED_NOTICE_TAIL: &str = "Open Rename Games to undo it, or look at it in History.";
+
 impl super::App {
     /// History was read: keep the renames EmuWiz ended in the middle of, and
     /// say so once per start (never while a rename runs here).
@@ -1267,6 +1270,15 @@ impl super::App {
         &mut self,
         found: Vec<super::organise::InterruptedRename>,
     ) {
+        // The notice for a rename that is no longer interrupted (its Undo
+        // finished, here or elsewhere) goes by itself.
+        if let Some(notice) = &self.notice
+            && notice.message.ends_with(INTERRUPTED_NOTICE_TAIL)
+            && let Some(id) = notice.technical.strip_prefix("Transaction ")
+            && !found.iter().any(|rename| rename.transaction_id == id)
+        {
+            self.notice = None;
+        }
         if let Some(first) = found.first()
             && !self.interrupted_rename_told
             && !self.rename_rule.busy()
@@ -1274,10 +1286,7 @@ impl super::App {
         {
             self.interrupted_rename_told = true;
             self.notice = Some(super::Notice {
-                message: format!(
-                    "{} Open Rename Games to undo it, or look at it in History.",
-                    first.line
-                ),
+                message: format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line),
                 done: false,
                 technical: format!("Transaction {}", first.transaction_id),
             });
