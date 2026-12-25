@@ -473,6 +473,18 @@ pub(super) fn sidebar_edge(context: &egui::Context) -> Option<f32> {
     edge.is_finite().then_some(edge)
 }
 
+/// The sidebar row of `entry` as drawn now: under PINNED when it is pinned,
+/// in its own group otherwise. A row that moves between the two keeps the
+/// controller's focus by being focused under this id.
+pub(super) fn drawn_row_id(state: &NavState, entry: &NavEntry) -> egui::Id {
+    let group = if state.is_pinned(entry.id) {
+        NavGroup::Pinned
+    } else {
+        entry.group
+    };
+    row_id(group, entry.id)
+}
+
 fn row_id(group: NavGroup, id: &str) -> egui::Id {
     egui::Id::new(("v2_nav_entry", group.key(), id))
 }
