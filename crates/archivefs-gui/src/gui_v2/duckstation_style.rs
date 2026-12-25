@@ -146,7 +146,7 @@ pub(super) fn show(
         Some(Setup::Ready(Err(reason))) => {
             banner(
                 ui,
-                "PlayStation looks are not available for this game",
+                "Picture styles are not available for this game",
                 reason,
                 StatusTone::Info,
             );
@@ -244,7 +244,8 @@ pub(super) fn show(
     if let Some(Err(error)) = &state.preview {
         ui.label(
             egui::RichText::new(format!(
-                "This game's settings file can't be changed safely: {error}"
+                "This game's settings file can't be changed safely: {}. EmuWiz leaves it exactly as it is.",
+                error.trim_end_matches('.')
             ))
             .color(ui.visuals().warn_fg_color),
         );

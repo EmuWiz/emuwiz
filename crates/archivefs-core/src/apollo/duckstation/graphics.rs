@@ -89,10 +89,10 @@ pub fn disc_serial(path: &Path) -> Result<String, String> {
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"));
     if is_playlist {
-        return Err("This is a set of discs. Each disc has its own settings file in DuckStation, so styles are not offered for sets yet.".into());
+        return Err("This is a set of discs. Each disc has its own settings file in DuckStation, so styles are not offered for sets yet. The set plays with DuckStation's own settings.".into());
     }
     let key = crate::cheat_finder::disc_key::identify(path, "ps1").map_err(|_| {
-        "EmuWiz could not read this disc's own PlayStation serial, so it cannot pick DuckStation's settings file for it.".to_string()
+        "EmuWiz could not read this disc's own PlayStation serial, so it cannot pick DuckStation's settings file for it. The disc plays with DuckStation's own settings.".to_string()
     })?;
     key.canonical
         .strip_prefix("disc:ps1|")
@@ -110,7 +110,7 @@ pub fn game_ini_path(game_settings_dir: &Path, serial: &str) -> Result<PathBuf, 
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-');
     if !plain {
-        return Err("the game's PlayStation serial is not verified".into());
+        return Err("EmuWiz could not verify this disc's PlayStation serial, so it cannot pick DuckStation's settings file for it. The disc plays with DuckStation's own settings.".into());
     }
     Ok(game_settings_dir.join(format!("{serial}.ini")))
 }
