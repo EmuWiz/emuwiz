@@ -9012,7 +9012,7 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                     ui.label(text);
                     if kind == BesideProfile::Separate {
                         ui.label(format!(
-                            "Saves this version keeps in its own folder are not listed in Save Centre and not kept before play yet; Restore puts saves back in the usual {name} folder."
+                            "Saves this version keeps in its own folder are not listed in Save Centre. EmuWiz does not keep copies of {name} saves before play, for this version or the usual one."
                         ));
                     }
                     match offer {

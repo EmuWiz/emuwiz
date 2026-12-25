@@ -544,11 +544,18 @@ pub(super) fn projection_status(
 
 /// Which copy Play uses, when there are several. "Using the AppImage" said
 /// nothing when both are AppImages.
-fn using_text(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -> String {
+///
+/// `separate`: the choice in force is a version EmuWiz installed beside. Its
+/// program is an AppImage like any other, so the binding alone cannot say so.
+fn using_text(
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+    separate: bool,
+) -> String {
     match binding {
         archivefs_core::emulator_lifecycle::ExactBinding::ManagedInstall { .. } => {
             "Using the version EmuWiz installed".to_owned()
         }
+        _ if separate => "Using the version EmuWiz installed".to_owned(),
         _ => "Using your own copy".to_owned(),
     }
 }
@@ -579,9 +586,12 @@ pub(super) fn tiles(
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs,
-                active: chosen
-                    .filter(|i| i.selected && installs > 1)
-                    .map(|i| using_text(&i.exact_binding)),
+                active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
+                    let separate =
+                        archivefs_core::emulator_install_choice::separate_choice(&p.emulator_id)
+                            .is_some_and(|choice| choice.selects(&i.exact_binding));
+                    using_text(&i.exact_binding, separate)
+                }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {
@@ -703,6 +713,21 @@ mod tests {
         assert_eq!(display_name("pcsx2"), "PCSX2");
         assert_eq!(display_name("fs-uae"), "FS-UAE");
         assert_eq!(display_name("flycast"), "Flycast");
+    }
+
+    /// Seen in the window: the chosen second version is an AppImage, and its
+    /// card said "Using your own copy".
+    #[test]
+    fn a_chosen_second_version_is_never_called_your_own_copy() {
+        use archivefs_core::emulator_lifecycle::ExactBinding;
+        let binding = ExactBinding::PortableExecutable {
+            path: "/games/emulators/second.AppImage".into(),
+        };
+        assert_eq!(
+            super::using_text(&binding, true),
+            "Using the version EmuWiz installed"
+        );
+        assert_eq!(super::using_text(&binding, false), "Using your own copy");
     }
 
     #[test]
