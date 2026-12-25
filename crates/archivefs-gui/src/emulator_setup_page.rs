@@ -659,6 +659,45 @@ fn show_path_override_controls(
     action
 }
 
+/// What is wrong with the copy the player saved for this emulator, in the
+/// sentence Play uses ("The copy of DuckStation you chose can't be found…"),
+/// so this card never reads "not checked" while the saved choice is gone.
+/// `None` when nothing is saved, the copy is fine, or the answer is not known
+/// yet (the disk is read on a worker, never here).
+fn saved_choice_problem(candidate: &EmulatorSetupCandidate) -> Option<String> {
+    use crate::emulator_setup::chosen_copy;
+    use crate::emulator_setup::program_facts::Facts;
+    let choice_id = chosen_copy::choice_id_for(candidate.name, candidate.adapter_id)?;
+    let display_name = chosen_copy::display_name_of(candidate.adapter_id)?;
+    archivefs_core::emulator_install_choice::get(choice_id)?;
+    let Facts::Known(facts) = chosen_copy::copies_known(choice_id, candidate.platform_id) else {
+        return None;
+    };
+    problem_sentence(display_name, facts.as_ref())
+}
+
+/// The sentence for one emulator's saved-copy facts; `None` when the copy is fine.
+fn problem_sentence(
+    display_name: &str,
+    facts: &crate::emulator_setup::program_facts::ProgramFacts,
+) -> Option<String> {
+    use crate::emulator_setup::chosen_copy;
+    let crate::emulator_setup::program_facts::ProgramFacts::Copies {
+        chosen,
+        problem: Some(problem),
+        ..
+    } = facts
+    else {
+        return None;
+    };
+    let chosen = chosen.as_ref().map(|path| path.display().to_string());
+    Some(chosen_copy::sentence(
+        display_name,
+        problem,
+        chosen.as_deref(),
+    ))
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     state: &mut EmulatorSetupPageState,
@@ -863,6 +902,9 @@ pub(crate) fn show(
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
+                            if let Some(line) = saved_choice_problem(candidate) {
+                                ui.colored_label(egui::Color32::from_rgb(235, 178, 76), line);
+                            }
                             if (candidate.reason == NOT_LOOKED_FOR || candidate.reason == NOT_FOUND)
                                 && ui
                                     .add_enabled(
@@ -1102,6 +1144,29 @@ fn show_frontends(ui: &mut egui::Ui, state: &mut EmulatorSetupPageState) {
 mod tests {
     use super::*;
     use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
+
+    #[test]
+    fn a_gone_saved_copy_is_said_on_the_setup_card_in_plays_words() {
+        use crate::emulator_setup::program_facts::ProgramFacts;
+        use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+        let gone = ProgramFacts::Copies {
+            chosen: Some("/apps/DuckStation/duck.AppImage".into()),
+            problem: Some(ChosenCopyProblem::Gone),
+            others: vec![],
+        };
+        let said = problem_sentence("DuckStation", &gone).expect("a sentence");
+        assert!(
+            said.contains("DuckStation you chose can't be found"),
+            "{said}"
+        );
+        assert!(said.contains("/apps/DuckStation/duck.AppImage"), "{said}");
+        let fine = ProgramFacts::Copies {
+            chosen: None,
+            problem: None,
+            others: vec![],
+        };
+        assert_eq!(problem_sentence("DuckStation", &fine), None);
+    }
 
     fn finding(name: &str, severity: DoctorSeverity, title: &str) -> Finding {
         Finding {
