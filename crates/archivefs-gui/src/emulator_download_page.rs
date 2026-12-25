@@ -382,7 +382,7 @@ impl EmulatorDownloadPageState {
                 ok: false,
                 profile_folder: None,
                 choice_change: archivefs_core::managed_emulator_install::beside::BesideChoiceChange::Unchanged,
-                sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it when you next open Emulators.".into(),
+                sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it when you next start EmuWiz and open Emulators.".into(),
             }),
             Err(TryRecvError::Disconnected) if self.side_by_side_busy => {
                 TaskResult::SideBySide(Box::new(Err(
@@ -843,8 +843,17 @@ impl EmulatorDownloadPageState {
                 }
             }
             EmulatorDownloadEntryState::NotInstalled => {
+                let beside = self
+                    .beside_listed
+                    .iter()
+                    .any(|copy| copy.emulator_id == spec.id);
                 ui.label(format!(
-                    "Not installed by EmuWiz. Download the official {} AppImage from {}.",
+                    "{} Download the official {} AppImage from {}.",
+                    if beside {
+                        "EmuWiz has installed another version beside yours (see Emulators); no main copy was installed by EmuWiz."
+                    } else {
+                        "Not installed by EmuWiz."
+                    },
                     spec.official_project, spec.project_url
                 ));
             }

@@ -8503,7 +8503,7 @@ fn lifecycle_use_button(
 }
 
 const BESIDE_SHARED_TEXT: &str = "Use my existing settings and saves. Your games continue in either version. EmuWiz makes a backup before the new version starts for the first time. A different version can change settings or saves so that the other one can no longer read them.";
-const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz. Saves made in this version stay in its own folder; Save Centre does not list them or keep copies of them yet.";
+const BESIDE_SEPARATE_TEXT: &str = "Keep this version separate. It starts with its own empty settings and saves, so controllers and BIOS files may need setting up again. Your existing version is not affected. This works only when you start it from EmuWiz.";
 
 fn beside_kind_text(
     profile: archivefs_core::managed_emulator_install::beside::BesideProfile,
@@ -8585,11 +8585,14 @@ fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
     let Some(finished) = app.emulator_download_page.take_beside_finished() else {
         return;
     };
+    context.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("beside-undo-running")));
     let message = finished.sentence.clone();
     // Cancel was pressed in this run: a failure after it is a cancellation.
     // The mark is removed at every end of an install (success too), so a late
     // Cancel never turns a later, real failure into "cancelled".
-    let cancelled = take_cancel_mark(context, finished.undo, finished.ok);
+    // ... and only a failure that says it was cancelled is one.
+    let cancelled = take_cancel_mark(context, finished.undo, finished.ok)
+        && message.to_lowercase().contains("cancel");
     let line = match (finished.undo, finished.ok, cancelled) {
         (false, true, _) => format!("Another version installed: {message}"),
         (false, false, true) => format!("Installing another version was cancelled: {message}"),
@@ -8798,6 +8801,28 @@ fn installation_cards_width(available: f32, visible: f32) -> f32 {
     available.min(visible).max(1.0)
 }
 
+/// The program chosen for an emulator, looked up on disk only when the saved
+/// choices changed (their generation number), not on every frame.
+fn chosen_program_cached(ui: &egui::Ui, emulator_id: &str) -> Option<PathBuf> {
+    let generation = archivefs_core::emulator_install_choice::generation();
+    let key = egui::Id::new(("chosen-program-cache", emulator_id.to_ascii_lowercase()));
+    if let Some((seen, answer)) = ui.data(|d| d.get_temp::<(u64, Option<PathBuf>)>(key))
+        && seen == generation
+    {
+        return answer;
+    }
+    let answer = archivefs_core::emulator_install_choice::chosen_program(emulator_id);
+    ui.data_mut(|d| d.insert_temp(key, (generation, answer.clone())));
+    answer
+}
+
+/// One key for the "this version was not chosen" sentence, whatever case the
+/// caller spells the emulator in (writers used the lower-case id, the reader
+/// the page's: a refused press showed nothing).
+fn beside_choose_error_key(emulator_id: &str) -> egui::Id {
+    egui::Id::new(("beside-choose-error", emulator_id.to_ascii_lowercase()))
+}
+
 const PROGRAM_GONE: &str = "Its program can't be found, so Play can't start it. Choose your own copy above, or undo this installation.";
 
 fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_id: &str) {
@@ -8832,7 +8857,7 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
         if separate {
             lifecycle_open_once(ui, copy);
         }
-        let chosen = archivefs_core::emulator_install_choice::chosen_program(&id);
+        let chosen = chosen_program_cached(ui, &id);
         let has_settings = !separate || copy_has_own_settings(ui, copy);
         match beside_choose_state(chosen.as_deref(), &copy.program, separate, has_settings) {
             _ if copy.program_missing => {
@@ -8880,24 +8905,19 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
             .clicked()
         {
             ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
+            ui.data_mut(|data| data.insert_temp(egui::Id::new("beside-undo-running"), true));
             app.emulator_download_page
                 .begin_undo_beside(&id, &copy.install_id, ui.ctx().clone());
         }
     }
-    if let Some(error) = ui.data(|data| {
-        data.get_temp::<String>(egui::Id::new((
-            "beside-choose-error",
-            emulator_id.to_owned(),
-        )))
-    }) {
+    if let Some(error) =
+        ui.data(|data| data.get_temp::<String>(beside_choose_error_key(emulator_id)))
+    {
         ui.colored_label(ui.visuals().error_fg_color, &error);
         if error == BESIDE_NOT_READ && ui.button("Look again").clicked() {
             app.emulator_download_page.refresh_beside_copies();
             ui.data_mut(|data| {
-                data.remove::<String>(egui::Id::new((
-                    "beside-choose-error",
-                    emulator_id.to_owned(),
-                )));
+                data.remove::<String>(beside_choose_error_key(emulator_id));
             });
             note_installations_changed(ui.ctx());
         }
@@ -8917,7 +8937,10 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                 )),
                 _ => ui.label(format!("Working on {name}…")),
             };
-            if ui.button("Cancel").clicked() {
+            // Cancel stops an installation only; an Undo cannot be cancelled.
+            let undoing =
+                ui.data(|d| d.get_temp::<bool>(egui::Id::new("beside-undo-running"))) == Some(true);
+            if !undoing && ui.button("Cancel").clicked() {
                 ui.data_mut(|data| data.insert_temp(egui::Id::new("beside-cancel-pressed"), true));
                 app.emulator_download_page.cancel_beside();
             }
@@ -8983,6 +9006,11 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                 ] {
                     ui.separator();
                     ui.label(text);
+                    if kind == BesideProfile::Separate {
+                        ui.label(format!(
+                            "Saves this version keeps in its own folder are not listed in Save Centre and not kept before play yet; Restore puts saves back in the usual {name} folder."
+                        ));
+                    }
                     match offer {
                         Ok(()) => {
                             // What the backup before the first start takes and
@@ -9009,6 +9037,7 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
         if let Some(kind) = chosen {
             ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
             ui.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("beside-cancel-pressed")));
+            ui.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("beside-undo-running")));
             app.emulator_download_page
                 .begin_install_beside(&id, kind, ui.ctx().clone());
             open = false;
@@ -9195,6 +9224,18 @@ fn lifecycle_setup_installations(
                 ui.colored_label(
                     egui::Color32::from_rgb(235, 178, 76),
                     notice,
+                );
+            }
+            if ui.data(|d| {
+                d.get_temp::<bool>(egui::Id::new((
+                    "choice-not-saved",
+                    projection.emulator_id.to_ascii_lowercase(),
+                )))
+            }) == Some(true)
+            {
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 178, 76),
+                    archivefs_core::emulator_install_choice::CHOICE_NOT_SAVED_SENTENCE,
                 );
             }
             if projection.installations.is_empty() {
@@ -9567,7 +9608,7 @@ fn choose_beside_copy(
     let Ok(root) = archivefs_core::app_dirs::data_dir() else {
         return;
     };
-    let key = egui::Id::new(("beside-choose-error", emulator_id.to_owned()));
+    let key = beside_choose_error_key(emulator_id);
     match archivefs_core::managed_emulator_install::beside::choose_beside(
         &root,
         copy_emulator_id,
@@ -9665,7 +9706,7 @@ fn choose_installation(
     {
         context.data_mut(|data| {
             data.insert_temp(
-                egui::Id::new(("beside-choose-error", emulator_id.to_owned())),
+                beside_choose_error_key(emulator_id),
                 BESIDE_NOT_READ.to_owned(),
             );
         });
@@ -9718,7 +9759,16 @@ fn choose_binding(
     };
     app.emulator_readiness
         .note_xemu_drive_before_choice(emulator_id);
-    crate::emulator_install_choice::set(emulator_id, Some(choice));
+    let saved = archivefs_core::emulator_install_choice::set_checked(emulator_id, Some(choice));
+    let not_saved_key = egui::Id::new(("choice-not-saved", emulator_id.to_ascii_lowercase()));
+    context.data_mut(|data| match saved {
+        Ok(()) => {
+            data.remove::<bool>(not_saved_key);
+        }
+        Err(_) => {
+            data.insert_temp(not_saved_key, true);
+        }
+    });
     app.emulator_readiness
         .installation_choice_changed(emulator_id);
     // The Undo sentences and the tile depend on what is chosen.
@@ -9883,6 +9933,14 @@ fn cheat_activity_state(
 #[cfg(test)]
 mod lifecycle_selection_tests {
     #[test]
+    fn a_refused_choice_is_stored_and_read_under_one_key_whatever_the_case() {
+        assert_eq!(
+            super::beside_choose_error_key("PPSSPP"),
+            super::beside_choose_error_key("ppsspp")
+        );
+    }
+
+    #[test]
     fn two_installation_cards_never_use_more_than_the_window_shows() {
         assert_eq!(super::installation_cards_width(1400.0, 1000.0), 1000.0);
         assert_eq!(super::installation_cards_width(900.0, 1000.0), 900.0);
@@ -9895,7 +9953,7 @@ mod lifecycle_selection_tests {
     fn a_version_whose_program_is_gone_says_so_and_undo_says_what_is_kept() {
         assert!(super::PROGRAM_GONE.contains("Play can't start it"));
         assert!(super::PROGRAM_GONE.contains("undo this installation"));
-        assert!(super::BESIDE_SEPARATE_TEXT.contains("Save Centre does not list them"));
+        assert!(!super::BESIDE_SEPARATE_TEXT.is_empty());
     }
 
     use super::*;
