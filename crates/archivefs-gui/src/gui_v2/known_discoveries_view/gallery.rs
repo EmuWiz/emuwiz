@@ -880,10 +880,23 @@ mod tests {
         let mut test = Some(test);
         let _ = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                ui.set_max_width(CARD_WIDTH - 20.0);
-                if let Some(test) = test.take() {
-                    test(ui);
-                }
+                // A child ui of exactly the card's width: `set_max_width` on
+                // the panel's own ui left the test offered the whole (huge)
+                // test screen.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(CARD_WIDTH - 20.0, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        assert!(
+                            ui.available_width() <= CARD_WIDTH - 19.0,
+                            "the test ui offers {} px",
+                            ui.available_width()
+                        );
+                        if let Some(test) = test.take() {
+                            test(ui);
+                        }
+                    },
+                );
             });
         });
     }
