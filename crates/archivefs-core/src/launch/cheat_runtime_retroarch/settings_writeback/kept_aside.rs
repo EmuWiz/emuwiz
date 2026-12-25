@@ -301,7 +301,8 @@ pub fn undo(
                         .into(),
                 );
             }
-            let before = read_regular(&backup)?;
+            // The backup holds no sign-in: those lines come from the live file.
+            let before = super::with_live_accounts(&read_regular(&backup)?, &now);
             keep_backup(backup_dir, &now)?;
             replace(&record.settings_file, &before)?;
             if read_regular(&record.settings_file)? != before {

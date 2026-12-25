@@ -134,8 +134,11 @@ pub(crate) fn record(
         .launch_root
         .parent()
         .ok_or("the launch folder has no parent")?;
-    private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
-        .map_err(|e| e.to_string())?;
+    private_new(
+        &w.launch_root.join(AT_LAUNCH_FILE),
+        &super::without_accounts(w.launched.as_bytes()),
+    )
+    .map_err(|e| e.to_string())?;
     let part = part_for(w, program, launched_at);
     update_settings_waiting(approved, &w.launch_root, |slot| *slot = Some(part))
         .map_err(|e| e.to_string())
@@ -237,8 +240,11 @@ pub fn record_style(
     program: Option<&Path>,
     launched_at: Option<LaunchMoment>,
 ) -> Result<(), String> {
-    private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
-        .map_err(|e| e.to_string())?;
+    private_new(
+        &w.launch_root.join(AT_LAUNCH_FILE),
+        &super::without_accounts(w.launched.as_bytes()),
+    )
+    .map_err(|e| e.to_string())?;
     if w.absent_at_launch && !w.template.is_empty() {
         private_new(&w.launch_root.join(TEMPLATE_FILE), w.template.as_bytes())
             .map_err(|e| e.to_string())?;

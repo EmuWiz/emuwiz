@@ -545,21 +545,22 @@ fn settings_without_a_value_are_nothing_to_add() {
     assert!(unchanged_since_launch(&w));
 }
 
-/// A sign-in typed during play is saved like any other setting, and its value
-/// is never said; a newer one in the file stays and is never kept aside.
+/// An account value changed during play is never copied into the person's
+/// file and never kept aside; only its name is said, once, in words.
 #[test]
-fn an_account_setting_is_saved_without_its_value_and_never_kept_aside() {
+fn an_account_setting_changed_in_play_is_named_and_never_copied_or_kept_aside() {
     let c = case();
     played(&c, &[("cheevos_token", "tok-from-play")]);
     let r = write_back(&c.w);
-    assert!(matches!(&r, Writeback::Saved { keys, .. } if keys == &["cheevos_token"]));
-    assert!(
-        fs::read_to_string(&c.w.real)
-            .unwrap()
-            .contains("tok-from-play")
-    );
-    assert!(!r.words().contains("tok-from-play"));
-    // Another session typed a different one meanwhile.
+    let Writeback::Partly { done, left } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(matches!(&**done, Writeback::NothingChanged));
+    assert_eq!(left.not_carried, &["cheevos_token"]);
+    assert_eq!(fs::read_to_string(&c.w.real).unwrap(), REAL);
+    assert!(!r.words().contains("tok-from-play"), "{}", r.words());
+    assert!(r.words().contains("cheevos_token"), "{}", r.words());
+    // Other settings changed in the same play are still saved.
     let c = case();
     played(
         &c,
@@ -571,7 +572,7 @@ fn an_account_setting_is_saved_without_its_value_and_never_kept_aside() {
         panic!("{r:?}");
     };
     assert!(matches!(&**done, Writeback::Saved { keys, .. } if keys == &["fps_show"]));
-    assert_eq!(left.newer_account, &["cheevos_token"]);
+    assert_eq!(left.not_carried, &["cheevos_token"]);
     let now = fs::read_to_string(&c.w.real).unwrap();
     assert!(
         now.contains("tok-newer") && !now.contains("tok-from-play"),
@@ -1163,4 +1164,29 @@ fn with_no_folder_named_the_default_xdg_folder_is_looked_at_too() {
     let paths =
         override_paths_for(&c.w.real, &named, "Core", Path::new("/g/G.zip"), Some(home)).unwrap();
     assert!(paths.iter().all(|p| !p.starts_with(home.join(".config"))));
+}
+
+#[test]
+fn putting_a_backup_back_keeps_the_live_sign_in_and_never_signs_anyone_out() {
+    let before =
+        "audio_volume = \"1.0\"\ncheevos_password = \"old-made-up-1\"\nvideo_vsync = \"true\"\n";
+    let kept = without_accounts(before.as_bytes());
+    assert!(!String::from_utf8_lossy(&kept).contains("old-made-up-1"));
+    // The live file has a newer value and one more account line.
+    let live = "audio_volume = \"0.5\"\ncheevos_password = \"new-made-up-2\"\nnetplay_password = \"made-up-3\"\n";
+    let back = String::from_utf8(with_live_accounts(&kept, live.as_bytes())).unwrap();
+    assert!(back.contains("audio_volume = \"1.0\""), "{back}");
+    assert!(back.contains("video_vsync = \"true\""), "{back}");
+    assert!(
+        back.contains("cheevos_password = \"new-made-up-2\""),
+        "{back}"
+    );
+    assert!(back.contains("netplay_password = \"made-up-3\""), "{back}");
+    assert!(
+        !back.contains("old-made-up-1") && !back.contains("left out"),
+        "{back}"
+    );
+    // A live file with no sign-in leaves none in the restored file.
+    let bare = String::from_utf8(with_live_accounts(&kept, b"audio_volume = \"0.5\"\n")).unwrap();
+    assert!(!bare.contains("cheevos_password"), "{bare}");
 }

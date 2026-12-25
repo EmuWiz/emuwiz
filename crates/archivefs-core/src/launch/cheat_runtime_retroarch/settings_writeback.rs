@@ -227,6 +227,10 @@ pub struct LeftOut {
     /// An account setting whose value in the file is another one than at
     /// launch: that value stayed, the one from play is never kept aside.
     pub newer_account: Vec<String>,
+    /// Account settings (a sign-in, a stream key) that are different in the
+    /// copy after play than in the person's file: never copied into it, only
+    /// named.
+    pub not_carried: Vec<String>,
     /// Settings an override (core, content folder, game, remap) lists whose
     /// value from play is not the override's: not guessed, the main file is
     /// left as it is.
@@ -240,6 +244,7 @@ impl LeftOut {
     pub fn is_empty(&self) -> bool {
         !self.include_held_back
             && self.newer_account.is_empty()
+            && self.not_carried.is_empty()
             && self.overridden.is_empty()
             && !self.override_unreadable
     }
@@ -259,6 +264,13 @@ impl LeftOut {
             said.push(format!(
                 "Your RetroArch settings had a different value for {}, so that value stayed.",
                 self.newer_account.join(", ")
+            ));
+        }
+        if !self.not_carried.is_empty() {
+            said.push(format!(
+                "An account setting changed in RetroArch ({}) was not copied into your settings \
+                 file. If you meant to keep it, sign in again in RetroArch itself.",
+                self.not_carried.join(", ")
             ));
         }
         if !self.overridden.is_empty() {
@@ -452,6 +464,19 @@ fn scan(w: &SettingsWriteback, copy_now: &str, real: &str) -> (Vec<(String, Stri
                 // character) would be written garbled: skipped.
                 && !v.contains('\u{fffd}');
             if !writable {
+                return false;
+            }
+            // An account value is never copied from the launch copy into the
+            // person's file, and the settings as launched do not hold it
+            // either: a difference is only named.
+            if account_like(k) {
+                let differs = match real_keys.iter().find(|(rk, _)| rk == k) {
+                    Some((_, rv)) => !same(w, rv, v),
+                    None => !v.is_empty(),
+                };
+                if differs && !left.not_carried.contains(k) {
+                    left.not_carried.push(k.clone());
+                }
                 return false;
             }
             let changed = before.iter().any(|(bk, bv)| bk == k && !same(w, bv, v))
@@ -1029,6 +1054,54 @@ pub(crate) fn without_accounts(bytes: &[u8]) -> Vec<u8> {
                 );
             }
             None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
+/// A backup put back over the live file: each account line [`without_accounts`]
+/// left out comes back with the value the live file has now, and an account
+/// line only the live file has stays. Nobody is signed out or in by a restore.
+pub(crate) fn with_live_accounts(backup: &[u8], live: &[u8]) -> Vec<u8> {
+    let live_lines: Vec<(String, &[u8])> = live
+        .split_inclusive(|b| *b == b'\n')
+        .filter_map(|line| {
+            let text = String::from_utf8_lossy(line);
+            key_of(&text)
+                .filter(|key| account_like(key))
+                .map(|key| (key.to_string(), line))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(backup.len());
+    let mut used: Vec<String> = Vec::new();
+    for line in backup.split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let left_out = text
+            .strip_prefix("# ")
+            .and_then(|rest| rest.split_once(": left out of this backup by EmuWiz"))
+            .map(|(key, _)| key.to_string());
+        match left_out {
+            Some(key) => {
+                if let Some((_, live_line)) = live_lines.iter().find(|(k, _)| *k == key) {
+                    out.extend_from_slice(live_line);
+                    if !live_line.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    used.push(key);
+                }
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    for (key, line) in &live_lines {
+        let already = out
+            .split(|b| *b == b'\n')
+            .any(|l| key_of(&String::from_utf8_lossy(l)) == Some(key.as_str()));
+        if !used.contains(key) && !already {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(line);
         }
     }
     out
