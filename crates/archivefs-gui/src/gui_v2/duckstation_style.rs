@@ -278,7 +278,7 @@ pub(super) fn show(
                             StatusTone::Info,
                             "Nothing needed changing: DuckStation already has this style.".to_string(),
                         ),
-                        Ok(r) => (
+                        Ok(_) => (
                             StatusTone::Success,
                             format!("{} applied to this game. Press Play to see it.", look.label()),
                         ),
