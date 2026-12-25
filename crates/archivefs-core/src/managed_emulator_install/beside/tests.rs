@@ -38,7 +38,18 @@ impl EmulatorDownloadTransport for Feed {
 
 fn plan_for(emulator: &str, bytes: &[u8]) -> EmulatorDownloadPlan {
     let mut plan = plan(bytes);
+    // The official addresses of THAT emulator (the allowlist is not touched).
+    let spec = emulator_download_spec(emulator).unwrap();
+    let asset = format!(
+        "{}0.99.0-appimage-x64.appimage",
+        spec.asset_prefix.unwrap_or("")
+    );
     plan.emulator_id = emulator.into();
+    plan.display_name = spec.display_name.into();
+    plan.official_project = spec.official_project.into();
+    plan.project_url = spec.project_url.into();
+    plan.asset_url = format!("{}/releases/download/0.99.0/{asset}", spec.project_url);
+    plan.asset_name = asset;
     plan
 }
 
@@ -561,7 +572,7 @@ fn choosing_a_copy_keeps_the_earlier_choice_and_undo_goes_back_to_it() {
     let journal = registered_beside(&root).pop().unwrap();
     assert_eq!(
         undo_preview(&journal, &root),
-        "Play keeps using what it uses now."
+        format!("Play keeps using what it uses now. {SHARED_UNDO_NOTE}")
     );
     choose_beside(&root, "mgba", &id).unwrap();
     assert_eq!(
@@ -698,10 +709,10 @@ fn a_separate_copy_starts_in_its_own_folder_only_and_never_falls_back() {
     use std::os::unix::fs::PermissionsExt;
     let (_d, root) = data_root();
     let bytes = program();
-    let shared = install(&root, &bytes).unwrap();
+    let (other, _) = existing_copy(&root);
     // Any other program: nothing is added to its environment.
     assert!(
-        separate_start_environment_in(&root, &shared.executable_path)
+        separate_start_environment_in(&root, &other)
             .unwrap()
             .is_empty()
     );
@@ -1074,7 +1085,7 @@ fn shared_is_offered_only_when_the_version_play_uses_keeps_the_ordinary_folder()
     .unwrap_err();
     assert!(why.contains("Flatpak") && why.contains("separate settings and saves"));
     // Portable beside the program: refused.
-    fs::create_dir(home.join("bin/.config")).unwrap();
+    fs::create_dir(home.join("bin/ppsspp.config")).unwrap();
     assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_err());
     // Nothing chosen and a Flatpak of it installed: unclear, refused.
     let other = tempfile::tempdir().unwrap();
@@ -1228,4 +1239,15 @@ fn a_portable_cemu_is_refused_for_shared_and_a_marker_beside_a_separate_copy_sto
     }));
     fs::create_dir(folder.join("portable")).unwrap();
     assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+}
+
+#[test]
+fn shared_is_offered_for_no_emulator_while_it_is_not_ready() {
+    assert!(!SHARED_READY);
+    for spec in crate::emulator_download::EMULATOR_DOWNLOAD_CATALOGUE {
+        let why = beside_offer(spec.id, BesideProfile::Shared).expect_err(spec.id);
+        assert!(!why.is_empty(), "{}", spec.id);
+    }
+    let why = beside_offer("ppsspp", BesideProfile::Shared).unwrap_err();
+    assert!(why.contains("is not available yet"), "{why}");
 }
