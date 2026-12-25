@@ -234,12 +234,12 @@ pub(super) struct Context {
 impl Context {
     fn emuwiz_copy(&self, path: &Path) -> Option<Played> {
         let parent = path.parent()?;
-        // A game may be in a folder of its archive, so any level of a mount.
+        // A game may be in a folder of its archive or of its copy, so any level.
         let real_temp = self.temp_dir.canonicalize().ok();
         if parent.ancestors().any(|folder| {
             let name = folder.file_name().and_then(|name| name.to_str());
             let ours = name.is_some_and(|name| {
-                (folder == parent && name.starts_with(ZIP_STAGE_PREFIX))
+                name.starts_with(ZIP_STAGE_PREFIX)
                     || name.starts_with(archivefs_core::archive_mount_stage::MOUNT_PREFIX)
             });
             ours && folder
