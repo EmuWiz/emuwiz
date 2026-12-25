@@ -251,6 +251,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         bezel: super::bezel::BezelPanelState::default(),
         picture_style: super::picture_style::PictureStyleState::default(),
         ps2_style: super::ps2_style::Ps2StyleState::default(),
+        duckstation_style: super::duckstation_style::DuckStationStyleState::default(),
         enhancements: super::enhancements_panel::EnhancementsState::default(),
         pcsx2_controller: super::controller_panel::ControllerState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
