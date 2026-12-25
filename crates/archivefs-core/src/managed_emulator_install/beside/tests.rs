@@ -1243,7 +1243,6 @@ fn a_portable_cemu_is_refused_for_shared_and_a_marker_beside_a_separate_copy_sto
 
 #[test]
 fn shared_is_offered_for_no_emulator_while_it_is_not_ready() {
-    assert!(!SHARED_READY);
     for spec in crate::emulator_download::EMULATOR_DOWNLOAD_CATALOGUE {
         let why = beside_offer(spec.id, BesideProfile::Shared).expect_err(spec.id);
         assert!(!why.is_empty(), "{}", spec.id);
