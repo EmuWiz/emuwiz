@@ -5835,3 +5835,38 @@ mod identity_reason_wording_tests {
         }
     }
 }
+
+/// The held-choice card answers `ProgramNamedTwice` with MAME's two buttons
+/// and changes MAME's program. That is right only while MAME is the one
+/// emulator that raises the warning: another emulator that starts to raise it
+/// must carry its own name here first, so this fails until it does.
+#[cfg(test)]
+mod program_named_twice_is_mames {
+    #[test]
+    fn only_the_mame_arcade_refinement_raises_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut raisers = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains(concat!("LaunchWarningKind::ProgramNamed", "Twice,"))
+                {
+                    raisers.push(path.strip_prefix(&root).unwrap().to_path_buf());
+                }
+            }
+        }
+        assert_eq!(
+            raisers,
+            [std::path::PathBuf::from(
+                "emulator_setup/readiness_input.rs"
+            )],
+            "a new raiser of ProgramNamedTwice must carry its emulator to the card"
+        );
+    }
+}

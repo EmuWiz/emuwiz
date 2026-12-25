@@ -3204,6 +3204,73 @@ mod tests {
         }));
     }
 
+    /// A game whose saved choice is a registered emulator whose program is
+    /// gone is held: nothing else (a ready RetroArch core) becomes the
+    /// automatic route, and every route carries the "choice unavailable" words.
+    #[test]
+    fn a_saved_registered_emulator_whose_program_is_gone_holds_the_game() {
+        use crate::custom_emulator::{CustomEmulator, Program, profile_inputs_for};
+        use crate::launch::launch_choice::{
+            LaunchChoiceInputs, LaunchChoiceOutcome, LaunchPreference, apply,
+        };
+        let mine = CustomEmulator {
+            id: "my-build".into(),
+            name: "My Build".into(),
+            copy_of: None,
+            program: Program::Executable {
+                path: "/apps/my-build".into(),
+            },
+            systems: vec!["Atari 8-bit".into()],
+            extensions: vec!["atr".into()],
+            arguments: vec!["{game}".into()],
+            settings_folder: None,
+            same_folders: false,
+        };
+        let input = profile_inputs_for(&[mine], "Atari 8-bit", "atr", |_| false);
+        let mut plan = native_plan(
+            &resolved("Atari 8-bit", "atrsha"),
+            &atr_content(),
+            &input,
+            &retroarch_with_atari800_core(false),
+        );
+        assert!(plan.candidates.len() >= 2, "a ready core is there");
+        let wanted = crate::launch::launch_choice::launch_option_id(
+            &plan
+                .candidates
+                .iter()
+                .find(|c| {
+                    matches!(
+                        &c.target,
+                        LaunchTarget::Standalone {
+                            adapter_id: "custom",
+                            ..
+                        }
+                    )
+                })
+                .unwrap()
+                .target,
+        );
+        let saved = [LaunchPreference::game("Atari 8-bit", "atrsha", &wanted)];
+        let outcome = apply(
+            &mut plan,
+            LaunchChoiceInputs {
+                once: None,
+                preferences: Ok(&saved),
+            },
+        );
+        assert!(matches!(
+            outcome,
+            LaunchChoiceOutcome::PreferredUnavailable { .. }
+        ));
+        assert_eq!(automatic(&plan), 0, "nothing takes its place");
+        assert!(plan.candidates.iter().all(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
+        }));
+    }
+
     #[test]
     fn native_atari800_is_not_a_candidate_for_other_atari_8bit_formats() {
         for name in [
