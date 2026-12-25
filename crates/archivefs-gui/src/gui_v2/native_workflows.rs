@@ -8444,6 +8444,48 @@ fn beside_kind_text(
     }
 }
 
+/// What the engine did at start with an installation that was interrupted
+/// (finished or removed) is said at the top of the page until it is closed,
+/// and recorded in History once. It is only a message from the start of this
+/// run: nothing was pressed on a card yet.
+fn lifecycle_beside_recovery_notice(ui: &mut egui::Ui, app: &mut ArchiveFsApp) {
+    use crate::activity_history::{ActivityAction, ActivityOutcome, HistoryEntry};
+    let last: Option<String> = ui.data(|data| data.get_temp(egui::Id::new("beside-last-emulator")));
+    let closed_key = egui::Id::new("beside-recovery-closed");
+    let recorded_key = egui::Id::new("beside-recovery-recorded");
+    let view = app.emulator_download_page.beside_view();
+    let Some(message) = view.message.filter(|_| last.is_none() && !view.busy) else {
+        return;
+    };
+    if !ui
+        .data(|data| data.get_temp::<bool>(recorded_key))
+        .unwrap_or(false)
+    {
+        ui.data_mut(|data| data.insert_temp(recorded_key, true));
+        app.history.record(HistoryEntry::new(
+            ActivityAction::Setup,
+            None,
+            ActivityOutcome::Completed,
+            format!("Checked an earlier installation of another version at start: {message}"),
+        ));
+    }
+    if ui
+        .data(|data| data.get_temp::<bool>(closed_key))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("An installation was interrupted earlier.");
+            ui.label(&message);
+            if ui.button("Close").clicked() {
+                ui.data_mut(|data| data.insert_temp(closed_key, true));
+            }
+        });
+    });
+}
+
 /// An install beside or its Undo finished: History records it, the card says
 /// it (the page state keeps the sentence), and the installations are read again.
 fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
@@ -8464,23 +8506,32 @@ fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
             }
         }
     }
+    // Cancel was pressed in this run: a failure after it is a cancellation.
+    let cancelled = !finished.ok
+        && !finished.undo
+        && context
+            .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("beside-cancel-pressed")))
+            .is_some();
+    let line = match (finished.undo, finished.ok, cancelled) {
+        (false, true, _) => format!("Another version installed: {message}"),
+        (false, false, true) => {
+            "Installing another version was cancelled. Nothing was changed.".to_owned()
+        }
+        (false, false, false) => format!("Another version not installed: {message}"),
+        (true, true, _) => format!("Another version removed with Undo: {message}"),
+        (true, false, _) => format!("Undo of another version did not happen: {message}"),
+    };
     app.history.record(HistoryEntry::new(
         ActivityAction::Setup,
         None,
         if finished.ok {
             ActivityOutcome::Completed
+        } else if cancelled {
+            ActivityOutcome::Cancelled
         } else {
             ActivityOutcome::Failed
         },
-        format!(
-            "{}: {}",
-            if finished.undo {
-                "Undo of another version"
-            } else {
-                "Another version installed"
-            },
-            message
-        ),
+        line,
     ));
     app.emulator_readiness
         .installation_choice_changed(&finished.emulator_id);
@@ -8552,6 +8603,7 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                 _ => ui.label(format!("Working on {name}…")),
             };
             if ui.button("Cancel").clicked() {
+                ui.data_mut(|data| data.insert_temp(egui::Id::new("beside-cancel-pressed"), true));
                 app.emulator_download_page.cancel_beside();
             }
         });
@@ -8678,6 +8730,7 @@ fn lifecycle_setup_installations(
             Some(crate::EmulatorSetupFocus::Emulator(emulator.to_owned()));
     }
     lifecycle_beside_finished(app, ui.ctx());
+    lifecycle_beside_recovery_notice(ui, app);
     // Installed emulators first, then the ones not found here.
     let mut view_order: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> =
         view.iter().collect();
@@ -9181,6 +9234,9 @@ fn choose_installation(
         ) {
             Ok(()) => {
                 context.data_mut(|data| data.remove::<String>(key));
+                // The earlier choice is now in the record on disk: read the
+                // list again so the Undo sentence is not out of date.
+                app.emulator_download_page.refresh_beside_copies();
                 app.emulator_readiness
                     .installation_choice_changed(emulator_id);
                 note_installations_changed(&context);
