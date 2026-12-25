@@ -2777,84 +2777,110 @@ pub fn undo_pack_update(
     journal_path: &Path,
     now_unix_seconds: u64,
 ) -> Result<PackUpdateUndo, ArchiveFsError> {
+    undo_pack_update_between(registry_path, journal_path, now_unix_seconds, &mut || ())
+}
+
+/// How often Undo reads the list again when another save (the catalogue
+/// check of the pack just taken into use, on its own thread) changed it
+/// between Undo's read and its save. The last refusal is reported and
+/// nothing is changed.
+const UNDO_TRIES: u32 = 3;
+
+/// [`undo_pack_update`]; `between` runs after each read of the list and
+/// before its save, so tests can change the list there as another save would.
+fn undo_pack_update_between(
+    registry_path: &Path,
+    journal_path: &Path,
+    now_unix_seconds: u64,
+    between: &mut dyn FnMut(),
+) -> Result<PackUpdateUndo, ArchiveFsError> {
     let journal = read_journal(journal_path)?;
     let (before, _) =
         crate::dat::sources::load_dat_sources_config_with_revision(&journal.registry_copy)?;
     let before = before.sources.unwrap_or_default();
-    let (mut now_config, revision) =
-        crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
-    let mut outcome = PackUpdateUndo::default();
-    let before_undo = PathBuf::from(format!(
-        "{}.before-pack-update-undo-{now_unix_seconds}",
-        registry_path.display()
-    ));
-    keep_copy(registry_path, &before_undo)?;
-    let now = now_config.sources.take().unwrap_or_default();
-    let newer = newer_entries(&now, &journal.new_pack_id);
-    let mut list = Vec::with_capacity(now.len());
-    for entry in &now {
-        let of_new_pack = entry
-            .ownership
-            .imported_tosec_release_pack()
-            .is_some_and(|(pack, _)| pack == journal.new_pack_id);
-        if !of_new_pack {
-            list.push(entry.clone());
-            continue;
+    let mut tries = UNDO_TRIES;
+    let mut outcome = loop {
+        let (mut now_config, revision) =
+            crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
+        let mut outcome = PackUpdateUndo::default();
+        let before_undo = PathBuf::from(format!(
+            "{}.before-pack-update-undo-{now_unix_seconds}",
+            registry_path.display()
+        ));
+        keep_copy(registry_path, &before_undo)?;
+        let now = now_config.sources.take().unwrap_or_default();
+        let newer = newer_entries(&now, &journal.new_pack_id);
+        let mut list = Vec::with_capacity(now.len());
+        for entry in &now {
+            let of_new_pack = entry
+                .ownership
+                .imported_tosec_release_pack()
+                .is_some_and(|(pack, _)| pack == journal.new_pack_id);
+            if !of_new_pack {
+                list.push(entry.clone());
+                continue;
+            }
+            // The new pack had it in the list already: only its file goes back.
+            match before.iter().find(|old| old.id == entry.id) {
+                Some(old) if journal.copied_first => list.push(if old.path == entry.path {
+                    entry.clone()
+                } else {
+                    with_choices_of_today(old, entry)
+                }),
+                _ => outcome.removed_entries += 1,
+            }
         }
-        // The new pack had it in the list already: only its file goes back.
-        match before.iter().find(|old| old.id == entry.id) {
-            Some(old) if journal.copied_first => list.push(if old.path == entry.path {
-                entry.clone()
-            } else {
-                with_choices_of_today(old, entry)
-            }),
-            _ => outcome.removed_entries += 1,
-        }
-    }
-    for old in &before {
-        let Some((pack, path)) = old.ownership.imported_tosec_release_pack() else {
-            continue;
-        };
-        if !(journal.copied_first || pack != journal.new_pack_id)
-            || list.iter().any(|existing| existing.id == old.id)
-        {
-            continue;
-        }
-        let in_its_place = match &journal.taken {
-            None => newer.newer_version_of(&old.display_name, path),
-            Some(taken) => match taken.get(&old.id) {
-                // The update left it: the person removed it since.
-                None => continue,
-                Some(None) => None,
-                Some(Some(new)) => match now.iter().find(|entry| entry.id == *new) {
+        for old in &before {
+            let Some((pack, path)) = old.ownership.imported_tosec_release_pack() else {
+                continue;
+            };
+            if !(journal.copied_first || pack != journal.new_pack_id)
+                || list.iter().any(|existing| existing.id == old.id)
+            {
+                continue;
+            }
+            let in_its_place = match &journal.taken {
+                None => newer.newer_version_of(&old.display_name, path),
+                Some(taken) => match taken.get(&old.id) {
+                    // The update left it: the person removed it since.
                     None => continue,
-                    found => found,
+                    Some(None) => None,
+                    Some(Some(new)) => match now.iter().find(|entry| entry.id == *new) {
+                        None => continue,
+                        found => found,
+                    },
                 },
-            },
-        };
-        list.push(match in_its_place {
-            Some(today) => with_choices_of_today(old, today),
-            None => old.clone(),
-        });
-        outcome.restored_entries += 1;
-    }
-    // What was there before stands where it stood; what came since, after it.
-    let places: BTreeMap<&str, usize> = before
-        .iter()
-        .enumerate()
-        .map(|(place, entry)| (entry.id.as_str(), place))
-        .collect();
-    list.sort_by_key(|entry| places.get(entry.id.as_str()).copied().unwrap_or(usize::MAX));
-    now_config.sources = Some(list);
-    crate::dat::sources::save_dat_sources_config_if_unchanged(
-        registry_path,
-        &revision,
-        &now_config,
-    )
-    .map_err(|error| match error {
-        crate::dat::sources::DatSourcesSaveError::Failed(error) => error,
-        other => ArchiveFsError::Config(other.to_string()),
-    })?;
+            };
+            list.push(match in_its_place {
+                Some(today) => with_choices_of_today(old, today),
+                None => old.clone(),
+            });
+            outcome.restored_entries += 1;
+        }
+        // What was there before stands where it stood; what came since, after it.
+        let places: BTreeMap<&str, usize> = before
+            .iter()
+            .enumerate()
+            .map(|(place, entry)| (entry.id.as_str(), place))
+            .collect();
+        list.sort_by_key(|entry| places.get(entry.id.as_str()).copied().unwrap_or(usize::MAX));
+        now_config.sources = Some(list);
+        between();
+        match crate::dat::sources::save_dat_sources_config_if_unchanged(
+            registry_path,
+            &revision,
+            &now_config,
+        ) {
+            Ok(_) => break outcome,
+            // Saved meanwhile by someone else: read it again and redo the undo
+            // on what is there now.
+            Err(crate::dat::sources::DatSourcesSaveError::ChangedElsewhere) if tries > 1 => {
+                tries -= 1;
+            }
+            Err(crate::dat::sources::DatSourcesSaveError::Failed(error)) => return Err(error),
+            Err(other) => return Err(ArchiveFsError::Config(other.to_string())),
+        }
+    };
     outcome.restored_packs = journal.older_packs.clone();
     let used = PathBuf::from(format!("{}.undone", journal_path.display()));
     std::fs::rename(journal_path, used)
