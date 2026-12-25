@@ -911,6 +911,10 @@ pub(super) struct Library {
     /// Saved multi-disc sets that still rest on current evidence, as the
     /// launch side checks them. Empty until a library is loaded.
     pub saved_media_sets: std::sync::Arc<Vec<archivefs_core::media_set::MediaSet>>,
+    /// "3 discs" or "3 discs · disc 2 of 3 isn't here" for each file of a
+    /// saved or confirmed set whose disc count is certain. Built with the
+    /// sets, never from file names.
+    pub disc_lines: std::sync::Arc<HashMap<std::path::PathBuf, String>>,
     /// The verified files of each CUE disc those sets name, for Play.
     pub saved_disc_files: std::sync::Arc<crate::multidisc_launch_view::DiscFiles>,
     /// Why the player's confirmed disc orders could not be read, if so.

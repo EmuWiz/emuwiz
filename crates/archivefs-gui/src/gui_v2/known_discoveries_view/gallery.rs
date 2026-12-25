@@ -277,6 +277,92 @@ fn readable_title(entry: &KnownDiscovery) -> String {
     }
 }
 
+/// "Game · System" for a card, leaving out the part the list does not give
+/// (a library entry may have no game name or no system yet).
+fn game_and_system(game: &str, system: &str) -> String {
+    let game = game.trim();
+    let system = system.trim();
+    match (game.is_empty(), system.is_empty()) {
+        (false, false) => format!("{game} · {system}"),
+        (false, true) => format!("{game} · system not named"),
+        (true, false) => system.to_owned(),
+        (true, true) => "Game and system not named".to_owned(),
+    }
+}
+
+/// How the system is named in the room filter: an entry with no system is
+/// not a blank line.
+fn system_choice(system: &str) -> &str {
+    if system.trim().is_empty() {
+        "System not named"
+    } else {
+        system
+    }
+}
+
+/// A card's text: wrapped, at most `rows` rows, ended with an ellipsis, the
+/// whole text on hover. A name with no spaces at all (a long file name with
+/// underscores) is broken at the card's edge instead of running out of it;
+/// ordinary words are never broken.
+fn capped_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    colour: egui::Color32,
+    rows: usize,
+) -> egui::Response {
+    let font = egui::FontId::proportional(size);
+    let width = ui.available_width().max(1.0);
+    let longest = text
+        .split_whitespace()
+        .map(|word| crate::gui_v2::title_fit::text_width(ui, word, &font))
+        .fold(0.0_f32, f32::max);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color: colour,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: rows.max(1),
+        break_anywhere: longest > width,
+        overflow_character: Some('…'),
+    };
+    ui.add(
+        egui::Label::new(job)
+            .wrap()
+            .show_tooltip_when_elided(false)
+            .sense(egui::Sense::hover()),
+    )
+    .on_hover_text(text)
+}
+
+/// The title on a picture-less panel: at most four rows, so a long name stays
+/// clear of "No picture yet" beneath it.
+fn caption_job(caption: &str, frame_width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(
+        caption.to_owned(),
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(kit::BODY),
+            color: egui::Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: (frame_width - 24.0).max(40.0),
+        max_rows: 4,
+        break_anywhere: caption
+            .split_whitespace()
+            .any(|word| word.chars().count() > 22),
+        overflow_character: Some('…'),
+    };
+    job.halign = egui::Align::Center;
+    job
+}
+
 /// What stands in for a missing picture: a panel tinted from the title, so
 /// every exhibit still has its own look, with the title on it.
 fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
@@ -286,12 +372,7 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
     let tint = egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.45, 0.30, 1.0);
     ui.painter()
         .rect_filled(frame, 8, egui::Color32::from(tint));
-    let title = ui.painter().layout(
-        caption.to_owned(),
-        egui::FontId::proportional(kit::BODY),
-        egui::Color32::WHITE,
-        (frame.width() - 24.0).max(40.0),
-    );
+    let title = ui.painter().layout_job(caption_job(caption, frame.width()));
     let at = frame.center() - title.size() / 2.0 - egui::vec2(0.0, 8.0);
     ui.painter().galley(at, title, egui::Color32::WHITE);
     ui.painter().text(
@@ -448,11 +529,20 @@ impl KnownView {
             }
         });
         egui::ComboBox::from_id_salt("museum_room_system")
-            .selected_text(self.gallery.system.as_deref().unwrap_or("All systems"))
+            .selected_text(
+                self.gallery
+                    .system
+                    .as_deref()
+                    .map_or("All systems", system_choice),
+            )
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.gallery.system, None, "All systems");
                 for name in &systems {
-                    ui.selectable_value(&mut self.gallery.system, Some((*name).to_string()), *name);
+                    ui.selectable_value(
+                        &mut self.gallery.system,
+                        Some((*name).to_string()),
+                        system_choice(name),
+                    );
                 }
             });
         ui.horizontal_wrapped(|ui| {
@@ -612,18 +702,19 @@ impl KnownView {
                 },
             );
         }
-        ui.label(
-            egui::RichText::new(readable_title(entry))
-                .size(kit::BODY)
-                .strong()
-                .color(blue::PRIMARY_TEXT),
+        capped_label(ui, &readable_title(entry), kit::BODY, blue::PRIMARY_TEXT, 3);
+        capped_label(
+            ui,
+            &game_and_system(&readable_game(&entry.game), &entry.system),
+            kit::SMALL,
+            blue::SECONDARY_TEXT,
+            2,
         );
-        ui.label(
-            egui::RichText::new(format!("{} · {}", readable_game(&entry.game), entry.system))
-                .size(kit::SMALL)
-                .color(blue::SECONDARY_TEXT),
-        );
-        ui.label(egui::RichText::new(blurb(entry)).size(kit::SMALL));
+        let story = blurb(entry);
+        let text_colour = ui.visuals().text_color();
+        if !story.is_empty() {
+            capped_label(ui, &story, kit::SMALL, text_colour, 4);
+        }
         let offer = copies
             .filter(|_| can_explore(entry))
             .map(|copies| copies.offer(entry));
@@ -756,6 +847,73 @@ mod tests {
 
     use super::*;
     use archivefs_core::patch_manager::parse_known_discoveries;
+
+    #[test]
+    fn an_entry_with_no_game_or_no_system_reads_plainly() {
+        assert_eq!(game_and_system("Atomix", "Atari ST"), "Atomix · Atari ST");
+        assert_eq!(game_and_system("Atomix", " "), "Atomix · system not named");
+        assert_eq!(game_and_system("", "Atari ST"), "Atari ST");
+        assert_eq!(game_and_system("", ""), "Game and system not named");
+        assert_eq!(system_choice(""), "System not named");
+        assert_eq!(system_choice("Atari ST"), "Atari ST");
+    }
+
+    fn in_card_width(test: impl FnOnce(&mut egui::Ui)) {
+        let context = egui::Context::default();
+        let mut test = Some(test);
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                ui.set_max_width(CARD_WIDTH - 20.0);
+                if let Some(test) = test.take() {
+                    test(ui);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_long_name_without_spaces_stays_inside_the_card() {
+        in_card_width(|ui| {
+            let name = "1_The_Extremely_Long_Unbroken_File_Name_Of_A_Game_Nobody_Retitled_(1991)(Some_Publisher)(Europe)_disk_1_of_3";
+            let shown = capped_label(ui, name, kit::BODY, blue::PRIMARY_TEXT, 3);
+            assert!(
+                shown.rect.width() <= CARD_WIDTH - 20.0 + 1.0,
+                "{:?}",
+                shown.rect
+            );
+            // Three rows at most, whatever the length.
+            assert!(
+                shown.rect.height() <= 3.0 * (kit::BODY * 1.6),
+                "{:?}",
+                shown.rect
+            );
+        });
+    }
+
+    #[test]
+    fn ordinary_words_are_not_broken_in_the_middle() {
+        in_card_width(|ui| {
+            let plain = capped_label(ui, "Level select", kit::BODY, blue::PRIMARY_TEXT, 3);
+            let one_row = plain.rect.height();
+            assert!(one_row <= kit::BODY * 1.6, "{one_row}");
+        });
+    }
+
+    #[test]
+    fn a_long_name_on_a_missing_picture_keeps_four_rows_at_most() {
+        let context = egui::Context::default();
+        let mut rows = 0;
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let galley = ui.painter().layout_job(caption_job(
+                    "A very long exhibit title that goes on and on about a game with a very long name indeed",
+                    250.0,
+                ));
+                rows = galley.rows.len();
+            });
+        });
+        assert!((1..=4).contains(&rows), "{rows}");
+    }
 
     const LIST: &str = r#"{"version":2,"entries":[
       {"id":"m","system":"Sega - Mega Drive - Genesis","game":"B","tier":"lead","kind":"note","title":"Open","section":"Unsolved Mysteries","launch":{"core":"x"}},

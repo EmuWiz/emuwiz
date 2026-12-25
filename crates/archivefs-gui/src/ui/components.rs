@@ -1985,3 +1985,55 @@ pub(crate) enum ArrowDirection {
     Up,
     Down,
 }
+
+#[cfg(test)]
+mod modal_position_tests {
+    /// Every question ("...?") or "Confirm ..." window with a fixed title
+    /// opens in the middle of the window, through `centered_window` or an
+    /// explicit anchor. An unanchored one opens in the top left corner.
+    #[test]
+    fn question_windows_are_never_left_at_the_default_position() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("source folder").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let mut loose = Vec::new();
+        for file in files {
+            let name = file.to_string_lossy().to_string();
+            if name.contains("tests") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("source file");
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let Some(rest) = line.trim().strip_prefix("egui::Window::new(\"") else {
+                    continue;
+                };
+                let title = rest.split('"').next().unwrap_or_default();
+                if !(title.ends_with('?') || title.starts_with("Confirm")) {
+                    continue;
+                }
+                let chunk: String = lines[i..(i + 12).min(lines.len())].join("\n");
+                let before_show = chunk.split(".show(").next().unwrap_or_default();
+                if !before_show.contains("anchor(") {
+                    loose.push(format!("{name}:{} {title}", i + 1));
+                }
+            }
+        }
+        assert!(
+            loose.is_empty(),
+            "use ui::components::centered_window for: {loose:?}"
+        );
+    }
+}

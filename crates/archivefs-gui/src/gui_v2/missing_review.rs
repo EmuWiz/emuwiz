@@ -542,7 +542,7 @@ impl App {
         });
         if self.missing.confirm {
             let confirmed = plan.counts.confirmed_missing;
-            egui::Window::new("Forget missing games?")
+            crate::ui::components::centered_window("Forget missing games?")
                 .collapsible(false)
                 .resizable(true)
                 .default_width(420.0)
