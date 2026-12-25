@@ -31,6 +31,7 @@ mod collection_reconcile;
 mod collections;
 mod confirmed_folders_page;
 mod copy_button;
+mod custom_emulators;
 mod dat_auto_update;
 #[cfg(test)]
 mod dat_exact_tests;
@@ -47,7 +48,6 @@ mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
 mod emulator_bulk_setup;
-mod custom_emulators;
 mod emulator_centre;
 mod emulator_coverage_panel;
 mod environment;
