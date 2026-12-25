@@ -1467,10 +1467,15 @@ impl App {
             let mut upgrade = false;
             let ready = self.library_upgrade_ready();
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(if notice.done {
-                    "Done"
-                } else {
-                    "Needs attention"
+                // The button is in the first line: a long technical text below
+                // can make this box scroll, and it must never scroll away.
+                ui.horizontal(|ui| {
+                    ui.strong(if notice.done {
+                        "Done"
+                    } else {
+                        "Needs attention"
+                    });
+                    dismiss = ui.button("Dismiss message").clicked();
                 });
                 ui.label(&notice.message);
                 // The notice's own words come first; a raw refusal behind it
@@ -1484,7 +1489,6 @@ impl App {
                     upgrade = true;
                 }
                 super::error_summary::details(ui, "notice_technical", &notice.technical);
-                dismiss = ui.button("Dismiss message").clicked();
             });
             if upgrade {
                 self.notice = None;
@@ -5549,4 +5553,16 @@ fn setup_game(
         title: found.title.clone(),
         platform: found.platform.clone(),
     })
+}
+
+#[cfg(test)]
+mod notice_dismiss_tests {
+    #[test]
+    fn the_notice_puts_its_dismiss_button_before_the_long_technical_text() {
+        let source = include_str!("pages.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let button = code.find("\"Dismiss message\"").unwrap();
+        let details = code.find("\"notice_technical\"").unwrap();
+        assert!(button < details);
+    }
 }
