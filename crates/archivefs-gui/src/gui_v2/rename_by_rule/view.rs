@@ -603,12 +603,17 @@ fn rename_blocked_reason(ready: usize, busy: bool) -> Option<&'static str> {
         Some("EmuWiz is still working. Rename is available again when it finishes.")
     } else if ready == 0 {
         Some(
-            "Nothing is ready yet. Press Check names: every game with one exact verified name is \
+            "Nothing is ready yet. Check the games first: every game with one exact verified name is \
              ticked for you, and a game that cannot be renamed says why in its row.",
         )
     } else {
         None
     }
+}
+
+#[cfg(test)]
+pub(super) fn rename_blocked_reason_for_tests() -> &'static str {
+    rename_blocked_reason(0, false).unwrap_or_default()
 }
 
 /// A real before and after for each way of choosing names.
@@ -762,6 +767,12 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 .size(page_kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
         );
+    }
+    // The way out of a dead end sits right under the line that names it.
+    if matches!(state.kind, super::RuleKind::Catalogue)
+        && super::check_games::show_no_catalogue(ui, state)
+    {
+        actions.open_catalogues = true;
     }
 }
 
@@ -1415,7 +1426,11 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
             .then(|| systems.into_iter().next())
             .flatten();
         let platform = platform.map(display_name_for);
-        let line = super::check_games::wizzy_line(unchecked.len(), platform);
+        let line = if super::check_games::needs_a_catalogue(state) {
+            super::check_games::no_catalogue_wizzy_line(unchecked.len())
+        } else {
+            super::check_games::wizzy_line(unchecked.len(), platform)
+        };
         if ready > 0 {
             format!("I have new names for {}. {line}", games_word(ready))
         } else {
@@ -1424,14 +1439,10 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
     };
     neon::wiz_panel(ui, state.mascot, &words, None);
     if matches!(state.kind, super::RuleKind::Catalogue)
+        && !super::check_games::needs_a_catalogue(state)
         && super::check_games::show(ui, state, unchecked.len(), state.busy())
     {
         actions.check_games = true;
-    }
-    if matches!(state.kind, super::RuleKind::Catalogue)
-        && super::check_games::show_no_catalogue(ui, state)
-    {
-        actions.open_catalogues = true;
     }
 }
 
