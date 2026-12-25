@@ -3,7 +3,8 @@ use super::*;
 use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
 use archivefs_core::managed_emulator_install::beside::{
     BesideChoiceChange, BesideProfile, BesideRecovery, beside_program, install_beside_with,
-    recover_beside_by_emulator, registered_beside, undo_beside, undo_choice_change, undo_preview,
+    install_event, record_beside_event, record_recovery, recover_beside_by_emulator,
+    registered_beside, undo_beside, undo_choice_change, undo_event, undo_preview,
 };
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
@@ -55,7 +56,10 @@ impl EmulatorDownloadPageState {
         let Ok(root) = managed_root() else {
             return;
         };
-        for (emulator_id, name, what) in recover_beside_by_emulator(&root) {
+        let found = recover_beside_by_emulator(&root);
+        // History first: nothing is lost when the person has left the page.
+        record_recovery(&root, &found);
+        for (emulator_id, name, what) in found {
             let (outcome, sentence) = match what {
                 BesideRecovery::Finished => (
                     BesideRecoveryKind::InstallFinished,
@@ -112,6 +116,7 @@ impl EmulatorDownloadPageState {
             return;
         }
         let cancellation = EmulatorDownloadCancellation::default();
+        let pressed_cancel = cancellation.clone();
         self.cancellation = Some(cancellation.clone());
         let progress_handle = Arc::clone(&self.progress);
         if let Ok(mut current) = progress_handle.lock() {
@@ -146,7 +151,7 @@ impl EmulatorDownloadPageState {
                     profile,
                 )
                 .map_err(|e| {
-                    format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it the next time it starts.")
+                    format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it when you next open Emulators.")
                 })?;
                 Ok((
                     manifest.installed_version.clone(),
@@ -176,6 +181,27 @@ impl EmulatorDownloadPageState {
                     choice_change: BesideChoiceChange::Unchanged,
                 },
             };
+            // History before the result is sent; a failure to write it never
+            // fails the installation (only a log line).
+            if let Ok(root) = managed_root() {
+                let told = if done.ok {
+                    done.sentence.clone()
+                } else if pressed_cancel.is_cancelled() {
+                    "The installation was cancelled. Nothing of yours was changed.".to_string()
+                } else {
+                    done.sentence.clone()
+                };
+                let event = install_event(
+                    spec.id,
+                    done.version.clone(),
+                    done.ok,
+                    pressed_cancel.is_cancelled(),
+                    told,
+                );
+                if let Err(error) = record_beside_event(&root, &event) {
+                    eprintln!("EmuWiz could not write the version history: {error}");
+                }
+            }
             let _ = sender.send(TaskResult::Beside(done));
             context.request_repaint();
         });
@@ -195,6 +221,13 @@ impl EmulatorDownloadPageState {
         self.beside_busy = true;
         self.beside_message = None;
         thread::spawn(move || {
+            // The version of the copy, read before it is removed (for History).
+            let undone_version = managed_root().ok().and_then(|root| {
+                registered_beside(&root)
+                    .into_iter()
+                    .find(|j| j.emulator_id == id && j.install_id == install_id)
+                    .map(|j| j.version)
+            });
             let result = (|| {
                 let root = managed_root()?;
                 let journal = registered_beside(&root)
@@ -249,6 +282,12 @@ impl EmulatorDownloadPageState {
                 Ok((sentence, kept, change)) => (true, sentence, kept, change),
                 Err(sentence) => (false, sentence, None, BesideChoiceChange::Unchanged),
             };
+            if let Ok(root) = managed_root() {
+                let event = undo_event(&id, undone_version, ok, sentence.clone());
+                if let Err(error) = record_beside_event(&root, &event) {
+                    eprintln!("EmuWiz could not write the version history: {error}");
+                }
+            }
             let _ = sender.send(TaskResult::Beside(BesideFinished {
                 undo: true,
                 emulator_id: id.clone(),

@@ -372,7 +372,7 @@ impl EmulatorDownloadPageState {
                 ok: false,
                 profile_folder: None,
                 choice_change: archivefs_core::managed_emulator_install::beside::BesideChoiceChange::Unchanged,
-                sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it the next time it starts.".into(),
+                sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it when you next open Emulators.".into(),
             }),
             Err(TryRecvError::Disconnected) if self.side_by_side_busy => {
                 TaskResult::SideBySide(Box::new(Err(
