@@ -3047,6 +3047,11 @@ fn compatibility_label(record: &PersistentStateRecord) -> (&'static str, StatusT
     if record.state_type == PersistentStateType::SaveState {
         return ("Unknown", StatusTone::Warning);
     }
+    // The console's own storage is shown so nothing goes missing, but it is
+    // never restored from here: "compatibility" means nothing for it.
+    if record.state_type == PersistentStateType::NandOrVirtualDisk {
+        return ("Restore not offered", StatusTone::Info);
+    }
     if !record.warnings.is_empty() || record.portability_class == PortabilityClass::DoNotTouch {
         ("Restore unavailable", StatusTone::Warning)
     } else {
@@ -3059,6 +3064,25 @@ fn compatibility_label(record: &PersistentStateRecord) -> (&'static str, StatusT
             PortabilityClass::NeedsReview => ("Compatibility unknown", StatusTone::Warning),
             PortabilityClass::DoNotTouch => ("Restore unavailable", StatusTone::Warning),
         }
+    }
+}
+
+/// A plain name for a console's own file, so an ordinary person can tell what
+/// "SYSCONF" or "SRAM" is. The file name is still shown beside it.
+fn system_storage_name(path: &std::path::Path) -> &'static str {
+    let lower = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let parts: Vec<String> = path.components().map(lower).collect();
+    let name = parts.last().map(String::as_str).unwrap_or("");
+    let under = |folder: &str| parts.iter().any(|p| p == folder);
+    match name {
+        "sram.raw" => "GameCube clock and settings",
+        "sysconf" => "Wii system settings",
+        "fst.bin" => "Wii file list",
+        _ if under("shared2") => "Wii shared system data",
+        _ if under("wii") && under("title") => "Wii system software data",
+        _ if under("wii") => "Wii system files",
+        _ if under("gc") => "GameCube system files",
+        _ => "Console system storage",
     }
 }
 
@@ -3109,8 +3133,19 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
     use super::save_centre_rows::{SaveKind, date_label};
     let (restore_state, tone) = compatibility_label(record);
     let kind = SaveKind::of(record);
+    let system_file = (kind == SaveKind::SystemStorage && row.game.is_none())
+        .then(|| {
+            record
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .flatten();
     let title = row.game.map_or_else(
         || {
+            if system_file.is_some() {
+                return system_storage_name(&record.path).to_string();
+            }
             record
                 .path
                 .file_stem()
@@ -3124,6 +3159,9 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
         record.emulator.as_str().to_string(),
         kind.heading().to_string(),
     ];
+    if let Some(file) = system_file {
+        subtitle.push(file);
+    }
     if let Some(date) = date_label(row.modified, record, row.now) {
         subtitle.push(date);
     }
@@ -3911,6 +3949,32 @@ mod tests {
             .collect();
         assert_eq!(old_same, vec![1, 2]);
         assert_eq!(found.same_stem.get(&state.path), Some(&old_same));
+    }
+
+    /// Owner 2026-12-25 point 2: the console's own files are shown as system
+    /// storage with a plain name, and never with a "compatibility" badge.
+    #[test]
+    fn system_storage_has_a_plain_name_and_no_compatibility_badge() {
+        let mut record = record_at("/saves/User/Wii/shared2/sys/SYSCONF");
+        record.state_type = PersistentStateType::NandOrVirtualDisk;
+        assert_eq!(compatibility_label(&record).0, "Restore not offered");
+        for (path, name) in [
+            ("/saves/User/GC/SRAM.raw", "GameCube clock and settings"),
+            ("/saves/User/Wii/shared2/sys/SYSCONF", "Wii system settings"),
+            ("/saves/User/Wii/fst.bin", "Wii file list"),
+            (
+                "/saves/User/Wii/shared2/wc24/nwc24fl.bin",
+                "Wii shared system data",
+            ),
+            ("/saves/User/Wii/sys/uid.sys", "Wii system files"),
+            ("/nand/other.img", "Console system storage"),
+        ] {
+            assert_eq!(
+                system_storage_name(std::path::Path::new(path)),
+                name,
+                "{path}"
+            );
+        }
     }
 
     fn record_at(path: &str) -> PersistentStateRecord {
