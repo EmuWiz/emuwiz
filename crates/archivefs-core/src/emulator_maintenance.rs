@@ -1525,17 +1525,13 @@ fn distribution_update_locked(
         };
     }
     match (outcome, now) {
+        // Success from the package manager alone proves nothing: the version
+        // is the one from before, so this is not an update.
         (Ok(_), Ok(v)) => {
             let _ = std::fs::remove_file(apt_pending_path(record_dir, package));
-            Ok(DistributionUpdateRecord {
-                package: package.to_string(),
-                emulator: emulator.to_string(),
-                from_version: from_version.clone(),
-                to_version: v,
-                finished_unix: now_unix(),
-                also_changed: preview.previous_versions.clone(),
-                newly_installed: preview.newly_installed.clone(),
-            })
+            Err(format!(
+                "the package manager reported no problem, but {package} is still {v}; it was not updated"
+            ))
         }
         // apt outlived the time limit and was left running: what it will do
         // is not known, so the marker stays and nothing is claimed.
@@ -3730,6 +3726,38 @@ mod tests {
             "{real}"
         );
         assert_eq!(latest_distribution_records(dir.path()), vec![rec]);
+        assert!(!apt_pending_path(dir.path(), "vice").exists());
+    }
+
+    /// apt ends successfully but the installed version is the one from before.
+    #[test]
+    fn an_apt_success_that_changed_nothing_is_never_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = apt_fake(
+            vec![Ok("1.0".into())],
+            "Inst vice [1.0] (2.0 x [amd64])\n",
+            POLICY,
+        );
+        let approved = apt_preview_with(&fake, "vice").unwrap();
+        let err = distribution_update_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            Closed::Yes,
+            "vice",
+            "VICE",
+            dir.path(),
+            UpdateTrigger::User,
+            &approved,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("still 1.0"), "{err}");
+        assert!(
+            fake.calls()
+                .iter()
+                .any(|l| l.starts_with("/usr/bin/pkexec"))
+        );
+        assert!(latest_distribution_records(dir.path()).is_empty());
         assert!(!apt_pending_path(dir.path(), "vice").exists());
     }
 

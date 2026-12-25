@@ -1121,6 +1121,17 @@ where
     if observe(&plan.target_path)? != Observed::Hash(plan.target_sha256.clone()) {
         return Err(UpdateExecutionError::Stale);
     }
+    // The same bytes under another version name are not an update.
+    if plan
+        .artifact
+        .sha256
+        .as_deref()
+        .is_some_and(|new| new.eq_ignore_ascii_case(&plan.target_sha256))
+    {
+        return Err(UpdateExecutionError::UnsafeTarget(
+            "the installed file already is exactly this release; nothing was changed".into(),
+        ));
+    }
     // The plan made the folder of the real file the root.
     let root = plan
         .target_path
@@ -3604,6 +3615,27 @@ mod tests {
             fs::read(&installation.executable_path).unwrap(),
             b"old emulator"
         );
+    }
+
+    #[test]
+    fn a_release_that_is_the_installed_file_is_never_an_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let installation = executable_install(directory.path());
+        let update = update_result(&installation);
+        let plan = plan_staged_update(
+            &installation,
+            &update,
+            artifact(b"old emulator"),
+            QuiescenceEvidence::Stopped,
+        );
+        let mut downloader = FixtureDownloader {
+            bytes: b"old emulator".to_vec(),
+        };
+        assert!(matches!(
+            execute_staged_update(&plan, &installation, &update, stopped, &mut downloader),
+            Err(UpdateExecutionError::UnsafeTarget(_))
+        ));
+        assert!(discover_update_records(directory.path()).is_empty());
     }
 
     #[test]
