@@ -143,6 +143,21 @@ pub(crate) fn show(
         });
         // No bar: how far the work is stands in the sentence above.
         ui.label(egui::RichText::new(status.verified_line(library)).size(18.0));
+        // Where the number comes from, said once under it. It is the number the
+        // line above already holds; EmuWiz keeps more records than games.
+        if let Some(games) = status
+            .games
+            .as_ref()
+            .filter(|games| games.games > 0 && !status.games_updating)
+        {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} is the number of games in your library now. EmuWiz keeps more records than that (missing games, older versions, removed folders): Game Library \u{203a} How your library adds up counts every one.",
+                    number(games.games)
+                ))
+                .size(13.0),
+            );
+        }
         // Why identification waits is the headline already: its button only.
         let said = |need: &&(usize, &Need)| status.headline.contains(&need.1.sentence);
         let needs: Vec<(usize, &Need)> = status
