@@ -419,14 +419,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
 /// The systems whose games a finished check could not name because no
 /// installed catalogue covers them, in the words a person uses.
 pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
-    let Some(summary) = &state.check_games.summary else {
-        return Vec::new();
-    };
-    let mut systems: Vec<String> = summary
-        .per_game
-        .iter()
-        .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
-        .map(|(path, _)| state.platform_of(path))
+    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+        summary
+            .per_game
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+            .map(|(path, _)| state.platform_of(path))
+    });
+    let known = state.no_catalogue_for.iter().map(String::as_str);
+    let mut systems: Vec<String> = from_check
+        .chain(known)
         .filter(|platform| !platform.is_empty())
         .map(|platform| archivefs_core::platform::display_name_for(platform).to_owned())
         .collect();
@@ -438,12 +440,16 @@ pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
 /// The first such system as the library stores it, to open the catalogue page
 /// on exactly that system.
 pub(super) fn first_system_without_catalogue(state: &RuleState) -> Option<String> {
-    let summary = state.check_games.summary.as_ref()?;
-    let mut systems: Vec<&str> = summary
-        .per_game
-        .iter()
-        .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
-        .map(|(path, _)| state.platform_of(path))
+    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+        summary
+            .per_game
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+            .map(|(path, _)| state.platform_of(path))
+    });
+    let known = state.no_catalogue_for.iter().map(String::as_str);
+    let mut systems: Vec<&str> = from_check
+        .chain(known)
         .filter(|platform| !platform.is_empty())
         .collect();
     systems.sort_unstable();
@@ -467,7 +473,7 @@ pub(super) fn no_catalogue_sentence(systems: &[String]) -> String {
 /// Shows that sentence with the button; true when the button is pressed.
 pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
     let systems = systems_without_catalogue(state);
-    if systems.is_empty() && !state_has_needs_catalogue(state) {
+    if systems.is_empty() && !needs_a_catalogue(state) {
         return false;
     }
     ui.label(no_catalogue_sentence(&systems));
@@ -478,10 +484,54 @@ pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
     page_kit::primary_button(ui, &label).clicked()
 }
 
+/// What works without a catalogue, next to the way to get one: naming by
+/// tidying the names the files already have. True when pressed.
+pub(super) fn show_tidy_alternative(ui: &mut egui::Ui, state: &RuleState) -> bool {
+    if !needs_a_catalogue(state) {
+        return false;
+    }
+    ui.label(TIDY_SENTENCE);
+    page_kit::secondary_button(ui, "Tidy up names instead").clicked()
+}
+
+/// Said with the alternative: it needs no list, and changes only what is
+/// typed wrong in the names, never which game a file is.
+pub(super) const TIDY_SENTENCE: &str = "Without a catalogue EmuWiz cannot give these games their exact names. You can still tidy the names they have (spacing, underscores, stray marks); nothing is looked up and nothing is guessed.";
+
 /// A check already found that these games' system has no catalogue: checking
 /// again would say the same, so the page offers the way to get one instead.
 pub(super) fn needs_a_catalogue(state: &RuleState) -> bool {
-    state_has_needs_catalogue(state)
+    state_has_needs_catalogue(state) || known_without_catalogue(state)
+}
+
+/// What is installed already says that no catalogue covers any of these
+/// games' systems: said before the check, which could only say the same.
+fn known_without_catalogue(state: &RuleState) -> bool {
+    !state.platforms.is_empty()
+        && state
+            .platforms
+            .values()
+            .all(|platform| state.no_catalogue_for.contains(platform))
+}
+
+/// The systems among `platforms` that no installed catalogue covers; empty
+/// when the installed list cannot be read, because nothing is then proven.
+pub(super) fn systems_with_no_catalogue_installed<'a>(
+    platforms: impl Iterator<Item = &'a String>,
+) -> std::collections::BTreeSet<String> {
+    use archivefs_core::dat::catalogue_support::{CatalogueSupport, platform_catalogue_support};
+    let Some(inventory) = crate::dat_catalogue_picker::reference_inventory() else {
+        return Default::default();
+    };
+    let failed = std::collections::BTreeSet::new();
+    platforms
+        .filter(|platform| !platform.is_empty())
+        .filter(|platform| {
+            platform_catalogue_support(platform, &inventory, &failed).state
+                != CatalogueSupport::InstalledWorking
+        })
+        .cloned()
+        .collect()
 }
 
 /// Mr Wizzy's line for that dead end: it agrees with what the check just said.
@@ -701,5 +751,50 @@ mod dead_end_words_tests {
     fn the_not_ready_hint_does_not_name_a_button_that_is_not_there() {
         let hint = super::super::view::rename_blocked_reason_for_tests();
         assert!(!hint.contains("Press Check names"), "{hint}");
+    }
+}
+
+#[cfg(test)]
+mod tidy_alternative_tests {
+    use super::*;
+
+    #[test]
+    fn the_alternative_is_plain_about_what_it_does_and_does_not_do() {
+        assert!(TIDY_SENTENCE.contains("nothing is guessed"));
+        assert!(TIDY_SENTENCE.contains("Without a catalogue"));
+    }
+}
+
+#[cfg(test)]
+mod known_before_the_check_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_claimed_when_no_game_is_listed() {
+        assert!(!needs_a_catalogue(&RuleState::default()));
+        assert!(systems_without_catalogue(&RuleState::default()).is_empty());
+    }
+
+    #[test]
+    fn a_system_known_to_have_none_is_named_before_any_check() {
+        let mut state = RuleState::default();
+        state.platforms.insert(
+            std::path::PathBuf::from("/g/a.zip"),
+            "Amiga CD32".to_owned(),
+        );
+        state.no_catalogue_for.insert("Amiga CD32".to_owned());
+        assert!(needs_a_catalogue(&state));
+        assert_eq!(
+            first_system_without_catalogue(&state).as_deref(),
+            Some("Amiga CD32")
+        );
+        state.platforms.insert(
+            std::path::PathBuf::from("/g/b.nes"),
+            "Nintendo Entertainment System".to_owned(),
+        );
+        assert!(
+            !needs_a_catalogue(&state),
+            "a system with a catalogue still gets its check"
+        );
     }
 }
