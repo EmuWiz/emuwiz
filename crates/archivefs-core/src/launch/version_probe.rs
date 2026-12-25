@@ -94,7 +94,7 @@ impl PinnedExecutable {
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
             return Err("the executable is not a regular executable file".into());
         }
-        check_file_mode(&metadata)?;
+        check_file_mode(&file, &metadata)?;
         if metadata.len() < 4 || metadata.len() > MAX_EXECUTABLE_BYTES {
             return Err("the executable is empty or larger than the 128 MiB limit".into());
         }
@@ -150,7 +150,7 @@ impl PinnedExecutable {
     pub fn confirm_unchanged(&self) -> Result<(), String> {
         let modified = || Err("the executable was modified while it was being verified".into());
         let now = self.file.metadata().map_err(|e| e.to_string())?;
-        check_file_mode(&now)?;
+        check_file_mode(&self.file, &now)?;
         let identity = CapturedFileIdentity::capture(&now);
         if identity == self.identity {
             return Ok(());
@@ -166,7 +166,7 @@ impl PinnedExecutable {
         }
         // Nothing, not even ctime, may move while the bytes were re-hashed.
         let after = self.file.metadata().map_err(|e| e.to_string())?;
-        check_file_mode(&after)?;
+        check_file_mode(&self.file, &after)?;
         if CapturedFileIdentity::capture(&after) != identity {
             return modified();
         }
@@ -206,28 +206,52 @@ impl PinnedExecutable {
 }
 
 /// Owner and mode rules for a pinned executable, read from its descriptor.
-pub(crate) fn check_file_mode(metadata: &fs::Metadata) -> Result<(), String> {
+pub(crate) fn check_file_mode(file: &fs::File, metadata: &fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions.
-    let me = unsafe { libc::geteuid() };
-    check_owner_and_mode(metadata.uid(), metadata.mode(), me)
-}
-
-pub(crate) fn check_owner_and_mode(
-    owner: u32,
-    mode: u32,
-    effective_user: u32,
-) -> Result<(), String> {
-    if owner != 0 && owner != effective_user {
-        return Err("the executable is owned by another user".into());
-    }
-    if mode & 0o022 != 0 {
-        return Err("the executable is group- or world-writable".into());
-    }
-    if mode & 0o6000 != 0 {
+    if metadata.mode() & 0o6000 != 0 {
         return Err("the executable is setuid or setgid".into());
     }
-    Ok(())
+    let verdict = crate::only_owner_writes::judge_open_file(file, true);
+    owner_and_mode_message(verdict)
+}
+
+/// The sentence for what the shared rule found about a pinned executable.
+pub(crate) fn owner_and_mode_message(
+    verdict: crate::only_owner_writes::Verdict,
+) -> Result<(), String> {
+    use crate::only_owner_writes::Verdict;
+    match verdict {
+        Verdict::OnlyYou => Ok(()),
+        Verdict::OtherOwner => Err("the executable is owned by another user".into()),
+        Verdict::WorldWritable | Verdict::SharedGroup | Verdict::HasAccessList => {
+            Err("the executable can be changed by other users".into())
+        }
+        Verdict::GroupNotShown | Verdict::AccessListNotShown => Err(
+            "the executable's group may change it, and EmuWiz could not confirm that group is yours alone"
+                .into(),
+        ),
+    }
+}
+
+#[cfg(test)]
+/// [`check_file_mode`]'s rule on explicit facts, for tests and callers that
+/// hold no descriptor: setuid/setgid first, then the shared rule.
+pub(crate) fn check_owner_and_mode(
+    facts: crate::only_owner_writes::Facts,
+    acl: crate::only_owner_writes::Acl,
+    who: crate::only_owner_writes::Who,
+    accounts: &crate::only_owner_writes::Accounts,
+) -> Result<(), String> {
+    if facts.mode & 0o6000 != 0 {
+        return Err("the executable is setuid or setgid".into());
+    }
+    owner_and_mode_message(crate::only_owner_writes::judge(
+        facts,
+        || acl,
+        true,
+        who,
+        accounts,
+    ))
 }
 
 /// Runs `command` with a cleared environment in its own process group and

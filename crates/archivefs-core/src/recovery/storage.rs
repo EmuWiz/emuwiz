@@ -105,21 +105,27 @@ pub fn still_safe(folder: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("{}: {error}", folder.display())),
     };
-    // SAFETY: geteuid has no preconditions.
-    let mine = metadata.uid() == unsafe { libc::geteuid() };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!(
             "{} is no longer a real folder; choose the folder for prepared copies again",
             folder.display()
         ));
     }
-    if !mine || metadata.mode() & 0o022 != 0 {
-        return Err(format!(
+    let verdict = crate::only_owner_writes::judge_path(folder, false);
+    if verdict.is_safe() {
+        return Ok(());
+    }
+    Err(if verdict.others_can_write() {
+        format!(
             "{} is no longer a folder only you can change; choose the folder for prepared copies again",
             folder.display()
-        ));
-    }
-    Ok(())
+        )
+    } else {
+        format!(
+            "{} is a folder its group may change, and EmuWiz could not confirm that group is yours alone; choose the folder for prepared copies again",
+            folder.display()
+        )
+    })
 }
 
 /// Which filesystem each chosen folder must be on, beside the setting: the
@@ -482,22 +488,25 @@ pub fn check_folder(
         note_disk(&mut check, &anchor);
         return check;
     }
-    let Ok(metadata) = std::fs::metadata(&resolved) else {
+    if std::fs::metadata(&resolved).is_err() {
         check
             .problems
             .push("The folder could not be opened.".into());
         return check;
-    };
-    // SAFETY: geteuid has no preconditions.
-    if metadata.uid() != unsafe { libc::geteuid() } {
-        check
-            .problems
-            .push("The folder belongs to another user.".into());
     }
-    if metadata.mode() & 0o022 != 0 {
-        check.problems.push(
+    use crate::only_owner_writes::Verdict;
+    match crate::only_owner_writes::judge_path(&resolved, false) {
+        Verdict::OnlyYou => {}
+        Verdict::OtherOwner => check
+            .problems
+            .push("The folder belongs to another user.".into()),
+        Verdict::GroupNotShown | Verdict::AccessListNotShown => check.problems.push(
+            "The folder's group may write to it, and EmuWiz could not confirm that group is yours alone. Choose a folder only you can change."
+                .into(),
+        ),
+        Verdict::WorldWritable | Verdict::SharedGroup | Verdict::HasAccessList => check.problems.push(
             "Other users can write to this folder. Choose a folder only you can change.".into(),
-        );
+        ),
     }
     if check.problems.is_empty() {
         // The store publishes each copy with a no-replace rename; a
