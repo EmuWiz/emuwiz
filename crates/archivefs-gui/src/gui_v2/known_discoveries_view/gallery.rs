@@ -830,20 +830,13 @@ impl KnownView {
         } else {
             ("Exhibit", (screen.x * 0.6).min(760.0))
         };
-        let mut window = egui::Window::new(title)
+        // Always in the middle of the window, tall enough to read, never in a
+        // corner: the exhibit is what the player just asked to see.
+        let window = crate::ui::components::centered_window(title)
             .open(&mut open)
-            .collapsible(false)
             .default_width(width)
             .max_height(screen.y * 0.8)
             .vscroll(true);
-        if entry.restoration.is_some() {
-            // A whole page of facts: opened tall and in the middle.
-            let middle = ctx.screen_rect().center();
-            window = window
-                .pivot(egui::Align2::CENTER_CENTER)
-                .default_pos(middle)
-                .default_height(screen.y * 0.8);
-        }
         window.show(ctx, |ui| {
             let mut env = RowEnv {
                 thumbs: &mut self.thumbs,
@@ -942,6 +935,19 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// The exhibit window once opened in the top left corner, over the sidebar.
+    #[test]
+    fn the_exhibit_and_screenshot_windows_open_in_the_middle() {
+        let gallery = include_str!("gallery.rs");
+        let view = include_str!("../known_discoveries_view.rs");
+        // Written in pieces so this test does not match itself.
+        let plain = concat!("egui::Window", "::new(");
+        assert!(gallery.contains(concat!("centered_window", "(title)")));
+        assert!(view.contains(concat!("centered_window", "(\"Screenshot\")")));
+        assert!(!gallery.contains(&format!("{plain}title)")));
+        assert!(!view.contains(&format!("{plain}\"Screenshot\")")));
     }
 
     #[test]
