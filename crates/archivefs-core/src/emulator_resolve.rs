@@ -34,12 +34,39 @@ pub enum WrapperTarget {
 pub fn wrapper_target(path: &Path) -> Option<WrapperTarget> {
     use std::io::Read;
     let meta = fs::symlink_metadata(path).ok()?;
+    // Flatpak's own export launcher is a link into its app folder; that one
+    // form is followed (see `flatpak_export_link_target`), every other link
+    // is refused as before.
+    let followed;
+    let path = if meta.file_type().is_symlink() {
+        followed = flatpak_export_link_target(path)?;
+        followed.as_path()
+    } else {
+        path
+    };
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 4096 {
         return None;
     }
     let mut text = String::new();
     fs::File::open(path).ok()?.read_to_string(&mut text).ok()?;
     wrapper_target_from_text(&text)
+}
+
+/// Where `<base>/exports/bin/<app id>` really leads, only when that is the
+/// shape Flatpak makes: a file of the same name below `<base>/app/<app id>/`.
+/// Any other link (elsewhere, another name) gives `None`.
+fn flatpak_export_link_target(path: &Path) -> Option<PathBuf> {
+    let id = path.file_name()?.to_str()?;
+    let bin = path.parent()?;
+    let exports = bin.parent()?;
+    if bin.file_name()? != "bin" || exports.file_name()? != "exports" {
+        return None;
+    }
+    let base = fs::canonicalize(exports.parent()?).ok()?;
+    let real = fs::canonicalize(path).ok()?;
+    (real.starts_with(base.join("app").join(id)) && real.file_name()?.to_str()? == id)
+        .then_some(real)
 }
 
 fn unquote(token: &str) -> &str {
@@ -503,6 +530,11 @@ pub fn enrich_with(
     // of the player's own) is an installation too: its own export launcher
     // names it, so it gets a version and an update status like any other.
     for app in flatpaks {
+        // One row per application, for the installation the rest of this
+        // function reads the scope and version from: the user's own first.
+        if flatpak_for(flatpaks, &app.app_id).is_none_or(|chosen| chosen.scope != app.scope) {
+            continue;
+        }
         let Some(emulator) =
             crate::emulator_lifecycle::flatpak_emulator_id(&app.app_id).and_then(emulator_named)
         else {
@@ -927,19 +959,47 @@ pub fn apt_candidate(package: &str) -> Option<(String, String)> {
 /// The version Flathub (or the app's own remote) currently publishes for an
 /// installed Flatpak, via `flatpak remote-info`. Read-only; installs nothing.
 pub fn flatpak_remote_version(app_id: &str) -> Result<String, FlatpakRemoteError> {
-    let list = run_with_timeout(
-        "flatpak",
-        &["list", "--app", "--columns=application,origin,installation"],
-        std::time::Duration::from_secs(5),
-    )
-    .map_err(FlatpakRemoteError::Unreachable)?;
-    let found = list.lines().find_map(|l| {
+    flatpak_remote_version_in(app_id, None)
+}
+
+/// The origin and installation (`user` or `system`) of `app_id` in the text
+/// `flatpak list --columns=application,origin,installation` printed. With
+/// `scope` named, only that installation counts; otherwise the user's own
+/// first, then the first listed.
+fn listed_origin(list: &str, app_id: &str, scope: Option<&str>) -> Option<(String, String)> {
+    let mut hits = list.lines().filter_map(|l| {
         let f: Vec<&str> = l.split('\t').map(str::trim).collect();
         if f.first() != Some(&app_id) {
             return None;
         }
         Some((f.get(1)?.to_string(), f.get(2)?.to_string()))
     });
+    match scope {
+        Some(wanted) => hits.find(|(_, installation)| installation == wanted),
+        None => {
+            let all: Vec<_> = hits.collect();
+            all.iter()
+                .find(|(_, installation)| installation == "user")
+                .or(all.first())
+                .cloned()
+        }
+    }
+}
+
+/// [`flatpak_remote_version`] for the installation (`user` or `system`) the
+/// row is about, so the version asked for and the program that would be
+/// updated are one installation.
+pub fn flatpak_remote_version_in(
+    app_id: &str,
+    scope: Option<&str>,
+) -> Result<String, FlatpakRemoteError> {
+    let list = run_with_timeout(
+        "flatpak",
+        &["list", "--app", "--columns=application,origin,installation"],
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(FlatpakRemoteError::Unreachable)?;
+    let found = listed_origin(&list, app_id, scope);
     let (remote, scope) = found.ok_or(FlatpakRemoteError::NotInstalledHere)?;
     let scope_flag = if scope == "user" {
         "--user"
@@ -1268,18 +1328,42 @@ mod tests {
     }
 
     /// An ordinary Flatpak (no launcher script of the player's own) is an
-    /// installation: found by the launcher Flatpak exports, with the version
-    /// `flatpak list` gives. One that exports no launcher is not guessed at.
+    /// installation: found by the launcher Flatpak exports (a link into the
+    /// app's own folder, as Flatpak makes it), with the version `flatpak
+    /// list` gives. One that exports no launcher is not guessed at, and a
+    /// link that leads anywhere else is not followed.
+    #[cfg(unix)]
     #[test]
     fn an_ordinary_flatpak_is_an_installation_with_its_version() {
         let dir = tempfile::tempdir().unwrap();
-        let exports = dir.path().join(".local/share/flatpak/exports/bin");
+        let base = dir.path().join(".local/share/flatpak");
+        let exports = base.join("exports/bin");
+        let real = base.join("app/org.ppsspp.PPSSPP/current/active/export/bin");
         fs::create_dir_all(&exports).unwrap();
+        fs::create_dir_all(&real).unwrap();
         fs::write(
-            exports.join("org.ppsspp.PPSSPP"),
+            real.join("org.ppsspp.PPSSPP"),
             "#!/bin/sh\nexec /usr/bin/flatpak run --branch=stable --arch=x86_64 org.ppsspp.PPSSPP \"$@\"\n",
         )
         .unwrap();
+        std::os::unix::fs::symlink(
+            "../../app/org.ppsspp.PPSSPP/current/active/export/bin/org.ppsspp.PPSSPP",
+            exports.join("org.ppsspp.PPSSPP"),
+        )
+        .unwrap();
+        // A link that leads elsewhere is refused.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(
+            &elsewhere,
+            "#!/bin/sh\nexec flatpak run org.ppsspp.PPSSPP \"$@\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&elsewhere, exports.join("net.pcsx2.PCSX2")).unwrap();
+        assert_eq!(wrapper_target(&exports.join("net.pcsx2.PCSX2")), None);
+        assert!(matches!(
+            wrapper_target(&exports.join("org.ppsspp.PPSSPP")),
+            Some(WrapperTarget::Flatpak(id)) if id == "org.ppsspp.PPSSPP"
+        ));
         let app = |id: &str, version: &str| FlatpakInstallation {
             app_id: id.into(),
             installed_ref: None,
@@ -1325,6 +1409,23 @@ mod tests {
             &|_| None,
         );
         assert_eq!(inv.installations.len(), 1, "{:?}", inv.installations);
+    }
+
+    /// The version asked for belongs to the installation the row is about; a
+    /// system-wide-only Flatpak is never asked about as a user one.
+    #[test]
+    fn the_flatpak_scope_asked_about_is_the_rows_own() {
+        let list = "org.ppsspp.PPSSPP\tflathub\tsystem\norg.ppsspp.PPSSPP\tflathub\tuser\nnet.pcsx2.PCSX2\tflathub\tsystem\n";
+        let user = listed_origin(list, "org.ppsspp.PPSSPP", None).unwrap();
+        assert_eq!(user.1, "user");
+        let system = listed_origin(list, "org.ppsspp.PPSSPP", Some("system")).unwrap();
+        assert_eq!(system.1, "system");
+        // System-wide only: asked for as user, it is not installed there.
+        assert_eq!(listed_origin(list, "net.pcsx2.PCSX2", Some("user")), None);
+        assert_eq!(
+            listed_origin(list, "net.pcsx2.PCSX2", None).unwrap().1,
+            "system"
+        );
     }
 
     #[test]
