@@ -912,7 +912,7 @@ impl RuleState {
         let mut not_started_files = 0usize;
         let mut not_started_games = 0usize;
         let mut failed: Vec<String> = Vec::new();
-        let mut part_line: Option<String> = None;
+        let mut part_lines: Vec<String> = Vec::new();
         for (path, result) in &done {
             let counts = self.apply_counts.get(path).copied().unwrap_or_default();
             match result {
@@ -932,21 +932,52 @@ impl RuleState {
                     not_started_files += counts.files().max(1);
                 }
                 Err(why) if why.starts_with(PART_RENAMED) => {
-                    part_line.get_or_insert_with(|| why[PART_RENAMED.len()..].to_string());
+                    // ORACLE review R4: every stopped part is told, each once.
+                    let line = why[PART_RENAMED.len()..].to_string();
+                    if !part_lines.contains(&line) {
+                        part_lines.push(line);
+                    }
                 }
                 Err(why) if why.starts_with(PART_STOPPED) => {
-                    part_line.get_or_insert_with(|| why[PART_STOPPED.len()..].to_string());
+                    // ORACLE review R4: every stopped part is told, each once.
+                    let line = why[PART_STOPPED.len()..].to_string();
+                    if !part_lines.contains(&line) {
+                        part_lines.push(line);
+                    }
                 }
-                Err(why) => failed.push(format!("{}: {why}", path.display())),
+                // The file's name, not its whole path (CHRONOS J2).
+                Err(why) => failed.push(format!(
+                    "{}: {why}",
+                    path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |name| name.to_string_lossy().into_owned()
+                    )
+                )),
             }
         }
         self.apply_ended = (
-            !failed.is_empty() || done.is_empty() || part_line.is_some(),
+            !failed.is_empty() || done.is_empty() || !part_lines.is_empty(),
             not_started_games > 0,
         );
         let mut message =
             apply_message(&done_counts, not_started_games, not_started_files, &failed);
-        if let Some(line) = &part_line {
+        if !part_lines.is_empty() {
+            // Each stopped part's words, its technical details gathered at
+            // the very end.
+            let mut technicals = String::new();
+            let mut words = Vec::new();
+            for line in &part_lines {
+                match line.split_once(" Technical details: ") {
+                    Some((said, detail)) => {
+                        words.push(said.to_string());
+                        if !technicals.contains(detail) {
+                            technicals.push_str(&format!(" Technical details: {detail}"));
+                        }
+                    }
+                    None => words.push(line.clone()),
+                }
+            }
+            let line = words.join(" Then: ");
             // Never "nothing was changed" when something was: the stopped
             // step's own account, then the rest of the run (F2).
             let rest = if not_started_games > 0 {
@@ -959,13 +990,6 @@ impl RuleState {
             };
             // Earlier parts that finished are told first, so "every game"
             // in the stopped part's account is never read as all of them.
-            // The stopped part's technical details stay at the very end.
-            let (line, technical) = match line.split_once(" Technical details: ") {
-                Some((words, detail)) => {
-                    (words.to_string(), format!(" Technical details: {detail}"))
-                }
-                None => (line.clone(), String::new()),
-            };
             let first = if done_counts.games > 0 {
                 format!(
                     "{} got their new names first (Undo in History puts them back). Then: ",
@@ -974,7 +998,7 @@ impl RuleState {
             } else {
                 String::new()
             };
-            message = format!("{first}{line}{rest}{technical}");
+            message = format!("{first}{line}{rest}{technicals}");
         }
         if !kept_paths.is_empty() {
             message = with_kept_line(

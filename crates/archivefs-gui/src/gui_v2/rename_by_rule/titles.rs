@@ -558,11 +558,23 @@ impl TitleHistory {
                         .map_err(|e| e.to_string())
                         .and_then(|mut db| db.undo_title_changes(&dir, &id))
                         .map(|done| {
-                            let mut line = format!("{} titles put back.", done.restored);
+                            let mut line = format!(
+                                "{} put back.",
+                                if done.restored == 1 {
+                                    "1 title".to_string()
+                                } else {
+                                    format!("{} titles", done.restored)
+                                }
+                            );
                             if done.kept > 0 {
                                 line += &format!(
-                                    " {} were changed again since and were left alone.",
-                                    done.kept
+                                    " {} changed again since and {} left alone.",
+                                    if done.kept == 1 {
+                                        "1 title was".to_string()
+                                    } else {
+                                        format!("{} were", done.kept)
+                                    },
+                                    if done.kept == 1 { "was" } else { "were" }
                                 );
                             }
                             line

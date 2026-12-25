@@ -6950,10 +6950,19 @@ fn one_step_with_gate_closing_mid_way(
     bound: std::time::Duration,
     reopen_on_first_wait: bool,
 ) -> GateStep {
+    one_step_with_gate_closing_mid_way_pause(bound, reopen_on_first_wait, true)
+}
+
+fn one_step_with_gate_closing_mid_way_pause(
+    bound: std::time::Duration,
+    reopen_on_first_wait: bool,
+    pause_on: bool,
+) -> GateStep {
     use super::name_sources::{
         NameSource, RuleGame, apply_by_rule_detailed, preview_by_rule, rule_previews,
     };
     use crate::dat::rename_apply::{gate_pause, writer_gate};
+    gate_pause::hooks::PAUSE_ON.with(|on| on.set(pause_on));
     use std::cell::Cell;
     use std::rc::Rc;
     let mut lib = Lib::new("one_X.nes", Some("nes"));
@@ -7046,8 +7055,74 @@ fn one_step_with_gate_closing_mid_way(
     });
     gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
     gate_pause::hooks::ON_WAIT.with(|hook| *hook.borrow_mut() = None);
+    gate_pause::hooks::PAUSE_ON.with(|on| on.set(gate_pause::PAUSE_IN_PRODUCT));
     assert!(closed.get(), "the gate closed during the step");
     (lib, olds, before, result, waits.get(), table)
+}
+
+/// ORACLE review R3 (2026-12-25): an Undo the writer gate stops part-way
+/// says how many files are back and how many are not, never "Nothing was
+/// changed"; pressing Undo again with the gate open puts the rest back.
+#[test]
+fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
+    use crate::dat::rename_apply::{gate_pause, writer_gate};
+    let (lib, olds, _, result, _, table) =
+        one_step_with_gate_closing_mid_way(std::time::Duration::from_secs(20), true);
+    let id = result.expect("renamed after the pause");
+    assert!(olds.iter().all(|old| !old.exists()));
+    let root = table.path().to_path_buf();
+    writer_gate::set_process_root_for_this_thread(Some(root.clone()));
+    {
+        let (olds, root) = (olds.clone(), root.clone());
+        let mut closed = false;
+        gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !closed && olds.iter().any(|old| old.exists()) {
+                    writer_gate::tests::add_process(&root, "emuwiz-cli", 4_970_001, "81");
+                    closed = true;
+                }
+            }))
+        });
+    }
+    let stopped = super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel());
+    gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+    let why = stopped.expect_err("stopped by the gate");
+    let back = olds.iter().filter(|old| old.exists()).count();
+    assert!(
+        back >= 1 && back < olds.len(),
+        "part-way: {back} back; {why}"
+    );
+    assert!(why.starts_with("Partly undone:"), "{why}");
+    assert!(!why.contains("Nothing was changed"), "{why}");
+    assert!(why.contains("another EmuWiz"), "{why}");
+    let _ = std::fs::remove_dir_all(root.join("4970001"));
+    super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel())
+        .unwrap_or_else(|why| panic!("Undo again: {why}"));
+    writer_gate::set_process_root_for_this_thread(None);
+    assert!(olds.iter().all(|old| old.exists()));
+}
+
+/// ORACLE review B2 (2026-12-25): in dev.10.7 the pause is off. A gate that
+/// closes during a step ends it part-way at once, with no wait, even with a
+/// pause installed and the gate opening again a moment later.
+#[test]
+fn with_the_pause_off_a_closed_gate_stops_the_step_part_way_at_once() {
+    assert!(!crate::dat::rename_apply::gate_pause::PAUSE_IN_PRODUCT);
+    let started = std::time::Instant::now();
+    let (_lib, _olds, _, result, waits, _table) =
+        one_step_with_gate_closing_mid_way_pause(std::time::Duration::from_secs(20), true, false);
+    crate::dat::rename_apply::writer_gate::set_process_root_for_this_thread(None);
+    assert_eq!(waits, 0, "no wait");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let stopped = result.expect_err("stopped at once");
+    let part = stopped.part_way.clone().expect("left part-way, on record");
+    assert_eq!(part.renamed.len() + part.not_reached.len(), 3);
+    assert!(stopped.gate_closed);
+    assert!(
+        !stopped.message.contains("Nothing was changed"),
+        "{}",
+        stopped.message
+    );
 }
 
 /// Review 2026-12-25 F4 (a): a gate that closes during a step and opens
@@ -7232,7 +7307,7 @@ fn rename_again(lib: &mut Lib, games: &[PathBuf]) -> usize {
     games.iter().filter(|old| !old.exists()).count()
 }
 
-/// The owner's PSP record of 18 Dec 2026, in shape: the game was renamed
+/// A real-world record shape (one platform): the game was renamed
 /// and the rename stopped before its save state was (the save entry is
 /// still planned, the save untouched under its old name). Undo puts the game
 /// back beside its save; the save is never touched and is byte for byte
@@ -7307,7 +7382,252 @@ fn an_interrupted_rename_whose_save_was_not_reached_undoes_to_game_and_save_toge
     assert!(renamed_game.exists() && renamed_save.exists());
 }
 
-/// The owner's ZX and Apple II records of 18 Dec 2026, in shape: a rename
+/// ORACLE review B1 addition (2026-12-25): a rename, and an Undo, started
+/// while another task holds the library's write transaction (a long search
+/// of a large folder). Nothing moves, the words are plain, the game is NOT
+/// locked, and the same rename (or Undo) succeeds once the library is free.
+#[test]
+fn a_busy_library_at_the_first_game_changes_nothing_and_locks_nothing() {
+    use super::game_rename::{refuse_if_unfinished_rename, rename_lock};
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let renamed = lib.root.join("nes").join("Quest (USA).nes");
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+
+    sql.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let refused = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none());
+    let why = format!("{:?}", refused.as_ref().err());
+    assert!(refused.is_err(), "refused while busy");
+    assert!(
+        lib.game.exists() && !renamed.exists(),
+        "nothing moved: {why}"
+    );
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    for journal in &journals {
+        assert!(
+            rename_lock(journal).is_none(),
+            "not locked: {:?}",
+            journal.state
+        );
+    }
+    refuse_if_unfinished_rename(&preview, &lib.journal())
+        .unwrap_or_else(|locked| panic!("the game is free: {locked}"));
+    sql.execute_batch("ROLLBACK").unwrap();
+    let outcome = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .expect("the same rename succeeds once the library is free");
+    assert!(renamed.exists() && !lib.game.exists());
+
+    sql.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let undo = super::game_rename::undo_rename_group(
+        &lib.journal(),
+        &outcome.transaction.transaction_id,
+        &no_cancel(),
+    );
+    assert!(undo.is_err(), "Undo refused while busy: {undo:?}");
+    assert!(
+        renamed.exists() && !lib.game.exists(),
+        "nothing moved: {undo:?}"
+    );
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    for journal in &journals {
+        assert!(
+            rename_lock(journal).is_none(),
+            "not locked after a refused Undo: {:?}",
+            journal.state
+        );
+    }
+    sql.execute_batch("ROLLBACK").unwrap();
+    super::game_rename::undo_rename_group(
+        &lib.journal(),
+        &outcome.transaction.transaction_id,
+        &no_cancel(),
+    )
+    .expect("Undo succeeds once the library is free");
+    assert!(lib.game.exists() && !renamed.exists());
+    assert_eq!(lib.id_at(&lib.game), Some(lib.id));
+}
+
+/// ORACLE review B1 (2026-12-25): for every state recovery knows, a record
+/// that moved nothing locks nothing (the same game can be renamed again),
+/// and a record that locks a game names a way out that frees it: the card's
+/// Undo (or History's Try Undo again) puts the files and the library row
+/// back and the lock is gone.
+#[test]
+fn every_locked_record_has_a_way_out_that_frees_its_games() {
+    use super::game_rename::{WayOut, refuse_if_unfinished_rename, rename_lock};
+    use crate::dat::rename_apply::model::EntryState;
+    let states = [
+        TransactionState::Planned,
+        TransactionState::Applying,
+        TransactionState::ApplyFailed,
+        TransactionState::RollingBack,
+        TransactionState::RollbackFailed,
+        TransactionState::Finalising,
+    ];
+    #[derive(Debug, Clone, Copy)]
+    enum Shape {
+        NothingMoved,
+        Moved,
+        InFlight,
+    }
+    for state in states {
+        for shape in [Shape::NothingMoved, Shape::Moved, Shape::InFlight] {
+            let case = format!("{state:?} {shape:?}");
+            let lib = Lib::new("Quest.nes", Some("nes"));
+            let saves_dir = lib.temp.path().join("ra-states");
+            std::fs::create_dir_all(&saves_dir).unwrap();
+            let save = saves_dir.join("Quest.state");
+            std::fs::write(&save, b"quest progress").unwrap();
+            let preview =
+                preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &saves_in(&saves_dir))
+                    .unwrap();
+            let outcome = apply_game_rename(
+                &preview,
+                &lib.db,
+                &lib.journal(),
+                &no_cancel(),
+                &saves_in(&saves_dir),
+            )
+            .unwrap();
+            let renamed_game = lib.root.join("nes").join("Quest (USA).nes");
+            let mut left = outcome.transaction.clone();
+            left.state = state;
+            match shape {
+                Shape::NothingMoved => {
+                    super::game_rename::undo_rename_group(
+                        &lib.journal(),
+                        &outcome.transaction.transaction_id,
+                        &no_cancel(),
+                    )
+                    .unwrap();
+                    for entry in &mut left.entries {
+                        entry.state = EntryState::Planned;
+                        entry.applied_at_unix = None;
+                    }
+                }
+                Shape::Moved => {}
+                Shape::InFlight => {
+                    let game = left
+                        .entries
+                        .iter()
+                        .position(|e| !e.unknown.contains_key(super::game_rename::SAVE_ENTRY_KEY))
+                        .unwrap();
+                    left.entries[game].state = EntryState::Applying;
+                }
+            }
+            if let Err(why) =
+                crate::dat::rename_apply::journal::write_journal(&lib.journal(), &left)
+            {
+                // Finalising is reached only from Applied: a record that was
+                // put back can never be in it.
+                assert!(
+                    state == TransactionState::Finalising && matches!(shape, Shape::NothingMoved),
+                    "{case}: {why}"
+                );
+                continue;
+            }
+            let preview_again = preview_game_rename(
+                &lib.db,
+                if renamed_game.exists() {
+                    &renamed_game
+                } else {
+                    &lib.game
+                },
+                "Quest (Europe)",
+                1,
+                &saves_in(&saves_dir),
+            );
+            match (shape, rename_lock(&left)) {
+                (Shape::NothingMoved, lock) => {
+                    assert!(lock.is_none(), "{case}: nothing moved locks nothing");
+                    let preview_again = preview_again.expect("preview");
+                    refuse_if_unfinished_rename(&preview_again, &lib.journal())
+                        .unwrap_or_else(|why| panic!("{case}: refused: {why}"));
+                }
+                (_, None) => {
+                    // Not locked: the record is finished as far as the games
+                    // go (e.g. a settled state); the game can be renamed.
+                    if let Ok(preview_again) = preview_again {
+                        refuse_if_unfinished_rename(&preview_again, &lib.journal())
+                            .unwrap_or_else(|why| panic!("{case}: refused: {why}"));
+                    }
+                }
+                (_, Some((_, way))) if state == TransactionState::Finalising => {
+                    // Only a MAME rebuild finalises; History names its page.
+                    assert_eq!(way, WayOut::History, "{case}");
+                }
+                (_, Some((_, way))) => {
+                    let expected = if state == TransactionState::RollbackFailed {
+                        WayOut::HistoryTryAgain
+                    } else {
+                        WayOut::Card
+                    };
+                    assert_eq!(way, expected, "{case}");
+                    super::game_rename::undo_rename_group(
+                        &lib.journal(),
+                        &left.transaction_id,
+                        &no_cancel(),
+                    )
+                    .unwrap_or_else(|why| panic!("{case}: the way out failed: {why}"));
+                    assert!(lib.game.exists() && !renamed_game.exists(), "{case}");
+                    assert_eq!(std::fs::read(&save).unwrap(), b"quest progress", "{case}");
+                    assert_eq!(lib.id_at(&lib.game), Some(lib.id), "{case}");
+                    let (journals, _) =
+                        crate::dat::rename_apply::journal::list_journals(&lib.journal());
+                    for journal in &journals {
+                        assert!(rename_lock(journal).is_none(), "{case}: freed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// ORACLE 2026-12-25 (J2): a record that says every item is still Planned
+/// while one game is in fact already under its new name. The press never
+/// trusts the record over the disk: it names that game and changes nothing.
+#[test]
+fn an_all_planned_record_whose_game_already_moved_is_refused_by_name() {
+    use crate::dat::rename_apply::model::EntryState;
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let states = lib.temp.path().join("ra-states");
+    std::fs::create_dir_all(&states).unwrap();
+    let preview =
+        preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &saves_in(&states)).unwrap();
+    let outcome = apply_game_rename(
+        &preview,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&states),
+    )
+    .unwrap();
+    let renamed_game = lib.root.join("nes").join("Quest (USA).nes");
+    assert!(renamed_game.exists() && !lib.game.exists());
+    let mut left = outcome.transaction.clone();
+    left.state = TransactionState::Applying;
+    for entry in &mut left.entries {
+        entry.state = EntryState::Planned;
+        entry.applied_at_unix = None;
+    }
+    crate::dat::rename_apply::journal::write_journal(&lib.journal(), &left).unwrap();
+    let said =
+        super::game_rename::undo_rename_group(&lib.journal(), &left.transaction_id, &no_cancel());
+    let why = said.expect_err("refused: the record is behind the disk");
+    assert!(why.starts_with("Nothing was changed."), "{why}");
+    assert!(why.contains("Quest (USA).nes"), "{why}");
+    // Nothing moved and the record is left exactly as it was.
+    assert!(renamed_game.exists() && !lib.game.exists());
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let still = journals
+        .iter()
+        .find(|j| j.transaction_id == left.transaction_id)
+        .unwrap();
+    assert_eq!(still.state, TransactionState::Applying);
+    assert!(still.entries.iter().all(|e| e.state == EntryState::Planned));
+}
+
+/// Two real-world record shapes: a rename
 /// stopped before any game was renamed, and an Undo that was itself
 /// interrupted. Each locks its games (unfinished_rename_paths); the card's
 /// Undo settles it, puts every name back and frees the games.
@@ -7368,8 +7688,17 @@ fn undo_frees_the_games_of_a_rename_stopped_before_any_game_and_of_an_interrupte
             super::game_rename::unfinished_rename_paths(&left).is_some(),
             "locked until settled ({interrupted_undo})"
         );
-        super::game_rename::undo_rename_group(&lib.journal(), &left.transaction_id, &no_cancel())
-            .unwrap_or_else(|why| panic!("undo ({interrupted_undo}): {why}"));
+        let said = super::game_rename::undo_rename_group(
+            &lib.journal(),
+            &left.transaction_id,
+            &no_cancel(),
+        )
+        .unwrap_or_else(|why| panic!("undo ({interrupted_undo}): {why}"));
+        assert_eq!(
+            said == super::game_rename::NOTHING_WAS_CHANGED,
+            !interrupted_undo,
+            "{said}"
+        );
         assert!(lib.game.exists() && !renamed_game.exists());
         assert_eq!(std::fs::read(&save).unwrap(), b"quest progress");
         assert_eq!(lib.id_at(&lib.game), Some(lib.id));

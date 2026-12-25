@@ -515,10 +515,22 @@ pub(super) fn renamed_games_text(transaction: &RenameTransaction) -> Option<Stri
         .iter()
         .find_map(|entry| entry.unknown.get(APPROVAL_SURFACE_KEY))
         .and_then(|value| value.as_str());
+    // A rename that never finished never claims to have renamed: "Rename of
+    // 4 games" (CHRONOS J2 2026-12-25: "Renamed 4 games" for one that had
+    // changed nothing). Its outcome line says how it ended.
+    use archivefs_core::dat::rename_apply::model::TransactionState;
+    let verb = if matches!(
+        transaction.state,
+        TransactionState::Applying | TransactionState::RollingBack
+    ) {
+        "Rename of"
+    } else {
+        "Renamed"
+    };
     if with_folder == 0 && saves == 0 && disc_files == 0 && approver.is_none() {
-        return Some(format!("Renamed {}", plural(games.len(), "file", "files")));
+        return Some(format!("{verb} {}", plural(games.len(), "file", "files")));
     }
-    let mut text = format!("Renamed {}", plural(game_count, "game", "games"));
+    let mut text = format!("{verb} {}", plural(game_count, "game", "games"));
     if with_folder > 0 {
         text.push_str(&format!(
             " with {}",
@@ -1145,7 +1157,7 @@ fn undo_followers(record: Option<&Result<PlaylistRecord, String>>) -> Option<&'s
         .iter()
         .any(|event| event.target != Target::Romm)
         .then_some(
-            "The artwork, manuals, game lists (gamelist.xml and metadata.pegasus.txt) and playlist entries that followed the new names are put back too.",
+            "The saves, artwork, manuals, game lists (gamelist.xml and metadata.pegasus.txt) and playlist entries that followed the new names are put back too.",
         )
 }
 

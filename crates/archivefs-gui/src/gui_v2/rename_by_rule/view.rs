@@ -565,7 +565,7 @@ fn rename_reason(ui: &mut egui::Ui, ready: usize, busy: bool) {
 /// Why "Check names" cannot be pressed, and what to do, or `None`.
 fn preview_blocked_reason(busy: bool, has_games: bool) -> Option<&'static str> {
     if busy {
-        Some("EmuWiz is still working. When it finishes (or you cancel it), you can preview.")
+        Some("EmuWiz is still working. When it finishes (or you stop it), you can preview.")
     } else if !has_games {
         Some("Choose games or a platform first, then press Check names.")
     } else {

@@ -1261,11 +1261,16 @@ pub(crate) fn interrupted_renames(
     // Every rename the lock of unfinished_rename_paths holds, so none is a
     // dead end nobody can see: one left part-way, one stopped before any game
     // was renamed (its games wait), and an Undo that was itself interrupted.
+    // ORACLE review B1: every record whose lock sends the person to the card
+    // (rename_lock, the same decision the refusal reads) is on the card; and
+    // a rename stopped before any game, which locks nothing, so the person
+    // can close it with one press.
+    use archivefs_core::dat::rom_organisation::game_rename::{WayOut, rename_lock};
     let unfinished = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
-        matches!(t.state, T::Applying | T::RollingBack)
-            && t.recovery_resolution.is_none()
-            && (still_to_undo(t)
-                || t.entries
+        rename_lock(t).is_some_and(|(_, way)| way == WayOut::Card)
+            || (matches!(t.state, T::Applying | T::RollingBack)
+                && t.recovery_resolution.is_none()
+                && t.entries
                     .iter()
                     .any(|e| is_game_entry(e) && e.state == EntryState::Planned))
     };
@@ -1276,11 +1281,6 @@ pub(crate) fn interrupted_renames(
         .filter(|t| {
             unfinished(t)
                 && archivefs_core::dat::rom_organisation::is_organisation_transaction(t)
-                && (archivefs_core::dat::rom_organisation::game_rename::rename_group_of(t)
-                    .is_some()
-                    || t.entries
-                        .iter()
-                        .all(|e| e.source_path.parent() == e.destination_path.parent()))
                 && !j::is_transaction_live(journal, &t.transaction_id)
                 && !j::running_elsewhere(journal, &t.transaction_id)
         })

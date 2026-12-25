@@ -21,6 +21,25 @@ use std::time::{Duration, Instant};
 
 /// How long a step waits for the gate before it stops.
 pub const DEFAULT_BOUND: Duration = Duration::from_secs(120);
+
+/// OFF for dev.10.7 (ORACLE review B2, 2026-12-25): a checkpoint must not
+/// wait while a library transaction is open, and the entry after a wait
+/// would be moved on a pre-flight made before it. Until both hold, a
+/// refused checkpoint ends the run part-way at once, on record and on the
+/// interrupted-rename card. Test builds keep the machinery testable and can
+/// switch it off per thread ([`hooks::PAUSE_ON`]).
+pub const PAUSE_IN_PRODUCT: bool = false;
+
+fn pause_on() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        hooks::PAUSE_ON.with(|on| on.get())
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        PAUSE_IN_PRODUCT
+    }
+}
 /// How often a paused step looks again.
 pub const DEFAULT_POLL: Duration = Duration::from_secs(2);
 
@@ -158,6 +177,9 @@ pub(crate) fn retry_while_gate_closed<T>(
     if !super::writer_gate::is_older_writer_refusal(&error.to_string()) {
         return first;
     }
+    if !pause_on() {
+        return first;
+    }
     let Some(pause) = CURRENT.with(|cell| cell.borrow().clone()) else {
         return first;
     };
@@ -221,5 +243,10 @@ pub mod hooks {
         /// Called each time a paused checkpoint is about to look again.
         pub static ON_WAIT: RefCell<Option<Box<dyn FnMut()>>> =
             const { RefCell::new(None) };
+        /// Whether the pause is in force on this thread: as in the product
+        /// ([`super::PAUSE_IN_PRODUCT`]) unless a test of the pause itself
+        /// turns it on.
+        pub static PAUSE_ON: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(super::PAUSE_IN_PRODUCT) };
     }
 }
