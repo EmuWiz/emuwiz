@@ -415,6 +415,18 @@ fn state_of(outcome: &Writeback) -> (WaitingState, Option<String>, Option<PathBu
     }
 }
 
+/// The launch copy of the settings holds the player's whole settings, sign-ins
+/// included, so it goes as soon as the result is saved or put aside (never
+/// while the change waits): only a regular file inside the launch's own folder,
+/// never a link or anything else.
+fn remove_launch_copy(copy: &Path, launch_root: &Path) {
+    if copy.starts_with(launch_root)
+        && fs::symlink_metadata(copy).is_ok_and(|m| m.file_type().is_file())
+    {
+        let _ = fs::remove_file(copy);
+    }
+}
+
 /// The launch's own EmuWiz, after its write-back ran (or could not run):
 /// records the outcome; a launch still waiting is handed over to the next
 /// look, which may then finish it while this EmuWiz still runs.
@@ -426,6 +438,7 @@ pub(crate) fn finish_in_session(
     let Some(approved) = launch_root.parent() else {
         return;
     };
+    let mut settled_copy: Option<PathBuf> = None;
     let result = update_settings_waiting(approved, launch_root, |slot| {
         let Some(part) = slot.as_mut() else {
             return;
@@ -440,9 +453,19 @@ pub(crate) fn finish_in_session(
             None => part.reason = why.map(str::to_string),
         }
         part.handed_over = part.waiting();
+        if outcome.is_some() && !part.waiting() {
+            settled_copy = Some(part.copy.clone());
+        }
     });
-    if let Err(error) = result {
-        log::warn!("Cheat launch: the settings journal could not be updated: {error}");
+    match result {
+        Ok(()) => {
+            if let Some(copy) = settled_copy {
+                remove_launch_copy(&copy, launch_root);
+            }
+        }
+        Err(error) => {
+            log::warn!("Cheat launch: the settings journal could not be updated: {error}");
+        }
     }
 }
 
@@ -739,7 +762,10 @@ pub(crate) fn resume_with(
                         true,
                     );
                 }
-                Ok(()) if state != WaitingState::Waiting => place.finished(&root),
+                Ok(()) if state != WaitingState::Waiting => {
+                    place.finished(&root);
+                    remove_launch_copy(&part.copy, &root);
+                }
                 Ok(()) => {}
             }
             item(state, reason, kept, true)
