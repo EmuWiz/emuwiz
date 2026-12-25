@@ -1229,6 +1229,9 @@ impl App {
             },
         );
         self.rename_rule.art_ids = ids;
+        if actions.open_catalogues {
+            self.go(super::routes::Route::Section(super::routes::Section::Dat));
+        }
         if actions.preview || actions.rechoose {
             self.rename_rule.art_ids = self.rule_game_ids();
             let games = self.rule_games();
@@ -1315,6 +1318,8 @@ pub(super) struct CardActions {
     pub finish_pending: bool,
     /// "Check these N games": check exactly the games waiting for a check.
     pub check_games: bool,
+    /// "Open DAT Catalogues": no installed catalogue names these games.
+    pub open_catalogues: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.
@@ -1735,6 +1740,7 @@ mod tests {
                 actions.undo |= found.undo;
                 actions.rechoose |= found.rechoose;
                 actions.check_games |= found.check_games;
+                actions.open_catalogues |= found.open_catalogues;
             });
         });
         (output, actions)
@@ -2235,7 +2241,7 @@ mod tests {
                 &["Change rule", "Ready to rename: 2", "Rename 2 files"],
                 zoom,
             );
-            assert!(text_rect(&output, "Preview names").is_none());
+            assert!(text_rect(&output, "Check names").is_none());
             // Change opens it again, with nothing removed.
             click(&ctx, &mut state, "Change rule");
             card_frame(&ctx, &mut state, Vec::new());
@@ -2247,7 +2253,7 @@ mod tests {
                     "Template",
                     "Tidy up names",
                     "Catalogue name",
-                    "Preview names",
+                    "Check names",
                     "Ready to rename: 2",
                     "Rename 2 files",
                 ],
