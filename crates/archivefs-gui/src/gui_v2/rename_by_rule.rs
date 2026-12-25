@@ -1048,10 +1048,10 @@ pub(super) fn preview_details(
         ));
     }
     if !preview.saves.is_empty() {
-        lines.push(format!(
-            "{} save file(s) follow the new name.",
-            preview.saves.len()
-        ));
+        lines.push(match preview.saves.len() {
+            1 => "1 save file follows the new name.".to_string(),
+            n => format!("{n} save files follow the new name."),
+        });
     }
     lines.push(
         if keep_title {
