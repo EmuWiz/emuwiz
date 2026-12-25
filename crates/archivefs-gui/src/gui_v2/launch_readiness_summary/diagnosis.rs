@@ -598,10 +598,20 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+/// A WHDLoad refusal that has its own plain sentence (no start-up file, an
+/// unpacked folder, two sets of settings, ...): that sentence is the reason, not
+/// "a safety check declined".
+const WHDLOAD_OWN_REASON: Wording = Wording {
+    cause: Cause::SafetyRefusal,
+    title: "EmuWiz will not start this Amiga game as it is",
+    why: "That is the exact reason from EmuWiz's check of this game and your Amiga emulator's settings. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
 const WHDLOAD_HELPER_MISSING: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "An Amiga file this game needs is missing",
-    why: "WHDLoad games need a small Amiga program and an Amiga Kickstart that the emulator has to have. Your game file was found and is unchanged.",
+    why: "WHDLoad games need a small Amiga program called WHDLoad and a Kickstart, the system software that was built into the Amiga. The emulator has to have both. Your game file was found and is unchanged.",
     fix: Some(ReadinessAction::RecheckReadiness),
 };
 
@@ -737,6 +747,11 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
         LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
         LaunchBlockerKind::WhdloadExecutableMissing => WHDLOAD_PROGRAM_MISSING,
         LaunchBlockerKind::WhdloadHelperMissing => WHDLOAD_HELPER_MISSING,
+        LaunchBlockerKind::WhdloadTargetMissing
+        | LaunchBlockerKind::WhdloadSlaveMissing
+        | LaunchBlockerKind::WhdloadProfileAmbiguous
+        | LaunchBlockerKind::WhdloadTargetUnsupported
+        | LaunchBlockerKind::WhdloadSlaveNotBound => WHDLOAD_OWN_REASON,
         LaunchBlockerKind::AmiberryContentFormatUnsupported if adapter == Some("amiberry") => {
             AMIBERRY_REFUSES_FILE
         }
@@ -1042,6 +1057,7 @@ fn emulator_stopped_text(technical: &str) -> bool {
     let lower = technical.to_ascii_lowercase();
     [
         "after it started",
+        "stopped with an error",
         "exited with",
         "terminated by signal",
         "stop code",
@@ -1065,7 +1081,11 @@ impl LaunchFailure {
     /// `technical` is what the launch state keeps: a sentence, or a rendered
     /// error with the sentence in it. `message` says it in general.
     pub(crate) fn new(message: Option<&str>, technical: String) -> Self {
-        let said = said_in(&technical);
+        // What the program printed comes after the plain sentence and is never
+        // read as words (see `ended_words`).
+        let said = said_in(crate::launch_readiness_page::ended_words::sentence_of(
+            &technical,
+        ));
         let reason = match (message, said) {
             (Some(message), Some(said)) if !message.contains(said.as_str()) => {
                 format!("{message} {said}")
@@ -1234,7 +1254,7 @@ impl Attempt {
                 ..
             } => "The emulator started, then stopped with an error.",
             Self::CouldNotStart { .. } => "The emulator could not be started.",
-            Self::EndedQuickly { .. } => "The emulator closed shortly after it was started.",
+            Self::EndedQuickly { .. } => QUICK_CLOSE_EMULATOR,
         }
     }
 
@@ -1251,9 +1271,7 @@ impl Attempt {
             Self::CouldNotStart { .. } => {
                 "EmuWiz tried to start the emulator and it did not start."
             }
-            Self::EndedQuickly { .. } => {
-                "EmuWiz cannot yet tell why it closed. The emulator's own messages or settings may say more."
-            }
+            Self::EndedQuickly { .. } => QUICK_CLOSE_NOTHING_TO_DO,
         }
     }
 
@@ -1336,6 +1354,19 @@ impl Attempt {
 /// starting is shown as "closed shortly after it was started". It is an
 /// EmuWiz display rule, not a backend success/failure boundary.
 const QUICK_EXIT: Duration = Duration::from_secs(5);
+
+/// What every place says when an emulator closed within seconds without
+/// reporting an error (it must not sound like a fault: the player may simply
+/// have closed it). One wording for Game Details, Game Doctor and the Big
+/// Picture browser.
+pub(crate) const QUICK_CLOSE_EMULATOR: &str =
+    "The emulator closed after a few seconds without reporting an error.";
+pub(crate) const QUICK_CLOSE_NOTHING_TO_DO: &str = "If you closed it yourself, there's nothing to do. Otherwise the emulator's own messages or settings may say more.";
+
+/// [`QUICK_CLOSE_EMULATOR`] for a named subject, such as a game's title.
+pub(crate) fn quick_close_headline(subject: &str) -> String {
+    format!("{subject} closed after a few seconds without reporting an error.")
+}
 
 /// Remembers the last launch attempt for the game it belongs to.
 #[derive(Debug, Default)]

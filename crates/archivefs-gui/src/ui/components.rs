@@ -890,10 +890,22 @@ pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) 
     ui.push_id(label, |ui| {
         ui.label(label);
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 96.0 - ui.spacing().item_spacing.x).max(1.0);
+            // The button takes what its words need (more with a larger font), so
+            // it is measured, not guessed, and never runs off the page.
+            let words = egui::WidgetText::from("Browse…").into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            let button = (words.size().x + 2.0 * ui.spacing().button_padding.x).max(96.0);
+            // A field draws its margin around the width it is given.
+            let margin = 8.0;
+            let width =
+                (ui.available_width() - button - margin - ui.spacing().item_spacing.x).max(1.0);
             ui.add_sized(egui::vec2(width, 30.0), egui::TextEdit::singleline(value));
             let pick_clicked = ui
-                .add_sized(egui::vec2(96.0, 30.0), egui::Button::new("Browse…"))
+                .add_sized(egui::vec2(button, 30.0), egui::Button::new("Browse…"))
                 .clicked();
             if let Some(path) = crate::ui::picker::Dialog::new()
                 .of((ui.id(), label))
@@ -1431,6 +1443,32 @@ pub(crate) fn summary_value(ui: &mut egui::Ui, label: &str, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the size of text and the padding EmuWiz uses, the button was wider
+    /// than the room kept for it and ran off the page.
+    #[test]
+    fn the_folder_pickers_button_stays_on_the_page() {
+        let context = egui::Context::default();
+        context.style_mut(|style| {
+            style.spacing.button_padding = egui::vec2(16.0, 10.0);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(20.0));
+        });
+        let mut ends = (0.0, f32::MAX);
+        for _ in 0..3 {
+            let _ = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    ui.set_max_width(600.0);
+                    let page = ui.max_rect().right();
+                    let mut folder = String::new();
+                    let shown = ui.scope(|ui| folder_picker(ui, "Folder", &mut folder));
+                    ends = (page, shown.response.rect.right());
+                });
+            });
+        }
+        assert!(ends.1 <= ends.0 + 0.5, "{ends:?}");
+    }
 
     /// The path line asked for a few points more than its window had, so a
     /// resizable window grew with every frame until it left the screen.

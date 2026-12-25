@@ -297,7 +297,10 @@ fn a_blue_request_runs_reports_exit_relaunches_and_never_writes_the_game() {
             assert_eq!(exit_failure(&launched).is_some(), code != 0);
             if code != 0 {
                 let detail = exit_failure(&launched).unwrap();
-                assert!(detail.contains("Atari800 failed"), "{detail}");
+                assert!(
+                    detail.contains("Atari800 started, then stopped with an error"),
+                    "{detail}"
+                );
             }
         }
         assert_eq!(std::fs::read(&fixture.game).unwrap(), before);
