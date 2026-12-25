@@ -23,6 +23,8 @@ use std::fs::File;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use archivefs_memscan::MemoryBackend;
@@ -41,6 +43,58 @@ pub const QUIT_WAIT: Duration = Duration::from_secs(5);
 /// How long a told-to-stop child may take before it is killed.
 pub const TERM_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
+
+/// Set by Stop, closing the app and Ctrl+C while a start is going on: the
+/// start then ends at once and clears its folder. One session starts at a time.
+static START_CANCEL: AtomicBool = AtomicBool::new(false);
+static START_STATUS: Mutex<Option<StartStatus>> = Mutex::new(None);
+
+/// What a start that has not finished is waiting for, and for how long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartStatus {
+    pub text: String,
+    pub waited: Duration,
+}
+
+/// Asks the start that is going on to end now. Safe in a signal handler.
+pub fn cancel_start() {
+    START_CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// Says what a start is busy with before it waits for the emulator (`None`
+/// clears it).
+pub fn note_start(text: Option<&str>) {
+    set_start_status(
+        &START_STATUS,
+        text.map(|text| StartStatus {
+            text: text.to_string(),
+            waited: Duration::ZERO,
+        }),
+    );
+}
+
+/// Forgets an earlier Stop. Called just before a new session's lane is made.
+pub fn clear_cancel() {
+    START_CANCEL.store(false, Ordering::SeqCst);
+}
+
+/// The start's latest "not yet", for the page and the command line.
+pub fn start_status() -> Option<StartStatus> {
+    START_STATUS.lock().ok().and_then(|s| s.clone())
+}
+
+fn set_start_status(slot: &Mutex<Option<StartStatus>>, status: Option<StartStatus>) {
+    if let Ok(mut slot) = slot.lock() {
+        *slot = status;
+    }
+}
+
+/// Where a start listens for Stop and says what it waits for. The program's
+/// own start uses the two statics above; tests use their own.
+pub(crate) struct StartControl<'a> {
+    pub cancel: &'a AtomicBool,
+    pub status: &'a Mutex<Option<StartStatus>>,
+}
 
 /// How to start the emulator. Built by [`StandaloneEmulator::prepare`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +208,8 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
     {
         return Err(format!("{name:?} is not a plain file name"));
     }
-    let told = |e: std::io::Error| format!("{}: {e}", source.display());
+    // The file's own name stays out of the words: it may name a licence.
+    let told = |e: std::io::Error| format!("a file could not be copied ({})", e.kind());
     let mut original = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -162,13 +217,10 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
         .map_err(told)?;
     let before = original.metadata().map_err(told)?;
     if !before.is_file() {
-        return Err(format!("{} is not a plain file", source.display()));
+        return Err("a file to copy is not a plain file".to_string());
     }
     if before.len() > MAX_SAVE_COPY {
-        return Err(format!(
-            "{} is larger than a session copies",
-            source.display()
-        ));
+        return Err("a file to copy is larger than a session copies".to_string());
     }
     let destination = into.join(name);
     let mut copy = std::fs::OpenOptions::new()
@@ -177,7 +229,7 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&destination)
-        .map_err(|e| format!("{}: {e}", destination.display()))?;
+        .map_err(|e| format!("a copied file could not be written ({})", e.kind()))?;
     let copied = std::io::copy(&mut (&mut original).take(MAX_SAVE_COPY + 1), &mut copy)
         .and_then(|n| copy.flush().map(|()| n));
     let after = original.metadata();
@@ -194,7 +246,7 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
             let _ = std::fs::remove_file(&destination);
             Err(match other {
                 Err(e) => told(e),
-                Ok(_) => format!("{} changed while it was copied", source.display()),
+                Ok(_) => "a file changed while it was copied".to_string(),
             })
         }
     }
@@ -247,11 +299,38 @@ pub trait StandaloneEmulator {
     /// returning a backend. An `Err` means "not ready yet".
     fn connect(&mut self, scratch: &Path, deadline: Instant) -> Result<Self::Backend, String>;
 
+    /// After a failed `connect`: the emulator can never become ready, so the
+    /// start ends now, with this reason, instead of at the deadline.
+    fn gave_up(&self) -> Option<String> {
+        None
+    }
+
+    /// Lines the player must see with a started session (the page shows
+    /// them; the command line prints them).
+    fn start_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A line added to every failed start: what the player can put right.
+    fn failure_note(&self) -> Option<String> {
+        None
+    }
+
     /// The saves this session played on, each with the player's original
     /// it was copied from: what "keep the progress made in this session"
     /// would put back. Empty when the session has nothing to keep (a fresh
     /// game with no home for its saves, or an emulator that cannot say).
     fn progress(&mut self, _scratch: &Path) -> Vec<Progress> {
+        Vec::new()
+    }
+
+    /// Called once the emulator has stopped, before the session folder goes.
+    /// `ended`: the program really ended by itself after it was asked to
+    /// (whatever its exit code), and was not stopped by EmuWiz. Whatever the
+    /// emulator wants to take out of the session (a cache) it takes here.
+    /// Nothing here can fail the close; what could not be done is returned
+    /// as words, for the closing message.
+    fn after_exit(&mut self, _scratch: &Path, _ended: bool) -> Vec<String> {
         Vec::new()
     }
 
@@ -331,6 +410,20 @@ fn ask_descendant_to_terminate(child: &Child, name: &str) -> Result<(), String> 
 /// Waits up to `wait` for the child to leave; says whether it left by itself
 /// **and** reported success. A crash, a kill or an unreadable status is not
 /// a clean exit.
+/// Waits up to `wait` for the child to end; its exit status when it did.
+fn left_in_time(child: &mut Child, wait: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => return None,
+            Ok(None) => std::thread::sleep(POLL),
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn left_cleanly(child: &mut Child, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
@@ -407,6 +500,8 @@ pub struct Closed {
     /// It had to be told to stop, or killed.
     pub forced: bool,
     pub scratch: Discard,
+    /// What the emulator could not do at the end (for the closing message).
+    pub notes: Vec<String>,
 }
 
 pub struct Waits {
@@ -500,7 +595,22 @@ fn last_output(root: &Path) -> String {
     let lines: Vec<String> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| line.chars().take(300).collect())
+        // A licence file's name is never shown.
+        .map(|line| {
+            line.split(' ')
+                .map(|word| {
+                    if word.contains(".rap") {
+                        "<licence file>"
+                    } else {
+                        word
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(300)
+                .collect()
+        })
         .collect();
     let tail = &lines[lines.len().saturating_sub(LAST_OUTPUT_LINES)..];
     if tail.is_empty() {
@@ -529,12 +639,36 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
     /// `content` and connects. On any failure the child is stopped and the
     /// scratch folder discarded before the error is returned.
     pub fn start(
+        emulator: E,
+        parent: &Path,
+        content: &Path,
+        saves: SaveChoice,
+        environment: &Environment,
+        waits: Waits,
+    ) -> Result<Self, String> {
+        let control = StartControl {
+            cancel: &START_CANCEL,
+            status: &START_STATUS,
+        };
+        Self::start_controlled(
+            emulator,
+            parent,
+            content,
+            saves,
+            environment,
+            waits,
+            &control,
+        )
+    }
+
+    pub(crate) fn start_controlled(
         mut emulator: E,
         parent: &Path,
         content: &Path,
         saves: SaveChoice,
         environment: &Environment,
         waits: Waits,
+        control: &StartControl<'_>,
     ) -> Result<Self, String> {
         let scratch = ScratchFolder::create(parent)?;
         let root = scratch.scratch();
@@ -598,28 +732,67 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
                 );
             }
         };
-        let deadline = Instant::now() + waits.connect;
+        let began = Instant::now();
+        let deadline = began + waits.connect;
+        let ended = |scratch: ScratchFolder, child: OwnChild, why: String, note: Option<String>| {
+            let why = match note {
+                Some(note) => format!("{why} {note}"),
+                None => why,
+            };
+            drop(child);
+            set_start_status(control.status, None);
+            control.cancel.store(false, Ordering::SeqCst);
+            scratch.discard();
+            Err(why)
+        };
         let backend = loop {
+            if control.cancel.load(Ordering::SeqCst) {
+                return ended(scratch, child, "The start was stopped.".into(), None);
+            }
             if let Ok(Some(status)) = child.child.try_wait() {
                 let said = last_output(&root);
-                return fail(
+                return ended(
                     scratch,
+                    child,
                     format!("the emulator closed by itself ({status}).{said}"),
+                    emulator.failure_note(),
                 );
             }
             match emulator.connect(&root, deadline) {
                 Ok(backend) => break backend,
                 Err(why) if Instant::now() >= deadline => {
-                    drop(child);
                     let said = last_output(&root);
-                    return fail(
+                    return ended(
                         scratch,
+                        child,
                         format!("the emulator did not become ready: {why}.{said}"),
+                        None,
                     );
                 }
-                Err(_) => std::thread::sleep(POLL * 4),
+                Err(why) => {
+                    if let Some(reason) = emulator.gave_up() {
+                        let said = last_output(&root);
+                        return ended(scratch, child, format!("{reason} ({why}).{said}"), None);
+                    }
+                    set_start_status(
+                        control.status,
+                        Some(StartStatus {
+                            text: why,
+                            waited: began.elapsed(),
+                        }),
+                    );
+                    // In short steps, so Stop is heard within a moment.
+                    for _ in 0..4 {
+                        if control.cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(POLL);
+                    }
+                }
             }
         };
+        set_start_status(control.status, None);
+        control.cancel.store(false, Ordering::SeqCst);
         Ok(Self {
             emulator,
             backend,
@@ -699,10 +872,17 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         }
         // Clean only when it was asked, left within the wait and reported
         // success: a crash or a forced stop is never called clean.
-        let quit_cleanly = asked && left_cleanly(&mut child.child, quit_wait);
+        let exit = if asked {
+            left_in_time(&mut child.child, quit_wait)
+        } else {
+            None
+        };
+        let quit_cleanly = exit.is_some_and(|status| status.success());
+        let ended = exit.is_some();
         // The child is stopped (if it has not left) before its saves are
         // read or their folder goes.
         drop(child);
+        let notes = emulator.after_exit(&root, ended);
         let mut not_kept = Vec::new();
         if let Some(keeper) = keeper {
             for mut progress in emulator.progress(&root) {
@@ -724,6 +904,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
             quit_cleanly,
             forced: !quit_cleanly,
             scratch,
+            notes,
         }
     }
 }

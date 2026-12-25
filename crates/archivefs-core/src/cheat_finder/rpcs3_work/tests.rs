@@ -547,3 +547,33 @@ fn live_rpcs3_after_the_death_what_is_left() {
         }
     }
 }
+
+#[test]
+fn a_game_paused_in_the_emulators_own_window_is_not_changed_or_started() {
+    let mut fake = game();
+    fake.still = true;
+    let mut backend = Rpcs3Backend::new(GdbRemote::connect(fake).unwrap(), "TEST00001");
+    backend.probe().unwrap();
+    let mut w = Rpcs3Work::new(backend, "TEST00001", "build-1");
+    w.write_binding("s1", PROFILE_ID).unwrap();
+    w.resume().unwrap();
+    match once(&mut w, &set(GOLD, u32be(7))) {
+        WriteOutcome::Refused(why) => assert_eq!(why.0, super::NOT_MOVING),
+        other => panic!("{}", short(&other)),
+    }
+    // Nothing was changed, and writing is still open for when it runs.
+    assert_eq!(
+        w.read(u64::from(GOLD), 4).unwrap().bytes,
+        100u32.to_be_bytes()
+    );
+}
+
+#[test]
+fn a_running_game_is_changed_as_before_the_check_was_added() {
+    let mut w = bound();
+    w.resume().unwrap();
+    assert!(matches!(
+        once(&mut w, &set(GOLD, u32be(7))),
+        WriteOutcome::Written(_)
+    ));
+}

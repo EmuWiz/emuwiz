@@ -240,3 +240,15 @@ fn a_short_read_is_an_error_not_wrong_bytes() {
     let mut b = backend(fake);
     assert!(b.probe().is_err() || b.read(0x3000_0010, 4).is_err());
 }
+
+#[test]
+fn a_mapping_that_ends_inside_a_block_is_cut_at_its_last_page() {
+    // Measured on a real game: a stack ended 0x1000 bytes into its block,
+    // and a read of the whole block came back short.
+    let mut fake = game();
+    fake.memory[1].1.truncate(0x3000);
+    let mut ps3 = backend(fake);
+    ps3.probe().unwrap();
+    let spans: Vec<_> = ps3.regions().iter().map(|r| (r.start, r.len)).collect();
+    assert_eq!(spans, [(0x1_0000, 0x2_0000), (0x3000_0000, 0x3000)]);
+}

@@ -23,6 +23,9 @@ pub(crate) struct Fake {
     pub(crate) close_after_write: bool,
     /// Reads answer half of what was asked.
     pub(crate) short_reads: bool,
+    /// A game paused in RPCS3's own window: running as far as the stub
+    /// knows, but its memory never changes.
+    pub(crate) still: bool,
     closed: bool,
 }
 
@@ -45,6 +48,16 @@ impl Fake {
         }
         if text == "vCont;c" {
             self.running = true;
+            // A game that runs changes something: its last heap byte counts.
+            if !self.still {
+                for (start, data) in &mut self.memory {
+                    if *start >= 0x3000_0000
+                        && let Some(last) = data.last_mut()
+                    {
+                        *last = last.wrapping_add(1);
+                    }
+                }
+            }
         } else if text.starts_with("qSupported") {
             self.answer(b"PacketSize=1200");
         } else if let Some(rest) = text.strip_prefix('m') {
