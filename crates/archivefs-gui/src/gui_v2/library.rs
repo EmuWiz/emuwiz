@@ -620,6 +620,16 @@ impl Game {
                 state.holds_nothing() || self.archive.last_verified_missing_at.is_some()
             })
     }
+    /// The short mark for the card and the game page, in the shared
+    /// folder-state words ("not connected", "folder missing", ...). Read from
+    /// the state already stored with the game: no filesystem look. `None`
+    /// while the check is still running and for a game that is there.
+    pub fn drive_mark(&self) -> Option<&'static str> {
+        if self.storage_pending || !self.unavailable() {
+            return None;
+        }
+        self.storage.map(super::home_blue::front::folder_state_name)
+    }
     /// Why it is not there now, if it is not.
     pub fn not_here(&self) -> Option<&'static str> {
         if self.storage_pending {

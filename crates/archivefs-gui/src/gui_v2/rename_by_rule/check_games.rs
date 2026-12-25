@@ -478,6 +478,25 @@ pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
     page_kit::primary_button(ui, &label).clicked()
 }
 
+/// A check already found that these games' system has no catalogue: checking
+/// again would say the same, so the page offers the way to get one instead.
+pub(super) fn needs_a_catalogue(state: &RuleState) -> bool {
+    state_has_needs_catalogue(state)
+}
+
+/// Mr Wizzy's line for that dead end: it agrees with what the check just said.
+pub(super) fn no_catalogue_wizzy_line(unchecked: usize) -> String {
+    format!(
+        "I can't name {} yet: there is no catalogue for {} system. Add one under DAT Catalogues, then check again.",
+        if unchecked == 1 {
+            "this game"
+        } else {
+            "these games"
+        },
+        if unchecked == 1 { "its" } else { "their" },
+    )
+}
+
 fn state_has_needs_catalogue(state: &RuleState) -> bool {
     state.check_games.summary.as_ref().is_some_and(|summary| {
         summary
@@ -655,5 +674,32 @@ mod first_system_tests {
     #[test]
     fn no_system_is_named_before_a_check_found_a_missing_catalogue() {
         assert_eq!(first_system_without_catalogue(&RuleState::default()), None);
+    }
+}
+
+#[cfg(test)]
+mod dead_end_words_tests {
+    use super::*;
+
+    #[test]
+    fn mr_wizzy_agrees_with_the_check_instead_of_asking_for_it_again() {
+        let line = no_catalogue_wizzy_line(3);
+        assert!(
+            line.contains("there is no catalogue for their system"),
+            "{line}"
+        );
+        assert!(!line.contains("Check them now"), "{line}");
+        assert!(no_catalogue_wizzy_line(1).contains("its system"));
+    }
+
+    #[test]
+    fn nothing_needs_a_catalogue_before_a_check_has_run() {
+        assert!(!needs_a_catalogue(&RuleState::default()));
+    }
+
+    #[test]
+    fn the_not_ready_hint_does_not_name_a_button_that_is_not_there() {
+        let hint = super::super::view::rename_blocked_reason_for_tests();
+        assert!(!hint.contains("Press Check names"), "{hint}");
     }
 }

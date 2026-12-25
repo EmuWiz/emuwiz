@@ -2937,7 +2937,16 @@ impl NativeWorkflows {
     ) {
         use launch_readiness_summary::source_availability::{Answer, apply, apply_pending};
         match self.source_check.borrow_mut().poll(path, repaint) {
-            Answer::Known(result) => apply(summary, &result),
+            Answer::Known(result) => {
+                apply(summary, &result);
+                // Says which folder, and whether its drive is away or not
+                // answering, in words, with the way to the folders page.
+                launch_readiness_summary::name_the_drive(
+                    summary,
+                    path,
+                    crate::storage_gate::watch().unavailable(path).is_some(),
+                );
+            }
             // Nothing was built without an answer: the card says what it
             // is waiting for.
             Answer::Pending

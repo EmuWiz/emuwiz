@@ -2776,8 +2776,14 @@ pub fn load_source_folder_configs_default() -> Result<Vec<SourceFolderConfig>> {
 
 pub fn load_source_folder_configs_from(path: impl AsRef<Path>) -> Result<Vec<SourceFolderConfig>> {
     let path = path.as_ref();
-    let contents = fs::read_to_string(path)
-        .map_err(|source| ArchiveFsError::io(path.to_path_buf(), source))?;
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        // A settings folder without config.toml is what a fresh installation
+        // looks like: nothing is set yet, not a failure. Only a file that is
+        // there and cannot be read or understood is an error.
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(ArchiveFsError::io(path.to_path_buf(), source)),
+    };
     parse_source_folder_configs(&contents)
 }
 
@@ -19561,3 +19567,31 @@ mod tests {
 
 /// Read-only optical/floppy/tape release and media topology planning.
 pub mod media_set;
+
+#[cfg(test)]
+mod missing_config_tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_folder_without_config_toml_means_nothing_is_set_yet() {
+        let folder = tempfile::tempdir().unwrap();
+        let found = load_source_folder_configs_from(folder.path().join("config.toml")).unwrap();
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_config_toml_that_cannot_be_understood_is_still_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::write(&path, "[[source]\nbroken").unwrap();
+        assert!(load_source_folder_configs_from(&path).is_err());
+    }
+
+    #[test]
+    fn a_config_toml_that_is_a_folder_is_still_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::create_dir(&path).unwrap();
+        assert!(load_source_folder_configs_from(&path).is_err());
+    }
+}

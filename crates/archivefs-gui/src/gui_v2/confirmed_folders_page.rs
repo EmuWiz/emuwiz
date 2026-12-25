@@ -590,9 +590,9 @@ impl App {
         let mut undo = false;
         let mut hide = false;
         page_kit::card_frame(ui, |ui| {
+            // One sentence on its own lines; the buttons are a row below it.
+            ui.add(egui::Label::new(text).wrap());
             ui.horizontal_wrapped(|ui| {
-                ui.label(text);
-                ui.label("Set from the folder names; nothing was renamed or moved.");
                 if ui.button("Show").clicked() {
                     show = true;
                 }
@@ -2013,5 +2013,16 @@ mod told_apart_tests {
         assert_eq!(told_apart(a, all.iter().copied()), "vc-4000 (in games)");
         assert_eq!(told_apart(b, all.iter().copied()), "vc-4000 (in roms)");
         assert_eq!(told_apart(c, all.iter().copied()), "amiga");
+    }
+}
+
+#[cfg(test)]
+mod notice_words_tests {
+    #[test]
+    fn the_folder_names_notice_says_things_once_and_puts_its_buttons_below() {
+        let source = include_str!("confirmed_folders_page.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        assert!(!code.contains("Set from the folder names; nothing was renamed or moved."));
+        assert!(code.contains("egui::Label::new(text).wrap()"));
     }
 }
