@@ -904,7 +904,7 @@ impl EmulatorInventoryPageState {
             }
             let (_, size, why) = self.blue.review_notes.clone().unwrap_or_default();
             ui.strong(format!(
-                "{} {} \u{2192} {}: the old program is kept ({size}) at {}.",
+                "{} {} to {}: the old program is kept ({size}) at {}.",
                 review.installation.emulator.label(),
                 plan.installed_version,
                 plan.new_version,

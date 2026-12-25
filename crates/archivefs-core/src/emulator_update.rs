@@ -297,7 +297,10 @@ impl UpdateDownloader for HttpsUpdateDownloader {
                 .http_status_as_error(false)
                 .timeout_global(Some(DOWNLOAD_CEILING))
                 .timeout_connect(Some(DOWNLOAD_ANSWER))
-                .timeout_recv_response(Some(DOWNLOAD_ANSWER))
+                // The answer limit would also run while the body is read
+                // (ureq 3): only silence may end a download, never its length.
+                .timeout_recv_response(None)
+                .timeout_recv_body(Some(DOWNLOAD_ANSWER))
         })
         .new_agent();
         let mut current = url.to_string();
@@ -2778,19 +2781,35 @@ pub fn compare_installation(
                     &metadata.version,
                 )
             } {
-                let status = match ordering {
-                    std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
-                    std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
-                    std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
-                };
-                (
-                    Some(metadata.version),
-                    channel,
-                    metadata.source,
-                    metadata.provenance,
-                    status,
-                    None,
-                )
+                // The file itself outranks its label: byte-identical to the
+                // newest official file means up to date, whatever it is called.
+                if ordering == std::cmp::Ordering::Less
+                    && unknown_version_matches_release(installation, &metadata.asset_digests)
+                        == Some(true)
+                {
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpToDate,
+                        Some("The file is exactly the newest official release (its SHA-256 matches the published one), whatever its version label says.".into()),
+                    )
+                } else {
+                    let status = match ordering {
+                        std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
+                        std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
+                        std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
+                    };
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        status,
+                        None,
+                    )
+                }
             } else {
                 (
                     Some(metadata.version),
