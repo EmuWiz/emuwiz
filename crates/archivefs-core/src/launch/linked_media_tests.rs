@@ -989,3 +989,124 @@ fn a_start_during_the_process_scan_is_turned_away_and_the_layout_survives() {
     // Lets the abandoned reader go.
     drop(silent);
 }
+
+/// EmuWiz restarted while the game kept running from its layout, and the
+/// disc's files have changed since: starting it again must not replace the
+/// links the running program reads. The same layout is used again as before.
+#[test]
+fn a_changed_layout_is_not_built_over_one_a_program_is_still_using() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "StillPlaying");
+    let link = f.link("library/psx/StillPlaying.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let launch_path = staged.launch_path.clone();
+    let links_before: Vec<_> = media
+        .members
+        .iter()
+        .map(|member| fs::read_link(dir.join(&member.name)).unwrap())
+        .collect();
+    drop(staged);
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let proc_root = f.p("proc-in-use");
+    let boot = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // A made-up process folder (never the real one, so a busy machine cannot
+    // change the answer): the emulator was given the layout's launch file.
+    let command = launch_path.as_os_str().as_bytes().to_vec();
+    fake_proc(
+        &proc_root,
+        euid,
+        boot,
+        &[(400, &command, Some(Path::new("/")), 5000)],
+    );
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(proc_root.clone()));
+    // The same files: the layout is used again.
+    let again = stage_linked_media(&f.managed(), &media).expect("unchanged is reused");
+    drop(again);
+    // A member now points elsewhere: refused with the plain statement that a
+    // program uses it, and nothing was replaced.
+    let mut changed = media.clone();
+    changed.members[0].real = f.p("store/elsewhere.bin");
+    let refusal = stage_linked_media(&f.managed(), &changed).unwrap_err();
+    assert!(
+        refusal.contains("is still in use by a program"),
+        "{refusal}"
+    );
+    let links_after: Vec<_> = media
+        .members
+        .iter()
+        .map(|member| fs::read_link(dir.join(&member.name)).unwrap())
+        .collect();
+    assert_eq!(links_before, links_after, "no link was replaced");
+    // Once the program is gone the changed layout can be built.
+    fake_proc(&proc_root, euid, boot, &[]);
+    fs::remove_dir_all(proc_root.join("400")).unwrap();
+    stage_linked_media(&f.managed(), &changed).expect("nothing uses it any more");
+
+    // A layout that only gets smaller (a sheet edited to name fewer files)
+    // is refused too while a program uses it: the links it drops are read.
+    let mut bigger = media.clone();
+    let mut extra = bigger.members[0].clone();
+    extra.name = PathBuf::from("extra-track.bin");
+    bigger.members.push(extra);
+    let staged = stage_linked_media(&f.managed(), &bigger).unwrap();
+    let launch_path = staged.launch_path.clone();
+    drop(staged);
+    let command = launch_path.as_os_str().as_bytes().to_vec();
+    fake_proc(
+        &proc_root,
+        euid,
+        boot,
+        &[(401, &command, Some(Path::new("/")), 5000)],
+    );
+    let refusal = stage_linked_media(&f.managed(), &media).unwrap_err();
+    assert!(
+        refusal.contains("is still in use by a program"),
+        "{refusal}"
+    );
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+}
+
+/// A program that could not be looked into is not named as the one using the
+/// disc: the player is told EmuWiz cannot be sure, and what to close.
+#[test]
+fn a_program_that_cannot_be_looked_into_is_not_blamed_as_the_one_using_the_disc() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "ChatOpen");
+    let link = f.link("library/psx/ChatOpen.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    drop(stage_linked_media(&f.managed(), &media).unwrap());
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let boot = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let proc_root = f.p("proc-unsure");
+    // Started after the layout was made, command line unreadable: cannot be ruled out.
+    fake_proc(
+        &proc_root,
+        euid,
+        boot,
+        &[(500, b"x", Some(Path::new("/")), 5000)],
+    );
+    let program = proc_root.join("500");
+    fs::remove_file(program.join("cmdline")).unwrap();
+    fs::create_dir(program.join("cmdline")).unwrap();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(proc_root));
+    let mut changed = media.clone();
+    changed.members[0].real = f.p("store/elsewhere.bin");
+    let refusal = stage_linked_media(&f.managed(), &changed).unwrap_err();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+    assert!(refusal.contains("can't be sure"), "{refusal}");
+    assert!(refusal.contains("Nothing was changed"), "{refusal}");
+    assert!(
+        !refusal.contains("is still in use by a program"),
+        "{refusal}"
+    );
+}
