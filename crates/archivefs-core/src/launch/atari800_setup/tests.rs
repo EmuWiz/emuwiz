@@ -1123,10 +1123,10 @@ fn a_group_writable_program_is_never_run_to_check_and_can_be_used_after_confirmi
     unchecked_program_can_be_used_after_one_confirmation(
         |program| {
             std::fs::copy(native, program).unwrap();
-            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o775)).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o757)).unwrap();
         },
         &check_atari800_version,
-        "group- or world-writable",
+        "can be changed by other users",
     );
 }
 
