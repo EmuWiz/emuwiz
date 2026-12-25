@@ -1484,7 +1484,7 @@ fn other_sections(versions_known: bool, versions: bool, titles: bool) -> OtherSe
 
 /// Why the row list is empty, so each cause gets its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EmptyCause {
+pub(super) enum EmptyCause {
     NoHistory,
     NoUndoable,
     NoFailed,
