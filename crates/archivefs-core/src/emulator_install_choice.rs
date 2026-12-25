@@ -712,6 +712,39 @@ pub fn get_in_force(emulator_id: &str) -> Option<Choice> {
     }
 }
 
+/// What the player has said about one program, from the two ways they can say
+/// it: a program path set by hand (an executable override file) and the
+/// installation chosen in Emulator Setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgramAnswer {
+    /// Neither was given: the finder's own rules apply.
+    Nothing,
+    /// Exactly this program is the player's choice ("Chosen by you").
+    Chosen(PathBuf),
+    /// Both were given and name different programs, and nothing says which is
+    /// newer (the saved choices carry no time): ask once, start neither.
+    Conflict { by_hand: PathBuf, saved: PathBuf },
+}
+
+/// A program path set by hand IS the player's choice. Nothing is deleted or
+/// rewritten: the answer is worked out, never stored.
+#[must_use]
+pub fn program_answer(emulator_id: &str, by_hand: Option<&Path>) -> ProgramAnswer {
+    let saved = get_in_force(emulator_id).and_then(|choice| choice.path().map(Path::to_path_buf));
+    match (by_hand, saved) {
+        (None, None) => ProgramAnswer::Nothing,
+        (Some(path), None) => ProgramAnswer::Chosen(path.to_path_buf()),
+        (None, Some(path)) => ProgramAnswer::Chosen(path),
+        (Some(hand), Some(saved)) if same_program(&saved, hand) => {
+            ProgramAnswer::Chosen(hand.to_path_buf())
+        }
+        (Some(hand), Some(saved)) => ProgramAnswer::Conflict {
+            by_hand: hand.to_path_buf(),
+            saved,
+        },
+    }
+}
+
 /// [`choices_unreadable`], but nothing inside [`without_choice`].
 #[must_use]
 pub fn choices_unreadable_in_force() -> Option<PathBuf> {
@@ -1391,6 +1424,44 @@ mod tests {
             );
             set_in_memory_for_test(id, None);
         }
+    }
+
+    /// A hand-set program path counts as the player's choice: alone it is
+    /// chosen, beside the same saved program it is chosen, beside a different
+    /// one it is a conflict (neither starts); nothing is written.
+    #[test]
+    fn a_hand_set_program_is_the_choice_and_two_different_ones_conflict() {
+        let _guard = test_guard();
+        let folder = tempfile::TempDir::new().unwrap();
+        let (hand, saved) = (folder.path().join("hand"), folder.path().join("saved"));
+        set_in_memory_for_test("mame", None);
+        assert_eq!(program_answer("mame", None), ProgramAnswer::Nothing);
+        assert_eq!(
+            program_answer("mame", Some(&hand)),
+            ProgramAnswer::Chosen(hand.clone())
+        );
+        set_in_memory_for_test(
+            "mame",
+            Some(Choice::Path {
+                path: saved.clone(),
+            }),
+        );
+        assert_eq!(
+            program_answer("mame", None),
+            ProgramAnswer::Chosen(saved.clone())
+        );
+        assert_eq!(
+            program_answer("mame", Some(&saved)),
+            ProgramAnswer::Chosen(saved.clone())
+        );
+        assert_eq!(
+            program_answer("mame", Some(&hand)),
+            ProgramAnswer::Conflict {
+                by_hand: hand,
+                saved
+            }
+        );
+        set_in_memory_for_test("mame", None);
     }
 
     /// Each emulator in [`PROGRAM_CHOICE_EMULATORS`] has a finder that asks
