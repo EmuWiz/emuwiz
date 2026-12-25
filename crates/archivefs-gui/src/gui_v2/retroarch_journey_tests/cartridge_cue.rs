@@ -569,7 +569,7 @@ fn child_entry() {
                 assert!(
                     blue.seen
                         .iter()
-                        .any(|s| s.contains("unexpectedly") || s.contains("failed")),
+                        .any(|s| s.contains("stopped with an error") || s.contains("failed")),
                     "{:?}",
                     blue.seen
                 );
