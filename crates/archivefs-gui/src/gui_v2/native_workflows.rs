@@ -8698,9 +8698,11 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
 /// the button that opens the window with the two kinds.
 /// The shared kind's backup summary: read once on a worker when the window
 /// needs it (it reads files), kept, and shown in the engine's own words.
-static SHARED_SUMMARY: std::sync::Mutex<
-    BTreeMap<String, Option<Result<(String, String), String>>>,
-> = std::sync::Mutex::new(BTreeMap::new());
+/// What the engine said about one emulator's backup: `None` while it is read.
+type SharedSummaryAnswer = Option<Result<(String, String), String>>;
+
+static SHARED_SUMMARY: std::sync::Mutex<BTreeMap<String, SharedSummaryAnswer>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 fn lifecycle_shared_summary(ui: &mut egui::Ui, emulator_id: &str) {
     let Ok(mut map) = SHARED_SUMMARY.lock() else {
