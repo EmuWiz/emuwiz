@@ -1246,22 +1246,32 @@ pub fn undo_beside(
             "this copy is {reason}; choose another first"
         )));
     }
-    if running() {
-        return Err(ManagedInstallError::Stale(
-            "this emulator is running; close it first".into(),
-        ));
-    }
-    let (_, hash) = executable_hash(&exe)?;
-    if Some(&hash) != journal.exe_sha256.as_ref() {
-        return Err(ManagedInstallError::Stale(
-            "the program was changed since EmuWiz installed it; it is left as it is".into(),
-        ));
+    // A program somebody deleted cannot be running from there or have been
+    // changed: the rest of the copy is still removed, never a dead end.
+    let gone = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let program_gone = gone(&exe);
+    if !program_gone {
+        if running() {
+            return Err(ManagedInstallError::Stale(
+                "this emulator is running; close it first".into(),
+            ));
+        }
+        let (_, hash) = executable_hash(&exe)?;
+        if Some(&hash) != journal.exe_sha256.as_ref() {
+            return Err(ManagedInstallError::Stale(
+                "the program was changed since EmuWiz installed it; it is left as it is".into(),
+            ));
+        }
     }
     // Looked at BEFORE the state changes: a folder with something of the
     // player's in it is refused and stays an ordinary finished copy, never
     // stuck half-undone.
     let plain_dir = fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir());
-    if !plain_dir || !holds_only(&dir, &[journal.binary_name.as_str(), "manifest.json"]) {
+    if !gone(&dir)
+        && (!plain_dir || !holds_only(&dir, &[journal.binary_name.as_str(), "manifest.json"]))
+    {
         return Err(ManagedInstallError::Stale(
             "the folder holds something EmuWiz did not put there; nothing was removed".into(),
         ));

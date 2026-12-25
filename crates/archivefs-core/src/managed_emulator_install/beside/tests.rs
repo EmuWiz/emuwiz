@@ -340,6 +340,32 @@ fn undo_removes_exactly_what_was_made_and_refuses_when_it_is_in_use_or_changed()
     );
 }
 
+/// A program somebody deleted: Undo still removes the rest, also while a
+/// process of that name is seen, and never answers "it is running".
+#[test]
+fn a_copy_whose_program_was_deleted_can_still_be_undone() {
+    let (_d, root) = data_root();
+    let (old_exe, old_bytes) = existing_copy(&root);
+    let never = |_: &Path| None;
+    for whole_folder in [false, true] {
+        let manifest = install(&root, &program()).unwrap();
+        let id = manifest.install_id.0.clone();
+        fs::remove_file(&manifest.executable_path).unwrap();
+        if whole_folder {
+            fs::remove_dir_all(&manifest.install_root).unwrap();
+        } else {
+            // Something of the player's is still never removed.
+            fs::write(manifest.install_root.join("extra.txt"), b"x").unwrap();
+            assert!(undo_beside(&root, "mgba", &id, &never, &|| true).is_err());
+            fs::remove_file(manifest.install_root.join("extra.txt")).unwrap();
+        }
+        undo_beside(&root, "mgba", &id, &never, &|| true).unwrap();
+        assert!(!manifest.install_root.exists());
+        assert!(left_over(&root).is_empty(), "{:?}", left_over(&root));
+        assert_eq!(fs::read(&old_exe).unwrap(), old_bytes);
+    }
+}
+
 #[test]
 fn a_folder_that_is_not_private_is_never_written_into() {
     let (_d, root) = data_root();

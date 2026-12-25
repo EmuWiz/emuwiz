@@ -10,6 +10,15 @@ use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
 };
 
+/// What Play uses now, said once the undo is done (History keeps it too).
+fn play_after_undo(change: &BesideChoiceChange) -> String {
+    match change {
+        BesideChoiceChange::Unchanged => "Play keeps using what it used before.".to_string(),
+        BesideChoiceChange::WentBack(to) => format!("Play went back to {to}."),
+        BesideChoiceChange::Cleared => "Play follows its usual rule again.".to_string(),
+    }
+}
+
 impl EmulatorDownloadPageState {
     pub(super) fn start_side_by_side(
         &mut self,
@@ -249,9 +258,8 @@ impl EmulatorDownloadPageState {
                         QuiescenceEvidence::Stopped
                     )
                 };
-                // Said from the choice as it is BEFORE the undo; the undo
+                // Read from the choice as it is BEFORE the undo; the undo
                 // itself puts the earlier choice back.
-                let after = undo_preview(&journal, &root);
                 let change = undo_choice_change(&journal, &root);
                 undo_beside(&root, &id, &install_id, &chosen, &running)
                     .map_err(|e| format!("Nothing was removed ({e})."))?;
@@ -275,7 +283,7 @@ impl EmulatorDownloadPageState {
                     ));
                 }
                 said.push(' ');
-                said.push_str(&after);
+                said.push_str(&play_after_undo(&change));
                 Ok((said, kept, change))
             })();
             let (ok, sentence, profile_folder, choice_change) = match result {
