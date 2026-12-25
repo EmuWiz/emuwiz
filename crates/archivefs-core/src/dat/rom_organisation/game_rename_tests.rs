@@ -6339,6 +6339,35 @@ fn gate_with_silent(mounted: &str) -> std::sync::Arc<crate::bounded_paths::PathG
     ))
 }
 
+/// The next check once `mounted` answers again. A gate gives up for good on a
+/// drive whose look it gave up (bounded_paths: its time is spent), so, as in
+/// the app, the next check is a new gate. It is made once the released look
+/// has returned (waited for, with a deadline), and with the app's own wait.
+fn gate_once_answering(
+    mounted: &str,
+    place: &Path,
+) -> std::sync::Arc<crate::bounded_paths::PathGate> {
+    use crate::repair::duplicate_storage::StorageMap;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let gate = std::sync::Arc::new(crate::bounded_paths::PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(30),
+        ));
+        if gate.ask(place, || ()).is_some() {
+            return gate;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the released look never returned"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn with_es_de_silent_the_lists_wait_untouched_and_follow_once_the_drive_answers() {
     use super::playlist_follow::{
@@ -6379,9 +6408,18 @@ fn with_es_de_silent_the_lists_wait_untouched_and_follow_once_the_drive_answers(
     );
     assert_eq!(pending_follow_count(&lib.journal()), 1, "left for later");
 
-    // The drive answers: the catch-up follows from where the files are.
+    // The drive answers. The check that gave it up never asks it again, so
+    // its catch-up leaves the list and the mark as they are: nothing dropped.
     release.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "list untouched"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "still noted");
+    // The next check follows from where the files are.
+    let gate = gate_once_answering(mounted, &rom_folder);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6433,9 +6471,9 @@ fn an_undo_while_es_de_is_silent_never_leaves_a_list_naming_the_new_file() {
         finish_follows(Some(&home), &lib.journal(), Some(std::slice::from_ref(&id)))
     });
     assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
-    // The drive answers: the catch-up leaves the list at the old name.
+    // The drive answers (the next check): the list stays at the old name.
     release.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let gate = gate_once_answering(mounted, &Path::new(mounted).join("ROMs"));
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(
         listed(&list),
@@ -6468,9 +6506,10 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
         );
         release
     };
+    // The drive answers again: the next check is a new gate.
     let answer_again = |release: std::sync::mpsc::Sender<()>| {
         release.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        gate_once_answering(mounted, &Path::new(mounted).join("ROMs"))
     };
 
     // Apply, never marked beforehand.
@@ -6506,7 +6545,7 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
         "marked by the follow"
     );
     assert_eq!(listed(&list), [lib.game.to_string_lossy()]);
-    answer_again(release);
+    let gate = answer_again(release);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6535,7 +6574,7 @@ fn an_unmarked_apply_and_undo_with_es_de_silent_are_marked_and_put_right_later()
     assert_eq!(said.as_deref(), Some(HOME_LISTS_WAIT_UNDO));
     assert_eq!(pending_follow_count(&lib.journal()), 1);
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
-    answer_again(release);
+    let gate = answer_again(release);
     crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [lib.game.to_string_lossy()], "put back");
     assert_eq!(pending_follow_count(&lib.journal()), 0);
@@ -6594,6 +6633,91 @@ fn the_catch_up_keeps_the_mark_while_the_games_drive_is_away() {
     std::fs::rename(&away, &lib.root).unwrap();
     crate::bounded_paths::with_gate(&plain, || finish_follows(Some(&home), &lib.journal(), None));
     assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+/// Two renames wait for their lists, one game on a drive that does not
+/// answer: its journal is held back unread (never waited on), its mark stays
+/// with the sentence, and the other rename's list still follows and its mark
+/// goes, in the same pass, within seconds.
+#[test]
+fn a_silent_drive_holds_back_only_its_own_rename_in_the_catch_up() {
+    use super::playlist_follow::{
+        GAMES_AWAY, finish_follows, mark_follow_pending, pending_follow_count,
+    };
+    use crate::dat::rename_apply::journal::{
+        display_read::DisplayRead, drive_did_not_answer, list_journals,
+    };
+    crate::test_environment::isolate_test_data();
+    let mut lib = Lib::new("Near Game.nes", Some("nes"));
+    let far = add_game_in_folder(&mut lib, "far", "Far Game.nes");
+    add_game_in_folder(&mut lib, "far", "Far Other.nes");
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game, &far],
+    );
+    let mut renamed = Vec::new();
+    for (game, name) in [(&lib.game, "Near New"), (&far, "Far New")] {
+        let preview = preview_game_rename(&lib.db, game, name, 1, &none()).unwrap();
+        let outcome =
+            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        mark_follow_pending(&lib.journal(), &outcome.transaction.transaction_id);
+        renamed.push(preview.destination);
+    }
+    let [near_new, far_new] = <[_; 2]>::try_from(renamed).unwrap();
+    assert_eq!(far_new.parent(), far.parent(), "renamed inside its folder");
+
+    // The far folder is a drive that does not answer: one look is held.
+    let mounted = far.parent().unwrap().canonicalize().unwrap();
+    let gate = gate_with_silent(&mounted.to_string_lossy());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(gate.ask(&mounted, move || held.recv().is_ok()), None);
+    let (release_read, held_read) = std::sync::mpsc::channel::<()>();
+    let read_gate = std::sync::Arc::try_unwrap(gate_with_silent(&mounted.to_string_lossy()))
+        .ok()
+        .unwrap();
+    assert_eq!(
+        read_gate.ask(&mounted, move || held_read.recv().is_ok()),
+        None
+    );
+    let started = std::time::Instant::now();
+    let said = {
+        let _read = DisplayRead::begin_with(read_gate);
+        let (_, unreadable) = list_journals(&lib.journal());
+        assert!(
+            unreadable
+                .iter()
+                .any(|problem| drive_did_not_answer(problem)),
+            "the far rename's journal is held back"
+        );
+        crate::bounded_paths::with_gate(&gate, || finish_follows(Some(&home), &lib.journal(), None))
+    };
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(
+        said.as_deref()
+            .is_some_and(|said| said.contains(GAMES_AWAY))
+    );
+    assert_eq!(
+        listed(&list),
+        [near_new.to_string_lossy(), far.to_string_lossy()],
+        "the near list entry followed; the far one is untouched"
+    );
+    // Only the far rename is still noted: its entry follows below, from
+    // that note alone.
+    assert_eq!(pending_follow_count(&lib.journal()), 1);
+    release.send(()).unwrap();
+    release_read.send(()).unwrap();
+
+    // The drive answers: the far list entry follows and its mark goes.
+    gate_once_answering(&mounted.to_string_lossy(), &mounted);
+    let plain = std::sync::Arc::new(crate::bounded_paths::PathGate::new());
+    crate::bounded_paths::with_gate(&plain, || finish_follows(Some(&home), &lib.journal(), None));
+    assert_eq!(
+        listed(&list),
+        [near_new.to_string_lossy(), far_new.to_string_lossy()]
+    );
     assert_eq!(pending_follow_count(&lib.journal()), 0);
 }
 
