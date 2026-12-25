@@ -560,7 +560,7 @@ fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, Strin
     let conn = crate::database::open_read_only_connection(database_path).map_err(open_error)?;
     let mut statement = conn
         .prepare("SELECT archive_id, platform FROM platform_assignments WHERE is_current = 1")
-        .map_err(|e| e.to_string())?;
+        .map_err(read_error)?;
     let rows = statement
         .query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -586,12 +586,7 @@ fn open_error(error: impl std::fmt::Display) -> String {
 }
 
 fn read_error(error: rusqlite::Error) -> String {
-    match error.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
-            STILL_BEING_UPDATED.to_string()
-        }
-        _ => error.to_string(),
-    }
+    open_error(error)
 }
 
 fn families_used(
@@ -604,7 +599,7 @@ fn families_used(
              JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
              WHERE d.dat_ecosystem IS NOT NULL",
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(read_error)?;
     let mut used: BTreeMap<String, BTreeSet<_>> = BTreeMap::new();
     for row in statement
         .query_map([], |row| {
