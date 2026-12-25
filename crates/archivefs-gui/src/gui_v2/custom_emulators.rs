@@ -129,16 +129,26 @@ fn show_entry(ui: &mut egui::Ui, state: &mut State, emulator: &CustomEmulator) {
             ));
         }
         if state.confirm_remove.as_deref() == Some(emulator.id.as_str()) {
-            ui.label(
-                "Remove it from EmuWiz? Nothing is uninstalled. A game that uses it waits \
-                 until you choose another emulator.",
-            );
+            let games = custom::games_choosing(&emulator.id);
+            ui.label(match games {
+                0 => "Remove it from EmuWiz? Nothing is uninstalled.".to_owned(),
+                1 => "Remove it from EmuWiz? Nothing is uninstalled. 1 game or system uses it \
+                      and waits until you choose another emulator."
+                    .to_owned(),
+                n => format!(
+                    "Remove it from EmuWiz? Nothing is uninstalled. {n} games or systems use it \
+                     and wait until you choose another emulator."
+                ),
+            });
             ui.horizontal(|ui| {
                 if ui.button("Remove").clicked() {
-                    state.message = Some(match custom::remove(&emulator.id, |_| 0) {
-                        Ok(_) => format!("{} was removed from EmuWiz.", emulator.name),
-                        Err(problem) => problem,
-                    });
+                    state.message = Some(
+                        match custom::remove(&emulator.id, |_| custom::games_choosing(&emulator.id))
+                        {
+                            Ok(_) => format!("{} was removed from EmuWiz.", emulator.name),
+                            Err(problem) => problem,
+                        },
+                    );
                     state.confirm_remove = None;
                     state.list = Some(custom::list());
                 }
