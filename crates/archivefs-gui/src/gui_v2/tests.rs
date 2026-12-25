@@ -229,6 +229,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         interrupted_renames: Vec::new(),
         interrupted_rename_told: false,
         interrupted_rename_undoing: false,
+        interrupted_rename_shown: 0,
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,

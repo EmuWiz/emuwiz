@@ -304,7 +304,7 @@ pub(super) struct Progress {
     /// Of those, how many have been dealt with (moved, or refused with a reason).
     pub done: AtomicUsize,
     /// Stop asked for: the run finishes the move it is on and goes no further.
-    pub cancel: AtomicBool,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl Progress {
@@ -721,7 +721,13 @@ impl State {
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         crate::gui_v2::backend::spawn_worker(move || {
-            let (mut report, transactions, records) = apply_plans(&plans, &folders, &progress);
+            // A writer gate closed by another EmuWiz program pauses the
+            // journal writes (Cancel stops waiting), as in Rename Games.
+            let (mut report, transactions, records) =
+                archivefs_core::dat::rename_apply::gate_pause::during(
+                    gate_pause_for(&progress),
+                    || apply_plans(&plans, &folders, &progress),
+                );
             report.stopped = progress.cancel.load(Ordering::Relaxed);
             let _ = sender.send(Message::Applied(Box::new(report), transactions, records));
         });
@@ -957,7 +963,10 @@ impl State {
             progress
                 .total
                 .store(undo_total(&folders, &fresh), Ordering::Relaxed);
-            let outcome = run_undo(folders, fresh, notes, &journal, &progress);
+            let outcome = archivefs_core::dat::rename_apply::gate_pause::during(
+                gate_pause_for(&progress),
+                || run_undo(folders, fresh, notes, &journal, &progress),
+            );
             let _ = sender.send(Message::Undone(Box::new(outcome)));
         });
     }
@@ -1205,7 +1214,27 @@ pub(crate) struct InterruptedRename {
     pub transaction_id: String,
     /// The sentence for the person, from what the journal can say.
     pub line: String,
+    /// Every unfinished batch of it (a bulk rename's steps that were left
+    /// part-way; else just this one): what Undo of this rename covers.
+    pub batches: Vec<String>,
+    /// Games the journal records with their new names.
+    pub renamed: usize,
+    /// Games of the left batches the run never reached (old names).
+    pub not_reached: usize,
+    /// When it stopped: its last recorded step, else when it started.
+    pub stopped_at_unix: u64,
+    /// It is an Undo that was itself interrupted.
+    pub undo_interrupted: bool,
+    /// Of `renamed`, the games of steps of this rename that had finished:
+    /// Undo puts them back too.
+    pub finished_renamed: usize,
+    /// Games EmuWiz was renaming when it stopped: the record cannot say
+    /// whether each has its new name or its old one (Undo checks each).
+    pub in_flight: usize,
 }
+
+/// The card's first line for an Undo that was itself interrupted.
+pub(crate) const INTERRUPTED_UNDO: &str = "An Undo of a rename was interrupted.";
 
 /// The general sentence when the journal cannot say which games or saves.
 pub(crate) const INTERRUPTED_RENAME_GENERAL: &str =
@@ -1229,20 +1258,40 @@ pub(crate) fn interrupted_renames(
     let group_key = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
         rename_group_of(t).map(|group| group.id)
     };
+    // Every rename the lock of unfinished_rename_paths holds, so none is a
+    // dead end nobody can see: one left part-way, one stopped before any game
+    // was renamed (its games wait), and an Undo that was itself interrupted.
+    // ORACLE review B1: every record whose lock sends the person to the card
+    // (rename_lock, the same decision the refusal reads) is on the card; and
+    // a rename stopped before any game, which locks nothing, so the person
+    // can close it with one press.
+    use archivefs_core::dat::rom_organisation::game_rename::{
+        WayOut, is_rename_in_place, rename_lock,
+    };
+    // ORACLE F1: a rename in place only, in both halves (an Organise move
+    // is listed by Organise Library, where rename_lock sends it).
+    let unfinished = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
+        rename_lock(t).is_some_and(|(_, way)| way == WayOut::Card)
+            || (is_rename_in_place(t)
+                && matches!(t.state, T::Applying | T::RollingBack)
+                && t.recovery_resolution.is_none()
+                && t.entries
+                    .iter()
+                    .any(|e| is_game_entry(e) && e.state == EntryState::Planned))
+    };
+    // A bulk rename is told once, however many of its steps were left.
+    let mut groups_told: std::collections::BTreeSet<String> = Default::default();
     transactions
         .iter()
         .filter(|t| {
-            t.state == T::Applying
-                && still_to_undo(t)
-                && t.recovery_resolution.is_none()
+            unfinished(t)
                 && archivefs_core::dat::rom_organisation::is_organisation_transaction(t)
-                && (archivefs_core::dat::rom_organisation::game_rename::rename_group_of(t)
-                    .is_some()
-                    || t.entries
-                        .iter()
-                        .all(|e| e.source_path.parent() == e.destination_path.parent()))
                 && !j::is_transaction_live(journal, &t.transaction_id)
                 && !j::running_elsewhere(journal, &t.transaction_id)
+        })
+        .filter(|t| match group_key(t) {
+            Some(group) => groups_told.insert(group),
+            None => true,
         })
         .map(|t| {
             // A bulk rename is batches in one group: say what the whole
@@ -1256,9 +1305,43 @@ pub(crate) fn interrupted_renames(
                     .collect(),
                 None => vec![*t],
             };
+            let left: Vec<_> = batches.iter().filter(|b| unfinished(b)).collect();
+            let entries = || batches.iter().flat_map(|b| b.entries.iter());
+            let undo_interrupted = left.iter().any(|b| b.state == T::RollingBack);
+            let finished_renamed = batches
+                .iter()
+                .filter(|b| !unfinished(b))
+                .flat_map(|b| b.entries.iter())
+                .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
+                .count();
             InterruptedRename {
-                line: interrupted_rename_line(&batches),
+                line: if undo_interrupted {
+                    INTERRUPTED_UNDO.into()
+                } else {
+                    interrupted_rename_line(&batches)
+                },
+                undo_interrupted,
+                finished_renamed,
                 transaction_id: t.transaction_id.clone(),
+                batches: left.iter().map(|b| b.transaction_id.clone()).collect(),
+                renamed: entries()
+                    .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
+                    .count(),
+                not_reached: left
+                    .iter()
+                    .flat_map(|b| b.entries.iter())
+                    .filter(|e| is_game_entry(e) && e.state == EntryState::Planned)
+                    .count(),
+                in_flight: left
+                    .iter()
+                    .flat_map(|b| b.entries.iter())
+                    .filter(|e| is_game_entry(e) && e.state == EntryState::Applying)
+                    .count(),
+                stopped_at_unix: entries()
+                    .flat_map(|e| [e.applied_at_unix, e.rolled_back_at_unix])
+                    .flatten()
+                    .max()
+                    .unwrap_or(t.created_at_unix),
             }
         })
         .collect()
@@ -1377,6 +1460,15 @@ struct UndoOutcome {
     message: String,
     left_folders: Vec<FolderMoveRecord>,
     left_transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+}
+
+/// The pause a run's journal writes take while another EmuWiz program keeps
+/// the writer gate closed: stopped by the run's own Cancel.
+fn gate_pause_for(progress: &Progress) -> archivefs_core::dat::rename_apply::gate_pause::GatePause {
+    archivefs_core::dat::rename_apply::gate_pause::GatePause {
+        cancel: progress.cancel.clone(),
+        ..Default::default()
+    }
 }
 
 /// The Undo itself, unchanged in what it does: folder moves first (they ran
@@ -2292,6 +2384,194 @@ mod tests {
             found[0].line,
             "A rename was interrupted. 2 game(s) were renamed, 1 of their saves were not yet. Undo puts the names back."
         );
+    }
+
+    /// Owner point 4 (2026-12-25): an interrupted bulk rename left in two
+    /// steps is ONE card; its words say how many games have new names, how
+    /// many were not reached, and what Undo does.
+    /// ORACLE F1 (2026-12-25): an Organise MOVE into other folders that was
+    /// interrupted with one game moved and one not reached is listed by
+    /// Organise Library (where the refusal sends the person), never on the
+    /// Rename Games card.
+    #[test]
+    fn an_interrupted_move_with_a_game_not_reached_is_not_on_the_rename_card() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let mut t = organisation_in("1766000000090-move", T::Applying, EntryState::Applied);
+        let mut second = t.entries[0].clone();
+        second.source_path = PathBuf::from("/nonexistent/roms/b.nes");
+        second.destination_path = PathBuf::from("/nonexistent/roms/NES/b.nes");
+        second.state = EntryState::Planned;
+        second.applied_at_unix = None;
+        t.entries.push(second);
+        write(journal.path(), &t);
+        let found = interrupted_renames_in(journal.path());
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(
+            listed_ids(journal.path()),
+            vec!["1766000000090-move".to_string()]
+        );
+        assert_eq!(
+            archivefs_core::dat::rom_organisation::game_rename::rename_lock(&t).map(|(_, way)| way),
+            Some(archivefs_core::dat::rom_organisation::game_rename::WayOut::Organise)
+        );
+    }
+
+    /// Window demonstration 2026-12-25: the start notice that sends the
+    /// person to the card goes once History shows nothing left to undo.
+    #[test]
+    fn the_interrupted_rename_notice_goes_when_nothing_is_left() {
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000080-notice", false),
+        );
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.notice = None;
+        app.interrupted_renames_read(found);
+        assert!(app.notice.is_some(), "told once at start");
+        app.interrupted_renames_read(Vec::new());
+        assert!(app.notice.is_none(), "gone once nothing is left");
+    }
+
+    /// Window demonstration 2026-12-25: a game the record shows in flight is
+    /// counted on its own, never as renamed or not reached.
+    #[test]
+    fn a_game_in_flight_is_counted_on_its_own_on_the_card() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let mut t = interrupted_rename_in("1766000000070-inflight", false);
+        assert_eq!(t.state, T::Applying);
+        // A second game, in flight when EmuWiz stopped.
+        let mut second = t.entries[0].clone();
+        second.source_path = PathBuf::from("/nonexistent/roms/b.nes");
+        second.destination_path = PathBuf::from("/nonexistent/roms/B (USA).nes");
+        second.state = EntryState::Applying;
+        second.applied_at_unix = None;
+        t.entries.push(second);
+        assert!(is_game_entry(t.entries.last().unwrap()));
+        write(journal.path(), &t);
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].in_flight, 1);
+        let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
+        assert!(
+            words.contains("1 game was being renamed when it stopped"),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_bulk_rename_in_two_steps_is_one_card_with_plain_words() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        use archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY;
+        let journal = tempfile::tempdir().unwrap();
+        for (step, id) in [(2, "1766000000040-step2"), (3, "1766000000041-step3")] {
+            let mut t = interrupted_rename_in(id, false);
+            t.created_at_unix = step as u64;
+            for e in &mut t.entries {
+                e.source_path = e.source_path.with_file_name(format!(
+                    "s{step}{}",
+                    e.source_path.file_name().unwrap().to_string_lossy()
+                ));
+                e.unknown.insert(
+                    RENAME_GROUP_KEY.into(),
+                    serde_json::json!({"id": "g2", "step": step, "of": 12, "games": 24}),
+                );
+            }
+            assert_eq!(t.state, T::Applying);
+            write(journal.path(), &t);
+        }
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "one card for the bulk rename: {found:?}");
+        let mut batches = found[0].batches.clone();
+        batches.sort();
+        assert_eq!(batches, vec!["1766000000040-step2", "1766000000041-step3"]);
+        assert_eq!(found[0].renamed, 2);
+        let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
+        assert!(words.contains("2 games have the new names"), "{words}");
+        assert!(words.contains("the old names come back"), "{words}");
+        assert!(
+            words.contains("UTC"),
+            "the time as History shows it: {words}"
+        );
+        assert!(!words.contains("game(s)"), "{words}");
+    }
+
+    /// ORACLE 2026-12-25 A: a bulk rename with a finished step and an
+    /// unfinished one: the card's number is every game Undo would put back,
+    /// and it says how many of them had finished, before the press.
+    #[test]
+    fn the_card_says_undo_also_puts_back_the_finished_steps_with_the_total() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        use archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY;
+        let journal = tempfile::tempdir().unwrap();
+        for (step, id, finished) in [
+            (1, "1766000000060-step1", true),
+            (2, "1766000000061-step2", false),
+        ] {
+            let mut t = interrupted_rename_in(id, false);
+            t.created_at_unix = step as u64;
+            if finished {
+                t.state = T::Applied;
+                t.entries[1].state = EntryState::Applied;
+            }
+            for e in &mut t.entries {
+                e.source_path = e.source_path.with_file_name(format!(
+                    "f{step}{}",
+                    e.source_path.file_name().unwrap().to_string_lossy()
+                ));
+                e.unknown.insert(
+                    RENAME_GROUP_KEY.into(),
+                    serde_json::json!({"id": "g3", "step": step, "of": 2, "games": 2}),
+                );
+            }
+            write(journal.path(), &t);
+        }
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        // One game renamed in each step: Undo touches both.
+        assert_eq!(found[0].renamed, 2);
+        assert_eq!(found[0].finished_renamed, 1);
+        assert_eq!(found[0].batches, vec!["1766000000061-step2"]);
+        let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
+        assert!(
+            words.contains("Undo gives all 2 games of this rename their old names back, including the 1 whose part had finished"),
+            "{words}"
+        );
+    }
+
+    /// Owner records of 18 Dec 2026: a rename stopped before any game was
+    /// renamed, and an Undo that was itself interrupted, lock their games;
+    /// both are on the card (never a lock nobody can see).
+    #[test]
+    fn a_rename_stopped_before_any_game_and_an_interrupted_undo_are_on_the_card() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let mut none_renamed = interrupted_rename_in("1766000000050-none", false);
+        for e in &mut none_renamed.entries {
+            e.state = EntryState::Planned;
+        }
+        let mut undoing = interrupted_rename_in("1766000000051-undoing", false);
+        undoing.state = T::RollingBack;
+        for (index, e) in undoing.entries.iter_mut().enumerate() {
+            e.source_path = e.source_path.with_file_name(format!("u{index}.nes"));
+        }
+        write(journal.path(), &none_renamed);
+        write(journal.path(), &undoing);
+        let found = interrupted_renames_in(journal.path());
+        let ids: Vec<&str> = found.iter().map(|f| f.transaction_id.as_str()).collect();
+        assert!(ids.contains(&"1766000000050-none"), "{found:?}");
+        assert!(ids.contains(&"1766000000051-undoing"), "{found:?}");
+        let undo = found
+            .iter()
+            .find(|f| f.transaction_id == "1766000000051-undoing")
+            .unwrap();
+        assert!(undo.undo_interrupted);
+        assert_eq!(undo.line, INTERRUPTED_UNDO);
     }
 
     /// B2: EmuWiz closed during a move leaves `Applying`; it is offered, but

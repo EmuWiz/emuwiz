@@ -1831,7 +1831,13 @@ impl RomOrganisationPageState {
                 .filter(|recorded| recorded.transaction_id == transaction.transaction_id);
                 let refused_untouched = transaction == before && recorded.as_ref() == Some(&before);
                 self.applied = Some(recorded.unwrap_or(transaction));
-                self.error = Some(error);
+                // A busy library in plain words (ORACLE 19.4): "Nothing was
+                // changed" only when the journal shows nothing started.
+                self.error = Some(if archivefs_core::library_titles::is_library_busy(&error) {
+                    archivefs_core::library_titles::library_busy_words(&error, refused_untouched)
+                } else {
+                    error
+                });
                 // A refusal that left the journal exactly as it was started
                 // nothing, so it must not read as a half-finished Undo.
                 self.error_after_changes = !refused_untouched;

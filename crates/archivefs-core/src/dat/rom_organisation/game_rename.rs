@@ -2559,6 +2559,168 @@ pub fn apply_game_rename_batch_in_group(
     save_locations: &RetroArchSaveLocations,
     group: Option<&RenameGroup>,
 ) -> Result<ApplyOutcome, String> {
+    apply_game_rename_batch_detailed(
+        previews,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        group,
+    )
+    .map_err(|stopped| stopped.message)
+}
+
+/// A step of a rename that stopped with games renamed that could not be put
+/// back: which games have their new names and which were not reached, from
+/// the transaction (and, for a game in flight, its name on disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedPartWay {
+    pub transaction_id: String,
+    pub renamed: Vec<PathBuf>,
+    pub not_reached: Vec<PathBuf>,
+}
+
+/// Why a step did not complete. `part_way` is set only when something it
+/// renamed is still renamed: a bulk rename must not go on past it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchStopped {
+    pub message: String,
+    pub part_way: Option<StoppedPartWay>,
+    /// The writer gate stayed closed (another EmuWiz running): later steps
+    /// would only wait and stop the same way, so a bulk rename ends here.
+    pub gate_closed: bool,
+}
+
+/// [`apply_game_rename_batch_in_group`], saying per game what a step that
+/// stopped part-way left.
+pub fn apply_game_rename_batch_detailed(
+    previews: &[&GameRenamePreview],
+    approval: &RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    save_locations: &RetroArchSaveLocations,
+    group: Option<&RenameGroup>,
+) -> Result<ApplyOutcome, BatchStopped> {
+    let mut part_way = None;
+    let mut gate_closed = false;
+    apply_batch_inner(
+        previews,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        group,
+        &mut part_way,
+        &mut gate_closed,
+    )
+    .map_err(|message| BatchStopped {
+        message,
+        part_way,
+        gate_closed,
+    })
+}
+
+/// The cause of a stopped step in plain words, without the "Nothing was
+/// changed" the refusal carries (it is no longer true once files moved).
+/// A cause in words a player reads, and the raw text kept as technical
+/// detail (MORPHEUS 2026-12-25: no paths, process numbers or database text
+/// in the sentence itself).
+struct Cause {
+    words: String,
+    detail: Option<String>,
+}
+
+impl Cause {
+    /// " Technical details: ..." to end a message with, or nothing.
+    fn technical(&self) -> String {
+        self.detail
+            .as_ref()
+            .map(|detail| format!(" Technical details: {detail}"))
+            .unwrap_or_default()
+    }
+}
+
+fn plain_cause(cause: &str) -> Cause {
+    let cause = cause.trim();
+    if crate::dat::rename_apply::writer_gate::is_older_writer_refusal(cause) {
+        let marker = format!(
+            "{}: ",
+            crate::dat::rename_apply::writer_gate::OLDER_WRITER_RUNNING
+        );
+        let list = cause.find(&marker).map(|start| {
+            let rest = &cause[start + marker.len()..];
+            rest.split(". It does not")
+                .next()
+                .unwrap_or(rest)
+                .to_string()
+        });
+        return Cause {
+            words:
+                "another EmuWiz that is already running (an older version of EmuWiz) stayed open"
+                    .into(),
+            detail: Some(list.unwrap_or_else(|| cause.to_string())),
+        };
+    }
+    let lower = cause.to_lowercase();
+    if lower.contains("database is locked") || lower.contains("database is busy") {
+        return Cause {
+            words: "EmuWiz was saving something else in your library at the time".into(),
+            detail: Some(cause.to_string()),
+        };
+    }
+    let mut cause = cause.to_string();
+    for tail in ["Nothing was changed.", "Nothing was changed"] {
+        if let Some(stripped) = cause.trim_end().strip_suffix(tail) {
+            cause = stripped
+                .trim_end()
+                .trim_end_matches(['.', ';', ','])
+                .to_string();
+        }
+    }
+    Cause {
+        words: cause,
+        detail: None,
+    }
+}
+
+/// "1 game", "3 games": a count with its own words.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Whether the entry for `source` is renamed now: recorded as done, or in
+/// flight with its new name on disk and the old one gone.
+fn entry_renamed_now(transaction: &RenameTransaction, source: &Path) -> bool {
+    use crate::dat::rename_apply::model::EntryState as E;
+    transaction
+        .entries
+        .iter()
+        .find(|entry| entry.source_path == source)
+        .is_some_and(|entry| match entry.state {
+            E::Applied | E::RollbackFailed => true,
+            E::Applying | E::RollingBack => {
+                std::fs::symlink_metadata(&entry.destination_path).is_ok()
+                    && std::fs::symlink_metadata(&entry.source_path).is_err()
+            }
+            _ => false,
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_batch_inner(
+    previews: &[&GameRenamePreview],
+    approval: &RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    save_locations: &RetroArchSaveLocations,
+    group: Option<&RenameGroup>,
+    part_way: &mut Option<StoppedPartWay>,
+    gate_closed: &mut bool,
+) -> Result<ApplyOutcome, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     if previews.is_empty() {
@@ -2715,6 +2877,7 @@ pub fn apply_game_rename_batch_in_group(
         }
         for save in &preview.saves {
             transaction.entries.push(save_entry(&preview.source, save));
+            // (ordered after the loop: each game's saves right after it)
             approved.insert(save.source.to_string_lossy().into_owned());
             if let Some(folder) = save.source.parent()
                 && !roots.iter().any(|root| folder.starts_with(root))
@@ -2723,6 +2886,10 @@ pub fn apply_game_rename_batch_in_group(
             }
         }
     }
+    // Each game's saves straight after it (as the old page and Organise
+    // order them): a step stopped part-way never leaves renamed games whose
+    // saves were all queued behind every other game of the step.
+    super::rename_guard::saves_after_their_games(&mut transaction.entries);
     std::fs::create_dir_all(journal_dir)
         .map_err(|error| format!("could not create the History folder: {error}"))?;
     super::playlist_follow::mark_follow_pending(journal_dir, &transaction.transaction_id);
@@ -2739,31 +2906,103 @@ pub fn apply_game_rename_batch_in_group(
     );
     let complete =
         matches!(&result, Ok(outcome) if outcome.transaction.state == TransactionState::Applied);
-    if !complete && transaction.applied_count() > 0 {
-        let _ = super::rollback_organisation_transaction(
+    let cause = match &result {
+        Err(error) => Some(error.to_string()),
+        Ok(outcome) if outcome.transaction.state != TransactionState::Applied => Some(
+            outcome
+                .transaction
+                .entries
+                .iter()
+                .find_map(|entry| {
+                    entry
+                        .failure_reason
+                        .clone()
+                        .or_else(|| entry.preflight_failures.first().cloned())
+                })
+                .unwrap_or_else(|| format!("{:?}", outcome.transaction.state)),
+        ),
+        Ok(_) => None,
+    };
+    let refused_by_gate = cause
+        .as_deref()
+        .is_some_and(crate::dat::rename_apply::writer_gate::is_older_writer_refusal);
+    // The automatic put-back's outcome is kept and told (F3). Not while
+    // another EmuWiz keeps the record from being written: the put-back
+    // would wait for it all over again, so the rename stops part-way at
+    // once, as the Paused line says, and Undo on the card puts the games
+    // back when the person chooses.
+    let put_back = (!complete && !refused_by_gate && transaction.applied_count() > 0).then(|| {
+        super::rollback_organisation_transaction(
             &mut transaction,
             journal_dir,
             &AtomicBool::new(false),
             &first.source_root,
-        );
-    }
-    let mut outcome = result.map_err(|error| error.to_string())?;
-    if outcome.transaction.state != TransactionState::Applied {
-        let reason = outcome
-            .transaction
+        )
+    });
+    if let Some(cause) = cause {
+        *gate_closed = refused_by_gate;
+        let said = plain_cause(&cause);
+        let (cause, technical) = (said.words.clone(), said.technical());
+        let (renamed, not_reached): (Vec<PathBuf>, Vec<PathBuf>) = previews
+            .iter()
+            .map(|preview| preview.source.clone())
+            .partition(|source| entry_renamed_now(&transaction, source));
+        let anything_left = transaction
             .entries
             .iter()
-            .find_map(|entry| {
-                entry
-                    .failure_reason
-                    .clone()
-                    .or_else(|| entry.preflight_failures.first().cloned())
-            })
-            .unwrap_or_else(|| format!("{:?}", outcome.transaction.state));
-        return Err(format!(
-            "The rename did not complete ({reason}). Check History before trying again."
-        ));
+            .any(|entry| entry_renamed_now(&transaction, &entry.source_path));
+        if !anything_left {
+            // No game carries a new name: checked in the record, and on
+            // disk for any entry in flight. What the person meets next
+            // depends on whether the record could be ended.
+            return Err(match &put_back {
+                None => format!(
+                    "The rename did not complete ({cause}). Nothing was changed.{technical}"
+                ),
+                Some(Ok(done))
+                    if done.rollback.result
+                        == crate::dat::rename_apply::RollbackResult::FullyRolledBack =>
+                {
+                    format!(
+                        "The rename did not complete ({cause}). Every game has its old name again.{technical}"
+                    )
+                }
+                Some(_) => format!(
+                    "The rename did not complete ({cause}). Every game still has its old name, but EmuWiz could not finish its History record, so these games are not renamed again until you press Undo on the card at the top of Rename Games.{technical}"
+                ),
+            });
+        }
+        let back = match &put_back {
+            Some(Ok(_)) => {
+                " EmuWiz could give only some of them their old names again.".to_string()
+            }
+            Some(Err(why)) => format!(
+                " EmuWiz could not give them their old names again: {}.",
+                plain_cause(why).words
+            ),
+            None => String::new(),
+        };
+        let message = format!(
+            "The rename stopped part-way: {} and {} (they keep their old names). Why: {cause}.{back} These games are not renamed again until you press Undo on the card at the top of Rename Games: the old names come back.{technical}",
+            count(
+                renamed.len(),
+                "game has its new name",
+                "games have their new names"
+            ),
+            count(
+                not_reached.len(),
+                "game was not reached",
+                "games were not reached"
+            ),
+        );
+        *part_way = Some(StoppedPartWay {
+            transaction_id: transaction.transaction_id.clone(),
+            renamed,
+            not_reached,
+        });
+        return Err(message);
     }
+    let mut outcome = result.map_err(|error| error.to_string())?;
     // The sheets' text is rewritten now that every file has its new name. A
     // failure puts everything back through the same Undo.
     if previews.iter().any(|preview| preview.disc_set.is_some()) {
@@ -2843,8 +3082,63 @@ fn undo_one(
             .contains_key(crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY)
     });
     super::playlist_follow::mark_follow_pending(journal_dir, &opened.transaction_id);
-    let done = super::rollback_organisation_transaction(&mut opened, journal_dir, cancel, &root)
-        .map_err(|error| error.to_string())?;
+    let done = match super::rollback_organisation_transaction(
+        &mut opened,
+        journal_dir,
+        cancel,
+        &root,
+    ) {
+        Ok(done) => done,
+        Err(error) => {
+            // ORACLE review R3: an Undo stopped part-way (the writer gate, a
+            // busy library) never says "Nothing was changed" when some games
+            // are already back: say what is true, from the record as it is.
+            let error = error.to_string();
+            let now = crate::dat::rename_apply::journal::list_journals(journal_dir)
+                .0
+                .into_iter()
+                .find(|journal| journal.transaction_id == transaction_id)
+                .unwrap_or(opened);
+            let some_back = now.entries.iter().any(|entry| {
+                entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
+            });
+            if !some_back {
+                return Err(error);
+            }
+            let cause = plain_cause(&error);
+            let back = now
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
+                })
+                .count();
+            let left = now
+                .entries
+                .iter()
+                .filter(|entry| {
+                    !matches!(
+                        entry.state,
+                        crate::dat::rename_apply::model::EntryState::RolledBack
+                            | crate::dat::rename_apply::model::EntryState::Planned
+                    )
+                })
+                .count();
+            return Err(format!(
+                "Partly undone: {} {} back under {} old {}; {} still {} the new {}. Press Undo again to put {} back. It stopped because {}.{}",
+                count(back, "file", "files"),
+                if back == 1 { "is" } else { "are" },
+                if back == 1 { "its" } else { "their" },
+                if back == 1 { "name" } else { "names" },
+                count(left, "file", "files"),
+                if left == 1 { "has" } else { "have" },
+                if left == 1 { "name" } else { "names" },
+                if left == 1 { "it" } else { "them" },
+                cause.words.trim_end_matches('.'),
+                cause.technical()
+            ));
+        }
+    };
     held_out.extend(done.kept_for_retroarch.iter().cloned());
     let notice = done
         .retroarch_notice
@@ -3076,9 +3370,49 @@ fn undo_group(
     else {
         return Err("That rename is no longer in History. Nothing was changed.".into());
     };
-    let Some(group) = rename_group_of(found) else {
-        return undo_one(journal_dir, transaction_id, cancel, held);
+    // ORACLE 2026-12-25 (J2): the disk, not the record, decides. An item the
+    // record still calls Planned that is already under its new name (and no
+    // longer under its old one) is named, and nothing is changed.
+    let group_of_found = rename_group_of(found);
+    let targets: Vec<&RenameTransaction> = match &group_of_found {
+        None => vec![found],
+        // Only the steps this Undo acts on: a step that never renamed
+        // anything is skipped below, and so is it here.
+        Some(group) => journals
+            .iter()
+            .filter(|journal| rename_group_of(journal).is_some_and(|g| g.id == group.id))
+            .filter(|journal| !never_changed(journal))
+            .collect(),
     };
+    let moved: Vec<String> = targets
+        .iter()
+        .flat_map(|journal| planned_but_already_moved(journal))
+        .collect();
+    if !moved.is_empty() {
+        return Err(planned_but_moved_words(&moved));
+    }
+    // A record that changed nothing: every item still Planned, every file
+    // under its old name (just checked). Settled the usual way; said plainly.
+    let nothing_changed = targets.iter().all(|journal| {
+        journal
+            .entries
+            .iter()
+            .all(|entry| entry.state == crate::dat::rename_apply::model::EntryState::Planned)
+    });
+    let Some(group) = group_of_found else {
+        let said = undo_one(journal_dir, transaction_id, cancel, held)?;
+        return Ok(if nothing_changed {
+            NOTHING_WAS_CHANGED.to_string()
+        } else {
+            said
+        });
+    };
+    if nothing_changed {
+        for journal in &targets {
+            undo_one(journal_dir, &journal.transaction_id, cancel, held)?;
+        }
+        return Ok(NOTHING_WAS_CHANGED.to_string());
+    }
     let mut steps: Vec<(usize, String, bool)> = journals
         .iter()
         // A step that never renamed anything has nothing to undo.
@@ -3111,17 +3445,70 @@ fn undo_group(
         return Err(partly_undone_message(journal_dir, &group.id, &failures));
     }
     let applied = steps.len();
-    Ok(format!(
-        "Undone: the {applied} applied step{} of this bulk rename {} back as {} {}.",
-        if applied == 1 { "" } else { "s" },
-        if applied == 1 { "is" } else { "are" },
-        if applied == 1 { "it was" } else { "they were" },
-        if group.of > applied {
-            "(the rename was stopped before the other steps)"
+    // MORPHEUS 2026-12-25: "part", never "step"; no empty suffix.
+    Ok(if applied >= group.of {
+        format!("Undone: all {applied} parts of this rename are back as they were.")
+    } else {
+        format!(
+            "Undone: the {} of this rename that ran {} back as {}; the rename had stopped before the rest.",
+            if applied == 1 {
+                "part".to_string()
+            } else {
+                format!("{applied} parts")
+            },
+            if applied == 1 { "is" } else { "are" },
+            if applied == 1 { "it was" } else { "they were" },
+        )
+    })
+}
+
+/// What the press says for a rename that had changed nothing.
+pub const NOTHING_WAS_CHANGED: &str = "Nothing was changed by this rename: every game still had its old name. Its games can be renamed again.";
+
+/// Items `journal` still calls Planned that are no longer under their old
+/// name but are under their new one: the record is behind the disk.
+fn planned_but_already_moved(journal: &RenameTransaction) -> Vec<String> {
+    use crate::dat::rename_apply::model::EntryState;
+    let there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    journal
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Planned)
+        .filter(|entry| entry.source_path != entry.destination_path)
+        .filter(|entry| !there(&entry.source_path) && there(&entry.destination_path))
+        .map(|entry| {
+            entry
+                .destination_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.destination_path.display().to_string())
+        })
+        .collect()
+}
+
+fn planned_but_moved_words(moved: &[String]) -> String {
+    let shown: Vec<&str> = moved.iter().take(3).map(String::as_str).collect();
+    format!(
+        "Nothing was changed. {} already {} the new name although this rename's record says {} not reached: {}{}. EmuWiz records a rename before it moves a file, so something else renamed {}: if a later change in EmuWiz did, undo that change in History first; if you did it yourself, give the old name back; then press Undo again.",
+        if moved.len() == 1 {
+            "1 file".to_string()
         } else {
-            ""
-        }
-    ))
+            format!("{} files", moved.len())
+        },
+        if moved.len() == 1 { "has" } else { "have" },
+        if moved.len() == 1 {
+            "it was"
+        } else {
+            "they were"
+        },
+        shown.join(", "),
+        if moved.len() > shown.len() {
+            format!(" (and {} more)", moved.len() - shown.len())
+        } else {
+            String::new()
+        },
+        if moved.len() == 1 { "it" } else { "them" },
+    )
 }
 
 /// A journalled step that never renamed anything: there is nothing to undo.
@@ -3373,7 +3760,7 @@ pub fn earlier_paths_from_history(journal_dir: &Path, path: &Path) -> Result<Vec
 /// one of its saves not (recovery proved that save's rename never ran).
 /// Undo of that History entry puts the game and its saves back.
 pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
-    unfinished_rename_paths(transaction).is_some()
+    rename_lock(transaction).is_some()
 }
 
 /// After an Undo that did not finish, or one that held games back: each
@@ -3839,6 +4226,68 @@ pub fn unfinished_rename_paths(transaction: &RenameTransaction) -> Option<Vec<Pa
     (!paths.is_empty()).then_some(paths)
 }
 
+/// Where the person's way out of a lock is (ORACLE review B1, 2026-12-25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WayOut {
+    /// The interrupted-rename card at the top of Rename Games, "Undo it".
+    Card,
+    /// History, "Try Undo again" on that record (an Undo that failed).
+    HistoryTryAgain,
+    /// Organise Library, which lists an interrupted move with its Undo.
+    Organise,
+    /// History, on a record that is not a rename (Organise is a rename too),
+    /// or one only its own page can finish (a MAME rebuild finalising).
+    History,
+}
+
+/// Whether `transaction` changed nothing on disk and has nothing in flight:
+/// every item still Planned, or already put back. Such a record never locks
+/// a game (nothing of it is out of place); the card can still close it.
+pub fn moved_nothing(transaction: &RenameTransaction) -> bool {
+    use crate::dat::rename_apply::model::EntryState;
+    transaction
+        .entries
+        .iter()
+        .all(|entry| matches!(entry.state, EntryState::Planned | EntryState::RolledBack))
+}
+
+/// A rename in place (a bulk rename group, or every file keeping its
+/// folder), as opposed to an Organise move into other folders. The card of
+/// Rename Games shows exactly these; Organise Library lists the moves.
+pub fn is_rename_in_place(transaction: &RenameTransaction) -> bool {
+    super::is_organisation_transaction(transaction)
+        && (rename_group_of(transaction).is_some()
+            || transaction
+                .entries
+                .iter()
+                .all(|entry| entry.source_path.parent() == entry.destination_path.parent()))
+}
+
+/// THE one decision (ORACLE review B1): which paths `transaction` locks and
+/// where the person's way out is. The refusal and the card both read it, so
+/// a locked game always has a named, reachable button.
+pub fn rename_lock(transaction: &RenameTransaction) -> Option<(Vec<PathBuf>, WayOut)> {
+    use crate::dat::rename_apply::model::TransactionState;
+    if moved_nothing(transaction) {
+        return None;
+    }
+    let paths = unfinished_rename_paths(transaction)?;
+    let way = if transaction.state == TransactionState::RollbackFailed {
+        WayOut::HistoryTryAgain
+    } else if transaction.state == TransactionState::Finalising {
+        // Only a MAME rebuild finalises; its own page completes or cancels it.
+        WayOut::History
+    } else if is_rename_in_place(transaction) {
+        WayOut::Card
+    } else if super::is_organisation_transaction(transaction) {
+        // A move into other folders: the Organise page lists it with its Undo.
+        WayOut::Organise
+    } else {
+        WayOut::History
+    };
+    Some((paths, way))
+}
+
 /// Refuses while an earlier rename of this game (or of one of its saves)
 /// is unfinished: renaming again on top of it could split the game from its
 /// saves for good. The message names the History entry whose Undo fixes it.
@@ -3856,15 +4305,22 @@ pub fn refuse_if_unfinished_rename(
     let listed = super::run_cache::journals(journal_dir);
     let (journals, problems) = (&listed.0, &listed.1);
     // Only the game that is unfinished refuses, not every game of its batch.
-    if let Some(transaction) = journals.iter().find(|transaction| {
-        unfinished_rename_paths(transaction).is_some_and(|unfinished| {
-            unfinished
-                .iter()
-                .any(|path| paths.contains(&path.as_path()))
-        })
+    if let Some((transaction, way)) = journals.iter().find_map(|transaction| {
+        let (unfinished, way) = rename_lock(transaction)?;
+        unfinished
+            .iter()
+            .any(|path| paths.contains(&path.as_path()))
+            .then_some((transaction, way))
     }) {
+        // Sent to where the button really is (rename_lock decides both).
+        let way = match way {
+            WayOut::HistoryTryAgain => "Open History and press Try Undo again on it",
+            WayOut::Card => "Press Undo on the card at the top of Rename Games",
+            WayOut::History => "Open History: that record says how to finish it",
+            WayOut::Organise => "Open Organise Library and press Undo on the interrupted move",
+        };
         return Err(format!(
-            "An earlier rename of this game did not finish (History: {}). Open History and Undo it first; it puts the game and its saves back. Nothing was changed.",
+            "An earlier rename of this game did not finish (History: {}). {way}: the game and its saves get their old names back. Nothing was changed.",
             transaction.transaction_id
         ));
     }

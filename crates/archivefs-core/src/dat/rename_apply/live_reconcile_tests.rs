@@ -12,6 +12,26 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+/// The reconcile claim right after a release. The live lock is a `flock`:
+/// a helper process another test starts at that instant holds an inherited
+/// copy of the descriptor until its `exec`, so the claim can still be
+/// refused for a moment. `begin_reconcile` rightly never waits (recovery
+/// runs every frame and looks again next time), so a test that expects the
+/// claim straight after a release asks for up to two seconds. A test that
+/// expects a refusal (`None`) stays immediate.
+fn claim_after_release(journal_dir: &Path, id: &str) -> Option<super::journal::ReconcileGuard> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Some(guard) = super::journal::begin_reconcile(journal_dir, id) {
+            return Some(guard);
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// A private journal folder for registry tests (it holds only the
 /// cross-process lock files the live marks create).
 fn dir() -> &'static Path {
@@ -29,9 +49,7 @@ fn the_same_id_in_another_folder_is_not_live() {
         Path::new("/nonexistent/other-journals"),
         &id
     ));
-    assert!(
-        super::journal::begin_reconcile(Path::new("/nonexistent/other-journals"), &id).is_some()
-    );
+    assert!(claim_after_release(Path::new("/nonexistent/other-journals"), &id).is_some());
 }
 
 struct Fixture {
@@ -252,7 +270,7 @@ fn a_concurrent_recovery_poll_never_breaks_or_rewrites_a_running_apply() {
 #[test]
 fn an_operation_starting_mid_reconcile_waits_for_it() {
     let id = new_transaction_id(3);
-    let reconciling = super::journal::begin_reconcile(dir(), &id).expect("nothing runs it");
+    let reconciling = claim_after_release(dir(), &id).expect("nothing runs it");
     let started = std::sync::Arc::new(AtomicBool::new(false));
     let operation = {
         let (id, started) = (id.clone(), started.clone());
@@ -271,7 +289,7 @@ fn an_operation_starting_mid_reconcile_waits_for_it() {
     operation.join().unwrap();
     assert!(started.load(std::sync::atomic::Ordering::SeqCst));
     assert!(!is_transaction_live(dir(), &id));
-    assert!(super::journal::begin_reconcile(dir(), &id).is_some());
+    assert!(claim_after_release(dir(), &id).is_some());
 }
 
 /// Nested runners: quarantine rollback holds its own mark around the shared
@@ -290,7 +308,7 @@ fn the_real_quarantine_rollback_runner_releases_its_nested_marks() {
         &root,
     );
     assert!(!is_transaction_live(&f.journal_dir, &id));
-    assert!(super::journal::begin_reconcile(&f.journal_dir, &id).is_some());
+    assert!(claim_after_release(&f.journal_dir, &id).is_some());
 }
 
 /// Review L1: an operation that starts and finishes between the caller's
@@ -350,7 +368,7 @@ fn a_change_running_in_another_window_is_neither_settled_nor_started_twice() {
     );
     drop(other);
     assert!(
-        super::journal::begin_reconcile(journals.path(), &id).is_some(),
+        claim_after_release(journals.path(), &id).is_some(),
         "released: an interrupted run settles as before"
     );
 }
@@ -409,7 +427,7 @@ fn the_lock_never_creates_a_missing_journal_folder() {
     let live = mark_transaction_live(&away, &id).expect("runs, as before locks");
     assert!(!away.exists(), "the folder was not made");
     drop(live);
-    assert!(super::journal::begin_reconcile(&away, &id).is_some());
+    assert!(claim_after_release(&away, &id).is_some());
     assert!(!away.exists());
 }
 
@@ -420,7 +438,7 @@ fn a_lock_file_left_by_a_crashed_run_does_not_block_settling() {
     let journals = tempfile::tempdir().unwrap();
     let id = new_transaction_id(7);
     std::fs::write(journals.path().join(format!("{id}{LIVE_LOCK_SUFFIX}")), b"").unwrap();
-    assert!(super::journal::begin_reconcile(journals.path(), &id).is_some());
+    assert!(claim_after_release(journals.path(), &id).is_some());
 }
 
 /// A program started while a run holds the lock (an emulator) never
@@ -472,7 +490,7 @@ fn settling_an_interrupted_journal_is_counted_so_history_reads_it_again() {
 fn recovery_review_holds_the_lock_until_it_ends() {
     let journals = tempfile::tempdir().unwrap();
     let id = new_transaction_id(9);
-    let reviewing = super::journal::begin_reconcile(journals.path(), &id).expect("free");
+    let reviewing = claim_after_release(journals.path(), &id).expect("free");
     let other =
         std::fs::File::open(journals.path().join(format!("{id}{LIVE_LOCK_SUFFIX}"))).unwrap();
     assert!(

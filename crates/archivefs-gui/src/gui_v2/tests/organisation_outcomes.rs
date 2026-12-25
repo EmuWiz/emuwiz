@@ -1355,6 +1355,13 @@ fn history_describes_a_rename_with_folder_and_saves_in_plain_words() {
         super::super::history_view::renamed_games_text(&transaction).as_deref(),
         Some("Renamed 2 games with 1 folder and 1 save (approved in Mr Wizzy's chat)")
     );
+    // CHRONOS J2 2026-12-25: a rename that never finished never says "Renamed".
+    let mut unfinished = transaction.clone();
+    unfinished.state = TransactionState::Applying;
+    assert_eq!(
+        super::super::history_view::renamed_games_text(&unfinished).as_deref(),
+        Some("Rename of 2 games with 1 folder and 1 save (approved in Mr Wizzy's chat)")
+    );
 }
 
 /// An Undo that paused (library busy) and was then finished from Rename Games
