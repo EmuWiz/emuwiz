@@ -496,7 +496,7 @@ fn table_with_a_second_disk_at(folder: &Path) -> Mounts {
 fn a_second_disk_is_placed_without_looking_at_anything_on_it() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = table_with_a_second_disk_at(dir.path());
-    let own = mounts.own_disks(Some(Path::new("/home/someone")));
+    let own = mounts.own_disks(&[Some(Path::new("/home/someone"))]);
     let memo = Mutex::new(FolderMemo::default());
     let game = dir.path().join("not-looked-at").join("game.bin");
     let place = mounts.place_remembering_shared(&game, &memo, Some(&own));
@@ -509,7 +509,8 @@ fn a_second_disk_is_placed_without_looking_at_anything_on_it() {
     let system = mounts.place_remembering_shared(Path::new("/usr/lib"), &memo, Some(&own));
     assert!(system.reads_in_place(), "{system:?}");
     // Without a rule for second disks, the walk is as it always was.
-    let before = mounts.place_remembering_shared(&dir.path().join("x"), &memo, None);
+    let fresh = Mutex::new(FolderMemo::default());
+    let before = mounts.place_remembering_shared(&dir.path().join("x"), &fresh, None);
     assert!(before.reads_in_place() || before.absent, "{before:?}");
 }
 
@@ -518,7 +519,7 @@ fn a_second_disk_is_placed_without_looking_at_anything_on_it() {
 fn the_disk_of_the_home_folder_is_not_a_second_disk() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = table_with_a_second_disk_at(dir.path());
-    let own = mounts.own_disks(Some(dir.path()));
+    let own = mounts.own_disks(&[Some(dir.path())]);
     let memo = Mutex::new(FolderMemo::default());
     let place = mounts.place_remembering_shared(&dir.path().join("game.bin"), &memo, Some(&own));
     assert!(place.reads_in_place() || place.absent, "{place:?}");
@@ -549,7 +550,10 @@ fn a_file_on_a_second_disk_is_checking_first_and_never_missing() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("game.bin");
     fs::write(&file, b"fine").unwrap();
-    let watch = second_disk_watch(dir.path(), Duration::from_millis(300));
+    // No time at all to wait for the answer: the first look is "checking"
+    // however quickly the disk would have answered.
+    let watch =
+        second_disk_watch(dir.path(), Duration::from_millis(300)).with_wait_budget(Duration::ZERO);
     assert!(!watch.is_local(&file), "not read in place");
     let first = watch.stat(&file, true);
     assert_eq!(first, Held::Pending, "asked off this thread");
@@ -695,6 +699,54 @@ fn a_second_disk_that_never_answers_leaves_one_look_and_costs_one_short_wait() {
         assert!(Instant::now() < until, "never asked again");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A busy disk that is slow, not silent: one look takes longer than the gate
+/// waits. While it runs the disk may be said to be checking or not answering,
+/// never missing; when the look comes back the disk is answering at once, with
+/// no wait for the time a silent disk is left alone, and its file's real facts
+/// are held.
+#[test]
+fn a_slow_second_disk_that_answers_late_is_not_silent_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("slow.bin");
+    fs::write(&file, b"fine").unwrap();
+    let slow = Duration::from_millis(600);
+    let watch = second_disk_watch(dir.path(), Duration::from_millis(300)).with_second_disk_stat(
+        gate_for(dir.path(), 100),
+        move |path, follow| {
+            std::thread::sleep(slow);
+            SourceProber::stat_here(path, follow)
+        },
+    );
+    let began = Instant::now();
+    let mut said_silent = false;
+    let until = Instant::now() + Duration::from_secs(10);
+    let answered = loop {
+        match watch.stat(&file, true) {
+            Held::Known(Bounded::Answered(facts)) => break facts,
+            Held::Known(Bounded::Stalled) => said_silent = true,
+            Held::Pending => {}
+            other => panic!("checking, silent or answered, never missing: {other:?}"),
+        }
+        assert!(Instant::now() < until, "never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(answered.size, 4);
+    // Slower than the gate waits, so it was given up on: that is the case
+    // this test is about. It answered long before a silent disk is asked
+    // again (15 s).
+    assert!(said_silent, "the look was never given up on");
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    // And it stays answering.
+    assert!(matches!(
+        watch.stat(&file, true),
+        Held::Known(Bounded::Answered(_))
+    ));
 }
 
 /// Closing never waits for a second disk: with its look hanging, dropping the

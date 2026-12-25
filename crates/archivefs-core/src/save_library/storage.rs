@@ -69,23 +69,32 @@ impl Place {
     }
 }
 
-/// The disks of this computer that are neither the system's nor the home
-/// folder's: a second internal disk, a USB drive. They can be asleep, so a
-/// look at one must not be made by the window.
+/// The disks of this computer that are none of EmuWiz's own places: a second
+/// internal disk, a USB drive. They can be asleep, so a look at one must not
+/// be made by the window. Its own places are the system disk, the home
+/// folder's, and where it keeps its data and its temporary files: a player's
+/// games are never kept there, and a look at them is as quick as at home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnDisks {
     system: Option<u64>,
-    home: Option<u64>,
+    /// The home folder, the data folder, the temporary folder, the cache.
+    places: [Option<u64>; 4],
 }
 
 impl Mounts {
-    /// Which local mounts count as the system's and the home folder's, by the
-    /// spelling of `/` and of `home` alone: nothing is asked of any drive.
-    pub fn own_disks(&self, home: Option<&Path>) -> OwnDisks {
+    /// Which local mounts count as the system's and as EmuWiz's own places
+    /// (`places`: the home folder, the data folder, the temporary folder, the
+    /// cache folder; at most four, `None` for one not known), by the
+    /// spelling of `/` and of each place alone: nothing is asked of any drive.
+    pub fn own_disks(&self, places: &[Option<&Path>]) -> OwnDisks {
         let id_of = |path: &Path| self.on(path).map(|mount| mount.id);
+        let mut known = [None; 4];
+        for (slot, place) in known.iter_mut().zip(places) {
+            *slot = place.and_then(id_of);
+        }
         OwnDisks {
             system: id_of(Path::new("/")),
-            home: home.and_then(id_of),
+            places: known,
         }
     }
 }
@@ -94,7 +103,7 @@ impl OwnDisks {
     fn is_own(&self, mount: &Mount) -> bool {
         mount.storage == Storage::Local
             && Some(mount.id) != self.system
-            && Some(mount.id) != self.home
+            && !self.places.contains(&Some(mount.id))
             // Without a known system mount nothing can be called a second disk.
             && self.system.is_some()
     }

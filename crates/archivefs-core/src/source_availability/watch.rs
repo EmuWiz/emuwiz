@@ -255,7 +255,15 @@ fn classify_with(
             .is_some_and(|(_, at, _, _)| at.elapsed() < PLACE_LASTS)
         {
             let mounts = Arc::new(read());
-            let own = mounts.own_disks(home);
+            let data = crate::app_dirs::data_dir().ok();
+            let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+            let temp = std::env::temp_dir();
+            let own = mounts.own_disks(&[
+                home,
+                data.as_deref(),
+                Some(temp.as_path()),
+                cache.as_deref(),
+            ]);
             *table = Some((
                 mounts,
                 Instant::now(),
@@ -726,7 +734,17 @@ impl StorageWatch {
             };
             let look = self.0.own_stat.clone();
             let (path, follow) = key.clone();
-            let found = gate.ask(&key.0, move || look(&path, follow));
+            // A look that was given up on may still come back: a busy disk
+            // that is slow is not a silent one. Its answer is taken when it
+            // arrives (the disk is marked as answering again at once, and
+            // the file's facts are the real ones), however late.
+            let late = self.clone();
+            let late_key = key.clone();
+            let found = gate.ask(&key.0, move || {
+                let answer = look(&path, follow);
+                late.take_late_answer(mount, late_key, answer.clone());
+                answer
+            });
             let answer = match found {
                 Some(answer) => {
                     self.0.prober.ledger.record(Some(mount), true, "");
@@ -750,6 +768,21 @@ impl StorageWatch {
             drop(state);
             self.wake();
         }
+    }
+
+    /// An answer a second disk's thread got from the disk itself, whether
+    /// or not the question had been given up on by then: the disk answers,
+    /// so it is not remembered as silent, and the facts are the real ones.
+    fn take_late_answer(&self, mount: u64, key: (PathBuf, bool), answer: Bounded<FileFacts>) {
+        self.0.prober.ledger.record(Some(mount), true, "");
+        let mut state = self.state();
+        state.asking.remove(&key);
+        if state.facts.len() >= REMEMBERED {
+            state.facts.clear();
+        }
+        state.facts.insert(key, (answer, Instant::now()));
+        drop(state);
+        self.wake();
     }
 
     /// For a caller that may wait a moment: the answer for `key` if it comes
