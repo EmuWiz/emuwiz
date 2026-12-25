@@ -1055,6 +1055,6 @@ pub fn undo_beside(
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod separate_proof_tests;
+#[cfg(test)]
+mod tests;
