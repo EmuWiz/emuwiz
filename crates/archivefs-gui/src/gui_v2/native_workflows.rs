@@ -8227,9 +8227,14 @@ fn lifecycle_setup_installations(
             // One card per emulator, shut to its name and one state word; it
             // opens on its own for the emulator a button asked for, one that
             // needs a choice, and one whose chosen copy has gone.
-            let open_at_first = super::setup_target::is_requested(ui, &projection.emulator_id)
-                || projection.stale_selected
-                || (projection.installations.len() > 1 && projection.selected.is_none());
+            // With a button's request only that emulator opens (the others stay
+            // one line each); without one, those that need a choice open.
+            let open_at_first = if super::setup_target::any_requested(ui) {
+                super::setup_target::is_requested(ui, &projection.emulator_id)
+            } else {
+                projection.stale_selected
+                    || (projection.installations.len() > 1 && projection.selected.is_none())
+            };
             egui::CollapsingHeader::new("Copies found and settings")
                 .id_salt(("emulator-card-open", &projection.emulator_id))
                 .default_open(open_at_first)
@@ -8334,7 +8339,7 @@ fn lifecycle_setup_installations(
                     });
                     ui.label(format!(
                         "Version: {} · Updates: {}",
-                        installation.version.version.as_deref().unwrap_or("unknown"),
+                        installation.version.version.as_deref().unwrap_or("not known"),
                         update_authority_label(installation.update_authority)
                     ));
                     if let Some(path) = lifecycle_executable_path(&installation.exact_binding) {
@@ -8345,21 +8350,6 @@ fn lifecycle_setup_installations(
                     {
                         ui.label(format!("Flatpak app: {app_id}"));
                     }
-                    ui.label(format!(
-                        "Health: {} · Launch: {}",
-                        local_health_label(installation.local_health),
-                        installation
-                            .launch_readiness
-                            .map(launch_readiness_label)
-                            .unwrap_or("Not checked")
-                    ));
-                    ui.label(format!(
-                        "Update status: {}",
-                        installation
-                            .update_status
-                            .map(update_status_label)
-                            .unwrap_or("Latest version unknown")
-                    ));
                     ui.label(installation.launch_support.label());
                     // Said before the choice is saved; the button stays, so
                     // the player may still choose it.
@@ -8390,6 +8380,21 @@ fn lifecycle_setup_installations(
                         choose_installation(app, ui.ctx().clone(), &projection.emulator_id, installation);
                     }
                     ui.collapsing("Advanced details", |ui| {
+                        ui.label(format!(
+                            "Condition: {} · Start check: {}",
+                            local_health_label(installation.local_health),
+                            installation
+                                .launch_readiness
+                                .map(launch_readiness_label)
+                                .unwrap_or("Not checked")
+                        ));
+                        ui.label(format!(
+                            "Newest version: {}",
+                            installation
+                                .update_status
+                                .map(update_status_label)
+                                .unwrap_or("not known")
+                        ));
                         ui.label(format!("Ownership: {}", ownership_label(installation.ownership_category)));
                         ui.label(format!("Channel: {:?} · Version source: {:?}", installation.channel, installation.version.source));
                         match &installation.exact_binding {
