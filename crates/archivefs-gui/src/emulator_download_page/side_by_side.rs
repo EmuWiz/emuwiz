@@ -116,7 +116,7 @@ impl EmulatorDownloadPageState {
                     Some(env!("CARGO_PKG_VERSION").to_string()),
                 )
                 .map_err(|e| {
-                    format!("Nothing was installed and your own copy was not touched ({e}).")
+                    format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it the next time it starts.")
                 })?;
                 Ok(format!(
                     "{} {} is now installed beside your own copy. Your own copy is unchanged and still the one that starts.",

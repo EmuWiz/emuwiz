@@ -99,8 +99,31 @@ fn load(path: &Path) -> Result<BesideJournal, ManagedInstallError> {
             "the record is not a plain file of a sensible size".into(),
         ));
     }
-    serde_json::from_slice(&fs::read(path).map_err(io)?)
-        .map_err(|e| ManagedInstallError::Manifest(e.to_string()))
+    let journal: BesideJournal = serde_json::from_slice(&fs::read(path).map_err(io)?)
+        .map_err(|e| ManagedInstallError::Manifest(e.to_string()))?;
+    check_journal(path, &journal)?;
+    Ok(journal)
+}
+
+/// A record is only believed when every name in it is a plain name and is the
+/// one EmuWiz itself would have chosen: it is used to build paths that are
+/// removed, so nothing in it may point anywhere else.
+fn check_journal(path: &Path, journal: &BesideJournal) -> Result<(), ManagedInstallError> {
+    let bad = |what: &str| {
+        ManagedInstallError::Manifest(format!("the record holds an unexpected {what}"))
+    };
+    validate_component(&journal.install_id).map_err(|_| bad("name"))?;
+    validate_component(&journal.emulator_id).map_err(|_| bad("emulator"))?;
+    validate_component(&journal.binary_name).map_err(|_| bad("program name"))?;
+    let expected = format!("{JOURNAL_PREFIX}{}{JOURNAL_SUFFIX}", journal.install_id);
+    if path.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
+        return Err(bad("name"));
+    }
+    let spec = emulator_download_spec(&journal.emulator_id).ok_or_else(|| bad("emulator"))?;
+    if journal.binary_name != spec.installed_binary {
+        return Err(bad("program name"));
+    }
+    Ok(())
 }
 
 /// Every folder from the data root down to `installs` is a real directory of
@@ -428,7 +451,8 @@ pub fn beside_program(data_root: &Path, journal: &BesideJournal) -> PathBuf {
         .join(&journal.binary_name)
 }
 
-/// Run at start: every unfinished beside install is finished or rolled back.
+/// Run at start only (never while an install is running in this process: it
+/// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
     let mut report = Vec::new();
     for installs in installs_dirs(data_root) {
@@ -593,6 +617,15 @@ pub fn undo_beside(
     if Some(&hash) != journal.exe_sha256.as_ref() {
         return Err(ManagedInstallError::Stale(
             "the program was changed since EmuWiz installed it; it is left as it is".into(),
+        ));
+    }
+    // Looked at BEFORE the state changes: a folder with something of the
+    // player's in it is refused and stays an ordinary finished copy, never
+    // stuck half-undone.
+    let plain_dir = fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir());
+    if !plain_dir || !holds_only(&dir, &[journal.binary_name.as_str(), "manifest.json"]) {
+        return Err(ManagedInstallError::Stale(
+            "the folder holds something EmuWiz did not put there; nothing was removed".into(),
         ));
     }
     journal.state = BesideState::Removing;

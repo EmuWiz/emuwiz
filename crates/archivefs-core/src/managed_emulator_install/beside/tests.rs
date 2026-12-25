@@ -377,3 +377,55 @@ fn the_page_lists_finished_copies_and_where_their_program_is() {
     stop_after(None);
     assert_eq!(registered_beside(&root).len(), 1);
 }
+
+#[test]
+fn a_record_that_names_another_place_is_never_believed_or_acted_on() {
+    let (_d, root) = data_root();
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    // Something outside the copy that a bad record would point at.
+    let outside = root.join("emulators/mgba/outside.txt");
+    fs::write(&outside, b"mine").unwrap();
+    let path = journal_path(&installs(&root), &id);
+    let good = fs::read_to_string(&path).unwrap();
+    for (from, to) in [
+        (
+            "\"binary_name\": \"mgba.AppImage\"",
+            "\"binary_name\": \"../../outside.txt\"",
+        ),
+        (
+            "\"binary_name\": \"mgba.AppImage\"",
+            "\"binary_name\": \"other-name\"",
+        ),
+        ("\"emulator_id\": \"mgba\"", "\"emulator_id\": \"../x\""),
+    ] {
+        assert!(good.contains(from), "{from}");
+        fs::write(&path, good.replace(from, to)).unwrap();
+        assert!(load(&path).is_err(), "{to}");
+        assert!(registered_beside(&root).is_empty(), "{to}");
+        assert!(undo_beside(&root, "mgba", &id, &|_| None, &|| false).is_err());
+        let _ = recover_beside(&root);
+        assert_eq!(fs::read(&outside).unwrap(), b"mine", "{to}");
+    }
+    fs::write(&path, good).unwrap();
+    assert!(manifest.executable_path.is_file());
+}
+
+#[test]
+fn a_refused_undo_leaves_the_copy_an_ordinary_finished_one() {
+    let (_d, root) = data_root();
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    fs::write(manifest.install_root.join("mine.txt"), b"x").unwrap();
+    assert!(undo_beside(&root, "mgba", &id, &|_| None, &|| false).is_err());
+    let journal = load(&journal_path(&installs(&root), &id)).unwrap();
+    assert_eq!(journal.state, BesideState::Registered);
+    assert_eq!(registered_beside(&root).len(), 1);
+    assert!(
+        recover_beside(&root)
+            .iter()
+            .all(|(_, r)| !matches!(r, BesideRecovery::NeedsAttention(_)))
+    );
+    fs::remove_file(manifest.install_root.join("mine.txt")).unwrap();
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+}
