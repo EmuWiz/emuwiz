@@ -8048,12 +8048,17 @@ mod lifecycle_setup_journey_tests {
             face.contains("No PCSX2 that Play can start was found"),
             "{face}"
         );
-        // Nothing found at all is still plainly "Not installed".
+        // Nothing found at all is not a card: one line in the shut section
+        // at the bottom, counted in its title.
         let mut none = native_and_flatpak(emulator_id, app_id);
         none.installations.clear();
         let (face, _) = frames_as_a_person(&[none], &BTreeMap::new(), &play, false);
-        assert!(face.contains("Not installed"), "{face}");
+        assert!(face.contains("Emulators you can add (1)"), "{face}");
         assert!(!face.contains("EmuWiz found"), "{face}");
+        assert!(
+            !face.contains("Install\n"),
+            "its row is hidden while shut:\n{face}"
+        );
     }
 
     #[test]
@@ -8433,7 +8438,11 @@ fn lifecycle_setup_installations(
     let mut view_order: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> =
         view.iter().collect();
     view_order.sort_by_key(|projection| projection.installations.is_empty());
-    for projection in view_order {
+    // Emulators nothing was found for are one line each in one shut section at
+    // the bottom, so the page stays as long as what the person actually has.
+    let split = view_order.partition_point(|projection| !projection.installations.is_empty());
+    let (found, addable) = view_order.split_at(split);
+    for projection in found.iter().copied() {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
             let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -8696,6 +8705,34 @@ fn lifecycle_setup_installations(
             });
             super::setup_target::reveal(ui, &projection.emulator_id, card.response.rect);
         });
+    }
+    if !addable.is_empty() {
+        // Open when a button asked for one of them, so it is never hidden.
+        let asked = addable
+            .iter()
+            .any(|projection| super::setup_target::is_requested(ui, &projection.emulator_id));
+        egui::CollapsingHeader::new(format!("Emulators you can add ({})", addable.len()))
+            .id_salt("emulators-you-can-add")
+            .default_open(asked || test_opens_all_cards())
+            .show(ui, |ui| {
+                for projection in addable {
+                    ui.push_id(("addable", &projection.emulator_id), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(super::emulator_centre::display_name(
+                                &projection.emulator_id,
+                            ));
+                            if let Some(systems) = super::emulator_centre::systems_text(
+                                &super::emulator_centre::systems_for(&projection.emulator_id),
+                            ) {
+                                ui.label(systems);
+                            }
+                            if ui.button("Install").clicked() {
+                                super::setup_target::request(ui.ctx(), &projection.emulator_id);
+                            }
+                        });
+                    });
+                }
+            });
     }
     ui.separator();
     // A program chosen since the last setup check: checked again on its
