@@ -114,7 +114,7 @@ impl Player {
         let data = PathBuf::from(std::env::var_os("EMUWIZ_DATA_HOME").unwrap());
         let ordinary = home.join(".config").join(emulator);
         fs::create_dir_all(ordinary.join("saves/GAME1")).unwrap();
-        fs::create_dir_all(ordinary.join("mods")).unwrap();
+        fs::create_dir_all(ordinary.join("mods/GAME1")).unwrap();
         fs::write(ordinary.join("settings.ini"), b"ordinary settings").unwrap();
         fs::write(ordinary.join("saves/GAME1/slot.bin"), b"ordinary progress").unwrap();
         fs::write(ordinary.join("saves/single.srm"), b"single progress").unwrap();
@@ -374,7 +374,8 @@ fn cheats_and_mods(emulator: &'static str) {
             adapter,
             source_path: source,
             expected_source_digest: None,
-            destination_relative_paths: vec![PathBuf::from("new.ini")],
+            // As every cheat is written: one folder, one file.
+            destination_relative_paths: vec![PathBuf::from("GAME1/new.ini")],
             match_strength: PreviewMatchStrength::VerifiedExact,
         }],
     })
@@ -406,8 +407,21 @@ fn cheats_and_mods(emulator: &'static str) {
     });
 
     let done = apply("done");
-    assert_eq!(done.journal.status, SharedApplyStatus::Success);
-    assert_eq!(fs::read(destination.join("new.ini")).unwrap(), b"new cheat");
+    assert_eq!(
+        done.journal.status,
+        SharedApplyStatus::Success,
+        "{:?} {:?}",
+        done.journal
+            .entries
+            .iter()
+            .map(|entry| &entry.failures)
+            .collect::<Vec<_>>(),
+        done.journal_failure
+    );
+    assert_eq!(
+        fs::read(destination.join("GAME1/new.ini")).unwrap(),
+        b"new cheat"
+    );
     let journal = done.journal_path.unwrap();
 
     let undo = |operation: &str, preview: &crate::patch_manager::SharedRollbackPreview| {
@@ -436,8 +450,8 @@ fn cheats_and_mods(emulator: &'static str) {
         Err(format!("{:?}", preview.entries))
     });
     let undone = undo("undone", &reviewed_before);
-    assert_eq!(undone.status, SharedApplyStatus::Success);
-    assert!(!destination.join("new.ini").exists());
+    assert_eq!(undone.status, SharedApplyStatus::Success, "{undone:?}");
+    assert!(!destination.join("GAME1/new.ini").exists());
 }
 
 fn single_save(emulator: &'static str) {
