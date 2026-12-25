@@ -153,8 +153,8 @@ impl Standing {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Working => "Tested and working",
-            Self::Partly => "Partly tested",
+            Self::Working => "Researched and verified",
+            Self::Partly => "Partly verified in research",
             Self::Steps => "Tested: follow the steps",
             Self::NotTested => "Not tested",
             Self::NotSupported => "Not supported yet",

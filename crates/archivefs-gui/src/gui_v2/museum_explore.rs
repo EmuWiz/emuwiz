@@ -80,6 +80,10 @@ impl Explore {
         let entry = self.entry().map(str::to_string).unwrap_or_default();
         match latest {
             Some(Update::Running { instructions, .. }) => {
+                // It opened on this computer: said beside the research verdict.
+                if matches!(self, Self::Preparing { .. }) {
+                    super::museum_starts::note(&entry, None);
+                }
                 let (Self::Preparing { updates, .. } | Self::Running { updates, .. }) =
                     std::mem::take(self)
                 else {
@@ -91,7 +95,10 @@ impl Explore {
                     updates,
                 };
             }
-            Some(Update::Failed(message)) => *self = Self::Failed { entry, message },
+            Some(Update::Failed(message)) => {
+                super::museum_starts::note(&entry, Some(&message));
+                *self = Self::Failed { entry, message }
+            }
             Some(Update::Ended) => *self = Self::Idle,
             None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
         }

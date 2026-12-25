@@ -1085,6 +1085,8 @@ fn row(
             }
             let standing = Standing::of(entry);
             wrap_chip(ui, standing.label(), standing.tone());
+            let here = crate::gui_v2::museum_starts::of(entry);
+            wrap_chip(ui, &here.label(), here.tone());
             if entry.has_kind(MuseumKind::Mystery) {
                 wrap_chip(ui, "Unsolved mystery", Chip::Attention);
             }
