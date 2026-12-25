@@ -152,6 +152,9 @@ pub(super) struct NativeWorkflows {
     /// The pass number is the last egui pass this game's Launch page was
     /// drawn in: see [`pending_play_is_live`].
     pending_play: Option<(i64, u64)>,
+    /// The pending Play is a PlayStation game played from its ZIP: it goes
+    /// through the same questions as any Play and swaps the disc at the end.
+    zip_play: Option<i64>,
     /// The game whose "Set up emulator" or "Check BIOS / Firmware" opened
     /// Emulators or Firmware, so those pages can name it and lead back.
     pub(super) setup_for_game: Option<i64>,
@@ -916,6 +919,7 @@ impl NativeWorkflows {
             launch_refusal_new: false,
             shown_readiness: None,
             pending_play: None,
+            zip_play: None,
             setup_for_game: None,
             recover_game: None,
             pending_on_card: false,
@@ -2161,7 +2165,11 @@ impl NativeWorkflows {
             return self.play_without_cheats(context, game_id);
         }
         if action == ReadinessAction::PlayFromZip {
-            self.play_from_zip(game_id);
+            if self.playstation_zip(game_id) {
+                self.press_play_from_zip(context, game_id);
+            } else {
+                self.play_from_zip(game_id);
+            }
             return None;
         }
         if action == ReadinessAction::InstallRatarmount {
@@ -2176,6 +2184,7 @@ impl NativeWorkflows {
             // Stop waiting: nothing launches. MAME's check may still finish in
             // the background, as it does when a game is only selected.
             self.pending_play = None;
+            self.zip_play = None;
             self.pending_on_card = false;
             self.waiting_for_arcade_check = false;
             self.rechecking_arcade = false;
@@ -2224,6 +2233,12 @@ impl NativeWorkflows {
         // An ordinary Play never inherits an earlier "Play once": that
         // one-time choice is dropped before it runs (and before the card is
         // asked whether Play is offered).
+        if matches!(
+            action,
+            ReadinessAction::Play | ReadinessAction::PlayOnceInstead
+        ) {
+            self.zip_play = None;
+        }
         if action == ReadinessAction::Play {
             self.end_play_once();
         }
@@ -2363,6 +2378,102 @@ impl NativeWorkflows {
         }
     }
 
+    /// Whether the selected game's ZIP is a PlayStation or PlayStation 2 one:
+    /// these go through the ordinary Play questions.
+    fn playstation_zip(&self, game_id: i64) -> bool {
+        self.selected_game == Some(game_id)
+            && self
+                .selected
+                .as_deref()
+                .and_then(|zip| self.filed_system(zip))
+                .is_some_and(|system| {
+                    system.eq_ignore_ascii_case("PSX") || system.eq_ignore_ascii_case("PS2")
+                })
+    }
+
+    /// Play pressed on a PlayStation game kept in a ZIP: the same storage check,
+    /// BIOS check and "already running" answer as an ordinary Play, then the
+    /// unpacked disc takes the place of the file.
+    fn press_play_from_zip(&mut self, context: &egui::Context, game_id: i64) {
+        self.end_play_once();
+        self.zip_play = Some(game_id);
+        self.play_shown_firmware = self
+            .launch_input_memo
+            .last()
+            .and_then(|shown| launch_readiness_page::zip_pcsx2_firmware(&shown).ok())
+            .map(|shown| (game_id, shown));
+        self.pending_play = Some((game_id, context.cumulative_pass_nr()));
+        self.pending_on_card = false;
+        self.play_asked = Some((game_id, std::time::Instant::now()));
+        self.play_check_failed = None;
+        self.choice_cancelled = None;
+        self.source_refused = false;
+        match self.try_play(game_id) {
+            PlayOutcome::Waiting => {
+                self.pending_on_card = true;
+                context.request_repaint_after(PLAY_WAIT_REPAINT);
+            }
+            PlayOutcome::Started | PlayOutcome::Blocked => {
+                self.pending_play = None;
+                self.zip_play = None;
+                self.source_refused = false;
+            }
+        }
+    }
+
+    /// The last step of a ZIP Play, after the questions: the emulator that
+    /// plays the disc, the BIOS answer the card showed, then the disc.
+    fn try_play_zip(
+        &mut self,
+        input: &launch_readiness_page::LaunchReadinessInput,
+        shown: Option<archivefs_core::launch::Pcsx2ExpectedFirmware>,
+    ) -> PlayOutcome {
+        self.play_asked = None;
+        self.play_shown_firmware = None;
+        let Some(zip) = self.selected.clone() else {
+            return PlayOutcome::Blocked;
+        };
+        let Some(system) = self.filed_system(&zip).map(str::to_owned) else {
+            return PlayOutcome::Blocked;
+        };
+        let ps2 = system.eq_ignore_ascii_case("PS2");
+        let (emulator, adapter) = if ps2 {
+            ("PCSX2", "pcsx2")
+        } else {
+            ("DuckStation", "duckstation")
+        };
+        let Some(mut roots) = crate::emulator_setup::readiness_input::disc_zip_roots(
+            &self.app.emulator_readiness,
+            &system,
+        ) else {
+            self.app.launch_standalone.refuse_disc_zip(
+                zip,
+                adapter,
+                format!(
+                    "EmuWiz cannot tell which {emulator} to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked."
+                ),
+            );
+            return PlayOutcome::Blocked;
+        };
+        if ps2 {
+            match launch_readiness_page::zip_pcsx2_firmware(input) {
+                Ok(now) => roots = roots.with_pcsx2_firmware(shown.unwrap_or(now)),
+                Err(why) => {
+                    self.app
+                        .launch_standalone
+                        .refuse_disc_zip(zip, adapter, why);
+                    return PlayOutcome::Blocked;
+                }
+            }
+        }
+        let roots = roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2));
+        self.app.launch_standalone.start_disc_zip(
+            launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
+        );
+        self.app.launch_system_trial = None;
+        PlayOutcome::Started
+    }
+
     /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
     fn play_from_zip(&mut self, game_id: i64) {
         if self.selected_game != Some(game_id) || self.launch_active() {
@@ -2488,6 +2599,11 @@ impl NativeWorkflows {
                 self.play_check_failed = Some(game_id);
                 return PlayOutcome::Blocked;
             }
+        }
+        if self.zip_play == Some(game_id)
+            && self.pending_play.is_some_and(|(game, _)| game == game_id)
+        {
+            return self.try_play_zip(&input, shown_firmware);
         }
         match launch_readiness_page::gamer_play_action(&input) {
             GamerPlayAction::Launch(request)

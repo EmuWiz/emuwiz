@@ -694,6 +694,22 @@ pub struct LaunchedPcsx2Process {
     started: std::time::Instant,
     /// How long it ran, once it has ended.
     ran: Option<std::time::Duration>,
+    /// A disc unpacked from a ZIP for this play: held while PCSX2 runs and
+    /// removed when its exit is seen (or this value is dropped).
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl Drop for LaunchedPcsx2Process {
+    /// Closing EmuWiz while PCSX2 still plays from an unpacked copy must not
+    /// take the disc away: the copy stays, and a later sweep removes it once no
+    /// process has it open.
+    fn drop(&mut self) {
+        if self.watched.is_running()
+            && let Some(copy) = self.staged.take()
+        {
+            std::mem::forget(copy);
+        }
+    }
 }
 
 impl LaunchedPcsx2Process {
@@ -703,6 +719,7 @@ impl LaunchedPcsx2Process {
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
         if self.watched.poll().is_some() {
             self.ran.get_or_insert_with(|| self.started.elapsed());
+            self.staged = None;
         }
         self.watched.poll()
     }
@@ -719,6 +736,85 @@ impl LaunchedPcsx2Process {
         process_spawn::early_exit_explanation("PCSX2", self.ran?, report)?;
         Some(report)
     }
+}
+
+/// Starts PCSX2 on a disc image unpacked from a ZIP (see
+/// [`crate::disc_zip_stage`]). The image goes through exactly the checks of a
+/// loose `.iso`: identity and PS2 serial are read from it here (a ZIP cannot give
+/// them). `expected_firmware` is what the card showed when Play was pressed, as
+/// for any Play: if PCSX2 would now choose a BIOS itself where the card showed a
+/// verified one, nothing is started and the person is told. `refuse` may stop the
+/// start for a reason only the caller knows (nothing is started then).
+/// The copy is held by the returned process and removed when it exits.
+pub fn launch_pcsx2_from_zip(
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    profile: &crate::patch_manager::Pcsx2Profile,
+    roots: &Pcsx2ProfileDiscoveryRoots,
+    firmware_evidence: &[FirmwareIdentityRecord],
+    expected_firmware: Pcsx2ExpectedFirmware,
+    known_serial: Option<&str>,
+    refuse: &dyn Fn(&Pcsx2LaunchRequest) -> Option<String>,
+) -> Result<LaunchedPcsx2Process, String> {
+    let request = pcsx2_zip_request(staged.path(), profile, roots, expected_firmware)?;
+    crate::launch::duckstation_execution::check_known_serial(
+        known_serial,
+        &request.expected_ps2_serial,
+    )?;
+    if let Some(reason) = refuse(&request) {
+        return Err(reason);
+    }
+    let mut process =
+        preflight_and_launch_pcsx2(&request, roots, firmware_evidence).map_err(|error| {
+            match &error {
+                Pcsx2LaunchExecutionError::Preflight(preflight)
+                    if preflight.kind == Pcsx2LaunchPreflightErrorKind::FirmwareChanged =>
+                {
+                    "PCSX2 would choose a BIOS itself for this game, not one EmuWiz has verified. \
+                     Check the PS2 BIOS in Emulator Setup, then press Play again. Nothing was started."
+                        .to_string()
+                }
+                _ => format!("{error:?}"),
+            }
+        })?;
+    process.staged = Some(staged);
+    Ok(process)
+}
+
+/// The launch request for the disc image unpacked from a ZIP. Starts nothing.
+pub fn pcsx2_zip_request(
+    iso: &Path,
+    profile: &crate::patch_manager::Pcsx2Profile,
+    roots: &Pcsx2ProfileDiscoveryRoots,
+    expected_firmware: Pcsx2ExpectedFirmware,
+) -> Result<Pcsx2LaunchRequest, String> {
+    let report = crate::launch::linked_content::inspect_row_identity(
+        iso,
+        Some(crate::launch::pcsx2_command::PCSX2_SUPPORTED_PLATFORM_ID),
+    );
+    let (status, facts) = canonical_identity_from_game_report(&report);
+    let CanonicalIdentityStatus::Resolved(identity) = status else {
+        return Err("the disc in this ZIP could not be identified as a PlayStation 2 game".into());
+    };
+    let serial = facts
+        .iter()
+        .find_map(|fact| match fact {
+            VerifiedIdentityFact::Ps2Serial(value) => Some(value.clone()),
+            _ => None,
+        })
+        .ok_or("the disc in this ZIP has no readable PlayStation 2 serial")?;
+    let binding = crate::patch_manager::resolve_pcsx2_native_launch_binding(profile, roots)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(Pcsx2LaunchRequest {
+        selected_content_path: iso.to_path_buf(),
+        expected_platform_id: identity.platform_id.clone(),
+        expected_game_key: identity.game_key.clone(),
+        expected_ps2_serial: serial,
+        profile_id: profile.profile_id.clone(),
+        expected_executable: binding.executable,
+        expected_user_directory_mode: binding.user_directory_mode,
+        expected_installation: binding.installation,
+        expected_firmware,
+    })
 }
 
 /// Spawns exactly the process `command` describes - never a shell.
@@ -738,6 +834,7 @@ pub fn spawn_pcsx2(command: Pcsx2Command) -> Result<LaunchedPcsx2Process, Pcsx2L
         watched,
         started: std::time::Instant::now(),
         ran: None,
+        staged: None,
     })
 }
 

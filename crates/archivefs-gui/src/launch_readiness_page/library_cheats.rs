@@ -98,6 +98,22 @@ pub(crate) fn has_ps2_cheats_on(request: &Pcsx2LaunchRequest) -> bool {
     })
 }
 
+/// Whether a PlayStation 2 disc of exactly `size` bytes may have cheats turned
+/// on in Game Details: a game with saved cheats has exactly that size. Known
+/// before a disc in a ZIP is unpacked (the size is in the ZIP's directory); a
+/// size that matches is treated as "may", and the exact check follows unpacking.
+pub(crate) fn ps2_cheats_may_be_on_for_size(size: u64) -> bool {
+    let Ok(root) = CheatStore::default_root() else {
+        return false;
+    };
+    let Ok(store) = CheatStore::open(&root) else {
+        return false;
+    };
+    store
+        .all_games()
+        .is_ok_and(|games| games.iter().any(|(key, _)| key.size == size))
+}
+
 /// Start the same game again without one cheat (owner 2026-12-13: an Off
 /// that cannot be live is a controlled restart).
 #[derive(Debug, Clone, PartialEq, Eq)]

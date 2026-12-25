@@ -24,6 +24,9 @@ const XBOX_DISC_BYTES: u64 = 7_825_162_240;
 const XBOX_360_DISC_BYTES: [u64; 3] = [7_835_492_352, 7_838_695_424, 8_738_846_720];
 /// An archive with more entries than this is not a single zipped disc.
 const MAX_ZIP_ENTRIES: usize = 8;
+/// A disc kept as a CUE sheet and its tracks can have many audio tracks; the
+/// index is still bounded (this many entries, and [`MAX_ZIP_INDEX_BYTES`]).
+const MAX_DISC_SET_ENTRIES: usize = 200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KnownUnplayable {
@@ -33,6 +36,16 @@ pub(crate) enum KnownUnplayable {
     Xbox360DiscInZip,
     /// The same disc once the game is filed as Xbox 360.
     Xbox360DiscInZipFiled,
+    /// A ZIP holding a disc as a CUE sheet and its tracks. Only a PlayStation
+    /// game is played from it (the game must be filed as PlayStation).
+    DiscSetInZip,
+    /// A ZIP holding one disc image (.iso). Only a PlayStation 2 game is played
+    /// from it (the game must be filed as PlayStation 2).
+    IsoInZip,
+    /// A ZIP whose file list could not be used to decide (more files than are
+    /// looked at, or unreadable). Said only for a PlayStation or PlayStation 2
+    /// game, so the person knows why no "Play from ZIP" is offered.
+    ZipNotLookedAt,
     /// A PlayStation 3 install package.
     Ps3Package,
     /// A PSP or PS Vita install package.
@@ -88,7 +101,13 @@ fn read_at(file: &mut File, offset: u64, length: u64) -> Option<Vec<u8>> {
 /// file's tail, then the index it points to (ZIP64 included). At most three
 /// small reads, whatever the archive's size - the general ZIP reader took
 /// about fifty seconds on an 8 GB archive on a USB drive.
+#[cfg(test)]
 fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
+    zip_index_up_to(path, MAX_ZIP_ENTRIES)
+}
+
+/// [`zip_index`] for an archive of up to `max_entries` members.
+fn zip_index_up_to(path: &Path, max_entries: usize) -> Option<Vec<(String, u64)>> {
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let tail_start = length.saturating_sub(ZIP_TAIL_BYTES);
@@ -112,7 +131,7 @@ fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
         index_bytes = le64(&record, 40)?;
         index_offset = le64(&record, 48)?;
     }
-    if entries > MAX_ZIP_ENTRIES as u64 || index_bytes > MAX_ZIP_INDEX_BYTES {
+    if entries > max_entries as u64 || index_bytes > MAX_ZIP_INDEX_BYTES {
         return None;
     }
     let index = read_at(&mut file, index_offset, index_bytes)?;
@@ -152,13 +171,27 @@ fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
 /// index or eight bytes of a package; never the game data.
 pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
     if has_extension(path, "zip") {
-        let discs: Vec<u64> = zip_index(path)?
-            .into_iter()
+        // A single zipped disc image is a small ZIP; a disc set (CUE sheet and
+        // tracks) may hold many tracks, so its index is read with a wider bound.
+        let Some(members) = zip_index_up_to(path, MAX_DISC_SET_ENTRIES) else {
+            return Some(KnownUnplayable::ZipNotLookedAt);
+        };
+        let discs: Vec<u64> = members
+            .iter()
             .filter(|(name, _)| has_extension(Path::new(name), "iso"))
-            .map(|(_, bytes)| bytes)
+            .map(|(_, bytes)| *bytes)
             .collect();
         match discs.as_slice() {
-            [bytes] => disc_kind(*bytes),
+            [bytes] if members.len() <= MAX_ZIP_ENTRIES => {
+                disc_kind(*bytes).or(Some(KnownUnplayable::IsoInZip))
+            }
+            [_] => Some(KnownUnplayable::IsoInZip),
+            [] if members
+                .iter()
+                .any(|(name, _)| has_extension(Path::new(name), "cue")) =>
+            {
+                Some(KnownUnplayable::DiscSetInZip)
+            }
             _ => None,
         }
     } else if has_extension(path, "pkg") {
@@ -194,6 +227,21 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
             "Play this disc from its ZIP",
             "Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. Settings can keep the copy instead. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
         ),
+        KnownUnplayable::DiscSetInZip => (
+            Cause::FormatUnsupported,
+            "Play this disc from its ZIP",
+            "DuckStation cannot open a ZIP, so EmuWiz unpacks the disc (its .cue sheet and track files) to a temporary copy, plays it, and removes the copy when you close DuckStation. Your file is fine and nothing was changed.",
+        ),
+        KnownUnplayable::IsoInZip => (
+            Cause::FormatUnsupported,
+            "Play this disc from its ZIP",
+            "PCSX2 cannot open a ZIP, so EmuWiz unpacks the disc image to a temporary copy (several GB; the space needed and free is checked first), plays it, and removes the copy when you close PCSX2. Your file is fine and nothing was changed.",
+        ),
+        KnownUnplayable::ZipNotLookedAt => (
+            Cause::FormatUnsupported,
+            "This ZIP cannot be played from directly",
+            "This ZIP holds more files than EmuWiz looks at for playing from a ZIP, or its file list could not be read. Unpack it to play. Your file is fine and nothing was changed.",
+        ),
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,
             "RPCS3 can't start an install package (.pkg) directly",
@@ -221,9 +269,10 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
     // Review identity page that holds "Change system permanently".
     summary.primary_action = match kind {
         KnownUnplayable::Xbox360DiscInZip => Some(super::ReadinessAction::ChooseSystem),
-        KnownUnplayable::XboxDiscInZip | KnownUnplayable::Xbox360DiscInZipFiled => {
-            Some(super::ReadinessAction::PlayFromZip)
-        }
+        KnownUnplayable::XboxDiscInZip
+        | KnownUnplayable::Xbox360DiscInZipFiled
+        | KnownUnplayable::DiscSetInZip
+        | KnownUnplayable::IsoInZip => Some(super::ReadinessAction::PlayFromZip),
         _ => None,
     };
     summary.warnings.clear();
@@ -253,7 +302,23 @@ pub(crate) fn note_known_unplayable(
         return;
     }
     let filed_360 = filed_system.is_some_and(|system| system.eq_ignore_ascii_case("Xbox360"));
+    let filed_ps1 = filed_system.is_some_and(|system| {
+        system.eq_ignore_ascii_case(archivefs_core::launch::DUCKSTATION_SUPPORTED_PLATFORM_ID)
+    });
+    let filed_ps2 = filed_system.is_some_and(|system| {
+        system.eq_ignore_ascii_case(
+            archivefs_core::launch::pcsx2_command::PCSX2_SUPPORTED_PLATFORM_ID,
+        )
+    });
     let answer = match media_checks::unplayable(path) {
+        // A CUE-and-tracks ZIP is a PlayStation game only when it is filed as one.
+        Checked::Known(Some(KnownUnplayable::DiscSetInZip)) if !filed_ps1 => Checked::Known(None),
+        // A single .iso is played from its ZIP for PlayStation 2 only.
+        Checked::Known(Some(KnownUnplayable::IsoInZip)) if !filed_ps2 => Checked::Known(None),
+        // A ZIP that was not looked at is only a reason for a PlayStation game.
+        Checked::Known(Some(KnownUnplayable::ZipNotLookedAt)) if !filed_ps1 && !filed_ps2 => {
+            Checked::Known(None)
+        }
         Checked::Known(Some(KnownUnplayable::Xbox360DiscInZip)) if filed_360 => {
             Checked::Known(Some(KnownUnplayable::Xbox360DiscInZipFiled))
         }
@@ -522,6 +587,102 @@ mod tests {
             "RPCS3 can't start an install package (.pkg) directly"
         );
         assert!(summary.explanation.contains("Install Packages/Raps/Edats"));
+    }
+
+    #[test]
+    fn a_disc_with_many_audio_tracks_is_offered_too_and_a_huge_index_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, tracks: usize| {
+            let path = dir.path().join(name);
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let mut cue = String::new();
+            for track in 1..=tracks {
+                cue.push_str(&format!("FILE \"Made Up ({track}).bin\" BINARY\n"));
+            }
+            writer
+                .start_file("Made Up.cue", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(cue.as_bytes()).unwrap();
+            for track in 1..=tracks {
+                writer
+                    .start_file(
+                        format!("Made Up ({track}).bin"),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                writer.write_all(&[1; 16]).unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+        assert_eq!(
+            inspect(&make("many.zip", 40)),
+            Some(KnownUnplayable::DiscSetInZip)
+        );
+        let too_many = make("too-many.zip", MAX_DISC_SET_ENTRIES);
+        assert_eq!(inspect(&too_many), Some(KnownUnplayable::ZipNotLookedAt));
+        // Said, in plain words, for a PlayStation game; silent for other systems.
+        let mut said = super::super::not_started_summary();
+        note_known_unplayable(&mut said, &too_many, Some("PSX"));
+        assert_eq!(said.headline, "This ZIP cannot be played from directly");
+        assert!(said.explanation.contains("Unpack it to play"));
+        let mut other = super::super::not_started_summary();
+        let before = other.clone();
+        note_known_unplayable(&mut other, &too_many, Some("Sega Saturn"));
+        assert_eq!(other, before);
+    }
+
+    #[test]
+    fn a_zip_with_one_iso_is_played_from_its_zip_only_when_filed_as_playstation_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Made Up.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        writer
+            .start_file("Made Up.iso", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&[1_u8; 64]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(inspect(&path), Some(KnownUnplayable::IsoInZip));
+        let mut ps2 = super::super::not_started_summary();
+        note_known_unplayable(&mut ps2, &path, Some("PS2"));
+        assert_eq!(
+            ps2.primary_action,
+            Some(super::super::ReadinessAction::PlayFromZip)
+        );
+        let mut other = super::super::not_started_summary();
+        let before = other.clone();
+        note_known_unplayable(&mut other, &path, Some("PSX"));
+        assert_eq!(other, before);
+    }
+
+    #[test]
+    fn a_zip_with_a_cue_sheet_is_played_from_its_zip_only_when_filed_as_playstation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Made Up.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (name, bytes) in [
+            ("Made Up.cue", &b"FILE \"Made Up.bin\" BINARY\n"[..]),
+            ("Made Up.bin", &[1_u8; 64][..]),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(inspect(&path), Some(KnownUnplayable::DiscSetInZip));
+        let mut summary = super::super::not_started_summary();
+        note_known_unplayable(&mut summary, &path, Some("PSX"));
+        assert_eq!(
+            summary.primary_action,
+            Some(super::super::ReadinessAction::PlayFromZip)
+        );
+        assert_eq!(summary.headline, "Play this disc from its ZIP");
+        // Another system's CUE-and-tracks ZIP is not claimed.
+        let mut other = super::super::not_started_summary();
+        let before = other.clone();
+        note_known_unplayable(&mut other, &path, Some("Sega Saturn"));
+        assert_eq!(other, before);
     }
 }
 
