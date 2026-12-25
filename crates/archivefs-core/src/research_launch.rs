@@ -649,6 +649,43 @@ fn quoted(path: &Path) -> String {
 
 /// The session's own RetroArch settings: every folder inside `scratch`,
 /// nothing saved on exit, no network features, cheats applied on load.
+/// Said when the protected session cannot be given the player's controller.
+const NO_CONTROLLER_NOTE: &str = "A controller cannot be used in this protected session on this \
+    computer: its Flatpak is too old to pass one in without opening up every device. Play with \
+    the keyboard.";
+
+/// Whether this computer's Flatpak knows the `input` device type (asked of
+/// Flatpak itself, once, by an option check that starts nothing: a made-up
+/// application is named, so a Flatpak that knows the type stops at "not
+/// installed", and one that does not stops at "Unknown device type"). Any
+/// doubt is "no": nothing is added to the session's permissions on a guess.
+fn flatpak_passes_controllers(flatpak: &Path) -> bool {
+    {
+        static ASKED: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+        let mut asked = ASKED.lock().unwrap_or_else(|held| held.into_inner());
+        match asked.iter().find(|(path, _)| path == flatpak) {
+            Some((_, known)) => *known,
+            None => {
+                let known = std::process::Command::new(flatpak)
+                    .args(["run", "--device=input", "org.emuwiz.NoSuchApplication"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map(|out| input_device_is_known(&String::from_utf8_lossy(&out.stderr)))
+                    .unwrap_or(false);
+                asked.push((flatpak.to_path_buf(), known));
+                known
+            }
+        }
+    }
+}
+
+/// What Flatpak's answer to the option check says: it knows `input` unless it
+/// refuses the type by name. An answer that is not an error about the device
+/// type at all (nothing to say) is taken as "no".
+fn input_device_is_known(stderr: &str) -> bool {
+    !stderr.contains("Unknown device type") && stderr.contains("not installed")
+}
+
 fn config_text(scratch: &Path, autoconfig: Option<&Path>) -> String {
     let dir = |name: &str| quoted(&scratch.join(name));
     let mut lines = vec![
@@ -953,6 +990,7 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         .any(|(k, _)| k == "EMUWIZ_EXPLORE_NO_INPUT");
     env.retain(|(k, _)| k != "EMUWIZ_EXPLORE_NO_INPUT");
     let mut args: Vec<OsString> = Vec::new();
+    let mut controller_note: Option<&'static str> = None;
     let program = match &request.runner {
         Runner::Native { program } => program.clone(),
         Runner::Flatpak { program, user_dir } => {
@@ -979,9 +1017,16 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
             }
             // Controllers are shared unless the caller asks for a session
             // with no input devices (a test run beside a live controller).
+            // Only where this computer's Flatpak knows the input device type:
+            // an older one refuses the whole start ("Unknown device type
+            // input"), and the narrowest answer there is none, not "all".
             if !no_input {
-                let at = args.len() - 1;
-                args.insert(at, "--device=input".into());
+                if flatpak_passes_controllers(program) {
+                    let at = args.len() - 1;
+                    args.insert(at, "--device=input".into());
+                } else {
+                    controller_note = Some(NO_CONTROLLER_NOTE);
+                }
             }
             program.clone()
         }
@@ -996,6 +1041,9 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         args.push(a);
     }
     let mut instructions = request.launch.steps.clone();
+    if let Some(note) = controller_note {
+        instructions.insert(0, note.into());
+    }
     if cheat_text.is_some() {
         let note = if after_boot {
             "The cheat starts switched off so the game can boot. Press U on the keyboard to switch \
@@ -1048,6 +1096,30 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    /// The owner's dev.10.6 error: Flatpak 1.14.6 refuses the input device type
+    /// by name. That answer, and only an answer that got as far as looking for
+    /// the application, decides it.
+    #[test]
+    fn the_input_device_type_is_known_only_when_flatpak_does_not_refuse_it() {
+        assert!(!input_device_is_known(
+            "error: Unknown device type input, valid types are: dri, all, kvm, shm\n"
+        ));
+        assert!(input_device_is_known(
+            "error: app/org.emuwiz.NoSuchApplication/x86_64/master not installed\n"
+        ));
+        // No answer at all (no Flatpak, a different error): nothing is added.
+        assert!(!input_device_is_known(""));
+        assert!(!input_device_is_known("error: something else\n"));
+    }
+
+    /// A Flatpak that is not there is "no controller", never a panic or "yes".
+    #[test]
+    fn a_missing_flatpak_passes_no_controller() {
+        assert!(!flatpak_passes_controllers(Path::new(
+            "/nonexistent/emuwiz-test/flatpak"
+        )));
+    }
+
     #[test]
     fn a_nes_file_matches_with_or_without_its_ines_header() {
         let body = vec![7u8; 64];
