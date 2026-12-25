@@ -1687,39 +1687,6 @@ mod tests {
         assert_eq!(load_at(&file), choices);
         assert!(load_at(&directory.join("missing.json")).is_empty());
     }
-}
-
-#[cfg(all(test, unix))]
-mod same_program_tests {
-    use super::same_program;
-
-    #[test]
-    fn the_same_file_by_another_path_matches_but_a_link_never_stands_in() {
-        let folder = tempfile::TempDir::new().unwrap();
-        let real = folder.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let program = real.join("emu");
-        std::fs::write(&program, b"x").unwrap();
-        let other = real.join("other");
-        std::fs::write(&other, b"y").unwrap();
-        // A merged /bin -> /usr/bin: a folder link, same file.
-        let merged = folder.path().join("merged");
-        std::os::unix::fs::symlink(&real, &merged).unwrap();
-        assert!(same_program(&merged.join("emu"), &program));
-        // A chosen file that has become a link to another program.
-        let chosen = folder.path().join("chosen");
-        std::os::unix::fs::symlink(&other, &chosen).unwrap();
-        assert!(!same_program(&chosen, &other));
-        assert!(!same_program(&program, &other));
-        // A working choice today: a stable link to a versioned AppImage,
-        // reported by the finder as that link, still matches.
-        let versioned = real.join("Emu-1.2.3-x86_64.AppImage");
-        std::fs::write(&versioned, b"z").unwrap();
-        let stable = folder.path().join("Emu.AppImage");
-        std::os::unix::fs::symlink(&versioned, &stable).unwrap();
-        assert!(same_program(&stable, &stable));
-    }
-
     /// The copy last played with is used only with no saved choice and only
     /// when exactly one installed copy is it.
     #[test]
@@ -1763,5 +1730,37 @@ mod same_program_tests {
         assert_eq!(auto_pick_reason(id, &a), None);
         set_in_memory_for_test(id, None);
         forget_for_test();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod same_program_tests {
+    use super::same_program;
+
+    #[test]
+    fn the_same_file_by_another_path_matches_but_a_link_never_stands_in() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let real = folder.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let program = real.join("emu");
+        std::fs::write(&program, b"x").unwrap();
+        let other = real.join("other");
+        std::fs::write(&other, b"y").unwrap();
+        // A merged /bin -> /usr/bin: a folder link, same file.
+        let merged = folder.path().join("merged");
+        std::os::unix::fs::symlink(&real, &merged).unwrap();
+        assert!(same_program(&merged.join("emu"), &program));
+        // A chosen file that has become a link to another program.
+        let chosen = folder.path().join("chosen");
+        std::os::unix::fs::symlink(&other, &chosen).unwrap();
+        assert!(!same_program(&chosen, &other));
+        assert!(!same_program(&program, &other));
+        // A working choice today: a stable link to a versioned AppImage,
+        // reported by the finder as that link, still matches.
+        let versioned = real.join("Emu-1.2.3-x86_64.AppImage");
+        std::fs::write(&versioned, b"z").unwrap();
+        let stable = folder.path().join("Emu.AppImage");
+        std::os::unix::fs::symlink(&versioned, &stable).unwrap();
+        assert!(same_program(&stable, &stable));
     }
 }
