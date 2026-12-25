@@ -530,3 +530,75 @@ fn the_offer_is_one_answer_and_the_installer_obeys_it() {
     assert!(matches!(refused, Err(ManagedInstallError::Unsupported(_))));
     assert_eq!(left_over(&root), before);
 }
+
+#[test]
+fn choosing_a_copy_keeps_the_earlier_choice_and_undo_goes_back_to_it() {
+    use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: old_exe.clone(),
+        }),
+    );
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    // Installing changes no choice.
+    assert_eq!(
+        get("mgba"),
+        Some(Choice::Path {
+            path: old_exe.clone()
+        })
+    );
+    let journal = registered_beside(&root).pop().unwrap();
+    assert_eq!(
+        undo_preview(&journal, &root),
+        "Play keeps using what it uses now."
+    );
+    choose_beside(&root, "mgba", &id).unwrap();
+    assert_eq!(
+        get("mgba"),
+        Some(Choice::Path {
+            path: manifest.executable_path.clone()
+        })
+    );
+    let journal = registered_beside(&root).pop().unwrap();
+    assert_eq!(
+        journal.earlier_choice,
+        Some(Choice::Path {
+            path: old_exe.clone()
+        })
+    );
+    let said = undo_preview(&journal, &root);
+    assert!(
+        said.contains("goes back to") && said.contains("mgba"),
+        "{said}"
+    );
+    // Undo, then the choice goes back; nothing automatic.
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    restore_choice_after_undo(&journal, &root);
+    assert_eq!(get("mgba"), Some(Choice::Path { path: old_exe }));
+}
+
+#[test]
+fn when_the_earlier_choice_is_gone_or_there_was_none_play_asks() {
+    use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: old_exe.clone(),
+        }),
+    );
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    choose_beside(&root, "mgba", &id).unwrap();
+    let journal = registered_beside(&root).pop().unwrap();
+    fs::remove_file(&old_exe).unwrap();
+    assert!(undo_preview(&journal, &root).contains("asks which copy"));
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    restore_choice_after_undo(&journal, &root);
+    assert_eq!(get("mgba"), None, "cleared, never an automatic pick");
+}

@@ -3,7 +3,7 @@ use super::*;
 use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
 use archivefs_core::managed_emulator_install::beside::{
     BesideProfile, BesideRecovery, beside_program, install_beside_with, recover_beside,
-    registered_beside, undo_beside,
+    registered_beside, restore_choice_after_undo, undo_beside, undo_preview,
 };
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
@@ -193,17 +193,13 @@ impl EmulatorDownloadPageState {
                     .find(|j| j.emulator_id == id && j.install_id == install_id)
                     .ok_or("That copy is not in EmuWiz's records any more.".to_string())?;
                 let program = beside_program(&root, &journal);
-                let chosen = |exe: &std::path::Path| -> Option<String> {
-                    if archivefs_core::emulator_install_choice::choices_unreadable().is_some() {
-                        return Some(
-                            "not safe to remove, because your saved emulator choices cannot be read"
-                                .to_string(),
-                        );
-                    }
-                    archivefs_core::emulator_install_choice::chosen_programs(&id)
-                        .iter()
-                        .any(|c| archivefs_core::emulator_install_choice::same_program(c, exe))
-                        .then(|| "the program you chose to start".to_string())
+                // The copy Play uses may be undone: Play then goes back to the
+                // earlier choice (below). Only unreadable choices refuse.
+                let chosen = |_: &std::path::Path| -> Option<String> {
+                    archivefs_core::emulator_install_choice::choices_unreadable().map(|_| {
+                        "not safe to remove, because your saved emulator choices cannot be read"
+                            .to_string()
+                    })
                 };
                 let running = || {
                     !matches!(
@@ -213,6 +209,8 @@ impl EmulatorDownloadPageState {
                 };
                 undo_beside(&root, &id, &install_id, &chosen, &running)
                     .map_err(|e| format!("Nothing was removed ({e})."))?;
+                let after = undo_preview(&journal, &root);
+                restore_choice_after_undo(&journal, &root);
                 // A separate copy's own folder stays (it may hold new saves):
                 // the sentence names it, and says a later copy starts empty.
                 let kept = (journal.profile == BesideProfile::Separate)
@@ -267,6 +265,9 @@ impl EmulatorDownloadPageState {
                     install_id: c.install_id.clone(),
                     version: c.version.clone(),
                     profile: c.profile,
+                    undo_note: managed_root()
+                        .map(|root| undo_preview(c, &root))
+                        .unwrap_or_default(),
                     program: managed_root()
                         .map(|root| beside_program(&root, c))
                         .unwrap_or_default(),

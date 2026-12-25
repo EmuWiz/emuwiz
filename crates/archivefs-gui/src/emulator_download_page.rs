@@ -162,6 +162,8 @@ pub(crate) struct BesideCopy {
     pub(crate) install_id: String,
     pub(crate) version: String,
     pub(crate) profile: BesideProfile,
+    /// Said before the Undo press: what Play uses afterwards.
+    pub(crate) undo_note: String,
     /// The program of that copy (what "use this version" chooses).
     pub(crate) program: PathBuf,
 }

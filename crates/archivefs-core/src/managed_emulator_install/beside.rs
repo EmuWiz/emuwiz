@@ -43,6 +43,11 @@ pub enum BesideProfile {
 pub struct BesideJournal {
     #[serde(default)]
     pub profile: BesideProfile,
+    /// What Play used before this copy was chosen (the saved choice of the
+    /// emulator), kept so Undo can go back to it. `None`: nothing was chosen,
+    /// or it was never recorded; Play then asks.
+    #[serde(default)]
+    pub earlier_choice: Option<crate::emulator_install_choice::Choice>,
     pub install_id: String,
     pub emulator_id: String,
     pub version: String,
@@ -321,6 +326,7 @@ pub(crate) fn install_beside_unchecked(
     }
     let mut journal = BesideJournal {
         profile,
+        earlier_choice: None,
         install_id: id.0.clone(),
         emulator_id: plan.emulator_id.clone(),
         version: plan.release_tag.clone(),
@@ -566,6 +572,95 @@ pub fn beside_program(data_root: &Path, journal: &BesideJournal) -> PathBuf {
         .join("installs")
         .join(&journal.install_id)
         .join(&journal.binary_name)
+}
+
+/// Chooses a copy installed beside as the program Play uses for its emulator:
+/// the existing choice store, no second one. What was chosen before is kept
+/// in the copy's record, so Undo can go back to it. Installing a copy never
+/// calls this; only the player's "use this version" does. The caller then
+/// tells the readiness code the choice changed, as every other choice does.
+pub fn choose_beside(
+    data_root: &Path,
+    emulator_id: &str,
+    install_id: &str,
+) -> Result<(), ManagedInstallError> {
+    use crate::emulator_install_choice::{Choice, choices_unreadable, get, same_program, set};
+    validate_component(install_id)?;
+    let installs = install_base(&managed_install_root(data_root, emulator_id)?);
+    check_tree(data_root, &installs)?;
+    let mut journal = load(&journal_path(&installs, install_id))?;
+    if journal.emulator_id != emulator_id
+        || journal.install_id != install_id
+        || journal.state != BesideState::Registered
+    {
+        return Err(ManagedInstallError::Stale(
+            "this copy is not a finished installation EmuWiz made beside yours".into(),
+        ));
+    }
+    if choices_unreadable().is_some() {
+        return Err(ManagedInstallError::Stale(
+            "EmuWiz cannot read your saved emulator choices, so it will not change them".into(),
+        ));
+    }
+    let program = beside_program(data_root, &journal);
+    let now = get(emulator_id);
+    let already = matches!(&now, Some(Choice::Path { path }) if same_program(path, &program));
+    if !already {
+        journal.earlier_choice = now;
+        save(&installs, &journal)?;
+    }
+    set(emulator_id, Some(Choice::Path { path: program }));
+    Ok(())
+}
+
+/// What Play will use after this copy is undone, in plain words, for the
+/// sentence shown BEFORE the press.
+pub fn undo_preview(journal: &BesideJournal, data_root: &Path) -> String {
+    use crate::emulator_install_choice::{Choice, get, same_program};
+    let program = beside_program(data_root, journal);
+    let chosen = matches!(get(&journal.emulator_id), Some(Choice::Path { path }) if same_program(&path, &program));
+    if !chosen {
+        return "Play keeps using what it uses now.".into();
+    }
+    match usable_earlier(journal) {
+        Some(Choice::Path { path }) => format!(
+            "This version is the one Play uses. After the undo Play goes back to {}.",
+            path.display()
+        ),
+        Some(Choice::Flatpak { app_id }) => format!(
+            "This version is the one Play uses. After the undo Play goes back to the Flatpak {app_id}."
+        ),
+        None => "This version is the one Play uses. After the undo Play asks which copy to use; EmuWiz does not pick one for you.".into(),
+    }
+}
+
+/// The earlier choice, when it can still be used (its program still exists).
+fn usable_earlier(journal: &BesideJournal) -> Option<crate::emulator_install_choice::Choice> {
+    use crate::emulator_install_choice::Choice;
+    match journal.earlier_choice.clone()? {
+        Choice::Path { path } if path.is_file() => Some(Choice::Path { path }),
+        Choice::Path { .. } => None,
+        flatpak @ Choice::Flatpak { .. } => Some(flatpak),
+    }
+}
+
+/// After an Undo: when Play was using the removed copy, it goes back to the
+/// earlier choice, or (if that is gone or there was none) the choice is
+/// cleared so Play asks. Never an automatic pick. `journal` is the record as
+/// it was before the Undo.
+pub fn restore_choice_after_undo(journal: &BesideJournal, data_root: &Path) {
+    use crate::emulator_install_choice::{Choice, forget, get, same_program, set};
+    let program = beside_program(data_root, journal);
+    let chosen = matches!(get(&journal.emulator_id), Some(Choice::Path { path }) if same_program(&path, &program));
+    if !chosen {
+        return;
+    }
+    match usable_earlier(journal) {
+        Some(choice) => set(&journal.emulator_id, Some(choice)),
+        None => {
+            let _ = forget(&journal.emulator_id);
+        }
+    }
 }
 
 /// Run at start only (never while an install is running in this process: it
