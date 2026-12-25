@@ -8425,8 +8425,12 @@ fn lifecycle_setup_installations(
                                 .emulator_inventory_page
                                 .request_update_review(ui.ctx(), program);
                             ui.data_mut(|data| match outcome {
-                                Ok(()) => data.remove::<String>(error_id),
-                                Err(sentence) => data.insert_temp(error_id, sentence),
+                                Ok(()) => {
+                                    data.remove::<String>(error_id);
+                                }
+                                Err(sentence) => {
+                                    data.insert_temp(error_id, sentence);
+                                }
                             });
                         }
                         if let Some(sentence) = ui.data(|data| data.get_temp::<String>(error_id)) {
