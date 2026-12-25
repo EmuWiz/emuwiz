@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
 use archivefs_core::dat::rom_organisation::name_sources::{
     CandidateName, NAME_UNCHANGED, NameSource, PreviewControl, RuleGame, RuleRow,
-    apply_by_rule_in_group, recheck_rule_candidate, rule_previews,
+    apply_by_rule_detailed, recheck_rule_candidate, rule_previews,
 };
 use eframe::egui;
 
@@ -29,6 +29,11 @@ const KEPT_NAME: &str = "Kept its file name.";
 /// The result of a kept game carries its reason after this marker, read once
 /// in the worker: the window never opens a file to say why.
 const KEPT_MARK: &str = "\u{1f}kept:";
+/// A game its step renamed before the step stopped part-way (the step's
+/// account follows the marker, said once).
+const PART_RENAMED: &str = "\u{1f}part-renamed:";
+/// A game its step never reached before it stopped part-way: old name.
+const NOT_REACHED: &str = "Not reached before the step stopped; it keeps its old name.";
 
 /// The journalled transactions of `ids`, as they are now.
 fn journals_of(
@@ -314,6 +319,9 @@ pub(super) struct RuleState {
     pub(super) undone_transactions: Vec<String>,
     previewing: Option<Receiver<PreviewMsg>>,
     apply_control: Option<std::sync::Arc<PreviewControl>>,
+    /// While an Apply runs: a writer gate that closes pauses it (said on
+    /// the page), cancellable.
+    apply_gate: Option<archivefs_core::dat::rename_apply::gate_pause::GatePause>,
     /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
     pub apply_chunk: usize,
     apply_total: usize,
@@ -525,6 +533,8 @@ impl RuleState {
         };
         let control = std::sync::Arc::new(PreviewControl::default());
         self.apply_control = Some(control.clone());
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        self.apply_gate = Some(gate.clone());
         self.apply_total = rows.iter().filter(|row| row.preview.is_ok()).count();
         self.apply_counts = rows
             .iter()
@@ -554,134 +564,162 @@ impl RuleState {
                 ApprovalSurface, approve_preview,
             };
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-            let done = match archivefs_core::Database::open_existing(&database) {
-                Ok(db) => {
-                    // The person pressed Apply on the preview shown: the
-                    // approval is for exactly those previews, one transaction.
-                    let previews = rule_previews(&rows, keep_title);
-                    let mut done = Vec::with_capacity(previews.len());
-                    let mut applied = 0;
-                    let mut lines = Vec::new();
-                    let mut followed_ids: Vec<String> = Vec::new();
-                    let steps = previews.len().div_ceil(chunk);
-                    let group_id = format!(
-                        "bulk-{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_nanos())
-                    );
-                    control
-                        .steps
-                        .store(steps, std::sync::atomic::Ordering::Relaxed);
-                    for (step, batch) in previews.chunks(chunk).enumerate() {
-                        control
-                            .step
-                            .store(step + 1, std::sync::atomic::Ordering::Relaxed);
-                        // Cancel is honoured only between whole batches,
-                        // never inside a transaction.
-                        if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                            for preview in batch {
-                                done.push((preview.source.clone(), Err(NOT_STARTED.to_string())));
-                            }
-                            continue;
-                        }
-                        // 7z and RAR archives keep their file names: named, never
-                        // counted as renamed, and the rest of the batch goes on.
-                        let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
-                            archivefs_core::dat::rename_policy::name_policy(&preview.source)
-                                == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
-                        });
-                        for preview in &kept {
-                            let why =
-                                archivefs_core::dat::rename_policy::keeps_its_name(&preview.source)
-                                    .unwrap_or(
-                                        archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY,
-                                    );
-                            done.push((
-                                preview.source.clone(),
-                                Err(format!("{KEPT_NAME}{KEPT_MARK}{why}")),
-                            ));
-                        }
-                        if batch.is_empty() {
-                            continue;
-                        }
-                        let batch: Vec<_> = batch.into_iter().cloned().collect();
-                        let batch = batch.as_slice();
-                        let refs: Vec<_> = batch.iter().collect();
-                        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
-                        let group = (steps > 1).then(|| {
-                            archivefs_core::dat::rom_organisation::game_rename::RenameGroup {
-                                id: group_id.clone(),
-                                step: step + 1,
-                                of: steps,
-                                games: previews.len(),
-                            }
-                        });
-                        let result = apply_by_rule_in_group(
-                            batch,
-                            &approval,
-                            &db,
-                            &journal,
-                            &std::sync::atomic::AtomicBool::new(false),
-                            &saves,
-                            group.as_ref(),
+            let done = archivefs_core::dat::rename_apply::gate_pause::during(gate, || {
+                match archivefs_core::Database::open_existing(&database) {
+                    Ok(db) => {
+                        // The person pressed Apply on the preview shown: the
+                        // approval is for exactly those previews, one transaction.
+                        let previews = rule_previews(&rows, keep_title);
+                        let mut done = Vec::with_capacity(previews.len());
+                        let mut applied = 0;
+                        let mut lines = Vec::new();
+                        let mut followed_ids: Vec<String> = Vec::new();
+                        let steps = previews.len().div_ceil(chunk);
+                        let group_id = format!(
+                            "bulk-{}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_nanos())
                         );
-                        applied += batch.len();
                         control
-                            .done
-                            .store(applied, std::sync::atomic::Ordering::Relaxed);
-                        for preview in batch {
-                            done.push((preview.source.clone(), result.clone()));
+                            .steps
+                            .store(steps, std::sync::atomic::Ordering::Relaxed);
+                        // A step left part-way ends the run: nothing more is
+                        // started on top of names that are neither old nor new.
+                        let mut stopped_part_way = false;
+                        for (step, batch) in previews.chunks(chunk).enumerate() {
+                            control
+                                .step
+                                .store(step + 1, std::sync::atomic::Ordering::Relaxed);
+                            // Cancel is honoured only between whole batches,
+                            // never inside a transaction.
+                            if stopped_part_way
+                                || control.cancel.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                for preview in batch {
+                                    done.push((
+                                        preview.source.clone(),
+                                        Err(NOT_STARTED.to_string()),
+                                    ));
+                                }
+                                continue;
+                            }
+                            // 7z and RAR archives keep their file names: named, never
+                            // counted as renamed, and the rest of the batch goes on.
+                            let (kept, batch): (Vec<_>, Vec<_>) =
+                                batch.iter().partition(|preview| {
+                                    archivefs_core::dat::rename_policy::name_policy(&preview.source)
+                                == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+                                });
+                            for preview in &kept {
+                                let why = archivefs_core::dat::rename_policy::keeps_its_name(
+                                    &preview.source,
+                                )
+                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY);
+                                done.push((
+                                    preview.source.clone(),
+                                    Err(format!("{KEPT_NAME}{KEPT_MARK}{why}")),
+                                ));
+                            }
+                            if batch.is_empty() {
+                                continue;
+                            }
+                            let batch: Vec<_> = batch.into_iter().cloned().collect();
+                            let batch = batch.as_slice();
+                            let refs: Vec<_> = batch.iter().collect();
+                            let approval =
+                                approve_preview(&refs, ApprovalSurface::RenamePageButton);
+                            let group = (steps > 1).then(|| {
+                                archivefs_core::dat::rom_organisation::game_rename::RenameGroup {
+                                    id: group_id.clone(),
+                                    step: step + 1,
+                                    of: steps,
+                                    games: previews.len(),
+                                }
+                            });
+                            let detailed = apply_by_rule_detailed(
+                                batch,
+                                &approval,
+                                &db,
+                                &journal,
+                                &std::sync::atomic::AtomicBool::new(false),
+                                &saves,
+                                group.as_ref(),
+                            );
+                            applied += batch.len();
+                            control
+                                .done
+                                .store(applied, std::sync::atomic::Ordering::Relaxed);
+                            let result = detailed.clone().map_err(|stopped| stopped.message);
+                            match detailed {
+                                Err(stopped) if stopped.part_way.is_some() => {
+                                    stopped_part_way = true;
+                                    let part = stopped.part_way.unwrap_or_else(|| unreachable!());
+                                    for preview in batch {
+                                        let line = if part.renamed.contains(&preview.source) {
+                                            format!("{PART_RENAMED}{}", stopped.message)
+                                        } else {
+                                            NOT_REACHED.to_string()
+                                        };
+                                        done.push((preview.source.clone(), Err(line)));
+                                    }
+                                }
+                                _ => {
+                                    for preview in batch {
+                                        done.push((preview.source.clone(), result.clone()));
+                                    }
+                                }
+                            }
+                            // Followed batch by batch, so closing the app part way
+                            // leaves no finished batch without its artwork.
+                            if let Ok(id) = &result {
+                                followed_ids.push(id.clone());
+                                let stage = if steps > 1 {
+                                    follow::FollowStage::Artwork
+                                } else {
+                                    follow::FollowStage::All
+                                };
+                                if let Some(line) = follow_renamed(&journal, &[id], stage) {
+                                    lines.push(line);
+                                }
+                            }
                         }
-                        // Followed batch by batch, so closing the app part way
-                        // leaves no finished batch without its artwork.
-                        if let Ok(id) = &result {
-                            followed_ids.push(id.clone());
-                            let stage = if steps > 1 {
-                                follow::FollowStage::Artwork
-                            } else {
-                                follow::FollowStage::All
-                            };
-                            if let Some(line) = follow_renamed(&journal, &[id], stage) {
+                        if steps > 1 && !followed_ids.is_empty() {
+                            let ids: Vec<&str> = followed_ids.iter().map(String::as_str).collect();
+                            if let Some(line) =
+                                follow_renamed(&journal, &ids, follow::FollowStage::Lists)
+                            {
                                 lines.push(line);
                             }
                         }
-                    }
-                    if steps > 1 && !followed_ids.is_empty() {
-                        let ids: Vec<&str> = followed_ids.iter().map(String::as_str).collect();
-                        if let Some(line) =
-                            follow_renamed(&journal, &ids, follow::FollowStage::Lists)
-                        {
-                            lines.push(line);
+                        // One batch says its own line; more give one account of
+                        // the whole, with everything left behind counted.
+                        let said = match lines.as_slice() {
+                            [line] if steps == 1 => Some(line.clone()),
+                            _ => {
+                                use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+                                let mut ids: Vec<&String> =
+                                    done.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
+                                ids.sort();
+                                ids.dedup();
+                                let events: Vec<_> = ids
+                                    .iter()
+                                    .flat_map(|id| follow::events_of(&journal, id))
+                                    .collect();
+                                follow::summarise(&events, &lines)
+                            }
+                        };
+                        if let Some(text) = said {
+                            let _ = followed.set(text);
                         }
+                        done
                     }
-                    // One batch says its own line; more give one account of
-                    // the whole, with everything left behind counted.
-                    let said = match lines.as_slice() {
-                        [line] if steps == 1 => Some(line.clone()),
-                        _ => {
-                            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-                            let mut ids: Vec<&String> =
-                                done.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
-                            ids.sort();
-                            ids.dedup();
-                            let events: Vec<_> = ids
-                                .iter()
-                                .flat_map(|id| follow::events_of(&journal, id))
-                                .collect();
-                            follow::summarise(&events, &lines)
-                        }
-                    };
-                    if let Some(text) = said {
-                        let _ = followed.set(text);
-                    }
-                    done
+                    Err(error) => vec![(
+                        std::path::PathBuf::new(),
+                        Err(format!("Could not open the library: {error}")),
+                    )],
                 }
-                Err(error) => vec![(
-                    std::path::PathBuf::new(),
-                    Err(format!("Could not open the library: {error}")),
-                )],
-            };
+            });
             let _ = sender.send(done);
         });
         self.applying = Some(receiver);
@@ -772,6 +810,7 @@ impl RuleState {
             };
             if let Some(result) = finished {
                 self.undoing = None;
+                self.apply_gate = None;
                 match result {
                     Ok(message) => {
                         self.message = Some(message);
@@ -801,6 +840,7 @@ impl RuleState {
             .map(|(path, _)| path.clone())
             .collect();
         self.apply_control = None;
+        self.apply_gate = None;
         let mut ids: Vec<String> = Vec::new();
         for (_, result) in &done {
             if let Ok(id) = result
@@ -817,6 +857,8 @@ impl RuleState {
         let mut not_started_files = 0usize;
         let mut not_started_games = 0usize;
         let mut failed: Vec<String> = Vec::new();
+        let mut part_renamed = 0usize;
+        let mut part_line: Option<String> = None;
         for (path, result) in &done {
             let counts = self.apply_counts.get(path).copied().unwrap_or_default();
             match result {
@@ -831,16 +873,31 @@ impl RuleState {
                     let reason = why.split_once(KEPT_MARK).map_or("", |(_, r)| r).to_string();
                     kept_paths.push((path.clone(), reason));
                 }
-                Err(why) if why == NOT_STARTED => {
+                Err(why) if why == NOT_STARTED || why == NOT_REACHED => {
                     not_started_games += 1;
                     not_started_files += counts.files().max(1);
+                }
+                Err(why) if why.starts_with(PART_RENAMED) => {
+                    part_renamed += 1;
+                    part_line.get_or_insert_with(|| why[PART_RENAMED.len()..].to_string());
                 }
                 Err(why) => failed.push(format!("{}: {why}", path.display())),
             }
         }
-        self.apply_ended = (!failed.is_empty() || done.is_empty(), not_started_games > 0);
+        self.apply_ended = (
+            !failed.is_empty() || done.is_empty() || part_line.is_some(),
+            not_started_games > 0,
+        );
         let mut message =
             apply_message(&done_counts, not_started_games, not_started_files, &failed);
+        if let Some(line) = &part_line {
+            // Never "nothing was changed" when something was: the stopped
+            // step's own account, then the rest of the run (F2).
+            message = format!(
+                "{line} In all {} game(s) of the stopped step have new names; later steps were not started. {message}",
+                part_renamed
+            );
+        }
         if !kept_paths.is_empty() {
             message = with_kept_line(
                 message,
@@ -867,13 +924,44 @@ impl RuleState {
         }
     }
 
-    /// Asks a running Apply to stop before its next whole batch.
+    /// Asks a running Apply to stop before its next whole batch (and a step
+    /// paused for the writer gate to stop waiting; nothing is written).
     pub fn cancel_apply(&self) {
         if let Some(control) = &self.apply_control {
             control
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(gate) = &self.apply_gate {
+            gate.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Cancel was pressed while Apply or Undo waited for the writer gate.
+    pub fn apply_gate_cancelled(&self) -> bool {
+        self.apply_gate
+            .as_ref()
+            .is_some_and(|gate| gate.cancel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// While a running Apply is paused because another EmuWiz program closed
+    /// the writer gate: what the page says.
+    pub fn apply_gate_waiting(&self) -> Option<String> {
+        let gate = self.apply_gate.as_ref()?;
+        let refusal = gate.waiting.lock().ok()?.clone()?;
+        let who = refusal
+            .split_once(": ")
+            .map(|(_, rest)| {
+                rest.split(". It does not")
+                    .next()
+                    .unwrap_or(rest)
+                    .to_string()
+            })
+            .unwrap_or(refusal);
+        Some(format!(
+            "Paused: another EmuWiz program is running ({who}). It goes on by itself when it is closed; after two minutes it stops safely. Cancel stops it now."
+        ))
     }
 
     pub fn apply_cancel_requested(&self) -> bool {
@@ -950,16 +1038,21 @@ impl RuleState {
             }
         };
         let (sender, receiver) = std::sync::mpsc::channel();
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        self.apply_gate = Some(gate.clone());
         std::thread::spawn(move || {
             // The same Undo History uses: every batch, carrying on past one
             // that fails. What followed is then matched to what is on disk,
-            // for every batch, however far an earlier attempt got.
+            // for every batch, however far an earlier attempt got. A writer
+            // gate closed by another EmuWiz program pauses it, as for Apply.
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-            let result = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
-                &journal,
-                &id,
-                &std::sync::atomic::AtomicBool::new(false),
-            );
+            let result = archivefs_core::dat::rename_apply::gate_pause::during(gate, || {
+                archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+                    &journal,
+                    &id,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            });
             let line = {
                 let home = (!cfg!(test)).then(follow::home_folder).flatten();
                 let all: Vec<String> = follow::bulk_transactions(&journal, &ids)

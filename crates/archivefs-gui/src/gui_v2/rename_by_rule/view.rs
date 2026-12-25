@@ -267,6 +267,17 @@ fn progress_and_result(
     }
     if state.busy() {
         ui.label(egui::RichText::new("Working. You can leave this page.").size(page_kit::BODY));
+        // Apply or Undo paused for the writer gate: say so, and allow Cancel.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+        if let Some(waiting) = state.apply_gate_waiting() {
+            ui.label(egui::RichText::new(waiting).size(page_kit::BODY).strong());
+            if !state.apply_gate_cancelled()
+                && page_kit::secondary_button(ui, "Cancel: stop waiting").clicked()
+            {
+                state.cancel_apply();
+            }
+        }
     }
     if let Some((done, total)) = state.apply_progress() {
         ui.label(

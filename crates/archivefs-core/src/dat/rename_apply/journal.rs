@@ -1052,7 +1052,10 @@ pub(super) fn checkpoint_journal(
     if let Some(result) = super::compact_recovery::enrolled_checkpoint(dir, tx) {
         return result.map_err(|e| ArchiveFsError::io(dir, e));
     }
-    write_journal(dir, tx)
+    // A gate closed by another EmuWiz program refuses before anything is
+    // written (seal::begin checks it first); a caller that can wait pauses
+    // and retries the same write (see gate_pause).
+    super::gate_pause::retry_while_gate_closed(|| write_journal(dir, tx))
 }
 
 #[cfg(all(test, unix))]

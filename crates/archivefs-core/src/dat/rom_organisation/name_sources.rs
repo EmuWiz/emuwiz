@@ -805,6 +805,30 @@ pub fn apply_by_rule_in_group(
     .map(|outcome| outcome.transaction.transaction_id)
 }
 
+/// [`apply_by_rule_in_group`], saying per game what a step that stopped
+/// part-way left (a bulk rename stops there).
+pub fn apply_by_rule_detailed(
+    previews: &[super::game_rename::GameRenamePreview],
+    approval: &super::game_rename::RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    group: Option<&super::game_rename::RenameGroup>,
+) -> Result<String, super::game_rename::BatchStopped> {
+    let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
+    super::game_rename::apply_game_rename_batch_detailed(
+        &refs,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        group,
+    )
+    .map(|outcome| outcome.transaction.transaction_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

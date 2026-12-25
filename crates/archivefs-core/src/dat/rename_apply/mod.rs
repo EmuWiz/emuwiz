@@ -43,6 +43,7 @@ pub(crate) mod dirsync;
 pub(crate) mod drive_number;
 pub mod exact_resume;
 pub mod executor;
+pub mod gate_pause;
 pub mod history;
 pub mod identity;
 pub mod journal;

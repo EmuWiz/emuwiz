@@ -6966,3 +6966,198 @@ fn keeping_the_new_names_of_an_interrupted_bulk_rename_leaves_its_undo_working()
     assert!(!message.is_empty());
     assert_eq!(snapshot(&dir), before, "every name back after Keep");
 }
+
+/// Three games in one step with a writer gate that another EmuWiz program
+/// closes as soon as the first game has its new name. Returns the library,
+/// the games' old paths, the fake process table and the closing PID's folder.
+fn one_step_with_gate_closing_mid_way(
+    bound: std::time::Duration,
+    reopen_on_first_wait: bool,
+) -> (
+    Lib,
+    Vec<PathBuf>,
+    Vec<(String, Vec<u8>)>,
+    Result<String, super::game_rename::BatchStopped>,
+    usize,
+    tempfile::TempDir,
+) {
+    use super::name_sources::{
+        NameSource, RuleGame, apply_by_rule_detailed, preview_by_rule, rule_previews,
+    };
+    use crate::dat::rename_apply::{gate_pause, writer_gate};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let second = add_game(&mut lib, "two_X.nes");
+    let third = add_game(&mut lib, "three_X.nes");
+    let olds = vec![lib.game.clone(), second, third];
+    let before = snapshot(&lib.root.join("nes"));
+    let games: Vec<RuleGame> = olds
+        .iter()
+        .map(|path| RuleGame {
+            title: "t".into(),
+            path: path.clone(),
+            platform: "NES".into(),
+        })
+        .collect();
+    let rows = preview_by_rule(
+        &lib.db,
+        &games,
+        &NameSource::FindReplace {
+            find: "_X".into(),
+            replace: "".into(),
+            case_sensitive: true,
+        },
+        &Default::default(),
+        &Default::default(),
+        1,
+        &none(),
+        false,
+    );
+    let previews = rule_previews(&rows, false);
+    assert_eq!(previews.len(), 3);
+    let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
+    let approval = super::game_rename::approve_preview(
+        &refs,
+        super::game_rename::ApprovalSurface::RenamePageButton,
+    );
+
+    let table = tempfile::tempdir().unwrap();
+    writer_gate::set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+    let closed = Rc::new(Cell::new(false));
+    let waits = Rc::new(Cell::new(0usize));
+    {
+        let (closed, olds, root) = (closed.clone(), olds.clone(), table.path().to_path_buf());
+        gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !closed.get() && olds.iter().any(|old| !old.exists()) {
+                    writer_gate::tests::add_process(&root, "emuwiz-cli", 4_970_001, "81");
+                    closed.set(true);
+                }
+            }))
+        });
+        let (waits, root) = (waits.clone(), table.path().to_path_buf());
+        gate_pause::hooks::ON_WAIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                waits.set(waits.get() + 1);
+                if reopen_on_first_wait {
+                    let _ = std::fs::remove_dir_all(root.join("4970001"));
+                }
+            }))
+        });
+    }
+    let pause = gate_pause::GatePause {
+        bound,
+        poll: std::time::Duration::from_millis(100),
+        ..Default::default()
+    };
+    let result = gate_pause::during(pause, || {
+        apply_by_rule_detailed(
+            &previews,
+            &approval,
+            &lib.db,
+            &lib.journal(),
+            &no_cancel(),
+            &none(),
+            None,
+        )
+    });
+    gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+    gate_pause::hooks::ON_WAIT.with(|hook| *hook.borrow_mut() = None);
+    assert!(closed.get(), "the gate closed during the step");
+    (lib, olds, before, result, waits.get(), table)
+}
+
+/// Review 2026-12-25 F4 (a): a gate that closes during a step and opens
+/// again pauses the step; it then completes as ONE applied transaction.
+/// Before: the first refused checkpoint ended the step part-way.
+#[test]
+fn a_gate_closing_mid_step_pauses_it_and_the_step_completes() {
+    let (lib, olds, _, result, waits, _table) =
+        one_step_with_gate_closing_mid_way(std::time::Duration::from_secs(20), true);
+    crate::dat::rename_apply::writer_gate::set_process_root_for_this_thread(None);
+    let id = result.expect("the step completes after the pause");
+    assert!(waits >= 1, "it waited for the gate");
+    for old in &olds {
+        assert!(!old.exists(), "renamed: {}", old.display());
+    }
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    assert_eq!(journals.len(), 1, "one transaction");
+    assert_eq!(journals[0].transaction_id, id);
+    assert_eq!(journals[0].state, TransactionState::Applied);
+}
+
+/// F4 (b), F2, F3: a gate still closed past the bound stops the step. The
+/// result names, per game, which have their new names and which were not
+/// reached, never says "Nothing was changed", and names the other program.
+/// F2 (d): Keep records the choice and changes nothing; Undo (gate open
+/// again) then puts every name back.
+#[test]
+fn a_gate_closed_past_the_bound_stops_truthfully_and_keep_or_undo_settle_it() {
+    let (lib, olds, before, result, waits, table) =
+        one_step_with_gate_closing_mid_way(std::time::Duration::from_millis(400), false);
+    crate::dat::rename_apply::writer_gate::set_process_root_for_this_thread(None);
+    drop(table);
+    assert!(waits >= 1);
+    let stopped = result.expect_err("stopped past the bound");
+    let part = stopped.part_way.clone().expect("left part-way");
+    assert!(!part.renamed.is_empty(), "{stopped:?}");
+    assert_eq!(part.renamed.len() + part.not_reached.len(), 3);
+    for old in &olds {
+        assert_eq!(
+            part.renamed.contains(old),
+            !old.exists(),
+            "per game truth for {}",
+            old.display()
+        );
+    }
+    assert!(
+        !stopped.message.contains("Nothing was changed"),
+        "{}",
+        stopped.message
+    );
+    assert!(
+        stopped.message.contains(&format!(
+            "{} game(s) have their new names and {} were not reached",
+            part.renamed.len(),
+            part.not_reached.len()
+        )),
+        "{}",
+        stopped.message
+    );
+    assert!(
+        stopped.message.contains("another copy of EmuWiz"),
+        "{}",
+        stopped.message
+    );
+    assert!(
+        stopped.message.contains("PID 4970001"),
+        "{}",
+        stopped.message
+    );
+
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let left = journals
+        .iter()
+        .find(|t| t.transaction_id == part.transaction_id)
+        .expect("the journal is kept");
+    assert_ne!(left.state, TransactionState::Applied);
+
+    // Keep: only the record changes.
+    let on_disk = snapshot(&lib.root.join("nes"));
+    crate::dat::rename_apply::resolve_leave_untouched(&lib.journal(), &part.transaction_id)
+        .unwrap();
+    assert_eq!(
+        snapshot(&lib.root.join("nes")),
+        on_disk,
+        "Keep changes no file"
+    );
+    // Undo afterwards still puts every name back.
+    super::game_rename::undo_rename_group(&lib.journal(), &part.transaction_id, &no_cancel())
+        .unwrap();
+    assert_eq!(
+        snapshot(&lib.root.join("nes")),
+        before,
+        "every old name back"
+    );
+}
