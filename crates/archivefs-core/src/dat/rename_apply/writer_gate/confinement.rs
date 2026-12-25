@@ -17,7 +17,11 @@
 //! - none of its mounts is this process's `/proc` (through
 //!   `/proc/<pid>/root` that would reach every file here), and none of its
 //!   descriptors, nor its working directory, is on it;
-//! - it cannot change its mounts (no capabilities, no new privileges);
+//! - it cannot change its mounts: no new privileges, and either no
+//!   capabilities or capabilities only inside a user namespace of its own
+//!   (a `--fuse` jail: measured on Saltbox 2026-12-25, its root cannot make
+//!   the read-only bind of the real filesystem writable, neither by
+//!   remounting it nor by binding it again; the kernel locks the flag);
 //! - no writable mount of its namespace exposes any place this process keeps
 //!   Undo state in or is changing: the profile roots, every journal folder
 //!   and every game folder of the work in hand;
@@ -248,19 +252,27 @@ fn status(text: &str, key: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-/// The peer cannot remount: it holds no capability and can gain none.
-fn powerless(process: &Path) -> Option<()> {
+/// What the peer can gain: nothing (`Some(false)`), or capabilities that only
+/// hold inside a user namespace of its own (`Some(true)`, a `--fuse` jail
+/// whose root can mount inside its own namespace). `None` when it can gain
+/// privileges (no `NoNewPrivs`) or any of this cannot be read. Whether those
+/// capabilities reach anything of ours is decided by [`Inspector::examine`],
+/// from the peer's user namespace and its mounts, never from this alone.
+fn powers(process: &Path) -> Option<bool> {
     let text = read_bounded_text(&process.join("status"))?;
     let zero = |key: &str| {
         status(&text, key)
             .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b == b'0'))
     };
-    (zero("CapEff")
-        && zero("CapPrm")
-        && zero("CapInh")
-        && zero("CapAmb")
-        && status(&text, "NoNewPrivs").as_deref() == Some("1"))
-    .then_some(())
+    if status(&text, "NoNewPrivs").as_deref() != Some("1") {
+        return None;
+    }
+    // Every capability set must be readable, so an unreadable one never
+    // passes for an empty one.
+    for key in ["CapEff", "CapPrm", "CapInh", "CapAmb", "CapBnd"] {
+        status(&text, key).filter(|value| !value.is_empty())?;
+    }
+    Some(!(zero("CapEff") && zero("CapPrm") && zero("CapInh") && zero("CapAmb")))
 }
 
 /// Everything read about the peer, compared before and after.
@@ -269,6 +281,10 @@ struct Evidence {
     identity: (String, (u64, u64)),
     namespace: PathBuf,
     process_namespace: PathBuf,
+    /// The peer's user namespace: its capabilities hold only inside it.
+    user_namespace: PathBuf,
+    /// It holds capabilities (see [`powers`]).
+    capable: bool,
     root: (u64, u64),
     mounts: Vec<Mount>,
     working_folder: PathBuf,
@@ -294,11 +310,17 @@ fn evidence(table: &Path, pid: u32) -> Option<Evidence> {
         handles.push((std::fs::read_link(entry.path()).ok()?, mount));
     }
     handles.sort();
-    powerless(&process)?;
+    let capable = powers(&process)?;
     Some(Evidence {
         identity: process_identity(table, pid)?,
         namespace: std::fs::read_link(process.join("ns/mnt")).ok()?,
         process_namespace: std::fs::read_link(process.join("ns/pid")).ok()?,
+        user_namespace: if capable {
+            std::fs::read_link(process.join("ns/user")).ok()?
+        } else {
+            PathBuf::new()
+        },
+        capable,
         root: (root.dev(), root.ino()),
         mounts: parse(&read_bounded_text(&process.join("mountinfo"))?)?,
         working_folder,
@@ -346,6 +368,19 @@ impl Inspector<'_> {
             .map_err(|_| "this process's own process namespace could not be read")?;
         if before.process_namespace == own_process_namespace {
             return Err("it shares this process's process namespace");
+        }
+        // Capabilities are harmless to us only inside a user namespace that
+        // is not ours: there they hold over that namespace's own mounts, and
+        // the read-only flag of a mount copied in from here is locked by the
+        // kernel. The namespaces themselves are compared (their kernel
+        // identities), never a name or a variable. In our own user namespace
+        // the same capabilities could remount anything.
+        if before.capable {
+            let own_user_namespace = std::fs::read_link(own_process.join("ns/user"))
+                .map_err(|_| "this process's own user namespace could not be read")?;
+            if before.user_namespace == own_user_namespace {
+                return Err("it holds capabilities in this process's own user namespace");
+            }
         }
         // This process's /proc: through /proc/<pid>/root it reaches every
         // file here, whatever its own mount flags say.
