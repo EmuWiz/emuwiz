@@ -28,7 +28,7 @@ pub const MAX_REDIRECTS: usize = 3;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PROGRESS_EVENTS: usize = 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

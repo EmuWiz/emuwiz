@@ -469,11 +469,12 @@ mod tests {
         let both = "[Graphics.Settings]\nmsaa=2\nInternalResolution=1\n";
         assert_eq!(
             shadowed_by_game_file(VisualPreset::SmoothHd, both),
-            ["internal resolution"]
+            ["internal resolution", "anti-aliasing"]
         );
-        // Anti-aliasing in the player's file is no business of the style.
-        assert!(
-            shadowed_by_game_file(VisualPreset::SmoothHd, "[Video_Settings]\nMSAA=2\n").is_empty()
+        // Anti-aliasing in the player's file is shadowed too (the style sets it).
+        assert_eq!(
+            shadowed_by_game_file(VisualPreset::SmoothHd, "[Video_Settings]\nMSAA=2\n"),
+            ["anti-aliasing"]
         );
         assert!(shadowed_by_game_file(VisualPreset::Original, "[Core]\nA=1\n").is_empty());
         assert!(shadowed_by_game_file(VisualPreset::ClassicCrt, both).is_empty());
