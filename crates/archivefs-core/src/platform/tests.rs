@@ -425,6 +425,62 @@ fn a_commodore_cdtv_folder_is_recognised_under_its_usual_names() {
     }
 }
 
+/// The MSX turbo R under the names people give its folder. It is a system of
+/// its own, by its folder name only: such a folder is never the MSX and never
+/// the MSX2, whatever file endings it holds.
+#[test]
+fn an_msx_turbo_r_folder_is_recognised_under_its_usual_names() {
+    for folder in [
+        "MSX turbo R",
+        "MSX TurboR",
+        "msx-turbo-r",
+        "msx_turbo_r",
+        "msxturbor",
+        "MSX Turbo",
+        "msx-turbo",
+        "TurboR",
+        "turbo-r",
+    ] {
+        assert_eq!(
+            platform_for_folder_name(folder).map(|platform| platform.id),
+            Some("MSX turbo R"),
+            "`{folder}` names the MSX turbo R"
+        );
+    }
+    // Inside an MSX folder the nearer name wins: the turbo R, not the MSX.
+    for path in ["msx/TurboR/game.dsk", "msx2/msx-turbo-r/game.rom"] {
+        assert_eq!(
+            detect(&format!("{ROOT}/{path}")).platform,
+            Some("MSX turbo R"),
+            "{path}"
+        );
+    }
+    // The MSX, the MSX2 and the MSX2+ are other machines, and a longer name
+    // is not this one.
+    for folder in [
+        "msx",
+        "msx2",
+        "msx2-plus",
+        "turbo",
+        "msx-turbo-pascal",
+        "turbo-racing",
+    ] {
+        assert_ne!(
+            platform_for_folder_name(folder).map(|platform| platform.id),
+            Some("MSX turbo R"),
+            "`{folder}` is not the MSX turbo R"
+        );
+    }
+    // No file ending names it: only the folder does.
+    let turbo_r = PLATFORMS
+        .iter()
+        .find(|platform| platform.id == "MSX turbo R")
+        .expect("the MSX turbo R is in the table");
+    assert!(turbo_r.strong_extensions.is_empty() && turbo_r.weak_extensions.is_empty());
+    // And no emulator is claimed for it.
+    assert!(turbo_r.preferred_emulator.is_none());
+}
+
 // --- 3. Exact component matching, never substring -------------------------
 
 /// Test 4
@@ -445,12 +501,20 @@ fn an_alias_never_matches_a_substring_of_a_longer_folder_name() {
         "colecoadam",
         "sharp-zaurus",
         "philips-vg-5000",
-        "msx-turbo",
     ] {
         assert_eq!(
             platform_for_folder(folder),
             None,
             "`{folder}` is different hardware and must not match a shorter alias"
+        );
+    }
+    // The MSX turbo R has its own entry now (it was in the list above). A
+    // name that only begins like the MSX, or like the turbo R, is neither.
+    for folder in ["msx-laserdisc", "msx-turbo-pascal", "turbo-racing"] {
+        assert_eq!(
+            platform_for_folder(folder),
+            None,
+            "`{folder}` must not match a shorter alias"
         );
     }
 }
@@ -3550,6 +3614,7 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
         "Interton VC 4000",
         "MS-DOS",
         "MSX",
+        "MSX turbo R",
         "MSX2",
         "N64",
         "NEC PC-8801",

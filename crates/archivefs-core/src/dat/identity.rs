@@ -753,6 +753,16 @@ fn header_segments(text: &str) -> Vec<String> {
 ///    while a single generic word (`"Commodore"`, `"Software"`) is never
 ///    trimmed down to nothing and invented into a platform.
 fn resolve_segment(segment: &str) -> Option<&'static str> {
+    // A system only a folder's name gives (the MSX turbo R) is never named by
+    // a catalogue's text, however it is spelled, and is not read as the plain
+    // MSX by dropping words either: the person says what such a list is for.
+    system_named_by(segment)
+        .filter(|platform| !crate::dat::catalogue_recognition::is_named_by_folders_only(platform))
+}
+
+/// [`resolve_segment`] before the systems no catalogue text may name are
+/// taken out.
+fn system_named_by(segment: &str) -> Option<&'static str> {
     // A reviewed TOSEC system ("MSX MSX2") names one machine; trimming its
     // last word would name a different one ("MSX").
     if let Some(platform) = crate::dat::catalogue_recognition::reviewed_tosec_system(segment.trim())

@@ -1263,6 +1263,22 @@ pub const PLATFORMS: &[Platform] = &[
         preferred_emulator: None,
         explanation: "`.mx1` is MSX1 specific. `.rom`/`.dsk`/`.cas` are shared across the whole MSX range and with other systems.",
     },
+    // A system by its folder name only, like the Apple IIGS: no file ending,
+    // no emulator and no core is claimed for it. A folder named for the turbo
+    // R is neither an MSX nor an MSX2 folder.
+    Platform {
+        id: "MSX turbo R",
+        display_name: "MSX turbo R",
+        folder_aliases: &["msxturbor", "msxturbo", "turbor"],
+        filename_aliases: &[],
+        strong_extensions: &[],
+        weak_extensions: &[],
+        magic: &[],
+        layout: &[],
+        conflicts_with: &[],
+        preferred_emulator: None,
+        explanation: "MSX turbo R software shares its disk and cartridge formats with the MSX and MSX2, so a file ending alone never names the turbo R; only its folder does. It needs its own machine setup, not the MSX or MSX2 one.",
+    },
     Platform {
         id: "MSX2",
         display_name: "MSX2",

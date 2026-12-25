@@ -56,9 +56,26 @@ fn recovered_folder_aliases_are_exact_supported_platform_evidence() {
 
 #[test]
 fn unsupported_hardware_and_media_names_do_not_become_folder_aliases() {
-    for name in ["msx-turbo", "ipf", "roms", "preservation"] {
+    for name in ["zx-spectrum-next", "ipf", "roms", "preservation"] {
         assert!(platform_for_folder_name(name).is_none(), "{name}");
     }
+    // The MSX turbo R became a registry system of its own on 2026-12-25
+    // (owner's instruction): by its folder name only, with no emulator
+    // claimed. Its folders name it, never the MSX or the MSX2.
+    for name in ["msx-turbo", "msx-turbo-r", "MSX TurboR", "turbo-r"] {
+        assert_eq!(
+            platform_for_folder_name(name).map(|p| p.id),
+            Some("MSX turbo R"),
+            "{name}"
+        );
+    }
+    let turbo_r =
+        detect_platform_with_details("/synthetic/msx/msx-turbo/Game.dsk", "/synthetic").unwrap();
+    assert_eq!(
+        turbo_r.platform, "MSX turbo R",
+        "the nearer folder names the turbo R, not the MSX above it"
+    );
+    assert_eq!(turbo_r.provenance, PlatformProvenance::FolderAlias);
     // Sega Pico became a registry system on 2026-11-10 (owner approval;
     // PicoDrive route). Its folders name it, never Mega Drive.
     for name in ["sega-pico", "pico", "kids-pico"] {

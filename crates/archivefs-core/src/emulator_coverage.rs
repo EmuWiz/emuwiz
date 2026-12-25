@@ -100,6 +100,9 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("VC 4000", &[], &[]),
     row("Daphne", &[], &[]),
     row("Sega Beena", &[], &[]),
+    // Not the MSX or MSX2 row: nobody has started a turbo R game with EmuWiz,
+    // so no emulator and no core is claimed for it.
+    row("MSX turbo R", &[], &[]),
     row("NEC PC-8801", &[], &["quasi88"]),
     row("Sharp X68000", &[], &["px68k"]),
     row("ScummVM", &["ScummVM"], &["scummvm"]),

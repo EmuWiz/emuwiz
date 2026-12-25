@@ -149,6 +149,25 @@ fn a_homebrew_list_is_used_for_the_system_the_person_chose() {
     )));
 }
 
+/// The MSX turbo R is a system by its folder name (2026-12-25). A list headed
+/// for it is never filed by itself: the MSX2 a person set for it before is
+/// still served, and the turbo R can be chosen for it as well.
+#[test]
+fn an_msx_turbo_r_list_is_used_for_the_system_the_person_chose() {
+    for header in ["MSX TurboR - Games - [DSK]", "MSX Turbo R - Games"] {
+        for system in ["MSX2", "MSX turbo R"] {
+            assert!(preview_for(header, Some(system), system).is_ok());
+            assert!(refused_for_platform(preview_for(header, None, system)));
+            assert!(preview_with(header, Some(system), true, system).is_err());
+        }
+        assert!(refused_for_platform(preview_for(
+            header,
+            Some("MSX2"),
+            "MSX turbo R"
+        )));
+    }
+}
+
 #[test]
 fn a_header_that_names_no_known_system_counts_for_the_persons_choice_only() {
     for header_xml in ["<name>My own collection</name>", ""] {

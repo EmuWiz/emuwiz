@@ -703,11 +703,23 @@ pub(crate) fn is_extended_msx(system: &str) -> bool {
     matches!(system, "MSX MSX2+" | "MSX TurboR")
 }
 
+/// A system that only a folder's name gives: the MSX turbo R. No catalogue is
+/// filed under it by its header alone, however the header spells it. Before
+/// the turbo R was a system of its own, TOSEC's turbo R lists could only be
+/// used by setting them to the MSX2 (or the MSX) by hand, and a header read as
+/// the turbo R would refuse that choice as a contradiction. So such a
+/// catalogue stays with the person, who may choose the turbo R for it too.
+pub(crate) fn is_named_by_folders_only(platform: &str) -> bool {
+    platform == "MSX turbo R"
+}
+
 /// TOSEC system names the alias registry does not spell, reviewed by hand:
 /// each names one machine, or one family EmuWiz keeps as one system. Left out
 /// on purpose, because they name a different or an extended machine: MSX2+ and
 /// turboR, Oric Telestrat, Dragon Alpha and Beta, Famicom Disk System, DSi,
-/// Falcon030, C64DTV and C65.
+/// Falcon030, C64DTV and C65. (The turbo R is a system of its own by its
+/// folder name; its lists still stay with the person, see
+/// [`is_named_by_folders_only`].)
 const REVIEWED_TOSEC_SYSTEMS: &[(&str, &str)] = &[
     ("Nintendo Famicom & Entertainment System", "NES"),
     ("Atari 2600 & VCS", "Atari2600"),
@@ -822,6 +834,9 @@ fn collect(candidates: &mut Vec<&'static str>, text: &str) -> bool {
     let Some(platform) = crate::canonical_platform_for_alias(text.trim()) else {
         return false;
     };
+    if is_named_by_folders_only(platform) {
+        return false;
+    }
     if !candidates.contains(&platform) {
         candidates.push(platform);
     }

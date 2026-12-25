@@ -764,12 +764,19 @@ fn tosec_spellings_of_known_systems_are_recognised_and_saved_for_the_same_system
 }
 
 /// The save guard read "MSX MSX2+" as the plain MSX, so MSX2 chosen by hand
-/// was refused as a contradiction and nothing was ever saved.
+/// was refused as a contradiction and nothing was ever saved. The turbo R has
+/// been a system of its own since 2026-12-25, by its folder name: its lists
+/// still serve what the person chose before, and may be chosen for it too.
 #[test]
 fn an_extended_msx_list_serves_the_system_the_person_chose() {
     use crate::dat::identity::{CatalogueSystems, catalogue_systems};
-    for name in ["MSX MSX2+ - Games - [DSK]", "MSX TurboR - Games - [DSK]"] {
-        for chosen in ["MSX2", "MSX"] {
+    for name in [
+        "MSX MSX2+ - Games - [DSK]",
+        "MSX TurboR - Games - [DSK]",
+        "MSX Turbo R - Games - [DSK]",
+        "MSX TurboR Games",
+    ] {
+        for chosen in ["MSX2", "MSX", "MSX turbo R"] {
             let source = crate::dat::library_identity_summary::DatSourceProvenance {
                 source_id: "list".into(),
                 source_name: "list".into(),
@@ -789,6 +796,47 @@ fn an_extended_msx_list_serves_the_system_the_person_chose() {
             );
         }
     }
+}
+
+/// A folder named for the MSX turbo R is that system (2026-12-25). A
+/// catalogue's header never names it, however it is spelled: nothing is filed
+/// under it by itself, the person's own choice is accepted, and the same words
+/// are not read as the plain MSX either.
+#[test]
+fn a_catalogue_header_never_names_the_msx_turbo_r_by_itself() {
+    use crate::dat::identity::{DatPlatformIdentity, dat_platform_from_catalogue_names};
+    for folder in ["MSX TurboR", "MSX Turbo R", "TurboR"] {
+        assert_eq!(
+            crate::canonical_platform_for_alias(folder),
+            Some("MSX turbo R"),
+            "a folder named {folder}"
+        );
+    }
+    for name in [
+        "MSX TurboR - Games - [DSK]",
+        "MSX Turbo R - Games - [DSK]",
+        "MSX turbo R - Games",
+        "MSX TurboR Games",
+        "TurboR - Games",
+        "Microsoft - MSX turbo R",
+    ] {
+        for ecosystem in [DatEcosystem::Tosec, DatEcosystem::NoIntro] {
+            let recognised = recognise_catalogue(Some(name), Some(ecosystem));
+            assert_eq!(recognised.platform(), None, "{name}: {recognised:?}");
+            for chosen in ["MSX2", "MSX", "MSX turbo R"] {
+                assert!(recognised.allows_choice(chosen), "{name} for {chosen}");
+            }
+            assert_eq!(
+                dat_platform_from_catalogue_names(&[name.to_string()], Some(ecosystem)),
+                DatPlatformIdentity::Unknown,
+                "{name}"
+            );
+        }
+    }
+    // The MSX and MSX2 lists are read as before.
+    assert_eq!(tosec("MSX MSX - Games - [ROM]"), games("MSX"));
+    assert_eq!(tosec("MSX MSX2 - Games - [DSK]"), games("MSX2"));
+    assert_eq!(no_intro("Microsoft - MSX2"), games("MSX2"));
 }
 
 #[test]

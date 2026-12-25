@@ -97,9 +97,119 @@ fn a_folder_name_added_to_the_list_gives_its_games_a_system_once() {
 #[test]
 fn hardware_that_differs_from_a_shorter_name_still_asks() {
     let mut lib = Lib::new();
-    lib.game("msx-turbo/Game.dsk", None);
+    lib.game("zx-spectrum-next/Game.dsk", None);
     lib.look();
-    assert_eq!(lib.system_of("msx-turbo/Game.dsk"), None);
+    assert_eq!(lib.system_of("zx-spectrum-next/Game.dsk"), None);
+}
+
+/// The MSX turbo R is a system of its own, by its folder name (owner
+/// 2026-12-25): such a folder is neither an MSX nor an MSX2 folder. A library
+/// that was there before gets it through the same look as every other folder
+/// name: games with no system, a guess from the path or another folder name's
+/// system. A choice, a header and a catalogue match stay, and the one Undo
+/// puts every game back.
+#[test]
+fn an_msx_turbo_r_folder_gets_its_own_system_and_one_undo_puts_it_back() {
+    let mut lib = Lib::new();
+    lib.game("msx-turbo/Open.dsk", None);
+    lib.game(
+        "msx-turbo/Guess.dsk",
+        Some(("MSX", crate::unsystemed_folders::GUESS_SOURCE)),
+    );
+    // The folder above gave this one the MSX: the nearer name corrects it.
+    lib.game("msx/TurboR/Nested.dsk", Some(("MSX", "folder_alias")));
+    lib.game("msx-turbo/Chosen.dsk", Some(("MSX2", "manual")));
+    lib.game("msx-turbo/Verified.dsk", Some(("MSX2", "verified_dat")));
+    lib.game("msx-turbo/Header.dsk", Some(("MSX", "header_identity")));
+    // The plain MSX folder beside it keeps the MSX.
+    lib.game("msx/Plain.dsk", Some(("MSX", "folder_alias")));
+    let before: Vec<_> = [
+        "msx-turbo/Open.dsk",
+        "msx-turbo/Guess.dsk",
+        "msx/TurboR/Nested.dsk",
+        "msx-turbo/Chosen.dsk",
+        "msx-turbo/Verified.dsk",
+        "msx-turbo/Header.dsk",
+        "msx/Plain.dsk",
+    ]
+    .into_iter()
+    .map(|game| (game, lib.system_of(game)))
+    .collect();
+
+    let looked = lib.look().expect("the first look is due");
+    assert_eq!((looked.set, looked.replaced_guess), (3, 2));
+    for set in [
+        "msx-turbo/Open.dsk",
+        "msx-turbo/Guess.dsk",
+        "msx/TurboR/Nested.dsk",
+    ] {
+        assert_eq!(lib.system_of(set), folder_alias("MSX turbo R"), "{set}");
+    }
+    assert_eq!(
+        lib.system_of("msx-turbo/Chosen.dsk"),
+        Some(("MSX2".into(), "manual".into()))
+    );
+    assert_eq!(
+        lib.system_of("msx-turbo/Verified.dsk"),
+        Some(("MSX2".into(), "verified_dat".into()))
+    );
+    assert_eq!(
+        lib.system_of("msx-turbo/Header.dsk"),
+        Some(("MSX".into(), "header_identity".into()))
+    );
+    assert_eq!(lib.system_of("msx/Plain.dsk"), folder_alias("MSX"));
+
+    // One Undo takes the whole look back: every game is as it was.
+    assert_eq!(undoable(&lib.db, &lib.db_path), 3);
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 3);
+    for (game, was) in before {
+        assert_eq!(lib.system_of(game), was, "{game}");
+    }
+    assert_eq!(undoable(&lib.db, &lib.db_path), 0);
+}
+
+/// A folder named for the MSX turbo R is settled by its name like any other
+/// system folder. The turbo R claims no file ending, so it takes the disks and
+/// the zipped games every MSX machine shares and leaves out what clearly
+/// belongs to another system: a tape (the turbo R has no tape port) and an
+/// MSX2-only cartridge file.
+#[test]
+fn an_msx_turbo_r_folder_is_settled_by_its_name_and_leaves_out_other_systems_files() {
+    let mut lib = Lib::new();
+    lib.game("msx-turbo-r/Disk.dsk", None);
+    lib.game("msx-turbo-r/Game.zip", None);
+    lib.game("msx-turbo-r/Tape.cas", None);
+    lib.game("msx-turbo-r/Cart.mx2", None);
+    assert_eq!(lib.look().expect("the first look is due").set, 4);
+    let candidates = folders::preview(&lib.db, &lib.store).unwrap();
+    let turbo_r = candidates
+        .iter()
+        .find(|candidate| candidate.folder.ends_with("msx-turbo-r"))
+        .expect("the folder is offered");
+    assert_eq!(turbo_r.platform, "MSX turbo R");
+    assert_eq!(
+        (turbo_r.games, turbo_r.left_out),
+        (2, 2),
+        "the tape and the MSX2 cartridge stay out"
+    );
+    let done = auto(&mut lib).expect("a folder named for the MSX turbo R");
+    assert_eq!((done.folders, done.games), (1, 2));
+    assert_eq!(
+        lib.system_of("msx-turbo-r/Disk.dsk"),
+        Some((
+            "MSX turbo R".into(),
+            crate::database::FOLDER_NAME_AUTO_SOURCE.into()
+        ))
+    );
+    // The same Undo takes the folder and the look back.
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 4);
+    for game in ["Disk.dsk", "Game.zip", "Tape.cas", "Cart.mx2"] {
+        assert_eq!(
+            lib.system_of(&format!("msx-turbo-r/{game}")),
+            None,
+            "{game}"
+        );
+    }
 }
 
 #[test]
@@ -603,7 +713,7 @@ fn an_apple_ii_game_in_an_apple_ii_folder_stays_apple_ii() {
 #[test]
 fn a_filled_in_choice_saves_nothing_until_the_person_presses_the_button() {
     let mut lib = Lib::new();
-    lib.game("msx-turbo/Disk.dsk", None);
+    lib.game("msx-extras/Disk.dsk", None);
     lib.game("msxy-things/Other.dsk", None);
     let before: Vec<_> = lib
         .db
@@ -625,7 +735,7 @@ fn a_filled_in_choice_saves_nothing_until_the_person_presses_the_button() {
             .find(|folder| folder.folder.ends_with(name))
             .and_then(|folder| folder.suggested.clone())
     };
-    assert_eq!(suggested("msx-turbo").as_deref(), Some("MSX"));
+    assert_eq!(suggested("msx-extras").as_deref(), Some("MSX"));
     // A short system name at the start of an ordinary word fills in nothing.
     assert_eq!(suggested("msxy-things"), None);
     // Nothing was saved by showing the choice.

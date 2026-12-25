@@ -15581,9 +15581,16 @@ mod tests {
         let root = "/mnt/msx-roms/curated-set";
         assert_eq!(detect_platform(format!("{root}/cart.rom"), root), None);
         assert_eq!(detect_platform(format!("{root}/cart.bin"), root), None);
+        // A folder that only begins like the MSX names no system.
+        assert_eq!(
+            detect_platform(format!("{root}/msx-laserdisc/Game.zip"), root),
+            None
+        );
+        // The MSX turbo R is a system of its own, by its folder name: never
+        // the MSX and never the MSX2.
         assert_eq!(
             detect_platform(format!("{root}/msx-turbo/Game.zip"), root),
-            None
+            Some("MSX turbo R".to_string())
         );
         assert_eq!(
             detect_platform(format!("{root}/cart.mx2"), root),

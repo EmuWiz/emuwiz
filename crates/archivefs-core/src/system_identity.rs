@@ -95,6 +95,7 @@ pub const SYSTEM_IDENTITIES: &[SystemIdentity] = &[
     s("Xbox360", "Microsoft", 2005, Co),
     s("DOS", "Microsoft / IBM PC compatibles", 1981, Pc),
     s("MSX", "Microsoft / ASCII", 1983, Pc),
+    s("MSX turbo R", "ASCII / Panasonic", 1990, Pc),
     s("MSX2", "Microsoft / ASCII", 1985, Pc),
     s("NEC PC-8801", "NEC", 1981, Pc),
     s("PC-98", "NEC", 1982, Pc),

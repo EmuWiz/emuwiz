@@ -15,7 +15,7 @@ Artwork resolution is deterministic and strictly ordered:
 1. A valid EmuWiz-managed custom PNG named for the canonical platform ID.
 2. The exact Platform Artwork Pack v1 PNG compiled into the GUI executable.
 3. A valid managed custom category PNG, when present.
-4. For the 21 systems with no hardware picture, EmuWiz's own flat stand-in
+4. For the 22 systems with no hardware picture, EmuWiz's own flat stand-in
    motif (cartridge, disc, cassette, floppy, card or pocket device with an
    accent colour per system; `gui_v2/platform_motifs.rs`).
 5. The existing category fallback native glyph: console, handheld, computer,

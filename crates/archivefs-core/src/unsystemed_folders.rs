@@ -484,7 +484,10 @@ mod prefix_tests {
             starts("commodore-cdtv-champion-collection").as_deref(),
             Some("Commodore CDTV")
         );
-        assert_eq!(starts("msx-turbo").as_deref(), Some("MSX"));
+        assert_eq!(starts("msx-extras").as_deref(), Some("MSX"));
+        // The MSX turbo R is a system of its own: the longer name wins over
+        // the MSX it begins with.
+        assert_eq!(starts("msx-turbo-r-disks").as_deref(), Some("MSX turbo R"));
     }
 
     #[test]
@@ -499,8 +502,9 @@ mod prefix_tests {
     fn a_name_that_goes_on_to_name_another_system_suggests_nothing() {
         assert_eq!(starts("amiga-cd32-cdtv-mix"), None);
         assert_eq!(starts("pc-88-pc-98-collection"), None);
+        assert_eq!(starts("msx-msx-turbo"), None);
         // One system named twice is still clear.
-        assert_eq!(starts("msx-msx-turbo").as_deref(), Some("MSX"));
+        assert_eq!(starts("msx-msx-extras").as_deref(), Some("MSX"));
         assert_eq!(starts("cdtv-games").as_deref(), Some("Commodore CDTV"));
     }
 }
