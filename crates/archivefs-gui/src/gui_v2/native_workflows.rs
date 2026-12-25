@@ -8278,7 +8278,7 @@ fn lifecycle_setup_panel(
     app: &mut ArchiveFsApp,
 ) -> bool {
     ui.heading("Your emulators");
-    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz never installs or updates an emulator without asking you.");
+    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz installs or updates an emulator only after you confirm it, or by itself where you switched on automatic updates.");
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
@@ -9332,7 +9332,7 @@ fn lifecycle_setup_installations(
                         ui.label(format!("Channel: {:?} · Version source: {:?}", installation.channel, installation.version.source));
                         match &installation.exact_binding {
                             archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { .. } => {
-                                ui.label("Update using Flatpak; EmuWiz does not run that update.");
+                                ui.label("A Flatpak: when a newer version is available, Emulator updates on this page offers \"Update this Flatpak\", or shows the command if it is installed for the whole system.");
                             }
                             archivefs_core::emulator_lifecycle::ExactBinding::ManagedInstall { manifest_path, .. } => {
                                 ui.label(format!("Manifest: {}", manifest_path.display()));
