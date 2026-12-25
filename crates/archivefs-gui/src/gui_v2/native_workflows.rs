@@ -8089,6 +8089,24 @@ mod lifecycle_setup_journey_tests {
     /// A program in EmuWiz's own folder for versions installed beside is
     /// recognised, so the card never lets the general choice take it.
     #[test]
+    fn a_late_cancel_never_turns_a_later_failure_into_a_cancellation() {
+        let context = egui::Context::default();
+        let mark = egui::Id::new("beside-cancel-pressed");
+        // Cancel pressed too late: the install succeeds, and the mark is gone.
+        context.data_mut(|data| data.insert_temp(mark, true));
+        assert!(!take_cancel_mark(&context, false, true));
+        // The next, real failure is a failure.
+        assert!(!take_cancel_mark(&context, false, false));
+        // A Cancel that did stop an install is a cancellation, once.
+        context.data_mut(|data| data.insert_temp(mark, true));
+        assert!(take_cancel_mark(&context, false, false));
+        assert!(!take_cancel_mark(&context, false, false));
+        // An Undo never reads or clears an install's mark.
+        context.data_mut(|data| data.insert_temp(mark, true));
+        assert!(!take_cancel_mark(&context, true, false));
+    }
+
+    #[test]
     fn a_program_in_the_installs_folder_is_never_chosen_without_the_list() {
         let root = std::path::Path::new("/home/user/.local/share/emuwiz");
         let beside = root.join("emulators/cemu/installs/abc123/Cemu.AppImage");
@@ -8498,6 +8516,19 @@ fn lifecycle_beside_recovery_notice(ui: &mut egui::Ui, app: &mut ArchiveFsApp) {
 
 /// An install beside or its Undo finished: History records it, the card says
 /// it (the page state keeps the sentence), and the installations are read again.
+/// Whether this end of an install is a cancellation. The mark Cancel leaves is
+/// removed at every end of an install, so a Cancel that came too late (the
+/// install succeeded) never turns a later, real failure into "cancelled".
+fn take_cancel_mark(context: &egui::Context, undo: bool, ok: bool) -> bool {
+    if undo {
+        return false;
+    }
+    let pressed = context
+        .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("beside-cancel-pressed")))
+        .is_some();
+    pressed && !ok
+}
+
 fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
     use crate::activity_history::{ActivityAction, ActivityOutcome, HistoryEntry};
     use archivefs_core::managed_emulator_install::beside::BesideChoiceChange;
@@ -8517,16 +8548,12 @@ fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
         }
     }
     // Cancel was pressed in this run: a failure after it is a cancellation.
-    let cancelled = !finished.ok
-        && !finished.undo
-        && context
-            .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("beside-cancel-pressed")))
-            .is_some();
+    // The mark is removed at every end of an install (success too), so a late
+    // Cancel never turns a later, real failure into "cancelled".
+    let cancelled = take_cancel_mark(context, finished.undo, finished.ok);
     let line = match (finished.undo, finished.ok, cancelled) {
         (false, true, _) => format!("Another version installed: {message}"),
-        (false, false, true) => {
-            "Installing another version was cancelled. Nothing was changed.".to_owned()
-        }
+        (false, false, true) => format!("Installing another version was cancelled: {message}"),
         (false, false, false) => format!("Another version not installed: {message}"),
         (true, true, _) => format!("Another version removed with Undo: {message}"),
         (true, false, _) => format!("Undo of another version did not happen: {message}"),
@@ -8563,8 +8590,30 @@ static OPEN_ONCE: std::sync::Mutex<BTreeMap<String, OpenOnce>> =
 /// "Open this version once to set it up" for a copy with its own settings: the
 /// start goes through the one common start (never a plain command), on a worker.
 fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::BesideCopy) {
-    ui.label("This version starts with its own empty settings. Open it once, then Play works.");
     let key = format!("{}/{}", copy.emulator_id, copy.install_id);
+    // The "empty settings" sentence is for a copy that has none yet: not after
+    // it was opened once or already holds its own settings. Looked at once per
+    // copy (then again after it was opened), never on every redraw.
+    let own_settings_key = egui::Id::new(("beside-own-settings", key.as_str()));
+    let was_opened = OPEN_ONCE.lock().is_ok_and(|map| map.contains_key(&key));
+    let has_own_settings = ui.data_mut(|data| {
+        *data.get_temp_mut_or_insert_with(own_settings_key, || {
+            archivefs_core::app_dirs::data_dir().is_ok_and(|root| {
+                std::fs::read_dir(
+                    archivefs_core::managed_emulator_install::beside::profile_dir(
+                        &root,
+                        &copy.emulator_id,
+                        &copy.install_id,
+                    ),
+                )
+                .is_ok_and(|mut entries| entries.next().is_some())
+            })
+        })
+    });
+    let first_time = !was_opened && !has_own_settings;
+    if first_time {
+        ui.label("This version starts with its own empty settings. Open it once, then Play works.");
+    }
     let mut start = false;
     {
         let Ok(mut map) = OPEN_ONCE.lock() else {
@@ -8572,7 +8621,14 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
         };
         let mut closed_now = false;
         match map.get_mut(&key) {
-            None => start = ui.button("Open this version once to set it up").clicked(),
+            None => {
+                let label = if !first_time {
+                    "Open this version"
+                } else {
+                    "Open this version once to set it up"
+                };
+                start = ui.button(label).clicked();
+            }
             Some(OpenOnce::Opening) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -8640,6 +8696,43 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
 /// "Another version" on one emulator's card: the copies EmuWiz installed beside
 /// the player's own with their Undo, progress and Cancel while it works, and
 /// the button that opens the window with the two kinds.
+/// The shared kind's backup summary: read once on a worker when the window
+/// needs it (it reads files), kept, and shown in the engine's own words.
+static SHARED_SUMMARY: std::sync::Mutex<
+    BTreeMap<String, Option<Result<(String, String), String>>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+fn lifecycle_shared_summary(ui: &mut egui::Ui, emulator_id: &str) {
+    let Ok(mut map) = SHARED_SUMMARY.lock() else {
+        return;
+    };
+    match map.get(emulator_id) {
+        None => {
+            map.insert(emulator_id.to_owned(), None);
+            let (id, context) = (emulator_id.to_owned(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let answer = archivefs_core::managed_emulator_install::beside::shared_summary(&id)
+                    .map(|s| (s.taken.to_owned(), s.not_taken.to_owned()));
+                if let Ok(mut map) = SHARED_SUMMARY.lock() {
+                    map.insert(id, Some(answer));
+                }
+                context.request_repaint();
+            });
+            ui.label("Reading what would be backed up…");
+        }
+        Some(None) => {
+            ui.label("Reading what would be backed up…");
+        }
+        Some(Some(Ok((taken, not_taken)))) => {
+            ui.label(taken);
+            ui.label(not_taken);
+        }
+        Some(Some(Err(reason))) => {
+            ui.label(reason);
+        }
+    }
+}
+
 fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_id: &str) {
     use archivefs_core::managed_emulator_install::beside::BesideProfile;
     let id = emulator_id.to_ascii_lowercase();
@@ -8788,15 +8881,7 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                             // What the backup before the first start takes and
                             // leaves out, in the engine's own words.
                             if kind == BesideProfile::Shared {
-                                match archivefs_core::managed_emulator_install::beside::shared_summary(&id) {
-                                    Ok(summary) => {
-                                        ui.label(summary.taken);
-                                        ui.label(summary.not_taken);
-                                    }
-                                    Err(reason) => {
-                                        ui.label(reason);
-                                    }
-                                }
+                                lifecycle_shared_summary(ui, &id);
                             }
                             if ui
                                 .button(match kind {
@@ -8816,6 +8901,7 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
             });
         if let Some(kind) = chosen {
             ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
+            ui.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("beside-cancel-pressed")));
             app.emulator_download_page
                 .begin_install_beside(&id, kind, ui.ctx().clone());
             open = false;
