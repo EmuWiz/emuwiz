@@ -1476,3 +1476,21 @@ fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() 
     }
     assert!(state.counts_wanted(ready()));
 }
+
+#[test]
+fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
+    use archivefs_core::dat::collection_counts::STILL_BEING_UPDATED;
+    let mut state = State::default();
+    state.start_counts(|_| Err(STILL_BEING_UPDATED.to_string()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(
+        state.counts_error.is_none(),
+        "not 'the library cannot be read'"
+    );
+    assert!(state.counts_stale, "counted again by itself");
+}
