@@ -5760,7 +5760,7 @@ mod identity_reason_wording_tests {
         assert_eq!(s.primary_action, Some(ReadinessAction::ChooseSystem));
         assert_eq!(action_label(ReadinessAction::ChooseSystem), "Choose system");
         assert!(s.headline.contains("Choose a system"));
-        assert!(s.explanation.contains("separate"));
+        assert!(s.explanation.contains("optional"));
         assert_ne!(status_label(s.status), "Identity needs review");
     }
 
