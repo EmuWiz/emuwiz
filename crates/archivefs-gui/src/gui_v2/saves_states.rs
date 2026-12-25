@@ -779,10 +779,21 @@ pub(super) fn first_look(path: std::path::PathBuf) -> archivefs_core::bounded_pa
 /// shorter list is not mistaken for missing saves.
 /// `kept`: saves listed from the last check because their location was not
 /// read now. Only with none is a location's saves said to be not listed.
+/// "1 save location is" / "3 save locations are": counts said in plain English.
+fn locations(count: usize) -> String {
+    if count == 1 {
+        "1 save location is".to_string()
+    } else {
+        format!("{count} save locations are")
+    }
+}
+
 fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
-    let listed = if kept > 0 {
+    let listed = if kept == 1 {
+        "The 1 save EmuWiz last found there stays listed, marked, and cannot be changed until the drive answers.".to_string()
+    } else if kept > 0 {
         format!(
-            "The {kept} save(s) EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers."
+            "The {kept} saves EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers."
         )
     } else {
         "So any saves there are not listed.".to_string()
@@ -795,7 +806,8 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{disconnected} save location(s) are on storage that is disconnected and were not read now. {listed} Your files are unchanged; reconnect it and Refresh."
+                "{} on storage that is disconnected and not read now. {listed} Your files are unchanged; reconnect it and Refresh.",
+                locations(disconnected)
             ),
         );
     }
@@ -807,8 +819,8 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{} save location(s) did not answer in time and were not read now. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
-                silent.len()
+                "{} not answering in time and not read now. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
+                locations(silent.len())
             ),
         );
         ui.collapsing("Which locations did not answer", |ui| {
@@ -828,8 +840,8 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
     ui.colored_label(
         theme::warning(ui),
         format!(
-            "{} save location(s) were not read, because saves are only read from local storage. Any memory cards there are not listed. Your files are unchanged.",
-            unread.len()
+            "{} not read, because saves are only read from local storage. Any memory cards there are not listed. Your files are unchanged.",
+            locations(unread.len())
         ),
     );
     ui.collapsing("Which locations", |ui| {

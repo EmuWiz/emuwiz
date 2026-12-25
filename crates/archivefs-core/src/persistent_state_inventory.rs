@@ -871,11 +871,11 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
     ) {
         return Some(CoreData::SettingsOrCache);
     }
-    // Settings are dropped only where cores keep them: a settings folder at
-    // the top of the save folder, a MAME-based core's own `cfg` folder
-    // (`<core>/cfg`), and the Dolphin core's `User` folders below. Not at any
-    // depth: with "sort saves by content folder" a game folder may be called
-    // anything. A loose settings-type file elsewhere is listed as unknown
+    // Settings are dropped only where cores keep them: a MAME-based core's
+    // own `cfg` folder (`<core>/cfg`) and the Dolphin core's `User` folders
+    // below. Never the first folder under the save folder, nor at any depth:
+    // with "sort saves by content folder" a game folder may be called
+    // anything (even "dump" or "cache"). A loose settings-type file elsewhere is listed as unknown
     // (a PICO-8 core keeps cart data in `<game>.p8d.txt`), never hidden.
     let settings_folder = |folder: &str| {
         matches!(
@@ -888,9 +888,7 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
     // shader caches are `.bin`); elsewhere a file of a save kind is never
     // dropped, even in a folder with a settings-like name.
     if user.is_some_and(|at| folders.get(at + 1).is_some_and(|f| settings_folder(f)))
-        || (!save_like
-            && (folders.first().is_some_and(|f| settings_folder(f))
-                || (folders.len() == 2 && folders[1] == "cfg")))
+        || (!save_like && folders.len() == 2 && folders[1] == "cfg")
     {
         return Some(CoreData::SettingsOrCache);
     }
@@ -1071,6 +1069,7 @@ mod tests {
             // DeSmuME, PrBoom, DOSBox Pure and Citra's SD card.
             file("User/GC/MemoryCardA.USA.raw"),
             file("config/Gem Gem.srm"),
+            file("dump/Gem Gem.srm"),
             file("Gem Gem.dsv"),
             file("Gem Gem.dsg"),
             file("Gem Gem.pure.zip"),
@@ -1078,7 +1077,11 @@ mod tests {
         ];
         // A settings-type file outside the places cores keep settings is listed
         // as unknown, never hidden (PICO-8 cart data is `<game>.p8d.txt`).
-        let loose = [file("Gem Gem.p8d.txt"), file("Gem Gem.cfg")];
+        let loose = [
+            file("Gem Gem.p8d.txt"),
+            file("Gem Gem.cfg"),
+            file("cache/Gem Gem.xyz"),
+        ];
         let core_support = [file("WHDLoad/C/WHDLoad"), file("PSP/SYSTEM/ppsspp.dat")];
         let more_settings = [
             file("PSP/SYSTEM/CACHE/ULUS00000.vkshadercache"),

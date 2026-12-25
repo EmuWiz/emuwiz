@@ -106,8 +106,13 @@ pub(super) fn offer(ui: &mut egui::Ui, state: &State, kept: &[&Path], checking: 
             .count();
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
-                "Disconnected drive {}: {saves} save(s) listed from the last check.",
-                drive.display()
+                "Disconnected drive {}: {} listed from the last check.",
+                drive.display(),
+                if saves == 1 {
+                    "1 save".to_string()
+                } else {
+                    format!("{saves} saves")
+                }
             ));
             if state.asked.as_ref() != Some(&drive) && ui.button(OFFER).clicked() {
                 ui.ctx()
