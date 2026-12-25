@@ -3292,6 +3292,11 @@ impl ReadinessSources<'_> {
                 .emulator_setup_overrides
                 .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Mame)
                 .is_some(),
+            self.readiness
+                .emulator_setup_overrides
+                .program(crate::emulator_setup_overrides::OverridableEmulator::Mame)
+                .hold_words("MAME")
+                .as_deref(),
         );
         if let Some(snapshot) = &mesen_context {
             snapshot.apply(&mut plan);
@@ -3587,7 +3592,11 @@ fn is_arcade_set_path(
 /// Says precisely what is missing for the MAME route when RetroArch refused an
 /// extracted arcade set and no MAME candidate exists. Wording only: nothing is
 /// unblocked and no candidate is added.
-fn refine_arcade_set_blocker(plan: &mut archivefs_core::launch::LaunchPlan, mame_configured: bool) {
+fn refine_arcade_set_blocker(
+    plan: &mut archivefs_core::launch::LaunchPlan,
+    mame_configured: bool,
+    held: Option<&str>,
+) {
     use archivefs_core::launch::{LaunchBlockerKind, LaunchReadiness, LaunchTarget};
     let mame = plan.candidates.iter().find(|candidate| {
         matches!(
@@ -3606,6 +3615,8 @@ fn refine_arcade_set_blocker(plan: &mut archivefs_core::launch::LaunchPlan, mame
                 .first()
                 .map_or("see its readiness details", |blocker| blocker.detail.as_str())
         ),
+        // Two different MAME programs named: say that, never "choose one".
+        None if held.is_some() => held.unwrap_or_default().to_string(),
         None if !mame_configured => {
             "Choose the MAME program in Emulator Setup to play this copy.".to_string()
         }
@@ -4296,15 +4307,25 @@ mod arcade_set_shape_tests {
             plan.candidates[0].blockers[0].detail.clone()
         };
         let mut plan = arcade_plan(None);
-        refine_arcade_set_blocker(&mut plan, false);
+        refine_arcade_set_blocker(&mut plan, false, None);
         assert!(detail(&plan).contains("Choose the MAME program in Emulator Setup"));
         let mut plan = arcade_plan(None);
-        refine_arcade_set_blocker(&mut plan, true);
+        refine_arcade_set_blocker(&mut plan, true, None);
         assert!(detail(&plan).contains("no current verified MAME record"));
         assert!(!detail(&plan).contains("Emulator Setup"));
         let mut plan = arcade_plan(Some("needs a fresh audit"));
-        refine_arcade_set_blocker(&mut plan, true);
+        refine_arcade_set_blocker(&mut plan, true, None);
         assert!(detail(&plan).contains("cannot start this set yet: needs a fresh audit"));
+        // Two different programs named: the card says that (and never asks to
+        // "choose the MAME program" when both are set).
+        let mut plan = arcade_plan(None);
+        refine_arcade_set_blocker(
+            &mut plan,
+            false,
+            Some("MAME is set to two different programs"),
+        );
+        assert!(detail(&plan).contains("MAME is set to two different programs"));
+        assert!(!detail(&plan).contains("Choose the MAME program"));
     }
 
     #[test]

@@ -455,7 +455,14 @@ fn save_override_at(path: &Path, value: Option<&Path>) {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(path, chosen.to_string_lossy().as_ref());
+            // Written whole, then renamed over the old note: a crash leaves
+            // the old path or the new one, never half of one.
+            let part = path.with_extension("txt.part");
+            if std::fs::write(&part, chosen.to_string_lossy().as_ref()).is_ok()
+                && std::fs::rename(&part, path).is_err()
+            {
+                let _ = std::fs::remove_file(&part);
+            }
         }
         None => {
             let _ = std::fs::remove_file(path);
