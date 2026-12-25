@@ -14573,3 +14573,20 @@ fn a_save_check_that_runs_long_says_a_drive_may_not_be_answering() {
         "after the time, the page says why it may take long"
     );
 }
+
+#[test]
+fn gui_v2_catalogue_for_a_system_opens_that_system_with_the_way_back() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.open_catalogue_for_system("Game Boy", (Route::RenameGames, "Back to Rename Games"));
+    assert_eq!(app.router.current, Route::Section(Section::Dat));
+    assert_eq!(app.review.dat_context, Some((0, "Game Boy".to_string())));
+    assert_eq!(
+        app.review.dat_back.as_ref().map(|back| back.1),
+        Some("Back to Rename Games")
+    );
+    // From one game, the old way back stays: no stale rename route.
+    app.open_identification_data(7, "NES");
+    assert_eq!(app.review.dat_context, Some((7, "NES".to_string())));
+    assert!(app.review.dat_back.is_none());
+}

@@ -928,6 +928,12 @@ impl super::App {
             route = Some(guidance.action.route(game));
         }
         if let Some(route) = route {
+            // "Get a catalogue": the page opens on this game's system, with
+            // the way back, not on the general list.
+            if route == super::routes::Route::Section(super::routes::Section::Dat) {
+                self.review.dat_context = Some((game.archive.id, game.platform.clone()));
+                self.review.dat_back = None;
+            }
             self.go_verification(route);
         }
     }

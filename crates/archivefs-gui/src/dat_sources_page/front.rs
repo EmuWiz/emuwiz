@@ -119,6 +119,24 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     action
 }
 
+/// Said when EmuWiz has no entry for the system at all.
+pub(crate) const NONE_KNOWN: &str = "EmuWiz knows no catalogue for this system, so there is nothing to download here. If you have a catalogue file for it, add it with \u{201c}Add catalogues\u{2026}\u{201d} below; the games can still be played and organised.";
+
+/// One sentence on what a kind of catalogue is, for choosing between two.
+pub(crate) fn kind_in_words(ecosystem: archivefs_core::dat::model::DatEcosystem) -> &'static str {
+    use archivefs_core::dat::model::DatEcosystem::*;
+    match ecosystem {
+        NoIntro => "No-Intro: exact copies of cartridge and ROM games, one entry per release.",
+        Redump => "Redump: exact images of disc games, checked against the original discs.",
+        Tosec => "TOSEC: home-computer and older formats, with many versions and variants.",
+        MAMESoftwareList | MAMEArcade => {
+            "MAME: lists made for the MAME emulator; names are short codes."
+        }
+        FBNeo => "FinalBurn Neo: arcade lists made for the FinalBurn Neo emulator.",
+        GenericLogiqx | GenericClrMamePro => "A general catalogue file of known games.",
+    }
+}
+
 /// The system of the game the person came from: what checks it now, and the
 /// next step when nothing does.
 pub(super) fn show_system(
@@ -154,11 +172,21 @@ pub(super) fn show_system(
     match known {
         Some(row) => {
             ui.label(&row.support.explanation);
+            // Two kinds of catalogue fit one system: each is named, with what
+            // makes it different.
+            if row.support.ecosystems.len() > 1 {
+                ui.label("More than one catalogue fits this system:");
+                for ecosystem in &row.support.ecosystems {
+                    ui.label(kind_in_words(*ecosystem));
+                }
+            }
         }
         None if view.coverage_loading => {
             ui.weak("Looking up what there is for this system\u{2026}");
         }
-        None => {}
+        None => {
+            ui.label(NONE_KNOWN);
+        }
     }
     ui.horizontal_wrapped(|ui| {
         if there > 0
@@ -419,4 +447,25 @@ fn show_unsaved(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
         ui.add_space(8.0);
     }
     action
+}
+
+#[cfg(test)]
+mod system_words_tests {
+    use super::{NONE_KNOWN, kind_in_words};
+    use archivefs_core::dat::model::DatEcosystem;
+
+    #[test]
+    fn two_kinds_of_catalogue_are_told_apart_in_one_sentence_each() {
+        let no_intro = kind_in_words(DatEcosystem::NoIntro);
+        let redump = kind_in_words(DatEcosystem::Redump);
+        assert!(no_intro.starts_with("No-Intro"));
+        assert!(redump.starts_with("Redump"));
+        assert_ne!(no_intro, redump);
+    }
+
+    #[test]
+    fn a_system_with_no_known_catalogue_is_told_so_plainly() {
+        assert!(NONE_KNOWN.contains("knows no catalogue for this system"));
+        assert!(NONE_KNOWN.contains("Add catalogues"));
+    }
 }
