@@ -410,12 +410,17 @@ pub(crate) fn show_pages(
                         );
                     }
                     Some(GamerViewAction::Play(request)) => {
+                        let claim = crate::launch_readiness_page::use_claim(
+                            &gamer_launch_input,
+                            app.emulator_readiness.launch_choices.once.as_ref(),
+                        );
                         request.start(
                             &mut app.launch_retroarch,
                             &mut app.launch_dolphin,
                             &mut app.launch_pcsx2,
                             &mut app.launch_standalone,
                             &mut app.launch_amiga_whdload,
+                            claim,
                         );
                     }
                     Some(GamerViewAction::Operation(request)) => {
