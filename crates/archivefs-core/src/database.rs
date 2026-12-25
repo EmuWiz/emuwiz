@@ -919,8 +919,9 @@ pub use backup_archive::{
 };
 pub use backup_ownership::{
     BACKUP_CAPACITY_HEADROOM_BYTES, BACKUP_RECEIPT_SUFFIX, MAX_RETAINED_UPGRADE_BACKUPS,
-    UpgradeBackupInspection, UpgradeBackupState, inspect_upgrade_backup_evidence,
-    inspect_upgrade_backups, receipt_path_for,
+    UpgradeBackupInspection, UpgradeBackupSpace, UpgradeBackupState,
+    inspect_upgrade_backup_evidence, inspect_upgrade_backups, receipt_path_for,
+    upgrade_backup_space,
 };
 
 /// The durable result of an explicitly requested library-database upgrade.
