@@ -104,8 +104,7 @@ fn a_folder_the_persons_own_group_can_write_is_applied_and_undone() {
         let dir = tempfile::tempdir().unwrap();
         let item = existing_appimage(dir.path(), "Cemu.AppImage");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o775)).unwrap();
-        let meta = fs::metadata(dir.path()).unwrap();
-        if !safety::directory_is_private(&meta) {
+        if !safety::directory_at_is_private(dir.path()) {
             // The test account's group has other members, or no line of its
             // own: the rule refuses, which is the rule working. Said loudly:
             // this test then proved nothing about a group-writable folder.
