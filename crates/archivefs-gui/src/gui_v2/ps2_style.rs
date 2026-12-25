@@ -87,6 +87,7 @@ pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
         &found,
         &super::controller_panel::flatpak_roots(),
     ))?;
+    pcsx2::require_started(&found.config_dir)?;
     let program = (!pcsx2::launches_flatpak(&found.executable)).then(|| found.executable.clone());
     let (executable, data_dir) = (found.executable, found.config_dir);
     let report = inspect_game_identity(path, Some("ps2"));

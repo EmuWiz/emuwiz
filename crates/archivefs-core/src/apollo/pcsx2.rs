@@ -255,6 +255,17 @@ pub fn plan(look: Option<Ps2Look>, context: Ps2Context) -> Vec<KeyChange> {
 /// current master (`GSOptions::LoadSave`, `Config.h`).
 pub const FIRST_KNOWN_VERSION: controller::Version = (1, 7, 0);
 
+/// PCSX2 must have been started once: its own `inis/PCSX2.ini` exists.
+/// EmuWiz never makes an emulator's first folder, which could make it skip its
+/// first-time set-up or take another folder (portable or user).
+pub fn require_started(data_dir: &Path) -> Result<(), String> {
+    if fs::metadata(data_dir.join("inis/PCSX2.ini")).is_ok_and(|m| m.is_file()) {
+        Ok(())
+    } else {
+        Err("Start PCSX2 once, then choose a style. EmuWiz does not create PCSX2's first folders itself.".into())
+    }
+}
+
 /// Whether the installed PCSX2 is one these keys were read for. A version
 /// that cannot be read, or an older one, gets no style: a key the installed
 /// version may not know is never written.

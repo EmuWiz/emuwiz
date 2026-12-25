@@ -437,6 +437,22 @@ fn undo_finds_a_change_made_in_another_pcsx2_through_the_journal_path() {
 }
 
 #[test]
+fn an_emulator_that_was_never_started_gets_no_style_and_no_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("PCSX2");
+    let why = require_started(&data).unwrap_err();
+    assert!(why.starts_with("Start PCSX2 once, then choose a style."));
+    assert!(!data.exists());
+    fs::create_dir_all(data.join("inis")).unwrap();
+    assert!(
+        require_started(&data).is_err(),
+        "a folder alone is not a start"
+    );
+    fs::write(data.join("inis/PCSX2.ini"), "[EmuCore/GS]\n").unwrap();
+    assert!(require_started(&data).is_ok());
+}
+
+#[test]
 fn styles_need_a_pcsx2_version_the_keys_were_read_for() {
     assert!(styles_supported(None).is_err());
     assert!(styles_supported(Some((1, 6, 0))).is_err());
