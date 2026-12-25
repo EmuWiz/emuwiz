@@ -64,7 +64,7 @@ pub(super) fn entries() -> Vec<Entry> {
             card: Card {
                 title: "Detect Systems and Identify Games ask only real questions",
                 icon: NavIcon::Tag,
-                line: "Folders whose name clearly says the system are sorted by themselves. You are asked only about unclear folders, once per folder, so the number you see is the work that is left.",
+                line: "Folders whose name clearly says the system are recognised without asking. You are asked only about unclear folders, once per folder, so the number you see is the work that is left.",
                 button: "Open Detect Systems",
                 route: Route::FolderSystems,
                 limit: "A system set this way is an assignment, not a verified game. A folder that mixes kinds of files, such as a CDTV one, may still ask.",
@@ -139,7 +139,7 @@ pub(super) fn entries() -> Vec<Entry> {
 pub(super) fn smaller_improvements() -> &'static [&'static str] {
     &[
         "The library keeps its cards in place while the letters arrive, and never says 0 games while it is still loading.",
-        "A drive that stops answering no longer freezes the Save Centre, Memory Cards or the Save manager: its saves stay listed, marked as not checked.",
+        "A drive that stops answering no longer freezes the Save Centre, Memory Cards or the Save manager: its saves stay listed, marked as not checked. Renaming can still wait for the drive.",
         "Home says when games are on a drive that is away or not answering, instead of showing a bare 0.",
         "An empty or unreadable library says so, with the step that helps.",
         "Checking emulator updates names what could not be checked, and leaves an AppImage that another program looks after alone.",
