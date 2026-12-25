@@ -1727,8 +1727,13 @@ pub(crate) mod tests {
         std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
         let scripts = checkout.path().join("scripts");
         std::fs::create_dir_all(&scripts).unwrap();
-        // Independent of the umask of whoever runs the tests.
-        std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Independent of the umask of whoever runs the tests: the checkout
+        // folder follows it too (0775 under a 0002 umask, as on GitLab's
+        // runner), and a group-writable checkout is only passed over when the
+        // group is proven private, which these fixtures do not write files for.
+        for directory in [checkout.path(), scripts.as_path()] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let script = scripts.join(name);
         std::fs::write(&script, content).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
