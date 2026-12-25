@@ -1579,7 +1579,7 @@ fn card_tile(
         // The heading is always the card; the game on it is named beneath.
         super::title_fit::title_label(ui, &generic, crate::ui::theme::TextRole::CardTitle, 2);
         if heading != generic {
-            ui.add(egui::Label::new(egui::RichText::new(&heading).small()).truncate())
+            ui.add(egui::Label::new(egui::RichText::new(&heading).small()).wrap())
                 .on_hover_text("The game this card is for");
         }
         let line = format!(
@@ -1601,14 +1601,14 @@ fn card_tile(
         ui.add(egui::Label::new(egui::RichText::new(line).small().weak()))
             .on_hover_text(hover);
         if let Some(made_for) = empty_card_for(count, gist.is_some(), covers) {
-            ui.add(egui::Label::new(egui::RichText::new(made_for).small().weak()).truncate())
+            ui.add(egui::Label::new(egui::RichText::new(made_for).small().weak()).wrap())
                 .on_hover_text("The card is named after this game; nothing is saved on it yet.");
         }
         // Under a one-save heading the console line says all; for several
         // saves the first game is named beneath.
         if let (Some(first), true) = (&title, count > 1) {
             let more = format!("{first} + {} more", count - 1);
-            ui.add(egui::Label::new(egui::RichText::new(more).small().weak()).truncate());
+            ui.add(egui::Label::new(egui::RichText::new(more).small().weak()).wrap());
         }
         ui.add_space(14.0);
         if tile_button(ui, &heading, state.selected) {
