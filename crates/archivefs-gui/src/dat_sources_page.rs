@@ -11686,7 +11686,7 @@ fn last_check_line(audit: &AuditResultView) -> String {
         .categories
         .iter()
         .filter(|category| category.label != "Not in catalogue")
-        .map(|category| category.count as usize)
+        .map(|category| category.count)
         .sum();
     format!(
         "Last folder check: {} · {matched} matched a catalogue.",
