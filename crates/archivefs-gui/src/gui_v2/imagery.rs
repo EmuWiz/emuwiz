@@ -344,13 +344,14 @@ pub(super) fn decode_platform(
                 .and_then(|bundled| decode_bundled_platform_artwork(bundled.png).ok())
         })
         .or_else(|| {
-            super::platform_motifs::motif_png(asset_id)
-                .and_then(|png| decode_bundled_platform_artwork(png).ok())
-        })
-        .or_else(|| {
             (fallback_id != asset_id)
                 .then(|| custom(fallback_id))
                 .flatten()
+        })
+        // Last before the glyph: a picture the person chose always wins.
+        .or_else(|| {
+            super::platform_motifs::motif_png(asset_id)
+                .and_then(|png| decode_bundled_platform_artwork(png).ok())
         })?;
     shrink(image, THUMBNAIL_SIDE)
 }
@@ -516,6 +517,29 @@ mod tests {
         // A system with no hardware picture gets its own stand-in motif.
         let motif = decode_platform(None, "oric", "computer").expect("Oric stand-in");
         assert_eq!(motif.size, [256, 256]);
+    }
+
+    #[test]
+    fn a_persons_own_category_picture_beats_the_stand_in_motif() {
+        let directory = tempfile::tempdir().unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 200, 10, 255]))
+            .save(directory.path().join("computer.png"))
+            .unwrap();
+        let path = directory.path().to_path_buf();
+        // Oric has no hardware picture: their own computer picture stays.
+        let image = decode_platform(Some(&path), "oric", "computer").unwrap();
+        assert_eq!(image.pixels[0].to_srgba_unmultiplied(), [10, 200, 10, 255]);
+        // Their own picture for the system itself wins over both.
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 10, 200, 255]))
+            .save(directory.path().join("oric.png"))
+            .unwrap();
+        let image = decode_platform(Some(&path), "oric", "computer").unwrap();
+        assert_eq!(image.pixels[0].to_srgba_unmultiplied(), [10, 10, 200, 255]);
+        // With nothing of theirs, the stand-in motif is used.
+        let empty = tempfile::tempdir().unwrap();
+        let none = empty.path().to_path_buf();
+        let image = decode_platform(Some(&none), "oric", "computer").unwrap();
+        assert_eq!(image.size, [256, 256]);
     }
 
     #[test]
