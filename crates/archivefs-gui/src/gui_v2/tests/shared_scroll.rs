@@ -324,9 +324,7 @@ fn assert_card_reachable_with_deferred_placement(title: &str) {
 
 #[test]
 fn ppsspp_card_remains_reachable_with_deferred_placement() {
-    assert_card_reachable_with_deferred_placement(
-        "PPSSPP: copies EmuWiz looked at",
-    );
+    assert_card_reachable_with_deferred_placement("PPSSPP: copies EmuWiz looked at");
 }
 
 // DuckStation's card now sits below the candidate grid too (so the page's
