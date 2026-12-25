@@ -1228,7 +1228,7 @@ impl App {
         let artwork = &mut self.artwork;
         let imagery = &mut self.imagery;
         let library = self.library.clone();
-        let actions = show_rule_card(
+        let mut actions = show_rule_card(
             ui,
             &mut self.rename_rule,
             has_games,

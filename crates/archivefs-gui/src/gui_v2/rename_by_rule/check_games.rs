@@ -766,17 +766,6 @@ mod tidy_alternative_tests {
 }
 
 #[cfg(test)]
-mod tidy_alternative_tests {
-    use super::*;
-
-    #[test]
-    fn the_alternative_is_plain_about_what_it_does_and_does_not_do() {
-        assert!(TIDY_SENTENCE.contains("nothing is guessed"));
-        assert!(TIDY_SENTENCE.contains("Without a catalogue"));
-    }
-}
-
-#[cfg(test)]
 mod known_before_the_check_tests {
     use super::*;
 
