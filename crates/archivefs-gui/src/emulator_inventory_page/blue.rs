@@ -486,7 +486,7 @@ impl EmulatorInventoryPageState {
         }) else {
             return Err("This program is no longer in the emulator list.".into());
         };
-        if self.blue_busy() {
+        if self.blue.job.is_some() {
             return Err("EmuWiz is busy with another emulator task.".into());
         }
         self.start_review(ctx, installation, update);
