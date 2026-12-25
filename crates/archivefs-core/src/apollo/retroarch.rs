@@ -463,6 +463,11 @@ fn prepare_copy(
         let _ = std::fs::remove_dir(&scratch_dir);
         return Err(error);
     }
+    // The copy holds the person's whole settings, sign-ins included.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600));
+    }
     set_config_argument(arguments, &copy);
     arguments.push("--set-shader".into());
     arguments.push(shader_preset.as_os_str().to_owned());

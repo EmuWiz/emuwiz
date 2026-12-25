@@ -141,10 +141,22 @@ pub fn override_paths_for(
         Some(v) if v.is_empty() || v == "default" => fallback,
         Some(v) => expand_directory(&v, home).ok(),
     };
-    let config_dir = folder_of(
+    // Not named: RetroArch uses <XDG_CONFIG_HOME>/retroarch/config wherever
+    // `--config` points (measured with 1.21.0), which is also the settings
+    // file's own `config` folder in a normal install. Both are looked at when
+    // they differ, never one guessed.
+    let named = matches!(get("rgui_config_directory"), Some(v) if !v.is_empty() && v != "default");
+    let mut config_dirs = vec![folder_of(
         "rgui_config_directory",
         real.parent().map(|p| p.join("config")),
-    )?;
+    )?];
+    if !named && let Some(home) = home.filter(|h| h.is_absolute()) {
+        let xdg = home.join(".config/retroarch/config");
+        if !config_dirs.contains(&xdg) {
+            config_dirs.push(xdg);
+        }
+    }
+    let config_dir = config_dirs[0].clone();
     let remap_dir = folder_of("input_remapping_directory", Some(config_dir.join("remaps")))?;
     let off = |key: &str| get(key).is_some_and(|v| v == "false");
     let names: Vec<String> = override_names(core, content)
@@ -158,8 +170,10 @@ pub fn override_paths_for(
     }
     let mut paths = Vec::new();
     if !off("auto_overrides_enable") {
-        for name in &names {
-            paths.push(config_dir.join(core).join(format!("{name}.cfg")));
+        for dir in &config_dirs {
+            for name in &names {
+                paths.push(dir.join(core).join(format!("{name}.cfg")));
+            }
         }
     }
     if !off("auto_remaps_enable") {
@@ -647,6 +661,10 @@ fn account_like(key: &str) -> bool {
         "access_key",
         "login",
         "credential",
+        "passwd",
+        "passphrase",
+        "auth",
+        "private",
         // Addresses that can carry a key or an account (a streaming or
         // service address, the cloud sync settings).
         "_url",
@@ -895,6 +913,17 @@ fn write_back_core(w: &SettingsWriteback, left: &mut LeftOut) -> Writeback {
                 }
             };
         }
+        // A settings file the person made read-only is theirs to keep so:
+        // renaming over it would replace it anyway. Nothing is written and the
+        // change stays waiting.
+        if !is_absent(&w.real)
+            && fs::metadata(&w.real).is_ok_and(|m| m.permissions().mode() & 0o200 == 0)
+        {
+            return Writeback::NotSaved(
+                "your settings file is write-protected, so EmuWiz leaves it as it is; the change stays waiting until it can be written"
+                    .into(),
+            );
+        }
         // A file that is not there has nothing to back up: the way back is
         // an empty file.
         let backed_up: &[u8] = if is_absent(&w.real) { &[] } else { &real_bytes };
@@ -983,7 +1012,30 @@ fn with_values(real: &str, keys: &[(String, String)]) -> String {
     text
 }
 
+/// The settings with every account line (password, token, user name, stream
+/// key, service address: [`account_like`]) taken out and replaced by a
+/// comment naming the key, so no sign-in is ever kept in a backup. Everything
+/// else is byte for byte as it was. The live file keeps its own values; a
+/// manual put-back of a backup must leave those lines of the live file alone.
+pub(crate) fn without_accounts(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        match key_of(&text).filter(|key| account_like(key)) {
+            Some(key) => {
+                out.extend_from_slice(
+                    format!("# {key}: left out of this backup by EmuWiz (an account value)\n")
+                        .as_bytes(),
+                );
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
 fn keep_backup(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let bytes = &without_accounts(bytes);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     if fs::symlink_metadata(dir)
         .map_err(|e| e.to_string())?

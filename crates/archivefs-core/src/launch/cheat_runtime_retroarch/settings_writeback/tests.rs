@@ -1065,3 +1065,102 @@ video_fullscreen = \"false\"\n"
     // Still nothing to back up: the way back is an empty file.
     assert_eq!(fs::read(backup).unwrap(), Vec::<u8>::new());
 }
+
+/// Walks `dir` and returns every file's bytes.
+fn every_file(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            every_file(&path, out);
+        } else {
+            out.push((path.clone(), fs::read(&path).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn no_sign_in_value_is_ever_kept_in_a_backup() {
+    // Made-up values, none of them a real account.
+    let secrets = [
+        "made-up-cheevos-pass-1",
+        "made-up-cheevos-tok-2",
+        "made-up-netplay-pass-3",
+        "made-up-stream-key-4",
+        "made-up-cloud-secret-5",
+        "made-up-user-6",
+    ];
+    let mut c = case();
+    let real = format!(
+        "{REAL}cheevos_password = \"{}\"\ncheevos_token = \"{}\"\nnetplay_password = \"{}\"\n\
+twitch_stream_key = \"{}\"\ncloud_sync_secret_access_key = \"{}\"\ncheevos_username = \"{}\"\n",
+        secrets[0], secrets[1], secrets[2], secrets[3], secrets[4], secrets[5]
+    );
+    fs::write(&c.w.real, &real).unwrap();
+    c.w.real_sha256 = sha256(real.as_bytes());
+    played(&c, &[("video_fullscreen", "true")]);
+    let r = write_back(&c.w);
+    let Writeback::Saved { backup, .. } = &r else {
+        panic!("{r:?}");
+    };
+    // The backup names the left-out lines and holds none of their values.
+    let kept = fs::read_to_string(backup).unwrap();
+    assert!(kept.contains("# cheevos_password: left out of this backup"));
+    assert!(kept.contains("audio_volume = \"0.000000\""));
+    // The player's own file still has their sign-in.
+    let live = fs::read_to_string(&c.w.real).unwrap();
+    for secret in secrets {
+        assert!(live.contains(secret), "the live file keeps its values");
+    }
+    // No file EmuWiz wrote outside the player's own settings file holds one.
+    let mut files = Vec::new();
+    every_file(c._d.path(), &mut files);
+    for (path, bytes) in files {
+        if path == c.w.real || path == c.w.copy || path == c.w.launch_root.join("at-launch.cfg") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for secret in secrets {
+            assert!(!text.contains(secret), "{} holds a value", path.display());
+        }
+    }
+}
+
+#[test]
+fn a_write_protected_settings_file_is_never_replaced() {
+    let c = case();
+    fs::set_permissions(&c.w.real, fs::Permissions::from_mode(0o444)).unwrap();
+    let before = fs::read(&c.w.real).unwrap();
+    played(&c, &[("video_fullscreen", "true")]);
+    let r = write_back(&c.w);
+    let Writeback::NotSaved(why) = &r else {
+        panic!("{r:?}");
+    };
+    assert!(why.contains("write-protected"));
+    assert_eq!(fs::read(&c.w.real).unwrap(), before);
+    assert!(!c.w.backup_dir.exists() || fs::read_dir(&c.w.backup_dir).unwrap().count() == 0);
+    // Once the person allows it again, the same change is saved.
+    fs::set_permissions(&c.w.real, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(write_back(&c.w), Writeback::Saved { .. }));
+}
+
+#[test]
+fn with_no_folder_named_the_default_xdg_folder_is_looked_at_too() {
+    let c = case();
+    let home = Path::new("/home/someone");
+    let paths = override_paths_for(
+        &c.w.real,
+        &c.w.launched,
+        "Core",
+        Path::new("/games/F/G.zip"),
+        Some(home),
+    )
+    .unwrap();
+    let xdg = home.join(".config/retroarch/config/Core/Core.cfg");
+    assert!(paths.contains(&xdg), "{paths:?}");
+    assert!(paths.contains(&c.w.real.parent().unwrap().join("config/Core/Core.cfg")));
+    // A folder the person named is the only one.
+    let named = format!("{}rgui_config_directory = \"/x/cfg\"\n", c.w.launched);
+    let paths =
+        override_paths_for(&c.w.real, &named, "Core", Path::new("/g/G.zip"), Some(home)).unwrap();
+    assert!(paths.iter().all(|p| !p.starts_with(home.join(".config"))));
+}
