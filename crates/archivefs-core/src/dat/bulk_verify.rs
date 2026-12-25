@@ -194,7 +194,7 @@ pub fn verify_games(
         }
         found
     };
-    let unused_lists = unused_lists_for(database_path, &configured, games);
+    let unused_lists = unused_lists_for(database_path, &configured, games, &resolve);
     for id in games {
         let rows = after.get(id).map(Vec::as_slice).unwrap_or(&[]);
         let verdict = if !known.contains(id) {
@@ -274,6 +274,7 @@ fn unused_lists_for(
     database_path: &Path,
     configured: &HashMap<String, ConfiguredCatalogue>,
     games: &BTreeSet<i64>,
+    resolve: &dyn Fn(&str) -> Result<super::catalogue_selection::ResolvedCatalogue, String>,
 ) -> UnusedLists {
     use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
     let mut found: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -283,7 +284,14 @@ fn unused_lists_for(
     let Ok(archives) = db.load_archives() else {
         return UnusedLists(found);
     };
-    // system -> [(list name, titles)]
+    let wanted: Vec<_> = archives.iter().filter(|a| games.contains(&a.id)).collect();
+    let systems: std::collections::HashSet<&'static str> = wanted
+        .iter()
+        .filter_map(|a| a.platform.as_deref())
+        .filter_map(crate::canonical_platform_for_alias)
+        .collect();
+    // system -> [(list name, titles)]. Only the lists of the systems asked
+    // about are read, and only now: nothing about them is saved elsewhere.
     let mut by_system: HashMap<&'static str, Vec<(String, std::collections::HashSet<String>)>> =
         HashMap::new();
     for list in configured.values().filter(|list| list.needs_system) {
@@ -292,16 +300,24 @@ fn unused_lists_for(
         else {
             continue;
         };
-        let Ok(names) = db.expected_dat_entry_names(&list.source_id) else {
+        if !systems.contains(platform) {
+            continue;
+        }
+        let Ok(resolved) = resolve(&list.source_id) else {
             continue;
         };
-        let titles = names.iter().map(|name| release_title_key(name)).collect();
+        let titles = resolved
+            .parsed
+            .games
+            .iter()
+            .map(|game| release_title_key(&game.name))
+            .collect();
         by_system
             .entry(platform)
             .or_default()
             .push((list.display_name.clone(), titles));
     }
-    for archive in archives.iter().filter(|a| games.contains(&a.id)) {
+    for archive in wanted {
         let Some(platform) = archive
             .platform
             .as_deref()
