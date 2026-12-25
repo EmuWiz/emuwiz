@@ -816,6 +816,12 @@ fn a_reconcile_sets_certain_systems_says_so_and_undo_is_remembered() {
         notice.contains("set the system for 1 catalogue"),
         "{notice}"
     );
+    // It names the real way back (Clear on the row, which also stops it being
+    // filed again), not the list's own update Undo.
+    assert!(
+        notice.contains("press Clear beside its system in the list of catalogues, then Save"),
+        "{notice}"
+    );
 
     state.apply(DatSourcesPageAction::UndoRecognisedSystems);
     assert!(!state.is_dirty());
