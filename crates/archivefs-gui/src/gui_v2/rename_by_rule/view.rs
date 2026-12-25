@@ -1439,12 +1439,7 @@ const RENAMED_OUTSIDE_LINE: &str =
     "Not renamed: this game's file was renamed outside EmuWiz; its old entry is kept";
 const RENAMED_OUTSIDE_FULL: &str = "The library still holds the game's old entry, with anything saved for it, so no other game can take its place. Scan the game folder again: when it is certain the file is the same game, EmuWiz connects it to the old entry. Nothing was changed.";
 
-pub(super) fn offer(
-    ui: &mut egui::Ui,
-    row: &RuleRow,
-    candidate: &CandidateName,
-    asks: &mut RowAsks,
-) {
+fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut RowAsks) {
     if candidate.status == CandidateStatus::RecheckRequired {
         if ui
             .add(
