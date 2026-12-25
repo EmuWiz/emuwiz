@@ -685,13 +685,8 @@ pub fn spawn_ppsspp(
 ) -> Result<LaunchedPpssppProcess, PpssppLaunchSpawnError> {
     let facts = command_facts(&command);
     let prepared = command.command_spec();
-    // A copy installed beside with its own settings starts in its own folder
-    // only; if that cannot be made safe it is not started at all.
-    let environment =
-        crate::managed_emulator_install::beside::separate_start_environment(&prepared.executable)
-            .map_err(|why| PpssppLaunchSpawnError::Spawn(std::io::Error::other(why)))?;
-    let watched = process_spawn::spawn_watched_process_with_environment(&prepared, &environment)
-        .map_err(PpssppLaunchSpawnError::Spawn)?;
+    let watched =
+        process_spawn::spawn_watched_process(&prepared).map_err(PpssppLaunchSpawnError::Spawn)?;
     Ok(LaunchedPpssppProcess {
         pid: watched.pid,
         command_facts: facts,

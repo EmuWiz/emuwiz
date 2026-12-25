@@ -814,6 +814,24 @@ fn separate_copy_chosen_among(ids: &[&str], emulator: Option<&str>, path: &Path)
     })
 }
 
+/// The folders (home, config, data) the settings of the program Play uses for
+/// `emulator_id` are judged in, when that program is a copy installed beside
+/// with its OWN settings and saves: its profile folder, never the ordinary
+/// one. `None` for every other case. Does not create or check the folder; a
+/// start does that.
+#[must_use]
+pub fn separate_profile_roots(emulator_id: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let root = crate::app_dirs::data_dir().ok()?;
+    let chosen = crate::emulator_install_choice::chosen_program(emulator_id)?;
+    let journal = registered_beside(&root).into_iter().find(|j| {
+        j.profile == BesideProfile::Separate
+            && j.emulator_id.eq_ignore_ascii_case(emulator_id)
+            && crate::emulator_install_choice::same_program(&chosen, &beside_program(&root, j))
+    })?;
+    let dir = profile_dir(&root, &journal.emulator_id, &journal.install_id);
+    Some((dir.clone(), dir.join(".config"), dir.join(".local/share")))
+}
+
 /// Run at start only (never while an install is running in this process: it
 /// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {

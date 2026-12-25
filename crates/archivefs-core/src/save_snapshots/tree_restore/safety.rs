@@ -853,8 +853,10 @@ pub fn undo_directory_restore_marking(
     let j = journal_gate(path, provider)?;
     // R4: undoing an earlier restore into the ordinary folder is a write too.
     // (Recovery of a restore already begun is not gated: it must finish.)
-    if crate::managed_emulator_install::beside::separate_copy_chosen_for(None, &j.destination_root)
-    {
+    if crate::managed_emulator_install::beside::separate_copy_chosen_for(
+        j.safety.as_ref().map(|r| r.binding.emulator.as_str()),
+        &j.destination_root,
+    ) {
         return Err(refused(TreeRestoreRefusal::SeparateVersionChosen));
     }
     let gate = |phase| {

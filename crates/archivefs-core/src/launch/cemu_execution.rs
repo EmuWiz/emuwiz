@@ -489,13 +489,8 @@ pub fn spawn_cemu(command: CemuCommand) -> Result<LaunchedCemuProcess, CemuLaunc
         arguments: command.arguments,
         working_directory: command.working_directory,
     };
-    // A copy installed beside with its own settings starts in its own folder
-    // only; if that cannot be made safe it is not started at all.
-    let environment =
-        crate::managed_emulator_install::beside::separate_start_environment(&prepared.executable)
-            .map_err(|why| CemuLaunchSpawnError::Spawn(std::io::Error::other(why)))?;
-    let watched = process_spawn::spawn_watched_process_with_environment(&prepared, &environment)
-        .map_err(CemuLaunchSpawnError::Spawn)?;
+    let watched =
+        process_spawn::spawn_watched_process(&prepared).map_err(CemuLaunchSpawnError::Spawn)?;
     Ok(LaunchedCemuProcess {
         pid: watched.pid,
         command_facts: facts,
