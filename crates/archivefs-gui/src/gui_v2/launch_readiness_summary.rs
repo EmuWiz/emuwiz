@@ -20,7 +20,8 @@ pub(crate) mod source_availability;
 pub(crate) mod text_damage;
 mod vita3k_package;
 pub(crate) use diagnosis::{
-    Attempt, AttemptTracker, CHEAT_FILE_CHANGED, Cause, Finding, LaunchFailure, quick_close_headline,
+    Attempt, AttemptTracker, CHEAT_FILE_CHANGED, Cause, Finding, LaunchFailure,
+    quick_close_headline,
 };
 pub(crate) use flatpak_graphics::{host_flatpak_graphics, note_flatpak_graphics};
 pub(crate) use known_unplayable::note_known_unplayable;
