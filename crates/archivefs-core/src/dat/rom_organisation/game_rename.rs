@@ -3311,17 +3311,21 @@ fn undo_group(
         return Err(partly_undone_message(journal_dir, &group.id, &failures));
     }
     let applied = steps.len();
-    Ok(format!(
-        "Undone: the {applied} applied step{} of this bulk rename {} back as {} {}.",
-        if applied == 1 { "" } else { "s" },
-        if applied == 1 { "is" } else { "are" },
-        if applied == 1 { "it was" } else { "they were" },
-        if group.of > applied {
-            "(the rename was stopped before the other steps)"
-        } else {
-            ""
-        }
-    ))
+    // MORPHEUS 2026-12-25: "part", never "step"; no empty suffix.
+    Ok(if applied >= group.of {
+        format!("Undone: all {applied} parts of this rename are back as they were.")
+    } else {
+        format!(
+            "Undone: the {} of this rename that ran {} back as {}; the rename had stopped before the rest.",
+            if applied == 1 {
+                "part".to_string()
+            } else {
+                format!("{applied} parts")
+            },
+            if applied == 1 { "is" } else { "are" },
+            if applied == 1 { "it was" } else { "they were" },
+        )
+    })
 }
 
 /// A journalled step that never renamed anything: there is nothing to undo.

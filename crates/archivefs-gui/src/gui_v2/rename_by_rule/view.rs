@@ -10,8 +10,8 @@ use eframe::egui;
 
 use super::permissions;
 use super::{
-    APPLY_CHUNK, CardActions, CoverPainter, LIST_MIN_HEIGHT, RowFilter, RuleKind, RuleState,
-    from_catalogue, keeps_name, list_height, needs_review, preview_details, unchanged,
+    CardActions, CoverPainter, LIST_MIN_HEIGHT, RowFilter, RuleKind, RuleState, from_catalogue,
+    keeps_name, list_height, needs_review, preview_details, unchanged,
 };
 use crate::ui::neon;
 use crate::ui::page_kit::{self, Chip};
@@ -270,8 +270,13 @@ fn progress_and_result(
         // Apply or Undo paused for the writer gate: say so, and allow Cancel.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(500));
-        if let Some(waiting) = state.apply_gate_waiting() {
+        if let Some((waiting, which)) = state.apply_gate_waiting() {
             ui.label(egui::RichText::new(waiting).size(page_kit::BODY).strong());
+            egui::CollapsingHeader::new("Advanced")
+                .id_salt("rename-paused-which")
+                .show(ui, |ui| {
+                    ui.label(format!("Which program: {which}"));
+                });
             if !state.apply_gate_cancelled()
                 && page_kit::secondary_button(ui, "Cancel: stop waiting").clicked()
             {
@@ -283,17 +288,18 @@ fn progress_and_result(
         ui.label(
             egui::RichText::new(match state.apply_step() {
                 Some((step, steps)) if steps > 1 && step > 0 => {
-                    format!("Applied {done} of {total}; working on batch {step} of {steps}")
+                    format!("{done} of {total} games renamed so far (part {step} of {steps})")
                 }
-                _ => format!("Applied {done} of {total}; working"),
+                _ => format!("{done} of {total} games renamed so far"),
             })
             .size(page_kit::BODY),
         );
         if state.apply_cancel_requested() {
-            ui.label(format!(
-                "Stopping after this group of up to {APPLY_CHUNK} games."
-            ));
-        } else if page_kit::secondary_button(ui, "Cancel before the next batch").clicked() {
+            ui.label("Stopping after this part.");
+        } else if page_kit::secondary_button(ui, "Stop after this part")
+            .on_hover_text("Games already renamed keep their new names until you Undo.")
+            .clicked()
+        {
             state.cancel_apply();
         }
     }

@@ -1048,6 +1048,7 @@ pub(super) fn checkpoint_journal(
     dir: &Path,
     tx: &mut RenameTransaction,
 ) -> Result<(), ArchiveFsError> {
+    super::gate_pause::told_record(tx);
     #[cfg(target_os = "linux")]
     if let Some(result) = super::compact_recovery::enrolled_checkpoint(dir, tx) {
         return result.map_err(|e| ArchiveFsError::io(dir, e));

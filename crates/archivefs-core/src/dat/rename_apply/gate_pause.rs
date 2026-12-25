@@ -42,9 +42,24 @@ pub struct GatePause {
     pub on_wait: Option<WaitTold>,
 }
 
-/// What a page says while a change waits for the writer gate.
+/// What a page says while a change waits for the writer gate (MORPHEUS
+/// 2026-12-25). Which program it is, by path and process number, is for
+/// Advanced only: [`paused_detail`].
 pub fn paused_sentence(refusal: &str) -> String {
-    let who = refusal
+    let which = if super::writer_gate::is_older_writer_refusal(refusal) {
+        "an older version of EmuWiz"
+    } else {
+        "an EmuWiz that cannot be checked"
+    };
+    format!(
+        "Paused: another EmuWiz that is already running ({which}). It carries on by itself when that one is closed; after two minutes it stops part-way. Cancel stops it now."
+    )
+}
+
+/// The program that keeps the gate closed, as the gate names it (path and
+/// process number): shown under Advanced.
+pub fn paused_detail(refusal: &str) -> String {
+    refusal
         .split_once(": ")
         .map(|(_, rest)| {
             rest.split(". It does not")
@@ -52,10 +67,36 @@ pub fn paused_sentence(refusal: &str) -> String {
                 .unwrap_or(rest)
                 .to_string()
         })
-        .unwrap_or_else(|| refusal.to_string());
-    format!(
-        "Paused: another EmuWiz that is already running ({who}) keeps this from being recorded safely. It goes on by itself when that EmuWiz is closed; after two minutes it stops part-way and says which games have their new names. Cancel stops waiting now."
-    )
+        .unwrap_or_else(|| refusal.to_string())
+}
+
+/// Told the record of a change each time it is written, on the thread doing
+/// the change, so a page can count what is already true on disk.
+pub type RecordTold = Arc<dyn Fn(&super::model::RenameTransaction) + Send + Sync>;
+
+thread_local! {
+    static WATCH: RefCell<Option<RecordTold>> = const { RefCell::new(None) };
+}
+
+/// Runs `work` with `watch` told of every record checkpoint it writes.
+pub fn watching_records<T>(watch: RecordTold, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<RecordTold>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            WATCH.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(WATCH.with(|slot| slot.borrow_mut().replace(watch)));
+    work()
+}
+
+/// Called by the checkpoint seam with the record about to be written.
+pub(super) fn told_record(transaction: &super::model::RenameTransaction) {
+    let watch = WATCH.with(|slot| slot.borrow().clone());
+    if let Some(watch) = watch {
+        watch(transaction);
+    }
 }
 
 impl Default for GatePause {

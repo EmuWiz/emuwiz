@@ -215,6 +215,12 @@ pub(super) fn apply_steps(
     // A step left part-way ends the run: nothing more is
     // started on top of names that are neither old nor new.
     let mut stopped_part_way = false;
+    // Games renamed by the parts that finished; the part under way adds its
+    // own as each record checkpoint is written.
+    let mut renamed_before = 0usize;
+    control
+        .renamed_now
+        .store(0, std::sync::atomic::Ordering::Relaxed);
     for (step, batch) in previews.chunks(chunk).enumerate() {
         control
             .step
@@ -257,15 +263,40 @@ pub(super) fn apply_steps(
                     games: previews.len(),
                 },
             );
-        let detailed = apply_by_rule_detailed(
-            batch,
-            &approval,
-            db,
-            journal,
-            &std::sync::atomic::AtomicBool::new(false),
-            saves,
-            group.as_ref(),
-        );
+        let sources: std::collections::HashSet<std::path::PathBuf> =
+            batch.iter().map(|preview| preview.source.clone()).collect();
+        let live = control.renamed_now.clone();
+        let before = renamed_before;
+        let watch: archivefs_core::dat::rename_apply::gate_pause::RecordTold =
+            std::sync::Arc::new(move |record| {
+                let now = record
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.state == archivefs_core::dat::rename_apply::EntryState::Applied
+                            && sources.contains(&entry.source_path)
+                    })
+                    .count();
+                live.store(before + now, std::sync::atomic::Ordering::Relaxed);
+            });
+        let detailed =
+            archivefs_core::dat::rename_apply::gate_pause::watching_records(watch, || {
+                apply_by_rule_detailed(
+                    batch,
+                    &approval,
+                    db,
+                    journal,
+                    &std::sync::atomic::AtomicBool::new(false),
+                    saves,
+                    group.as_ref(),
+                )
+            });
+        if detailed.is_ok() {
+            renamed_before += batch.len();
+            control
+                .renamed_now
+                .store(renamed_before, std::sync::atomic::Ordering::Relaxed);
+        }
         applied += batch.len();
         control
             .done
@@ -983,11 +1014,13 @@ impl RuleState {
     }
 
     /// While a running Apply is paused because another EmuWiz program closed
-    /// the writer gate: what the page says.
-    pub fn apply_gate_waiting(&self) -> Option<String> {
+    /// the writer gate: what the page says, and (for Advanced) which program
+    /// it is by path and process number.
+    pub fn apply_gate_waiting(&self) -> Option<(String, String)> {
+        use archivefs_core::dat::rename_apply::gate_pause::{paused_detail, paused_sentence};
         let gate = self.apply_gate.as_ref()?;
         let refusal = gate.waiting.lock().ok()?.clone()?;
-        Some(archivefs_core::dat::rename_apply::gate_pause::paused_sentence(&refusal))
+        Some((paused_sentence(&refusal), paused_detail(&refusal)))
     }
 
     pub fn apply_cancel_requested(&self) -> bool {
@@ -1006,11 +1039,15 @@ impl RuleState {
         })
     }
 
-    /// (games applied, games in all) while an Apply runs.
+    /// (games that already have their new names, games in all) while an
+    /// Apply runs: counted inside the part under way too, never only whole
+    /// parts (MORPHEUS/ORACLE 2026-12-25).
     pub fn apply_progress(&self) -> Option<(usize, usize)> {
         self.apply_control.as_ref().map(|control| {
             (
-                control.done.load(std::sync::atomic::Ordering::Relaxed),
+                control
+                    .renamed_now
+                    .load(std::sync::atomic::Ordering::Relaxed),
                 self.apply_total,
             )
         })

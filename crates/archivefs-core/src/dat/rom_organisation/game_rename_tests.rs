@@ -2659,7 +2659,10 @@ fn one_history_undo_restores_every_step_of_a_bulk_rename_after_a_restart() {
     let message =
         super::game_rename::undo_rename_group(&lib.journal(), &first.transaction_id, &no_cancel())
             .unwrap();
-    assert!(message.contains("3 applied steps"), "{message}");
+    assert!(
+        message.contains("Undone: all 3 parts of this rename are back as they were."),
+        "{message}"
+    );
     assert_eq!(snapshot(&lib.root.join("nes")), before);
 }
 
@@ -2714,7 +2717,7 @@ fn a_group_undo_retry_skips_what_was_already_undone() {
     std::fs::remove_file(&blocker).unwrap();
     let message =
         super::game_rename::undo_rename_group(&lib.journal(), &last, &no_cancel()).unwrap();
-    assert!(message.contains("applied steps"), "{message}");
+    assert!(message.contains("parts of this rename"), "{message}");
     assert_eq!(snapshot(&dir), before);
 }
 

@@ -350,6 +350,9 @@ pub struct PreviewControl {
     /// first batch finishes.
     pub step: std::sync::atomic::AtomicUsize,
     pub steps: std::sync::atomic::AtomicUsize,
+    /// While an Apply runs: games that already have their new names, the
+    /// part under way included (told at each record checkpoint).
+    pub renamed_now: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub cancel: std::sync::atomic::AtomicBool,
     /// Archive mounts whose games are never offered a file rename. Their
     /// rows still get a proposed name, without any file being read.
