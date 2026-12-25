@@ -499,9 +499,9 @@ mod launch {
     }
 
     #[test]
-    fn an_unavailable_preferred_target_falls_back_deterministically_with_a_note() {
+    fn an_unavailable_preferred_target_holds_launch_the_same_way_every_time() {
         let machine = Machine::new();
-        let (exe, root) = machine.default_install("DuckStation", true, true);
+        let (exe, _root) = machine.default_install("DuckStation", true, true);
         let gone = machine.home.join("Applications/Gone");
         machine.remember(&EmulatorSelectionMode::Preferred(identity(
             &gone.join("DuckStation.AppImage"),
@@ -509,15 +509,12 @@ mod launch {
         )));
         let first = selection(&machine, &[&exe]);
         let second = selection(&machine, &[&exe]);
-        assert_eq!(authorised(&first), (exe.as_path(), root.as_path()));
         assert_eq!(first.authority, second.authority);
-        match &first.authority {
-            DuckStationLaunchAuthority::Authorised { mode, notes, .. } => {
-                assert_eq!(*mode, "PREFERRED");
-                assert!(notes.iter().any(|n| n.contains("preferred")), "{notes:?}");
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(refused(&first), CHOSEN_GONE);
+        assert!(
+            first.discovery.profiles.is_empty(),
+            "the other installed copy is not offered: {first:#?}"
+        );
     }
 
     #[test]
