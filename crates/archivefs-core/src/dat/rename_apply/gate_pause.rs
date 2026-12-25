@@ -24,6 +24,9 @@ pub const DEFAULT_BOUND: Duration = Duration::from_secs(120);
 /// How often a paused step looks again.
 pub const DEFAULT_POLL: Duration = Duration::from_secs(2);
 
+/// Told `Some(refusal)` when a wait starts and `None` when it ends.
+pub type WaitTold = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
 /// What a waiting caller shares with its window.
 #[derive(Clone)]
 pub struct GatePause {
@@ -34,6 +37,25 @@ pub struct GatePause {
     pub waiting: Arc<Mutex<Option<String>>>,
     pub bound: Duration,
     pub poll: Duration,
+    /// Told when the wait starts (with the gate's refusal) and when it ends
+    /// (`None`): a job line can say it is paused, and for what.
+    pub on_wait: Option<WaitTold>,
+}
+
+/// What a page says while a change waits for the writer gate.
+pub fn paused_sentence(refusal: &str) -> String {
+    let who = refusal
+        .split_once(": ")
+        .map(|(_, rest)| {
+            rest.split(". It does not")
+                .next()
+                .unwrap_or(rest)
+                .to_string()
+        })
+        .unwrap_or_else(|| refusal.to_string());
+    format!(
+        "Paused: another EmuWiz that is already running ({who}) keeps this from being recorded safely. It goes on by itself when that EmuWiz is closed; after two minutes it stops part-way and says which games have their new names. Cancel stops waiting now."
+    )
 }
 
 impl Default for GatePause {
@@ -43,6 +65,7 @@ impl Default for GatePause {
             waiting: Arc::new(Mutex::new(None)),
             bound: DEFAULT_BOUND,
             poll: DEFAULT_POLL,
+            on_wait: None,
         }
     }
 }
@@ -54,15 +77,26 @@ thread_local! {
 /// Runs `work` with `pause` in force for the journal checkpoints made on
 /// this thread; the previous setting comes back afterwards.
 pub fn during<T>(pause: GatePause, work: impl FnOnce() -> T) -> T {
-    struct Restore(Option<GatePause>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
+    let _restore = install(pause);
+    work()
+}
+
+/// Puts `pause` in force on this thread until the returned guard is dropped
+/// (then the previous setting comes back).
+#[must_use = "the pause ends when the guard is dropped"]
+pub fn install(pause: GatePause) -> Installed {
+    Installed(Some(CURRENT.with(|cell| cell.borrow_mut().replace(pause))))
+}
+
+/// See [`install`].
+pub struct Installed(Option<Option<GatePause>>);
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
             CURRENT.with(|cell| *cell.borrow_mut() = previous);
         }
     }
-    let _restore = Restore(CURRENT.with(|cell| cell.borrow_mut().replace(pause)));
-    work()
 }
 
 /// Calls `attempt` (one journal checkpoint); while it is refused by the
@@ -88,15 +122,19 @@ pub(crate) fn retry_while_gate_closed<T>(
     };
     let deadline = Instant::now() + pause.bound;
     let mut last = first;
-    struct Clear(Arc<Mutex<Option<String>>>);
+    struct Clear(GatePause);
     impl Drop for Clear {
         fn drop(&mut self) {
-            if let Ok(mut waiting) = self.0.lock() {
+            if let Ok(mut waiting) = self.0.waiting.lock() {
                 *waiting = None;
+            }
+            if let Some(told) = &self.0.on_wait {
+                told(None);
             }
         }
     }
-    let _clear = Clear(pause.waiting.clone());
+    let _clear = Clear(pause.clone());
+    let mut told = false;
     loop {
         let refusal = match &last {
             Err(error) if super::writer_gate::is_older_writer_refusal(&error.to_string()) => {
@@ -104,6 +142,10 @@ pub(crate) fn retry_while_gate_closed<T>(
             }
             _ => return last,
         };
+        if !told && let Some(tell) = &pause.on_wait {
+            tell(Some(&refusal));
+            told = true;
+        }
         if let Ok(mut waiting) = pause.waiting.lock() {
             *waiting = Some(refusal);
         }

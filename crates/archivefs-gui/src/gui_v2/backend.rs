@@ -2058,7 +2058,11 @@ pub(super) fn execute(
             mut state,
             generation,
         } => {
-            state.confirm_apply();
+            // Its journal writes pause for a closed writer gate as Rename
+            // Games' do (no Cancel here: bounded at two minutes).
+            archivefs_core::dat::rename_apply::gate_pause::during(Default::default(), || {
+                state.confirm_apply()
+            });
             Ok(Payload::PlayingLibraryApply { state, generation })
         }
         Command::PlayingLibrarySpecial {
@@ -2067,6 +2071,11 @@ pub(super) fn execute(
             kind,
             cancel,
         } => {
+            let pause = archivefs_core::dat::rename_apply::gate_pause::GatePause {
+                cancel: cancel.clone(),
+                ..Default::default()
+            };
+            let _paused = archivefs_core::dat::rename_apply::gate_pause::install(pause);
             match kind {
                 super::PlayingLibraryJobKind::PrepareUndoPreview => state
                     .prepare_undo_preview(crate::playing_library_page::game_file_reader(), &cancel),
@@ -2111,15 +2120,33 @@ pub(super) fn execute(
                 super::CanonicalOrganisationJobKind::Apply => {
                     reporter.phase("Applying the approved changes", "changes", None);
                     reporter.flush();
-                    state.apply_cancellable(&cancel);
+                    let pause = archivefs_core::dat::rename_apply::gate_pause::GatePause {
+                        cancel: cancel.clone(),
+                        ..Default::default()
+                    };
+                    archivefs_core::dat::rename_apply::gate_pause::during(pause, || {
+                        state.apply_cancellable(&cancel)
+                    });
                 }
                 super::CanonicalOrganisationJobKind::Rollback => {
                     reporter.phase("Undoing the organisation", "changes", None);
                     reporter.flush();
                     // A writer gate closed by another EmuWiz program during
-                    // the Undo pauses its journal writes, as in Rename Games.
+                    // the Undo pauses its journal writes, as in Rename Games;
+                    // the job line says so.
+                    let told = answers.clone();
                     let pause = archivefs_core::dat::rename_apply::gate_pause::GatePause {
                         cancel: cancel.clone(),
+                        on_wait: Some(std::sync::Arc::new(move |refusal: Option<&str>| {
+                            let mut progress = archivefs_core::job_progress::JobProgress::new(
+                                "Undoing the organisation",
+                                "changes",
+                            );
+                            progress.message = refusal.map(
+                                archivefs_core::dat::rename_apply::gate_pause::paused_sentence,
+                            );
+                            let _ = told.send(Event::Progress { id, progress });
+                        })),
                         ..Default::default()
                     };
                     archivefs_core::dat::rename_apply::gate_pause::during(pause, || {

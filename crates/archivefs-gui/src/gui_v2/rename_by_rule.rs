@@ -23,7 +23,7 @@ use crate::ui::page_kit;
 pub const APPLY_CHUNK: usize = 250;
 
 /// The result of a game whose batch the person stopped before it began.
-const NOT_STARTED: &str = "Stopped before this batch; left as it was.";
+const NOT_STARTED: &str = "Not started: the rename stopped before it; it keeps its old name.";
 /// A 7z or RAR found at Apply (by name or content): never renamed.
 const KEPT_NAME: &str = "Kept its file name.";
 /// The result of a kept game carries its reason after this marker, read once
@@ -33,7 +33,7 @@ const KEPT_MARK: &str = "\u{1f}kept:";
 /// account follows the marker, said once).
 const PART_RENAMED: &str = "\u{1f}part-renamed:";
 /// A game its step never reached before it stopped part-way: old name.
-const NOT_REACHED: &str = "Not reached before the step stopped; it keeps its old name.";
+const NOT_REACHED: &str = "Not reached: the rename stopped part-way; it keeps its old name.";
 
 /// The journalled transactions of `ids`, as they are now.
 fn journals_of(
@@ -159,10 +159,8 @@ fn apply_message(
     if !failed.is_empty() {
         let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
         text.push_str(&format!(
-            " {} could not be renamed and {} left as {} was: {}{}",
+            " {} could not be renamed: {}{}",
             plural(failed.len(), "game", "games"),
-            if failed.len() == 1 { "was" } else { "were" },
-            if failed.len() == 1 { "it" } else { "they" },
             shown.join(" "),
             if failed.len() > shown.len() {
                 format!(" (and {} more)", failed.len() - shown.len())
@@ -874,7 +872,6 @@ impl RuleState {
         let mut not_started_files = 0usize;
         let mut not_started_games = 0usize;
         let mut failed: Vec<String> = Vec::new();
-        let mut part_renamed = 0usize;
         let mut part_line: Option<String> = None;
         for (path, result) in &done {
             let counts = self.apply_counts.get(path).copied().unwrap_or_default();
@@ -895,7 +892,6 @@ impl RuleState {
                     not_started_files += counts.files().max(1);
                 }
                 Err(why) if why.starts_with(PART_RENAMED) => {
-                    part_renamed += 1;
                     part_line.get_or_insert_with(|| why[PART_RENAMED.len()..].to_string());
                 }
                 Err(why) => failed.push(format!("{}: {why}", path.display())),
@@ -910,10 +906,15 @@ impl RuleState {
         if let Some(line) = &part_line {
             // Never "nothing was changed" when something was: the stopped
             // step's own account, then the rest of the run (F2).
-            message = format!(
-                "{line} In all {} game(s) of the stopped step have new names; later steps were not started. {message}",
-                part_renamed
-            );
+            let rest = if not_started_games > 0 {
+                format!(
+                    " The rest ({}) were not started and keep their old names.",
+                    games(not_started_games)
+                )
+            } else {
+                String::new()
+            };
+            message = format!("{line}{rest}");
         }
         if !kept_paths.is_empty() {
             message = with_kept_line(
@@ -967,18 +968,7 @@ impl RuleState {
     pub fn apply_gate_waiting(&self) -> Option<String> {
         let gate = self.apply_gate.as_ref()?;
         let refusal = gate.waiting.lock().ok()?.clone()?;
-        let who = refusal
-            .split_once(": ")
-            .map(|(_, rest)| {
-                rest.split(". It does not")
-                    .next()
-                    .unwrap_or(rest)
-                    .to_string()
-            })
-            .unwrap_or(refusal);
-        Some(format!(
-            "Paused: another EmuWiz program is running ({who}). It goes on by itself when it is closed; after two minutes it stops safely. Cancel stops it now."
-        ))
+        Some(archivefs_core::dat::rename_apply::gate_pause::paused_sentence(&refusal))
     }
 
     pub fn apply_cancel_requested(&self) -> bool {
@@ -1467,29 +1457,40 @@ fn games(n: usize) -> String {
     format!("{n} {}", if n == 1 { "game" } else { "games" })
 }
 
-/// What the person decides from, built from the journal: how many games
-/// have new names, when it stopped, what the rest is, what Undo does, and
-/// what leaving it means (its games are not renamed again until it is
-/// undone: EmuWiz never changes a half-finished rename's games twice).
+/// What the person decides from, built from the journal: when it stopped,
+/// how many games have the new names and how many the old ones, what Undo
+/// does, and that these games are not renamed again until then (EmuWiz
+/// never changes a part-way rename's games twice). Time as History shows it.
 pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRename) -> String {
-    let when = archivefs_core::format_unix_timestamp_utc(rename.stopped_at_unix as i64);
-    let when = when.get(..16).unwrap_or(&when).replace('T', " ");
-    let rest = match rename.not_reached {
-        0 => String::new(),
-        n => format!(
-            " {} {} not reached and still {} the old name{}.",
-            games(n),
-            if n == 1 { "was" } else { "were" },
-            if n == 1 { "has" } else { "have" },
-            if n == 1 { "" } else { "s" }
-        ),
-    };
-    format!(
-        "It stopped on {when} UTC. {} {} the new name{}.{rest} Undo it: the old names come back and these games can be renamed again. Until then EmuWiz does not rename these games again.",
-        games(rename.renamed),
-        if rename.renamed == 1 { "has" } else { "have" },
-        if rename.renamed == 1 { "" } else { "s" },
-    )
+    let when = super::history_view::format_time(rename.stopped_at_unix);
+    let has = |n: usize| if n == 1 { "has" } else { "have" };
+    let name = |n: usize| if n == 1 { "name" } else { "names" };
+    let mut text = format!("It stopped part-way on {when}.");
+    if rename.renamed > 0 {
+        text.push_str(&format!(
+            " {} {} the new {}.",
+            games(rename.renamed),
+            has(rename.renamed),
+            name(rename.renamed)
+        ));
+    }
+    if rename.not_reached > 0 {
+        text.push_str(&format!(
+            " {} {} not reached and still {} the old {}.",
+            games(rename.not_reached),
+            if rename.not_reached == 1 {
+                "was"
+            } else {
+                "were"
+            },
+            has(rename.not_reached),
+            name(rename.not_reached)
+        ));
+    }
+    text.push_str(
+        " These games are not renamed again until you press Undo: the old names come back and they can be renamed again.",
+    );
+    text
 }
 
 /// Whether a row's name comes from a catalogue. A typed, rule or suggested

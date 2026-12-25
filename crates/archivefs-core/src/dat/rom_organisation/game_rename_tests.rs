@@ -7102,7 +7102,7 @@ fn a_gate_closed_past_the_bound_stops_truthfully_and_undo_settles_it() {
     assert!(
         stopped
             .message
-            .contains("another EmuWiz program was running"),
+            .contains("another EmuWiz that is already running"),
         "{}",
         stopped.message
     );
@@ -7220,4 +7220,149 @@ fn rename_again(lib: &mut Lib, games: &[PathBuf]) -> usize {
     )
     .expect("renamed again");
     games.iter().filter(|old| !old.exists()).count()
+}
+
+/// The owner's PSP record of 18 Dec 2026, in shape: the game was renamed
+/// and the rename stopped before its save state was (the save entry is
+/// still planned, the save untouched under its old name). Undo puts the game
+/// back beside its save; the save is never touched and is byte for byte
+/// where it was; the record ends finished; the game can be renamed again.
+#[test]
+fn an_interrupted_rename_whose_save_was_not_reached_undoes_to_game_and_save_together() {
+    use crate::dat::rename_apply::model::EntryState;
+    let lib = Lib::new("Fight.nes", Some("nes"));
+    let states = lib.temp.path().join("ra-states");
+    std::fs::create_dir_all(&states).unwrap();
+    let save = states.join("Fight.state");
+    std::fs::write(&save, b"save state progress").unwrap();
+    let preview =
+        preview_game_rename(&lib.db, &lib.game, "Fight (USA)", 1, &saves_in(&states)).unwrap();
+    assert_eq!(preview.saves.len(), 1, "{:?}", preview.notes);
+    let outcome = apply_game_rename(
+        &preview,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&states),
+    )
+    .unwrap();
+    let renamed_game = lib.root.join("nes").join("Fight (USA).nes");
+    let renamed_save = states.join("Fight (USA).state");
+    assert!(renamed_game.exists() && renamed_save.exists());
+
+    // The run ended after the game, before its save: the save is still
+    // under its old name and its entry is planned; the record is unfinished.
+    std::fs::rename(&renamed_save, &save).unwrap();
+    let mut left = outcome.transaction.clone();
+    left.state = TransactionState::Applying;
+    for entry in &mut left.entries {
+        if entry
+            .unknown
+            .contains_key(super::game_rename::SAVE_ENTRY_KEY)
+        {
+            entry.state = EntryState::Planned;
+            entry.applied_at_unix = None;
+        }
+    }
+    crate::dat::rename_apply::journal::write_journal(&lib.journal(), &left).unwrap();
+    assert!(
+        super::game_rename::unfinished_rename_paths(&left).is_some(),
+        "locked until Undo"
+    );
+
+    super::game_rename::undo_rename_group(&lib.journal(), &left.transaction_id, &no_cancel())
+        .unwrap();
+    assert!(
+        lib.game.exists() && !renamed_game.exists(),
+        "the game is back"
+    );
+    assert_eq!(lib.id_at(&lib.game), Some(lib.id), "the same record");
+    assert_eq!(std::fs::read(&save).unwrap(), b"save state progress");
+    assert!(!renamed_save.exists(), "the save was never touched");
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    for journal in &journals {
+        assert_eq!(super::game_rename::unfinished_rename_paths(journal), None);
+    }
+    // And it can be renamed again, with its save.
+    let again =
+        preview_game_rename(&lib.db, &lib.game, "Fight (USA)", 1, &saves_in(&states)).unwrap();
+    apply_game_rename(
+        &again,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&states),
+    )
+    .expect("renamed again");
+    assert!(renamed_game.exists() && renamed_save.exists());
+}
+
+/// The owner's ZX and Apple II records of 18 Dec 2026, in shape: a rename
+/// stopped before any game was renamed, and an Undo that was itself
+/// interrupted. Each locks its games (unfinished_rename_paths); the card's
+/// Undo settles it, puts every name back and frees the games.
+#[test]
+fn undo_frees_the_games_of_a_rename_stopped_before_any_game_and_of_an_interrupted_undo() {
+    use crate::dat::rename_apply::model::EntryState;
+    for interrupted_undo in [false, true] {
+        let lib = Lib::new("Quest.nes", Some("nes"));
+        let states = lib.temp.path().join("ra-states");
+        std::fs::create_dir_all(&states).unwrap();
+        let save = states.join("Quest.state");
+        std::fs::write(&save, b"quest progress").unwrap();
+        let preview =
+            preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &saves_in(&states)).unwrap();
+        let outcome = apply_game_rename(
+            &preview,
+            &lib.db,
+            &lib.journal(),
+            &no_cancel(),
+            &saves_in(&states),
+        )
+        .unwrap();
+        let renamed_game = lib.root.join("nes").join("Quest (USA).nes");
+        let renamed_save = states.join("Quest (USA).state");
+        let mut left = outcome.transaction.clone();
+        if interrupted_undo {
+            // The Undo put the save back, then stopped before the game.
+            std::fs::rename(&renamed_save, &save).unwrap();
+            left.state = TransactionState::RollingBack;
+            for entry in &mut left.entries {
+                if entry
+                    .unknown
+                    .contains_key(super::game_rename::SAVE_ENTRY_KEY)
+                {
+                    entry.state = EntryState::RolledBack;
+                    entry.rolled_back_at_unix = Some(1);
+                }
+            }
+        } else {
+            // Nothing was renamed before the run ended.
+            std::fs::rename(&renamed_game, &lib.game).unwrap();
+            std::fs::rename(&renamed_save, &save).unwrap();
+            left.state = TransactionState::Applying;
+            for entry in &mut left.entries {
+                entry.state = EntryState::Planned;
+                entry.applied_at_unix = None;
+            }
+        }
+        crate::dat::rename_apply::journal::write_journal(&lib.journal(), &left).unwrap();
+        assert!(
+            super::game_rename::unfinished_rename_paths(&left).is_some(),
+            "locked until settled ({interrupted_undo})"
+        );
+        super::game_rename::undo_rename_group(&lib.journal(), &left.transaction_id, &no_cancel())
+            .unwrap_or_else(|why| panic!("undo ({interrupted_undo}): {why}"));
+        assert!(lib.game.exists() && !renamed_game.exists());
+        assert_eq!(std::fs::read(&save).unwrap(), b"quest progress");
+        assert_eq!(lib.id_at(&lib.game), Some(lib.id));
+        let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+        for journal in &journals {
+            assert_eq!(
+                super::game_rename::unfinished_rename_paths(journal),
+                None,
+                "freed ({interrupted_undo})"
+            );
+        }
+    }
 }
