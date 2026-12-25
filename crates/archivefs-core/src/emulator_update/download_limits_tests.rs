@@ -36,8 +36,8 @@ fn serve(total: usize, sent: usize, pause: Duration) -> (String, std::thread::Jo
     (url, server)
 }
 
-fn read_all(url: &str) -> std::io::Result<Vec<u8>> {
-    let agent = crate::http_agent::config(|b| download_limits(b, ANSWER)).new_agent();
+fn read_all(url: &str, answer: Duration) -> std::io::Result<Vec<u8>> {
+    let agent = crate::http_agent::config(|b| download_limits(b, answer)).new_agent();
     let mut response = agent.get(url).call().map_err(std::io::Error::other)?;
     let mut bytes = Vec::new();
     response.body_mut().as_reader().read_to_end(&mut bytes)?;
@@ -46,11 +46,14 @@ fn read_all(url: &str) -> std::io::Result<Vec<u8>> {
 
 #[test]
 fn a_steady_download_may_take_longer_than_the_answer_limit() {
-    // Twenty bytes, 100 ms apart: about two seconds, over three limits long.
-    let (url, server) = serve(20, 20, Duration::from_millis(100));
+    // Six bytes, 1.5 s apart, under a 3 s limit. With an answer limit ureq
+    // allows only one second of silence once that limit has passed, so shorter
+    // pauses would not show the fault.
+    let answer = Duration::from_secs(3);
+    let (url, server) = serve(6, 6, Duration::from_millis(1500));
     let started = std::time::Instant::now();
-    assert_eq!(read_all(&url).unwrap().len(), 20);
-    assert!(started.elapsed() > ANSWER * 3);
+    assert_eq!(read_all(&url, answer).unwrap().len(), 6);
+    assert!(started.elapsed() > answer * 2);
     server.join().unwrap();
 }
 
@@ -58,7 +61,7 @@ fn a_steady_download_may_take_longer_than_the_answer_limit() {
 fn a_download_that_falls_silent_ends() {
     let (url, server) = serve(20, 3, Duration::from_millis(10));
     let started = std::time::Instant::now();
-    assert!(read_all(&url).is_err());
+    assert!(read_all(&url, ANSWER).is_err());
     assert!(started.elapsed() < Duration::from_secs(15));
     server.join().unwrap();
 }
@@ -77,7 +80,7 @@ fn a_server_that_takes_the_request_and_never_answers_ends() {
         while stream.read(&mut buffer).is_ok_and(|n| n > 0) {}
     });
     let started = std::time::Instant::now();
-    assert!(read_all(&url).is_err());
+    assert!(read_all(&url, ANSWER).is_err());
     assert!(started.elapsed() < Duration::from_secs(15));
     server.join().unwrap();
 }
