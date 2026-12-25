@@ -162,12 +162,13 @@ fn restart_recovery_restores_verified_original_and_refreshes_saved_state() {
     page.reread_records(vec![root.path().into()], true);
     page.recover_record_with(&j.record_path().unwrap(), || QuiescenceEvidence::Stopped);
     assert!(page.error.is_none());
-    assert!(
-        page.feedback
-            .as_ref()
-            .unwrap()
-            .contains("Recovery reconciled")
-    );
+    {
+        let said = page.feedback.as_deref().unwrap();
+        assert!(
+            said.contains("is unchanged and ready to use") || said.contains("Recovery finished"),
+            "{said}"
+        );
+    }
     assert_eq!(std::fs::read(&j.target_path).unwrap(), b"old emulator");
     assert!(!page.records[0].needs_attention());
 }

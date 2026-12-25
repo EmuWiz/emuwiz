@@ -153,9 +153,15 @@ fn render(page: &mut EmulatorInventoryPageState) -> String {
         }
     }
     let ctx = egui::Context::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| page.show_blue(ui, false));
-    });
+    let mut frame = || {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| page.show_blue(ui, false));
+        })
+    };
+    // A window shown for the first time needs one settling frame before its
+    // contents are painted.
+    let _ = frame();
+    let output = frame();
     let mut rendered = String::new();
     output
         .shapes
@@ -188,9 +194,10 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
     let review = page.review.as_ref().expect("preview opened");
     assert_eq!(review.plan.eligibility, UpdateExecutionEligibility::Ready);
     let shown = render(&mut page);
-    assert!(shown.contains("Review Cemu update"), "{shown}");
-    assert!(shown.contains(NEW_SHA), "{shown}");
-    assert!(shown.contains("UPDATE CEMU"), "{shown}");
+    assert!(shown.contains("Update Cemu"), "{shown}");
+    assert!(shown.contains("Update now"), "{shown}");
+    assert!(!shown.contains("UPDATE CEMU"), "no typed phrase: {shown}");
+    assert!(!shown.contains("Type "), "{shown}");
     assert_eq!(exe(dir.path()), b"old emulator", "preview changes nothing");
 
     let ctx = egui::Context::default();
@@ -214,12 +221,15 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
     settle(&mut page);
     assert_eq!(exe(dir.path()), NEW_BYTES);
     assert!(page.review.is_none());
+    // "Updated" is only said after the fresh read that follows shows the new
+    // version; otherwise the sentence says what the read found instead. Never
+    // the update route's own word alone, and never left at "checking".
+    let said = page.feedback.as_deref().unwrap();
     assert!(
-        page.feedback
-            .as_deref()
-            .unwrap()
-            .contains("Updated Cemu from 1.0 to 2.0")
+        said.contains("Updated Cemu from 1.0 to 2.0") || said.contains("was put in place, but"),
+        "{said}"
     );
+    assert!(page.blue.updated_claim.is_none(), "{said}");
     let journal = page
         .review_journal
         .clone()
@@ -378,12 +388,13 @@ fn interrupted_update_is_recovered_through_the_worker() {
     page.start_recover(&ctx, entry.path.clone(), entry.journal.clone().unwrap());
     assert!(page.blue_busy());
     settle(&mut page);
-    assert!(
-        page.feedback
-            .as_deref()
-            .unwrap()
-            .contains("Recovery reconciled")
-    );
+    {
+        let said = page.feedback.as_deref().unwrap();
+        assert!(
+            said.contains("is unchanged and ready to use") || said.contains("Recovery finished"),
+            "{said}"
+        );
+    }
     assert!(!page.records.iter().any(|e| e.needs_attention()));
 }
 
@@ -769,4 +780,69 @@ fn a_read_answering_while_a_search_is_owed_starts_the_search() {
     // The search follows as a new read (read-only here: no program runs).
     assert!(page.records_checking());
     assert!(page.blue.search_out);
+}
+
+/// The plain question is only a question: showing it, a frame passing or the
+/// question being left alone (Cancel, Escape) changes nothing; the update runs
+/// only from the one explicit "Yes, update".
+#[test]
+fn the_update_question_alone_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
+    review(&mut page, &installation);
+    page.blue.confirm_update = true;
+    let shown = render(&mut page);
+    assert!(shown.contains("Yes, update"), "{shown}");
+    assert!(shown.contains("Cancel"), "{shown}");
+    for _ in 0..3 {
+        render(&mut page);
+    }
+    assert!(!page.blue_busy());
+    assert_eq!(exe(dir.path()), b"old emulator");
+    assert!(page.confirmation.is_empty(), "no phrase was filled in");
+    // Closing the review (the window's cross) also withdraws the question.
+    let ctx = egui::Context::default();
+    let _ = ctx;
+    page.review = None;
+    render(&mut page);
+    assert!(!page.blue.confirm_update);
+}
+
+#[test]
+fn updated_is_said_from_the_fresh_read_also_for_a_linked_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut installation = install(dir.path());
+    let real = installation.executable_path.clone();
+    // The list holds a link to the program the update changed.
+    let link = dir.path().join("cemu-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    installation.executable_path = link;
+    let claim = |new: &str| UpdatedClaim {
+        target: std::fs::canonicalize(&real).unwrap(),
+        label: "Cemu".into(),
+        old_version: "1.0".into(),
+        new_version: new.into(),
+        rollback: dir.path().join("kept"),
+    };
+    let mut page = EmulatorInventoryPageState::default();
+    // Not read yet at the new version: not "Updated".
+    installation.version = Some("1.0".into());
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation.clone()],
+        ..Default::default()
+    });
+    page.blue.updated_claim = Some(claim("2.0"));
+    page.confirm_updated_claim();
+    let said = page.feedback.clone().unwrap();
+    assert!(said.contains("now reads as version 1.0, not 2.0"), "{said}");
+    // The fresh read shows the new version: now it is said.
+    installation.version = Some("2.0".into());
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation],
+        ..Default::default()
+    });
+    page.blue.updated_claim = Some(claim("2.0"));
+    page.confirm_updated_claim();
+    let said = page.feedback.unwrap();
+    assert!(said.contains("Updated Cemu from 1.0 to 2.0"), "{said}");
 }

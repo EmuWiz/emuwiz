@@ -102,7 +102,7 @@ impl UpdateBackend for LiveBackend {
         update_artifact(installation, update)
     }
     fn downloader(&self) -> Box<dyn UpdateDownloader + Send> {
-        Box::new(HttpsUpdateDownloader)
+        Box::new(HttpsUpdateDownloader::default())
     }
     fn apply_quiescence(&self, tracked: bool, executable: &Path) -> QuiescenceEvidence {
         QuiescenceEvidence::from_tracked_flag(tracked)
@@ -119,6 +119,7 @@ type Phase = Arc<Mutex<&'static str>>;
 struct PhaseDownloader {
     inner: Box<dyn UpdateDownloader + Send>,
     phase: Phase,
+    watch: archivefs_core::emulator_update::DownloadWatch,
 }
 
 impl UpdateDownloader for PhaseDownloader {
@@ -131,6 +132,7 @@ impl UpdateDownloader for PhaseDownloader {
             &self.phase,
             "Downloading the update from its published source…",
         );
+        self.inner.watch(self.watch.clone());
         let result = self.inner.download(url, destination);
         set_phase(
             &self.phase,
@@ -174,6 +176,15 @@ struct Job {
     root: PathBuf,
 }
 
+/// What an update's own return value says, held until a fresh read confirms it.
+pub(super) struct UpdatedClaim {
+    pub(super) target: PathBuf,
+    pub(super) label: String,
+    pub(super) old_version: String,
+    pub(super) new_version: String,
+    pub(super) rollback: PathBuf,
+}
+
 #[derive(Default)]
 pub(super) struct BlueUpdateState {
     job: Option<Job>,
@@ -202,11 +213,21 @@ pub(super) struct BlueUpdateState {
     pub(super) records_failed: bool,
     /// After an update finished: the Undo review to take from the next read.
     pub(super) undo_review_wanted: Option<PathBuf>,
+    /// An update the route reports as done: "Updated" is said only after the
+    /// next fresh read of that installation shows the new version.
+    pub(super) updated_claim: Option<UpdatedClaim>,
     /// Saved update records have been read once for this page.
     pub(super) records_loaded: bool,
     /// The review's file facts, read once per review (never per frame):
     /// (transaction, size words, why not).
     review_notes: Option<(String, String, Option<String>)>,
+    /// The second step of an update / Undo: the plain question is showing.
+    confirm_update: bool,
+    /// The last result sentence the player pressed OK on.
+    result_seen: Option<String>,
+    /// Progress of, and the stop switch for, the running download.
+    watch: archivefs_core::emulator_update::DownloadWatch,
+    confirm_undo: bool,
     /// Automatic-maintenance preferences, read once and rewritten on change.
     prefs: Option<MaintenancePrefs>,
     /// What each pending update would use, worked out on the worker.
@@ -484,6 +505,8 @@ impl EmulatorInventoryPageState {
         }
         let backend = self.backend();
         let tracked = self.blue.tracked.clone();
+        let watch = archivefs_core::emulator_update::DownloadWatch::default();
+        self.blue.watch = watch.clone();
         // The record lives beside the REAL file (a link's own folder is not
         // where Recover looks for it).
         let root = review.plan.target_path.parent().map_or_else(
@@ -506,6 +529,7 @@ impl EmulatorInventoryPageState {
                 let mut downloader = PhaseDownloader {
                     inner: backend.downloader(),
                     phase,
+                    watch,
                 };
                 JobDone::Applied(Box::new(execute_staged_update(
                     &review.plan,
@@ -623,6 +647,7 @@ impl EmulatorInventoryPageState {
         self.blue_maintenance(ui, busy, &mut intent);
         self.blue_availability(ui, busy, &mut intent);
         self.blue_review(ui, busy, &mut intent);
+        self.blue_result_window(ui);
         self.blue_undo(ui, busy, &mut intent);
         self.blue_recovery(ui, busy, &mut intent);
 
@@ -634,6 +659,7 @@ impl EmulatorInventoryPageState {
             }
             Some(Intent::CloseReview) => {
                 self.review = None;
+                self.blue.confirm_update = false;
                 self.confirmation.clear();
             }
             Some(Intent::ReadAgain) => {
@@ -715,7 +741,11 @@ impl EmulatorInventoryPageState {
                         }
                         ui.colored_label(
                             status_colour(result.status),
-                            update_status_label(result.status),
+                            if r_unknown(result) {
+                                "Differs from the newest release"
+                            } else {
+                                update_status_label(result.status)
+                            },
                         );
                     });
                     ui.label(format!(
@@ -748,7 +778,11 @@ impl EmulatorInventoryPageState {
                         match &row.auto_unavailable_reason {
                             None => {
                                 if ui
-                                    .add_enabled(!busy, egui::Button::new("Review update"))
+                                    .add_enabled(!busy, egui::Button::new(if r_unknown(result) {
+                                        "Replace with the newest release…"
+                                    } else {
+                                        "Review update"
+                                    }))
                                     .on_hover_text(
                                         "Shows exactly what will change. Nothing changes until you confirm.",
                                     )
@@ -770,37 +804,133 @@ impl EmulatorInventoryPageState {
         }
     }
 
+    /// The review opens as its own window in the middle of the screen, so it
+    /// is where the player is looking, whatever the page's scroll position.
     fn blue_review(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        let Some(review) = self.review.clone() else {
+            self.blue.confirm_update = false;
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let mut open = true;
+        let height = (ctx.screen_rect().height() - 120.0).clamp(240.0, 560.0);
+        crate::ui::components::centered_window(format!(
+            "Update {}",
+            review.installation.emulator.label()
+        ))
+        .id(egui::Id::new("blue_update_review_window"))
+        .resizable(false)
+        .open(&mut open)
+        .fixed_size(egui::vec2(560.0, height))
+        .show(&ctx, |ui| {
+            // The buttons stay in view at any window size; only the facts scroll.
+            egui::TopBottomPanel::bottom("blue_update_review_actions")
+                .show_separator_line(true)
+                .show_inside(ui, |ui| {
+                    ui.add_space(4.0);
+                    self.blue_review_actions(ui, busy, intent);
+                    ui.add_space(4.0);
+                });
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.blue_review_body(ui);
+                });
+            });
+        });
+        // The close box or Escape closes it, never while an update runs; with
+        // the question showing, Escape only withdraws the question.
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape && self.blue.confirm_update {
+            self.blue.confirm_update = false;
+        } else if (!open || escape) && !busy && intent.is_none() {
+            *intent = Some(Intent::CloseReview);
+        }
+        if self.blue.confirm_update && self.review.is_some() {
+            let name = review.installation.emulator.label();
+            egui::Window::new("Are you sure?")
+                .id(egui::Id::new("blue_update_confirm_window"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.label(format!(
+                        "Replace {name} {} with {}? The old program is kept and Undo puts it back.",
+                        review.plan.installed_version, review.plan.new_version
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Yes, update"))
+                            .clicked()
+                        {
+                            self.blue.confirm_update = false;
+                            // The underlying check in start_apply is kept.
+                            self.confirmation =
+                                update_confirmation_phrase(review.installation.emulator);
+                            *intent = Some(Intent::Apply);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.blue.confirm_update = false;
+                        }
+                    });
+                });
+        }
+    }
+
+    /// What an update or Undo ended with, where the player is looking: the
+    /// page's own lines sit far up a long page.
+    fn blue_result_window(&mut self, ui: &mut egui::Ui) {
+        if self.review.is_some() || self.blue.job.is_some() {
+            return;
+        }
+        let (words, good) = match (&self.error, &self.feedback) {
+            (Some(e), _) => (e.clone(), false),
+            (None, Some(f)) => (f.clone(), true),
+            _ => return,
+        };
+        if self.blue.result_seen.as_deref() == Some(words.as_str()) {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let mut dismissed = false;
+        crate::ui::components::centered_window(if good {
+            "Done"
+        } else {
+            "The update did not finish"
+        })
+        .id(egui::Id::new("blue_update_result_window"))
+        .resizable(false)
+        .fixed_size(egui::vec2(480.0, 0.0))
+        .show(&ctx, |ui| {
+            ui.label(&words);
+            if ui.button("OK").clicked() {
+                dismissed = true;
+            }
+        });
+        if dismissed || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.blue.result_seen = Some(words);
+        }
+    }
+
+    fn blue_review_body(&mut self, ui: &mut egui::Ui) {
         let Some(review) = self.review.clone() else {
             return;
         };
         let plan = &review.plan;
-        ui.separator();
-        ui.heading(format!(
-            "Review {} update",
-            review.installation.emulator.label()
-        ));
         ui.label("Nothing changes while you review.");
         for (label, value) in [
             ("Installed version", plan.installed_version.clone()),
             ("New version", plan.new_version.clone()),
-            ("Channel", channel_label(plan.new_channel).to_string()),
+            ("Installed at", plan.target_path.display().to_string()),
             (
-                "Install type",
+                "How it is installed",
                 installation_type_label(plan.installation_type).to_string(),
             ),
-            ("Program to replace", plan.target_path.display().to_string()),
-            ("Official download", plan.artifact.provenance.clone()),
             (
-                "Published SHA-256",
-                plan.artifact
-                    .sha256
-                    .clone()
-                    .unwrap_or_else(|| "Unavailable".into()),
-            ),
-            (
-                "Safety checks",
-                eligibility_label(plan.eligibility).to_string(),
+                "Going back",
+                format!(
+                    "the old program is kept at {}",
+                    plan.rollback_path.display()
+                ),
             ),
         ] {
             ui.horizontal_wrapped(|ui| {
@@ -808,6 +938,29 @@ impl EmulatorInventoryPageState {
                 ui.label(value);
             });
         }
+        egui::CollapsingHeader::new("Advanced Details")
+            .id_salt("blue_review_advanced")
+            .show(ui, |ui| {
+                for (label, value) in [
+                    ("Channel", channel_label(plan.new_channel).to_string()),
+                    ("Official download", plan.artifact.provenance.clone()),
+                    (
+                        "Published SHA-256",
+                        plan.artifact
+                            .sha256
+                            .clone()
+                            .unwrap_or_else(|| "Unavailable".into()),
+                    ),
+                    (
+                        "Safety checks",
+                        eligibility_label(plan.eligibility).to_string(),
+                    ),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!("{label}: {value}"));
+                    });
+                }
+            });
         {
             if self
                 .blue
@@ -824,7 +977,7 @@ impl EmulatorInventoryPageState {
             }
             let (_, size, why) = self.blue.review_notes.clone().unwrap_or_default();
             ui.strong(format!(
-                "{} {} \u{2192} {}: the old program is kept ({size}) at {}.",
+                "{} {} to {}: the old program is kept ({size}) at {}.",
                 review.installation.emulator.label(),
                 plan.installed_version,
                 plan.new_version,
@@ -862,20 +1015,75 @@ impl EmulatorInventoryPageState {
         if let Some(warning) = &plan.warning {
             ui.label(warning);
         }
-        if plan.eligibility == UpdateExecutionEligibility::Ready {
-            ui.label(
-                "Nothing is changed until you type the confirmation below and press Update now.",
-            );
-            ui.label("What will happen: the file is downloaded and checked against the published SHA-256; the emulator is checked again to be stopped; the current program is moved aside and kept; the new program takes its place. If anything looks wrong, nothing is replaced.");
-            let expected = update_confirmation_phrase(review.installation.emulator);
-            ui.label(format!("Type {expected} to confirm."));
-            ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.confirmation));
-            let typed = self.confirmation.trim() == expected;
-            if ui
-                .add_enabled(!busy && typed, egui::Button::new("Update now"))
+    }
+
+    fn blue_review_actions(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        let Some(review) = self.review.clone() else {
+            return;
+        };
+        let plan = &review.plan;
+        if busy {
+            let phase = self
+                .blue
+                .job
+                .as_ref()
+                .and_then(|job| job.phase.lock().ok().map(|p| *p))
+                .unwrap_or("Working…");
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(phase);
+            });
+            let got = self
+                .blue
+                .watch
+                .received
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let all = self
+                .blue
+                .watch
+                .total
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if got > 0 {
+                let mib = |n: u64| format!("{:.1} MB", n as f64 / 1_048_576.0);
+                if all > 0 {
+                    ui.add(
+                        egui::ProgressBar::new((got as f32 / all as f32).clamp(0.0, 1.0))
+                            .text(format!("{} of {}", mib(got), mib(all))),
+                    );
+                } else {
+                    ui.label(format!("{} downloaded", mib(got)));
+                }
+            }
+            let cancelling = self
+                .blue
+                .watch
+                .cancel
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if cancelling {
+                ui.label("Cancelling… this can take up to half a minute if the connection has gone quiet. The old version stays installed.");
+            } else if ui
+                .button("Cancel")
+                .on_hover_text(
+                    "Stops the download. The old version stays installed and keeps working.",
+                )
                 .clicked()
             {
-                *intent = Some(Intent::Apply);
+                self.blue
+                    .watch
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(150));
+            return;
+        }
+        if plan.eligibility == UpdateExecutionEligibility::Ready {
+            ui.label("What will happen: the file is downloaded and checked against its published checksum; the emulator is checked again to be stopped; the current program is moved aside and kept; the new program takes its place. If anything looks wrong, nothing is replaced.");
+            if ui
+                .add_enabled(!busy, egui::Button::new("Update now"))
+                .clicked()
+            {
+                self.blue.confirm_update = true;
             }
         } else {
             ui.colored_label(
@@ -883,10 +1091,7 @@ impl EmulatorInventoryPageState {
                 "This update cannot be applied safely right now. EmuWiz will not work around that; nothing was changed.",
             );
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Close review"))
-            .clicked()
-        {
+        if ui.add_enabled(!busy, egui::Button::new("Close")).clicked() {
             *intent = Some(Intent::CloseReview);
         }
     }
@@ -938,14 +1143,26 @@ impl EmulatorInventoryPageState {
                     journal.target_path.display()
                 ));
                 let expected = rollback_confirmation_phrase(journal.emulator);
-                ui.label(format!("Type {expected} to confirm."));
-                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.rollback_confirmation));
-                let typed = self.rollback_confirmation.trim() == expected;
-                if ui
-                    .add_enabled(!busy && typed, egui::Button::new("Undo update"))
+                if self.blue.confirm_undo {
+                    ui.strong("Put the earlier program back now?");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Yes, undo the update"))
+                            .clicked()
+                        {
+                            self.blue.confirm_undo = false;
+                            self.rollback_confirmation = expected.clone();
+                            *intent = Some(Intent::Undo);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.blue.confirm_undo = false;
+                        }
+                    });
+                } else if ui
+                    .add_enabled(!busy, egui::Button::new("Undo update"))
                     .clicked()
                 {
-                    *intent = Some(Intent::Undo);
+                    self.blue.confirm_undo = true;
                 }
             });
         }
@@ -1045,7 +1262,7 @@ fn check_summary(results: &[UpdateResult]) -> String {
     }
     let updates = results
         .iter()
-        .filter(|r| r.status == UpdateStatus::UpdateAvailable)
+        .filter(|r| r.status == UpdateStatus::UpdateAvailable && r.installed_version.is_some())
         .count();
     let mut reasons: Vec<&'static str> = Vec::new();
     let mut unchecked = 0;
@@ -1054,6 +1271,9 @@ fn check_summary(results: &[UpdateResult]) -> String {
             UpdateStatus::Offline => "no internet connection",
             UpdateStatus::LatestUnknown => "no release information could be read",
             UpdateStatus::VersionUnknown => "the installed version could not be read",
+            UpdateStatus::UpdateAvailable if r_unknown(result) => {
+                "the installed version could not be read"
+            }
             UpdateStatus::ComparisonUnsupported | UpdateStatus::ChannelMismatch => {
                 "its version cannot be compared with the release"
             }
@@ -1081,6 +1301,12 @@ fn check_summary(results: &[UpdateResult]) -> String {
     } else {
         parts.join(" ")
     }
+}
+
+/// A "newer release" claim with no known installed version is not a confirmed
+/// update: the file only differs from the newest official release.
+fn r_unknown(result: &UpdateResult) -> bool {
+    result.status == UpdateStatus::UpdateAvailable && result.installed_version.is_none()
 }
 
 fn status_colour(status: UpdateStatus) -> egui::Color32 {
