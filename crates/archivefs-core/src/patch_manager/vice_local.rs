@@ -233,7 +233,14 @@ pub fn resolve_vice_native_launch_binding(
                 .unwrap_or_else(|| "VICE profile is ineligible".into()),
         });
     }
-    let Some(executable) = profile.executable.as_ref().filter(|x| executable(&x.path)) else {
+    // The bound path is the real program: check again, right before it is
+    // used, that it is still safe (owner and who can change it), not only
+    // that it can be run.
+    let Some(executable) = profile
+        .executable
+        .as_ref()
+        .filter(|x| executable(&x.path) && crate::path_alias::launcher_target(&x.path).is_ok())
+    else {
         return Err(ViceLaunchBlocker {
             kind: ViceLaunchBlockerKind::ExecutableMissing,
             detail: "the exact discovered VICE executable is no longer safe".into(),
