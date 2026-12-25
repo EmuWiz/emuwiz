@@ -434,10 +434,29 @@ fn inspect_path(
         add_memory_card_records(root, path, card, inventory)?;
         return Ok(());
     }
-    let state_type = root
+    let mut state_type = root
         .state_type_hint
         .unwrap_or_else(|| classify_path(root.emulator, path));
-    if state_type == PersistentStateType::Unknown && !should_record_unknown(path) {
+    // RetroArch's save folder also holds cores' own folders (the Dolphin
+    // core's `User/Config/Dolphin.ini`, its caches, the console's own system
+    // files): the folder's hint never makes those a game save (owner
+    // 2026-12-25: settings files were listed as saves).
+    if root.emulator == StateEmulator::RetroArch {
+        match retroarch_core_data(&root.path, path) {
+            Some(CoreData::SettingsOrCache) => return Ok(()),
+            Some(CoreData::ConsoleSystem) => state_type = PersistentStateType::NandOrVirtualDisk,
+            Some(CoreData::Unrecognised) => state_type = PersistentStateType::Unknown,
+            None => {}
+        }
+    }
+    // An unrecognised file in RetroArch's save folder is listed as unknown
+    // (no restore), never left out: the player sees everything that is there.
+    let listed_as_unknown =
+        root.emulator == StateEmulator::RetroArch && root.state_type_hint.is_some();
+    if state_type == PersistentStateType::Unknown
+        && !listed_as_unknown
+        && !should_record_unknown(path)
+    {
         return Ok(());
     }
     let mut warnings = Vec::new();
@@ -755,6 +774,109 @@ fn classify_path(emulator: StateEmulator, path: &Path) -> PersistentStateType {
     PersistentStateType::Unknown
 }
 
+/// What a file in RetroArch's save folder is when it is not a game's save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreData {
+    /// A core's settings, log or cache: not saved progress, never listed.
+    SettingsOrCache,
+    /// A console's own system files a core keeps (the GameCube's SRAM, the
+    /// Wii's system and network data): shown as system storage, not one
+    /// game's save.
+    ConsoleSystem,
+    /// A file of a kind EmuWiz does not know: listed as unknown, no restore.
+    Unrecognised,
+}
+
+/// `None` for a file of a kind games save in: it is listed as before.
+fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
+    let inside: Vec<String> = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let (folders, name) = inside.split_at(inside.len().saturating_sub(1));
+    let name = name.first().map_or("", String::as_str);
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    if matches!(
+        extension,
+        "ini" | "cfg" | "conf" | "json" | "xml" | "yml" | "yaml" | "toml" | "txt" | "log"
+    ) || matches!(extension, "uidcache" | "cache")
+        || folders.iter().any(|folder| {
+            matches!(
+                folder.as_str(),
+                "config" | "cache" | "shadercache" | "logs" | "dump" | "screenshots"
+            )
+        })
+    {
+        return Some(CoreData::SettingsOrCache);
+    }
+    // The Dolphin core's own `User` folder: GameCube card saves (`.gci`, or a
+    // card folder) and a Wii game's `title/<kind>/<id>/data` are saves; the
+    // rest of `GC` and `Wii` belongs to the console.
+    if let Some(user) = folders.iter().position(|folder| folder == "user") {
+        match folders.get(user + 1).map(String::as_str) {
+            Some("gc") => {
+                let card = extension == "gci"
+                    || folders[user + 2..].iter().any(|f| f.starts_with("card "));
+                return (!card).then_some(CoreData::ConsoleSystem);
+            }
+            Some("wii") => {
+                let rest = &folders[user + 2..];
+                let game_data = rest.len() >= 4
+                    && rest[0] == "title"
+                    && rest[1] != "00000001"
+                    && rest[3] == "data";
+                return (!game_data).then_some(CoreData::ConsoleSystem);
+            }
+            _ => {}
+        }
+    }
+    // The kinds of file RetroArch's cores keep a game's progress in (battery
+    // saves, N64 paks, Saturn and Dreamcast backup memory, GameCube saves,
+    // ScummVM's numbered saves) and save states; anything else is unknown.
+    let save_like = matches!(
+        extension,
+        "srm"
+            | "sav"
+            | "save"
+            | "rtc"
+            | "eep"
+            | "mpk"
+            | "sra"
+            | "fla"
+            | "ram"
+            | "bkr"
+            | "bcr"
+            | "smpc"
+            | "nv"
+            | "nvram"
+            | "dat"
+            | "gci"
+            | "bin"
+            | "vmu"
+            | "mcd"
+            | "mcr"
+            | "mc2"
+            | "psv"
+            | "ps2"
+            | "hi"
+            | "eeprom"
+            | "sto"
+            | "state"
+            | "auto"
+    ) || extension
+        .strip_prefix("state")
+        .is_some_and(|slot| slot.bytes().all(|b| b.is_ascii_digit()))
+        || (extension.len() == 3
+            && extension.starts_with('s')
+            && extension[1..].bytes().all(|b| b.is_ascii_digit()));
+    (!save_like).then_some(CoreData::Unrecognised)
+}
+
 fn portability_for(state_type: PersistentStateType, has_identity: bool) -> PortabilityClass {
     match state_type {
         PersistentStateType::NativeSave if has_identity => PortabilityClass::SafeToCopy,
@@ -854,6 +976,73 @@ mod tests {
     /// RetroArch sorts saves into a folder per core: the folder is not a
     /// second "save" beside the file inside it (Save Centre counted 2 where
     /// the game's own page counted 1).
+    #[test]
+    /// Owner 2026-12-25: the Save Centre listed "DSUClient", "Dolphin" and
+    /// "FreeLook" as game saves: the RetroArch Dolphin core's settings files
+    /// in RetroArch's save folder. Settings and caches are no save; the
+    /// console's own files are system storage; an unknown kind is listed as
+    /// unknown with no restore; real saves stay saves.
+    #[test]
+    fn a_cores_settings_in_the_retroarch_save_folder_are_never_game_saves() {
+        let directory = tempdir().unwrap();
+        let saves = directory.path();
+        let file = |relative: &str| {
+            let path = saves.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"made-up").unwrap();
+            path
+        };
+        let settings = [
+            file("User/Config/DSUClient.ini"),
+            file("User/Config/Dolphin.ini"),
+            file("User/Config/FreeLook.ini"),
+        ];
+        let cache = file("User/Cache/GZLE01.uidcache");
+        let shader = file("User/Cache/Shaders/vulkan-pipeline.bin");
+        let sram = file("User/GC/SRAM.raw");
+        let wii_system = file("User/Wii/shared2/sys/SYSCONF");
+        let card_save = file("User/GC/USA/Card A/01-GZLE-gczelda2.gci");
+        let wii_save = file("User/Wii/title/00010000/534d4e45/data/banner.bin");
+        let battery = file("Gem Gem.srm");
+        let odd = file("Gem Gem.xyz");
+        let root = PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            saves,
+            Some(PersistentStateType::NativeSave),
+        );
+        let inventory = inventory_persistent_state(&[root]);
+        let of = |path: &Path| {
+            inventory
+                .records
+                .iter()
+                .find(|r| r.path == path)
+                .map(|r| (r.state_type, r.portability_class))
+        };
+        for path in settings.iter().chain([&cache, &shader]) {
+            assert_eq!(of(path), None, "not a save: {}", path.display());
+        }
+        for path in [&sram, &wii_system] {
+            assert_eq!(
+                of(path).map(|(kind, _)| kind),
+                Some(PersistentStateType::NandOrVirtualDisk),
+                "{}",
+                path.display()
+            );
+        }
+        for path in [&card_save, &wii_save, &battery] {
+            assert_eq!(
+                of(path).map(|(kind, _)| kind),
+                Some(PersistentStateType::NativeSave),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            of(&odd),
+            Some((PersistentStateType::Unknown, PortabilityClass::DoNotTouch))
+        );
+    }
+
     #[test]
     fn a_retroarch_sort_folder_is_not_a_save_but_its_files_are() {
         let directory = tempdir().unwrap();
