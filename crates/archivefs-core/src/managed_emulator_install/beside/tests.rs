@@ -1083,3 +1083,79 @@ fn shared_is_offered_only_when_the_version_play_uses_keeps_the_ordinary_folder()
     let why = shared_version_check_in("ppsspp", &other, None).unwrap_err();
     assert!(why.contains("cannot tell which"));
 }
+
+#[test]
+fn shared_judges_the_program_behind_a_path_and_the_old_layer_not_a_chosen_separate_copy() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let home = dir.join("home");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let chose = |p: &Path| Choice::Path {
+        path: p.to_path_buf(),
+    };
+    // A program lying directly in the home folder is ordinary even though
+    // ~/.config exists there.
+    let plain = home.join("PPSSPP.AppImage");
+    fs::write(&plain, b"x").unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_ok());
+    // An AppImage's portable folders are named after the file.
+    fs::create_dir(home.join("PPSSPP.AppImage.config")).unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_err());
+    // A launcher script that starts a Flatpak is a Flatpak.
+    let script = dir.join("launch");
+    fs::write(
+        &script,
+        "#!/bin/sh\nexec flatpak run org.ppsspp.PPSSPP \"$@\"\n",
+    )
+    .unwrap();
+    let why = shared_version_check_in("ppsspp", &home, Some(&chose(&script))).unwrap_err();
+    assert!(why.contains("Flatpak"));
+    // ... and one that starts another program is judged by that program.
+    let other = dir.join("launch2");
+    fs::write(
+        &other,
+        format!("#!/bin/sh\nexec {} \"$@\"\n", plain.display()),
+    )
+    .unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&other))).is_err());
+    // Flatpak's own exports link.
+    let exported = dir.join("flatpak/exports/bin/org.ppsspp.PPSSPP");
+    fs::create_dir_all(exported.parent().unwrap()).unwrap();
+    fs::write(&exported, b"x").unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&exported))).is_err());
+    // With a separate copy chosen, the version whose settings would be shared
+    // is the one of the OLD layer: a plain program there is ordinary, and the
+    // separate copy itself never makes it "portable" or "unclear".
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    set_in_memory_for_test("mgba", Some(chose(&plain)));
+    choose_beside(&root, "mgba", &own.install_id.0).unwrap();
+    assert_eq!(
+        crate::emulator_install_choice::old_layer_choice("mgba"),
+        Some(chose(&plain))
+    );
+}
+
+#[test]
+fn a_lost_record_of_a_separate_copy_means_no_start() {
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    let installs = installs(&root);
+    let record = journal_path(&installs, &own.install_id.0);
+    // The record is gone but the copy's own folder exists: it IS a separate
+    // copy; no start into the ordinary folder.
+    fs::remove_file(&record).unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(why.contains("was not started"), "{why}");
+    // An ordinary program with no record and no folder of its own starts.
+    let ordinary = installs.join("plain-install/prog");
+    fs::create_dir_all(ordinary.parent().unwrap()).unwrap();
+    fs::write(&ordinary, b"x").unwrap();
+    assert!(separate_start_environment_in(&root, &ordinary).is_ok());
+    // Any other error than "not there" (here: the record is a folder) is no start.
+    let odd = journal_path(&installs, "plain-install");
+    fs::create_dir(&odd).unwrap();
+    // A folder is "there": it cannot be read as a record.
+    assert!(separate_start_environment_in(&root, &ordinary).is_err());
+}

@@ -249,20 +249,7 @@ pub fn shared_version_check_in(
         Some(Choice::Flatpak { .. }) => Err(format!(
             "Your {name} is a Flatpak and keeps its settings and saves in its own folder, which a second version cannot use. You can install one with separate settings and saves."
         )),
-        Some(Choice::Path { path }) => {
-            let portable = path.parent().is_some_and(|dir| {
-                [".home", ".config", ".local", "portable", "portable.txt"]
-                    .iter()
-                    .any(|n| fs::symlink_metadata(dir.join(n)).is_ok())
-            });
-            if portable {
-                Err(format!(
-                    "Your {name} keeps its settings and saves beside the program, not in the ordinary folder, so a second version cannot share them. You can install one with separate settings and saves."
-                ))
-            } else {
-                Ok(())
-            }
-        }
+        Some(Choice::Path { path }) => judge_program(&name, path, 0),
         None => {
             let flatpak = flatpak_id(emulator_id)
                 .is_some_and(|id| fs::symlink_metadata(home.join(".var/app").join(id)).is_ok());
@@ -274,6 +261,50 @@ pub fn shared_version_check_in(
                 Ok(())
             }
         }
+    }
+}
+
+/// What a chosen program path is: a Flatpak behind a launcher script or
+/// Flatpak's own exports link (never ordinary), a portable program that keeps
+/// its folders beside itself (never ordinary), or an ordinary program.
+fn judge_program(name: &str, path: &Path, depth: u8) -> Result<(), String> {
+    use crate::emulator_resolve::{WrapperTarget, wrapper_target};
+    let flatpak = || {
+        Err(format!(
+            "Your {name} is a Flatpak and keeps its settings and saves in its own folder, which a second version cannot use. You can install one with separate settings and saves."
+        ))
+    };
+    if path.to_string_lossy().contains("/flatpak/exports/bin/") {
+        return flatpak();
+    }
+    match wrapper_target(path) {
+        Some(WrapperTarget::Flatpak(_)) => return flatpak(),
+        Some(WrapperTarget::Executable(target)) if depth < 3 && target != path => {
+            return judge_program(name, &target, depth + 1);
+        }
+        _ => {}
+    }
+    let portable = path.parent().is_some_and(|dir| {
+        let file = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        [
+            format!("{file}.home"),
+            format!("{file}.config"),
+            "portable".to_string(),
+            "portable.txt".to_string(),
+            "portable.ini".to_string(),
+        ]
+        .iter()
+        .any(|n| fs::symlink_metadata(dir.join(n)).is_ok())
+    });
+    if portable {
+        Err(format!(
+            "Your {name} keeps its settings and saves beside the program, not in the ordinary folder, so a second version cannot share them. You can install one with separate settings and saves."
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -289,7 +320,7 @@ pub fn shared_version_check(emulator_id: &str) -> Result<(), String> {
     shared_version_check_in(
         emulator_id,
         &home,
-        crate::emulator_install_choice::get(emulator_id).as_ref(),
+        crate::emulator_install_choice::old_layer_choice(emulator_id).as_ref(),
     )
 }
 
@@ -316,8 +347,21 @@ pub(super) fn record_check(data_root: &Path, executable: &Path) -> Result<(), St
         return Ok(());
     }
     let record = journal_path(&installs, &id);
-    if fs::symlink_metadata(&record).is_err() {
-        return Ok(());
+    match fs::symlink_metadata(&record) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // No record: an ordinary program, unless the copy's own folder
+            // exists or the separate choice points here (a lost record).
+            let emulator = parts[0].as_os_str().to_string_lossy().into_owned();
+            let lost = fs::symlink_metadata(profile_dir(data_root, &emulator, &id)).is_ok()
+                || crate::emulator_install_choice::separate_choice(&emulator)
+                    .and_then(|c| c.path().map(Path::to_path_buf))
+                    .is_some_and(|chosen| {
+                        crate::emulator_install_choice::same_program(&chosen, executable)
+                    });
+            return if lost { Err(refuse()) } else { Ok(()) };
+        }
+        Err(_) => return Err(refuse()),
     }
     check_tree(data_root, &installs).map_err(|_| refuse())?;
     match load(&record) {
