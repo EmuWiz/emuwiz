@@ -2587,6 +2587,9 @@ pub struct StoppedPartWay {
 pub struct BatchStopped {
     pub message: String,
     pub part_way: Option<StoppedPartWay>,
+    /// The writer gate stayed closed (another EmuWiz program): later steps
+    /// would only wait and stop the same way, so a bulk rename ends here.
+    pub gate_closed: bool,
 }
 
 /// [`apply_game_rename_batch_in_group`], saying per game what a step that
@@ -2601,6 +2604,7 @@ pub fn apply_game_rename_batch_detailed(
     group: Option<&RenameGroup>,
 ) -> Result<ApplyOutcome, BatchStopped> {
     let mut part_way = None;
+    let mut gate_closed = false;
     apply_batch_inner(
         previews,
         approval,
@@ -2610,8 +2614,13 @@ pub fn apply_game_rename_batch_detailed(
         save_locations,
         group,
         &mut part_way,
+        &mut gate_closed,
     )
-    .map_err(|message| BatchStopped { message, part_way })
+    .map_err(|message| BatchStopped {
+        message,
+        part_way,
+        gate_closed,
+    })
 }
 
 /// The cause of a stopped step in plain words, without the "Nothing was
@@ -2626,9 +2635,7 @@ fn plain_cause(cause: &str) -> String {
         if let Some(start) = cause.find(&marker) {
             let rest = &cause[start + marker.len()..];
             let list = rest.split(". It does not").next().unwrap_or(rest);
-            return format!(
-                "another copy of EmuWiz started while the rename was running and stayed open: {list}"
-            );
+            return format!("another EmuWiz program was running and stayed open: {list}");
         }
     }
     let mut cause = cause.to_string();
@@ -2641,6 +2648,11 @@ fn plain_cause(cause: &str) -> String {
         }
     }
     cause
+}
+
+/// "1 game", "3 games": a count with its own words.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// Whether the entry for `source` is renamed now: recorded as done, or in
@@ -2671,6 +2683,7 @@ fn apply_batch_inner(
     save_locations: &RetroArchSaveLocations,
     group: Option<&RenameGroup>,
     part_way: &mut Option<StoppedPartWay>,
+    gate_closed: &mut bool,
 ) -> Result<ApplyOutcome, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
@@ -2828,6 +2841,7 @@ fn apply_batch_inner(
         }
         for save in &preview.saves {
             transaction.entries.push(save_entry(&preview.source, save));
+            // (ordered after the loop: each game's saves right after it)
             approved.insert(save.source.to_string_lossy().into_owned());
             if let Some(folder) = save.source.parent()
                 && !roots.iter().any(|root| folder.starts_with(root))
@@ -2836,6 +2850,10 @@ fn apply_batch_inner(
             }
         }
     }
+    // Each game's saves straight after it (as the old page and Organise
+    // order them): a step stopped part-way never leaves renamed games whose
+    // saves were all queued behind every other game of the step.
+    super::rename_guard::saves_after_their_games(&mut transaction.entries);
     std::fs::create_dir_all(journal_dir)
         .map_err(|error| format!("could not create the History folder: {error}"))?;
     super::playlist_follow::mark_follow_pending(journal_dir, &transaction.transaction_id);
@@ -2879,6 +2897,7 @@ fn apply_batch_inner(
         Ok(_) => None,
     };
     if let Some(cause) = cause {
+        *gate_closed = crate::dat::rename_apply::writer_gate::is_older_writer_refusal(&cause);
         let cause = plain_cause(&cause);
         let (renamed, not_reached): (Vec<PathBuf>, Vec<PathBuf>) = previews
             .iter()
@@ -2903,17 +2922,14 @@ fn apply_batch_inner(
             ));
         }
         let back = match &put_back {
-            Some(Ok(done)) => format!(
-                " Putting them back did not finish ({:?}).",
-                done.rollback.result
-            ),
-            Some(Err(why)) => format!(" Putting them back did not finish: {}.", plain_cause(why)),
+            Some(Ok(_)) => " EmuWiz could put only some of them back.".to_string(),
+            Some(Err(why)) => format!(" EmuWiz could not put them back: {}.", plain_cause(why)),
             None => String::new(),
         };
         let message = format!(
-            "This step stopped part-way: {} game(s) have their new names and {} were not reached (they keep their old names). Why: {cause}.{back} The rename stays in History; Rename Games offers Keep the new names, or Undo it to bring the old names back.",
-            renamed.len(),
-            not_reached.len()
+            "This step stopped part-way: {} and {} (they keep their old names). Why: {cause}.{back} The rename stays in History; Undo it from Rename Games or History to bring the old names back.",
+            count(renamed.len(), "game has its new name", "games have their new names"),
+            count(not_reached.len(), "game was not reached", "games were not reached"),
         );
         *part_way = Some(StoppedPartWay {
             transaction_id: transaction.transaction_id.clone(),

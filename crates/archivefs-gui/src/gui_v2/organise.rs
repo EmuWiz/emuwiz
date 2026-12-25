@@ -1206,7 +1206,7 @@ pub(crate) struct InterruptedRename {
     /// The sentence for the person, from what the journal can say.
     pub line: String,
     /// Every unfinished batch of it (a bulk rename's steps that were left
-    /// part-way; else just this one): what "Keep the new names" records.
+    /// part-way; else just this one): what Undo of this rename covers.
     pub batches: Vec<String>,
     /// Games the journal records with their new names.
     pub renamed: usize,
@@ -2326,15 +2326,13 @@ mod tests {
     }
 
     /// Owner point 4 (2026-12-25): an interrupted bulk rename left in two
-    /// steps is ONE card with three choices. "Keep the new names" records the
-    /// choice for both steps, writes their entries back unchanged, and the next
-    /// read (a restart) shows no card.
+    /// steps is ONE card; its words say how many games have new names, how
+    /// many were not reached, and what Undo does.
     #[test]
-    fn keep_the_new_names_records_both_steps_and_the_card_does_not_come_back() {
+    fn an_interrupted_bulk_rename_in_two_steps_is_one_card_with_plain_words() {
         use archivefs_core::dat::rename_apply::model::TransactionState as T;
         use archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY;
         let journal = tempfile::tempdir().unwrap();
-        let mut steps = Vec::new();
         for (step, id) in [(2, "1766000000040-step2"), (3, "1766000000041-step3")] {
             let mut t = interrupted_rename_in(id, false);
             t.created_at_unix = step as u64;
@@ -2353,7 +2351,6 @@ mod tests {
                 .remove(archivefs_core::dat::rom_organisation::SAVE_KEY);
             assert_eq!(t.state, T::Applying);
             write(journal.path(), &t);
-            steps.push(t);
         }
         let found = interrupted_renames_in(journal.path());
         assert_eq!(found.len(), 1, "one card for the bulk rename: {found:?}");
@@ -2362,38 +2359,9 @@ mod tests {
         assert_eq!(batches, vec!["1766000000040-step2", "1766000000041-step3"]);
         assert_eq!(found[0].renamed, 2);
         let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
-        assert!(
-            words.contains("Keep the new names: nothing changes on your disk"),
-            "{words}"
-        );
-        assert!(
-            words.contains("Undo it: the old names come back"),
-            "{words}"
-        );
-
-        let kept = super::super::rename_by_rule::keep_new_names(journal.path(), found[0].clone());
-        assert!(
-            kept.batches.iter().all(|(_, result)| result.is_ok()),
-            "{kept:?}"
-        );
-        let (read, _) = archivefs_core::dat::rename_apply::journal::list_journals(journal.path());
-        for step in &steps {
-            let now = read
-                .iter()
-                .find(|t| t.transaction_id == step.transaction_id)
-                .unwrap();
-            assert!(
-                now.recovery_resolution.is_some(),
-                "recorded for {}",
-                step.transaction_id
-            );
-            assert_eq!(now.state, step.state, "state unchanged");
-            assert_eq!(now.entries, step.entries, "entries unchanged");
-        }
-        assert!(
-            interrupted_renames_in(journal.path()).is_empty(),
-            "no card after a restart"
-        );
+        assert!(words.contains("2 games have the new names"), "{words}");
+        assert!(words.contains("Undo it: the old names come back"), "{words}");
+        assert!(!words.contains("game(s)"), "{words}");
     }
 
     /// B2: EmuWiz closed during a move leaves `Applying`; it is offered, but

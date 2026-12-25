@@ -794,11 +794,6 @@ pub(super) struct App {
     interrupted_rename_undoing: bool,
     /// Which of several interrupted renames the card shows.
     interrupted_rename_shown: usize,
-    /// "Keep the new names" running on its worker: per batch, whether the
-    /// choice was recorded.
-    interrupted_keep: Option<std::sync::mpsc::Receiver<rename_by_rule::KeptChoice>>,
-    /// What the last Keep said, on the card.
-    interrupted_keep_line: Option<String>,
     mods: ModsPageState,
     /// Where the person wanted to go while a Cheat Finder game runs: asked
     /// first ("Close the game window?").
@@ -1022,8 +1017,6 @@ impl App {
             interrupted_rename_told: false,
             interrupted_rename_undoing: false,
             interrupted_rename_shown: 0,
-            interrupted_keep: None,
-            interrupted_keep_line: None,
             mods: ModsPageState::default(),
             finder_leave: None,
             native_workflows: None,

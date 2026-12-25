@@ -2116,7 +2116,15 @@ pub(super) fn execute(
                 super::CanonicalOrganisationJobKind::Rollback => {
                     reporter.phase("Undoing the organisation", "changes", None);
                     reporter.flush();
-                    state.rollback();
+                    // A writer gate closed by another EmuWiz program during
+                    // the Undo pauses its journal writes, as in Rename Games.
+                    let pause = archivefs_core::dat::rename_apply::gate_pause::GatePause {
+                        cancel: cancel.clone(),
+                        ..Default::default()
+                    };
+                    archivefs_core::dat::rename_apply::gate_pause::during(pause, || {
+                        state.rollback()
+                    });
                 }
                 super::CanonicalOrganisationJobKind::Rescan => {
                     reporter.phase("Finding your game files", "folders", None);

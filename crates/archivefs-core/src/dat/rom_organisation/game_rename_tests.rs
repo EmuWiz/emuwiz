@@ -6928,44 +6928,17 @@ fn an_unsettled_mark_is_never_removed_while_the_rest_of_the_rename_follows() {
     std::fs::remove_file(&witness).unwrap();
 }
 
-/// Owner point 4 (2026-12-25): "Keep the new names" on an interrupted bulk
-/// rename records the choice for every unfinished step and changes no file;
-/// History's Undo afterwards still puts every name back, byte for byte.
-#[test]
-fn keeping_the_new_names_of_an_interrupted_bulk_rename_leaves_its_undo_working() {
-    use crate::dat::rename_apply::model::{RecoveryResolution, TransactionState};
-    let mut lib = Lib::new("one_X.nes", Some("nes"));
-    let before = three_step_bulk(&mut lib);
-    let dir = lib.root.join("nes");
-    // Steps 2 and 3 were left part-way (the run ended): still "applying".
-    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
-    let mut left = Vec::new();
-    for mut journal in journals {
-        if super::game_rename::rename_group_of(&journal).is_some_and(|g| g.step >= 2) {
-            journal.state = TransactionState::Applying;
-            crate::dat::rename_apply::journal::write_journal(&lib.journal(), &journal).unwrap();
-            left.push(journal.transaction_id.clone());
-        }
-    }
-    assert_eq!(left.len(), 2);
-    let renamed = snapshot(&dir);
-
-    for id in &left {
-        let kept = crate::dat::rename_apply::resolve_leave_untouched(&lib.journal(), id).unwrap();
-        assert_eq!(
-            kept.recovery_resolution,
-            Some(RecoveryResolution::LeaveUntouched)
-        );
-        assert_eq!(kept.state, TransactionState::Applying, "state unchanged");
-    }
-    assert_eq!(snapshot(&dir), renamed, "Keep changes no file");
-
-    // After a restart, History's Undo of the group still puts every name back.
-    let message =
-        super::game_rename::undo_rename_group(&lib.journal(), &left[0], &no_cancel()).unwrap();
-    assert!(!message.is_empty());
-    assert_eq!(snapshot(&dir), before, "every name back after Keep");
-}
+/// What [`one_step_with_gate_closing_mid_way`] leaves: the library, the
+/// games' old paths, the folder before, the step's result, how often it
+/// waited, and the fake process table.
+type GateStep = (
+    Lib,
+    Vec<PathBuf>,
+    Vec<(String, Vec<u8>)>,
+    Result<String, super::game_rename::BatchStopped>,
+    usize,
+    tempfile::TempDir,
+);
 
 /// Three games in one step with a writer gate that another EmuWiz program
 /// closes as soon as the first game has its new name. Returns the library,
@@ -6973,14 +6946,7 @@ fn keeping_the_new_names_of_an_interrupted_bulk_rename_leaves_its_undo_working()
 fn one_step_with_gate_closing_mid_way(
     bound: std::time::Duration,
     reopen_on_first_wait: bool,
-) -> (
-    Lib,
-    Vec<PathBuf>,
-    Vec<(String, Vec<u8>)>,
-    Result<String, super::game_rename::BatchStopped>,
-    usize,
-    tempfile::TempDir,
-) {
+) -> GateStep {
     use super::name_sources::{
         NameSource, RuleGame, apply_by_rule_detailed, preview_by_rule, rule_previews,
     };
@@ -7090,10 +7056,9 @@ fn a_gate_closing_mid_step_pauses_it_and_the_step_completes() {
 /// F4 (b), F2, F3: a gate still closed past the bound stops the step. The
 /// result names, per game, which have their new names and which were not
 /// reached, never says "Nothing was changed", and names the other program.
-/// F2 (d): Keep records the choice and changes nothing; Undo (gate open
-/// again) then puts every name back.
+/// F2 (d): Undo (gate open again) then puts every name back.
 #[test]
-fn a_gate_closed_past_the_bound_stops_truthfully_and_keep_or_undo_settle_it() {
+fn a_gate_closed_past_the_bound_stops_truthfully_and_undo_settles_it() {
     let (lib, olds, before, result, waits, table) =
         one_step_with_gate_closing_mid_way(std::time::Duration::from_millis(400), false);
     crate::dat::rename_apply::writer_gate::set_process_root_for_this_thread(None);
@@ -7117,17 +7082,22 @@ fn a_gate_closed_past_the_bound_stops_truthfully_and_keep_or_undo_settle_it() {
         stopped.message
     );
     assert!(
-        stopped.message.contains(&format!(
-            "{} game(s) have their new names and {} were not reached",
-            part.renamed.len(),
-            part.not_reached.len()
-        )),
+        stopped.message.contains("not reached"),
         "{}",
         stopped.message
     );
     assert!(
-        stopped.message.contains("another copy of EmuWiz"),
+        stopped
+            .message
+            .contains("another EmuWiz program was running"),
         "{}",
+        stopped.message
+    );
+    assert!(stopped.gate_closed);
+    assert!(!stopped.message.contains("game(s)"), "{}", stopped.message);
+    assert!(
+        !stopped.message.contains("Rolled"),
+        "no Debug form: {}",
         stopped.message
     );
     assert!(
@@ -7143,16 +7113,7 @@ fn a_gate_closed_past_the_bound_stops_truthfully_and_keep_or_undo_settle_it() {
         .expect("the journal is kept");
     assert_ne!(left.state, TransactionState::Applied);
 
-    // Keep: only the record changes.
-    let on_disk = snapshot(&lib.root.join("nes"));
-    crate::dat::rename_apply::resolve_leave_untouched(&lib.journal(), &part.transaction_id)
-        .unwrap();
-    assert_eq!(
-        snapshot(&lib.root.join("nes")),
-        on_disk,
-        "Keep changes no file"
-    );
-    // Undo afterwards still puts every name back.
+    // Undo (gate open again) puts every name back.
     super::game_rename::undo_rename_group(&lib.journal(), &part.transaction_id, &no_cancel())
         .unwrap();
     assert_eq!(

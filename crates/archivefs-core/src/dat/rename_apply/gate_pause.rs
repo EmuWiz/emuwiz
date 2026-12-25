@@ -70,7 +70,7 @@ pub fn during<T>(pause: GatePause, work: impl FnOnce() -> T) -> T {
 pub(crate) fn retry_while_gate_closed<T>(
     mut attempt: impl FnMut() -> Result<T, crate::ArchiveFsError>,
 ) -> Result<T, crate::ArchiveFsError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     hooks::BEFORE_CHECKPOINT.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
             hook();
@@ -115,7 +115,7 @@ pub(crate) fn retry_while_gate_closed<T>(
             }
             std::thread::sleep(Duration::from_millis(50).min(pause.poll));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         hooks::ON_WAIT.with(|hook| {
             if let Some(hook) = hook.borrow_mut().as_mut() {
                 hook();
@@ -128,15 +128,15 @@ pub(crate) fn retry_while_gate_closed<T>(
     }
 }
 
-#[cfg(test)]
-pub(crate) mod hooks {
+#[cfg(any(test, feature = "test-support"))]
+pub mod hooks {
     use std::cell::RefCell;
     thread_local! {
         /// Called before each journal checkpoint on this thread.
-        pub(crate) static BEFORE_CHECKPOINT: RefCell<Option<Box<dyn FnMut()>>> =
+        pub static BEFORE_CHECKPOINT: RefCell<Option<Box<dyn FnMut()>>> =
             const { RefCell::new(None) };
         /// Called each time a paused checkpoint is about to look again.
-        pub(crate) static ON_WAIT: RefCell<Option<Box<dyn FnMut()>>> =
+        pub static ON_WAIT: RefCell<Option<Box<dyn FnMut()>>> =
             const { RefCell::new(None) };
     }
 }
