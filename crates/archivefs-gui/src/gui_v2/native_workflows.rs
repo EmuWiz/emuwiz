@@ -8181,7 +8181,7 @@ fn lifecycle_use_button(
 /// the saved choices file.
 #[cfg(test)]
 thread_local! {
-    /// Journey tests read what is inside each card, so they open every card.
+    // Journey tests read what is inside each card, so they open every card.
     static TEST_OPEN_ALL_CARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
