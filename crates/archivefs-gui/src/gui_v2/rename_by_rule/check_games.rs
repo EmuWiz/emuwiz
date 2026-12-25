@@ -507,11 +507,16 @@ pub(super) fn needs_a_catalogue(state: &RuleState) -> bool {
 /// What is installed already says that no catalogue covers any of these
 /// games' systems: said before the check, which could only say the same.
 fn known_without_catalogue(state: &RuleState) -> bool {
-    !state.platforms.is_empty()
-        && state
-            .platforms
-            .values()
-            .all(|platform| state.no_catalogue_for.contains(platform))
+    // Games whose system is not known yet cannot have a catalogue named for
+    // them: they are left out of the count either way.
+    let mut known = state
+        .platforms
+        .values()
+        .filter(|platform| {
+            !platform.is_empty() && *platform != crate::gui_v2::library::UNKNOWN_PLATFORM
+        })
+        .peekable();
+    known.peek().is_some() && known.all(|platform| state.no_catalogue_for.contains(platform))
 }
 
 /// The systems among `platforms` that no installed catalogue covers; empty
@@ -525,7 +530,9 @@ pub(super) fn systems_with_no_catalogue_installed<'a>(
     };
     let failed = std::collections::BTreeSet::new();
     platforms
-        .filter(|platform| !platform.is_empty())
+        .filter(|platform| {
+            !platform.is_empty() && platform.as_str() != crate::gui_v2::library::UNKNOWN_PLATFORM
+        })
         .filter(|platform| {
             platform_catalogue_support(platform, &inventory, &failed).state
                 != CatalogueSupport::InstalledWorking
