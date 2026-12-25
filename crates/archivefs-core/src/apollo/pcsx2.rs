@@ -621,7 +621,7 @@ pub fn recorded_adapter(data_dir: &Path) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
@@ -633,7 +633,7 @@ fn read_text(path: &Path) -> Result<String, String> {
         .map_err(|_| format!("{} is not valid text", path.display()))
 }
 
-fn current_text(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn current_text(path: &Path) -> Result<Option<String>, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => read_text(path).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -641,7 +641,7 @@ fn current_text(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().ok_or("no folder")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -778,7 +778,7 @@ fn save_journal(path: &Path, journal: &Journal) -> Result<(), String> {
     write_atomic(path, &text)
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
