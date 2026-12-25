@@ -948,6 +948,118 @@ fn a_refused_cheat_launch_is_shown_as_not_started_with_the_reason() {
     assert!(!world.args().exists(), "RetroArch must not have started");
 }
 
+/// RetroArch saves its cheat file in its own layout when a game closes. The
+/// launch then stops, and the file is offered again as it is now: nothing
+/// ticked, no review carried over.
+#[test]
+fn a_changed_cheat_file_is_read_again_with_nothing_ticked() {
+    let world = World::new("Genesis Plus GX");
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    let rewritten = "cheat0_code = \"8000AA00\"\ncheat0_desc = \"Infinite Lives\"\ncheat0_enable = \"false\"\ncheat0_handler = \"0\"\ncheats = \"1\"\n";
+    fs::write(world.cheat_file(CHT), rewritten).unwrap();
+    let mut state = state_for(&world, choice);
+    state.start_with_cheats(world.request.clone());
+    run_state(&mut state);
+    let detail = state.failure_detail().expect("a refused launch");
+    assert!(detail.contains("changed since you chose it"), "{detail}");
+    let again = state.cheats.as_ref().expect("the file is offered again");
+    assert_eq!(again.rows.len(), 1);
+    assert!(
+        again
+            .rows
+            .iter()
+            .all(|row| !row.ticked && !row.acknowledged)
+    );
+    assert_eq!(
+        state.cheats_message.as_deref(),
+        Some(super::retroarch_cheats::READ_AGAIN)
+    );
+    assert!(!world.args().exists(), "RetroArch must not have started");
+}
+
+/// What the player chose, or cleared, while the launch was being refused
+/// stays, whether or not the changed file could be read again.
+#[test]
+fn a_choice_made_while_the_launch_is_refused_is_never_replaced() {
+    for now in [
+        CHT.replace("8000AA00", "8000FF00"),
+        "not a cheat file".into(),
+    ] {
+        let world = World::new("Genesis Plus GX");
+        let refused = world.choice(CHT, &["Infinite Lives"]);
+        let own = world.root.join("my-cheats/other.cht");
+        fs::write(&own, CHT).unwrap();
+        let mut other = Choice::load(&world.request, &own).unwrap();
+        other.rows[1].ticked = true;
+        let mut other_game = refused.clone();
+        other_game.content = world.root.join("content/another.md");
+        for newer in [Some(other), Some(other_game), None] {
+            fs::write(world.cheat_file(CHT), &now).unwrap();
+            let mut state = state_for(&world, refused.clone());
+            state.start_with_cheats(world.request.clone());
+            state.cheats = newer.clone();
+            run_state(&mut state);
+            let detail = state.failure_detail().expect("a refused launch");
+            assert!(detail.contains("changed since you chose it"), "{detail}");
+            assert_eq!(state.cheats_message, None);
+            match (&state.cheats, &newer) {
+                (Some(kept), Some(newer)) => {
+                    assert!(kept.same_file_as(newer));
+                    assert_eq!(kept.ticked_count(), newer.ticked_count());
+                }
+                (None, None) => {}
+                _ => panic!("the newer choice was replaced"),
+            }
+        }
+    }
+}
+
+/// The cheat file RetroArch opens for the game on the card is found in the
+/// folder named after the core's own name, and only there.
+#[test]
+fn the_cheats_already_in_retroarch_are_found_where_retroarch_reads_them() {
+    use super::retroarch_cheat_sets::look_in_retroarch;
+    let world = World::new("Genesis Plus GX");
+    let named = |core: &Path| {
+        assert!(core.ends_with("genesis_plus_gx_libretro.so"), "{core:?}");
+        Ok("Genesis Plus GX".to_string())
+    };
+    let look = || look_in_retroarch(&world.request, world.environment.clone(), &named).found;
+    let cheats = world.root.join("cheats");
+    let config = fs::read_to_string(world.real_config()).unwrap();
+    fs::write(
+        world.real_config(),
+        config.replace("/user/own/cheats", &cheats.to_string_lossy()),
+    )
+    .unwrap();
+    let why = look().expect_err("the cheat folder is not there");
+    assert!(why.contains("is not there"), "{why}");
+    // A folder named after the core's file is not one RetroArch reads.
+    let put = |folder: &str| {
+        fs::create_dir_all(cheats.join(folder)).unwrap();
+        fs::write(cheats.join(folder).join("game.cht"), CHT).unwrap();
+    };
+    put("genesis_plus_gx");
+    assert!(look().unwrap().is_none());
+    put("Genesis Plus GX");
+    let found = look().unwrap().expect("the file RetroArch opens");
+    assert_eq!(found.file, cheats.join("Genesis Plus GX/game.cht"));
+    assert_eq!(found.rows.len(), 2);
+    assert!(
+        found
+            .rows
+            .iter()
+            .all(|row| !row.ticked && !row.acknowledged)
+    );
+    assert!(found.matches(&world.request));
+    assert_eq!(fs::read_to_string(&found.file).unwrap(), CHT);
+    // Another core of the same RetroArch is not answered with this one's file.
+    let mut other = world.request.clone();
+    other.core_stem = "picodrive".into();
+    let none = look_in_retroarch(&other, world.environment.clone(), &named).found;
+    assert!(none.is_err());
+}
+
 // ---- Shared verified-game fixture ---------------------------------------
 
 /// The fixture's ROM - discovered, scanned and DAT-verified through the

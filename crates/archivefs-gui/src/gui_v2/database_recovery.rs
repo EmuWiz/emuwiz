@@ -379,11 +379,23 @@ impl State {
         {
             self.load(ui.ctx().clone());
         }
-        if self.rows.is_empty() && self.job.is_none() && self.message.is_empty() {
+        // The routine reload adds no height: History repeats it every few
+        // seconds, and whatever it moved would lose a click made below it.
+        let reading = matches!(&self.job, Some(job) if matches!(job.kind, Kind::Load));
+        if self.rows.is_empty()
+            && (self.job.is_none() || reading)
+            && self.message.is_empty()
+            && self.rollback_review.is_none()
+        {
             return std::mem::take(&mut self.changed);
         }
         ui.separator();
-        ui.heading("Database restore & recovery");
+        ui.horizontal(|ui| {
+            ui.heading("Database restore & recovery");
+            if reading {
+                ui.add(egui::Spinner::new().size(14.0));
+            }
+        });
         ui.small("Receipts of library-database restores. Rollback puts the pre-restore database back from its verified emergency backup; reconciliation records what an interrupted restore left on disk. Both refuse while anything is writing the catalogue, and both need the same confirmation as a restore.");
         if self.needs_attention() {
             ui.colored_label(
@@ -394,15 +406,16 @@ impl State {
         if busy {
             ui.label("Database actions wait until the current load, scan or background job has finished.");
         }
-        if let Some(job) = &self.job {
+        let doing = self.job.as_ref().and_then(|job| match job.kind {
+            Kind::Load => None,
+            Kind::RollbackReview => Some("Checking the emergency backup and the live database…"),
+            Kind::Rollback => Some("Rolling back the restore…"),
+            Kind::Reconcile => Some("Reconciling the interrupted restore…"),
+        });
+        if let Some(doing) = doing {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(match job.kind {
-                    Kind::Load => "Reading restore receipts…",
-                    Kind::RollbackReview => "Checking the emergency backup and the live database…",
-                    Kind::Rollback => "Rolling back the restore…",
-                    Kind::Reconcile => "Reconciling the interrupted restore…",
-                });
+                ui.label(doing);
             });
         }
         if !self.message.is_empty() {
@@ -500,4 +513,44 @@ fn refused_busy(operation: &str) -> String {
     format!(
         "{operation} refused: the catalogue is loading, scanning or already running a database recovery action. Try again when it is idle. Nothing was changed."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A button below this section, with the section reloading or not.
+    fn below(ctx: &egui::Context, state: &mut State, reading: bool) -> (egui::Id, egui::Rect) {
+        let (_keep, receiver) = mpsc::channel();
+        state.loaded = Some(Instant::now());
+        state.job = reading.then_some(Job {
+            kind: Kind::Load,
+            receiver,
+        });
+        let mut seen = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                state.show(ui, false);
+                let button = ui.button("Undo below");
+                seen = Some((button.id, button.rect));
+            });
+        });
+        seen.unwrap()
+    }
+
+    /// Seen in a real session (2026-12-24): the reload pushed an Undo button
+    /// out of the window for a moment, and the click on it was lost.
+    #[test]
+    fn a_reload_of_the_restore_receipts_never_moves_what_is_below() {
+        for message in ["", "Restore receipts could not be listed."] {
+            let ctx = egui::Context::default();
+            let mut state = State {
+                message: message.into(),
+                ..Default::default()
+            };
+            below(&ctx, &mut state, false);
+            let still = below(&ctx, &mut state, false);
+            assert_eq!(below(&ctx, &mut state, true), still, "{message:?}");
+        }
+    }
 }

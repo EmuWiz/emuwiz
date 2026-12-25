@@ -1903,6 +1903,10 @@ pub(crate) fn show_cheats_mods_page(
         match workflow.adapter {
             CheatEmulatorAdapter::RetroArch => {
                 action = show_cheat_workflow_step1(ui, workflow, profiles, busy).or(action);
+                // First what the player has, then what can be added.
+                let game = retroarch_target(workflow, profiles, &workflow.display_name);
+                workflow.retroarch_cheats.show(ui, game);
+                ui.add_space(theme::SECTION_GAP);
                 action = show_cheat_source_modes(ui, workflow, profiles).or(action);
                 let source_action = match workflow.source_mode {
                     CheatSourceMode::ExistingRetroArchLibrary => {
@@ -1942,8 +1946,6 @@ pub(crate) fn show_cheats_mods_page(
                         action = Some(CheatWorkflowAction::ConfirmApply);
                     }
                 }
-                let game = retroarch_target(workflow, profiles, &workflow.display_name);
-                workflow.retroarch_cheats.show(ui, game);
             }
             CheatEmulatorAdapter::Pcsx2 => {
                 action = show_pcsx2_workflow(ui, workflow, pcsx2_profiles, clipboard).or(action);
