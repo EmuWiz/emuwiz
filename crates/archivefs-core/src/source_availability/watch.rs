@@ -255,15 +255,7 @@ fn classify_with(
             .is_some_and(|(_, at, _, _)| at.elapsed() < PLACE_LASTS)
         {
             let mounts = Arc::new(read());
-            let data = crate::app_dirs::data_dir().ok();
-            let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-            let temp = std::env::temp_dir();
-            let own = mounts.own_disks(&[
-                home,
-                data.as_deref(),
-                Some(temp.as_path()),
-                cache.as_deref(),
-            ]);
+            let own = mounts.own_disks(home);
             *table = Some((
                 mounts,
                 Instant::now(),
@@ -274,7 +266,38 @@ fn classify_with(
         let (mounts, _, folders, own) = table.as_ref().expect("just read");
         (mounts.clone(), folders.clone(), *own)
     };
-    mounts.place_remembering_shared(path, &folders, Some(&own))
+    place_with_own_folders(&mounts, &folders, &own, &own_folders(), path)
+}
+
+/// EmuWiz's own folders (data, cache, temporary files): never games. A look
+/// at them is made here as at home, whatever disk they are on. Only these
+/// folders: games on the same disk are still a second disk's.
+fn own_folders() -> Vec<PathBuf> {
+    static FOLDERS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
+        let mut folders = vec![std::env::temp_dir()];
+        folders.extend(crate::app_dirs::data_dir().ok());
+        folders.extend(std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from));
+        folders
+    });
+    FOLDERS.clone()
+}
+
+/// [`Mounts::place_remembering_shared`], except that a path inside one of
+/// EmuWiz's `own_folders` is placed as on the home disk (read in place).
+fn place_with_own_folders(
+    mounts: &Mounts,
+    folders: &Mutex<FolderMemo>,
+    own: &OwnDisks,
+    own_folders: &[PathBuf],
+    path: &Path,
+) -> Place {
+    if own_folders.iter().any(|folder| path.starts_with(folder)) {
+        // Without the rule for second disks, with a memo of its own: the
+        // walk as it always was.
+        let apart = Mutex::new(FolderMemo::default());
+        return mounts.place_remembering_shared(path, &apart, None);
+    }
+    mounts.place_remembering_shared(path, folders, Some(own))
 }
 
 static SHARED: LazyLock<StorageWatch> = LazyLock::new(|| {

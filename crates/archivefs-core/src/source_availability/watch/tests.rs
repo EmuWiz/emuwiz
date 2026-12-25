@@ -496,7 +496,7 @@ fn table_with_a_second_disk_at(folder: &Path) -> Mounts {
 fn a_second_disk_is_placed_without_looking_at_anything_on_it() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = table_with_a_second_disk_at(dir.path());
-    let own = mounts.own_disks(&[Some(Path::new("/home/someone"))]);
+    let own = mounts.own_disks(Some(Path::new("/home/someone")));
     let memo = Mutex::new(FolderMemo::default());
     let game = dir.path().join("not-looked-at").join("game.bin");
     let place = mounts.place_remembering_shared(&game, &memo, Some(&own));
@@ -519,11 +519,34 @@ fn a_second_disk_is_placed_without_looking_at_anything_on_it() {
 fn the_disk_of_the_home_folder_is_not_a_second_disk() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = table_with_a_second_disk_at(dir.path());
-    let own = mounts.own_disks(&[Some(dir.path())]);
+    let own = mounts.own_disks(Some(dir.path()));
     let memo = Mutex::new(FolderMemo::default());
     let place = mounts.place_remembering_shared(&dir.path().join("game.bin"), &memo, Some(&own));
     assert!(place.reads_in_place() || place.absent, "{place:?}");
     assert_eq!(place.mount_id, None);
+}
+
+/// EmuWiz's own folders on the same second disk as the games: only those
+/// folders are read in place; a game on that disk is still a second disk's.
+#[test]
+fn only_its_own_folders_are_exempt_not_games_on_the_same_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = table_with_a_second_disk_at(dir.path());
+    let own = mounts.own_disks(Some(Path::new("/home/someone")));
+    let memo = Mutex::new(FolderMemo::default());
+    let data = dir.path().join("emuwiz-data");
+    let exempt = vec![data.clone()];
+    let game = dir.path().join("games").join("game.bin");
+    let there = place_with_own_folders(&mounts, &memo, &own, &exempt, &game);
+    assert!(!there.reads_in_place(), "a game on that disk: {there:?}");
+    let ours = place_with_own_folders(&mounts, &memo, &own, &exempt, &data.join("library.db"));
+    assert!(
+        ours.reads_in_place() || ours.absent,
+        "its own folder: {ours:?}"
+    );
+    // Asked again in the other order, nothing is remembered from the other.
+    let again = place_with_own_folders(&mounts, &memo, &own, &exempt, &game);
+    assert!(!again.reads_in_place(), "{again:?}");
 }
 
 /// A watch whose files are on a second disk: local, but on a mount of its own.
