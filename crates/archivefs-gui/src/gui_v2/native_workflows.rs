@@ -8681,10 +8681,20 @@ fn lifecycle_setup_installations(
     // Installed emulators first, then the ones not found here.
     let mut view_order: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> =
         view.iter().collect();
-    view_order.sort_by_key(|projection| projection.installations.is_empty());
+    // A card stays for anything that holds something for the person: a copy
+    // found, or a saved choice (even one whose program is gone: it still has
+    // its "Forget this choice").
+    let has_card =
+        |projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection| {
+            !projection.installations.is_empty()
+                || projection.selected.is_some()
+                || projection.stale_selected
+                || choices.contains_key(&projection.emulator_id.to_ascii_lowercase())
+        };
+    view_order.sort_by_key(|projection| !has_card(projection));
     // Emulators nothing was found for are one line each in one shut section at
     // the bottom, so the page stays as long as what the person actually has.
-    let split = view_order.partition_point(|projection| !projection.installations.is_empty());
+    let split = view_order.partition_point(|projection| has_card(projection));
     let (found, addable) = view_order.split_at(split);
     for projection in found.iter().copied() {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
