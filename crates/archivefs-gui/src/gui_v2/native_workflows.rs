@@ -8074,7 +8074,10 @@ mod lifecycle_setup_journey_tests {
         let shared = beside_offer(&id, BesideProfile::Shared);
         let separate = beside_offer(&id, BesideProfile::Separate);
         assert!(text.contains("Another version"), "{text}");
-        match (&shared, &separate) {
+        // The shared kind is held back by the page until it makes the backup
+        // first, so only the separate kind decides the button today.
+        let _ = &shared;
+        match (&Err::<(), String>(String::new()), &separate) {
             (Err(_), Err(reason)) => {
                 assert!(!text.contains("Install another version"), "{text}");
                 assert!(text.contains(reason.as_str()), "{text}");
@@ -8730,8 +8733,11 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
     let offers = [
         (
             BesideProfile::Shared,
+            // Not offered until the page makes the backup before the first start
+            // (one press with it): a copy installed now would refuse to start.
             app.emulator_download_page
-                .beside_offer(&id, BesideProfile::Shared),
+                .beside_offer(&id, BesideProfile::Shared)
+                .and(Err::<(), String>(SHARED_NOT_YET.to_owned())),
         ),
         (
             BesideProfile::Separate,
@@ -9396,6 +9402,8 @@ fn choose_installation(
     }
     choose_binding(app, context, emulator_id, &installation.exact_binding);
 }
+
+const SHARED_NOT_YET: &str = "EmuWiz cannot offer this yet: it must first back up your settings and saves before this version starts, and that step is not on this page yet.";
 
 const BESIDE_NOT_READ: &str = "EmuWiz is still reading its installed versions, or could not read them, so this version was not chosen. Press Look again.";
 
