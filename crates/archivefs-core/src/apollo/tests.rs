@@ -718,8 +718,9 @@ mod retroarch {
         for (override_name, left_out) in [("dizzy.cfg", true), ("other.cfg", false)] {
             let temp = tempfile::tempdir().unwrap();
             let play = Play::new(temp.path(), "true", "audio_volume = \"0.0\"\n");
-            // Where this style makes RetroArch look: beside the settings file.
-            let folder = temp.path().join("Core");
+            // Where RetroArch looks by default: the config folder beside the
+            // player's settings file.
+            let folder = play.config.parent().unwrap().join("config").join("Core");
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join(override_name), "audio_volume = \"-12.0\"\n").unwrap();
             play.choose(VisualPreset::ClassicCrt);
