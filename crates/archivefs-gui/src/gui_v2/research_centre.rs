@@ -818,6 +818,7 @@ impl App {
                     "ROSETTA Museum",
                     "Hidden menus, debug features and unused content.",
                 );
+                self.cheats_centre.known.measured_width = ui.available_width();
                 self.museum_library(ui);
                 self.cheats_centre
                     .known
