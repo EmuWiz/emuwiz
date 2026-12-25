@@ -1219,6 +1219,7 @@ pub(crate) fn zip_pcsx2_firmware(
 /// the ordinary Play reads (PlayStation 2 when `ps2`, else PlayStation).
 pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, system: &str) -> Option<String> {
     let LaunchReadinessInput::Plan {
+        plan,
         pcsx2,
         duckstation,
         ppsspp,
@@ -1234,8 +1235,12 @@ pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, system: &str) -> Op
     } else if system.eq_ignore_ascii_case("PSX") {
         duckstation.as_ref()?.verified_ps1_serial.clone()
     } else {
-        // GameCube and Wii: the disc's own ID is checked after unpacking.
-        None
+        // GameCube and Wii: the game ID the library knows (the same one Play
+        // passes to Dolphin), only for a plan filed as a Dolphin system.
+        plan.platform_id
+            .as_deref()
+            .filter(|platform| platform.eq_ignore_ascii_case(system))
+            .and(plan.game_key.clone())
     }
 }
 

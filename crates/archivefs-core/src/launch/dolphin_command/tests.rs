@@ -483,3 +483,52 @@ fn flatpak_checks_read_only_files_companions_and_symlink_ancestors() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     assert!(flatpak::inspect(&path).is_err());
 }
+
+/// Dolphin keeps saves, states and settings by the game's ID in its own user
+/// folder, never by where the file is: the same game from a loose file and from
+/// a temporary copy in another folder is started with the same program and the
+/// same user folder, and the path is the only thing that differs.
+#[test]
+fn the_same_game_from_two_places_differs_only_in_the_path_it_is_given() {
+    let loose = PathBuf::from("/games/GameCube/Made Up.iso");
+    let copy = PathBuf::from("/tmp/emuwiz-disc-play-1-abc/Made Up.iso");
+    for binding in [
+        default_native_binding("/usr/bin/dolphin-emu"),
+        explicit_root_binding("/opt/dolphin/dolphin-emu", "/opt/dolphin/User"),
+    ] {
+        let plan_of = |path: &PathBuf| {
+            build_dolphin_command_plan(&resolved(), &candidate(Some(path.clone())), &binding)
+                .command
+                .expect("a direct disc image launches")
+        };
+        let (from_loose, from_copy) = (plan_of(&loose), plan_of(&copy));
+        assert_eq!(from_loose.executable, from_copy.executable);
+        assert_eq!(from_loose.working_directory, from_copy.working_directory);
+        assert_eq!(from_loose.selection.game_id, from_copy.selection.game_id);
+        // Every argument but the path itself is the same, in the same place.
+        let strip = |arguments: &[OsString], path: &PathBuf| -> Vec<OsString> {
+            arguments
+                .iter()
+                .filter(|argument| argument.as_os_str() != path.as_os_str())
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            strip(&from_loose.arguments, &loose),
+            strip(&from_copy.arguments, &copy)
+        );
+        assert_eq!(from_loose.arguments.len(), from_copy.arguments.len());
+        assert!(
+            from_loose
+                .arguments
+                .iter()
+                .any(|a| a.as_os_str() == loose.as_os_str())
+        );
+        assert!(
+            from_copy
+                .arguments
+                .iter()
+                .any(|a| a.as_os_str() == copy.as_os_str())
+        );
+    }
+}
