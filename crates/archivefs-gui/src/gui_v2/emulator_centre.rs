@@ -178,7 +178,7 @@ impl App {
     /// per-emulator setup stays on the existing emulator page.
     pub(super) fn emulator_centre(&mut self, ui: &mut egui::Ui) {
         let all = match &self.environment {
-            Some(environment) => tiles(&environment.lifecycle),
+            Some(environment) => tiles(&environment.lifecycle, &environment.play_states),
             None => Vec::new(),
         };
         let (installed, rest): (Vec<&EmulatorTile>, Vec<&EmulatorTile>) =
@@ -472,7 +472,13 @@ fn install_count(
 
 /// The one state word for an emulator, used by its card in the Emulators list
 /// and by its card on the setup page so the two can never disagree.
-pub(super) fn projection_status(p: &EmulatorLifecycleProjection) -> TileStatus {
+///
+/// `play` is what Play itself would do (worked out on the worker); where it
+/// knows the emulator it decides, otherwise the lifecycle's own answer stands.
+pub(super) fn projection_status(
+    p: &EmulatorLifecycleProjection,
+    play: Option<&super::environment::PlayState>,
+) -> TileStatus {
     let installs = install_count(&p.emulator_id, &p.installations);
     let mut status = tile_status(p.state, installs, p.selected.is_some(), p.stale_selected);
     // Found, but not yet confirmed by the user: never "Ready".
@@ -487,16 +493,30 @@ pub(super) fn projection_status(p: &EmulatorLifecycleProjection) -> TileStatus {
     {
         status = TileStatus::NeedsSetup;
     }
-    status
+    use super::environment::PlayStateKind as K;
+    match (play.map(|play| play.kind), installs) {
+        (_, 0) | (None, _) => status,
+        // Ready keeps an update notice, but never hides a problem.
+        (Some(K::Ready), _) => match status {
+            TileStatus::UpdateAvailable => status,
+            _ => TileStatus::Ready,
+        },
+        (Some(K::ChooseOne), _) => TileStatus::ChooseInstall,
+        (Some(K::NeedsAttention), _) => TileStatus::NeedsSetup,
+        (Some(K::NotInstalled), _) => TileStatus::NotInstalled,
+    }
 }
 
 /// Tiles for every emulator, installed ones first, then by name.
-pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<EmulatorTile> {
+pub(super) fn tiles(
+    projections: &[EmulatorLifecycleProjection],
+    play_states: &std::collections::BTreeMap<String, super::environment::PlayState>,
+) -> Vec<EmulatorTile> {
     let mut out: Vec<EmulatorTile> = projections
         .iter()
         .map(|p| {
             let installs = install_count(&p.emulator_id, &p.installations);
-            let status = projection_status(p);
+            let status = projection_status(p, play_states.get(&p.emulator_id.to_lowercase()));
             let chosen = p
                 .installations
                 .iter()
@@ -646,10 +666,13 @@ mod tests {
             stale_selected: false,
             installations: Vec::new(),
         };
-        let all = tiles(&[
-            mk("zzz", LifecycleState::Missing),
-            mk("pcsx2", LifecycleState::Missing),
-        ]);
+        let all = tiles(
+            &[
+                mk("zzz", LifecycleState::Missing),
+                mk("pcsx2", LifecycleState::Missing),
+            ],
+            &Default::default(),
+        );
         assert!(
             all.iter()
                 .all(|t| !t.has_presets && t.primary == TileAction::SetUp)
