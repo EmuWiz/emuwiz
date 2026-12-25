@@ -1595,6 +1595,7 @@ pub(super) fn execute(
         } => {
             let mut scan_note = None;
             let mut scan_stopped_at = None;
+            let mut scan_stopped = None;
             let scan_warning = if scan {
                 let mut send = |progress| {
                     let _ = answers.send(Event::Progress { id, progress });
@@ -1608,6 +1609,12 @@ pub(super) fn execute(
                 }
                 .map_err(|error| error.to_string())?;
                 scan_stopped_at = control.stopped_at.take();
+                // A scan stopped early: what it had already saved, in its own numbers.
+                scan_stopped = scan_stopped_at.as_ref().map(|_| {
+                    super::scan_stopped::StoppedScan::of(
+                        summary.as_ref().map(|summary| &summary.counts),
+                    )
+                });
                 let note = summary.as_ref().and_then(scan_mount_note);
                 scan_note = note;
                 summary.as_ref().and_then(scan_warning_text)
@@ -1736,6 +1743,7 @@ pub(super) fn execute(
             library.scan_warning = scan_warning;
             library.scan_note = scan_note;
             library.scan_stopped_at = scan_stopped_at;
+            library.scan_stopped = scan_stopped;
             Ok(Payload::Library(Arc::new(library)))
         }
         Command::Filter {
