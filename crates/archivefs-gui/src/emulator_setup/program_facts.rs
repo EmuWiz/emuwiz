@@ -51,6 +51,8 @@ pub(crate) enum FactKind {
     Copies,
     /// Which xemu starts for an Xbox game, and the settings it may use.
     Xemu,
+    /// Which DuckStation Play starts, with the settings it may use.
+    DuckStation,
 }
 
 /// What a worker found out about installed programs.
@@ -66,7 +68,22 @@ pub(crate) enum ProgramFacts {
     },
     /// xemu's one decision with the settings folders it allows.
     Xemu(Box<XemuLook>),
+    /// What the shared resolver lets Play use for DuckStation.
+    DuckStation(Box<HeldSelection>),
 }
+
+/// A finished DuckStation selection, held. Two are the same when they say the
+/// same: the selection's types are not comparable, its text is.
+#[derive(Clone, Debug)]
+pub(crate) struct HeldSelection(pub(crate) super::profile_resolution::DuckStationLaunchSelection);
+
+impl PartialEq for HeldSelection {
+    fn eq(&self, other: &Self) -> bool {
+        format!("{:?}", self.0) == format!("{:?}", other.0)
+    }
+}
+
+impl Eq for HeldSelection {}
 
 /// What a worker worked out about xemu for one Xbox game: the one decision
 /// (`decide_xemu`) and the settings folders Play may use, all plain values.

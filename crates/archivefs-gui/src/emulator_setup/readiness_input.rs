@@ -559,6 +559,58 @@ pub(crate) fn xemu_roots_for_program(
     Some(xemu_roots_on(roots, program, managed))
 }
 
+/// What the shared resolver lets Play use for DuckStation, as the window may
+/// ask for it: held, never worked out here. `Err` says why nothing is known
+/// yet ("checking", or the drive that holds a copy does not answer), and
+/// nothing may start meanwhile. Tests work it out at once, on their own
+/// thread, unless one asks for the held route ([`HOLD_DUCKSTATION`]).
+pub(crate) fn held_duckstation_selection(
+    stores: &'static program_facts::Stores,
+    inputs: DuckStationResolutionInputs,
+) -> Result<DuckStationLaunchSelection, crate::emulator_setup::chosen_copy::Wait> {
+    held_duckstation_selection_with(stores, inputs, |inputs| select_for_launch(&inputs))
+}
+
+/// [`held_duckstation_selection`] with the look given (a stand-in for a drive
+/// that does not answer, in a test).
+pub(crate) fn held_duckstation_selection_with(
+    stores: &'static program_facts::Stores,
+    inputs: DuckStationResolutionInputs,
+    look: impl FnOnce(DuckStationResolutionInputs) -> DuckStationLaunchSelection + Send + 'static,
+) -> Result<DuckStationLaunchSelection, crate::emulator_setup::chosen_copy::Wait> {
+    use crate::emulator_setup::chosen_copy::Wait;
+    use crate::emulator_setup::program_facts::{FactKind, Facts, ProgramFacts, Subject};
+    #[cfg(test)]
+    if !HOLD_DUCKSTATION.get() {
+        return Ok(look(inputs));
+    }
+    let folders = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{inputs:?}").hash(&mut hasher);
+        hasher.finish()
+    };
+    let subject = Subject::now(FactKind::DuckStation, "DuckStation", "", folders, 0);
+    match program_facts::facts(stores, &subject, move || {
+        ProgramFacts::DuckStation(Box::new(program_facts::HeldSelection(look(inputs))))
+    }) {
+        Facts::Known(found) => match &*found {
+            ProgramFacts::DuckStation(held) => Ok(held.0.clone()),
+            _ => Err(Wait::BrokeOff),
+        },
+        Facts::Checking => Err(Wait::Checking),
+        Facts::NotAnswering => Err(Wait::NotAnswering),
+        Facts::BrokeOff => Err(Wait::BrokeOff),
+    }
+}
+
+// A test that wants the held route (the answer comes from a thread of its
+// own) sets this; every other test works the answer out at once.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HOLD_DUCKSTATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// [`xemu_roots_for_program`] on `roots` instead of the real home folder.
 pub(crate) fn xemu_roots_on(
     mut roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
@@ -2098,13 +2150,24 @@ impl ReadinessSources<'_> {
         // Launch consumes the shared resolver's answer for DuckStation: only
         // the pair it authorises is offered, and a refusal blocks DuckStation
         // outright instead of falling back to a separate discovery.
+        // Held, never read here: the resolver looks at the copies on a thread
+        // of its own, and the card says "Checking…" until it has answered.
+        let mut duckstation_wait: Option<crate::emulator_setup::chosen_copy::Wait> = None;
         let duckstation_selection: Option<DuckStationLaunchSelection> =
             DuckStationResolutionInputs::from_environment(
                 &self.readiness.emulator_setup_overrides,
                 &managed_duckstation_appimages,
             )
             .ok()
-            .map(|inputs| select_for_launch(&inputs));
+            .and_then(|inputs| {
+                match held_duckstation_selection(program_facts::shared(), inputs) {
+                    Ok(selection) => Some(selection),
+                    Err(wait) => {
+                        duckstation_wait = Some(wait);
+                        None
+                    }
+                }
+            });
         if let Some(selection) = &duckstation_selection {
             let discovery = &selection.discovery;
             let request = archivefs_core::patch_manager::DuckStationGameRequest {
@@ -2801,10 +2864,12 @@ impl ReadinessSources<'_> {
         // Whether the chosen copy is still there, and the other copies, are
         // read from the disk by a worker; the window is handed what is known.
         let platform_id = chosen_platform.clone().unwrap_or_default();
-        let still_looking = std::cell::RefCell::new(Vec::<(
-            String,
-            crate::emulator_setup::chosen_copy::Wait,
-        )>::new());
+        let still_looking = std::cell::RefCell::new(
+            duckstation_wait
+                .map(|wait| ("DuckStation".to_owned(), wait))
+                .into_iter()
+                .collect::<Vec<(String, crate::emulator_setup::chosen_copy::Wait)>>(),
+        );
         let known = |choice_id: &str| {
             use crate::emulator_setup::chosen_copy::Wait;
             use crate::emulator_setup::program_facts::Facts;
@@ -2853,7 +2918,8 @@ impl ReadinessSources<'_> {
                     crate::emulator_setup::program_facts::ProgramFacts::Copies {
                         problem, ..
                     } => problem.clone(),
-                    crate::emulator_setup::program_facts::ProgramFacts::Xemu(_) => None,
+                    crate::emulator_setup::program_facts::ProgramFacts::Xemu(_)
+                    | crate::emulator_setup::program_facts::ProgramFacts::DuckStation(_) => None,
                 }
             },
             |choice_id| {
@@ -2884,9 +2950,11 @@ impl ReadinessSources<'_> {
                         others,
                         ..
                     }) => others.clone(),
-                    Some(crate::emulator_setup::program_facts::ProgramFacts::Xemu(_)) | None => {
-                        Vec::new()
-                    }
+                    Some(
+                        crate::emulator_setup::program_facts::ProgramFacts::Xemu(_)
+                        | crate::emulator_setup::program_facts::ProgramFacts::DuckStation(_),
+                    )
+                    | None => Vec::new(),
                 }
             },
         );
@@ -4743,3 +4811,7 @@ mod xemu_choice_tests {
         set_in_memory_for_test("xemu", None);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "readiness_input_duckstation_held_tests.rs"]
+mod duckstation_held_tests;
