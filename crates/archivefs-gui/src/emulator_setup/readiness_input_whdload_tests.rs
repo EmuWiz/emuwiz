@@ -408,6 +408,57 @@ fn a_gone_fs_uae_holds_the_game_and_one_that_is_there_still_names_its_helper_set
     );
 }
 
+/// The same for the other emulator: a chosen Amiberry that has gone holds the
+/// game with the chosen program's own sentence, and nothing else starts by
+/// itself in its place (the game is not left to FS-UAE, nor to the helper
+/// message of an Amiberry that is not there).
+#[test]
+fn a_gone_amiberry_holds_the_game_and_nothing_else_starts_in_its_place() {
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let Some(game) = Game::new() else {
+        return;
+    };
+    let _worker = crate::storage_gate::as_worker();
+    launch_readiness_page::amiga_boot::use_roots(AmigaProfileDiscoveryRoots {
+        home: game.root.path().to_path_buf(),
+        xdg_config_home: game.root.path().join("config"),
+        xdg_data_home: game.root.path().join("data"),
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        known_version_outputs: Default::default(),
+    });
+    // What the computer has on its own PATH is shut out, so the test proves
+    // the same on every computer.
+    let _search = archivefs_core::patch_manager::search_path_for_test(Vec::new());
+    launch_readiness_page::amiga_boot::look_again();
+    let gone = game.root.path().join("Amiberry-gone.AppImage");
+    set_in_memory_for_test("Amiberry", Some(Choice::Path { path: gone.clone() }));
+    let input = game.input();
+    set_in_memory_for_test("Amiberry", None);
+    assert_eq!(plays(&input), None, "nothing starts by itself");
+    let candidate = candidate_of("amiberry", &input).expect("Amiberry is named");
+    assert!(
+        candidate
+            .blockers
+            .iter()
+            .all(|blocker| blocker.kind != LaunchBlockerKind::WhdloadHelperMissing),
+        "{:?}",
+        candidate.blockers
+    );
+    let held = card(&input).held_choice.expect("the game is held");
+    assert!(
+        held.line.contains("Amiberry") && !held.line.contains("helper program"),
+        "{}",
+        held.line
+    );
+    // Nobody chosen: as before, the card still says what Amiberry lacks.
+    set_in_memory_for_test("Amiberry", None);
+    launch_readiness_page::amiga_boot::look_again();
+    let plain = game.input();
+    assert_eq!(card(&plain).held_choice, None);
+}
+
 /// One healthy floppy image on a made-up computer with FS-UAE and Amiberry.
 struct Floppy {
     game: Game,
