@@ -1334,7 +1334,7 @@ mod tests {
             );
             assert_eq!(
                 offered(id),
-                [second.clone()],
+                std::slice::from_ref(&second),
                 "{id}: exactly the chosen one"
             );
             set_in_memory_for_test(
