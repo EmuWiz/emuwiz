@@ -2977,3 +2977,82 @@ fn pack_of(entry: &DatSourceConfigEntry) -> String {
     let (pack, _) = entry.ownership.imported_tosec_release_pack().unwrap();
     pack.to_string()
 }
+
+/// A pack's catalogue entries; `other` is one the catalogue check of the pack
+/// taken into use saves into the same list on its own thread.
+fn undo_race_list(dir: &Path) -> (PathBuf, PathBuf) {
+    let registry = dir.join("dat_sources.toml");
+    let entry = |id: &str| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{id}\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\nenabled = true\n\n[sources.ownership.imported_tosec_release_pack]\npack_id = \"new\"\nrelative_path = \"{id}.dat\"\n\n"
+        )
+    };
+    std::fs::write(&registry, entry("first")).unwrap();
+    let journal = prepare_undo(&registry, "new", Vec::new(), 42).unwrap();
+    std::fs::write(&registry, entry("first") + &entry("second")).unwrap();
+    (registry, journal)
+}
+
+/// What the catalogue check would save meanwhile: the list as it is now
+/// with one more entry, under a new revision.
+fn saved_meanwhile(registry: &Path, id: &str) {
+    let text = std::fs::read_to_string(registry).unwrap();
+    std::fs::write(
+        registry,
+        format!("{text}[[sources]]\nid = \"{id}\"\ndisplay_name = \"{id}\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\nenabled = true\n\n"),
+    )
+    .unwrap();
+}
+
+fn ids_in(registry: &Path) -> Vec<String> {
+    let (list, _) = crate::dat::sources::load_dat_sources_config_with_revision(registry).unwrap();
+    list.sources
+        .iter()
+        .flatten()
+        .map(|entry| entry.id.clone())
+        .collect()
+}
+
+#[test]
+fn undo_of_a_pack_update_tries_again_when_the_catalogue_check_saved_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, journal) = undo_race_list(dir.path());
+    let mut saves = 0;
+    let undone = undo_pack_update_between(&registry, &journal, 99, &mut || {
+        if saves == 0 {
+            saved_meanwhile(&registry, "checked");
+        }
+        saves += 1;
+    })
+    .expect("Undo reads the list again and finishes");
+    assert_eq!(saves, 2, "read again once");
+    assert_eq!(undone.removed_entries, 1);
+    // The pack's addition is gone; what the check saved meanwhile stays.
+    assert_eq!(ids_in(&registry), ["first", "checked"]);
+    assert!(!journal.exists(), "the update is marked undone");
+}
+
+#[test]
+fn undo_of_a_pack_update_still_changes_nothing_when_the_list_keeps_changing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, journal) = undo_race_list(dir.path());
+    let mut saves = 0;
+    let error = undo_pack_update_between(&registry, &journal, 99, &mut || {
+        saves += 1;
+        saved_meanwhile(&registry, &format!("checked{saves}"));
+    })
+    .expect_err("every try met another save");
+    assert_eq!(saves, UNDO_TRIES, "tried a bounded number of times");
+    assert!(
+        error
+            .to_string()
+            .contains(&crate::dat::sources::DatSourcesSaveError::ChangedElsewhere.to_string()),
+        "says why: {error}"
+    );
+    // Nothing of the undo was saved and it can be tried again.
+    assert_eq!(
+        ids_in(&registry),
+        ["first", "second", "checked1", "checked2", "checked3"]
+    );
+    assert!(journal.exists(), "the update is still there to undo");
+}
