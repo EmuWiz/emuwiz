@@ -72,6 +72,9 @@ const CHOOSABLE: &[Choosable] = &[
     choosable("cemu", "Cemu", "Cemu", Rule::Installation),
     choosable("dolphin", "Dolphin", "Dolphin", Rule::Installation),
     choosable("amiberry", "Amiberry", "Amiberry", Rule::Program),
+    choosable("atari800", "Atari800", "Atari800", Rule::Program),
+    choosable("beebjit", "beebjit", "beebjit", Rule::Program),
+    choosable("caprice32", "Caprice32", "Caprice32", Rule::Program),
     choosable("azahar", "Azahar", "Azahar", Rule::Program),
     choosable("desmume", "DeSmuME", "DeSmuME", Rule::Program),
     choosable("fsuae", "FS-UAE", "FS-UAE", Rule::Program),
@@ -1352,18 +1355,6 @@ mod tests {
         (
             "amiga_whdload",
             "it starts through Amiberry or FS-UAE and follows their choices",
-        ),
-        (
-            "atari800",
-            "its finder does not ask for the saved choice yet",
-        ),
-        (
-            "beebjit",
-            "its finder does not ask for the saved choice yet",
-        ),
-        (
-            "caprice32",
-            "its finder does not ask for the saved choice yet",
         ),
         (
             "dosbox-staging",

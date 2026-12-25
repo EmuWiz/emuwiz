@@ -235,7 +235,10 @@ fn a_start_beside_a_running_one_uses_the_choice_up_alone() {
 /// cannot be added without saying how its start ends the choice (the claim
 /// travels with the start and is ended in one place, the application's
 /// frame: `app_polling::poll_and_reconcile`, which also takes what a page's
-/// own state reports with `launch_choice::report_success`).
+/// own state reports with `launch_choice::report_success`). A start that
+/// carries no claim (a route without a plan, or a Play that cannot be traced
+/// to one candidate) never uses a one-time choice up: it stands. That is the
+/// rule, not an accident.
 #[test]
 fn every_start_route_is_listed_with_how_it_ends_the_one_time_choice() {
     // (file, text of the call, how many, claim handling that must be there)

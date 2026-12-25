@@ -446,6 +446,34 @@ pub fn discover() -> Result<Installation, InstallationError> {
         rom_roots.insert(1, home.join(".local/share/beebjit"));
     }
     search.extend(rom_roots.iter().cloned());
+    // The copy the player chose in Emulator Setup is the only one offered;
+    // one that has gone (or unreadable choices) offers none, so another copy
+    // never stands in for it.
+    let mut programs: Vec<PathBuf> = search
+        .iter()
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(EXECUTABLE))
+        .filter(|program| is_executable(program))
+        .collect();
+    if let Some(chosen) = crate::emulator_install_choice::get_in_force("beebjit")
+        .and_then(|choice| choice.path().map(Path::to_path_buf))
+        && chosen.file_name().is_some_and(|name| name == EXECUTABLE)
+        && is_executable(&chosen)
+        && !programs.contains(&chosen)
+    {
+        programs.push(chosen);
+    }
+    let programs =
+        crate::emulator_install_choice::prefer_chosen("beebjit", programs, PathBuf::as_path);
+    if crate::emulator_install_choice::get_in_force("beebjit").is_some() {
+        search = programs
+            .iter()
+            .filter_map(|program| program.parent().map(Path::to_path_buf))
+            .collect();
+        if search.is_empty() {
+            return Err(InstallationError::NotInstalled);
+        }
+    }
     discover_in(&search, &rom_roots)
 }
 
