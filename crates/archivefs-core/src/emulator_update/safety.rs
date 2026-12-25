@@ -402,6 +402,7 @@ impl Paths {
             ));
         }
         let parent = pin_directory(self.target.parent().unwrap())?;
+        let pm = parent.metadata().map_err(io_err)?;
         if !directory_is_private(&parent) {
             return Err(bad("target directory is not privately owned"));
         }

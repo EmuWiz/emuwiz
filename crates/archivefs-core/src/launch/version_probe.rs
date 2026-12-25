@@ -233,6 +233,7 @@ pub(crate) fn owner_and_mode_message(
     }
 }
 
+#[cfg(test)]
 /// [`check_file_mode`]'s rule on explicit facts, for tests and callers that
 /// hold no descriptor: setuid/setgid first, then the shared rule.
 pub(crate) fn check_owner_and_mode(
