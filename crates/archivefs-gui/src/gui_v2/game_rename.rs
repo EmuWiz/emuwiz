@@ -118,8 +118,8 @@ struct Applied {
 
 /// A step finished by its worker, taken by [`State::take_finished`].
 enum Finished {
-    Preview(u64, Result<GameRenamePreview, String>),
-    Apply(i64, Applied),
+    Preview(u64, Box<Result<GameRenamePreview, String>>),
+    Apply(i64, Box<Applied>),
 }
 
 /// Test seam: holds a worker until released.
@@ -574,18 +574,20 @@ impl State {
                 generation,
                 receiver,
             } => match receiver.try_recv() {
-                Ok(result) => Finished::Preview(*generation, result),
+                Ok(result) => Finished::Preview(*generation, Box::new(result)),
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => Finished::Preview(
                     *generation,
-                    Err("The preview stopped unexpectedly. Nothing was changed.".into()),
+                    Box::new(Err(
+                        "The preview stopped unexpectedly. Nothing was changed.".into(),
+                    )),
                 ),
             },
             Working::Apply {
                 archive_id,
                 receiver,
             } => match receiver.try_recv() {
-                Ok(applied) => Finished::Apply(*archive_id, applied),
+                Ok(applied) => Finished::Apply(*archive_id, Box::new(applied)),
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => return self.apply_stopped(),
             },
@@ -611,7 +613,7 @@ impl State {
             Finished::Preview(generation, result) => {
                 if generation == self.generation {
                     self.technical = None;
-                    self.preview = Some(match result {
+                    self.preview = Some(match *result {
                         Err(raw) => match plain_failure(&raw, true) {
                             Some(plain) => {
                                 self.technical = Some(raw);
@@ -624,7 +626,7 @@ impl State {
                 }
                 None
             }
-            Finished::Apply(archive_id, applied) => self.finish_apply(archive_id, applied),
+            Finished::Apply(archive_id, applied) => self.finish_apply(archive_id, *applied),
         }
     }
 
