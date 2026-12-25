@@ -593,27 +593,32 @@ mod launch {
     }
 
     #[test]
-    fn a_preferred_fallback_produces_a_launch_visible_notice_naming_the_pair() {
+    fn a_gone_chosen_copy_authorises_no_launch_and_says_so() {
         let machine = Machine::new();
-        let (exe, root) = machine.default_install("DuckStation", true, true);
+        let (exe, _root) = machine.default_install("DuckStation", true, true);
         let gone = machine.home.join("Applications/Gone");
         machine.remember(&EmulatorSelectionMode::Preferred(identity(
             &gone.join("DuckStation.AppImage"),
             &gone,
         )));
         let selection = selection(&machine, &[&exe]);
-        let notices = selection.authority.launch_notices();
-        let joined = notices.join("\n");
+        // The other installed copy is not offered to any start.
         assert!(
-            joined.contains("preferred DuckStation is unavailable"),
+            selection.discovery.profiles.is_empty(),
+            "{:?}",
+            selection.authority
+        );
+        assert!(matches!(
+            &selection.authority,
+            DuckStationLaunchAuthority::Refused { reason } if reason == CHOSEN_GONE
+        ));
+        let joined = selection.authority.launch_notices().join("\n");
+        assert!(joined.contains("you chose can't be found"), "{joined}");
+        assert!(
+            joined.contains("will not use any other installation"),
             "{joined}"
         );
-        assert!(joined.contains(&exe.display().to_string()), "{joined}");
-        assert!(joined.contains(&root.display().to_string()), "{joined}");
-        assert!(
-            joined.contains("saved preference was not changed"),
-            "{joined}"
-        );
+        assert!(!joined.contains("fallback"), "{joined}");
     }
 
     #[test]
