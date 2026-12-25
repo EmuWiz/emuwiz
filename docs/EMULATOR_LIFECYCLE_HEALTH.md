@@ -18,7 +18,10 @@ otherwise.
 
 Flatpak and system-package providers are read-only. They report who owns an
 installation; they never run `flatpak update`, `apt`, `dnf`, `pacman`, `sudo`,
-or another package mutation. Offline status affects remote freshness only:
+or another package mutation. That is true of this lifecycle layer only: the
+application's Emulator updates (`archivefs_core::emulator_maintenance`) can
+update a person's own Flatpaks, and system packages through the system's
+password prompt, after the person confirms. Offline status affects remote freshness only:
 local existence, selected binding, ownership, managed health, and existing
 readiness remain usable.
 
