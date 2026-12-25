@@ -662,6 +662,23 @@ fn status_line(
             ..Default::default()
         },
     );
+    // A game whose folder is not there now says so on the card, right after
+    // its status, so it survives the cut at the end of the line.
+    if let Some(drive) = game.drive_mark() {
+        job.append(
+            &format!("  ·  {drive}"),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: if blue {
+                    theme::blue::WARN
+                } else {
+                    ATTENTION_TEXT
+                },
+                ..Default::default()
+            },
+        );
+    }
     // One status per card. The catalogue half is added only where it says
     // something the status does not: "Verified · DAT: Not checked" and
     // "Verified · DAT: Verified" were two statements about one question.
@@ -3029,6 +3046,17 @@ impl App {
                                             ui.label(RichText::new(status).strong().color(colour))
                                         }
                                     };
+                                    if let Some(drive) = game.drive_mark() {
+                                        ui.label(
+                                            RichText::new(format!("Game folder: {drive}"))
+                                                .strong()
+                                                .color(if blue {
+                                                    theme::blue::WARN
+                                                } else {
+                                                    ATTENTION_TEXT
+                                                }),
+                                        );
+                                    }
                                     let dat =
                                         ui.label(format!("DAT: {}", game.dat_identity_summary()));
                                     if let Some(note) = game.weak_storage_note() {
