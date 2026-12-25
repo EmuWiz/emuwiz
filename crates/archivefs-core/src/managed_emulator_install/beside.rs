@@ -313,6 +313,10 @@ pub fn beside_offer_at(
             "A second {} with its own settings and saves is not available yet: EmuWiz's cheats, picture styles and restore must first stop writing to the ordinary folder while it is chosen.",
             spec.display_name
         )),
+        BesideProfile::Separate if matches!(spec.id, "pcsx2" | "rpcs3") => Err(format!(
+            "EmuWiz's own settings, patch and save tools for {} cannot yet tell two versions apart, so a second version with separate settings and saves is not offered yet.",
+            spec.display_name
+        )),
         BesideProfile::Separate => Err(format!(
             "EmuWiz has not shown that {} keeps everything in a folder of its own, so a second version with separate settings and saves is not offered.",
             spec.display_name

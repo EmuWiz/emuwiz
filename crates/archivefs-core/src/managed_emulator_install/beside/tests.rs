@@ -519,6 +519,20 @@ fn the_offer_is_one_answer_and_the_installer_obeys_it() {
     // other answer says why, in words.
     assert!(beside_offer("ppsspp", BesideProfile::Separate).is_ok());
     assert!(beside_offer("cemu", BesideProfile::Separate).is_ok());
+    // PCSX2 and RPCS3 are measured but EmuWiz's own tools cannot tell two
+    // versions apart yet: their own reason, and no other emulator gets it.
+    for id in ["pcsx2", "rpcs3"] {
+        let why = beside_offer(id, BesideProfile::Separate).unwrap_err();
+        assert!(
+            why.contains("cannot yet tell two versions apart"),
+            "{id}: {why}"
+        );
+    }
+    assert!(
+        !beside_offer("mgba", BesideProfile::Separate)
+            .unwrap_err()
+            .contains("cannot yet tell two versions apart")
+    );
     for (id, kind) in [
         ("mgba", BesideProfile::Shared),
         ("duckstation", BesideProfile::Separate),
@@ -1249,4 +1263,58 @@ fn shared_is_offered_for_no_emulator_while_it_is_not_ready() {
     }
     let why = beside_offer("ppsspp", BesideProfile::Shared).unwrap_err();
     assert!(why.contains("is not available yet"), "{why}");
+}
+
+#[test]
+fn a_separate_copy_that_was_last_started_is_never_in_plays_list_without_a_choice() {
+    use crate::emulator_install_choice::{Choice, all, prefer_chosen, set_in_memory_for_test};
+    use crate::launch::installation_known::KnownInstallRoots;
+    use crate::launch::installation_support::discover_known_programs;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let home = base.join("home");
+    let user_data = home.join(".local/share");
+    // The app's data folder lies where the finders look (under the user's data).
+    let root = user_data.join("emuwiz-data");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let bytes = program();
+    let own = install_beside_unchecked(
+        &root,
+        &plan_for("ppsspp", &bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    // Noted as last started, and NO saved choice.
+    set_in_memory_for_test("ppsspp", None);
+    crate::emulator_last_started::note_started(
+        "ppsspp",
+        Choice::Path {
+            path: own.executable_path.clone(),
+        },
+    );
+    assert!(all().is_empty(), "the choices hold nothing");
+    // The real list building: the finders, and the chosen programs added to it.
+    let known = KnownInstallRoots {
+        home: home.clone(),
+        user_data,
+        system_data: base.join("var"),
+        path_dirs: Vec::new(),
+    };
+    let found = discover_known_programs(&known);
+    assert!(
+        found.iter().all(|a| !a.path.starts_with(&root)),
+        "no finder looks into the copy's folder"
+    );
+    // Play's pick with that list (plus two ordinary programs, so that the
+    // automatic pick is asked): never the copy.
+    let mut items: Vec<PathBuf> = found.iter().map(|a| a.path.clone()).collect();
+    items.push(base.join("ordinary-one"));
+    items.push(base.join("ordinary-two"));
+    let picked = prefer_chosen("ppsspp", items, |p| p.as_path());
+    assert!(!picked.contains(&own.executable_path));
+    assert!(picked.iter().all(|p| !p.starts_with(&root)));
 }
