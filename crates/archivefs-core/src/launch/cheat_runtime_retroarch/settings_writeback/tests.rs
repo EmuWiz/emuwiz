@@ -33,6 +33,8 @@ config_save_on_exit = \"true\"\n"
             kept_dir: d.path().join("kept"),
             game: "Contra (USA)".into(),
             override_paths: None,
+            absent_at_launch: false,
+            template: String::new(),
         },
         _d: d,
     }
@@ -922,4 +924,144 @@ fn emuwizs_own_folders_below_the_pinned_folder_are_not_overrides() {
         matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
         "{r:?}"
     );
+}
+
+/// A start where the person had no settings file yet: RetroArch writes its
+/// settings into the launch's copy as it closes.
+fn absent_case() -> Case {
+    let mut c = case();
+    fs::remove_file(&c.w.real).unwrap();
+    c.w.absent_at_launch = true;
+    c.w.launched = "# --- generated ---\nconfig_save_on_exit = \"true\"\n".into();
+    c.w.owned = vec!["config_save_on_exit".into()];
+    fs::write(&c.w.copy, &c.w.launched).unwrap();
+    c
+}
+
+#[test]
+fn a_settings_file_that_did_not_exist_is_created_with_what_changed() {
+    let c = absent_case();
+    played(
+        &c,
+        &[("video_fullscreen", "true"), ("audio_volume", "-3.000000")],
+    );
+    let r = write_back(&c.w);
+    let Writeback::Saved { keys, backup } = &r else {
+        panic!("{r:?}");
+    };
+    assert!(keys.contains(&"video_fullscreen".to_string()), "{keys:?}");
+    let made = fs::read_to_string(&c.w.real).unwrap();
+    assert!(made.contains("video_fullscreen = \"true\""), "{made}");
+    assert!(made.contains("audio_volume = \"-3.000000\""), "{made}");
+    // What the launch set itself is not kept.
+    assert!(!made.contains("config_save_on_exit"), "{made}");
+    // There was nothing to back up: the way back is an empty file.
+    assert_eq!(fs::read(backup).unwrap(), Vec::<u8>::new());
+}
+
+/// A file somebody made while the game ran is a file like any other: what it
+/// says is newer, and only what it lacks is added.
+#[test]
+fn a_settings_file_that_appeared_during_play_is_not_replaced() {
+    let c = absent_case();
+    played(
+        &c,
+        &[("video_fullscreen", "true"), ("audio_volume", "-6.000000")],
+    );
+    fs::write(&c.w.real, "audio_volume = \"3.000000\"\n").unwrap();
+    let r = write_back(&c.w);
+    assert!(matches!(&r, Writeback::KeptAside { .. }), "{r:?}");
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(now.contains("audio_volume = \"3.000000\""), "{now}");
+    assert!(now.contains("video_fullscreen = \"true\""), "{now}");
+}
+
+/// A file that was there at launch and is gone is not made again: that is
+/// not "no file yet".
+#[test]
+fn a_file_that_was_there_and_is_gone_is_not_made_again() {
+    let c = case();
+    played(&c, &[("video_fullscreen", "true")]);
+    fs::remove_file(&c.w.real).unwrap();
+    let r = write_back(&c.w);
+    assert!(matches!(&r, Writeback::NotSaved(_)), "{r:?}");
+    assert!(!c.w.real.exists());
+}
+
+/// Creating never replaces a file that is there.
+#[test]
+fn create_new_never_replaces_a_file() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("retroarch.cfg");
+    create_new(&path, b"a = \"1\"\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"a = \"1\"\n");
+    assert!(create_new(&path, b"b = \"2\"\n").is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"a = \"1\"\n");
+    // No half-made file is left beside it.
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+/// A value the player cleared in the menu is saved as empty (it is a change
+/// of a setting the file has); a setting with no value that the file lacks is
+/// still nothing to add.
+#[test]
+fn a_value_the_player_cleared_is_saved_as_empty() {
+    let c = case();
+    played(
+        &c,
+        &[("audio_volume", ""), ("a_new_setting_with_no_value", "")],
+    );
+    let r = write_back(&c.w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["audio_volume"]),
+        "{r:?}"
+    );
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(now.contains("audio_volume = \"\""), "{now}");
+    assert!(!now.contains("a_new_setting_with_no_value"), "{now}");
+}
+
+/// A value that was not valid text is skipped, never written garbled; the
+/// valid ones beside it are saved.
+#[test]
+fn a_value_that_was_not_text_is_skipped_and_the_rest_is_saved() {
+    let c = case();
+    played(&c, &[("video_fullscreen", "true")]);
+    let mut bytes = fs::read(&c.w.copy).unwrap();
+    bytes.extend_from_slice(b"video_font_path = \"/fonts/\xff\xfe.ttf\"\n");
+    fs::write(&c.w.copy, bytes).unwrap();
+    let r = write_back(&c.w);
+    assert!(
+        matches!(&r, Writeback::Saved { keys, .. } if keys == &["video_fullscreen"]),
+        "{r:?}"
+    );
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(!now.contains("video_font_path"), "{now}");
+}
+
+/// RetroArch starts a new settings file from the packaged one: the file made
+/// here begins with it, and a setting changed during play is on top.
+#[test]
+fn a_new_settings_file_begins_with_the_packaged_settings() {
+    let mut c = absent_case();
+    c.w.template = "# packaged\nassets_directory = \"/usr/share/retroarch/assets\"\n\
+video_fullscreen = \"false\"\n"
+        .into();
+    c.w.launched = format!("{}{}", c.w.template, c.w.launched);
+    fs::write(&c.w.copy, &c.w.launched).unwrap();
+    played(&c, &[("video_fullscreen", "true")]);
+    let r = write_back(&c.w);
+    let Writeback::Saved { backup, .. } = &r else {
+        panic!("{r:?}");
+    };
+    let made = fs::read_to_string(&c.w.real).unwrap();
+    assert!(made.starts_with("# packaged\n"), "{made}");
+    assert!(
+        made.contains("assets_directory = \"/usr/share/retroarch/assets\""),
+        "{made}"
+    );
+    assert!(made.contains("video_fullscreen = \"true\""), "{made}");
+    assert!(!made.contains("video_fullscreen = \"false\""), "{made}");
+    // Still nothing to back up: the way back is an empty file.
+    assert_eq!(fs::read(backup).unwrap(), Vec::<u8>::new());
 }
