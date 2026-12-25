@@ -956,6 +956,13 @@ impl RuleState {
             };
             // Earlier parts that finished are told first, so "every game"
             // in the stopped part's account is never read as all of them.
+            // The stopped part's technical details stay at the very end.
+            let (line, technical) = match line.split_once(" Technical details: ") {
+                Some((words, detail)) => {
+                    (words.to_string(), format!(" Technical details: {detail}"))
+                }
+                None => (line.clone(), String::new()),
+            };
             let first = if done_counts.games > 0 {
                 format!(
                     "{} got their new names first (Undo in History puts them back). Then: ",
@@ -964,7 +971,7 @@ impl RuleState {
             } else {
                 String::new()
             };
-            message = format!("{first}{line}{rest}");
+            message = format!("{first}{line}{rest}{technical}");
         }
         if !kept_paths.is_empty() {
             message = with_kept_line(
@@ -1297,7 +1304,11 @@ impl App {
             // An Undo started from the interrupted-rename card reads History
             // (and so the card) again however it ended.
             let from_card = std::mem::take(&mut self.interrupted_rename_undoing);
-            if !renamed.is_empty() || from_card {
+            // A rename that did not finish (stopped part-way, or a part
+            // stopped as a whole) reads History too, so the card it sends
+            // the person to is there at once (window demonstration
+            // 2026-12-25: the card appeared only after a restart).
+            if !renamed.is_empty() || from_card || self.rename_rule.apply_ended.0 {
                 self.game_rename.reload_pending = true;
                 self.send(0, super::Command::LoadRepairHistory);
             }
@@ -1528,6 +1539,15 @@ pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRena
             games(rename.renamed),
             has(rename.renamed),
             name(rename.renamed)
+        ));
+    }
+    if rename.in_flight > 0 {
+        // Window demonstration 2026-12-25: 160 had new names on disk, the
+        // record had marked 128; never a count the record cannot prove.
+        text.push_str(&format!(
+            " {} {} being renamed when it stopped: each has either its new name or its old one, and Undo checks each.",
+            games(rename.in_flight),
+            if rename.in_flight == 1 { "was" } else { "were" },
         ));
     }
     if rename.not_reached > 0 {

@@ -1228,6 +1228,9 @@ pub(crate) struct InterruptedRename {
     /// Of `renamed`, the games of steps of this rename that had finished:
     /// Undo puts them back too.
     pub finished_renamed: usize,
+    /// Games EmuWiz was renaming when it stopped: the record cannot say
+    /// whether each has its new name or its old one (Undo checks each).
+    pub in_flight: usize,
 }
 
 /// The card's first line for an Undo that was itself interrupted.
@@ -1323,6 +1326,11 @@ pub(crate) fn interrupted_renames(
                     .iter()
                     .flat_map(|b| b.entries.iter())
                     .filter(|e| is_game_entry(e) && e.state == EntryState::Planned)
+                    .count(),
+                in_flight: left
+                    .iter()
+                    .flat_map(|b| b.entries.iter())
+                    .filter(|e| is_game_entry(e) && e.state == EntryState::Applying)
                     .count(),
                 stopped_at_unix: entries()
                     .flat_map(|e| [e.applied_at_unix, e.rolled_back_at_unix])
@@ -2376,6 +2384,33 @@ mod tests {
     /// Owner point 4 (2026-12-25): an interrupted bulk rename left in two
     /// steps is ONE card; its words say how many games have new names, how
     /// many were not reached, and what Undo does.
+    /// Window demonstration 2026-12-25: a game the record shows in flight is
+    /// counted on its own, never as renamed or not reached.
+    #[test]
+    fn a_game_in_flight_is_counted_on_its_own_on_the_card() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let mut t = interrupted_rename_in("1766000000070-inflight", false);
+        assert_eq!(t.state, T::Applying);
+        // A second game, in flight when EmuWiz stopped.
+        let mut second = t.entries[0].clone();
+        second.source_path = PathBuf::from("/nonexistent/roms/b.nes");
+        second.destination_path = PathBuf::from("/nonexistent/roms/B (USA).nes");
+        second.state = EntryState::Applying;
+        second.applied_at_unix = None;
+        t.entries.push(second);
+        assert!(is_game_entry(t.entries.last().unwrap()));
+        write(journal.path(), &t);
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].in_flight, 1);
+        let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
+        assert!(
+            words.contains("1 game was being renamed when it stopped"),
+            "{words}"
+        );
+    }
+
     #[test]
     fn an_interrupted_bulk_rename_in_two_steps_is_one_card_with_plain_words() {
         use archivefs_core::dat::rename_apply::model::TransactionState as T;
