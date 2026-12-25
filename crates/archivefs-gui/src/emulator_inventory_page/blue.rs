@@ -440,6 +440,41 @@ impl EmulatorInventoryPageState {
         );
     }
 
+    /// For another page's "Update" button: opens this page's centred review for
+    /// the emulator at `executable` (the program path of the card). Needs the
+    /// last update check; without one it says to check first and changes
+    /// nothing. The review window then shows on whatever page is open.
+    pub(crate) fn request_update_review(
+        &mut self,
+        ctx: &egui::Context,
+        executable: &Path,
+    ) -> Result<(), String> {
+        let Some(report) = &self.update_report else {
+            return Err("Check for emulator updates first.".into());
+        };
+        let Some(update) = report
+            .results
+            .iter()
+            .find(|r| r.executable_path == executable && r.status == UpdateStatus::UpdateAvailable)
+            .cloned()
+        else {
+            return Err("No update is known for this program.".into());
+        };
+        let Some(installation) = self.inventory.as_ref().and_then(|i| {
+            i.installations
+                .iter()
+                .find(|i| i.executable_path == executable)
+                .cloned()
+        }) else {
+            return Err("This program is no longer in the emulator list.".into());
+        };
+        if self.blue_busy() {
+            return Err("EmuWiz is busy with another emulator task.".into());
+        }
+        self.start_review(ctx, installation, update);
+        Ok(())
+    }
+
     fn start_review(
         &mut self,
         ctx: &egui::Context,
