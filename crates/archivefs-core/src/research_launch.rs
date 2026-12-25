@@ -714,7 +714,7 @@ fn ask_flatpak_about_input(flatpak: &Path) -> bool {
         }
     }
     let mut said = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         let _ = stderr.take(64 * 1024).read_to_string(&mut said);
     }
     input_device_is_known(&said)
