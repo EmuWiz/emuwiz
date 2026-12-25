@@ -171,6 +171,105 @@ fn managed_snapshot_stages_without_activation_and_keeps_hashes() {
     assert!(preview.differs_from_active);
 }
 
+/// "Use this pack?" is answered once for a pack. Preparing the pack in use
+/// again (a start that carries on an import, or the same pack imported once
+/// more) stores another time of preparing and so another digest, but it is
+/// the same pack with the same catalogues: it does not differ from the one in
+/// use, also after a restart, so it is not offered again. Other ticks, a
+/// changed catalogue or another pack still differ and are still asked.
+#[test]
+fn the_pack_in_use_prepared_again_does_not_differ_from_the_one_in_use() {
+    let (fixture, inventory, selections) = managed_fixture();
+    let (store_root, store) = managed_store();
+    let first = store
+        .stage_release_pack(&inventory, &selections, 123)
+        .unwrap();
+    // Nothing is in use yet: it differs, and the question is asked.
+    assert!(
+        store
+            .preview_activation(&first)
+            .unwrap()
+            .differs_from_active
+    );
+    let in_use = store.activate(&first, None).unwrap().active.sha256;
+
+    // The same pack with the same ticks, prepared again later.
+    let again = store
+        .stage_release_pack(&inventory, &selections, 456)
+        .unwrap();
+    assert_ne!(
+        again.validated.snapshot.sha256, in_use,
+        "the time of preparing gives it another digest"
+    );
+    assert!(again.snapshot.holds_the_same_as(&first.snapshot));
+    assert!(
+        !store
+            .preview_activation(&again)
+            .unwrap()
+            .differs_from_active,
+        "the pack in use is not offered again"
+    );
+
+    // After a restart: the store is opened again from its folder.
+    drop(store);
+    let store = TosecManagedSnapshotStore::new(store_root.path().join("tosec-snapshots")).unwrap();
+    let after_restart = store
+        .stage_release_pack(&inventory, &selections, 789)
+        .unwrap();
+    assert!(
+        !store
+            .preview_activation(&after_restart)
+            .unwrap()
+            .differs_from_active,
+        "nor after a restart"
+    );
+
+    // More catalogues ticked: that is something new to use.
+    let mut more = selections.clone();
+    more.insert(find_dat(&inventory, "ZX Spectrum - Demos").selection_key());
+    let wider = store.stage_release_pack(&inventory, &more, 790).unwrap();
+    assert!(!wider.snapshot.holds_the_same_as(&first.snapshot));
+    assert!(
+        store
+            .preview_activation(&wider)
+            .unwrap()
+            .differs_from_active
+    );
+
+    // A catalogue whose content changed is new as well.
+    std::fs::write(
+        fixture
+            .pack_root
+            .join("Amiga/Amiga - Games - Floppy (TOSEC-v2021-01-09).dat"),
+        AMIGA_GAMES_FLOPPY_DAT.replace("Another Game", "Changed Game"),
+    )
+    .unwrap();
+    let changed_inventory = inventory_release_pack(&fixture.pack_root).unwrap();
+    let changed = store
+        .stage_release_pack(&changed_inventory, &selections, 791)
+        .unwrap();
+    assert!(
+        store
+            .preview_activation(&changed)
+            .unwrap()
+            .differs_from_active
+    );
+
+    // Another pack with the very same catalogue is still another pack.
+    let (_other_fixture, other_inventory, other_selections) = managed_fixture();
+    assert_ne!(other_inventory.pack_id, inventory.pack_id);
+    let other = store
+        .stage_release_pack(&other_inventory, &other_selections, 792)
+        .unwrap();
+    assert!(!other.snapshot.holds_the_same_as(&first.snapshot));
+    assert!(
+        store
+            .preview_activation(&other)
+            .unwrap()
+            .differs_from_active
+    );
+}
+
 #[test]
 fn managed_snapshot_activation_history_rollback_and_offline_load_work() {
     let (fixture, inventory, selections) = managed_fixture();

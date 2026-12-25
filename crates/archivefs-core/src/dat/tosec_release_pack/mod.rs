@@ -1284,6 +1284,23 @@ pub struct TosecManagedSnapshot {
     pub dats: Vec<(TosecManagedDat, Vec<u8>)>,
 }
 
+impl TosecManagedSnapshot {
+    /// Whether this is the same pack holding the same catalogue files as
+    /// `other`: the same pack id, and the same files by path and content.
+    /// When it was prepared does not count, although it is part of what is
+    /// stored and so gives every preparation a digest of its own.
+    pub fn holds_the_same_as(&self, other: &Self) -> bool {
+        fn files(snapshot: &TosecManagedSnapshot) -> BTreeSet<(&Path, &str)> {
+            snapshot
+                .dats
+                .iter()
+                .map(|(dat, _)| (dat.relative_path.as_path(), dat.content_sha256.as_str()))
+                .collect()
+        }
+        self.pack_id == other.pack_id && files(self) == files(other)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TosecSnapshotPreview {
     pub release_identifier: String,
@@ -1573,6 +1590,13 @@ impl TosecManagedSnapshotStore {
             candidate.snapshot.release_version.as_deref(),
             current_active_release.as_deref(),
         );
+        // Preparing the pack in use once more gives another digest, because
+        // the time of preparing is stored with it. It is still the same pack
+        // with the same catalogues, so it is not offered as something new to
+        // use: the person has answered that question for this pack.
+        let same_as_active = active
+            .as_ref()
+            .is_some_and(|active| candidate.snapshot.holds_the_same_as(active));
         Ok(TosecSnapshotPreview {
             release_identifier: candidate.snapshot.pack_id.clone(),
             release_version: candidate.snapshot.release_version.clone(),
@@ -1582,7 +1606,7 @@ impl TosecManagedSnapshotStore {
             categories,
             media,
             current_active_release,
-            differs_from_active: preview.changed,
+            differs_from_active: preview.changed && !same_as_active,
             revision_comparison,
             validation_warnings: preview.warnings,
         })
