@@ -67,6 +67,7 @@ pub(crate) mod script_for_tests {
 pub(crate) mod disc_zip;
 mod dolphin_profile_guidance;
 mod dolphin_stop;
+pub(crate) mod ended_words;
 mod failure_notice;
 mod fbneo;
 mod mame_software;
@@ -2745,10 +2746,14 @@ impl StandaloneLaunchState {
                 (!self.was_cancelled()).then(|| error.clone())
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
-                process.stopped_early()
+                process
+                    .stopped_early_report()
+                    .and_then(|report| exit_failure_text("xemu", report))
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
-                process.stopped_early()
+                process
+                    .stopped_early_report()
+                    .and_then(|report| exit_failure_text("Xenia", report))
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(process)))) => {
                 process.exit_report().and_then(mgba::exit_failure)
@@ -2808,21 +2813,10 @@ impl StandaloneLaunchState {
 
     /// What went wrong in words, where the particulars are long.
     pub(crate) fn failure_message(&self) -> Option<&'static str> {
-        let early = match &self.tracked {
-            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
-                process.stopped_early()
-            }
-            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
-                process.stopped_early()
-            }
-            _ => None,
-        };
-        early
-            .map(|_| "The emulator closed soon after starting.")
-            .or_else(|| {
-                self.crash_words()
-                    .map(|_| "The emulator stopped unexpectedly.")
-            })
+        // An early end of xemu or Xenia is worded by `ended_words` itself: its
+        // sentence comes with the failure text.
+        self.crash_words()
+            .map(|_| "The emulator stopped unexpectedly.")
     }
 
     /// The game the one-time choice in force belongs to; set each frame so a
@@ -4165,8 +4159,37 @@ impl RetroArchLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            // The program's own wording of what failed (for a refusal its kind and
+            // reason, for a failed start the system's message), not the Rust
+            // debug text of the error value.
+            Some((_, RetroArchLaunchStage::Failed { error })) => {
+                Some(launch_error_message(error).1)
+            }
             Some((_, RetroArchLaunchStage::FailedCheats { message })) => Some(message.clone()),
+            // RetroArch ended with an error that Daedalus names: the same words
+            // as the Launch page, its output only under Technical details.
+            Some((
+                _,
+                RetroArchLaunchStage::Exited {
+                    process,
+                    failure: Some(notice),
+                    ..
+                },
+            )) => Some(ended_words::failure_text_with(
+                &notice.plain_sentence(),
+                process.exit_report(),
+            )),
+            Some((
+                _,
+                RetroArchLaunchStage::ExitedCheats {
+                    session,
+                    failure: Some(notice),
+                    ..
+                },
+            )) => Some(ended_words::failure_text_with(
+                &notice.plain_sentence(),
+                session.process().and_then(|process| process.exit_report()),
+            )),
             _ => None,
         }
     }
@@ -4841,7 +4864,15 @@ impl DolphinLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            Some((_, DolphinLaunchStage::Failed { error })) => Some(ended_words::with_detail(
+                dolphin_launch_error_message(error).0,
+                &format!("{error:?}"),
+            )),
+            // Dolphin ended almost at once with an error: said in plain words,
+            // what it printed only in the technical part.
+            Some((_, DolphinLaunchStage::Exited { process, .. })) => process
+                .stopped_early_report()
+                .and_then(|report| exit_failure_text("Dolphin", report)),
             _ => None,
         }
     }
@@ -5027,7 +5058,13 @@ impl Pcsx2LaunchState {
             return Some(detail);
         }
         match &self.tracked {
-            Some((_, Pcsx2LaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            Some((_, Pcsx2LaunchStage::Failed { error })) => Some(ended_words::with_detail(
+                pcsx2_launch_error_message(error).0,
+                &format!("{error:?}"),
+            )),
+            Some((_, Pcsx2LaunchStage::Exited { process })) => process
+                .stopped_early_report()
+                .and_then(|report| exit_failure_text("PCSX2", report)),
             _ => None,
         }
     }
@@ -8689,7 +8726,14 @@ fn show_candidate(
             Some(Ok(request)) => {
                 ui.add_space(6.0);
                 let playlist = retroarch_playlist(candidate, retroarch);
+                // RetroArch keeps a saved disk for these systems too (C64/128,
+                // Amstrad CPC, X68000, PC-88): its Reset and "Use this one
+                // again" belong beside its Play, as for a standalone emulator.
+                let kept_row = retroarch_kept_disk_row(&request);
                 show_launch_action(ui, retroarch_launch_state, request, playlist);
+                if let Some(row) = kept_row {
+                    kept_disk::show(ui, standalone_launch_state, &row, None);
+                }
             }
             // Say why Play is withheld instead of leaving a Ready card with no
             // action. Refusals for a candidate that never reached Ready are
@@ -8891,7 +8935,9 @@ fn atari800_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
     }
 }
 
-/// The same honest wording for any adapter: a process result only.
+/// The same honest wording for any adapter: a process result only. A start
+/// that ended with an error is said in plain words, never with what the
+/// program printed (that is in [`exit_failure_text`]'s technical part).
 fn exit_line(
     name: &str,
     report: &archivefs_core::launch::process_spawn::ProcessExitReport,
@@ -8900,18 +8946,19 @@ fn exit_line(
         Ok(status) if status.success() => {
             format!("{name} exited normally; this does not prove the game ran.")
         }
-        Ok(status) => {
-            let stderr = String::from_utf8_lossy(&report.stderr);
-            let stderr = stderr.trim();
-            if stderr.is_empty() {
-                format!("{name} failed: {status}")
-            } else {
-                let shown: String = stderr.chars().take(400).collect();
-                format!("{name} failed: {status} · {shown}")
-            }
-        }
-        Err(error) => format!("{name} could not be watched to completion: {error}"),
+        _ => ended_words::of_failed_exit(name, report)
+            .map_or_else(|| format!("{name} was closed."), |words| words.sentence),
     }
+}
+
+/// What a launch state keeps when an emulator ended with an error: the plain
+/// sentence, then the technical part. `None` for a normal close and for a stop
+/// the player or EmuWiz asked for.
+fn exit_failure_text(
+    name: &str,
+    report: &archivefs_core::launch::process_spawn::ProcessExitReport,
+) -> Option<String> {
+    ended_words::failure_text(name, report)
 }
 
 pub(crate) fn show_standalone_launch_action(
@@ -9628,6 +9675,17 @@ pub(crate) fn waiting_for_close_sentence(game: &str) -> String {
     )
 }
 
+/// The game the saved-disk panel is shown for beside RetroArch's Play: the
+/// selected content where RetroArch plays from a saved disk EmuWiz keeps
+/// (`game_working_copy::applies`), nothing where it does not.
+fn retroarch_kept_disk_row(request: &RetroArchLaunchRequest) -> Option<std::path::PathBuf> {
+    archivefs_core::launch::game_working_copy::applies(
+        &request.expected_platform_id,
+        &request.selected_content_path,
+    )
+    .then(|| request.selected_content_path.clone())
+}
+
 /// Renders the user-facing "Play" action for one eligible candidate while
 /// retaining the adapter name for technical clarity,
 /// entirely from an owned snapshot of `launch_state` so the click handler
@@ -10157,6 +10215,8 @@ mod melonds_tests;
 mod retroarch_cheat_sets_tests;
 #[cfg(test)]
 mod retroarch_cheats_tests;
+#[cfg(test)]
+mod retroarch_kept_disk_tests;
 #[cfg(test)]
 pub(crate) use retroarch_cheats_tests::TestProbe;
 #[cfg(test)]

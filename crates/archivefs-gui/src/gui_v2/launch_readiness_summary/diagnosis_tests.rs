@@ -315,8 +315,12 @@ fn an_emulator_that_closes_immediately_is_described_without_guessing() {
     let mut summary = summary_for(&[]);
     summary.attempt = Some(attempt);
     let text = text_of(&summary);
-    assert!(text.contains("The emulator closed shortly after it was started."));
-    assert!(text.contains("EmuWiz cannot yet tell why it closed."));
+    assert!(text.contains(super::diagnosis::QUICK_CLOSE_EMULATOR));
+    assert!(text.contains("If you closed it yourself, there's nothing to do."));
+    assert_eq!(
+        super::diagnosis::quick_close_headline("The emulator"),
+        super::diagnosis::QUICK_CLOSE_EMULATOR
+    );
     for claim in [
         "crashed",
         "failed",
@@ -1971,4 +1975,64 @@ fn two_blockers_of_one_cause_with_different_sentences_are_two_points_the_program
     ]);
     assert_eq!(same.findings.len(), 1, "{:?}", same.findings);
     assert_eq!(same.findings[0].technical.len(), 2);
+}
+
+#[test]
+fn a_whdload_refusal_with_its_own_sentence_says_it_instead_of_a_safety_check() {
+    for kind in [
+        LaunchBlockerKind::WhdloadTargetMissing,
+        LaunchBlockerKind::WhdloadSlaveMissing,
+        LaunchBlockerKind::WhdloadProfileAmbiguous,
+        LaunchBlockerKind::WhdloadTargetUnsupported,
+        LaunchBlockerKind::WhdloadSlaveNotBound,
+    ] {
+        let summary = blocked_on("fsuae", &[kind]);
+        assert_eq!(summary.findings.len(), 1, "{kind:?}");
+        assert_eq!(
+            summary.findings[0].title, "EmuWiz will not start this Amiga game as it is",
+            "{kind:?}"
+        );
+        let text = text_of(&summary);
+        assert!(
+            !text.contains("can't safely prepare this launch"),
+            "{kind:?}"
+        );
+        assert!(text.contains("technical detail for"), "{kind:?}: {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_start_that_ended_with_an_error_shows_its_sentence_and_keeps_the_program_text_technical() {
+    let text = crate::launch_readiness_page::ended_words::failure_text(
+        "mGBA",
+        &archivefs_core::launch::process_spawn::ProcessExitReport {
+            status: Ok(std::os::unix::process::ExitStatusExt::from_raw(256)),
+            stderr: b"bad frobnicator 7 in a made-up place\n".to_vec(),
+        },
+    )
+    .unwrap();
+    let failure = LaunchFailure::new(None, text);
+    assert_eq!(failure.reason, "mGBA started, then stopped with an error.");
+    assert!(failure.technical.contains("bad frobnicator 7"));
+    assert_eq!(
+        classify_start_failure(&failure.technical),
+        StartFailure::EmulatorStopped
+    );
+}
+
+#[test]
+fn a_start_that_failed_shows_its_sentence_and_keeps_the_rendered_error_technical() {
+    let message = "Dolphin failed to launch.";
+    let technical = crate::launch_readiness_page::ended_words::with_detail(
+        message,
+        "Spawn(Spawn(Os { code: 2, kind: NotFound, message: \"No such file\" }))",
+    );
+    let failure = LaunchFailure::new(Some(message), technical);
+    assert_eq!(failure.reason, message);
+    assert!(failure.technical.contains("Os { code: 2"));
+    assert_eq!(
+        classify_start_failure(&failure.technical),
+        StartFailure::ProgramMissing
+    );
 }
