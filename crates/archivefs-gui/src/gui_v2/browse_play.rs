@@ -626,6 +626,9 @@ fn readiness_sentence(game: &Game) -> &'static str {
     }
 }
 
+/// The card's words for a game whose drive is not connected.
+const DRIVE_AWAY_CHECKS_KEPT: &str = "Drive not connected · checks kept";
+
 /// Platform, identity and DAT state on one line, without conflating them.
 fn status_line(
     game: &Game,
@@ -639,7 +642,15 @@ fn status_line(
         // The card has room for a few words: the long form (platform known,
         // game not yet identified) is in Game Details and the hover text.
         None if status == "Platform recognised · Game not yet identified" => {
-            "Not verified".to_string()
+            // A game whose drive is known to be away has not lost its
+            // checks: they come back with the drive. "Not verified" is for
+            // games that really have none (read from the stored folder
+            // state; never a guess from a failed read).
+            if game.storage_disconnected() && !game.storage_pending {
+                DRIVE_AWAY_CHECKS_KEPT.to_string()
+            } else {
+                "Not verified".to_string()
+            }
         }
         None => status.to_string(),
     };
@@ -4116,5 +4127,38 @@ mod empty_list_tests {
             hidden_by(&filter, 0),
             vec!["Nothing in the list fits what you have chosen.".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod drive_away_status_tests {
+    use super::{DRIVE_AWAY_CHECKS_KEPT, status_line};
+    use archivefs_core::catalogue_health::FolderState;
+
+    fn words(storage: Option<FolderState>) -> String {
+        let mut game = crate::gui_v2::library::Game::from_archive(crate::gui_v2::tests::archive(
+            1,
+            "Made Up Game",
+            Some("SNES"),
+        ));
+        game.storage = storage;
+        status_line(&game, 300.0, true, None).text
+    }
+
+    /// A game whose drive is known to be away says so and that its checks
+    /// are kept (they return with the drive); it never says "Not verified".
+    #[test]
+    fn a_game_on_a_drive_that_is_away_says_its_checks_are_kept() {
+        let text = words(Some(FolderState::Away));
+        assert!(text.contains(DRIVE_AWAY_CHECKS_KEPT), "{text}");
+        assert!(!text.contains("Not verified"), "{text}");
+    }
+
+    /// A game that is there and really has no check still says "Not verified".
+    #[test]
+    fn a_game_that_is_here_without_a_check_still_says_not_verified() {
+        let text = words(None);
+        assert!(text.contains("Not verified"), "{text}");
+        assert!(!text.contains("Drive not connected"), "{text}");
     }
 }
