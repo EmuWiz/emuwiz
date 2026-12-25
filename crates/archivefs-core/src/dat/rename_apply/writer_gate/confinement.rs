@@ -281,8 +281,11 @@ struct Evidence {
     identity: (String, (u64, u64)),
     namespace: PathBuf,
     process_namespace: PathBuf,
-    /// The peer's user namespace: its capabilities hold only inside it.
-    user_namespace: PathBuf,
+    /// The kernel identity (device, inode) of the peer's user namespace:
+    /// its capabilities hold in it and in every namespace below it.
+    user_namespace: Option<(u64, u64)>,
+    /// The peer's network namespace (read only for a capable peer).
+    network_namespace: PathBuf,
     /// It holds capabilities (see [`powers`]).
     capable: bool,
     root: (u64, u64),
@@ -299,7 +302,11 @@ fn descriptor_mount(fdinfo: &Path) -> Option<u64> {
         .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
 }
 
-fn evidence(table: &Path, pid: u32) -> Option<Evidence> {
+fn evidence(
+    table: &Path,
+    pid: u32,
+    user_identity: &dyn Fn(&Path) -> Option<(u64, u64)>,
+) -> Option<Evidence> {
     let process = table.join(pid.to_string());
     let root = std::fs::metadata(process.join("root")).ok()?;
     let working_folder = std::fs::read_link(process.join("cwd")).ok()?;
@@ -316,7 +323,12 @@ fn evidence(table: &Path, pid: u32) -> Option<Evidence> {
         namespace: std::fs::read_link(process.join("ns/mnt")).ok()?,
         process_namespace: std::fs::read_link(process.join("ns/pid")).ok()?,
         user_namespace: if capable {
-            std::fs::read_link(process.join("ns/user")).ok()?
+            Some(user_identity(&process.join("ns/user"))?)
+        } else {
+            None
+        },
+        network_namespace: if capable {
+            std::fs::read_link(process.join("ns/net")).ok()?
         } else {
             PathBuf::new()
         },
@@ -336,6 +348,12 @@ pub(super) struct Inspector<'a> {
     /// Journal folders and game folders of the work in hand.
     pub working: &'a [PathBuf],
     pub mount_of: &'a dyn Fn(&Path) -> Option<u64>,
+    /// Whether the user namespace behind a `ns/user` handle lies strictly
+    /// below this process's own (see [`peer_is_below_us`]).
+    pub peer_below: &'a dyn Fn(&Path) -> bool,
+    /// The kernel identity (device, inode) of the namespace a `ns/user`
+    /// handle leads to.
+    pub user_identity: &'a dyn Fn(&Path) -> Option<(u64, u64)>,
 }
 
 impl Inspector<'_> {
@@ -354,7 +372,7 @@ impl Inspector<'_> {
             .map_err(|_| "this process's own mount namespace could not be read")?;
         let own_root = std::fs::metadata(own_process.join("root"))
             .map_err(|_| "this process's own root could not be read")?;
-        let before = evidence(self.table, pid)
+        let before = evidence(self.table, pid, self.user_identity)
             .ok_or("its mounts, open files or privileges could not be read, or it can remount")?;
         // The same namespace proves nothing here (the profile proof covers
         // that case); another root would make paths incomparable.
@@ -376,18 +394,24 @@ impl Inspector<'_> {
         // identities), never a name or a variable. In our own user namespace
         // the same capabilities could remount anything.
         if before.capable {
-            let own_user_namespace = std::fs::read_link(own_process.join("ns/user"))
-                .map_err(|_| "this process's own user namespace could not be read")?;
-            if before.user_namespace == own_user_namespace {
-                return Err("it holds capabilities in this process's own user namespace");
+            // Capabilities hold in their own user namespace and in every
+            // namespace below it. They are harmless to us only if that
+            // namespace is shown to lie strictly below ours; a sibling, an
+            // ancestor (the checking EmuWiz may itself run in a container,
+            // with the peer a real root process outside it), our own, or
+            // anything not shown is conflicting.
+            if before.user_namespace.is_none()
+                || !(self.peer_below)(&self.table.join(pid.to_string()).join("ns/user"))
+            {
+                return Err(
+                    "its capabilities are not shown to be confined to a user namespace below this process's own",
+                );
             }
             // In our network namespace it could reach this user's abstract
             // sockets (services that write for it, such as another EmuWiz).
             let own_network = std::fs::read_link(own_process.join("ns/net"))
                 .map_err(|_| "this process's own network namespace could not be read")?;
-            let peer_network = std::fs::read_link(self.table.join(pid.to_string()).join("ns/net"))
-                .map_err(|_| "its network namespace could not be read")?;
-            if own_network == peer_network {
+            if before.network_namespace == own_network {
                 return Err("it holds capabilities in this process's network namespace");
             }
         }
@@ -455,7 +479,8 @@ impl Inspector<'_> {
             }
         }
         between();
-        let after = evidence(self.table, pid).ok_or("it could not be read a second time")?;
+        let after = evidence(self.table, pid, self.user_identity)
+            .ok_or("it could not be read a second time")?;
         if after != before {
             return Err("its mounts or open files changed while they were read");
         }
@@ -464,6 +489,55 @@ impl Inspector<'_> {
         }
         Ok(())
     }
+}
+
+/// The kernel identity of the namespace a `ns/*` handle leads to.
+fn namespace_identity(handle: &Path) -> Option<(u64, u64)> {
+    let file = std::fs::File::open(handle).ok()?;
+    let facts = file.metadata().ok()?;
+    Some((facts.dev(), facts.ino()))
+}
+
+/// Whether the user namespace behind this `ns/user` handle lies strictly
+/// BELOW this process's own: walking up from it (`NS_GET_PARENT`) meets ours
+/// after at least one step. Capabilities held there reach only namespaces
+/// below it, never ours. Positive proof only: an error (EPERM included, which
+/// also means "the parent is outside what we may see"), a walk of more than 32
+/// steps, or never meeting ours is "not shown", and not shown counts as
+/// conflicting. A sibling or an ancestor is never shown below us.
+fn peer_is_below_us(handle: &Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // _IO(0xb7, 2)
+    const NS_GET_PARENT: libc::c_ulong = 0xb702;
+    let Some(ours) = namespace_identity(Path::new("/proc/self/ns/user")) else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(handle) else {
+        return false;
+    };
+    let mut current = OwnedFd::from(file);
+    for _ in 0..32 {
+        // SAFETY: a plain ioctl on an open namespace descriptor; the result
+        // is a new descriptor owned here, or -1.
+        let parent = unsafe { libc::ioctl(current.as_raw_fd(), NS_GET_PARENT) };
+        if parent < 0 {
+            return false;
+        }
+        // SAFETY: `parent` is a fresh descriptor returned by the kernel
+        // that nothing else owns.
+        current = unsafe { OwnedFd::from_raw_fd(parent) };
+        let Ok(facts) = std::fs::File::from(match current.try_clone() {
+            Ok(copy) => copy,
+            Err(_) => return false,
+        })
+        .metadata() else {
+            return false;
+        };
+        if (facts.dev(), facts.ino()) == ours {
+            return true;
+        }
+    }
+    false
 }
 
 /// Journal folders and game folders this process is working on, remembered
@@ -495,6 +569,8 @@ pub(super) fn verified_confined(table: &Path, pid: u32, environment: &Environmen
         environment,
         working: &working,
         mount_of: &mount_id_of,
+        peer_below: &peer_is_below_us,
+        user_identity: &namespace_identity,
     }
     .confined(pid, || {})
     .is_some()
@@ -513,6 +589,8 @@ pub(in crate::dat::rename_apply) fn why_not_confined(pid: u32) -> Option<&'stati
         environment: &environment,
         working: &working,
         mount_of: &mount_id_of,
+        peer_below: &peer_is_below_us,
+        user_identity: &namespace_identity,
     }
     .examine(pid, || {})
     .err()

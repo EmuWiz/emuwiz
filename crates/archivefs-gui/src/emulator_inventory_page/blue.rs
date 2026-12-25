@@ -749,6 +749,10 @@ impl EmulatorInventoryPageState {
                 .cloned();
             ui.push_id(("blue_update", &result.executable_path), |ui| {
                 ui.group(|ui| {
+                    // Every row the full width of the page, so rows line up
+                    // and a long note wraps inside its row instead of running
+                    // across the page.
+                    ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(result.emulator.label());
                         if let Some(row) = &row {
