@@ -8,6 +8,10 @@
 //! a child of this test program with its own HOME and data folder.
 
 use super::*;
+use crate::bios_projection::{
+    BiosProjectionAction, BiosProjectionApplyError, apply_confirmation, apply_plan,
+    inspect_master_root, plan_for_emulator, rollback_plan,
+};
 use crate::emulator_download::{EmulatorHttpResponse, EmulatorTransferContext, sha256_hex};
 use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
 use crate::patch_manager::{
@@ -498,6 +502,47 @@ fn save_folder(emulator: &'static str) {
     assert_eq!(fs::read(folder.join("slot.bin")).unwrap(), b"played on");
 }
 
+/// One real BIOS file linked into the ordinary folder, and taken out again.
+fn bios_files(emulator: &'static str) {
+    let player = Player::new(emulator);
+    let master = player.work.join("bios");
+    fs::create_dir_all(&master).unwrap();
+    fs::write(master.join("mcpx_1.0.bin"), b"bios").unwrap();
+    // Neither emulator has a BIOS row of its own to link today, so a plan
+    // that does write is given this emulator's name.
+    let mut plan = plan_for_emulator(&inspect_master_root(&master).unwrap(), "xemu");
+    plan.requirements.truncate(1);
+    plan.matches.truncate(1);
+    plan.actions.truncate(1);
+    plan.emulator = emulator_download_spec(emulator)
+        .unwrap()
+        .display_name
+        .into();
+    let linked = player.ordinary.join("mcpx_1.0.bin");
+    plan.requirements[0].target.path = Some(linked.clone());
+    let BiosProjectionAction::CreateFileLink { target, .. } = &mut plan.actions[0] else {
+        panic!("the plan must write");
+    };
+    target.path = Some(linked.clone());
+    let said = |error| match error {
+        BiosProjectionApplyError::Io(text) => text,
+        other => format!("{other:?}"),
+    };
+    let confirmation = apply_confirmation(1);
+    player.refused("linking a BIOS file", || {
+        apply_plan(&plan, &player.ordinary, &confirmation)
+            .map(drop)
+            .map_err(said)
+    });
+    let done = apply_plan(&plan, &player.ordinary, &confirmation).unwrap();
+    assert!(linked.is_symlink());
+    player.refused("removing a linked BIOS file", || {
+        rollback_plan(&done).map_err(said)
+    });
+    rollback_plan(&done).unwrap();
+    assert!(!linked.is_symlink());
+}
+
 /// Does nothing in an ordinary run; the tests below start it with a case.
 #[test]
 fn separate_proof_child_entry() {
@@ -515,6 +560,7 @@ fn separate_proof_child_entry() {
         "cheats" => cheats_and_mods(emulator),
         "single" => single_save(emulator),
         "folder" => save_folder(emulator),
+        "bios" => bios_files(emulator),
         other => panic!("unknown case {other}"),
     }
     println!("proof finished: {case}");
@@ -573,4 +619,9 @@ fn a_single_save_is_not_restored_or_undone_while_a_separate_copy_is_chosen() {
 #[test]
 fn a_save_folder_is_not_restored_or_undone_while_a_separate_copy_is_chosen() {
     in_a_home_of_its_own("folder");
+}
+
+#[test]
+fn bios_files_are_not_linked_or_removed_while_a_separate_copy_is_chosen() {
+    in_a_home_of_its_own("bios");
 }
