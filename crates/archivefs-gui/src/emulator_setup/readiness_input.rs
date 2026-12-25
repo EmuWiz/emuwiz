@@ -3077,6 +3077,7 @@ impl ReadinessSources<'_> {
             archivefs_core::launch::apply_zipped_cartridge_save_safety(
                 &mut plan,
                 &discovery.zipped_save_findings,
+                selected_game_identity_report.and_then(archivefs_core::launch::zipped_member_name),
             );
         }
         // A Satellaview broadcast needs the player's own BIOS. The file is read
