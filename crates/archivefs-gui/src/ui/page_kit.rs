@@ -319,6 +319,52 @@ pub(crate) fn card_frame<R>(
         })
 }
 
+/// A line of text that wraps inside the room it has, even when it holds a
+/// long word with no spaces (a folder path): such a word is broken at the
+/// edge instead of making the whole page wider than the window.
+pub(crate) fn wrapping_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    colour: egui::Color32,
+    strong: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(1.0);
+    let font = egui::FontId::proportional(size);
+    let longest = text
+        .split_whitespace()
+        .map(|word| {
+            ui.painter()
+                .layout_no_wrap(word.to_owned(), font.clone(), colour)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let colour = if strong {
+        ui.visuals().strong_text_color()
+    } else {
+        colour
+    };
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color: colour,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: usize::MAX,
+        break_anywhere: longest > width,
+        overflow_character: None,
+    };
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter().galley(rect.min, galley, colour);
+    response
+}
+
 /// A card that is much taller than its neighbours (one opened to show its
 /// details) is not a reason to stretch the neighbours.
 const OPENED_CARD_RATIO: f32 = 1.5;
@@ -599,6 +645,32 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_path_wraps_inside_its_room_instead_of_widening_the_page() {
+        let context = egui::Context::default();
+        let mut measured = Vec::new();
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(300.0, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let words = "The safety copy needs about 17 MB free, in \
+                            /mnt/some-long-drive-name/library-folder-with-a-long-name/data (62 GB is free).";
+                        measured.push(wrapping_text(ui, words, 14.0, egui::Color32::WHITE, false).rect);
+                    },
+                );
+            });
+        });
+        let rect = measured[0];
+        assert!(
+            rect.width() <= 301.0,
+            "text is {} px wide in 300",
+            rect.width()
+        );
+        assert!(rect.height() > 30.0, "it wrapped onto several rows");
+    }
+
     #[test]
     fn one_opened_card_does_not_make_the_whole_row_tall() {
         // Three closed cards of about 140 px and one opened to 520 px.
