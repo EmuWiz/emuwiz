@@ -162,3 +162,65 @@ fn bench_titles_on_a_copied_library() {
         start.elapsed().as_secs_f64()
     );
 }
+
+/// ORACLE FINDINGS 19.2: a title change whose library write is refused (the
+/// library busy) leaves no receipt the page would list as "is now" with an
+/// Undo, the title as it was, and plain words.
+#[test]
+fn a_refused_title_write_leaves_no_receipt_and_says_nothing_changed() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let before = f.title(0);
+    f.database
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER refuse_titles BEFORE UPDATE OF display_name ON archives \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    let refused = f
+        .database
+        .apply_title_changes(&receipts, &[f.request(0, "Advance Wars (USA)")])
+        .expect_err("the write is refused");
+    assert!(
+        refused.starts_with("EmuWiz is saving something else in your library right now."),
+        "{refused}"
+    );
+    assert!(refused.contains("Nothing was changed."), "{refused}");
+    assert_eq!(f.title(0), before);
+    assert!(
+        title_receipts(&receipts)
+            .iter()
+            .all(|receipt| receipt.state == TitleState::Undone),
+        "no receipt to list as done: {:?}",
+        title_receipts(&receipts)
+    );
+}
+
+/// A receipt left Applying is marked applied only when the library shows
+/// its change; one whose change never reached the library stays unlisted.
+#[test]
+fn an_applying_receipt_is_settled_from_the_library() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let applied = f
+        .database
+        .apply_title_changes(&receipts, &[f.request(0, "Changed")])
+        .unwrap();
+    let id = applied.receipt_id.unwrap();
+    let mut left = title_receipts(&receipts).remove(0);
+    left.state = TitleState::Applying;
+    save_receipt(&receipts, &left).unwrap();
+    // A second receipt that never reached the library.
+    let mut never = left.clone();
+    never.id = "titles-never".into();
+    never.changes[0].new_title = "Never written".into();
+    save_receipt(&receipts, &never).unwrap();
+    f.database
+        .apply_title_changes(&receipts, &[f.request(1, "Two again")])
+        .unwrap();
+    let all = title_receipts(&receipts);
+    let state = |id: &str| all.iter().find(|r| r.id == id).unwrap().state;
+    assert_eq!(state(&id), TitleState::Applied);
+    assert_eq!(state("titles-never"), TitleState::Applying);
+}

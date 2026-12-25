@@ -504,7 +504,13 @@ impl TitleHistory {
                 .read_at
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
         {
-            self.receipts = title_receipts(&dir);
+            // A receipt still Applying is never shown as done (its change
+            // may not have reached the library; the next title change
+            // settles it on the worker).
+            self.receipts = title_receipts(&dir)
+                .into_iter()
+                .filter(|receipt| receipt.state != TitleState::Applying)
+                .collect();
             self.read_at = Some(Instant::now());
         }
         if self.receipts.is_empty() {

@@ -2625,18 +2625,51 @@ pub fn apply_game_rename_batch_detailed(
 
 /// The cause of a stopped step in plain words, without the "Nothing was
 /// changed" the refusal carries (it is no longer true once files moved).
-fn plain_cause(cause: &str) -> String {
+/// A cause in words a player reads, and the raw text kept as technical
+/// detail (MORPHEUS 2026-12-25: no paths, process numbers or database text
+/// in the sentence itself).
+struct Cause {
+    words: String,
+    detail: Option<String>,
+}
+
+impl Cause {
+    /// " Technical details: ..." to end a message with, or nothing.
+    fn technical(&self) -> String {
+        self.detail
+            .as_ref()
+            .map(|detail| format!(" Technical details: {detail}"))
+            .unwrap_or_default()
+    }
+}
+
+fn plain_cause(cause: &str) -> Cause {
     let cause = cause.trim();
     if crate::dat::rename_apply::writer_gate::is_older_writer_refusal(cause) {
         let marker = format!(
             "{}: ",
             crate::dat::rename_apply::writer_gate::OLDER_WRITER_RUNNING
         );
-        if let Some(start) = cause.find(&marker) {
+        let list = cause.find(&marker).map(|start| {
             let rest = &cause[start + marker.len()..];
-            let list = rest.split(". It does not").next().unwrap_or(rest);
-            return format!("another EmuWiz that is already running stayed open: {list}");
-        }
+            rest.split(". It does not")
+                .next()
+                .unwrap_or(rest)
+                .to_string()
+        });
+        return Cause {
+            words:
+                "another EmuWiz that is already running (an older version of EmuWiz) stayed open"
+                    .into(),
+            detail: Some(list.unwrap_or_else(|| cause.to_string())),
+        };
+    }
+    let lower = cause.to_lowercase();
+    if lower.contains("database is locked") || lower.contains("database is busy") {
+        return Cause {
+            words: "EmuWiz was saving something else in your library at the time".into(),
+            detail: Some(cause.to_string()),
+        };
     }
     let mut cause = cause.to_string();
     for tail in ["Nothing was changed.", "Nothing was changed"] {
@@ -2647,7 +2680,10 @@ fn plain_cause(cause: &str) -> String {
                 .to_string();
         }
     }
-    cause
+    Cause {
+        words: cause,
+        detail: None,
+    }
 }
 
 /// "1 game", "3 games": a count with its own words.
@@ -2905,7 +2941,8 @@ fn apply_batch_inner(
     });
     if let Some(cause) = cause {
         *gate_closed = refused_by_gate;
-        let cause = plain_cause(&cause);
+        let said = plain_cause(&cause);
+        let (cause, technical) = (said.words.clone(), said.technical());
         let (renamed, not_reached): (Vec<PathBuf>, Vec<PathBuf>) = previews
             .iter()
             .map(|preview| preview.source.clone())
@@ -2919,17 +2956,19 @@ fn apply_batch_inner(
             // disk for any entry in flight. What the person meets next
             // depends on whether the record could be ended.
             return Err(match &put_back {
-                None => format!("The rename did not complete ({cause}). Nothing was changed."),
+                None => format!(
+                    "The rename did not complete ({cause}). Nothing was changed.{technical}"
+                ),
                 Some(Ok(done))
                     if done.rollback.result
                         == crate::dat::rename_apply::RollbackResult::FullyRolledBack =>
                 {
                     format!(
-                        "The rename did not complete ({cause}). Every game has its old name again."
+                        "The rename did not complete ({cause}). Every game has its old name again.{technical}"
                     )
                 }
                 Some(_) => format!(
-                    "The rename did not complete ({cause}). Every game still has its old name, but EmuWiz could not finish its History record, so these games are not renamed again until you press Undo on the card at the top of Rename Games."
+                    "The rename did not complete ({cause}). Every game still has its old name, but EmuWiz could not finish its History record, so these games are not renamed again until you press Undo on the card at the top of Rename Games.{technical}"
                 ),
             });
         }
@@ -2939,12 +2978,12 @@ fn apply_batch_inner(
             }
             Some(Err(why)) => format!(
                 " EmuWiz could not give them their old names again: {}.",
-                plain_cause(why)
+                plain_cause(why).words
             ),
             None => String::new(),
         };
         let message = format!(
-            "The rename stopped part-way: {} and {} (they keep their old names). Why: {cause}.{back} These games are not renamed again until you press Undo on the card at the top of Rename Games: the old names come back.",
+            "The rename stopped part-way: {} and {} (they keep their old names). Why: {cause}.{back} These games are not renamed again until you press Undo on the card at the top of Rename Games: the old names come back.{technical}",
             count(
                 renamed.len(),
                 "game has its new name",

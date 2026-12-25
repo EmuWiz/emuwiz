@@ -134,7 +134,53 @@ pub fn title_receipts(dir: &Path) -> Vec<TitleReceipt> {
     receipts
 }
 
+/// What the person reads when the library refused a write: never the raw
+/// database text, which stays as technical detail (MORPHEUS 2026-12-25).
+/// `nothing_changed` only where the write is known not to have happened.
+pub fn library_busy_words(raw: &str, nothing_changed: bool) -> String {
+    let busy = {
+        let lower = raw.to_lowercase();
+        lower.contains("database is locked") || lower.contains("database is busy")
+    };
+    let head = if busy {
+        "EmuWiz is saving something else in your library right now. Try again in a moment."
+    } else {
+        "EmuWiz could not save this in your library."
+    };
+    let tail = if nothing_changed {
+        " Nothing was changed."
+    } else {
+        " Check History before trying again."
+    };
+    format!("{head}{tail} (Technical details: {raw})")
+}
+
 impl Database {
+    /// A receipt left `Applying` (EmuWiz stopped between writing it and the
+    /// library change) is shown as done only once the library shows the
+    /// change: then it is marked applied, so its Undo is offered. Otherwise
+    /// it stays as it is and the page does not list it.
+    fn settle_applying_title_receipts(&self, dir: &Path) {
+        for mut receipt in title_receipts(dir)
+            .into_iter()
+            .filter(|receipt| receipt.state == TitleState::Applying)
+        {
+            let at_new = receipt.changes.iter().any(|change| {
+                self.connection
+                    .query_row(
+                        "SELECT display_name FROM archives WHERE id = ?1",
+                        [change.archive_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .is_ok_and(|title| title == change.new_title)
+            });
+            if at_new {
+                receipt.state = TitleState::Applied;
+                let _ = save_receipt(dir, &receipt);
+            }
+        }
+    }
+
     /// Changes the shown titles of `requests` as one undoable change.
     pub fn apply_title_changes(
         &mut self,
@@ -142,6 +188,7 @@ impl Database {
         requests: &[TitleRequest],
     ) -> Result<TitleApplied, String> {
         let mut done = TitleApplied::default();
+        self.settle_applying_title_receipts(dir);
         let mut changes = Vec::new();
         for request in requests {
             let skip = |why: &str| (request.path.clone(), why.to_string());
@@ -212,17 +259,33 @@ impl Database {
             changes,
         };
         save_receipt(dir, &receipt)?;
-        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
-        for change in &receipt.changes {
-            done.changed += set_title(
-                &transaction,
-                change.archive_id,
-                &change.old_title,
-                &change.new_title,
-                &search_form(&change.new_title),
-            )?;
-        }
-        transaction.commit().map_err(|e| e.to_string())?;
+        let written = (|| {
+            let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
+            let mut changed = 0;
+            for change in &receipt.changes {
+                changed += set_title(
+                    &transaction,
+                    change.archive_id,
+                    &change.old_title,
+                    &change.new_title,
+                    &search_form(&change.new_title),
+                )?;
+            }
+            transaction.commit().map_err(|e| e.to_string())?;
+            Ok::<usize, String>(changed)
+        })();
+        let changed = match written {
+            Ok(changed) => changed,
+            Err(raw) => {
+                // The savepoint rolled back: no title changed. Its receipt
+                // goes, so the page never says a title "is now" anything; if
+                // it cannot go, it stays Applying, which the page never
+                // lists as done.
+                let _ = std::fs::remove_file(receipt_path(dir, &receipt.id));
+                return Err(library_busy_words(&raw, true));
+            }
+        };
+        done.changed += changed;
         receipt.state = TitleState::Applied;
         // The titles are changed and the receipt that undoes them is on disk;
         // failing to mark it finished must not report the change as failed.
