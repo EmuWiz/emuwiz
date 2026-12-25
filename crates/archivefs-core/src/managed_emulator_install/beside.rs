@@ -308,6 +308,12 @@ pub fn beside_offer_at(
                 shared_offer_at(spec.id, &shared_profile_root(spec.id)?)
             }
         },
+        // Installing and choosing it works, but Play cannot start it: the
+        // offer would promise what the Play button then refuses.
+        BesideProfile::Separate if PLAY_REFUSES_THE_DOWNLOAD.contains(&spec.id) => Err(format!(
+            "EmuWiz cannot start games with the official {} download yet, so it does not offer a second version of it.",
+            spec.display_name
+        )),
         BesideProfile::Separate if SEPARATE_MEASURED.contains(&spec.id) && SEPARATE_PROTECTED => {
             Ok(())
         }
@@ -329,6 +335,10 @@ pub fn beside_offer_at(
 /// Emulators measured to write only into a moved HOME (first start, second
 /// start, nothing outside): evidence in the owner ledger, 2026-12-25.
 const SEPARATE_MEASURED: &[&str] = &["ppsspp", "cemu"];
+/// Measured, but Play refuses the kind of program EmuWiz downloads (Cemu's
+/// AppImage: `runtime_profile_refusal` on the launch page asks for a native program).
+/// Take an entry out only once Play has started that download in the window.
+const PLAY_REFUSES_THE_DOWNLOAD: &[&str] = &["cemu"];
 /// Every EmuWiz feature that writes an emulator's settings or saves asks the
 /// shared question first (R4). Flip only when that is in.
 const SEPARATE_PROTECTED: bool = true;
