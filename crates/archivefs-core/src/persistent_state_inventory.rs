@@ -789,9 +789,14 @@ enum CoreData {
 
 /// `None` for a file of a kind games save in: it is listed as before.
 fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
-    let inside: Vec<String> = path
-        .strip_prefix(root)
-        .unwrap_or(path)
+    // A root may be the file itself (a save confirmed by a witnessed session
+    // is read again on its own): then it is judged by its own name.
+    let relative = match path.strip_prefix(root) {
+        Ok(inside) if inside.as_os_str().is_empty() => path.file_name().map_or(path, Path::new),
+        Ok(inside) => inside,
+        Err(_) => path,
+    };
+    let inside: Vec<String> = relative
         .components()
         .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
         .collect();
@@ -801,57 +806,15 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("");
-    if matches!(
-        extension,
-        "ini" | "cfg" | "conf" | "json" | "xml" | "yml" | "yaml" | "toml" | "txt" | "log"
-    ) || matches!(
-        extension,
-        "uidcache" | "cache" | "vkshadercache" | "shadercache"
-    ) || folders.iter().any(|folder| {
-        matches!(
-            folder.as_str(),
-            "config" | "cfg" | "cache" | "shadercache" | "logs" | "dump" | "screenshots"
-        )
-    }) {
-        return Some(CoreData::SettingsOrCache);
-    }
-    // The Dolphin core's own `User` folder: GameCube card saves (`.gci`, or a
-    // card folder) and a Wii game's `title/<kind>/<id>/data` are saves; the
-    // rest of `GC` and `Wii` belongs to the console.
-    if let Some(user) = folders.iter().position(|folder| folder == "user") {
-        match folders.get(user + 1).map(String::as_str) {
-            Some("gc") => {
-                let card = extension == "gci"
-                    || folders[user + 2..].iter().any(|f| f.starts_with("card "));
-                return (!card).then_some(CoreData::ConsoleSystem);
-            }
-            Some("wii") => {
-                let rest = &folders[user + 2..];
-                let game_data = rest.len() >= 4
-                    && rest[0] == "title"
-                    && rest[1] != "00000001"
-                    && rest[3] == "data";
-                return (!game_data).then_some(CoreData::ConsoleSystem);
-            }
-            _ => {}
-        }
-    }
     // Folders cores keep whole saves in, whatever the files are called: the
     // PSP's memory stick SAVEDATA (data, PARAM.SFO and icons belong together),
-    // WHDLoad's per-game saves and the NVRAM folders of MAME-based cores.
+    // WHDLoad's per-game saves, the NVRAM folders of MAME-based cores and
+    // Citra's SD card. Checked first, so no other rule can hide them.
     if folders
         .iter()
-        .any(|folder| matches!(folder.as_str(), "savedata" | "whdsaves" | "nvram"))
+        .any(|folder| matches!(folder.as_str(), "savedata" | "whdsaves" | "nvram" | "sdmc"))
     {
         return None;
-    }
-    // A core's own support files beside the saves (the Amiga core's WHDLoad
-    // boot folder, the PSP's SYSTEM folder): the console's, not a game's.
-    if folders.first().is_some_and(|f| f == "whdload")
-        || (folders.first().is_some_and(|f| f == "psp")
-            && folders.get(1).is_some_and(|f| f == "system"))
-    {
-        return Some(CoreData::ConsoleSystem);
     }
     // The kinds of file RetroArch's cores keep a game's progress in (battery
     // saves, N64 paks, Saturn and Dreamcast backup memory, GameCube saves,
@@ -887,6 +850,8 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
             | "ngf"
             | "ldci"
             | "flash"
+            | "dsv"
+            | "dsg"
             | "eeprom"
             | "sto"
             | "state"
@@ -896,7 +861,72 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
         .is_some_and(|slot| slot.bytes().all(|b| b.is_ascii_digit()))
         || (extension.len() == 3
             && extension.starts_with('s')
-            && extension[1..].bytes().all(|b| b.is_ascii_digit()));
+            && extension[1..].bytes().all(|b| b.is_ascii_digit()))
+        // DOSBox Pure keeps a game's saved changes in `<game>.pure.zip`.
+        || name.ends_with(".pure.zip");
+    // Caches are never progress, wherever they are.
+    if matches!(
+        extension,
+        "uidcache" | "cache" | "vkshadercache" | "shadercache"
+    ) {
+        return Some(CoreData::SettingsOrCache);
+    }
+    // Settings are dropped only where cores keep them: a settings folder at
+    // the top of the save folder, a MAME-based core's own `cfg` folder
+    // (`<core>/cfg`), and the Dolphin core's `User` folders below. Not at any
+    // depth: with "sort saves by content folder" a game folder may be called
+    // anything. A loose settings-type file elsewhere is listed as unknown
+    // (a PICO-8 core keeps cart data in `<game>.p8d.txt`), never hidden.
+    let settings_folder = |folder: &str| {
+        matches!(
+            folder,
+            "config" | "cfg" | "cache" | "shadercache" | "logs" | "dump" | "screenshots"
+        )
+    };
+    let user = folders.iter().position(|folder| folder == "user");
+    // Dolphin's own settings and cache folders hold no saves at all (its
+    // shader caches are `.bin`); elsewhere a file of a save kind is never
+    // dropped, even in a folder with a settings-like name.
+    if user.is_some_and(|at| folders.get(at + 1).is_some_and(|f| settings_folder(f)))
+        || (!save_like
+            && (folders.first().is_some_and(|f| settings_folder(f))
+                || (folders.len() == 2 && folders[1] == "cfg")))
+    {
+        return Some(CoreData::SettingsOrCache);
+    }
+    // The Dolphin core's own `User` folder: GameCube card saves (`.gci`, or a
+    // card folder) and a Wii game's `title/<kind>/<id>/data` are saves; the
+    // rest of `GC` and `Wii` belongs to the console.
+    if let Some(user) = user {
+        match folders.get(user + 1).map(String::as_str) {
+            Some("gc") => {
+                // Dolphin's whole-card files (`MemoryCardA.USA.raw`) are the
+                // GameCube's default save, like a PS1 card; `SRAM.raw` is the
+                // console's clock and settings.
+                let card = extension == "gci"
+                    || (extension == "raw" && name.starts_with("memorycard"))
+                    || folders[user + 2..].iter().any(|f| f.starts_with("card "));
+                return (!card).then_some(CoreData::ConsoleSystem);
+            }
+            Some("wii") => {
+                let rest = &folders[user + 2..];
+                let game_data = rest.len() >= 4
+                    && rest[0] == "title"
+                    && rest[1] != "00000001"
+                    && rest[3] == "data";
+                return (!game_data).then_some(CoreData::ConsoleSystem);
+            }
+            _ => {}
+        }
+    }
+    // A core's own support files beside the saves (the Amiga core's WHDLoad
+    // boot folder, the PSP's SYSTEM folder): the console's, not a game's.
+    if folders.first().is_some_and(|f| f == "whdload")
+        || (folders.first().is_some_and(|f| f == "psp")
+            && folders.get(1).is_some_and(|f| f == "system"))
+    {
+        return Some(CoreData::ConsoleSystem);
+    }
     (!save_like).then_some(CoreData::Unrecognised)
 }
 
@@ -1036,7 +1066,19 @@ mod tests {
             file("PSP/SAVEDATA/ULUS00000-0000-0000/ICON0.PNG"),
             file("PSP/SAVEDATA/ULUS00000-0000-0000/DATA.BIN"),
             file("same_cdi/nvram/Gem Gem (Europe)/cdimono1"),
+            // Independent review 2026-12-25: Dolphin's whole GameCube card, a
+            // save in a content folder that happens to be called "config",
+            // DeSmuME, PrBoom, DOSBox Pure and Citra's SD card.
+            file("User/GC/MemoryCardA.USA.raw"),
+            file("config/Gem Gem.srm"),
+            file("Gem Gem.dsv"),
+            file("Gem Gem.dsg"),
+            file("Gem Gem.pure.zip"),
+            file("Citra/sdmc/Nintendo 3DS/0/0/title/00040000/0/data/00000001/save"),
         ];
+        // A settings-type file outside the places cores keep settings is listed
+        // as unknown, never hidden (PICO-8 cart data is `<game>.p8d.txt`).
+        let loose = [file("Gem Gem.p8d.txt"), file("Gem Gem.cfg")];
         let core_support = [file("WHDLoad/C/WHDLoad"), file("PSP/SYSTEM/ppsspp.dat")];
         let more_settings = [
             file("PSP/SYSTEM/CACHE/ULUS00000.vkshadercache"),
@@ -1081,10 +1123,14 @@ mod tests {
                 path.display()
             );
         }
-        assert_eq!(
-            of(&odd),
-            Some((PersistentStateType::Unknown, PortabilityClass::DoNotTouch))
-        );
+        for path in [&odd].into_iter().chain(&loose) {
+            assert_eq!(
+                of(path),
+                Some((PersistentStateType::Unknown, PortabilityClass::DoNotTouch)),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     /// RetroArch sorts saves into a folder per core: the folder is not a
