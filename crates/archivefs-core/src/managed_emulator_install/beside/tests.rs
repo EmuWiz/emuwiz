@@ -360,3 +360,20 @@ fn a_data_folder_of_another_account_is_refused() {
     let error = super::check_tree(usr, usr).unwrap_err().to_string();
     assert!(error.contains("not private"), "{error}");
 }
+
+#[test]
+fn the_page_lists_finished_copies_and_where_their_program_is() {
+    let (_d, root) = data_root();
+    existing_copy(&root);
+    assert!(registered_beside(&root).is_empty());
+    let manifest = install(&root, &program()).unwrap();
+    let listed = registered_beside(&root);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].install_id, manifest.install_id.0);
+    assert_eq!(beside_program(&root, &listed[0]), manifest.executable_path);
+    // An interrupted one is not a finished copy: it is not listed.
+    stop_after(Some(BesideState::Staged));
+    let _ = install(&root, &program());
+    stop_after(None);
+    assert_eq!(registered_beside(&root).len(), 1);
+}

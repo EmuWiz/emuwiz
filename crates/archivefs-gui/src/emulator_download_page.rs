@@ -119,6 +119,11 @@ pub(crate) enum EmulatorDownloadPageAction {
     Cancel(String),
     /// Dismiss a terminal (Complete / Failed / Cancelled) card for `id`.
     Dismiss(String),
+    /// Download the newest official release and put it beside the current
+    /// copy, changing nothing that starts.
+    InstallBeside(String),
+    /// Undo one copy installed beside: (emulator id, install id).
+    UndoBeside(String, String),
 }
 
 enum TaskResult {
@@ -130,6 +135,8 @@ enum TaskResult {
     Resolved(Result<EmulatorDownloadPlan, DownloadError>),
     Installed(Result<EmulatorDownloadReceipt, DownloadError>),
     Initialized(Result<ManagedAppImageBootstrapReceipt, ManagedAppImageBootstrapError>),
+    /// A copy beside finished or undone: what to tell the player, or why not.
+    Beside(Result<String, String>),
 }
 
 /// The emulator whose plan should be scrolled into view once it appears.
@@ -141,6 +148,14 @@ fn plan_reveal_key() -> egui::Id {
 #[derive(Default)]
 pub(crate) struct EmulatorDownloadPageState {
     side_by_side_busy: bool,
+    /// An install beside or its Undo is running in the task slot.
+    beside_busy: bool,
+    /// What the last install beside or Undo came to, in plain words.
+    beside_message: Option<String>,
+    /// Finished copies beside the player's own (from EmuWiz's own records).
+    beside_copies: Vec<archivefs_core::managed_emulator_install::beside::BesideJournal>,
+    /// Unfinished installs were looked at once, at the app's start.
+    beside_recovered: bool,
     side_by_side_reviews: BTreeMap<
         &'static str,
         Result<archivefs_core::managed_emulator_install::review::AppImageInstallReview, String>,
@@ -241,6 +256,9 @@ impl EmulatorDownloadPageState {
         if !self.refreshed {
             self.refresh();
         }
+        if !self.beside_recovered {
+            self.recover_beside_at_start();
+        }
         // Live progress for whatever operation is running.
         if let Some((id, _)) = &self.task {
             let key = catalogue_id(id);
@@ -284,6 +302,9 @@ impl EmulatorDownloadPageState {
                 context.request_repaint_after(Duration::from_millis(120));
                 return;
             }
+            Err(TryRecvError::Disconnected) if self.beside_busy => TaskResult::Beside(Err(
+                "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it the next time it starts.".into(),
+            )),
             Err(TryRecvError::Disconnected) if self.side_by_side_busy => {
                 TaskResult::SideBySide(Box::new(Err(
                     "The side-by-side review worker stopped; retry review. Nothing was installed."
@@ -314,6 +335,13 @@ impl EmulatorDownloadPageState {
             TaskResult::SideBySide(result) => {
                 self.side_by_side_busy = false;
                 self.side_by_side_reviews.insert(key, *result);
+            }
+            TaskResult::Beside(result) => {
+                self.beside_busy = false;
+                self.beside_message = Some(match result {
+                    Ok(said) | Err(said) => said,
+                });
+                self.refresh_beside_copies();
             }
             TaskResult::Resolved(Ok(plan)) => {
                 self.entries.insert(
@@ -387,6 +415,10 @@ impl EmulatorDownloadPageState {
                 if let Some(cancellation) = &self.cancellation {
                     cancellation.cancel();
                 }
+            }
+            EmulatorDownloadPageAction::InstallBeside(id) => self.start_install_beside(id, context),
+            EmulatorDownloadPageAction::UndoBeside(id, install) => {
+                self.start_undo_beside(id, install, context)
             }
             EmulatorDownloadPageAction::Dismiss(id) => {
                 let key = catalogue_id(&id);

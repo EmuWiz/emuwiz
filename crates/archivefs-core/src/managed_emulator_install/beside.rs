@@ -399,6 +399,35 @@ fn journals_in(installs: &Path) -> Vec<(PathBuf, Result<BesideJournal, ManagedIn
     out
 }
 
+/// The finished copies installed beside the player's own, for the page's list
+/// (only records of a tree that passes the same checks Undo makes).
+pub fn registered_beside(data_root: &Path) -> Vec<BesideJournal> {
+    let mut out = Vec::new();
+    for installs in installs_dirs(data_root) {
+        if check_tree(data_root, &installs).is_err() {
+            continue;
+        }
+        for (_, journal) in journals_in(&installs) {
+            if let Ok(journal) = journal
+                && journal.state == BesideState::Registered
+            {
+                out.push(journal);
+            }
+        }
+    }
+    out
+}
+
+/// Where the program of one registered copy is.
+pub fn beside_program(data_root: &Path, journal: &BesideJournal) -> PathBuf {
+    data_root
+        .join("emulators")
+        .join(&journal.emulator_id)
+        .join("installs")
+        .join(&journal.install_id)
+        .join(&journal.binary_name)
+}
+
 /// Run at start: every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
     let mut report = Vec::new();
