@@ -32,104 +32,113 @@ pub(super) struct Entry {
     pub picture: Option<&'static [u8]>,
 }
 
-/// What is new in dev.10.6, at most eight, newest first. Add an entry only
-/// when the feature is merged and was seen working in the window.
+/// How Home and the page name this build: the same words in both places.
+pub(super) const HEADING: &str = "New in dev.10.7";
+
+/// What is new in dev.10.7, at most eight, with the problems reported in
+/// dev.10.6 first. Add an entry only when the feature is merged and was seen
+/// working in the window. An entry whose comment calls it conditional waits
+/// for what that comment names: before the release either the comment goes
+/// (the entry stays) or the entry does.
 pub(super) fn entries() -> Vec<Entry> {
     vec![
         Entry {
             card: Card {
-                title: "Saves stay with their games",
+                title: "One card for each emulator",
+                icon: NavIcon::Controller,
+                line: "Emulator Setup shows one card for each emulator: its name, a short state such as Ready or Needs setup, and which program Play starts. Installed emulators come first.",
+                button: "Open Emulator Setup",
+                route: Route::Section(Section::Emulators),
+                limit: "Technical read-outs are under Advanced details. Emulators that were not found are in a closed section, Emulators you can add.",
+            },
+            find: "All Tools, then Emulator Setup.",
+            picture: None,
+        },
+        // RC-CONDITIONAL: window run J3.
+        Entry {
+            card: Card {
+                title: "Emulator updates you can follow, cancel and undo",
+                icon: NavIcon::Box,
+                line: "Review update opens a window with the installed version, the new version, where it is installed and how to go back. The download shows how far it is and has a Cancel button.",
+                button: "Open Emulator Setup",
+                route: Route::Section(Section::Emulators),
+                limit: "The size of the download is not shown before it starts. Updated is said only after EmuWiz has read the new version; the old program is kept, and Undo puts it back.",
+            },
+            find: "Emulator Setup, on a copy that has an update: Review update.",
+            picture: None,
+        },
+        // RC-CONDITIONAL: the joined side-by-side head.
+        Entry {
+            card: Card {
+                title: "Another version of an emulator, side by side",
+                icon: NavIcon::Stack,
+                line: "Install the newest official release of PPSSPP or Cemu next to the one you have, with its own settings and saves. Play stays on your version until you choose the other one.",
+                button: "Open Emulator Setup",
+                route: Route::Section(Section::Emulators),
+                limit: "PPSSPP and Cemu only. Sharing your existing settings and saves is not offered yet: EmuWiz must first be able to back them up safely. A separate copy is separate only if started from EmuWiz.",
+            },
+            find: "Emulator Setup, on the PPSSPP or Cemu card: Another version, then Install another version.",
+            picture: None,
+        },
+        Entry {
+            card: Card {
+                title: "Save Centre shows saves, not settings files",
                 icon: NavIcon::Disk,
-                line: "When you rename or organise games, their saves move with them, also after Stop, a crash or Undo. EmuWiz tells you after an interrupted rename and never replaces a newer save.",
-                button: "Open Organise Library",
-                route: Route::Tool(ToolPage::FolderCheck),
-                limit: "A game whose save EmuWiz cannot place with certainty is not moved, and the page says so. An emulator's own save folder is not covered.",
+                line: "Save Centre no longer lists a RetroArch core's settings and cache files as game saves. A console's own files are listed as System storage, and a file EmuWiz cannot place as Unknown.",
+                button: "Open Save Centre",
+                route: Route::Section(Section::Saves),
+                limit: "This sorting is for RetroArch's save folder. In the GameCube and Wii core's own settings, cache, log, dump and screenshot folders, every file is left out.",
             },
-            find: "Organise Library or Rename Games, then the preview.",
+            find: "Save Centre, in the sidebar.",
             picture: None,
         },
         Entry {
             card: Card {
-                title: "Undo an Organise run without waiting",
+                title: "DAT Catalogues starts with a short summary",
+                icon: NavIcon::Book,
+                line: "Under Your catalogues, DAT Catalogues now says in a few lines what is working, what needs you, what is still to set up and what EmuWiz can fetch itself, with a Fetch now button.",
+                button: "Open DAT Catalogues",
+                route: Route::Section(Section::Dat),
+                limit: "EmuWiz fetches only some catalogues itself. No-Intro and TOSEC packs are downloaded by you in a browser and added on this page.",
+            },
+            find: "DAT Catalogues, in the sidebar; the summary is in the first card.",
+            picture: None,
+        },
+        // RC-CONDITIONAL: branch fix/interrupted-keep-and-gate-pause-20261225.
+        Entry {
+            card: Card {
+                title: "An interrupted rename has a way out",
                 icon: NavIcon::Undo,
-                line: "Undo of an Organise run no longer freezes EmuWiz. It shows progress and can be stopped, and a run that was stopped is found again after a restart.",
-                button: "Open Organise Library",
-                route: Route::Tool(ToolPage::FolderCheck),
-                limit: "Closing the window during an Undo asks first. Other library changes wait until it ends.",
+                line: "A rename that was interrupted is shown on a card at the top of Rename Games. Undo it puts every name and save back, and the games can be renamed again.",
+                button: "Open Rename Games",
+                route: Route::RenameGames,
+                limit: "Nothing is undone by itself. Keeping the new names of a half-finished rename is not offered yet.",
             },
-            find: "Organise Library, then \"Put these games back\".",
+            find: "Rename Games; the card is there only after a rename was interrupted.",
             picture: None,
         },
         Entry {
             card: Card {
-                title: "Detect Systems and Identify Games ask only real questions",
-                icon: NavIcon::Tag,
-                line: "Folders whose name clearly says the system are recognised without asking. You are asked only about unclear folders, once per folder, so the number you see is the work that is left.",
-                button: "Open Detect Systems",
-                route: Route::FolderSystems,
-                limit: "A system set this way is an assignment, not a verified game. A folder that mixes kinds of files, such as a CDTV one, may still ask.",
-            },
-            find: "Detect Systems and Identify Games, in the sidebar.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "A game that cannot start says why",
-                icon: NavIcon::Wrench,
-                line: "When a game is there but cannot be started, EmuWiz says why and what to do, and names a missing disc track or the program a ZIP needs, instead of saying the file is missing.",
+                title: "The emulator you chose is the one that starts",
+                icon: NavIcon::Controller,
+                line: "When the emulator copy you chose cannot be found or is not ready, EmuWiz says so and does not start a different copy by itself. Use once is used up only by a start that really happened.",
                 button: "Open your games",
                 route: Route::Section(Section::Games),
-                limit: "EmuWiz cannot install the ZIP program yet, and PlayStation 1 and 2 discs do not play straight from a ZIP. It offers Prepare a copy.",
+                limit: "A start that was refused or failed leaves Use once in place. With several copies of xemu and none chosen, EmuWiz asks which one to use.",
             },
             find: "Game Library, open the game, then the Play area.",
             picture: None,
         },
         Entry {
             card: Card {
-                title: "The library shows its first cards sooner",
-                icon: NavIcon::Clock,
-                line: "The first cards of your library show sooner. The first start after this update builds an index once, which takes about twenty seconds on a large library.",
-                button: "Open your games",
-                route: Route::Section(Section::Games),
-                limit: "That first start asks \"Upgrade your library database?\" and makes a backup first.",
+                title: "The Museum says which RetroArch and core Explore uses",
+                icon: NavIcon::Magnifier,
+                line: "Before Explore starts, the Museum names the RetroArch and the core it will use. It never swaps in another RetroArch or another build of the core by itself.",
+                button: "Open ROSETTA Museum",
+                route: Route::Tool(ToolPage::RosettaMuseum),
+                limit: "Not said for MAME, PCSX2 or ScummVM exhibits. Each exhibit keeps two facts apart: what was checked in research, and whether it starts on this computer (Starts here).",
             },
-            find: "Shown when EmuWiz starts, then Game Library.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "Memory cards look like the cards they are",
-                icon: NavIcon::Card,
-                line: "Memory cards are drawn as their console's card, with the saves' own pictures, in Memory Cards, the Save Centre and a game's Saves & Backups.",
-                button: "Open Memory Cards",
-                route: Route::Tool(ToolPage::MemoryCards),
-                limit: "",
-            },
-            find: "Memory Cards, in the sidebar.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "One page for your game lists, and each game says if it is checked",
-                icon: NavIcon::Book,
-                line: "DAT Catalogues shows one set of numbers and says what each list does. A game's page says if it is checked and what step is missing.",
-                button: "Open DAT Catalogues",
-                route: Route::Section(Section::Dat),
-                limit: "Catalogues are also fetched without a press: updates for those set to Every week by itself, and the Sharp X68000 list when it fits your games, unless you switch that off.",
-            },
-            find: "DAT Catalogues, then Check for updates.",
-            picture: None,
-        },
-        Entry {
-            card: Card {
-                title: "RetroArch settings you change are kept",
-                icon: NavIcon::Wrench,
-                line: "Settings you change in RetroArch's own menu while playing a game started from EmuWiz are kept after you close it, even when your settings file is short.",
-                button: "Open your games",
-                route: Route::Section(Section::Games),
-                limit: "Nothing is kept without a settings file. Old settings backups lose their sign-in lines at first start; your live file is not touched.",
-            },
-            find: "Game Library, open a RetroArch game and press Play.",
+            find: "ROSETTA Museum, open an exhibit, then Explore.",
             picture: None,
         },
     ]
@@ -137,6 +146,128 @@ pub(super) fn entries() -> Vec<Entry> {
 
 /// One line each. Only changes a player can notice.
 pub(super) fn smaller_improvements() -> &'static [&'static str] {
+    &[
+        // RC-CONDITIONAL: window evidence that a disc plays from its ZIP.
+        "A PlayStation 1 or 2, PSP, Xbox or Xbox 360 disc in a ZIP can be played from there: EmuWiz unpacks the disc to a temporary copy, plays it and removes the copy when you close the emulator.",
+        "Emulators has a section Your own emulators: register an emulator EmuWiz does not list, such as a build you made yourself. It is used only when you choose it.",
+        "When Play is not possible, the game's page says what is missing and, for most causes, the step to take. An emulator that started and then stopped with an error is reported in those words.",
+        "A game whose drive is away says whether the drive is not connected or not answering, and offers Open Game Folders, which lists each folder and whether its drive can be reached.",
+        // RC-CONDITIONAL: window run J6.
+        "Save Centre can forget a disconnected drive with Forget this drive. Only EmuWiz's list changes: no save, backup or snapshot is deleted, and the saves are found again when the drive is back.",
+        "Get a catalogue on a game's page opens DAT Catalogues at the catalogue for that game's system.",
+        "Rename Games says before any check when none of the listed games' systems has a catalogue, and offers Tidy up names instead. A game no catalogue names can be given a title; its file keeps its name.",
+        "A disc in an archive whose tracks all match one catalogue game exactly, and whose only difference is the cue sheet, now counts as verified and says so.",
+        // RC-CONDITIONAL: window run J7.
+        "First-time setup starts with one step, Choose my games folder. The result of the search offers the next step, and setting up for a game has a Download button for PCSX2 and PPSSPP.",
+        "After Stop in Organise Library, EmuWiz says how many games were moved, how many were not touched, and whether Undo can put back what was moved.",
+        "In Memory Cards, an empty card no longer shows a game's cover, and Back up, Export and Import first check the card's drive and say so when it is not answering or is disconnected.",
+        "A game's cheats page lists the cheats RetroArch already has for it, each with its own switch, and says what to do in RetroArch when cheats that are on do not start with the game.",
+        "For disk games of the Commodore 64 and 128, Amstrad CPC, Sharp X68000 and NEC PC-8801 in RetroArch, the launch page shows your saved disk, with Reset this game's changes and Use this one again.",
+        "Systems that had no picture of their own now have a drawn stand-in, and Mr Wizzy has three faces in Ask Mr Wizzy: smiling, thinking and sorry.",
+        "The question Upgrade your library database? now names the room the safety copy needs and where, and the button stays off while there is too little.",
+        "When another copy of EmuWiz is in the way, automatic identification waits, tries again after 30 seconds and names the process it is waiting for.",
+    ]
+}
+
+/// Limits, plainly.
+pub(super) fn what_to_know() -> &'static [&'static str] {
+    &[
+        "Picture styles for PlayStation 1, PlayStation 2, GameCube and Wii games are not offered in this build.",
+        "A disc is unpacked for play from a ZIP file only, not from a 7z or RAR file, and the temporary copy needs room on your drive.",
+        "A Nintendo DS game inside a ZIP, 7z or RAR is not started, because its save would be lost.",
+        "EmuWiz fetches only some catalogues itself. No-Intro and TOSEC packs are downloaded by you in a browser; the one list it adds by itself is libretro's Sharp X68000 list.",
+        "EmuWiz renames or moves files only when you confirm it, or when you have ticked Organise newly confirmed games automatically. Undo puts them back.",
+        "7z and RAR files are never renamed by any tool.",
+        "An emulator you registered yourself is started as you described it; EmuWiz cannot back up, restore or update it.",
+        "The Play sessions & save history page only looks: a snapshot it shows as kept cannot be put back from that page yet.",
+        "With Play with cheats in RetroArch, settings you change are not kept when you have no settings file yet.",
+        "Renaming can still wait for a drive that does not answer.",
+        // RC-CONDITIONAL: the final sentence comes with the head that searches game folders.
+        "Searching a very large game folder can take many minutes. Other changes to your library wait until it has finished.",
+        "A game folder that cannot be reached can be switched off with Disable on the Sources page, but it cannot be removed or pointed to its new place from the main window yet.",
+        // RC-CONDITIONAL: stays or goes with the side-by-side card.
+        "A second version of an emulator is offered for PPSSPP and Cemu only, with its own settings and saves; one that shares your existing settings and saves is not offered yet.",
+        "Emulator updates and their Undo are on the Emulator Setup page, not yet in History & Undo.",
+        "EmuWiz fetches only these emulators itself, and only a release it can check: PCSX2, PPSSPP, RPCS3, xemu, Amiberry, Flycast, Cemu, RMG, Snes9x and mGBA. Others you install; EmuWiz then finds them.",
+        "A Download button for one emulator exists for PCSX2 and PPSSPP only; the other eight come with Set up what my library is missing, on the Emulators page.",
+        "An emulator's channel, such as Stable, Beta or Nightly, is shown under Advanced details, but you cannot choose between channels yet.",
+        "A RetroArch PlayStation memory card kept as a .srm file appears in Save Centre as a memory card and again as a game save for each save on it; it is the same file.",
+        "Save Centre looks in your emulators' save folders. A RetroArch save kept beside its game may not be listed there; Rename Games still renames it with its game.",
+    ]
+}
+
+/// The dev.10.6 cards, kept under "Earlier" now that dev.10.7 is in front.
+pub(super) fn earlier_dev106_cards() -> Vec<Card> {
+    vec![
+        Card {
+            title: "Saves stay with their games",
+            icon: NavIcon::Disk,
+            line: "When you rename or organise games, their saves move with them, also after Stop, a crash or Undo. EmuWiz tells you after an interrupted rename and never replaces a newer save.",
+            button: "Open Organise Library",
+            route: Route::Tool(ToolPage::FolderCheck),
+            limit: "A game whose save EmuWiz cannot place with certainty is not moved, and the page says so. An emulator's own save folder is not covered.",
+        },
+        Card {
+            title: "Undo an Organise run without waiting",
+            icon: NavIcon::Undo,
+            line: "Undo of an Organise run no longer freezes EmuWiz. It shows progress and can be stopped, and a run that was stopped is found again after a restart.",
+            button: "Open Organise Library",
+            route: Route::Tool(ToolPage::FolderCheck),
+            limit: "Closing the window during an Undo asks first. Other library changes wait until it ends.",
+        },
+        Card {
+            title: "Detect Systems and Identify Games ask only real questions",
+            icon: NavIcon::Tag,
+            line: "Folders whose name clearly says the system are recognised without asking. You are asked only about unclear folders, once per folder, so the number you see is the work that is left.",
+            button: "Open Detect Systems",
+            route: Route::FolderSystems,
+            limit: "A system set this way is an assignment, not a verified game. A folder that mixes kinds of files, such as a CDTV one, may still ask.",
+        },
+        Card {
+            title: "A game that cannot start says why",
+            icon: NavIcon::Wrench,
+            line: "When a game is there but cannot be started, EmuWiz says why and what to do, and names a missing disc track or the program a ZIP needs, instead of saying the file is missing.",
+            button: "Open your games",
+            route: Route::Section(Section::Games),
+            limit: "A disc in a 7z or RAR file is not unpacked for play; only a disc in a ZIP is.",
+        },
+        Card {
+            title: "The library shows its first cards sooner",
+            icon: NavIcon::Clock,
+            line: "The first cards of your library show sooner. The first start after this update builds an index once, which takes about twenty seconds on a large library.",
+            button: "Open your games",
+            route: Route::Section(Section::Games),
+            limit: "That first start asks \"Upgrade your library database?\" and makes a backup first.",
+        },
+        Card {
+            title: "Memory cards look like the cards they are",
+            icon: NavIcon::Card,
+            line: "Memory cards are drawn as their console's card, with the saves' own pictures, in Memory Cards, the Save Centre and a game's Saves & Backups.",
+            button: "Open Memory Cards",
+            route: Route::Tool(ToolPage::MemoryCards),
+            limit: "",
+        },
+        Card {
+            title: "One page for your game lists, and each game says if it is checked",
+            icon: NavIcon::Book,
+            line: "DAT Catalogues shows one set of numbers and says what each list does. A game's page says if it is checked and what step is missing.",
+            button: "Open DAT Catalogues",
+            route: Route::Section(Section::Dat),
+            limit: "Catalogues are also fetched without a press: updates for those set to Every week by itself, and the Sharp X68000 list when it fits your games, unless you switch that off.",
+        },
+        Card {
+            title: "RetroArch settings you change are kept",
+            icon: NavIcon::Wrench,
+            line: "Settings you change in RetroArch's own menu while playing a game started from EmuWiz are kept after you close it, even when your settings file is short.",
+            button: "Open your games",
+            route: Route::Section(Section::Games),
+            limit: "With Play with cheats, nothing is kept when you have no settings file yet. Old settings backups lose their sign-in lines at first start; your live file is not touched.",
+        },
+    ]
+}
+
+/// The smaller improvements of dev.10.6, kept with its cards.
+pub(super) fn earlier_dev106_smaller() -> &'static [&'static str] {
     &[
         "The library keeps its cards in place while the letters arrive, and never says 0 games while it is still loading.",
         "A drive that stops answering no longer freezes the Save Centre, Memory Cards or the Save manager: its saves stay listed, marked as not checked. Renaming can still wait for the drive.",
@@ -157,15 +288,7 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
     ]
 }
 
-/// Limits, plainly.
-pub(super) fn what_to_know() -> &'static [&'static str] {
-    &[
-        "EmuWiz renames or moves files only when you confirm it, or when you have ticked Organise newly confirmed games automatically. Undo puts them back.",
-        "7z and RAR files are never renamed by any tool.",
-    ]
-}
-
-/// The dev.10.5 cards, kept under "Earlier" now that dev.10.6 is in front.
+/// The dev.10.5 cards, kept under "Earlier" below those of dev.10.6.
 pub(super) fn earlier_cards() -> Vec<Card> {
     vec![
         Card {
@@ -299,6 +422,15 @@ pub(super) fn earlier_cards() -> Vec<Card> {
     ]
 }
 
+/// Home's sentence under the heading: how much the page lists as new or
+/// fixed (the cards in front and the smaller improvements).
+fn home_sentence() -> String {
+    format!(
+        "{} things new or fixed in this build. The page also says what does not work yet.",
+        entries().len() + smaller_improvements().len()
+    )
+}
+
 /// The card on Home that leads to the page. True when its button is pressed.
 pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
     let mut open = false;
@@ -306,18 +438,8 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("New in this build")
-                        .size(page_kit::H2)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{} new things to try, from saves that stay with their games to cards that look like cards.",
-                        entries().len()
-                    ))
-                    .size(page_kit::BODY),
-                );
+                ui.label(RichText::new(HEADING).size(page_kit::H2).strong());
+                ui.label(RichText::new(home_sentence()).size(page_kit::BODY));
             });
             open = page_kit::primary_button(ui, "See what's new").clicked();
         });
@@ -326,11 +448,11 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
     open
 }
 
-/// The page: dev.10.6 in front, then smaller changes, what to know, and the
-/// earlier build. Returns the route of the button that was pressed.
+/// The page: dev.10.7 in front, then smaller changes, what to know, and the
+/// two earlier builds. Returns the route of the button that was pressed.
 pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
     let mut open = None;
-    ui.label(RichText::new("New in dev.10.6").size(page_kit::H2).strong());
+    ui.label(RichText::new(HEADING).size(page_kit::H2).strong());
     let items = entries();
     page_kit::card_grid(ui, "whats-new-front", 380.0, items.len(), |ui, index| {
         let item = &items[index];
@@ -356,6 +478,17 @@ pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
         ui.label(RichText::new(format!("• {line}")).size(page_kit::BODY));
     }
     ui.add_space(page_kit::GAP);
+    egui::CollapsingHeader::new(RichText::new("Earlier: dev.10.6").size(page_kit::H3))
+        .id_salt("whats-new-earlier-dev106")
+        .show(ui, |ui| {
+            if let Some(route) = grid(ui, "whats-new-dev106", &earlier_dev106_cards()) {
+                open = Some(route);
+            }
+            ui.add_space(page_kit::GAP);
+            for line in earlier_dev106_smaller() {
+                ui.label(RichText::new(format!("• {line}")).size(page_kit::BODY));
+            }
+        });
     egui::CollapsingHeader::new(RichText::new("Earlier: dev.10.5").size(page_kit::H3))
         .id_salt("whats-new-earlier")
         .show(ui, |ui| {
@@ -491,7 +624,11 @@ mod tests {
 
     #[test]
     fn smaller_improvements_and_limits_are_one_plain_line_each() {
-        for line in smaller_improvements().iter().chain(what_to_know()) {
+        let lines = smaller_improvements()
+            .iter()
+            .chain(what_to_know())
+            .chain(earlier_dev106_smaller());
+        for line in lines {
             assert!(line.ends_with('.') && line.len() <= 200, "{line}");
             plain("line", line);
         }
@@ -513,6 +650,79 @@ mod tests {
         titles.sort_unstable();
         titles.dedup();
         assert_eq!(titles.len(), cards.len(), "no two cards share a title");
+    }
+
+    /// The dev.10.6 cards under "Earlier" keep the rules they had in front.
+    #[test]
+    fn the_dev106_cards_under_earlier_are_plain_and_distinct() {
+        let cards = earlier_dev106_cards();
+        assert!(!cards.is_empty() && !earlier_dev106_smaller().is_empty());
+        for item in &cards {
+            assert!(!item.title.is_empty() && !item.button.is_empty());
+            assert!(item.line.ends_with('.'), "{}: one sentence", item.title);
+            assert!(item.line.len() <= 190, "{}: keep it short", item.title);
+            assert!(item.limit.len() <= 190, "{}: short limit", item.title);
+            for text in [item.title, item.line, item.limit] {
+                plain(item.title, text);
+            }
+        }
+        let mut titles: Vec<_> = cards.iter().map(|c| c.title).collect();
+        titles.sort_unstable();
+        titles.dedup();
+        assert_eq!(titles.len(), cards.len(), "no two cards share a title");
+    }
+
+    /// Everything one frame of `add` draws as text.
+    fn drawn(mut add: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let context = egui::Context::default();
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 8000.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, &mut add);
+            },
+        );
+        super::super::tests::text(&output)
+    }
+
+    /// Home said "New in this build" while the page said "New in dev.10.6".
+    /// Both name the build with the same words, Home's number is what the
+    /// page lists as new or fixed, and both earlier builds are still there.
+    #[test]
+    fn home_and_the_page_name_the_same_build() {
+        assert_eq!(HEADING, "New in dev.10.7");
+        let home = drawn(|ui| {
+            home_card(ui);
+        });
+        let page = drawn(|ui| {
+            show(ui);
+        });
+        for (place, texts) in [("Home", &home), ("the page", &page)] {
+            assert!(
+                texts.iter().any(|text| text == HEADING),
+                "{place}: {texts:?}"
+            );
+        }
+        let count = entries().len() + smaller_improvements().len();
+        let start = format!("{count} things new or fixed in this build.");
+        assert!(home_sentence().starts_with(&start), "{}", home_sentence());
+        assert!(home.contains(&home_sentence()), "{home:?}");
+        for heading in [
+            "Smaller improvements",
+            "What to know",
+            "Earlier: dev.10.6",
+            "Earlier: dev.10.5",
+        ] {
+            assert!(
+                page.iter().any(|text| text == heading),
+                "{heading}: {page:?}"
+            );
+        }
     }
 
     /// "Open Graphics" once opened the page that explains pasted emulator
