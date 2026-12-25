@@ -1,0 +1,315 @@
+use super::*;
+use crate::emulator_download::{
+    EmulatorDownloadCancellation, EmulatorHttpResponse, EmulatorTransferContext,
+    ReleaseSelectionPolicy, sha256_hex,
+};
+
+fn program() -> Vec<u8> {
+    let mut bytes = vec![7u8; crate::emulator_download::MIN_APPIMAGE_BYTES + 16];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes
+}
+
+struct Feed(Vec<u8>);
+impl EmulatorDownloadTransport for Feed {
+    fn get(
+        &self,
+        _url: &str,
+        _max: u64,
+        destination: &mut dyn Write,
+        context: EmulatorTransferContext<'_>,
+    ) -> Result<EmulatorHttpResponse, crate::emulator_download::DownloadError> {
+        if context
+            .cancellation
+            .is_some_and(EmulatorDownloadCancellation::is_cancelled)
+        {
+            return Err(crate::emulator_download::DownloadError::Cancelled);
+        }
+        destination.write_all(&self.0).unwrap();
+        Ok(EmulatorHttpResponse {
+            status: 200,
+            content_length: Some(self.0.len() as u64),
+            location: None,
+            bytes_received: self.0.len() as u64,
+        })
+    }
+}
+
+fn plan(bytes: &[u8]) -> EmulatorDownloadPlan {
+    let spec = emulator_download_spec("mgba").unwrap();
+    EmulatorDownloadPlan {
+        emulator_id: "mgba".into(),
+        display_name: "mGBA".into(),
+        distribution: EmulatorDistribution::GithubAppImage,
+        official_project: "mGBA".into(),
+        project_url: spec.project_url.into(),
+        release_tag: "0.99.0".into(),
+        release_name: None,
+        asset_name: "mGBA-0.99.0-appimage-x64.appimage".into(),
+        asset_url: "https://github.com/mgba-emu/mgba/releases/download/0.99.0/mGBA-0.99.0-appimage-x64.appimage".into(),
+        expected_sha256: Some(sha256_hex(bytes)),
+        upstream_digest: None,
+        destination_path: PathBuf::new(),
+        selection_policy: ReleaseSelectionPolicy::default(),
+        replaces_existing_managed: false,
+    }
+}
+
+fn data_root() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, root)
+}
+
+fn installs(root: &Path) -> PathBuf {
+    root.join("emulators/mgba/installs")
+}
+
+/// The player's own managed copy that must never change.
+fn existing_copy(root: &Path) -> (PathBuf, Vec<u8>) {
+    let owned = root.join("emulators/mgba");
+    let old = owned.join("installs/install-old");
+    fs::create_dir_all(&old).unwrap();
+    fs::set_permissions(root.join("emulators"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&owned, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(owned.join("installs"), fs::Permissions::from_mode(0o700)).unwrap();
+    let bytes = b"the players own program".to_vec();
+    fs::write(old.join("mgba.AppImage"), &bytes).unwrap();
+    std::os::unix::fs::symlink("installs/install-old", owned.join("current")).unwrap();
+    (old.join("mgba.AppImage"), bytes)
+}
+
+fn left_over(root: &Path) -> Vec<String> {
+    fs::read_dir(installs(root))
+        .map(|r| {
+            r.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn stop_after(state: Option<BesideState>) {
+    STOP_AFTER.with(|c| c.set(state));
+}
+
+fn install(root: &Path, bytes: &[u8]) -> Result<ManagedInstallManifest, ManagedInstallError> {
+    install_beside(
+        root,
+        &plan(bytes),
+        &Feed(bytes.to_vec()),
+        &EmulatorDownloadOptions::default(),
+        None,
+    )
+}
+
+#[test]
+fn a_second_copy_is_installed_beside_and_everything_else_stays_byte_for_byte() {
+    let (_d, root) = data_root();
+    let (old_exe, old_bytes) = existing_copy(&root);
+    let bytes = program();
+    let manifest = install(&root, &bytes).unwrap();
+    assert!(manifest.executable_path.is_file());
+    assert_eq!(
+        executable_hash(&manifest.executable_path).unwrap().1,
+        sha256_hex(&bytes)
+    );
+    assert!(manifest_path(&manifest.install_root).is_file());
+    assert_eq!(manifest.previous_managed_install, None);
+    // The player's copy and what starts are untouched.
+    assert_eq!(fs::read(&old_exe).unwrap(), old_bytes);
+    assert_eq!(
+        fs::read_link(root.join("emulators/mgba/current")).unwrap(),
+        PathBuf::from("installs/install-old")
+    );
+    assert!(
+        left_over(&root)
+            .iter()
+            .all(|n| n.starts_with(JOURNAL_PREFIX)),
+        "{:?}",
+        left_over(&root)
+    );
+    let journal = load(&journal_path(&installs(&root), &manifest.install_id.0)).unwrap();
+    assert_eq!(journal.state, BesideState::Registered);
+    // A release without a published checksum is refused before anything is made.
+    let mut unsigned = plan(&bytes);
+    unsigned.expected_sha256 = None;
+    let before = left_over(&root);
+    assert!(
+        install_beside(
+            &root,
+            &unsigned,
+            &Feed(bytes.clone()),
+            &EmulatorDownloadOptions::default(),
+            None
+        )
+        .is_err()
+    );
+    assert_eq!(left_over(&root), before);
+}
+
+#[test]
+fn cancelling_or_a_wrong_download_leaves_nothing_behind() {
+    let (_d, root) = data_root();
+    existing_copy(&root);
+    let bytes = program();
+    let cancel = EmulatorDownloadCancellation::default();
+    cancel.cancel();
+    let options = EmulatorDownloadOptions {
+        cancellation: Some(cancel),
+        ..Default::default()
+    };
+    assert!(install_beside(&root, &plan(&bytes), &Feed(bytes.clone()), &options, None).is_err());
+    assert!(left_over(&root).is_empty(), "{:?}", left_over(&root));
+    // The feed gives other bytes than the published checksum names.
+    let mut other = program();
+    other[100] = 1;
+    assert!(
+        install_beside(
+            &root,
+            &plan(&bytes),
+            &Feed(other),
+            &EmulatorDownloadOptions::default(),
+            None
+        )
+        .is_err()
+    );
+    assert!(left_over(&root).is_empty(), "{:?}", left_over(&root));
+    let folders: Vec<_> = fs::read_dir(installs(&root))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(folders.len(), 1, "only the player's own copy is there");
+}
+
+#[test]
+fn a_crash_at_each_step_is_finished_or_rolled_back_at_the_next_start() {
+    for (state, finished) in [
+        (BesideState::Planned, false),
+        (BesideState::Staged, false),
+        (BesideState::Published, true),
+    ] {
+        let (_d, root) = data_root();
+        existing_copy(&root);
+        let bytes = program();
+        stop_after(Some(state));
+        let result = install(&root, &bytes);
+        stop_after(None);
+        assert!(result.is_err(), "{state:?}");
+        let report = recover_beside(&root);
+        assert_eq!(report.len(), 1, "{state:?}: {report:?}");
+        if finished {
+            assert_eq!(report[0].1, BesideRecovery::Finished, "{state:?}");
+            let copies: Vec<_> = fs::read_dir(installs(&root))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name().to_string_lossy().starts_with("install-")
+                        && e.file_name() != "install-old"
+                })
+                .collect();
+            assert_eq!(copies.len(), 1);
+            assert!(copies[0].path().join("manifest.json").is_file());
+        } else {
+            assert_eq!(report[0].1, BesideRecovery::RolledBack, "{state:?}");
+            assert!(
+                left_over(&root).is_empty(),
+                "{state:?}: {:?}",
+                left_over(&root)
+            );
+        }
+        // Nothing is left to do the next time.
+        assert!(
+            recover_beside(&root).is_empty()
+                || recover_beside(&root)
+                    .iter()
+                    .all(|r| r.1 != BesideRecovery::RolledBack)
+        );
+        assert_eq!(
+            fs::read_link(root.join("emulators/mgba/current")).unwrap(),
+            PathBuf::from("installs/install-old")
+        );
+    }
+}
+
+#[test]
+fn a_crash_right_after_the_rename_is_finished_not_thrown_away() {
+    let (_d, root) = data_root();
+    existing_copy(&root);
+    let bytes = program();
+    let manifest = install(&root, &bytes).unwrap();
+    // As if the process died after the rename but before it saved "Published".
+    let path = journal_path(&installs(&root), &manifest.install_id.0);
+    let mut journal = load(&path).unwrap();
+    journal.state = BesideState::Staged;
+    save(&installs(&root), &journal).unwrap();
+    fs::remove_file(manifest_path(&manifest.install_root)).unwrap();
+    let report = recover_beside(&root);
+    assert_eq!(report[0].1, BesideRecovery::Finished);
+    assert!(manifest_path(&manifest.install_root).is_file());
+    assert_eq!(
+        executable_hash(&manifest.executable_path).unwrap().1,
+        sha256_hex(&bytes)
+    );
+}
+
+#[test]
+fn undo_removes_exactly_what_was_made_and_refuses_when_it_is_in_use_or_changed() {
+    let (_d, root) = data_root();
+    let (old_exe, old_bytes) = existing_copy(&root);
+    let bytes = program();
+    let manifest = install(&root, &bytes).unwrap();
+    let id = manifest.install_id.0.clone();
+    let never = |_: &Path| None;
+    let idle = || false;
+    // Chosen in any way: refused, named.
+    let chosen = |p: &Path| {
+        p.ends_with("mgba.AppImage")
+            .then(|| "your chosen emulator".to_string())
+    };
+    let error = undo_beside(&root, "mgba", &id, &chosen, &idle)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("your chosen emulator"), "{error}");
+    // Running: refused.
+    assert!(undo_beside(&root, "mgba", &id, &never, &|| true).is_err());
+    // The one that starts: refused.
+    let current = root.join("emulators/mgba/current");
+    fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink(format!("installs/{id}"), &current).unwrap();
+    assert!(undo_beside(&root, "mgba", &id, &never, &idle).is_err());
+    fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink("installs/install-old", &current).unwrap();
+    // Changed program or an extra file: refused, nothing removed.
+    fs::write(manifest.install_root.join("extra.txt"), b"x").unwrap();
+    assert!(undo_beside(&root, "mgba", &id, &never, &idle).is_err());
+    assert!(manifest.executable_path.is_file());
+    fs::remove_file(manifest.install_root.join("extra.txt")).unwrap();
+    let mut changed = bytes.clone();
+    changed[200] = 9;
+    fs::write(&manifest.executable_path, &changed).unwrap();
+    assert!(undo_beside(&root, "mgba", &id, &never, &idle).is_err());
+    fs::write(&manifest.executable_path, &bytes).unwrap();
+    // The real thing.
+    undo_beside(&root, "mgba", &id, &never, &idle).unwrap();
+    assert!(!manifest.install_root.exists());
+    assert!(left_over(&root).is_empty(), "{:?}", left_over(&root));
+    assert_eq!(fs::read(&old_exe).unwrap(), old_bytes);
+    assert_eq!(
+        fs::read_link(&current).unwrap(),
+        PathBuf::from("installs/install-old")
+    );
+}
+
+#[test]
+fn a_folder_that_is_not_private_is_never_written_into() {
+    let (_d, root) = data_root();
+    existing_copy(&root);
+    fs::set_permissions(installs(&root), fs::Permissions::from_mode(0o777)).unwrap();
+    let bytes = program();
+    assert!(install(&root, &bytes).is_err());
+    assert!(left_over(&root).is_empty());
+}
