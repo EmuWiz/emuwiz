@@ -334,7 +334,30 @@ fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     };
     // A "Working" mark beside "nothing is in use" would read as a
     // contradiction: with nothing in use the line is plain words.
-    if summary.working.is_empty() {
+    // A catalogue added as a single file is in use too, though no family
+    // row counts it: the list below says so, so this line must not deny it.
+    let single_files = view
+        .rows
+        .iter()
+        .filter(|row| {
+            row.enabled
+                && row.platform_id.is_some()
+                && matches!(
+                    row.health_state,
+                    DatHealthState::Valid | DatHealthState::ValidWithWarnings
+                )
+        })
+        .count();
+    if summary.working.is_empty() && single_files > 0 {
+        ui.label(format!(
+            "{} in use (see the list of catalogues below).",
+            if single_files == 1 {
+                "1 catalogue you added is".to_string()
+            } else {
+                format!("{single_files} catalogues you added are")
+            }
+        ));
+    } else if summary.working.is_empty() {
         ui.label("No catalogue is in use yet.");
     } else {
         line(
