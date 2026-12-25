@@ -6063,6 +6063,8 @@ mod drive_away_tests {
         name_the_drive(&mut summary, Path::new("/x/a.iso"), false);
         assert_eq!(summary.explanation, before);
         assert!(summary.findings.is_empty());
+    }
+}
 
 /// The held-choice card answers `ProgramNamedTwice` with MAME's two buttons
 /// and changes MAME's program. That is right only while MAME is the one
