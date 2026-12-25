@@ -6957,6 +6957,15 @@ fn one_step_with_gate_closing_mid_way(
     let second = add_game(&mut lib, "two_X.nes");
     let third = add_game(&mut lib, "three_X.nes");
     let olds = vec![lib.game.clone(), second, third];
+    // Each game has a RetroArch save beside it.
+    for old in &olds {
+        std::fs::write(
+            old.with_extension("srm"),
+            format!("progress of {}", old.display()),
+        )
+        .unwrap();
+    }
+    let saves = saves_in(&lib.root.join("nes"));
     let before = snapshot(&lib.root.join("nes"));
     let games: Vec<RuleGame> = olds
         .iter()
@@ -6977,11 +6986,15 @@ fn one_step_with_gate_closing_mid_way(
         &Default::default(),
         &Default::default(),
         1,
-        &none(),
+        &saves,
         false,
     );
     let previews = rule_previews(&rows, false);
     assert_eq!(previews.len(), 3);
+    assert!(
+        previews.iter().all(|preview| preview.saves.len() == 1),
+        "each game goes with its save"
+    );
     let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
     let approval = super::game_rename::approve_preview(
         &refs,
@@ -7024,7 +7037,7 @@ fn one_step_with_gate_closing_mid_way(
             &lib.db,
             &lib.journal(),
             &no_cancel(),
-            &none(),
+            &saves,
             None,
         )
     });
@@ -7059,7 +7072,7 @@ fn a_gate_closing_mid_step_pauses_it_and_the_step_completes() {
 /// F2 (d): Undo (gate open again) then puts every name back.
 #[test]
 fn a_gate_closed_past_the_bound_stops_truthfully_and_undo_settles_it() {
-    let (lib, olds, before, result, waits, table) =
+    let (mut lib, olds, before, result, waits, table) =
         one_step_with_gate_closing_mid_way(std::time::Duration::from_millis(400), false);
     crate::dat::rename_apply::writer_gate::set_process_root_for_this_thread(None);
     drop(table);
@@ -7113,12 +7126,98 @@ fn a_gate_closed_past_the_bound_stops_truthfully_and_undo_settles_it() {
         .expect("the journal is kept");
     assert_ne!(left.state, TransactionState::Applied);
 
+    // Saves follow their games: no renamed game is left without its save.
+    let new_name = |old: &PathBuf| {
+        old.with_file_name(old.file_name().unwrap().to_string_lossy().replace("_X", ""))
+    };
+    for old in &part.renamed {
+        assert!(
+            !old.with_extension("srm").exists() && new_name(old).with_extension("srm").exists(),
+            "the save went with {}",
+            old.display()
+        );
+    }
+    let ids: Vec<Option<i64>> = olds
+        .iter()
+        .map(|old| lib.id_at(old).or_else(|| lib.id_at(&new_name(old))))
+        .collect();
+    assert!(
+        ids.iter().all(Option::is_some),
+        "every game is still a library record: {ids:?}"
+    );
+
     // Undo (gate open again) puts every name back.
     super::game_rename::undo_rename_group(&lib.journal(), &part.transaction_id, &no_cancel())
         .unwrap();
+    // Owner 2026-12-25, after Undo:
+    // 3. saves: every file, game and save, back under its old name, same bytes.
     assert_eq!(
         snapshot(&lib.root.join("nes")),
         before,
         "every old name back"
     );
+    // 2. identities and 4. the library's launch path: the same record, at the
+    //    old name, never a missing or a new unknown file.
+    for (old, id) in olds.iter().zip(&ids) {
+        assert_eq!(lib.id_at(old), *id, "same record at {}", old.display());
+    }
+    // 1. future renames: nothing of it is left unfinished, and the same games
+    //    can be previewed and renamed again.
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    for journal in &journals {
+        assert_eq!(
+            super::game_rename::unfinished_rename_paths(journal),
+            None,
+            "{}",
+            journal.transaction_id
+        );
+    }
+    assert_eq!(rename_again(&mut lib, &olds), 3, "all three renamed again");
+}
+
+/// Renames `games` again (find "_X", with their saves) in one step; returns
+/// how many left their old names.
+fn rename_again(lib: &mut Lib, games: &[PathBuf]) -> usize {
+    use super::name_sources::{
+        NameSource, RuleGame, apply_by_rule, preview_by_rule, rule_previews,
+    };
+    let saves = saves_in(&lib.root.join("nes"));
+    let rule: Vec<RuleGame> = games
+        .iter()
+        .map(|path| RuleGame {
+            title: "t".into(),
+            path: path.clone(),
+            platform: "NES".into(),
+        })
+        .collect();
+    let rows = preview_by_rule(
+        &lib.db,
+        &rule,
+        &NameSource::FindReplace {
+            find: "_X".into(),
+            replace: "".into(),
+            case_sensitive: true,
+        },
+        &Default::default(),
+        &Default::default(),
+        1,
+        &saves,
+        false,
+    );
+    let previews = rule_previews(&rows, false);
+    let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
+    let approval = super::game_rename::approve_preview(
+        &refs,
+        super::game_rename::ApprovalSurface::RenamePageButton,
+    );
+    apply_by_rule(
+        &previews,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves,
+    )
+    .expect("renamed again");
+    games.iter().filter(|old| !old.exists()).count()
 }
