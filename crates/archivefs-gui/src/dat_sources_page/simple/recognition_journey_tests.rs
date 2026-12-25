@@ -820,7 +820,7 @@ fn a_reconcile_sets_certain_systems_says_so_and_undo_is_remembered() {
     // Clear on the row, then Save), not an Undo that belongs to something else.
     assert!(
         notice.contains(
-            "To change it or take it off, press Change\u{2026} or Clear beside that catalogue in the list below, then Save above the list."
+            "To change it or take it off, press Change\u{2026} or Clear beside that catalogue in the list below, then Save under \u{201c}Unsaved changes\u{201d} above the list."
         ),
         "{notice}"
     );
