@@ -57,6 +57,10 @@ pub(super) struct Report {
     pub collisions: usize,
     pub left_alone: usize,
     pub failed: Vec<String>,
+    /// Stop was pressed during the run.
+    pub stopped: bool,
+    /// Games and folders Stop left where they were, untouched (not failures).
+    pub not_reached: usize,
     /// Destination folders that the run created.
     pub created_folders: Vec<PathBuf>,
     pub retroarch: RelinkReport,
@@ -81,6 +85,44 @@ pub(super) struct Report {
 }
 
 impl Report {
+    /// What Stop did, in plain words: what is finished, what stays as it was,
+    /// and whether Undo can put it back. Empty when Stop was not pressed.
+    pub(super) fn stop_lines(&self) -> Vec<String> {
+        if !self.stopped {
+            return Vec::new();
+        }
+        let moved = self.organised + self.to_unknown;
+        let games = |n: usize| format!("{n} game{}", if n == 1 { "" } else { "s" });
+        vec![
+            format!(
+                "You pressed Stop. {} {} already moved and stay{} in {}.",
+                games(moved),
+                if moved == 1 { "was" } else { "were" },
+                if moved == 1 { "s" } else { "" },
+                if moved == 1 {
+                    "its new place"
+                } else {
+                    "their new places"
+                },
+            ),
+            format!(
+                "{} not touched and still where {} {}.",
+                if self.not_reached == 1 {
+                    "1 more was".to_string()
+                } else {
+                    format!("{} more were", self.not_reached)
+                },
+                if self.not_reached == 1 { "it" } else { "they" },
+                if self.not_reached == 1 { "was" } else { "were" },
+            ),
+            if self.transactions.is_empty() && self.folders_moved == 0 {
+                "Nothing was moved, so there is nothing to undo.".to_string()
+            } else {
+                "Undo puts back what was moved; run Organise again to do the rest.".to_string()
+            },
+        ]
+    }
+
     pub(super) fn lines(&self) -> Vec<String> {
         let mut lines = vec![format!(
             "Organised {} game{} into their system folders; {} moved to Unnamed/Unknown.",
@@ -88,6 +130,7 @@ impl Report {
             if self.organised == 1 { "" } else { "s" },
             self.to_unknown
         )];
+        lines.extend(self.stop_lines());
         lines.push(format!(
             "Already correct: {}. Collisions left untouched: {}. Left for you to review: {}. Failed: {}.",
             self.already_correct,
@@ -678,7 +721,8 @@ impl State {
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         crate::gui_v2::backend::spawn_worker(move || {
-            let (report, transactions, records) = apply_plans(&plans, &folders, &progress);
+            let (mut report, transactions, records) = apply_plans(&plans, &folders, &progress);
+            report.stopped = progress.cancel.load(Ordering::Relaxed);
             let _ = sender.send(Message::Applied(Box::new(report), transactions, records));
         });
     }
@@ -1576,11 +1620,7 @@ fn apply_plans(
             continue;
         }
         if progress.cancel.load(Ordering::Relaxed) {
-            report.failed.push(format!(
-                "{}: stopped before any of its {} games moved",
-                plan.root.display(),
-                approved.len()
-            ));
+            report.not_reached += approved.len();
             progress.done.fetch_add(approved.len(), Ordering::Relaxed);
             continue;
         }
@@ -1599,13 +1639,20 @@ fn apply_plans(
         if let Some(notice) = org::take_apply_notice() {
             report.retroarch_notice = Some(notice);
         }
+        let mut stopped_in_root = false;
         progress.done.fetch_add(approved.len(), Ordering::Relaxed);
         let transaction = match applied {
             Ok(outcome) => outcome.transaction,
             Err((error, transaction)) => {
-                report
-                    .failed
-                    .push(format!("{}: {error}", plan.root.display()));
+                // Stop pressed in the middle of a root: not a failure. The
+                // games after the stop point were never touched.
+                stopped_in_root = progress.cancel.load(Ordering::Relaxed)
+                    && error.to_string() == "the apply was cancelled";
+                if !stopped_in_root {
+                    report
+                        .failed
+                        .push(format!("{}: {error}", plan.root.display()));
+                }
                 match transaction {
                     Some(t) => *t,
                     None => continue,
@@ -1642,6 +1689,8 @@ fn apply_plans(
                 report
                     .failed
                     .push(format!("{}: {reason}", entry.source_path.display()));
+            } else if stopped_in_root && entry.state != EntryState::Applied {
+                report.not_reached += 1;
             }
         }
         // Only a transaction that moved something has anything to undo.
@@ -1657,10 +1706,7 @@ fn apply_plans(
             continue;
         };
         if progress.cancel.load(Ordering::Relaxed) {
-            report.failed.push(format!(
-                "{}: stopped before this folder moved",
-                candidate.path.display()
-            ));
+            report.not_reached += 1;
             progress.done.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -2532,6 +2578,46 @@ mod tests {
         );
         assert!(outcome.message.contains("Press Undo again"));
         assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+    }
+
+    /// Stop in plain words: what is finished, what stays as it was, whether
+    /// Undo can put it back; and games Stop left alone are not "Failed".
+    #[test]
+    fn stop_says_what_is_finished_what_stays_and_that_undo_is_possible() {
+        let mut report = Report {
+            stopped: true,
+            organised: 2,
+            not_reached: 3,
+            transactions: vec!["t1".into()],
+            ..Report::default()
+        };
+        let text = report.lines().join("\n");
+        assert!(
+            text.contains(
+                "You pressed Stop. 2 games were already moved and stay in their new places."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("3 more were not touched and still where they were."),
+            "{text}"
+        );
+        assert!(text.contains("Undo puts back what was moved"), "{text}");
+        assert!(text.contains("Failed: 0."), "Stop is not a failure: {text}");
+        report.organised = 0;
+        report.not_reached = 1;
+        report.transactions.clear();
+        let text = report.lines().join("\n");
+        assert!(
+            text.contains("Nothing was moved, so there is nothing to undo."),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 more was not touched and still where it was."),
+            "{text}"
+        );
+        // No Stop, no Stop words.
+        assert!(Report::default().stop_lines().is_empty());
     }
 
     #[test]

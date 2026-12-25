@@ -971,6 +971,43 @@ fn setup_steps_say_the_same_thing_in_both_views_and_next_step_prefers_attention(
     assert_eq!(next_step(&steps).unwrap().0, 1);
 }
 
+/// Setup says what the game folders are NOW, from the background storage
+/// check, not the reading taken when EmuWiz started ("1 available"): a drive
+/// that went away, a folder that is gone and a folder that cannot be read are
+/// each said in the same words as Home and the Library toolbar.
+#[test]
+fn setup_says_what_each_game_folder_is_now_not_what_it_was_at_the_start() {
+    use crate::gui_v2::onboarding::{StepState, setup_steps};
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+    let snapshot = snapshot_with_sources();
+    let mut library = Library::new(games());
+    let folder = std::path::Path::new(&library.games[0].archive.absolute_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let detail = |library: &Library| setup_steps(&snapshot, library)[0].detail.clone();
+    assert_eq!(detail(&library), "1 configured · 1 answering");
+    for (state, said) in [
+        (FolderState::Away, "1 configured · 1 not connected"),
+        (FolderState::FolderGone, "1 configured · 1 folder missing"),
+        (FolderState::NoPermission, "1 configured · 1 no permission"),
+        (FolderState::NotResponding, "1 configured · 1 not answering"),
+    ] {
+        library.set_storage(&[FolderFinding {
+            folder: folder.clone(),
+            state,
+        }]);
+        assert_eq!(detail(&library), said);
+        let step = &setup_steps(&snapshot, &library)[0];
+        assert_eq!(step.state, StepState::Attention);
+        assert!(!step.detail.contains("available"), "no stale reading");
+    }
+    library.set_storage(&[]);
+    assert_eq!(detail(&library), "1 configured · 1 answering");
+    library.mark_checks_pending();
+    assert_eq!(detail(&library), "1 configured · checking…");
+}
+
 #[test]
 fn blue_setup_shows_step_cards_and_the_next_step_while_classic_keeps_its_grid() {
     let context = egui::Context::default();

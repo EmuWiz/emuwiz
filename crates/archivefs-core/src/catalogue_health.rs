@@ -334,6 +334,8 @@ pub enum FolderState {
     /// Nothing is there, and nothing shows whether the storage is away or the
     /// files are gone.
     Uncertain,
+    /// The folder is there, but EmuWiz is not allowed to read it.
+    NoPermission,
 }
 
 impl FolderState {
@@ -363,7 +365,7 @@ pub fn finding_at(path: &Path, findings: &[FolderFinding]) -> Option<(usize, Fol
         .map(|(index, finding)| (index, finding.state))
         .min_by_key(|(_, state)| match state {
             FolderState::Away | FolderState::NotResponding => 0,
-            FolderState::Uncertain => 1,
+            FolderState::Uncertain | FolderState::NoPermission => 1,
             FolderState::FolderGone | FolderState::FolderEmpty => 2,
             FolderState::NotConfirmed => 3,
         })
@@ -463,7 +465,8 @@ fn folder_not_open(
     FolderState::Uncertain
 }
 
-/// A mount that lost its storage says so; any other refusal tells nothing.
+/// A mount that lost its storage says so, and a refusal of permission says
+/// that; any other refusal tells nothing.
 fn unreadable(error: &std::io::Error) -> FolderState {
     match error.raw_os_error() {
         Some(
@@ -476,6 +479,7 @@ fn unreadable(error: &std::io::Error) -> FolderState {
             | libc::EHOSTUNREACH
             | libc::ETIMEDOUT,
         ) => FolderState::Away,
+        Some(libc::EACCES | libc::EPERM) => FolderState::NoPermission,
         _ => FolderState::Uncertain,
     }
 }
