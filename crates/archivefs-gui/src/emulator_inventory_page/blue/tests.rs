@@ -188,9 +188,10 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
     let review = page.review.as_ref().expect("preview opened");
     assert_eq!(review.plan.eligibility, UpdateExecutionEligibility::Ready);
     let shown = render(&mut page);
-    assert!(shown.contains("Review Cemu update"), "{shown}");
-    assert!(shown.contains(NEW_SHA), "{shown}");
-    assert!(shown.contains("UPDATE CEMU"), "{shown}");
+    assert!(shown.contains("Update Cemu"), "{shown}");
+    assert!(shown.contains("Update now"), "{shown}");
+    assert!(!shown.contains("UPDATE CEMU"), "no typed phrase: {shown}");
+    assert!(!shown.contains("Type "), "{shown}");
     assert_eq!(exe(dir.path()), b"old emulator", "preview changes nothing");
 
     let ctx = egui::Context::default();
@@ -769,4 +770,30 @@ fn a_read_answering_while_a_search_is_owed_starts_the_search() {
     // The search follows as a new read (read-only here: no program runs).
     assert!(page.records_checking());
     assert!(page.blue.search_out);
+}
+
+/// The plain question is only a question: showing it, a frame passing or the
+/// question being left alone (Cancel, Escape) changes nothing; the update runs
+/// only from the one explicit "Yes, update".
+#[test]
+fn the_update_question_alone_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut page, installation) = fixture_page(dir.path(), Fixture::ok());
+    review(&mut page, &installation);
+    page.blue.confirm_update = true;
+    let shown = render(&mut page);
+    assert!(shown.contains("Yes, update"), "{shown}");
+    assert!(shown.contains("Cancel"), "{shown}");
+    for _ in 0..3 {
+        render(&mut page);
+    }
+    assert!(!page.blue_busy());
+    assert_eq!(exe(dir.path()), b"old emulator");
+    assert!(page.confirmation.is_empty(), "no phrase was filled in");
+    // Closing the review (the window's cross) also withdraws the question.
+    let ctx = egui::Context::default();
+    let _ = ctx;
+    page.review = None;
+    render(&mut page);
+    assert!(!page.blue.confirm_update);
 }

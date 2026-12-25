@@ -671,6 +671,18 @@ mod tests {
         assert!(auto_unavailable_reason(&user).unwrap().contains("Flatpak"));
     }
 
+    /// mGBA is not refused by name: the download path itself refuses a release
+    /// that publishes no digest, so a release with one can be updated.
+    #[test]
+    fn mgba_is_not_refused_by_name() {
+        let mgba = install(
+            InventoryEmulator::Mgba,
+            "/home/u/Applications/mGBA/mGBA.AppImage",
+            InstallationType::AppImage,
+        );
+        assert!(auto_unavailable_reason(&mgba).is_none());
+    }
+
     #[test]
     fn an_appimage_of_a_known_feed_is_one_click_and_others_explain_why() {
         let cemu = install(
