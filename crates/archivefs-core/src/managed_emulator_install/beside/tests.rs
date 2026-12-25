@@ -347,3 +347,16 @@ fn the_folder_check_accepts_my_folders_and_refuses_shared_or_linked_ones() {
     let error = super::check_tree(&root, &installs).unwrap_err().to_string();
     assert!(error.contains("not a real folder"), "{error}");
 }
+
+/// "Mine" is the account EmuWiz runs as, not whoever owns the data folder.
+#[test]
+fn a_data_folder_of_another_account_is_refused() {
+    let usr = std::path::Path::new("/usr");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("SKIPPED: running as root, which owns /usr");
+        return;
+    }
+    let error = super::check_tree(usr, usr).unwrap_err().to_string();
+    assert!(error.contains("not private"), "{error}");
+}
