@@ -176,6 +176,15 @@ struct Job {
     root: PathBuf,
 }
 
+/// What an update's own return value says, held until a fresh read confirms it.
+pub(super) struct UpdatedClaim {
+    pub(super) target: PathBuf,
+    pub(super) label: String,
+    pub(super) old_version: String,
+    pub(super) new_version: String,
+    pub(super) rollback: PathBuf,
+}
+
 #[derive(Default)]
 pub(super) struct BlueUpdateState {
     job: Option<Job>,
@@ -204,6 +213,9 @@ pub(super) struct BlueUpdateState {
     pub(super) records_failed: bool,
     /// After an update finished: the Undo review to take from the next read.
     pub(super) undo_review_wanted: Option<PathBuf>,
+    /// An update the route reports as done: "Updated" is said only after the
+    /// next fresh read of that installation shows the new version.
+    pub(super) updated_claim: Option<UpdatedClaim>,
     /// Saved update records have been read once for this page.
     pub(super) records_loaded: bool,
     /// The review's file facts, read once per review (never per frame):

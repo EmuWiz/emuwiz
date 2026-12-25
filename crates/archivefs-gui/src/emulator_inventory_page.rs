@@ -181,6 +181,7 @@ impl EmulatorInventoryPageState {
                     if let Some(found) = read.inventory {
                         self.inventory = Some(found);
                         self.blue.search_out = false;
+                        self.confirm_updated_claim();
                     } else if self.blue.search_out {
                         // A read that carried only the known list answered
                         // while a search was owed: the search starts now.
@@ -331,13 +332,19 @@ impl EmulatorInventoryPageState {
     ) {
         match result {
             Ok(journal) => {
+                // Not "Updated" yet: that is said when the next fresh read of
+                // this installation shows the new version.
                 self.feedback = Some(format!(
-                    "Updated {} from {} to {}. The download matched its published SHA-256, and the previous executable is preserved at {}. Undo is available while the installed file is unchanged.",
-                    journal.emulator.label(),
-                    journal.old_version,
-                    journal.new_version,
-                    journal.rollback_path.display()
+                    "The new {} was put in place; checking the version now installed…",
+                    journal.emulator.label()
                 ));
+                self.blue.updated_claim = Some(blue::UpdatedClaim {
+                    target: journal.target_path.clone(),
+                    label: journal.emulator.label().to_string(),
+                    old_version: journal.old_version.clone(),
+                    new_version: journal.new_version.clone(),
+                    rollback: journal.rollback_path.clone(),
+                });
                 self.review = None;
                 self.confirmation.clear();
                 // A phrase typed for an earlier Undo must not arm the new one.
@@ -357,6 +364,50 @@ impl EmulatorInventoryPageState {
                 self.error = Some(update_error_message(&error));
             }
         }
+    }
+
+    /// Says what an update came to from the fresh read made after it: the
+    /// version now installed, never the update route's own return value.
+    fn confirm_updated_claim(&mut self) {
+        let Some(claim) = self.blue.updated_claim.take() else {
+            return;
+        };
+        let now = self
+            .inventory
+            .as_ref()
+            .and_then(|i| {
+                i.installations
+                    .iter()
+                    .find(|i| i.executable_path == claim.target)
+            })
+            .map(|i| i.version.clone());
+        let same =
+            |a: &str, b: &str| a.trim().trim_start_matches('v') == b.trim().trim_start_matches('v');
+        self.feedback = Some(match now {
+            Some(Some(v)) if same(&v, &claim.new_version) => format!(
+                "Updated {} from {} to {}. The download matched its published SHA-256, and the previous executable is preserved at {}. Undo is available while the installed file is unchanged.",
+                claim.label,
+                claim.old_version,
+                v,
+                claim.rollback.display()
+            ),
+            Some(Some(v)) => format!(
+                "The new {} was put in place, but it now reads as version {v}, not {}. Your previous file is kept at {}; use Undo if something is wrong.",
+                claim.label,
+                claim.new_version,
+                claim.rollback.display()
+            ),
+            Some(None) => format!(
+                "The new {} was put in place, but EmuWiz cannot tell which version it is now. Your previous file is kept at {}; use Undo if something is wrong.",
+                claim.label,
+                claim.rollback.display()
+            ),
+            None => format!(
+                "The new {} was put in place, but it was not found in the list again. Your previous file is kept at {}.",
+                claim.label,
+                claim.rollback.display()
+            ),
+        });
     }
 
     /// After any failed Apply/Undo: re-read the durable records for the affected

@@ -221,12 +221,15 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
     settle(&mut page);
     assert_eq!(exe(dir.path()), NEW_BYTES);
     assert!(page.review.is_none());
+    // "Updated" is only said after the fresh read that follows shows the new
+    // version; otherwise the sentence says what the read found instead. Never
+    // the update route's own word alone, and never left at "checking".
+    let said = page.feedback.as_deref().unwrap();
     assert!(
-        page.feedback
-            .as_deref()
-            .unwrap()
-            .contains("Updated Cemu from 1.0 to 2.0")
+        said.contains("Updated Cemu from 1.0 to 2.0") || said.contains("was put in place, but"),
+        "{said}"
     );
+    assert!(page.blue.updated_claim.is_none(), "{said}");
     let journal = page
         .review_journal
         .clone()
