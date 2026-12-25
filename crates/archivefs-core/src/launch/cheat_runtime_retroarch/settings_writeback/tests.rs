@@ -1188,3 +1188,70 @@ fn putting_a_backup_back_keeps_the_live_sign_in_and_never_signs_anyone_out() {
     let bare = String::from_utf8(with_live_accounts(&kept, b"audio_volume = \"0.5\"\n")).unwrap();
     assert!(!bare.contains("cheevos_password"), "{bare}");
 }
+
+#[test]
+fn old_backups_lose_their_sign_in_once_and_nothing_else() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("retroarch-settings-backups");
+    fs::create_dir_all(&dir).unwrap();
+    let secret = "made-up-old-backup-pass-1";
+    let old = format!(
+        "audio_volume = \"0.5\"\ncheevos_password = \"{secret}\"\n# my note\nvideo_vsync = \"true\"\n"
+    );
+    let ours = dir.join("retroarch-1700000000-0.cfg");
+    fs::write(&ours, &old).unwrap();
+    fs::set_permissions(&ours, fs::Permissions::from_mode(0o600)).unwrap();
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&ours)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    // Not ours by name, a link, and a folder with our kind of name.
+    let other = dir.join("notes.cfg");
+    fs::write(&other, &old).unwrap();
+    let target = d.path().join("target.cfg");
+    fs::write(&target, &old).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("retroarch-1700000001-0.cfg")).unwrap();
+    fs::create_dir(dir.join("retroarch-1700000002-0.cfg")).unwrap();
+    // A cut-off earlier run left its temp file; the original is untouched.
+    fs::write(dir.join(".retroarch-1700000000-0.cfg.cleaning"), "partial").unwrap();
+
+    let first = clean_old_backups(&dir);
+    assert_eq!(first.cleaned, 1);
+    // The link is left as it is and named; so is the folder.
+    assert_eq!(
+        first.left,
+        ["retroarch-1700000001-0.cfg", "retroarch-1700000002-0.cfg"]
+    );
+    let now = fs::read_to_string(&ours).unwrap();
+    assert!(!now.contains(secret), "{now}");
+    assert!(now.contains("audio_volume = \"0.5\"\n"));
+    assert!(now.contains("# my note\nvideo_vsync = \"true\"\n"));
+    assert!(now.contains("# cheevos_password: left out"));
+    let meta = fs::metadata(&ours).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(meta.modified().unwrap(), when);
+    assert!(!dir.join(".retroarch-1700000000-0.cfg.cleaning").exists());
+    // Not ours / not regular: untouched.
+    assert_eq!(fs::read_to_string(&other).unwrap(), old);
+    assert_eq!(fs::read_to_string(&target).unwrap(), old);
+    // A second run changes nothing.
+    let before = fs::read(&ours).unwrap();
+    let second = clean_old_backups(&dir);
+    assert_eq!(second.cleaned, 0);
+    assert_eq!(fs::read(&ours).unwrap(), before);
+    // No file the pass wrote holds the value.
+    for entry in fs::read_dir(&dir).unwrap().flatten() {
+        if entry.path() != other
+            && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_file())
+        {
+            assert!(
+                !fs::read_to_string(entry.path())
+                    .unwrap_or_default()
+                    .contains(secret)
+            );
+        }
+    }
+}
