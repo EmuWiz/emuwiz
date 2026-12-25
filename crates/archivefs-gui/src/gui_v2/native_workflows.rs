@@ -4173,6 +4173,10 @@ impl NativeWorkflows {
                 Some(ask)
             }
             Ask::Pause => Some(ask),
+            Ask::UseSystem { id, system } => {
+                page.use_system_named_in_header(id, system);
+                None
+            }
             Ask::FileChosen { id, path } => {
                 page.use_file(id.clone(), path.clone());
                 None

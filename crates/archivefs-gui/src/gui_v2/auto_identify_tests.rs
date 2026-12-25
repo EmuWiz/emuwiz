@@ -1478,6 +1478,24 @@ fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() 
 }
 
 #[test]
+fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
+    use archivefs_core::dat::collection_counts::STILL_BEING_UPDATED;
+    let mut state = State::default();
+    state.start_counts(|_| Err(STILL_BEING_UPDATED.to_string()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(
+        state.counts_error.is_none(),
+        "not 'the library cannot be read'"
+    );
+    assert!(state.counts_stale, "counted again by itself");
+}
+
+#[test]
 fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
     let hidden = "another copy of EmuWiz seems to be running (PID 4900061, \"emuwiz-gui\", command line unreadable) and EmuWiz cannot look inside it. Close that EmuWiz window or terminal copy, then try again. Organising, renaming and Undo are disabled until then. Nothing was changed";
     let shown = gate_plain_text(hidden).unwrap();

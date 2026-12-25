@@ -57,13 +57,19 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-## libretro-database (optional catalogue lists, downloaded on request)
+## libretro-database (optional catalogue lists, downloaded on request or by an opt-out setting)
 
-EmuWiz does not ship or bundle these files. If a person chooses "Add the libretro lists" on
-the Catalogues page, EmuWiz downloads the chosen per-system lists from
-`https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/redump/` (HTTPS
-only, fixed file names, preview and confirmation first) and stores them on that person's
-computer. They are never fetched by Set up recommended, weekly updates or Update All.
+EmuWiz does not ship or bundle these files. It downloads per-system lists from the `redump`,
+`tosec` and `no-intro` folders of `https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/`
+(HTTPS only, fixed file names) and stores them on that person's computer. This happens in two ways:
+
+- On the person's own press: "Add the libretro lists" on the Catalogues page downloads the lists
+  the person ticked, after a preview and a confirmation. These can include Redump lists.
+- By itself, while "Add compatible catalogues automatically" is on (it is on unless the person
+  switched it off): EmuWiz may add a list from the TOSEC or No-Intro folder for a system the
+  person owns, when the list names the file formats the person's files of that system have (for
+  example the Sharp X68000 list). Each such addition is reported and can be undone. Lists from the
+  Redump folder are never downloaded this way.
 
 - Source: libretro-database, https://github.com/libretro/libretro-database
 - Licence: Creative Commons Attribution-ShareAlike 4.0 (CC-BY-SA-4.0),

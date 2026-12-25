@@ -52,6 +52,11 @@ pub(crate) enum Ask {
     Pause,
     /// Show the catalogue with this id in the full list.
     FindCatalogue(String),
+    /// Use this system for the catalogue set to the wrong one.
+    UseSystem {
+        id: String,
+        system: String,
+    },
     /// The file the person chose for this catalogue.
     FileChosen {
         id: String,
@@ -622,8 +627,18 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                                     path,
                                 });
                             }
-                        } else if ui.button("Open it").clicked() {
-                            ask = Some(Ask::FindCatalogue(problem.id.clone()));
+                        } else {
+                            if let Some(system) = &problem.names_system
+                                && ui.button(format!("Use {system}")).clicked()
+                            {
+                                ask = Some(Ask::UseSystem {
+                                    id: problem.id.clone(),
+                                    system: system.clone(),
+                                });
+                            }
+                            if ui.button("Open it").clicked() {
+                                ask = Some(Ask::FindCatalogue(problem.id.clone()));
+                            }
                         }
                     });
                 }
