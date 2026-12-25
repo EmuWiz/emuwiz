@@ -1242,7 +1242,7 @@ fn the_number_in_the_headline_is_the_number_of_lines_under_it() {
             needed: true,
         },
         Need {
-            sentence: "385 catalogues for games you have are not in use yet.".into(),
+            sentence: "4 catalogues for games you have are not in use yet.".into(),
             step: Step::UseForNamedSystems {
                 choices: vec![
                     ("a".into(), "GameBoy".into()),
