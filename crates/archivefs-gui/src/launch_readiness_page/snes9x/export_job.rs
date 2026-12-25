@@ -194,6 +194,21 @@ pub(super) fn standing(ctx: &egui::Context, rom: &Path, id: u64) -> Standing {
     })
 }
 
+/// Tests that start jobs — here and in any module that reaches [`start`] —
+/// take this lock for the whole test: start() counts jobs across the whole
+/// process (ACTIVE against MOST_AT_ONCE), and tests run in parallel threads,
+/// so without it they could make each other fail.
+#[cfg(test)]
+pub(crate) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds [`ONE_AT_A_TIME`] for the whole test. A poisoned lock means an
+/// earlier test panicked, not that this one failed, so the poison is cleared
+/// with into_inner(); drop the guard when the test ends.
+#[cfg(test)]
+pub(crate) fn hold_one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +231,7 @@ mod tests {
 
     #[test]
     fn a_slow_export_holds_up_no_frame_and_a_second_press_starts_nothing() {
+        let _one = hold_one_at_a_time();
         let ctx = egui::Context::default();
         let rom = Path::new("/games/slow-export.sfc");
         let (release, gate) = mpsc::channel::<()>();
@@ -259,6 +275,7 @@ mod tests {
 
     #[test]
     fn cancel_reaches_the_work_and_a_panic_is_reported_not_silent() {
+        let _one = hold_one_at_a_time();
         let ctx = egui::Context::default();
         let rom = Path::new("/games/cancelled-export.sfc");
         let (release, gate) = mpsc::channel::<()>();
@@ -280,6 +297,7 @@ mod tests {
 
     #[test]
     fn a_choice_waits_for_its_own_job_and_never_takes_an_exports_result() {
+        let _one = hold_one_at_a_time();
         let ctx = egui::Context::default();
         let rom = Path::new("/games/choice.sfc");
         // An export is running: a choice is not started, and says so.
@@ -331,6 +349,7 @@ mod tests {
         use archivefs_core::memory_card_inventory::restore_guard::{
             emulator_running_now, mark_window_thread,
         };
+        let _one = hold_one_at_a_time();
         let ctx = egui::Context::default();
         let rom = Path::new("/games/window-thread.sfc");
         // This test thread stands in for the window thread, as the real one is marked.
