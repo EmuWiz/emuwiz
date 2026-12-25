@@ -56,12 +56,6 @@ impl State {
         self.loaded = true;
     }
 
-    /// Whether the record holds anything (the page above then does not say
-    /// "no history").
-    pub(super) fn has_rows(&self) -> bool {
-        !self.rows.is_empty()
-    }
-
     fn start_load(&mut self, context: &egui::Context) {
         // Tests never open the person's own data folder.
         if cfg!(test) || self.loading.is_some() {
