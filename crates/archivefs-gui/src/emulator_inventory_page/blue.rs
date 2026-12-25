@@ -826,20 +826,36 @@ impl EmulatorInventoryPageState {
         };
         let ctx = ui.ctx().clone();
         let mut open = true;
-        egui::Window::new(format!("Update {}", review.installation.emulator.label()))
-            .id(egui::Id::new("blue_update_review_window"))
-            .collapsible(false)
-            .resizable(true)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(560.0)
-            .max_height((ctx.screen_rect().height() - 120.0).max(240.0))
-            .show(&ctx, |ui| {
+        let height = (ctx.screen_rect().height() - 120.0).clamp(240.0, 560.0);
+        crate::ui::components::centered_window(format!(
+            "Update {}",
+            review.installation.emulator.label()
+        ))
+        .id(egui::Id::new("blue_update_review_window"))
+        .resizable(false)
+        .open(&mut open)
+        .fixed_size(egui::vec2(560.0, height))
+        .show(&ctx, |ui| {
+            // The buttons stay in view at any window size; only the facts scroll.
+            egui::TopBottomPanel::bottom("blue_update_review_actions")
+                .show_separator_line(true)
+                .show_inside(ui, |ui| {
+                    ui.add_space(4.0);
+                    self.blue_review_actions(ui, busy, intent);
+                    ui.add_space(4.0);
+                });
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.blue_review_body(ui, busy, intent);
+                    self.blue_review_body(ui);
                 });
             });
-        if !open && intent.is_none() {
+        });
+        // The close box or Escape closes it, never while an update runs; with
+        // the question showing, Escape only withdraws the question.
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape && self.blue.confirm_update {
+            self.blue.confirm_update = false;
+        } else if (!open || escape) && !busy && intent.is_none() {
             *intent = Some(Intent::CloseReview);
         }
         if self.blue.confirm_update && self.review.is_some() {
@@ -873,7 +889,7 @@ impl EmulatorInventoryPageState {
         }
     }
 
-    fn blue_review_body(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+    fn blue_review_body(&mut self, ui: &mut egui::Ui) {
         let Some(review) = self.review.clone() else {
             return;
         };
@@ -977,6 +993,13 @@ impl EmulatorInventoryPageState {
         if let Some(warning) = &plan.warning {
             ui.label(warning);
         }
+    }
+
+    fn blue_review_actions(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {
+        let Some(review) = self.review.clone() else {
+            return;
+        };
+        let plan = &review.plan;
         if plan.eligibility == UpdateExecutionEligibility::Ready {
             ui.label("What will happen: the file is downloaded and checked against its published checksum; the emulator is checked again to be stopped; the current program is moved aside and kept; the new program takes its place. If anything looks wrong, nothing is replaced.");
             if ui
