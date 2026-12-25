@@ -1306,7 +1306,7 @@ mod tests {
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.rar"), None, |u| {
+        run(&entry, Path::new("/games/pm.rar"), None, false, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
@@ -1358,7 +1358,7 @@ mod tests {
         let (sender, receiver) = channel();
         let rom = PathBuf::from(rom);
         let worker = std::thread::spawn(move || {
-            run(&entry, &rom, folder.as_deref(), |u| {
+            run(&entry, &rom, folder.as_deref(), false, |u| {
                 let _ = sender.send(u);
             })
         });
