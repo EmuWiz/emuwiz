@@ -96,6 +96,24 @@ fn stop_after(state: Option<BesideState>) {
     STOP_AFTER.with(|c| c.set(state));
 }
 
+/// The installer without the offer check (what these tests are about).
+fn install_beside(
+    data_root: &Path,
+    plan: &EmulatorDownloadPlan,
+    transport: &dyn EmulatorDownloadTransport,
+    options: &EmulatorDownloadOptions,
+    version: Option<String>,
+) -> Result<ManagedInstallManifest, ManagedInstallError> {
+    install_beside_unchecked(
+        data_root,
+        plan,
+        transport,
+        options,
+        version,
+        BesideProfile::Shared,
+    )
+}
+
 fn install(root: &Path, bytes: &[u8]) -> Result<ManagedInstallManifest, ManagedInstallError> {
     install_beside(
         root,
@@ -434,7 +452,7 @@ fn a_refused_undo_leaves_the_copy_an_ordinary_finished_one() {
 fn a_separate_copy_gets_its_own_folder_outside_the_copy_and_undo_keeps_it() {
     let (_d, root) = data_root();
     let bytes = program();
-    let manifest = install_beside_with(
+    let manifest = install_beside_unchecked(
         &root,
         &plan(&bytes),
         &Feed(bytes.clone()),
@@ -475,4 +493,40 @@ fn a_shared_copy_makes_no_folder_of_its_own_and_an_old_record_reads_as_shared() 
         .join("\n");
     fs::write(&path, old).unwrap();
     assert_eq!(load(&path).unwrap().profile, BesideProfile::Shared);
+}
+
+#[test]
+fn the_offer_is_one_answer_and_the_installer_obeys_it() {
+    // Nothing is offered yet: shared waits for its backup, separate for the
+    // checks at each feature. Each says why, in words.
+    for (id, kind) in [
+        ("cemu", BesideProfile::Shared),
+        ("ppsspp", BesideProfile::Separate),
+        ("cemu", BesideProfile::Separate),
+        ("duckstation", BesideProfile::Separate),
+        ("mgba", BesideProfile::Separate),
+    ] {
+        let why = beside_offer(id, kind).unwrap_err();
+        assert!(why.len() > 30 && !why.contains("SEPARATE_"), "{id}: {why}");
+    }
+    assert!(
+        beside_offer("duckstation", BesideProfile::Separate)
+            .unwrap_err()
+            .contains("has not shown")
+    );
+    assert!(beside_offer("nonsense", BesideProfile::Shared).is_err());
+    // The installer refuses what the offer refuses, before anything is made.
+    let (_d, root) = data_root();
+    let bytes = program();
+    let before = left_over(&root);
+    let refused = install_beside_with(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Shared,
+    );
+    assert!(matches!(refused, Err(ManagedInstallError::Unsupported(_))));
+    assert_eq!(left_over(&root), before);
 }

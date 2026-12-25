@@ -213,26 +213,75 @@ fn holds_only(dir: &Path, names: &[&str]) -> bool {
 }
 
 /// Puts one verified official release into the EmuWiz-owned tree, beside
-/// whatever is installed. Nothing that starts or is preferred changes.
-pub fn install_beside(
+/// whatever is installed, when [`beside_offer`] allows this kind for this
+/// emulator. Nothing that starts or is preferred changes.
+pub fn install_beside_with(
     data_root: &Path,
     plan: &EmulatorDownloadPlan,
     transport: &dyn EmulatorDownloadTransport,
     options: &EmulatorDownloadOptions,
     installing_emuwiz_version: Option<String>,
+    profile: BesideProfile,
 ) -> Result<ManagedInstallManifest, ManagedInstallError> {
-    install_beside_with(
+    beside_offer(&plan.emulator_id, profile).map_err(ManagedInstallError::Unsupported)?;
+    install_beside_unchecked(
         data_root,
         plan,
         transport,
         options,
         installing_emuwiz_version,
-        BesideProfile::Shared,
+        profile,
     )
 }
 
-/// [`install_beside`] with the kind of settings-and-saves the copy plays with.
-pub fn install_beside_with(
+/// Whether a copy of this kind may be installed beside for this emulator:
+/// `Ok`, or the reason in plain words. The one answer every page shows and
+/// the installer itself obeys. SHARED waits for its protection (a verified
+/// backup of the ordinary settings and saves before the copy's first start,
+/// and the warning about going back to an older version). SEPARATE is only
+/// for emulators measured to keep everything in their own folder, and waits
+/// until every EmuWiz feature stops writing to the ordinary folder while such
+/// a copy is chosen.
+pub fn beside_offer(emulator_id: &str, profile: BesideProfile) -> Result<(), String> {
+    let Some(spec) = emulator_download_spec(emulator_id) else {
+        return Err("EmuWiz does not know this emulator.".into());
+    };
+    if spec.distribution != EmulatorDistribution::GithubAppImage
+        || crate::emulator_download::is_link_only(spec.id)
+    {
+        return Err(format!(
+            "EmuWiz cannot install a second version of {}: it has no official download EmuWiz can check.",
+            spec.display_name
+        ));
+    }
+    match profile {
+        BesideProfile::Shared => Err(
+            "A second version that shares your existing settings and saves needs a verified backup first, and EmuWiz cannot make that yet.".into(),
+        ),
+        BesideProfile::Separate if SEPARATE_MEASURED.contains(&spec.id) && SEPARATE_PROTECTED => {
+            Ok(())
+        }
+        BesideProfile::Separate if SEPARATE_MEASURED.contains(&spec.id) => Err(format!(
+            "A second {} with its own settings and saves is not available yet: EmuWiz's cheats, picture styles and restore must first stop writing to the ordinary folder while it is chosen.",
+            spec.display_name
+        )),
+        BesideProfile::Separate => Err(format!(
+            "EmuWiz has not shown that {} keeps everything in a folder of its own, so a second version with separate settings and saves is not offered.",
+            spec.display_name
+        )),
+    }
+}
+
+/// Emulators measured to write only into a moved HOME (first start, second
+/// start, nothing outside): evidence in the owner ledger, 2026-12-25.
+const SEPARATE_MEASURED: &[&str] = &["ppsspp", "cemu"];
+/// Every EmuWiz feature that writes an emulator's settings or saves asks the
+/// shared question first (R4). Flip only when that is in.
+const SEPARATE_PROTECTED: bool = false;
+
+/// The installer without the offer check: the tests use it, and
+/// [`install_beside_with`] runs it once the offer allows.
+pub(crate) fn install_beside_unchecked(
     data_root: &Path,
     plan: &EmulatorDownloadPlan,
     transport: &dyn EmulatorDownloadTransport,

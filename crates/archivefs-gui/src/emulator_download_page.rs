@@ -150,6 +150,9 @@ pub(crate) struct BesideFinished {
     pub(crate) version: Option<String>,
     pub(crate) ok: bool,
     pub(crate) sentence: String,
+    /// The settings-and-saves folder of a separate copy that Undo kept, or
+    /// that a new separate copy plays with (History names it).
+    pub(crate) profile_folder: Option<PathBuf>,
 }
 
 /// One finished copy beside the player's own, for a page to list.
@@ -342,6 +345,7 @@ impl EmulatorDownloadPageState {
                 emulator_id: id.clone(),
                 version: None,
                 ok: false,
+                profile_folder: None,
                 sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it the next time it starts.".into(),
             }),
             Err(TryRecvError::Disconnected) if self.side_by_side_busy => {

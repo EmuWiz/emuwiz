@@ -98,6 +98,12 @@ impl EmulatorDownloadPageState {
         else {
             return;
         };
+        if let Err(why) =
+            archivefs_core::managed_emulator_install::beside::beside_offer(spec.id, profile)
+        {
+            self.beside_message = Some(why);
+            return;
+        }
         let cancellation = EmulatorDownloadCancellation::default();
         self.cancellation = Some(cancellation.clone());
         let progress_handle = Arc::clone(&self.progress);
@@ -150,6 +156,7 @@ impl EmulatorDownloadPageState {
                     version: Some(version),
                     ok: true,
                     sentence,
+                    profile_folder: None,
                 },
                 Err(sentence) => BesideFinished {
                     undo: false,
@@ -157,6 +164,7 @@ impl EmulatorDownloadPageState {
                     version: None,
                     ok: false,
                     sentence,
+                    profile_folder: None,
                 },
             };
             let _ = sender.send(TaskResult::Beside(done));
@@ -180,11 +188,11 @@ impl EmulatorDownloadPageState {
         thread::spawn(move || {
             let result = (|| {
                 let root = managed_root()?;
-                let program = registered_beside(&root)
-                    .iter()
+                let journal = registered_beside(&root)
+                    .into_iter()
                     .find(|j| j.emulator_id == id && j.install_id == install_id)
-                    .map(|j| beside_program(&root, j))
                     .ok_or("That copy is not in EmuWiz's records any more.".to_string())?;
+                let program = beside_program(&root, &journal);
                 let chosen = |exe: &std::path::Path| -> Option<String> {
                     if archivefs_core::emulator_install_choice::choices_unreadable().is_some() {
                         return Some(
@@ -205,11 +213,30 @@ impl EmulatorDownloadPageState {
                 };
                 undo_beside(&root, &id, &install_id, &chosen, &running)
                     .map_err(|e| format!("Nothing was removed ({e})."))?;
-                Ok("The copy beside yours was removed. Your own copy was not touched.".to_string())
+                // A separate copy's own folder stays (it may hold new saves):
+                // the sentence names it, and says a later copy starts empty.
+                let kept = (journal.profile == BesideProfile::Separate)
+                    .then(|| {
+                        archivefs_core::managed_emulator_install::beside::profile_dir(
+                            &root,
+                            &id,
+                            &install_id,
+                        )
+                    })
+                    .filter(|p| p.is_dir());
+                let mut said =
+                    "The copy beside yours was removed. Your own copy was not touched.".to_string();
+                if let Some(folder) = &kept {
+                    said.push_str(&format!(
+                        " Its own settings and saves were kept in {}. A new copy of this emulator starts with a new, empty folder.",
+                        folder.display()
+                    ));
+                }
+                Ok((said, kept))
             })();
-            let (ok, sentence) = match result {
-                Ok(sentence) => (true, sentence),
-                Err(sentence) => (false, sentence),
+            let (ok, sentence, profile_folder) = match result {
+                Ok((sentence, kept)) => (true, sentence, kept),
+                Err(sentence) => (false, sentence, None),
             };
             let _ = sender.send(TaskResult::Beside(BesideFinished {
                 undo: true,
@@ -217,6 +244,7 @@ impl EmulatorDownloadPageState {
                 version: None,
                 ok,
                 sentence,
+                profile_folder,
             }));
             context.request_repaint();
         });
@@ -247,14 +275,19 @@ impl EmulatorDownloadPageState {
         }
     }
 
-    /// Whether "install another version" can be offered for this emulator
-    /// (an official AppImage with a catalogue entry), and nothing else runs.
-    pub(crate) fn beside_available(&self, emulator_id: &str) -> bool {
-        self.task.is_none()
-            && emulator_download_spec(emulator_id).is_some_and(|s| {
-                s.distribution == EmulatorDistribution::GithubAppImage
-                    && !archivefs_core::emulator_download::is_link_only(s.id)
-            })
+    /// Whether a copy of this kind can be offered for this emulator right
+    /// now: `Ok`, or the reason in plain words (the same answer the
+    /// installer obeys; also "busy" while another task runs).
+    pub(crate) fn beside_offer(
+        &self,
+        emulator_id: &str,
+        profile: BesideProfile,
+    ) -> Result<(), String> {
+        archivefs_core::managed_emulator_install::beside::beside_offer(emulator_id, profile)?;
+        if self.task.is_some() {
+            return Err("EmuWiz is busy with another emulator task.".into());
+        }
+        Ok(())
     }
 
     /// Starts the install of the newest official release beside the player's
@@ -324,7 +357,10 @@ impl EmulatorDownloadPageState {
                         let clicked=ui.add_enabled(self.task.is_none(),egui::Button::new("Verify local AppImage…")).clicked();
                         if let Some(path)=crate::ui::picker::Dialog::new().of(spec.id).set_title("Choose an already downloaded AppImage for read-only verification").pick_file_if(ui.ctx(),clicked) {action=Some(EmulatorDownloadPageAction::ReviewSideBySide(spec.id.into(),Some(path)));}
                     });
-                    if spec.distribution == EmulatorDistribution::GithubAppImage && !archivefs_core::emulator_download::is_link_only(spec.id) && ui.add_enabled(self.task.is_none(),egui::Button::new("Install alongside")).on_hover_text("Adds the newest official release beside your own copy. Your own copy is not changed.").clicked() {action=Some(EmulatorDownloadPageAction::InstallBeside(spec.id.into()));}
+                    match archivefs_core::managed_emulator_install::beside::beside_offer(spec.id, BesideProfile::Shared) {
+                        Ok(()) => { if ui.add_enabled(self.task.is_none(),egui::Button::new("Install alongside")).on_hover_text("Adds the newest official release beside your own copy. Your own copy is not changed.").clicked() {action=Some(EmulatorDownloadPageAction::InstallBeside(spec.id.into()));} }
+                        Err(why) => { ui.label(why); }
+                    }
                     if self.task.as_ref().is_some_and(|(id,_)|id==spec.id) && !self.beside_busy {ui.label("Checking…");}
                     for copy in self.beside_copies.iter().filter(|c|c.emulator_id==spec.id) {
                         ui.horizontal_wrapped(|ui| {
