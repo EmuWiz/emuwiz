@@ -1242,15 +1242,20 @@ pub(crate) fn zip_pcsx2_firmware(
 
 /// The serial the library knows for the game on screen, from the same card
 /// the ordinary Play reads (PlayStation 2 when `ps2`, else PlayStation).
-pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, ps2: bool) -> Option<String> {
+pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, system: &str) -> Option<String> {
     let LaunchReadinessInput::Plan {
-        pcsx2, duckstation, ..
+        pcsx2,
+        duckstation,
+        ppsspp,
+        ..
     } = input
     else {
         return None;
     };
-    if ps2 {
+    if system.eq_ignore_ascii_case("PS2") {
         pcsx2.as_ref()?.verified_ps2_serial.clone()
+    } else if system.eq_ignore_ascii_case("PSP") {
+        ppsspp.as_ref()?.verified_psp_disc_id.clone()
     } else {
         duckstation.as_ref()?.verified_ps1_serial.clone()
     }
@@ -3245,6 +3250,7 @@ impl StandaloneLaunchRequest {
                 "xemu" => "xemu",
                 "duckstation" => "DuckStation",
                 "pcsx2" => "PCSX2",
+                "ppsspp" => "PPSSPP",
                 _ => "Xenia",
             },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
