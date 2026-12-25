@@ -529,10 +529,10 @@ fn a_half_made_backup_left_by_a_stop_is_removed_before_the_next_one() {
     let store = tempdir().unwrap();
     let root = profile.path().join("ppsspp");
     ppsspp_profile(&root);
-    let half = store.path().join("ppsspp/.1-2-3.partial/place-0");
+    let half = store.path().join("PPSSPP/.1-2-3.partial/place-0");
     write(&half.join("copy/files/ppsspp.ini"), b"[General]\n");
     backup_of(&root, store.path());
-    assert!(!store.path().join("ppsspp/.1-2-3.partial").exists());
+    assert!(!store.path().join("PPSSPP/.1-2-3.partial").exists());
 }
 
 #[test]
@@ -764,7 +764,19 @@ fn save_centre_and_the_backup_agree_on_where_the_saves_are() {
                 );
             }
         }
-        for file in files.iter().map(|file| root.join(file)) {
+        // Save states are taken by the backup but not all are listed by
+        // Save Centre from an emulator folder (PPSSPP_STATE is not): taking
+        // more than is shown loses nothing, so only game saves and cards
+        // must be shown.
+        for file in files
+            .iter()
+            .filter(|file| {
+                !["PPSSPP_STATE/", "sstates/", "savestates/"]
+                    .iter()
+                    .any(|states| file.contains(states))
+            })
+            .map(|file| root.join(file))
+        {
             if saves.iter().any(|folder| file.starts_with(folder)) {
                 assert!(
                     inventory

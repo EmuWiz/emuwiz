@@ -1509,7 +1509,7 @@ fn remove_any(path: &Path) {
 enum Content {
     Absent,
     EmptyFolder,
-    Copy(SaveSnapshot),
+    Copy(Box<SaveSnapshot>),
 }
 
 /// The folder's content in `backup`, its copy checked file by file.
@@ -1523,7 +1523,7 @@ fn content_of(
             super::verify_snapshot(&snapshot).map_err(|_| {
                 EmulatorBackupError::Damaged("a copied file no longer matches".into())
             })?;
-            Ok(Content::Copy(snapshot))
+            Ok(Content::Copy(Box::new(snapshot)))
         }
         (None, true) if !place.was_file && place.files == 0 => Ok(Content::EmptyFolder),
         (None, false) => Ok(Content::Absent),
