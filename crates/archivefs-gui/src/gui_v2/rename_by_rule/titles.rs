@@ -473,6 +473,14 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     }
 }
 
+/// The receipts History lists: one still Applying is never shown as done.
+fn listed_receipts(receipts: Vec<TitleReceipt>) -> Vec<TitleReceipt> {
+    receipts
+        .into_iter()
+        .filter(|receipt| receipt.state != TitleState::Applying)
+        .collect()
+}
+
 /// The title changes listed on the History page.
 #[derive(Default)]
 pub(in crate::gui_v2) struct TitleHistory {
@@ -495,10 +503,7 @@ impl TitleHistory {
             // A receipt still Applying is never shown as done (its change may
             // not have reached the library; the next title change settles it
             // on the worker).
-            self.receipts = title_receipts(dir)
-                .into_iter()
-                .filter(|receipt| receipt.state != TitleState::Applying)
-                .collect();
+            self.receipts = listed_receipts(title_receipts(dir));
             self.read_at = Some(Instant::now());
         }
     }
@@ -596,6 +601,23 @@ impl TitleHistory {
 
 #[cfg(test)]
 mod own_title_tests {
+    #[test]
+    fn a_receipt_still_applying_is_not_listed() {
+        let receipt = |id: &str, state| TitleReceipt {
+            id: id.to_owned(),
+            created_at_unix: 1,
+            state,
+            changes: Vec::new(),
+        };
+        let listed = listed_receipts(vec![
+            receipt("a", TitleState::Applying),
+            receipt("b", TitleState::Applied),
+            receipt("c", TitleState::Undone),
+        ]);
+        let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]);
+    }
+
     use super::*;
 
     #[test]
