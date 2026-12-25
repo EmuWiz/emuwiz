@@ -939,15 +939,9 @@ pub(crate) fn duckstation_play_copy_now(
 /// The VICE Play uses now. Production only.
 pub(crate) fn vice_play_copy_now() -> PlayCopy<archivefs_core::patch_manager::ViceProfile> {
     let saved = SavedChoice::current("vice");
-    decide_bound_from_vice(&saved)
-}
-
-fn decide_bound_from_vice(
-    saved: &SavedChoice,
-) -> PlayCopy<archivefs_core::patch_manager::ViceProfile> {
     vice_play_copy(
         &archivefs_core::patch_manager::ViceProfileDiscoveryRoots::from_environment(),
-        saved,
+        &saved,
     )
 }
 
