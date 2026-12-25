@@ -3,6 +3,7 @@ use crate::emulator_download::{
     EmulatorDownloadCancellation, EmulatorHttpResponse, EmulatorTransferContext,
     ReleaseSelectionPolicy, sha256_hex,
 };
+use crate::save_snapshots::emulator_backup::list_emulator_backups;
 
 fn program() -> Vec<u8> {
     let mut bytes = vec![7u8; crate::emulator_download::MIN_APPIMAGE_BYTES + 16];
@@ -33,6 +34,12 @@ impl EmulatorDownloadTransport for Feed {
             bytes_received: self.0.len() as u64,
         })
     }
+}
+
+fn plan_for(emulator: &str, bytes: &[u8]) -> EmulatorDownloadPlan {
+    let mut plan = plan(bytes);
+    plan.emulator_id = emulator.into();
+    plan
 }
 
 fn plan(bytes: &[u8]) -> EmulatorDownloadPlan {
@@ -497,12 +504,12 @@ fn a_shared_copy_makes_no_folder_of_its_own_and_an_old_record_reads_as_shared() 
 
 #[test]
 fn the_offer_is_one_answer_and_the_installer_obeys_it() {
-    // Nothing is offered yet: shared waits for its backup, separate for the
-    // checks at each feature. Each says why, in words.
+    // A separate profile is offered for the measured emulators only; every
+    // other answer says why, in words.
+    assert!(beside_offer("ppsspp", BesideProfile::Separate).is_ok());
+    assert!(beside_offer("cemu", BesideProfile::Separate).is_ok());
     for (id, kind) in [
-        ("cemu", BesideProfile::Shared),
-        ("ppsspp", BesideProfile::Separate),
-        ("cemu", BesideProfile::Separate),
+        ("mgba", BesideProfile::Shared),
         ("duckstation", BesideProfile::Separate),
         ("mgba", BesideProfile::Separate),
     ] {
@@ -735,59 +742,76 @@ fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
     let bytes = program();
     let own = install_beside_unchecked(
         &root,
-        &plan(&bytes),
+        &plan_for("ppsspp", &bytes),
         &Feed(bytes.clone()),
         &EmulatorDownloadOptions::default(),
         None,
         BesideProfile::Separate,
     )
     .unwrap();
-    let ordinary = Path::new("/home/p/.config/mgba/saves/a.sav");
+    let ordinary = Path::new("/home/p/.config/ppsspp/saves/a.sav");
     let elsewhere = Path::new("/home/p/Documents/a.sav");
     // Not chosen: never refuses.
     assert!(!separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         None,
         ordinary,
         Some(&root)
     ));
     set_in_memory_for_test(
-        "mgba",
+        "ppsspp",
         Some(Choice::Path {
             path: own.executable_path.clone(),
         }),
     );
     // Chosen: the name in any case, a longer label, or (unknown) the folder.
     assert!(separate_copy_chosen_among(
-        &["mgba"],
-        Some("MGBA"),
+        &["ppsspp"],
+        Some("PPSSPP"),
         elsewhere,
         Some(&root)
     ));
     assert!(separate_copy_chosen_among(
-        &["mgba"],
-        Some("MgbaGraphic"),
+        &["ppsspp"],
+        Some("PpssppGraphic"),
         elsewhere,
         Some(&root)
     ));
     assert!(separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         None,
         ordinary,
         Some(&root)
     ));
     assert!(!separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         None,
         elsewhere,
         Some(&root)
     ));
     assert!(!separate_copy_chosen_among(
-        &["mgba"],
+        &["ppsspp"],
         Some("retroarch"),
         ordinary,
         Some(&root)
     ));
+    // Asked through the real list: mGBA is not a measured emulator, so even
+    // with its folder named it is never treated as a separate copy.
+    assert!(!separate_copy_chosen_for(Some("mgba"), ordinary));
+    assert!(!separate_copy_chosen_for(
+        Some("mgba"),
+        Path::new("/home/p/.config/mgba/a.sav")
+    ));
+}
+
+/// The list of emulators offered a separate profile is the list of the ones
+/// measured to keep everything inside the copy's own folder (first start,
+/// second start, nothing outside): PPSSPP and Cemu, in
+/// 2026-12-25 `APOLLO-measure.md` of the side-by-side ledger. Changing it
+/// means a new measurement first.
+#[test]
+fn the_list_of_measured_emulators_is_pinned_to_its_measurement() {
+    assert_eq!(SEPARATE_MEASURED, ["ppsspp", "cemu"]);
 }
 
 fn separate_copy(root: &Path, bytes: &[u8]) -> ManagedInstallManifest {
@@ -869,4 +893,339 @@ fn a_separate_choice_lives_in_its_own_layer_and_undo_puts_back_the_right_one() {
         Some(Choice::Path { path: old_exe })
     );
     assert_eq!(separate_choice("mgba"), Some(own(&t3)));
+}
+
+fn shared_copy(root: &Path, emulator: &str, bytes: &[u8]) -> ManagedInstallManifest {
+    install_beside_unchecked(
+        root,
+        &plan_for(emulator, bytes),
+        &Feed(bytes.to_vec()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Shared,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_shared_copy_without_a_recorded_backup_is_refused_by_the_one_start() {
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = shared_copy(&root, "ppsspp", &bytes);
+    // Play's start: refused with the sentence; the person's own version is
+    // another program and is not asked.
+    assert_eq!(
+        separate_start_environment_in(&root, &own.executable_path).unwrap_err(),
+        SHARED_NO_BACKUP_SENTENCE
+    );
+    assert!(separate_start_environment_in(&root, Path::new("/usr/bin/other")).is_ok());
+    // "Open this version once" has the same entry.
+    let refused = open_beside_once(&root, "ppsspp", &own.install_id.0).err();
+    assert_eq!(refused.as_deref(), Some(SHARED_NO_BACKUP_SENTENCE));
+    // Once the backup is recorded the start no longer refuses.
+    let installs = install_base(&managed_install_root(&root, "ppsspp").unwrap());
+    let path = journal_path(&installs, &own.install_id.0);
+    let mut journal = load(&path).unwrap();
+    journal.shared_backup_id = Some("b1".into());
+    save(&installs, &journal).unwrap();
+    assert!(
+        separate_start_environment_in(&root, &own.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_backup_of_a_shared_copy_is_made_once_recorded_and_changes_nothing_of_the_players() {
+    use crate::save_snapshots::EmulatorUseStatus;
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = shared_copy(&root, "ppsspp", &bytes);
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = fs::canonicalize(tmp.path()).unwrap().join("ppsspp");
+    let system = profile.join("PSP/SYSTEM");
+    fs::create_dir_all(&system).unwrap();
+    fs::write(system.join("ppsspp.ini"), "[General]\nFoo = 1\n").unwrap();
+    let saves = profile.join("PSP/SAVEDATA/G1");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("DATA.BIN"), b"progress").unwrap();
+    let storage = fs::canonicalize(tmp.path()).unwrap().join("backups");
+    fs::create_dir(&storage).unwrap();
+    // The offer says yes for a known layout and says what is and is not taken.
+    assert!(beside_offer_at("ppsspp", BesideProfile::Shared, Some(&profile)).is_ok());
+    assert!(
+        shared_summary_in("ppsspp", &profile)
+            .unwrap()
+            .not_taken
+            .starts_with("Not taken")
+    );
+    // Cancel before it starts: nothing is made or recorded.
+    let cancelled = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::NotDetected,
+        &|| true,
+    );
+    assert!(cancelled.unwrap_err().starts_with("Cancelled"));
+    assert!(list_emulator_backups(&storage).is_empty());
+    // An open emulator: refused in words, nothing recorded.
+    let open = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::Running,
+        &|| false,
+    );
+    assert!(open.unwrap_err().contains("open"));
+    assert!(shared_backup_of(&registered_beside(&root)[0]).is_none());
+    // Made once, recorded, and the same id comes back the second time.
+    let first = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::NotDetected,
+        &|| false,
+    )
+    .unwrap();
+    let second = back_up_shared_copy(
+        &root,
+        "ppsspp",
+        &own.install_id.0,
+        &profile,
+        &storage,
+        EmulatorUseStatus::NotDetected,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(list_emulator_backups(&storage).len(), 1);
+    assert_eq!(
+        shared_backup_of(&registered_beside(&root)[0]),
+        Some(first.as_str())
+    );
+    assert_eq!(fs::read(saves.join("DATA.BIN")).unwrap(), b"progress");
+    // Now the copy may start.
+    assert!(
+        separate_start_environment_in(&root, &own.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+    // Undo says it leaves the settings and saves alone.
+    assert!(undo_preview(&registered_beside(&root)[0], &root).contains("left as they are"));
+}
+
+#[test]
+fn a_damaged_record_or_an_unsafe_folder_means_no_start_never_the_ordinary_folder() {
+    let (_d, root) = data_root();
+    let bytes = program();
+    let own = separate_copy(&root, &bytes);
+    let installs = installs(&root);
+    let record = journal_path(&installs, &own.install_id.0);
+    // Healthy: the copy's own folder is used.
+    assert!(
+        !separate_start_environment_in(&root, &own.executable_path)
+            .unwrap()
+            .is_empty()
+    );
+    // Damaged record: no start (not "an ordinary program").
+    let good = fs::read(&record).unwrap();
+    fs::write(&record, b"{ not json").unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(why.contains("cannot be started"), "{why}");
+    fs::write(&record, &good).unwrap();
+    // Unsafe folder (others may write there): no start.
+    fs::set_permissions(&installs, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+    fs::set_permissions(&installs, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_ok());
+    // A program that is not under a copy's folder is not asked.
+    assert!(separate_start_environment_in(&root, Path::new("/usr/bin/other")).is_ok());
+}
+
+#[test]
+fn shared_is_offered_only_when_the_version_play_uses_keeps_the_ordinary_folder() {
+    use crate::emulator_install_choice::Choice;
+    let home = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(home.path()).unwrap();
+    // Ordinary: nothing special, or a plain program.
+    assert!(shared_version_check_in("ppsspp", &home, None).is_ok());
+    let plain = home.join("bin/ppsspp");
+    fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    fs::write(&plain, b"x").unwrap();
+    let chose = |path: &Path| Choice::Path {
+        path: path.to_path_buf(),
+    };
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_ok());
+    // A Flatpak chosen: refused, saying why and what to do instead.
+    let why = shared_version_check_in(
+        "ppsspp",
+        &home,
+        Some(&Choice::Flatpak {
+            app_id: "org.ppsspp.PPSSPP".into(),
+        }),
+    )
+    .unwrap_err();
+    assert!(why.contains("Flatpak") && why.contains("separate settings and saves"));
+    // Portable beside the program: refused.
+    fs::create_dir(home.join("bin/.config")).unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_err());
+    // Nothing chosen and a Flatpak of it installed: unclear, refused.
+    let other = tempfile::tempdir().unwrap();
+    let other = fs::canonicalize(other.path()).unwrap();
+    fs::create_dir_all(other.join(".var/app/org.ppsspp.PPSSPP")).unwrap();
+    let why = shared_version_check_in("ppsspp", &other, None).unwrap_err();
+    assert!(why.contains("cannot tell which"));
+}
+
+#[test]
+fn shared_judges_the_program_behind_a_path_and_the_old_layer_not_a_chosen_separate_copy() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let home = dir.join("home");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let chose = |p: &Path| Choice::Path {
+        path: p.to_path_buf(),
+    };
+    // A program lying directly in the home folder is ordinary even though
+    // ~/.config exists there.
+    let plain = home.join("PPSSPP.AppImage");
+    fs::write(&plain, b"x").unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_ok());
+    // An AppImage's portable folders are named after the file.
+    fs::create_dir(home.join("PPSSPP.AppImage.config")).unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&plain))).is_err());
+    // A launcher script that starts a Flatpak is a Flatpak.
+    let script = dir.join("launch");
+    fs::write(
+        &script,
+        "#!/bin/sh\nexec flatpak run org.ppsspp.PPSSPP \"$@\"\n",
+    )
+    .unwrap();
+    let why = shared_version_check_in("ppsspp", &home, Some(&chose(&script))).unwrap_err();
+    assert!(why.contains("Flatpak"));
+    // ... and one that starts another program is judged by that program.
+    let other = dir.join("launch2");
+    fs::write(
+        &other,
+        format!("#!/bin/sh\nexec {} \"$@\"\n", plain.display()),
+    )
+    .unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&other))).is_err());
+    // Flatpak's own exports link.
+    let exported = dir.join("flatpak/exports/bin/org.ppsspp.PPSSPP");
+    fs::create_dir_all(exported.parent().unwrap()).unwrap();
+    fs::write(&exported, b"x").unwrap();
+    assert!(shared_version_check_in("ppsspp", &home, Some(&chose(&exported))).is_err());
+    // With a separate copy chosen, the version whose settings would be shared
+    // is the one of the OLD layer: a plain program there is ordinary, and the
+    // separate copy itself never makes it "portable" or "unclear".
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    set_in_memory_for_test("mgba", Some(chose(&plain)));
+    choose_beside(&root, "mgba", &own.install_id.0).unwrap();
+    assert_eq!(
+        crate::emulator_install_choice::old_layer_choice("mgba"),
+        Some(chose(&plain))
+    );
+}
+
+#[test]
+fn a_lost_record_of_a_separate_copy_means_no_start() {
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    let installs = installs(&root);
+    let record = journal_path(&installs, &own.install_id.0);
+    // The record is gone but the copy's own folder exists: it IS a separate
+    // copy; no start into the ordinary folder.
+    fs::remove_file(&record).unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(why.contains("cannot be started"), "{why}");
+    // An ordinary program with no record and no folder of its own starts.
+    let ordinary = installs.join("plain-install/prog");
+    fs::create_dir_all(ordinary.parent().unwrap()).unwrap();
+    fs::write(&ordinary, b"x").unwrap();
+    assert!(separate_start_environment_in(&root, &ordinary).is_ok());
+    // Any other error than "not there" (here: the record is a folder) is no start.
+    let odd = journal_path(&installs, "plain-install");
+    fs::create_dir(&odd).unwrap();
+    // A folder is "there": it cannot be read as a record.
+    assert!(separate_start_environment_in(&root, &ordinary).is_err());
+}
+
+#[test]
+fn the_refused_start_says_which_version_and_what_to_do() {
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    let record = journal_path(&installs(&root), &own.install_id.0);
+    // Readable but not finished: name and version number.
+    let mut journal = load(&record).unwrap();
+    journal.state = BesideState::Planned;
+    save(&installs(&root), &journal).unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(
+        why.contains("mGBA") && why.contains(&journal.version),
+        "{why}"
+    );
+    assert!(
+        why.contains("Nothing was started") && why.contains("install it again"),
+        "{why}"
+    );
+    // Unreadable: the emulator's name and the copy's id.
+    fs::write(&record, b"{ not json").unwrap();
+    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    assert!(
+        why.contains("mGBA") && why.contains(&own.install_id.0),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_portable_cemu_is_refused_for_shared_and_a_marker_beside_a_separate_copy_stops_its_start() {
+    use crate::emulator_install_choice::Choice;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // The real case: an AppImage with a folder named "portable" beside it.
+    let cemu = dir.join("cemu/Cemu.AppImage");
+    fs::create_dir_all(cemu.parent().unwrap().join("portable")).unwrap();
+    fs::write(&cemu, b"x").unwrap();
+    let why = shared_version_check_in("cemu", &home, Some(&Choice::Path { path: cemu.clone() }))
+        .unwrap_err();
+    assert!(why.contains("beside the program") && why.contains("separate settings and saves"));
+    // Separate is allowed for Cemu (the offer does not look at the marker).
+    assert!(beside_offer("cemu", BesideProfile::Separate).is_ok());
+    // The wording is only true where separate is offered.
+    let why = shared_version_check_in(
+        "rpcs3",
+        &home,
+        Some(&Choice::Flatpak { app_id: "x".into() }),
+    )
+    .unwrap_err();
+    assert!(
+        why.contains("cannot install a second version of it yet"),
+        "{why}"
+    );
+    // Nothing EmuWiz installs creates a marker, and one found stops the start.
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    let folder = own.executable_path.parent().unwrap().to_path_buf();
+    let names: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(names.iter().all(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        !n.starts_with("portable") && !n.ends_with(".home") && !n.ends_with(".config")
+    }));
+    fs::create_dir(folder.join("portable")).unwrap();
+    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
 }
