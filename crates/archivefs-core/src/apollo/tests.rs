@@ -553,6 +553,10 @@ mod retroarch {
             config_value(&text, "aspect_ratio_index"),
             Some(CORE_PROVIDED_ASPECT_INDEX)
         );
+        // The filter switch is on for this launch, and the folder RetroArch
+        // reads core options and overrides from is left as in an ordinary start.
+        assert_eq!(config_value(&text, "video_shader_enable"), Some("true"));
+        assert_eq!(config_value(&text, "rgui_config_directory"), None);
         // History and playlists stay the person's own files, not the copy's.
         let real_dir = play.config.parent().unwrap();
         assert_eq!(
@@ -572,6 +576,28 @@ mod retroarch {
         assert!(!folder.exists());
         // Nothing outside the launch's own folder is touched.
         assert!(play.out.exists());
+    }
+
+    #[test]
+    fn the_filter_switch_is_on_for_the_styled_start_only_and_never_kept() {
+        let seed = "video_shader_enable = \"false\"\naudio_volume = \"0.0\"\n";
+        let (text, owned) =
+            super::retroarch::styled_copy_for_test(seed, Path::new("/s/retroarch.cfg"));
+        assert_eq!(config_value(&text, "video_shader_enable"), Some("true"));
+        assert_eq!(text.matches("video_shader_enable").count(), 1);
+        assert!(owned.iter().any(|k| k == "video_shader_enable"));
+        assert!(
+            super::retroarch::STYLE_OWNED_KEYS.contains(&"video_shader_enable"),
+            "the write-back never carries the switch into the person's file"
+        );
+        // A file with no setting at all gets the same.
+        let (text, _) = super::retroarch::styled_copy_for_test("", Path::new("/s/retroarch.cfg"));
+        assert_eq!(config_value(&text, "video_shader_enable"), Some("true"));
+        // The cheat-launch settings file has it too.
+        assert_eq!(
+            config_value(&appended_settings(), "video_shader_enable"),
+            Some("true")
+        );
     }
 
     #[test]

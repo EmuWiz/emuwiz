@@ -254,6 +254,7 @@ pub fn appended_settings() -> String {
         "# Written by EmuWiz (APOLLO picture styles) for the launch that names it.\n\
          # Your own retroarch.cfg is not changed.\n\
          config_save_on_exit = \"false\"\n\
+         video_shader_enable = \"true\"\n\
          aspect_ratio_index = \"{CORE_PROVIDED_ASPECT_INDEX}\"\n"
     )
 }
@@ -319,6 +320,8 @@ pub struct PendingStyleWriteback {
 pub(crate) const STYLE_OWNED_KEYS: &[&str] = &[
     "aspect_ratio_index",
     "core_options_path",
+    // Not set by this launch any more, but RetroArch writes the folder it used
+    // into the copy on exit when the person never named one: not a change of theirs.
     "rgui_config_directory",
     "video_shader",
     "video_shader_enable",
@@ -351,9 +354,6 @@ fn key_of(line: &str) -> Option<&str> {
 
 /// The person's settings with the style's keys replaced: every other line is
 /// kept exactly, so controls, video, folders and saves are as in normal Play.
-/// Also points RetroArch back at the person's own configuration folder (core
-/// options and per-game overrides), which it would otherwise look for beside
-/// the copy.
 fn styled_copy(seed: &str, real: &Path) -> (String, Vec<String>) {
     let mut generated = vec![(
         "aspect_ratio_index".to_string(),
@@ -364,20 +364,15 @@ fn styled_copy(seed: &str, real: &Path) -> (String, Vec<String>) {
     {
         generated.push((key.to_string(), value));
     }
-    let names = |key: &str| {
-        seed.lines()
-            .rfind(|l| key_of(l) == Some(key))
-            .and_then(|l| l.split_once('='))
-            .is_some_and(|(_, v)| !v.trim().trim_matches('"').is_empty())
-    };
-    if !names("rgui_config_directory")
-        && let Some(folder) = real.parent()
-    {
-        generated.push((
-            "rgui_config_directory".to_string(),
-            folder.to_string_lossy().into_owned(),
-        ));
-    }
+    // The shader only does anything while RetroArch's filter switch is on, and
+    // it is off in every settings file RetroArch saves itself. On in this
+    // launch's copy only (the person's file is never changed).
+    generated.push(("video_shader_enable".to_string(), "true".to_string()));
+    // `rgui_config_directory` is deliberately not set. Unset, RetroArch looks
+    // for core options and per-core, folder and game overrides where it does
+    // for an ordinary start, wherever `--config` points (measured with
+    // RetroArch 1.21.0); naming the settings file's folder made it look in
+    // the wrong place and write a stray options file there.
     // RetroArch keeps its playlists and history beside the settings file it
     // was given, which here is the launch's copy: pointed back at the
     // person's own files so a styled game is recorded in their history as
@@ -416,6 +411,11 @@ fn styled_copy(seed: &str, real: &Path) -> (String, Vec<String>) {
         text.push_str(&format!("{key} = \"{value}\"\n"));
     }
     (text, owned)
+}
+
+#[cfg(test)]
+pub(crate) fn styled_copy_for_test(seed: &str, real: &Path) -> (String, Vec<String>) {
+    styled_copy(seed, real)
 }
 
 /// Replaces (or adds) the `--config` argument.
