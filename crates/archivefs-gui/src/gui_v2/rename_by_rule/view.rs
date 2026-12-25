@@ -1238,7 +1238,10 @@ fn row(
                 // the full facts open with the row's button.
                 let titled = collection && keeps_name(row);
                 if !row.candidates.is_empty() && (open || needs_review(row) || titled) {
-                    ui.horizontal_wrapped(|ui| {
+                    // One offer per line: a long catalogue name wraps inside its
+                    // button instead of widening the page past the window (the
+                    // Rename button and the status column were cut off).
+                    ui.vertical(|ui| {
                         for candidate in &row.candidates {
                             offer(ui, row, candidate, asks);
                         }
@@ -1436,19 +1439,27 @@ const RENAMED_OUTSIDE_LINE: &str =
     "Not renamed: this game's file was renamed outside EmuWiz; its old entry is kept";
 const RENAMED_OUTSIDE_FULL: &str = "The library still holds the game's old entry, with anything saved for it, so no other game can take its place. Scan the game folder again: when it is certain the file is the same game, EmuWiz connects it to the old entry. Nothing was changed.";
 
-fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut RowAsks) {
+pub(super) fn offer(
+    ui: &mut egui::Ui,
+    row: &RuleRow,
+    candidate: &CandidateName,
+    asks: &mut RowAsks,
+) {
     if candidate.status == CandidateStatus::RecheckRequired {
         if ui
-            .button(format!(
-                "Recheck \"{}\" ({})",
-                candidate.stem, candidate.label
-            ))
+            .add(
+                egui::Button::new(format!(
+                    "Recheck \"{}\" ({})",
+                    candidate.stem, candidate.label
+                ))
+                .wrap(),
+            )
             .clicked()
         {
             asks.recheck = Some((row.source.clone(), candidate.clone()));
         }
     } else if ui
-        .button(format!("Use \"{}\" ({})", candidate.stem, candidate.label))
+        .add(egui::Button::new(format!("Use \"{}\" ({})", candidate.stem, candidate.label)).wrap())
         .clicked()
     {
         asks.chosen = Some((row.source.clone(), NameSource::Candidate(candidate.clone())));
@@ -1573,5 +1584,63 @@ mod renamed_outside_tests {
         assert!(!kept_by_missing_entry("catalogue absolute path collision"));
         assert!(RENAMED_OUTSIDE_LINE.contains("renamed outside EmuWiz"));
         assert!(!RENAMED_OUTSIDE_LINE.contains("Choose another"));
+    }
+}
+
+#[cfg(test)]
+mod offer_layout_tests {
+    use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
+
+    fn row_with(candidate: CandidateName) -> RuleRow {
+        RuleRow {
+            source: std::path::PathBuf::from("/library/game.gba"),
+            title: "game".into(),
+            current: "game.gba".into(),
+            proposed: None,
+            agreed: None,
+            candidates: vec![candidate],
+            preview: Err("Needs a choice.".into()),
+        }
+    }
+
+    /// An offered catalogue name far longer than the page wraps inside its
+    /// button: it never makes the page wider than the window.
+    #[test]
+    fn a_long_offered_name_wraps_inside_the_page() {
+        let stem = "2 Game Pack! - Matchbox Missions - Emergency Response + Air, Land and Sea Rescue (USA) - and some more words to be sure";
+        let candidate = CandidateName {
+            stem: stem.into(),
+            label: "catalogue No-Intro: Nintendo - Game Boy Advance".into(),
+            status: CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        };
+        let row = row_with(candidate.clone());
+        let ctx = egui::Context::default();
+        let room = 520.0_f32;
+        let mut right = 0.0_f32;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(room, 600.0), |ui| {
+                            let left = ui.min_rect().left();
+                            let mut asks = RowAsks::default();
+                            ui.vertical(|ui| offer(ui, &row, &candidate, &mut asks));
+                            right = ui.min_rect().right() - left;
+                        });
+                    });
+                },
+            );
+        }
+        assert!(right <= room + 1.0, "the offer is {right} wide in {room}");
     }
 }
