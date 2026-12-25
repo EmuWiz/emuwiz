@@ -1253,7 +1253,11 @@ fn tile_art(
         ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
     let icons = &facts.icons[..facts.icons.len().min(SAVE_PICTURES)];
     let mut pictures = Vec::new();
+    // A game's cover stands for a save of it: an empty card (a per-game card
+    // is named after its game) shows the card alone, never a game it does not
+    // hold (owner 2026-12-25: artwork on cards marked Empty).
     if let Some(artwork) = artwork
+        && facts.saves > 0
         && ui.is_rect_visible(row)
     {
         for cover in covers.iter().take(SAVE_PICTURES - icons.len()) {
@@ -1394,6 +1398,13 @@ fn card_heading(
         if by_game { covers } else { &[] },
         ordinal,
     )
+}
+
+/// For an empty card named after a game: which game it was made for, said in
+/// words (its cover is not shown: that would look like a save).
+fn empty_card_for(saves: usize, read: bool, covers: &[super::card_art::Match]) -> Option<String> {
+    let game = covers.first().filter(|_| read && saves == 0)?;
+    Some(format!("Card for {} · nothing saved on it yet", game.title))
 }
 
 /// How a tile is wrapped: what it needs besides the card itself.
@@ -1568,6 +1579,10 @@ fn card_tile(
         }
         ui.add(egui::Label::new(egui::RichText::new(line).small().weak()))
             .on_hover_text(hover);
+        if let Some(made_for) = empty_card_for(count, gist.is_some(), covers) {
+            ui.add(egui::Label::new(egui::RichText::new(made_for).small().weak()).truncate())
+                .on_hover_text("The card is named after this game; nothing is saved on it yet.");
+        }
         // Under a one-save heading the console line says all; for several
         // saves the first game is named beneath.
         if let (Some(first), true) = (&title, count > 1) {
