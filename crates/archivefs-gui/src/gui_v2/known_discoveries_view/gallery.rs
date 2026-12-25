@@ -179,7 +179,10 @@ pub(super) fn picture(
 ) {
     let size = egui::vec2(ui.available_width(), height);
     let (frame, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(frame, 8, egui::Color32::BLACK);
+    // Behind a picture that does not fill the frame: the picture's own tint
+    // (from its title), dark, never black bars; the picture is fitted whole,
+    // not cropped, so the part that shows the game is never cut off.
+    ui.painter().rect_filled(frame, 8, backdrop(caption));
     if !ui.is_rect_visible(frame) {
         return;
     }
@@ -366,6 +369,14 @@ fn caption_job(caption: &str, frame_width: f32) -> egui::text::LayoutJob {
 /// start at zero, so the galley's rectangle is centred, not its size.
 fn caption_origin(frame: egui::Rect, galley: egui::Rect) -> egui::Pos2 {
     frame.center() - galley.center().to_vec2() - egui::vec2(0.0, 8.0)
+}
+
+/// A dark colour from the title, the same hue as its picture-less panel.
+fn backdrop(caption: &str) -> egui::Color32 {
+    let hue = caption.bytes().fold(0u32, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(u32::from(byte))
+    }) % 360;
+    egui::Color32::from(egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.45, 0.14, 1.0))
 }
 
 /// What stands in for a missing picture: a panel tinted from the title, so
@@ -749,13 +760,18 @@ impl KnownView {
                 let label = if one {
                     word.to_string()
                 } else {
-                    format!("{word}: choose a copy ({})", copies.len())
+                    format!("{word}…")
                 };
-                if ui
+                let mut button = ui
                     .add_enabled_ui(!self.explore.busy(), |ui| kit::primary_button(ui, &label))
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if !one {
+                    button = button.on_hover_text(format!(
+                        "You have {} copies: choose which one.",
+                        copies.len()
+                    ));
+                }
+                if button.clicked() {
                     if one {
                         *play = Some((entry.clone(), Some(copies[0].path.clone())));
                     }
@@ -814,20 +830,13 @@ impl KnownView {
         } else {
             ("Exhibit", (screen.x * 0.6).min(760.0))
         };
-        let mut window = egui::Window::new(title)
+        // Always in the middle of the window, tall enough to read, never in a
+        // corner: the exhibit is what the player just asked to see.
+        let window = crate::ui::components::centered_window(title)
             .open(&mut open)
-            .collapsible(false)
             .default_width(width)
             .max_height(screen.y * 0.8)
             .vscroll(true);
-        if entry.restoration.is_some() {
-            // A whole page of facts: opened tall and in the middle.
-            let middle = ctx.screen_rect().center();
-            window = window
-                .pivot(egui::Align2::CENTER_CENTER)
-                .default_pos(middle)
-                .default_height(screen.y * 0.8);
-        }
         window.show(ctx, |ui| {
             let mut env = RowEnv {
                 thumbs: &mut self.thumbs,
@@ -926,6 +935,19 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// The exhibit window once opened in the top left corner, over the sidebar.
+    #[test]
+    fn the_exhibit_and_screenshot_windows_open_in_the_middle() {
+        let gallery = include_str!("gallery.rs");
+        let view = include_str!("../known_discoveries_view.rs");
+        // Written in pieces so this test does not match itself.
+        let plain = concat!("egui::Window", "::new(");
+        assert!(gallery.contains(concat!("centered_window", "(title)")));
+        assert!(view.contains(concat!("centered_window", "(\"Screenshot\")")));
+        assert!(!gallery.contains(&format!("{plain}title)")));
+        assert!(!view.contains(&format!("{plain}\"Screenshot\")")));
     }
 
     #[test]

@@ -1409,9 +1409,8 @@ impl Thumbs {
         };
         let mut open = true;
         let limit = ctx.screen_rect().size() * 0.85;
-        egui::Window::new("Screenshot")
+        crate::ui::components::centered_window("Screenshot")
             .open(&mut open)
-            .collapsible(false)
             .show(ctx, |ui| {
                 let size = texture.size_vec2();
                 let scale = (limit.x / size.x).min(limit.y / size.y).min(2.0);
