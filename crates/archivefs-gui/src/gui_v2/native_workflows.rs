@@ -8325,9 +8325,6 @@ fn lifecycle_use_button(
     (!installation.selected).then(|| lifecycle_choice_is_launchable(&installation.launch_support))
 }
 
-/// Every emulator's installations, with the given choices applied. Split from
-/// [`lifecycle_setup_panel`] so tests supply choices in memory and never read
-/// the saved choices file.
 #[cfg(test)]
 thread_local! {
     // Journey tests read what is inside each card, so they open every card.
@@ -8344,6 +8341,9 @@ const fn test_opens_all_cards() -> bool {
     false
 }
 
+/// Every emulator's installations, with the given choices applied. Split from
+/// [`lifecycle_setup_panel`] so tests supply choices in memory and never read
+/// the saved choices file.
 fn lifecycle_setup_installations(
     ui: &mut egui::Ui,
     projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
