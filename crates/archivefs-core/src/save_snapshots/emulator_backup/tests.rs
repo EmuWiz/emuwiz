@@ -142,13 +142,21 @@ fn settings_and_saves_go_back_byte_for_byte_with_their_times_and_the_restore_has
         );
     }
     play_on(&root);
+    // Two presses: settings, then saves.
+    restore_emulator_backup(
+        &backup,
+        store.path(),
+        EmulatorUseStatus::NotDetected,
+        RestoreScope::SettingsOnly,
+    )
+    .expect("settings");
     let restore = restore_emulator_backup(
         &backup,
         store.path(),
         EmulatorUseStatus::NotDetected,
-        RestoreScope::SettingsAndSaves,
+        RestoreScope::SavesOnly,
     )
-    .expect("restore");
+    .expect("saves");
     assert_eq!(read(&root.join(SAVE)), b"made-up save 1");
     assert_eq!(read(&root.join(INI)), b"[General]\nLanguage = en_US\n");
     assert!(!root.join("PSP/SAVEDATA/ULUS11111").exists());
@@ -168,13 +176,27 @@ fn settings_and_saves_go_back_byte_for_byte_with_their_times_and_the_restore_has
     assert!(hidden_neighbours(&root.join("PSP/SYSTEM")).is_empty());
     // The newer and the new save are in the "before restore" backup...
     assert_eq!(restore.before.purpose, BackupPurpose::BeforeRestore);
-    assert_eq!(list_emulator_backups(store.path()).len(), 2);
-    // ...and that restore has its own way back.
+    assert!(
+        restore
+            .before
+            .places
+            .iter()
+            .all(|place| place.place.kind == PlaceKind::Saves)
+    );
+    assert_eq!(list_emulator_backups(store.path()).len(), 3);
+    // History may name save files, never settings files.
+    for place in &backup.places {
+        assert_eq!(
+            backup.file_names_may_be_shown(place),
+            place.place.kind == PlaceKind::Saves
+        );
+    }
+    // ...and that restore has its own way back, which never touches settings.
     restore_emulator_backup(
         &restore.before,
         store.path(),
         EmulatorUseStatus::NotDetected,
-        RestoreScope::SettingsAndSaves,
+        RestoreScope::SavesOnly,
     )
     .expect("restore the restore");
     assert_eq!(read(&root.join(SAVE)), b"newer progress");
@@ -182,7 +204,7 @@ fn settings_and_saves_go_back_byte_for_byte_with_their_times_and_the_restore_has
         read(&root.join("PSP/SAVEDATA/ULUS11111/DATA.BIN")),
         b"only now"
     );
-    assert_eq!(read(&root.join(INI)), b"[General]\nLanguage = de_DE\n");
+    assert_eq!(read(&root.join(INI)), b"[General]\nLanguage = en_US\n");
 }
 
 #[test]
@@ -304,13 +326,8 @@ fn an_open_or_maybe_open_emulator_is_refused_for_backup_and_restore() {
     let backup = backup_of(&root, store.path());
     for status in [EmulatorUseStatus::Running, EmulatorUseStatus::Unknown] {
         assert!(
-            restore_emulator_backup(
-                &backup,
-                store.path(),
-                status,
-                RestoreScope::SettingsAndSaves
-            )
-            .is_err()
+            restore_emulator_backup(&backup, store.path(), status, RestoreScope::SavesOnly)
+                .is_err()
         );
     }
     assert_eq!(
@@ -355,13 +372,14 @@ fn a_file_written_after_the_before_backup_survives_and_the_restore_is_refused() 
     ppsspp_profile(&root);
     let backup = backup_of(&root, store.path());
     play_on(&root);
-    let late = root.join("PSP/SAVEDATA/ULUS22222/DATA.BIN");
-    let last = backup.places.len() - 1;
+    // The saves press swaps SAVEDATA (0) first, then PPSSPP_STATE (1).
+    let late = root.join("PSP/PPSSPP_STATE/ULUS22222_1.00_0.ppst");
+    let last = 1;
     let result = restore_with(
         &backup,
         store.path(),
         EmulatorUseStatus::NotDetected,
-        RestoreScope::SettingsAndSaves,
+        RestoreScope::SavesOnly,
         &PLENTY,
         &mut |step| {
             // Everything is prepared; the emulator saves just before the swap.
@@ -401,10 +419,10 @@ fn a_restore_that_fails_part_way_says_only_what_it_checked() {
         &backup,
         store.path(),
         EmulatorUseStatus::NotDetected,
-        RestoreScope::SettingsAndSaves,
+        RestoreScope::SavesOnly,
         &PLENTY,
         &mut |step| match step {
-            Step::SetAside(3) => Err("made-up failure".into()),
+            Step::SetAside(1) => Err("made-up failure".into()),
             _ => Ok(()),
         },
     );
@@ -432,9 +450,9 @@ fn a_restore_stopped_between_set_aside_and_swap_is_settled_next_time() {
             &backup,
             store.path(),
             EmulatorUseStatus::NotDetected,
-            RestoreScope::SettingsAndSaves,
+            RestoreScope::SavesOnly,
             &PLENTY,
-            &mut stop_at(Step::SetAside(3)),
+            &mut stop_at(Step::SetAside(0)),
         )
     }));
     assert!(stopped.is_err());
@@ -444,10 +462,7 @@ fn a_restore_stopped_between_set_aside_and_swap_is_settled_next_time() {
     );
     let report = recover_interrupted_restores(StateEmulator::Ppsspp, &root, store.path()).unwrap();
     assert_eq!(report.put_back, vec![PlaceKind::Saves]);
-    assert!(
-        report.kept_restored.contains(&PlaceKind::Settings),
-        "{report:?}"
-    );
+    assert!(report.kept_restored.is_empty(), "{report:?}");
     assert!(report.needs_attention.is_empty(), "{report:?}");
     assert!(report.removed_copies >= 1);
     assert!(report.message().is_some());
@@ -480,9 +495,9 @@ fn a_hidden_folder_not_in_any_backup_blocks_until_the_person_sorts_it_out() {
             &backup,
             store.path(),
             EmulatorUseStatus::NotDetected,
-            RestoreScope::SettingsAndSaves,
+            RestoreScope::SavesOnly,
             &PLENTY,
-            &mut stop_at(Step::SetAside(3)),
+            &mut stop_at(Step::SetAside(0)),
         )
     }));
     assert!(stopped.is_err());

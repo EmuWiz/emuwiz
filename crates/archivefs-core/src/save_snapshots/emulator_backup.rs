@@ -119,6 +119,12 @@ pub struct EmulatorBackup {
 
 impl EmulatorBackup {
     /// No place existed: the emulator had never kept anything here.
+    /// Whether History may show the file names of this folder. Settings can
+    /// hold sign-ins, and Cemu's saves folder also holds the console's account
+    /// folder: those show only a count and a size.
+    pub fn file_names_may_be_shown(&self, place: &BackedUpPlace) -> bool {
+        place.place.kind == PlaceKind::Saves && self.emulator != StateEmulator::Cemu.as_str()
+    }
     pub fn nothing_yet(&self) -> bool {
         self.places.iter().all(|place| !place.existed)
     }
@@ -403,6 +409,8 @@ fn cemu(root: &Path, homes: &Homes) -> Result<Vec<EmulatorPlace>, String> {
     Ok(vec![
         settings(config),
         settings(root.join("controllerProfiles")),
+        // Settings made for single games.
+        settings(root.join("gameProfiles")),
         // `usr/save` also holds the console's account files: backed up with
         // the saves, never named.
         saves(mlc.join("usr/save")),
@@ -423,6 +431,8 @@ fn pcsx2(root: &Path) -> Result<Vec<EmulatorPlace>, String> {
     }
     Ok(vec![
         settings(root.join("inis")),
+        // Settings made for single games.
+        settings(root.join("gamesettings")),
         saves(root.join("memcards")),
         saves(root.join("sstates")),
     ])
@@ -445,6 +455,8 @@ fn duckstation(root: &Path) -> Result<Vec<EmulatorPlace>, String> {
     }
     Ok(vec![
         settings(ini),
+        // Settings made for single games.
+        settings(root.join("gamesettings")),
         saves(root.join("memcards")),
         saves(root.join("savestates")),
     ])
@@ -474,6 +486,8 @@ fn rpcs3(root: &Path) -> Result<Vec<EmulatorPlace>, String> {
     Ok(vec![
         settings(root.join("config.yml")),
         settings(root.join("input_configs")),
+        // Settings made for single games.
+        settings(root.join("custom_configs")),
         saves(root.join("dev_hdd0/home/00000001/savedata")),
     ])
 }
@@ -570,8 +584,18 @@ pub fn backup_summary(
         saves_bytes: 0,
         files: 0,
         empty_places: 0,
-        taken: "Taken: the emulator's main settings and controls, its saves and its save states.",
-        not_taken: "Not taken: settings made for single games, trophies and achievements, installed games, game updates and add-ons, caches, shader caches and texture packs.",
+        // PPSSPP keeps its settings for single games loose beside its cache
+        // folder, so they are not taken (and said so).
+        taken: if emulator == StateEmulator::Ppsspp {
+            "Taken: the emulator's main settings and controls, its saves and its save states."
+        } else {
+            "Taken: the emulator's main settings and controls, its settings made for single games, its saves and its save states."
+        },
+        not_taken: if emulator == StateEmulator::Ppsspp {
+            "Not taken: settings made for single games, trophies and achievements, installed games, game updates and add-ons, caches, shader caches and texture packs."
+        } else {
+            "Not taken: trophies and achievements, installed games, game updates and add-ons, caches, shader caches and texture packs."
+        },
     };
     for (index, place) in places.iter().enumerate() {
         if fs::symlink_metadata(&place.path).is_err() {
@@ -1171,18 +1195,22 @@ fn recover_locked(emulator: StateEmulator, profile_root: &Path, dir: &Path) -> R
 /// are not touched at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreScope {
-    /// Going back to the older version: its settings come back, newer
-    /// progress stays where it is.
+    /// Going back to the older version: its settings come back, every save
+    /// stays where it is.
     SettingsOnly,
-    /// Also puts the older saves back (its own press: say
-    /// [`newer_save_files`] first). The newer ones are kept in the backup
-    /// made just before.
-    SettingsAndSaves,
+    /// Only the older saves come back (its own press: say
+    /// [`newer_save_files`] first); settings stay as they are now. The newer
+    /// saves are kept in the backup made just before. Never one press for
+    /// both, so a settings change made after a settings restore is not lost.
+    SavesOnly,
 }
 
 impl RestoreScope {
     fn takes(self, kind: PlaceKind) -> bool {
-        kind == PlaceKind::Settings || self == RestoreScope::SettingsAndSaves
+        match self {
+            RestoreScope::SettingsOnly => kind == PlaceKind::Settings,
+            RestoreScope::SavesOnly => kind == PlaceKind::Saves,
+        }
     }
 }
 
@@ -1363,7 +1391,7 @@ fn copy_checked(
 }
 
 /// How many save files are newer than `backup` or exist only now: the newer
-/// progress a [`RestoreScope::SettingsAndSaves`] restore would replace (it is
+/// progress a [`RestoreScope::SavesOnly`] restore would replace (it is
 /// kept in the backup made just before). Said on the card before that press.
 pub fn newer_save_files(backup: &EmulatorBackup) -> Result<usize, EmulatorBackupError> {
     let mut count = 0;
