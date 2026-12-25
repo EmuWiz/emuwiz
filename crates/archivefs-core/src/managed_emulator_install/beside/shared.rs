@@ -181,7 +181,7 @@ pub fn shared_page_facts(
         .into_iter()
         .filter(|b| b.emulator == emulator.as_str())
         .collect();
-    backups.sort_by(|a, b| b.made_unix_seconds.cmp(&a.made_unix_seconds));
+    backups.sort_by_key(|b| std::cmp::Reverse(b.made_unix_seconds));
     Ok(SharedPageFacts {
         report,
         message,
