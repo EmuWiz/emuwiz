@@ -830,11 +830,18 @@ pub(crate) fn show(
                             });
                             ui.label(
                                 egui::RichText::new(
-                                    systems
-                                        .iter()
-                                        .map(|id| archivefs_core::platform::display_name_for(id))
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
+                                    {
+                                        let names: Vec<_> = systems
+                                            .iter()
+                                            .map(|id| archivefs_core::platform::display_name_for(id))
+                                            .collect();
+                                        match names.len().checked_sub(4) {
+                                            Some(more) if more > 0 => {
+                                                format!("{} +{more} more", names[..4].join(", "))
+                                            }
+                                            _ => names.join(", "),
+                                        }
+                                    },
                                 )
                                 .color(theme::muted(ui)),
                             );
