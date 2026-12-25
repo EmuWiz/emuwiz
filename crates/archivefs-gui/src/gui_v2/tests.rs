@@ -3192,7 +3192,7 @@ fn gui_v2_history_has_a_truthful_empty_state() {
         &context,
         &mut app,
         [1280.0, 820.0],
-        "No file changes yet",
+        "No history yet",
     ));
     assert!(!app.duckstation_history.is_loading());
     assert!(app.duckstation_history.operations().is_empty());
@@ -8239,6 +8239,26 @@ fn the_emulators_page_prepares_the_install_records_as_soon_as_it_is_shown() {
     );
 }
 
+#[test]
+fn history_says_no_history_only_when_no_section_has_an_entry() {
+    use super::history_view::NO_OPERATIONS_BUT_OTHERS;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let none = page_text(&context, &mut app, Route::Section(Section::History));
+    assert!(has(&none, "No history yet"), "{none:?}");
+    assert!(!has(&none, NO_OPERATIONS_BUT_OTHERS), "{none:?}");
+    app.review.history_emulator_versions.rows_for_tests(vec![
+        super::history_emulator_versions::Row {
+            at_unix: 1_798_194_660,
+            emulator_id: "ppsspp".into(),
+            sentence: "Version 1.18 was installed beside yours.".into(),
+        },
+    ]);
+    let some = page_text(&context, &mut app, Route::Section(Section::History));
+    assert!(!has(&some, "No history yet"), "{some:?}");
+    assert!(has(&some, NO_OPERATIONS_BUT_OTHERS), "{some:?}");
+}
+
 fn page_text(context: &egui::Context, app: &mut App, route: Route) -> Vec<String> {
     app.router.current = route;
     text(&frame(context, app, [1280.0, 720.0]))
@@ -12575,7 +12595,7 @@ mod history_duckstation_page {
         for _ in 0..200 {
             painted = text(&frame(&context, &mut app, [1280.0, 900.0])).join("\n");
             assert!(
-                !painted.contains("No file changes yet"),
+                !painted.contains("No history yet"),
                 "pending or loaded cheat history must not claim to be empty:\n{painted}"
             );
             if !app.duckstation_history.is_loading()
@@ -12747,7 +12767,7 @@ mod history_page {
     #[test]
     fn empty_causes_render_their_own_distinct_messages() {
         let mut app = app_with(Vec::new());
-        assert!(page_text(&mut app).contains("No file changes yet"));
+        assert!(page_text(&mut app).contains("No history yet"));
 
         let mut app = app_with(vec![tx(
             "u",

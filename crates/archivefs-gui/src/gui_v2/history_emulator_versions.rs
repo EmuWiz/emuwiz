@@ -66,6 +66,17 @@ impl State {
         self.loaded = true;
     }
 
+    /// Starts the read when History is opened, and says whether the record is
+    /// known yet and holds anything: `(known, has_entries)`.
+    pub(super) fn known_entries(&mut self, context: &egui::Context) -> (bool, bool) {
+        self.poll();
+        if !self.loaded {
+            self.loaded = true;
+            self.start_load(context);
+        }
+        (self.loading.is_none(), !self.rows.is_empty())
+    }
+
     fn start_load(&mut self, context: &egui::Context) {
         // Tests never open the person's own data folder.
         if cfg!(test) || self.loading.is_some() {
