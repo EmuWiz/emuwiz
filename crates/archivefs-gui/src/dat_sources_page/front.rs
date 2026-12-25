@@ -287,6 +287,7 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
         needs_you: Vec::new(),
         by_itself: Vec::new(),
     };
+    let mut to_add: Vec<&'static str> = Vec::new();
     for (status, installed) in family_status_panel::statuses(view) {
         let ready = view.ready_pack.is_some() && status.family == Family::Tosec;
         if installed > 0 {
@@ -302,11 +303,15 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
                 UpdateWay::Automatic | UpdateWay::AutomaticNotSetUp => {
                     summary.by_itself.push(status.name)
                 }
-                UpdateWay::ImportPack | UpdateWay::SuppliedByYou => summary
-                    .needs_you
-                    .push(format!("{}: add its file or pack", status.name)),
+                UpdateWay::ImportPack | UpdateWay::SuppliedByYou => to_add.push(status.name),
             }
         }
+    }
+    if !to_add.is_empty() {
+        summary.needs_you.push(format!(
+            "not there yet: {}. Add a downloaded pack or file for each you want.",
+            to_add.join(", ")
+        ));
     }
     if view.load_error.is_some() {
         summary

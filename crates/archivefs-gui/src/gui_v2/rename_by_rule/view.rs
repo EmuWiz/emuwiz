@@ -1118,11 +1118,20 @@ fn row(
         .check_games
         .outcome_of(&row.source)
         .map(|outcome| outcome.row_text());
+    // No installed catalogue covers this game's system: said on the row
+    // before any check, which could only say the same.
+    let no_catalogue = checked.is_none() && state.no_catalogue_for.contains(&platform);
+    let checked = if no_catalogue {
+        Some("Needs a catalogue: none is installed for this game's system".to_string())
+    } else {
+        checked
+    };
     let checked = checked.as_deref();
-    let not_in_any_list = matches!(
-        state.check_games.outcome_of(&row.source),
-        Some(super::check_games::GameOutcome::NotInCatalogue)
-    );
+    let not_in_any_list = no_catalogue
+        || matches!(
+            state.check_games.outcome_of(&row.source),
+            Some(super::check_games::GameOutcome::NotInCatalogue)
+        );
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::title_only(&row.source);
     let title = super::titles::new_title(row, state.kind, &state.titles);
