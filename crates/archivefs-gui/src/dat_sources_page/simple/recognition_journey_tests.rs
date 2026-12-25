@@ -816,11 +816,11 @@ fn a_reconcile_sets_certain_systems_says_so_and_undo_is_remembered() {
         notice.contains("set the system for 1 catalogue"),
         "{notice}"
     );
-    // It names the real way to another system (Change\u{2026} on the row), not
-    // an Undo that belongs to something else.
+    // It names the real way to change or take off the system (Change\u{2026} or
+    // Clear on the row, then Save), not an Undo that belongs to something else.
     assert!(
         notice.contains(
-            "To choose another system, press Change\u{2026} beside that catalogue in the list below."
+            "To change it or take it off, press Change\u{2026} or Clear beside that catalogue in the list below, then Save above the list."
         ),
         "{notice}"
     );

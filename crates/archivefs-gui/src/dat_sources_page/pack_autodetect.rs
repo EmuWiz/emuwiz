@@ -452,7 +452,7 @@ impl Reconciled {
                 n => (format!("{n} catalogues that name"), "a catalogue"),
             };
             parts.push(format!(
-                "EmuWiz set the system for {which} it clearly. To choose another system, press Change\u{2026} beside {beside} in the list below."
+                "EmuWiz set the system for {which} it clearly. To change it or take it off, press Change\u{2026} or Clear beside {beside} in the list below, then Save above the list."
             ));
         }
         (!parts.is_empty()).then(|| parts.join(" "))
