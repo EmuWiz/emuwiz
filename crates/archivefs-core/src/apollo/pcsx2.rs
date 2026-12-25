@@ -186,7 +186,7 @@ impl Ps2Look {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Authentic => "Authentic",
+            Self::Authentic => "Original",
             Self::Balanced => "Balanced",
             Self::Sharp => "Sharp",
             Self::Smooth => "Smooth",
@@ -195,7 +195,7 @@ impl Ps2Look {
 
     pub fn summary(self) -> &'static str {
         match self {
-            Self::Authentic => "Close to the original console picture.",
+            Self::Authentic => "Sharp square pixels, close to the original console picture.",
             Self::Balanced => "Clean, sharper than the console, safe for most games.",
             Self::Sharp => "The sharpest picture this game can hold on your computer.",
             Self::Smooth => "Smoothest frame rate: lighter settings.",
