@@ -205,7 +205,10 @@ pub(crate) fn adapter_name(adapter_id: &str) -> &'static str {
 }
 
 fn finding_for<'a>(findings: &'a [Finding], adapter_id: &str, name: &str) -> Option<&'a Finding> {
-    findings.iter().find(|finding| {
+    // Doctor states one finding per discovered profile (a native one, a
+    // Flatpak one, an AppImage one...). The emulator is as ready as its best
+    // profile: a ready profile is never hidden behind another one's warning.
+    let mut matching = findings.iter().filter(|finding| {
         matches!(
             finding.category,
             DoctorCategory::Emulators | DoctorCategory::EmulatorProfiles
@@ -214,7 +217,16 @@ fn finding_for<'a>(findings: &'a [Finding], adapter_id: &str, name: &str) -> Opt
                 || finding.explanation.contains(needle)
                 || finding.evidence.iter().any(|line| line.contains(needle))
         })
-    })
+    });
+    let first = matching.next()?;
+    if finding_is_ready(first) {
+        return Some(first);
+    }
+    Some(
+        matching
+            .find(|finding| finding_is_ready(finding))
+            .unwrap_or(first),
+    )
 }
 
 /// Read the readiness verdict produced by Doctor's existing adapter-specific
@@ -1104,6 +1116,35 @@ mod tests {
             state_and_reason(other),
             (CandidateState::Warnings, other.to_string())
         );
+    }
+
+    /// One finding per profile: a ready Flatpak profile must not be hidden
+    /// behind the warning of an empty native profile listed before it.
+    #[test]
+    fn an_emulator_with_one_ready_profile_is_ready_whatever_the_others_say() {
+        let mut empty = finding(
+            "PPSSPP",
+            DoctorSeverity::Warning,
+            "PPSSPP is not ready to launch",
+        );
+        empty.explanation = "PPSSPP cannot launch a game yet: no PPSSPP program was found.".into();
+        let mut ready = finding("PPSSPP", DoctorSeverity::Info, "PPSSPP is ready to launch");
+        ready
+            .measurements
+            .insert("ready".into(), Measurement::Flag(true));
+        let state_of = |findings: &[Finding]| {
+            build_candidates(Some(findings), RetroArchSetupStatus::NotChecked, None, "")
+                .into_iter()
+                .find(|c| c.adapter_id == "ppsspp")
+                .map(|c| c.state)
+                .expect("the PPSSPP card")
+        };
+        assert_eq!(
+            state_of(&[empty.clone(), ready.clone()]),
+            CandidateState::Ready
+        );
+        assert_eq!(state_of(&[ready, empty.clone()]), CandidateState::Ready);
+        assert_eq!(state_of(&[empty]), CandidateState::Warnings);
     }
 
     #[test]
