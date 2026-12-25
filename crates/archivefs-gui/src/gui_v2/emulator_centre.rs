@@ -587,9 +587,10 @@ pub(super) fn tiles(
                 systems: systems_for(&p.emulator_id),
                 installs,
                 active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
+                    // Laid over every other choice, so it is the one in force.
                     let separate =
                         archivefs_core::emulator_install_choice::separate_choice(&p.emulator_id)
-                            .is_some_and(|choice| choice.selects(&i.exact_binding));
+                            .is_some();
                     using_text(&i.exact_binding, separate)
                 }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
