@@ -1335,6 +1335,9 @@ pub fn settle_choice(
 ) -> Result<EmulatorBackup, EmulatorBackupError> {
     use_check(emulator_use)?;
     let (_lock, dir) = lock_emulator(storage_root, emulator)?;
+    // Tidy up first (prepared copies, folders missing their set-aside
+    // twin), as before any backup or restore; the choices stay.
+    let _ = recover_locked(emulator, profile_root, &dir);
     let found = backups_in(&dir)
         .into_iter()
         .filter(|b| {
