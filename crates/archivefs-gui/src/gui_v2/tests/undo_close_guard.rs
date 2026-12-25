@@ -167,6 +167,11 @@ fn closing_during_a_game_rename_is_held_and_closes_when_it_is_done() {
     // The apply answers (its worker ends without a result here): the close
     // asked for earlier now goes through.
     drop(keep);
+    // The page's per-frame poll collects the answer (called here directly,
+    // as the other rename tests do: the frame's own poll sits in a branch
+    // the test fixture's page does not always reach).
+    app.poll_game_rename(&context);
+    assert!(!app.game_rename.applying(), "the apply has answered");
     let output = frame(&context, &mut app, SIZE);
     let output = if commands(&output)
         .iter()
