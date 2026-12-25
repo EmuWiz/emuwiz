@@ -8074,11 +8074,12 @@ mod lifecycle_setup_journey_tests {
         let shared = beside_offer(&id, BesideProfile::Shared);
         let separate = beside_offer(&id, BesideProfile::Separate);
         assert!(text.contains("Another version"), "{text}");
-        if shared.is_ok() || separate.is_ok() {
-            assert!(text.contains("Install another version"), "{text}");
-        } else {
-            assert!(!text.contains("Install another version"), "{text}");
-            assert!(text.contains(&separate.unwrap_err()), "{text}");
+        match (&shared, &separate) {
+            (Err(_), Err(reason)) => {
+                assert!(!text.contains("Install another version"), "{text}");
+                assert!(text.contains(reason.as_str()), "{text}");
+            }
+            _ => assert!(text.contains("Install another version"), "{text}"),
         }
     }
 
