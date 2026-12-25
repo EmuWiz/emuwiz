@@ -1134,6 +1134,7 @@ mod tests {
 
     fn plan(id: &str, replaces: bool, dest: PathBuf) -> EmulatorDownloadPlan {
         EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: id.to_string(),
             display_name: "PCSX2".into(),
             distribution: EmulatorDistribution::GithubAppImage,

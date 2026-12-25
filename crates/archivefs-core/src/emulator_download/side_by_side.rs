@@ -45,6 +45,7 @@ pub fn assess_metadata(plan: &EmulatorDownloadPlan) -> Result<(), MetadataRefusa
         return Err(MetadataRefusal::SourceIdentityMismatch);
     }
     let asset = ReleaseAsset {
+        size: None,
         name: plan.asset_name.clone(),
         download_url: plan.asset_url.clone(),
         digest: plan.upstream_digest.clone(),
@@ -73,6 +74,7 @@ mod tests {
     fn plan() -> EmulatorDownloadPlan {
         let spec = emulator_download_spec("pcsx2").unwrap();
         EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: spec.id.into(),
             display_name: spec.display_name.into(),
             distribution: spec.distribution,

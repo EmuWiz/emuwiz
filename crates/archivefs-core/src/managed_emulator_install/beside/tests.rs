@@ -56,6 +56,7 @@ fn plan_for(emulator: &str, bytes: &[u8]) -> EmulatorDownloadPlan {
 fn plan(bytes: &[u8]) -> EmulatorDownloadPlan {
     let spec = emulator_download_spec("mgba").unwrap();
     EmulatorDownloadPlan {
+        asset_size: None,
         emulator_id: "mgba".into(),
         display_name: "mGBA".into(),
         distribution: EmulatorDistribution::GithubAppImage,

@@ -338,6 +338,7 @@ impl EmulatorInventoryPageState {
                     "The new {} was put in place; checking the version now installed…",
                     journal.emulator.label()
                 ));
+                self.blue.installations_changed = true;
                 self.blue.updated_claim = Some(blue::UpdatedClaim {
                     target: journal.target_path.clone(),
                     label: journal.emulator.label().to_string(),
@@ -364,6 +365,12 @@ impl EmulatorInventoryPageState {
                 self.error = Some(update_error_message(&error));
             }
         }
+    }
+
+    /// An update or Undo changed a program (consumed): the emulator cards
+    /// must read the installations again, or they keep the old version.
+    pub(crate) fn take_installations_changed(&mut self) -> bool {
+        std::mem::take(&mut self.blue.installations_changed)
     }
 
     /// A fresh read of the installed emulators after a Flatpak or package
@@ -398,7 +405,14 @@ impl EmulatorInventoryPageState {
                             ) == claim.target
                     })
             })
-            .map(|i| i.version.clone());
+            .map(|i| i.version.clone())
+            // The list may miss a program in a folder of its own. The record
+            // just read says it too: Undo is offered only while the file there
+            // is exactly the one this update put in place.
+            .or_else(|| {
+                assessed_undo(&self.records, &self.undo_targets, &claim.target)
+                    .map(|journal| Some(journal.new_version))
+            });
         let same =
             |a: &str, b: &str| a.trim().trim_start_matches('v') == b.trim().trim_start_matches('v');
         self.feedback = Some(match now {
@@ -497,6 +511,7 @@ impl EmulatorInventoryPageState {
                 ));
                 self.review_journal = None;
                 self.rollback_confirmation.clear();
+                self.blue.installations_changed = true;
                 self.refresh();
                 self.update_report = None;
             }
@@ -941,6 +956,7 @@ fn update_artifact(
         return Err("The reviewed update artifact is stale or lacks a published checksum.".into());
     }
     Ok(UpdateArtifact {
+        size: resolved.asset_size,
         version,
         channel: update.available_channel,
         url: resolved.asset_url,
@@ -953,7 +969,7 @@ fn update_artifact(
 fn update_error_message(error: &UpdateExecutionError) -> String {
     let state = match error {
         UpdateExecutionError::NeedsReconciliation(_) | UpdateExecutionError::Record(_) => {
-            "RECOVERY REQUIRED: the operation may be partly applied. Use Recover in the interrupted-update records below; no executable was deleted."
+            "RECOVERY REQUIRED: the operation may be partly applied. Look at \"Recovery required\" on this page: it says what can be done for each earlier update. No executable was deleted."
         }
         _ => "No executable was replaced or removed by this attempt.",
     };

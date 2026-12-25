@@ -757,6 +757,7 @@ mod tests {
         replaces: bool,
     ) -> crate::emulator_download::EmulatorDownloadPlan {
         crate::emulator_download::EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: "Demo".into(),
             display_name: "Demo".into(),
             distribution: EmulatorDistribution::GithubAppImage,
