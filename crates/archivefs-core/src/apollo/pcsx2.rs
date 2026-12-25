@@ -260,9 +260,9 @@ pub const FIRST_KNOWN_VERSION: controller::Version = (1, 7, 0);
 /// version may not know is never written.
 pub fn styles_supported(version: Option<controller::Version>) -> Result<(), String> {
     match version {
-        None => Err("EmuWiz can't tell which PCSX2 version this is, so it does not write graphics settings it cannot confirm that version knows.".into()),
+        None => Err("EmuWiz can't tell which PCSX2 version this is, so it does not write graphics settings it cannot confirm that version knows. PCSX2 keeps its own settings; check the installation in Emulator Setup.".into()),
         Some(v) if v < FIRST_KNOWN_VERSION => Err(format!(
-            "This PCSX2 ({}.{}.{}) is older than the versions EmuWiz knows these graphics settings for (1.7 or newer).",
+            "This PCSX2 ({}.{}.{}) is older than the versions EmuWiz knows these graphics settings for (1.7 or newer). Update PCSX2 (or choose a newer one) in Emulator Setup; until then it plays with its own settings.",
             v.0, v.1, v.2
         )),
         Some(_) => Ok(()),
@@ -604,7 +604,7 @@ pub fn game_ini_path(data_dir: &Path, serial: &str, crc: &str) -> Result<PathBuf
             .all(|c| c.is_ascii_alphanumeric() || c == '-');
     let crc_ok = crc.len() == 8 && crc.chars().all(|c| c.is_ascii_hexdigit());
     if !serial_ok || !crc_ok {
-        return Err("the game's PlayStation 2 serial and checksum are not verified".into());
+        return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it. The game plays with PCSX2's own settings.".into());
     }
     Ok(data_dir
         .join("gamesettings")

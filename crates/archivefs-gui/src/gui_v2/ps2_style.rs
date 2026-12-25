@@ -94,7 +94,7 @@ pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
     let (Pcsx2IdentityState::Verified, Some(serial), Some(crc)) =
         (identity.state, identity.serial, identity.executable_crc)
     else {
-        return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it.".into());
+        return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it. The game plays with PCSX2's own settings.".into());
     };
     let game_ini = pcsx2::game_ini_path(&data_dir, &serial, &crc)?;
     let stores = stores()?;
@@ -183,7 +183,7 @@ pub(super) fn show(
         Some(Setup::Ready(Err(reason))) => {
             banner(
                 ui,
-                "PlayStation 2 looks are not available for this game",
+                "Picture styles are not available for this game",
                 reason,
                 StatusTone::Info,
             );
@@ -283,7 +283,8 @@ pub(super) fn show(
     if let Some(Err(error)) = &state.preview {
         ui.label(
             egui::RichText::new(format!(
-                "This game's settings file can't be changed safely: {error}"
+                "This game's settings file can't be changed safely: {}. EmuWiz leaves it exactly as it is.",
+                error.trim_end_matches('.')
             ))
             .color(ui.visuals().warn_fg_color),
         );
