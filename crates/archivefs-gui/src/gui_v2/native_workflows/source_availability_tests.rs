@@ -789,3 +789,28 @@ fn what_the_card_showed_at_the_press_is_kept_for_every_attempt_and_ends_with_the
     assert_eq!(outcome, PlayOutcome::Blocked);
     assert_eq!(workflows.play_shown_firmware, None);
 }
+
+/// "Play from ZIP" on an Xbox game goes through the same storage check as any
+/// Play: a ZIP its storage lists but does not deliver starts nothing, and the
+/// card it was pressed on says so.
+#[test]
+fn play_from_zip_on_an_aged_out_xbox_zip_asks_the_storage_first_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(600));
+    workflows.app.catalogued_platform_hint = Some((path.clone(), "Xbox".to_string()));
+    let context = egui::Context::default();
+    let route = workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+    assert_eq!(route, None);
+    // Waiting on the storage, not unpacking: nothing is active.
+    assert!(workflows.play_waits_for_source());
+    assert!(!workflows.app.launch_standalone.is_active());
+    let until = Instant::now() + Duration::from_secs(8);
+    while workflows.play_pending() == Some(7) && Instant::now() < until {
+        workflows.continue_card_play(&context, 7);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(workflows.play_pending(), None);
+    assert!(!workflows.app.launch_standalone.is_active());
+    assert!(!workflows.launch_was_requested(7));
+}

@@ -2156,11 +2156,7 @@ impl NativeWorkflows {
             return self.play_without_cheats(context, game_id);
         }
         if action == ReadinessAction::PlayFromZip {
-            if self.playstation_zip(game_id) {
-                self.press_play_from_zip(context, game_id);
-            } else {
-                self.play_from_zip(game_id);
-            }
+            self.press_play_from_zip(context, game_id);
             return None;
         }
         if action == ReadinessAction::RecheckReadiness {
@@ -2364,24 +2360,26 @@ impl NativeWorkflows {
         }
     }
 
-    /// Whether the selected game's ZIP is a PlayStation or PlayStation 2 one:
-    /// these go through the ordinary Play questions.
-    fn playstation_zip(&self, game_id: i64) -> bool {
-        self.selected_game == Some(game_id)
-            && self
-                .selected
-                .as_deref()
-                .and_then(|zip| self.filed_system(zip))
-                .is_some_and(|system| {
-                    system.eq_ignore_ascii_case("PSX") || system.eq_ignore_ascii_case("PS2")
-                })
+    /// Whether the selected game is filed under `system` (case-insensitive).
+    fn filed_as(&self, system: &str) -> bool {
+        self.selected
+            .as_deref()
+            .and_then(|zip| self.filed_system(zip))
+            .is_some_and(|filed| filed.eq_ignore_ascii_case(system))
     }
 
-    /// Play pressed on a PlayStation game kept in a ZIP: the same storage check,
-    /// BIOS check and "already running" answer as an ordinary Play, then the
-    /// unpacked disc takes the place of the file.
+    /// Play pressed on a disc game kept in a ZIP (PlayStation, PlayStation 2,
+    /// Xbox, Xbox 360): the same storage check, BIOS check and "already running"
+    /// answer as an ordinary Play, then the unpacked disc takes the place of the
+    /// file. A one-time Xbox choice is never used up here: only a start that
+    /// succeeded ends it (the application's frame does that).
     fn press_play_from_zip(&mut self, context: &egui::Context, game_id: i64) {
-        self.end_play_once();
+        if self.selected_game != Some(game_id) {
+            return;
+        }
+        if self.filed_as("PSX") || self.filed_as("PS2") {
+            self.end_play_once();
+        }
         self.zip_play = Some(game_id);
         self.play_shown_firmware = self
             .launch_input_memo
@@ -2423,10 +2421,15 @@ impl NativeWorkflows {
             return PlayOutcome::Blocked;
         };
         let ps2 = system.eq_ignore_ascii_case("PS2");
+        let playstation = ps2 || system.eq_ignore_ascii_case("PSX");
         let (emulator, adapter) = if ps2 {
             ("PCSX2", "pcsx2")
-        } else {
+        } else if playstation {
             ("DuckStation", "duckstation")
+        } else if system.eq_ignore_ascii_case("Xbox360") {
+            ("Xenia", "xenia")
+        } else {
+            ("xemu", "xemu")
         };
         let Some(mut roots) = crate::emulator_setup::readiness_input::disc_zip_roots(
             &self.app.emulator_readiness,
@@ -2452,35 +2455,16 @@ impl NativeWorkflows {
                 }
             }
         }
-        let roots = roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2));
+        let roots = if playstation {
+            roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2))
+        } else {
+            roots
+        };
         self.app.launch_standalone.start_disc_zip(
             launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
         );
         self.app.launch_system_trial = None;
         PlayOutcome::Started
-    }
-
-    /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
-    fn play_from_zip(&mut self, game_id: i64) {
-        if self.selected_game != Some(game_id) || self.launch_active() {
-            return;
-        }
-        let Some(zip) = self.selected.clone() else {
-            return;
-        };
-        let Some(roots) = self.filed_system(&zip).and_then(|system| {
-            crate::emulator_setup::readiness_input::disc_zip_roots(
-                &self.app.emulator_readiness,
-                system,
-            )
-        }) else {
-            return;
-        };
-        self.app.launch_standalone.start_disc_zip(
-            launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
-        );
-        // A one-time xemu was in the roots of this one start: gone with it.
-        self.end_play_once();
     }
 
     /// Stage B: Play once without the cheats turned on in Game Details
