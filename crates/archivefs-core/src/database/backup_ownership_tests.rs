@@ -609,3 +609,30 @@ fn existing_creation_lock_links_and_special_files_are_refused_without_following_
     assert!(!path.exists());
     assert_eq!(fs::read(target).unwrap(), b"preserve unrelated bytes");
 }
+
+#[test]
+fn the_upgrade_backup_space_is_measured_from_file_sizes_and_free_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    std::fs::write(&db, vec![0u8; 4096]).unwrap();
+    std::fs::write(dir.path().join("library.db-wal"), vec![0u8; 1024]).unwrap();
+    let space = super::upgrade_backup_space(&db).unwrap();
+    assert_eq!(space.folder, dir.path());
+    assert_eq!(
+        space.needed,
+        4096 + 1024 + super::BACKUP_CAPACITY_HEADROOM_BYTES
+    );
+    assert!(space.free > 0);
+    assert_eq!(space.is_short(), space.free < space.needed);
+    // Short is decided by the same comparison the upgrade makes.
+    let short = super::UpgradeBackupSpace {
+        free: space.needed - 1,
+        ..space.clone()
+    };
+    assert!(short.is_short());
+    let enough = super::UpgradeBackupSpace {
+        free: space.needed,
+        ..space
+    };
+    assert!(!enough.is_short());
+}

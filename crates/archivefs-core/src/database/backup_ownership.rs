@@ -432,6 +432,42 @@ pub(super) fn preflight(database_path: &Path, source_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// What the safety copy before a library upgrade needs and what is free,
+/// worked out before the person is asked (file sizes and the drive's free
+/// space only; the database is not opened or read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeBackupSpace {
+    /// The folder the copy goes in (beside the library database).
+    pub folder: PathBuf,
+    /// Database plus its write-ahead file plus the headroom that must remain.
+    pub needed: u64,
+    /// Free bytes on that folder's drive.
+    pub free: u64,
+}
+
+impl UpgradeBackupSpace {
+    /// The same test the upgrade itself makes before it writes anything.
+    #[must_use]
+    pub fn is_short(&self) -> bool {
+        self.free < self.needed
+    }
+}
+
+/// See [`UpgradeBackupSpace`]; the same figures [`capacity_preflight`] uses.
+pub fn upgrade_backup_space(database_path: &Path) -> Result<UpgradeBackupSpace> {
+    let size = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut wal = database_path.as_os_str().to_owned();
+    wal.push("-wal");
+    let source = size(database_path).saturating_add(size(Path::new(&wal)));
+    let folder = parent_of(database_path).to_path_buf();
+    let free = available_bytes(&folder)?;
+    Ok(UpgradeBackupSpace {
+        folder,
+        needed: source.saturating_add(BACKUP_CAPACITY_HEADROOM_BYTES),
+        free,
+    })
+}
+
 /// The free-space half of [`preflight`], for a verified backup that is not an
 /// upgrade backup ([`super::create_verified_library_backup`]): such a backup
 /// is not counted against, and never blocked by, the upgrade-backup limit.
