@@ -600,6 +600,9 @@ pub(super) const INSTALLED_FILTER: &str = "Installed";
 /// Said once RPCS3 has been started with an installed game.
 pub(super) const INSTALLED_PLAY_STARTED: &str = "RPCS3 was started with this game.";
 /// Where a view has no Play of its own for an installed game (the
+/// The button from a game whose folder is not there to the folders page.
+const OPEN_GAME_FOLDERS: &str = "Open Game Folders";
+
 /// controller views): it is started from its Game details.
 pub(super) const INSTALLED_GAME_SENTENCE: &str =
     "This game is installed in RPCS3. Open Game details to play it.";
@@ -3056,6 +3059,9 @@ impl App {
                                                     ATTENTION_TEXT
                                                 }),
                                         );
+                                        if ui.button(OPEN_GAME_FOLDERS).clicked() {
+                                            this.go(Route::LibraryFolders);
+                                        }
                                     }
                                     let dat =
                                         ui.label(format!("DAT: {}", game.dat_identity_summary()));
@@ -3522,6 +3528,11 @@ impl App {
             this.go(Route::Game(id));
         } else if let Some(route) = start_remembered {
             this.go(route);
+        }
+        // A game whose folder is not there: one button to the page that
+        // lists the game folders, on the card as on the game page.
+        if game.drive_mark().is_some() && ui.button(OPEN_GAME_FOLDERS).clicked() {
+            this.go(Route::LibraryFolders);
         }
         this.surprise_retry_offer(ui, game);
         if !game.no_file_launch() && !library_compact(ui.ctx()) && theme::blue_profile(ui) {
