@@ -8094,16 +8094,16 @@ mod lifecycle_setup_journey_tests {
         let mark = egui::Id::new("beside-cancel-pressed");
         // Cancel pressed too late: the install succeeds, and the mark is gone.
         context.data_mut(|data| data.insert_temp(mark, true));
-        assert!(!take_cancel_mark(&context, false, true));
+        assert!(!super::take_cancel_mark(&context, false, true));
         // The next, real failure is a failure.
-        assert!(!take_cancel_mark(&context, false, false));
+        assert!(!super::take_cancel_mark(&context, false, false));
         // A Cancel that did stop an install is a cancellation, once.
         context.data_mut(|data| data.insert_temp(mark, true));
-        assert!(take_cancel_mark(&context, false, false));
-        assert!(!take_cancel_mark(&context, false, false));
+        assert!(super::take_cancel_mark(&context, false, false));
+        assert!(!super::take_cancel_mark(&context, false, false));
         // An Undo never reads or clears an install's mark.
         context.data_mut(|data| data.insert_temp(mark, true));
-        assert!(!take_cancel_mark(&context, true, false));
+        assert!(!super::take_cancel_mark(&context, true, false));
     }
 
     #[test]
