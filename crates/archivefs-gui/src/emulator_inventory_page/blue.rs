@@ -1077,7 +1077,14 @@ impl EmulatorInventoryPageState {
                     ui.label(format!("{} downloaded", mib(got)));
                 }
             }
-            if ui
+            let cancelling = self
+                .blue
+                .watch
+                .cancel
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if cancelling {
+                ui.label("Cancelling… this can take up to half a minute if the connection has gone quiet. The old version stays installed.");
+            } else if ui
                 .button("Cancel")
                 .on_hover_text(
                     "Stops the download. The old version stays installed and keeps working.",
