@@ -21,9 +21,10 @@
 //!   `InternalResolution` and `MSAA` (or `[Graphics.Settings]`).
 //!
 //! A version older than the one read, or one that cannot be read, gets no
-//! styles and Dolphin starts as it always did. Only these two settings are
-//! used: the names and values of the others (texture filtering, anisotropy,
-//! post-processing) have not been read for this version.
+//! styles and Dolphin starts as it always did. Only the internal
+//! resolution is used: it is the one setting measured in a real Dolphin;
+//! anti-aliasing, texture filtering, anisotropy and post-processing are out
+//! until they have been measured.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -58,7 +59,6 @@ const INTERNAL_RESOLUTION: (&str, &str, &str) = (
     "Graphics.Settings.InternalResolution",
     "InternalResolution",
 );
-const MSAA: (&str, &str, &str) = ("anti-aliasing", "Graphics.Settings.MSAA", "MSAA");
 
 const fn setting(kind: (&'static str, &'static str, &'static str), value: u32) -> StyleSetting {
     StyleSetting {
@@ -133,18 +133,19 @@ fn parse_version(text: &str) -> Option<u32> {
 /// (the screen-shader styles).
 #[must_use]
 pub fn settings_for(preset: VisualPreset) -> Option<Vec<StyleSetting>> {
-    let (resolution, samples) = match preset {
-        VisualPreset::Original => (1, 1),
-        VisualPreset::Balanced => (2, 1),
-        VisualPreset::SmoothHd => (3, 4),
+    // Only the internal resolution is used: it is the one setting measured in
+    // a real Dolphin (640x480 -> 1920x1440 at 3x, the player's own game file
+    // wins, Dolphin's settings files unchanged). Anti-aliasing stays out of
+    // the styles until it has been measured too.
+    let resolution = match preset {
+        VisualPreset::Original => 1,
+        VisualPreset::Balanced => 2,
+        VisualPreset::SmoothHd => 3,
         VisualPreset::CartoonHd | VisualPreset::ClassicCrt | VisualPreset::ModernRetro => {
             return None;
         }
     };
-    Some(vec![
-        setting(INTERNAL_RESOLUTION, resolution),
-        setting(MSAA, samples),
-    ])
+    Some(vec![setting(INTERNAL_RESOLUTION, resolution)])
 }
 
 /// The `-C` options for `preset`, or `None` when it is not offered here.
@@ -294,7 +295,7 @@ pub fn read_game_file(folder: &Path, game_id: &str) -> Option<String> {
 /// Said with every Dolphin style: what changes in Dolphin during a styled game
 /// last. Read in Dolphin's source (2503): a value held by the command line is
 /// changed for the running session only; every other setting is saved as usual.
-pub const SESSION_NOTICE: &str = "Changes to these two settings (internal resolution and anti-aliasing) made in Dolphin during the game last only for that session. Everything else you change in Dolphin is saved as usual, and the style itself is never saved into Dolphin's settings.";
+pub const SESSION_NOTICE: &str = "A change to the internal resolution made in Dolphin during the game lasts only for that session. Everything else you change in Dolphin is saved as usual, and the style itself is never saved into Dolphin's settings.";
 
 /// What was added to a launch, for the log and the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,18 +411,22 @@ mod tests {
         };
         assert_eq!(
             args(VisualPreset::Original),
-            [
-                "-C",
-                "Graphics.Settings.InternalResolution=1",
-                "-C",
-                "Graphics.Settings.MSAA=1"
-            ]
+            ["-C", "Graphics.Settings.InternalResolution=1"]
         );
         assert_eq!(
             args(VisualPreset::Balanced)[1],
             "Graphics.Settings.InternalResolution=2"
         );
-        assert_eq!(args(VisualPreset::SmoothHd)[3], "Graphics.Settings.MSAA=4");
+        assert_eq!(
+            args(VisualPreset::SmoothHd),
+            ["-C", "Graphics.Settings.InternalResolution=3"]
+        );
+        assert!(
+            args(VisualPreset::SmoothHd)
+                .iter()
+                .all(|a| !a.contains("MSAA")),
+            "anti-aliasing is not part of any style"
+        );
     }
 
     #[test]
@@ -457,13 +462,17 @@ mod tests {
         let both = "[Graphics.Settings]\nmsaa=2\nInternalResolution=1\n";
         assert_eq!(
             shadowed_by_game_file(VisualPreset::SmoothHd, both),
-            ["internal resolution", "anti-aliasing"]
+            ["internal resolution"]
+        );
+        // Anti-aliasing in the player's file is no business of the style.
+        assert!(
+            shadowed_by_game_file(VisualPreset::SmoothHd, "[Video_Settings]\nMSAA=2\n").is_empty()
         );
         assert!(shadowed_by_game_file(VisualPreset::Original, "[Core]\nA=1\n").is_empty());
         assert!(shadowed_by_game_file(VisualPreset::ClassicCrt, both).is_empty());
-        let note = game_file_note(&["internal resolution", "anti-aliasing"]).unwrap();
+        let note = game_file_note(&["internal resolution"]).unwrap();
         assert!(
-            note.contains("internal resolution and the anti-aliasing"),
+            note.contains("already set the internal resolution"),
             "{note}"
         );
         assert!(game_file_note(&[]).is_none());
@@ -514,12 +523,12 @@ mod tests {
             "GameCube",
             "GALE01",
             Some("Dolphin 2509-1"),
-            Some("[Video_Settings]\nMSAA=2\n"),
+            Some("[Video_Settings]\nInternalResolution=4\n"),
             &mut args,
         )
         .unwrap();
-        assert_eq!(applied.shadowed, ["anti-aliasing"]);
-        assert_eq!(args.len(), 6);
+        assert_eq!(applied.shadowed, ["internal resolution"]);
+        assert_eq!(args.len(), 4);
         assert_eq!(
             args[..2],
             [OsString::from("-e"), OsString::from("game.iso")]

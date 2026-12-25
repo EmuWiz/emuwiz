@@ -580,13 +580,15 @@ pub(super) fn offered_for(platform: &str, target: Option<&DisplayTarget>) -> boo
         || (is_mame_style_platform(platform) && target.is_some_and(plays_in_mame))
         || (DOLPHIN_STYLES_SHOWN
             && is_dolphin_style_platform(platform)
+            && platform == "GameCube"
             && target.is_some_and(plays_in_dolphin))
 }
 
-/// Dolphin's styles stay hidden until a real, isolated start has shown that
-/// the options EmuWiz adds change the picture (CHRONOS review, ORACLE: the
-/// source was read, a start was not run yet). Switch on after that evidence.
-const DOLPHIN_STYLES_SHOWN: bool = false;
+/// Dolphin's styles are shown for GameCube only: a real, isolated start showed
+/// the internal resolution change the picture (640x480 -> 1920x1440), the
+/// player's own game file win, and Dolphin's settings files stay byte-identical.
+/// Wii stays hidden until one Wii game has been measured.
+const DOLPHIN_STYLES_SHOWN: bool = true;
 
 /// GameCube and Wii games, which standalone Dolphin can style.
 pub(super) fn is_dolphin_style_platform(platform: &str) -> bool {
@@ -1044,10 +1046,9 @@ mod tests {
         };
         assert!(!qualifies("GameCube", Some(&other)));
         // Hidden until a real start has shown the options work.
-        assert_eq!(
-            offered_for("GameCube", Some(&dolphin)),
-            DOLPHIN_STYLES_SHOWN
-        );
+        assert!(offered_for("GameCube", Some(&dolphin)));
+        // Wii stays hidden until one Wii game has been measured.
+        assert!(!offered_for("Wii", Some(&dolphin)));
     }
 
     #[test]
