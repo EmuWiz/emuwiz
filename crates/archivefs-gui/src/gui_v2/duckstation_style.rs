@@ -63,6 +63,11 @@ pub(super) struct DuckStationStyleState {
     can_undo: Option<bool>,
 }
 
+/// Whether the PlayStation 1 picture-style panel can be reached. OFF in
+/// dev.10.7 (ORACLE 2026-12-25) until a non-author has seen it work through
+/// EmuWiz in a window; then `true` in a one-line commit. The code stays.
+pub(super) const DUCKSTATION_STYLES_SHOWN: bool = false;
+
 /// PlayStation (the first one) only.
 pub(super) fn applies_to_platform(platform: &str) -> bool {
     let name: String = platform

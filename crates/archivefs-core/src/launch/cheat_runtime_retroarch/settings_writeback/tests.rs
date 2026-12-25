@@ -1255,3 +1255,34 @@ fn old_backups_lose_their_sign_in_once_and_nothing_else() {
         }
     }
 }
+
+#[test]
+fn a_young_backup_waits_for_the_next_start_and_a_linked_folder_is_left_alone() {
+    let secret = "made-up-sign-in-value";
+    let old = format!("cheevos_password = \"{secret}\"\naudio_volume = \"0.5\"\n");
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("backups");
+    fs::create_dir(&dir).unwrap();
+    let young = dir.join("retroarch-1900000000-0.cfg");
+    fs::write(&young, &old).unwrap();
+    // Just written: left for the next start, byte for byte.
+    let report = clean_old_backups(&dir);
+    assert_eq!((report.cleaned, report.postponed), (0, 1));
+    assert_eq!(fs::read_to_string(&young).unwrap(), old);
+    // With no minimum age the same file is cleaned.
+    let report = clean_old_backups_older_than(&dir, std::time::Duration::ZERO);
+    assert_eq!(report.cleaned, 1);
+    assert!(!fs::read_to_string(&young).unwrap().contains(secret));
+    // The backups folder itself a link: nothing is done, nothing named.
+    let real = d.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("retroarch-1700000000-0.cfg"), &old).unwrap();
+    let link = d.path().join("linked");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let report = clean_old_backups_older_than(&link, std::time::Duration::ZERO);
+    assert_eq!(report, BackupClean::default());
+    assert_eq!(
+        fs::read_to_string(real.join("retroarch-1700000000-0.cfg")).unwrap(),
+        old
+    );
+}

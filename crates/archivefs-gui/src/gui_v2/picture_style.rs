@@ -592,7 +592,11 @@ pub(super) fn offered_for(platform: &str, target: Option<&DisplayTarget>) -> boo
 /// showed the internal resolution and 4x anti-aliasing change the picture, the
 /// player's own game file win, and Dolphin's settings files stay unchanged.
 /// Not with the Flatpak Dolphin, which has not been measured.
-const DOLPHIN_STYLES_SHOWN: bool = true;
+///
+/// OFF in dev.10.7 (ORACLE 2026-12-25): the panel is reachable only after a
+/// non-author has seen it work through EmuWiz in a window; then this becomes
+/// `true` in a one-line commit. The code stays in place.
+pub(super) const DOLPHIN_STYLES_SHOWN: bool = false;
 
 /// GameCube and Wii games, which standalone Dolphin can style.
 pub(super) fn is_dolphin_style_platform(platform: &str) -> bool {
@@ -1050,9 +1054,12 @@ mod tests {
             ..dolphin.clone()
         };
         assert!(!qualifies("GameCube", Some(&other)));
-        // Hidden until a real start has shown the options work.
-        assert!(offered_for("GameCube", Some(&dolphin)));
-        assert!(offered_for("Wii", Some(&dolphin)));
+        // Shown only while the one constant says a non-author has seen it work.
+        assert_eq!(
+            offered_for("GameCube", Some(&dolphin)),
+            DOLPHIN_STYLES_SHOWN
+        );
+        assert_eq!(offered_for("Wii", Some(&dolphin)), DOLPHIN_STYLES_SHOWN);
     }
 
     #[test]

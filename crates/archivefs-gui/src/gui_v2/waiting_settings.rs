@@ -33,7 +33,8 @@ struct Answer {
     items: Vec<WaitingItem>,
     kept: Vec<KeptSummary>,
     /// Old backups made clean this look (`None`: not looked at this time).
-    cleaned: Option<usize>,
+    cleaned:
+        Option<archivefs_core::launch::cheat_runtime_retroarch::settings_writeback::BackupClean>,
 }
 
 #[derive(Default)]
@@ -205,7 +206,7 @@ impl WaitingSettings {
                 && launch_roots.first().is_some_and(|root| {
                     archivefs_core::cheat_finder::running_guard::retroarch_idle(root).is_ok()
                 }))
-            .then(|| clean_old_backups(&backups(&data)).cleaned);
+            .then(|| clean_old_backups(&backups(&data)));
             let kept = kept_aside::list(&data.join(kept_aside::KEPT_DIR));
             let _ = sender.send(Answer {
                 items,
@@ -251,16 +252,31 @@ impl WaitingSettings {
         self.job = None;
         self.next = Some(Instant::now() + EVERY);
         self.kept = answer.kept;
-        if let Some(count) = answer.cleaned {
+        if let Some(report) = answer.cleaned {
             self.backups_done = true;
-            if count > 0 {
+            // Said truthfully: what was cleaned, and what could not be (it may
+            // still hold a sign-in). Names only in the log, never a value.
+            if report.cleaned > 0 || !report.left.is_empty() {
+                let mut said = String::new();
+                if report.cleaned > 0 {
+                    said.push_str(&format!(
+                        "{} older RetroArch settings backups no longer hold a sign-in. ",
+                        report.cleaned
+                    ));
+                }
+                if !report.left.is_empty() {
+                    said.push_str(&format!(
+                        "{} could not be cleaned and may still hold a sign-in.",
+                        report.left.len()
+                    ));
+                }
                 let id = activity.queue("Settings backups", Route::Section(Section::Home), false);
                 activity.start(id);
                 activity.finish_minor(
                     id,
                     "Settings backups",
-                    format!("{count} older RetroArch settings backups no longer hold a sign-in."),
-                    String::new(),
+                    said.trim().to_string(),
+                    report.left.join("\n"),
                 );
             }
         }

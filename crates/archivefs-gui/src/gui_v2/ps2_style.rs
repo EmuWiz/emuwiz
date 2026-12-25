@@ -58,6 +58,12 @@ pub(super) struct Ps2StyleState {
     undo_target: Option<Option<PathBuf>>,
 }
 
+/// Whether the PlayStation 2 picture-style panel can be reached. OFF in
+/// dev.10.7 (ORACLE 2026-12-25) until a non-author has seen it work through
+/// EmuWiz in a window; then `true` in a one-line commit. The code stays.
+/// (The PS2 enhancements and controller panels are not governed by this.)
+pub(super) const PS2_STYLES_SHOWN: bool = false;
+
 pub(super) fn applies_to_platform(platform: &str) -> bool {
     let p = platform.to_ascii_lowercase();
     p.contains("playstation 2") || p.contains("ps2")

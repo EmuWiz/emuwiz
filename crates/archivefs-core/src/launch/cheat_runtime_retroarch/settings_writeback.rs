@@ -1107,7 +1107,14 @@ pub struct BackupClean {
     pub cleaned: usize,
     /// Backups left as they were because something was unclear (names only).
     pub left: Vec<String>,
+    /// Backups younger than [`CLEAN_MIN_AGE`], left for the next start.
+    pub postponed: usize,
 }
+
+/// A backup younger than this is left for the next start: an older EmuWiz
+/// still open from before the upgrade writes its backups in place, and a file
+/// caught half-written must not be replaced by a truncated copy.
+pub const CLEAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Old backups of dev.10.6 kept the player's sign-in. Once, and again harmlessly:
 /// every `retroarch-<secs>-<n>.cfg` EmuWiz made in `dir` (regular files only,
@@ -1117,7 +1124,16 @@ pub struct BackupClean {
 /// original, keeping its date and mode 0600. Anything unclear is left as it is
 /// and named. A leftover temp file of an earlier cut-off run is removed.
 pub fn clean_old_backups(dir: &Path) -> BackupClean {
+    clean_old_backups_older_than(dir, CLEAN_MIN_AGE)
+}
+
+/// [`clean_old_backups`] leaving backups younger than `min_age` alone. Does
+/// nothing when `dir` itself is a link or not a folder.
+pub fn clean_old_backups_older_than(dir: &Path, min_age: std::time::Duration) -> BackupClean {
     let mut report = BackupClean::default();
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return report;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return report;
     };
@@ -1137,7 +1153,7 @@ pub fn clean_old_backups(dir: &Path) -> BackupClean {
         if !our_backup_name(&name) {
             continue;
         }
-        match clean_one(&entry.path(), &name) {
+        match clean_one(&entry.path(), &name, min_age, &mut report.postponed) {
             Ok(true) => report.cleaned += 1,
             Ok(false) => {}
             Err(()) => report.left.push(name),
@@ -1161,10 +1177,23 @@ fn our_backup_name(name: &str) -> bool {
 }
 
 /// `Ok(true)`: cleaned; `Ok(false)`: nothing to clean; `Err`: left, unclear.
-fn clean_one(path: &Path, name: &str) -> Result<bool, ()> {
+fn clean_one(
+    path: &Path,
+    name: &str,
+    min_age: std::time::Duration,
+    postponed: &mut usize,
+) -> Result<bool, ()> {
     let meta = fs::symlink_metadata(path).map_err(|_| ())?;
     if !meta.file_type().is_file() || meta.len() > 8 * 1024 * 1024 {
         return Err(());
+    }
+    // Too young (or a date in the future): the next start looks again.
+    let young = meta.modified().ok().is_none_or(|m| {
+        m.elapsed().is_ok_and(|age| age < min_age) || m > std::time::SystemTime::now()
+    });
+    if young {
+        *postponed += 1;
+        return Ok(false);
     }
     let original = fs::read(path).map_err(|_| ())?;
     let cleaned = without_accounts(&original);
