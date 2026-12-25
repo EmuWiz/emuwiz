@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 mod process_probe;
 mod safety;
 
-/// See [`safety::directory_is_private`].
-pub(crate) fn directory_is_private(m: &fs::Metadata) -> bool {
-    safety::directory_is_private(m)
+/// See [`safety::directory_at_is_private`].
+pub(crate) fn directory_is_private(path: &Path) -> bool {
+    safety::directory_at_is_private(path)
 }
 pub use safety::FileIdentity;
 
