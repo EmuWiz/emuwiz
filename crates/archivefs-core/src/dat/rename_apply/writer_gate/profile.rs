@@ -339,14 +339,13 @@ fn isolated_in_context(
                         return None;
                     }
                 }
-                // A deleted file or an anonymous memory file (a software
-                // graphics driver keeps "/memfd:... (deleted)" open) has no
-                // path to compare. It counts only when the kernel shows, from
-                // the open handle itself, that it has no name at all (link
-                // count 0): a real file cannot hide behind such a name.
-                // Anything else that cannot be resolved stays unknown.
+                // An unresolvable name is accepted only for a provably anonymous
+                // memory file (a software graphics driver keeps
+                // "/memfd:... (deleted)" open), never for any deleted file:
+                // a file of ours replaced by rename keeps its old inode open
+                // in the peer, and that inode is one we cannot name.
                 Err(_) => {
-                    if std::fs::metadata(&handle).ok()?.nlink() != 0 {
+                    if !anonymous_memory_file(&handle) {
                         return None;
                     }
                 }
@@ -368,6 +367,59 @@ fn isolated_in_context(
         && own_state(&our_roots)? == our_state
         && state(&peer_roots)? == peer_state)
         .then_some(())
+}
+
+/// The device of the kernel's internal memory-file filesystem, read from a
+/// memory file this process makes itself once. `None` when that fails.
+fn memory_file_device() -> Option<u64> {
+    #[cfg(test)]
+    {
+        if MEMFD_PROBE_FAILS.with(|fails| fails.get()) {
+            return None;
+        }
+    }
+    static DEVICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *DEVICE.get_or_init(|| {
+        use std::os::fd::FromRawFd;
+        // SAFETY: a plain syscall; the result is a descriptor owned here.
+        let raw = unsafe { libc::memfd_create(c"emuwiz-probe".as_ptr(), 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a fresh descriptor that nothing else owns.
+        let file = unsafe { std::fs::File::from_raw_fd(raw) };
+        Some(file.metadata().ok()?.dev())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static MEMFD_PROBE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the open handle is provably an anonymous memory file: its kernel
+/// name starts with "/memfd:", it has no name at all (link count 0), and it
+/// lives on the same device as a memory file this process makes itself (so a
+/// deleted file on a real filesystem that is merely called "/memfd:..." is
+/// not taken for one). Any read that fails is "no".
+fn anonymous_memory_file(handle: &Path) -> bool {
+    let Ok(name) = std::fs::read_link(handle) else {
+        return false;
+    };
+    // A fake process table points its handles at the real descriptors.
+    #[cfg(test)]
+    let name = if name.starts_with("/proc/") {
+        std::fs::read_link(&name).unwrap_or(name)
+    } else {
+        name
+    };
+    let Ok(facts) = std::fs::metadata(handle) else {
+        return false;
+    };
+    name.to_str()
+        .is_some_and(|name| name.starts_with("/memfd:"))
+        && facts.nlink() == 0
+        && memory_file_device() == Some(facts.dev())
 }
 
 pub(super) fn verified_isolated(root: &Path, pid: u32) -> bool {
