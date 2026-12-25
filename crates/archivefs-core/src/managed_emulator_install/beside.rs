@@ -15,7 +15,7 @@
 use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-mod history;
+pub mod history;
 mod shared;
 pub use history::*;
 pub use shared::*;
