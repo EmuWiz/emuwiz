@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 use crate::emulator_install_choice::{Choice, load_checked, save_at};
 
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const FILE_NAME: &str = "emulator_last_started.json";
 
 /// The file as read once; `None` until first read. Replaced on every write.
@@ -27,12 +28,11 @@ fn key(emulator_id: &str) -> String {
 /// The installation of `emulator_id` last started, if known.
 #[must_use]
 pub fn last_started(emulator_id: &str) -> Option<Choice> {
+    // Test builds never read the player's real file: only what a test noted.
     #[cfg(any(test, feature = "test-support"))]
-    {
-        return TEST_LAST.with(|last| last.borrow().get(&key(emulator_id)).cloned());
-    }
+    let found = TEST_LAST.with(|last| last.borrow().get(&key(emulator_id)).cloned());
     #[cfg(not(any(test, feature = "test-support")))]
-    {
+    let found = {
         let mut cache = CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -45,7 +45,8 @@ pub fn last_started(emulator_id: &str) -> Option<Choice> {
             })
             .get(&key(emulator_id))
             .cloned()
-    }
+    };
+    found
 }
 
 /// Notes that `emulator_id` was started as `started`. Best effort: a failure
