@@ -177,6 +177,17 @@ impl App {
     /// version and game systems, and one clear action each. The full
     /// per-emulator setup stays on the existing emulator page.
     pub(super) fn emulator_centre(&mut self, ui: &mut egui::Ui) {
+        // The page that holds the installed versions is open: the engine's
+        // clean-up of an interrupted install runs now (not minutes later), and
+        // what it did is said here, at the very top, until it is closed.
+        let context = ui.ctx().clone();
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        workflows.app.emulator_download_page.poll(&context);
+        super::native_workflows::lifecycle_beside_recovery_notice(ui, &mut workflows.app);
         let all = match &self.environment {
             Some(environment) => tiles(&environment.lifecycle, &environment.play_states),
             None => Vec::new(),

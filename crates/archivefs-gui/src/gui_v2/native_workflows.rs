@@ -8513,7 +8513,7 @@ fn beside_kind_text(
 /// What the engine did at start with an installation that was interrupted
 /// (finished or removed) is said at the top of the page until it is closed,
 /// one line per copy, and recorded in History once.
-fn lifecycle_beside_recovery_notice(ui: &mut egui::Ui, app: &mut ArchiveFsApp) {
+pub(super) fn lifecycle_beside_recovery_notice(ui: &mut egui::Ui, app: &mut ArchiveFsApp) {
     use crate::activity_history::{ActivityAction, ActivityOutcome, HistoryEntry};
     use crate::emulator_download_page::BesideRecoveryKind;
     let view = app.emulator_download_page.beside_view();

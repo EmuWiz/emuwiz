@@ -82,6 +82,7 @@ mod history_link_repair;
 mod history_removed_catalogues;
 mod history_retroarch_cheats;
 mod history_save_restores;
+mod history_emulator_versions;
 mod history_system_choices;
 mod history_view;
 mod home_blue;

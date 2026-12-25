@@ -1530,7 +1530,7 @@ pub(super) fn filter_entries<'a>(
 pub(super) fn empty_copy(cause: EmptyCause) -> (&'static str, &'static str) {
     match cause {
         EmptyCause::NoHistory => (
-            "No history yet",
+            "No file changes yet",
             "When EmuWiz renames, repairs, rebuilds or organises something, the record appears here.",
         ),
         EmptyCause::NoUndoable => (
@@ -2187,6 +2187,9 @@ impl super::App {
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
+            if let Some(route) = super::history_emulator_versions::show(ui, self) {
+                go = Some(route);
+            }
             super::history_removed_catalogues::show(ui, self);
         }
 

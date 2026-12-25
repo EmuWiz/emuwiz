@@ -3191,7 +3191,7 @@ fn gui_v2_history_has_a_truthful_empty_state() {
         &context,
         &mut app,
         [1280.0, 820.0],
-        "No history yet",
+        "No file changes yet",
     ));
     assert!(!app.duckstation_history.is_loading());
     assert!(app.duckstation_history.operations().is_empty());
@@ -12535,7 +12535,7 @@ mod history_duckstation_page {
         for _ in 0..200 {
             painted = text(&frame(&context, &mut app, [1280.0, 900.0])).join("\n");
             assert!(
-                !painted.contains("No history yet"),
+                !painted.contains("No file changes yet"),
                 "pending or loaded cheat history must not claim to be empty:\n{painted}"
             );
             if !app.duckstation_history.is_loading()
@@ -12707,7 +12707,7 @@ mod history_page {
     #[test]
     fn empty_causes_render_their_own_distinct_messages() {
         let mut app = app_with(Vec::new());
-        assert!(page_text(&mut app).contains("No history yet"));
+        assert!(page_text(&mut app).contains("No file changes yet"));
 
         let mut app = app_with(vec![tx(
             "u",
