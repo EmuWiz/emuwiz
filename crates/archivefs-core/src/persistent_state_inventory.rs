@@ -804,14 +804,15 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
     if matches!(
         extension,
         "ini" | "cfg" | "conf" | "json" | "xml" | "yml" | "yaml" | "toml" | "txt" | "log"
-    ) || matches!(extension, "uidcache" | "cache")
-        || folders.iter().any(|folder| {
-            matches!(
-                folder.as_str(),
-                "config" | "cache" | "shadercache" | "logs" | "dump" | "screenshots"
-            )
-        })
-    {
+    ) || matches!(
+        extension,
+        "uidcache" | "cache" | "vkshadercache" | "shadercache"
+    ) || folders.iter().any(|folder| {
+        matches!(
+            folder.as_str(),
+            "config" | "cfg" | "cache" | "shadercache" | "logs" | "dump" | "screenshots"
+        )
+    }) {
         return Some(CoreData::SettingsOrCache);
     }
     // The Dolphin core's own `User` folder: GameCube card saves (`.gci`, or a
@@ -834,6 +835,23 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
             }
             _ => {}
         }
+    }
+    // Folders cores keep whole saves in, whatever the files are called: the
+    // PSP's memory stick SAVEDATA (data, PARAM.SFO and icons belong together),
+    // WHDLoad's per-game saves and the NVRAM folders of MAME-based cores.
+    if folders
+        .iter()
+        .any(|folder| matches!(folder.as_str(), "savedata" | "whdsaves" | "nvram"))
+    {
+        return None;
+    }
+    // A core's own support files beside the saves (the Amiga core's WHDLoad
+    // boot folder, the PSP's SYSTEM folder): the console's, not a game's.
+    if folders.first().is_some_and(|f| f == "whdload")
+        || (folders.first().is_some_and(|f| f == "psp")
+            && folders.get(1).is_some_and(|f| f == "system"))
+    {
+        return Some(CoreData::ConsoleSystem);
     }
     // The kinds of file RetroArch's cores keep a game's progress in (battery
     // saves, N64 paks, Saturn and Dreamcast backup memory, GameCube saves,
@@ -864,6 +882,11 @@ fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
             | "psv"
             | "ps2"
             | "hi"
+            | "highs"
+            | "nvr"
+            | "ngf"
+            | "ldci"
+            | "flash"
             | "eeprom"
             | "sto"
             | "state"
@@ -1001,6 +1024,24 @@ mod tests {
         let wii_save = file("User/Wii/title/00010000/534d4e45/data/banner.bin");
         let battery = file("Gem Gem.srm");
         let odd = file("Gem Gem.xyz");
+        // Shapes of a real RetroArch save folder: arcade NVRAM, a Neo Geo
+        // Pocket flash save, WHDLoad high scores, a PSP memory-stick save with
+        // its PARAM.SFO and icon, a CD-i NVRAM folder; and beside them the
+        // Amiga core's WHDLoad boot files, the PSP's system folder and caches.
+        let real_saves = [
+            file("Gem Gem.nvr"),
+            file("Gem Pocket.ngf"),
+            file("WHDSaves/GemGame/GemGame.highs"),
+            file("PSP/SAVEDATA/ULUS00000-0000-0000/PARAM.SFO"),
+            file("PSP/SAVEDATA/ULUS00000-0000-0000/ICON0.PNG"),
+            file("PSP/SAVEDATA/ULUS00000-0000-0000/DATA.BIN"),
+            file("same_cdi/nvram/Gem Gem (Europe)/cdimono1"),
+        ];
+        let core_support = [file("WHDLoad/C/WHDLoad"), file("PSP/SYSTEM/ppsspp.dat")];
+        let more_settings = [
+            file("PSP/SYSTEM/CACHE/ULUS00000.vkshadercache"),
+            file("same_cdi/cfg/cdimono1"),
+        ];
         let root = PersistentStateRoot::configured(
             StateEmulator::RetroArch,
             saves,
@@ -1014,10 +1055,14 @@ mod tests {
                 .find(|r| r.path == path)
                 .map(|r| (r.state_type, r.portability_class))
         };
-        for path in settings.iter().chain([&cache, &shader]) {
+        for path in settings
+            .iter()
+            .chain([&cache, &shader])
+            .chain(&more_settings)
+        {
             assert_eq!(of(path), None, "not a save: {}", path.display());
         }
-        for path in [&sram, &wii_system] {
+        for path in [&sram, &wii_system].into_iter().chain(&core_support) {
             assert_eq!(
                 of(path).map(|(kind, _)| kind),
                 Some(PersistentStateType::NandOrVirtualDisk),
@@ -1025,7 +1070,10 @@ mod tests {
                 path.display()
             );
         }
-        for path in [&card_save, &wii_save, &battery] {
+        for path in [&card_save, &wii_save, &battery]
+            .into_iter()
+            .chain(&real_saves)
+        {
             assert_eq!(
                 of(path).map(|(kind, _)| kind),
                 Some(PersistentStateType::NativeSave),
