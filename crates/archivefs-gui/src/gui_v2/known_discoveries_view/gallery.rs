@@ -361,6 +361,13 @@ fn caption_job(caption: &str, frame_width: f32) -> egui::text::LayoutJob {
     job
 }
 
+/// Where to paint a caption galley so the middle of its text sits a little
+/// above the middle of `frame`. A centred galley's own rectangle does not
+/// start at zero, so the galley's rectangle is centred, not its size.
+fn caption_origin(frame: egui::Rect, galley: egui::Rect) -> egui::Pos2 {
+    frame.center() - galley.center().to_vec2() - egui::vec2(0.0, 8.0)
+}
+
 /// What stands in for a missing picture: a panel tinted from the title, so
 /// every exhibit still has its own look, with the title on it.
 fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
@@ -371,7 +378,7 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
     ui.painter()
         .rect_filled(frame, 8, egui::Color32::from(tint));
     let title = ui.painter().layout_job(caption_job(caption, frame.width()));
-    let at = frame.center() - title.size() / 2.0 - egui::vec2(0.0, 8.0);
+    let at = caption_origin(frame, title.rect);
     ui.painter().galley(at, title, egui::Color32::WHITE);
     ui.painter().text(
         egui::pos2(frame.center().x, frame.bottom() - 10.0),
@@ -383,6 +390,17 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
 }
 
 impl KnownView {
+    /// The width this page has: what it measured before drawing anything, or
+    /// what the ui offers now when it was not measured (never more than that).
+    fn page_width(&self, ui: &egui::Ui) -> f32 {
+        let now = ui.available_width();
+        if self.measured_width > 0.0 {
+            self.measured_width.min(now)
+        } else {
+            now
+        }
+    }
+
     /// Draws the Museum's rooms. False when the whole list should be drawn
     /// instead: it is not loaded, has no exhibits, or was asked for.
     pub(super) fn show_gallery(
@@ -420,7 +438,7 @@ impl KnownView {
         );
         let counts = list.kind_counts();
         let tiles: Vec<(MuseumKind, usize)> = MuseumKind::ALL.into_iter().zip(counts).collect();
-        let columns = kit::columns_for(ui.available_width(), 180.0).min(4);
+        let columns = kit::columns_for(self.page_width(ui), 180.0).min(4);
         ui.columns(columns, |cells| {
             for (i, (kind, count)) in tiles.iter().enumerate() {
                 let accent = match kind {
@@ -604,7 +622,8 @@ impl KnownView {
             );
         }
         let mut play = None;
-        kit::card_grid(ui, "museum_cards", CARD_WIDTH, shown, |ui, index| {
+        let width = self.page_width(ui);
+        kit::card_grid_within(ui, "museum_cards", CARD_WIDTH, width, shown, |ui, index| {
             let entry = chosen[index];
             self.card(ui, entry, copies, &mut play, artwork.as_deref_mut());
         });
@@ -861,11 +880,51 @@ mod tests {
         let mut test = Some(test);
         let _ = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                ui.set_max_width(CARD_WIDTH - 20.0);
-                if let Some(test) = test.take() {
-                    test(ui);
-                }
+                // A child ui of exactly the card's width: `set_max_width` on
+                // the panel's own ui left the test offered the whole (huge)
+                // test screen.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(CARD_WIDTH - 20.0, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        assert!(
+                            ui.available_width() <= CARD_WIDTH - 19.0,
+                            "the test ui offers {} px",
+                            ui.available_width()
+                        );
+                        if let Some(test) = test.take() {
+                            test(ui);
+                        }
+                    },
+                );
             });
+        });
+    }
+
+    #[test]
+    fn a_caption_is_centred_on_its_picture_less_panel() {
+        in_card_width(|ui| {
+            let frame =
+                egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(230.0, 130.0));
+            for caption in [
+                "Made Up Maze",
+                "Made Up Knight (Europe)",
+                "1_The_Extremely_Long_Unbroken_File_Name_Of_A_Game_Nobody_Retitled_(1991)",
+            ] {
+                let galley = ui.painter().layout_job(caption_job(caption, frame.width()));
+                let at = caption_origin(frame, galley.rect);
+                let painted = galley.rect.translate(at.to_vec2());
+                assert!(
+                    (painted.center().x - frame.center().x).abs() < 1.0,
+                    "{caption}: text centre {} against panel centre {}",
+                    painted.center().x,
+                    frame.center().x
+                );
+                assert!(
+                    painted.left() >= frame.left() - 0.5 && painted.right() <= frame.right() + 0.5,
+                    "{caption}: {painted:?} outside {frame:?}"
+                );
+            }
         });
     }
 

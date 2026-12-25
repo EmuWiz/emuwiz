@@ -500,3 +500,98 @@ fn our_proc_fully_covered_by_the_jails_own_proc_does_not_close_the_gate() {
     symlink("pid:[4026531836]", f.peer().join("ns/pid")).unwrap();
     assert!(!f.confined());
 }
+
+/// A `--fuse` jail: its program is root of a user namespace of its own, with
+/// every capability inside it (measured 2026-12-25: CapEff 000001ffffffffff,
+/// NoNewPrivs 1).
+fn fuse_jail(f: &Fixture, peer_user_namespace: &str) {
+    for (process, namespace, network) in [
+        (f.own(), "user:[4026531837]", "net:[4026531840]"),
+        (f.peer(), peer_user_namespace, "net:[4026539111]"),
+    ] {
+        let _ = std::fs::remove_file(process.join("ns/user"));
+        symlink(namespace, process.join("ns/user")).unwrap();
+        let _ = std::fs::remove_file(process.join("ns/net"));
+        symlink(network, process.join("ns/net")).unwrap();
+    }
+    f.status("000001ffffffffff", "1");
+}
+
+#[test]
+fn a_fuse_jail_with_capabilities_in_its_own_user_namespace_and_read_only_mounts_does_not_close_the_gate()
+ {
+    let f = Fixture::new();
+    fuse_jail(&f, "user:[4026539000]");
+    assert!(f.confined());
+    // It may still keep its own writable scratch, and use the games' own
+    // folders when they are not ours.
+    let games = f.ours.path().canonicalize().unwrap().join("games");
+    std::fs::create_dir_all(&games).unwrap();
+    assert!(f.confined_with(&[games], || {}));
+}
+
+#[test]
+fn capabilities_in_our_own_user_namespace_or_unreadable_namespaces_close_the_gate() {
+    let f = Fixture::new();
+    // The same user namespace: the same capabilities could remount anything.
+    fuse_jail(&f, "user:[4026531837]");
+    assert!(!f.confined());
+    // A namespace that cannot be read is never taken for a different one.
+    fuse_jail(&f, "user:[4026539000]");
+    std::fs::remove_file(f.peer().join("ns/user")).unwrap();
+    assert!(!f.confined());
+    fuse_jail(&f, "user:[4026539000]");
+    std::fs::remove_file(f.own().join("ns/user")).unwrap();
+    assert!(!f.confined());
+    // The same network namespace: another EmuWiz's abstract sockets are
+    // reachable.
+    fuse_jail(&f, "user:[4026539000]");
+    std::fs::remove_file(f.peer().join("ns/net")).unwrap();
+    symlink("net:[4026531840]", f.peer().join("ns/net")).unwrap();
+    assert!(!f.confined());
+    fuse_jail(&f, "user:[4026539000]");
+    assert!(f.confined());
+    // Without `NoNewPrivs` it could gain more.
+    fuse_jail(&f, "user:[4026539000]");
+    f.status("000001ffffffffff", "0");
+    assert!(!f.confined());
+    // A capability set that cannot be read is not an empty one.
+    f.status("000001ffffffffff", "1");
+    let text = std::fs::read_to_string(f.peer().join("status")).unwrap();
+    std::fs::write(
+        f.peer().join("status"),
+        text.replace("CapBnd:\t000001ffffffffff\n", ""),
+    )
+    .unwrap();
+    assert!(!f.confined());
+}
+
+#[test]
+fn a_capable_jail_with_a_writable_mount_of_anything_of_ours_closes_the_gate() {
+    let f = Fixture::new();
+    fuse_jail(&f, "user:[4026539000]");
+    let data = f.data();
+    f.mounts(&f.jail(&f.rw_bind(&data)));
+    assert!(!f.confined());
+    // Nor may it hold one of our folders open.
+    f.mounts(&f.jail(""));
+    f.fd("12", data.join("library.sqlite3"), 903);
+    assert!(!f.confined());
+    f.close("12");
+    assert!(f.confined());
+}
+
+#[test]
+fn a_capable_jail_whose_mounts_change_while_they_are_read_closes_the_gate() {
+    let f = Fixture::new();
+    fuse_jail(&f, "user:[4026539000]");
+    let data = f.data();
+    // It mounts a writable view of our data folder between the two reads.
+    assert!(!f.confined_with(&[], || f.mounts(&f.jail(&f.rw_bind(&data)))));
+    f.mounts(&f.jail(""));
+    // It gives itself up or drops a capability between the reads: also
+    // changed evidence.
+    assert!(!f.confined_with(&[], || f.status("0000000000000000", "1")));
+    fuse_jail(&f, "user:[4026539000]");
+    assert!(f.confined());
+}

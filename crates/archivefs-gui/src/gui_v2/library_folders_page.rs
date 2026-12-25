@@ -417,6 +417,7 @@ impl App {
                         page_kit::status_chip(ui, &line, Chip::Neutral);
                     }
                 });
+                show_left_out(ui, report);
                 if report.found > 0 {
                     ui.add_space(page_kit::GAP);
                     ui.label(
@@ -823,4 +824,51 @@ mod next_step_tests {
     fn the_game_library_leads_when_every_game_has_a_system() {
         assert!(!detect_systems_is_main_step(true, 0));
     }
+}
+
+/// How many left-out files are listed at first, and per "Show more".
+const LEFT_OUT_PAGE: usize = 200;
+
+/// Which files were left out and why, behind the count. The list is what this
+/// scan kept in memory; without it the number says to scan again.
+fn show_left_out(ui: &mut egui::Ui, report: &archivefs_core::library_actions::RescanReport) {
+    if report.skipped <= 0 && report.left_out.is_empty() {
+        return;
+    }
+    if report.left_out.is_empty() {
+        ui.weak("Scan again to see which files were left out and why.");
+        return;
+    }
+    let shown_id = ui.id().with("left_out_shown");
+    let mut shown: usize = ui
+        .data_mut(|data| data.get_temp(shown_id))
+        .unwrap_or(LEFT_OUT_PAGE);
+    egui::CollapsingHeader::new(format!(
+        "Which files were left out ({})",
+        report.left_out.len()
+    ))
+    .id_salt("left_out_files")
+    .show(ui, |ui| {
+        for file in report.left_out.iter().take(shown) {
+            let name = file
+                .path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            let folder = file
+                .path
+                .parent()
+                .map_or_else(String::new, |folder| folder.display().to_string());
+            ui.add(egui::Label::new(format!("{name} \u{b7} {folder}: {}", file.reason)).wrap());
+        }
+        if report.left_out.len() > shown && ui.button("Show more").clicked() {
+            shown += LEFT_OUT_PAGE;
+        }
+        if report.skipped > report.left_out.len() as i64 {
+            ui.weak(format!(
+                "{} more were left out and are not listed.",
+                report.skipped - report.left_out.len() as i64
+            ));
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(shown_id, shown));
 }

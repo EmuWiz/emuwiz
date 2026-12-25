@@ -184,3 +184,11 @@ fn the_page_says_before_any_choice_which_files_keep_their_names() {
     assert!(KEEP_NAMES_NOTE.contains("collection archives"));
     assert!(KEEP_NAMES_NOTE.contains("library title"));
 }
+
+#[test]
+fn the_page_has_no_second_button_for_taking_a_platform_or_checking() {
+    let source = include_str!("rename_games.rs");
+    let page_code = source.split("#[cfg(test)]").next().unwrap();
+    assert!(!page_code.contains("\"Use this platform\""));
+    assert!(!page_code.contains("primary_button(ui, \"Check names\")"));
+}

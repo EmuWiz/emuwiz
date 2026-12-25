@@ -332,9 +332,23 @@ pub(crate) fn card_grid(
     id: impl std::hash::Hash,
     min_width: f32,
     count: usize,
-    mut cell: impl FnMut(&mut egui::Ui, usize),
+    cell: impl FnMut(&mut egui::Ui, usize),
 ) {
     let width = ui.available_width();
+    card_grid_within(ui, id, min_width, width, count, cell);
+}
+
+/// [`card_grid`] laid out for a width the caller measured, not whatever the ui
+/// offers now: a widget drawn earlier on the page that ran past the edge
+/// makes the ui offer more than the window has.
+pub(crate) fn card_grid_within(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    min_width: f32,
+    width: f32,
+    count: usize,
+    mut cell: impl FnMut(&mut egui::Ui, usize),
+) {
     let columns = columns_for(width, min_width).min(count.max(1));
     let cell_width = (width - GAP * (columns as f32 - 1.0)) / columns as f32;
     let id = ui.make_persistent_id(id);

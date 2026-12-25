@@ -1008,6 +1008,34 @@ fn setup_says_what_each_game_folder_is_now_not_what_it_was_at_the_start() {
     assert_eq!(detail(&library), "1 configured · checking…");
 }
 
+/// A game whose folder is not there now carries a short mark in the shared
+/// folder-state words, read from the state already stored with it: none while
+/// the check runs or when the game is there.
+#[test]
+fn a_game_whose_folder_is_not_there_carries_the_folder_state_mark() {
+    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+    let mut library = Library::new(games());
+    let folder = std::path::Path::new(&library.games[0].archive.absolute_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert_eq!(library.games[0].drive_mark(), None);
+    for (state, said) in [
+        (FolderState::Away, "not connected"),
+        (FolderState::NotResponding, "not answering"),
+        (FolderState::FolderGone, "folder missing"),
+        (FolderState::NoPermission, "no permission"),
+    ] {
+        library.set_storage(&[FolderFinding {
+            folder: folder.clone(),
+            state,
+        }]);
+        assert_eq!(library.games[0].drive_mark(), Some(said), "{state:?}");
+    }
+    library.set_storage(&[]);
+    assert_eq!(library.games[0].drive_mark(), None);
+}
+
 #[test]
 fn blue_setup_shows_step_cards_and_the_next_step_while_classic_keeps_its_grid() {
     let context = egui::Context::default();

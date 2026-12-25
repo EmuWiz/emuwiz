@@ -36,6 +36,44 @@ pub struct RescanReport {
     pub folders_not_read: Vec<(PathBuf, String)>,
     /// What was found instead of games, where the scan knows it.
     pub palm_data: Option<String>,
+    /// The files left out, each with one plain reason, as far as the scan
+    /// kept them (at most `MAX_RETAINED_SKIPPED_FILES`). Only in memory, for
+    /// this scan: a stored count has no list behind it.
+    pub left_out: Vec<LeftOutFile>,
+}
+
+/// One file the scan left out, with why, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOutFile {
+    pub path: PathBuf,
+    pub reason: &'static str,
+}
+
+impl LeftOutFile {
+    pub fn of(skipped: &crate::SkippedFile) -> Self {
+        use crate::SkipReason;
+        let reason = if skipped.is_palm_data() {
+            "a Palm OS data file, not a game"
+        } else {
+            match skipped.reason {
+                SkipReason::UnsupportedExtension => "not a game file EmuWiz knows",
+                SkipReason::InvalidContent => {
+                    "the file looks damaged or incomplete (for a disc image, not all of it is there)"
+                }
+                SkipReason::UnsupportedVariant => {
+                    "a version of this format EmuWiz does not read yet"
+                }
+                SkipReason::AmbiguousPlatform => "EmuWiz can't tell which system this file is for",
+                SkipReason::IdenticalCopy => {
+                    "an identical copy of a game that is already in the library"
+                }
+            }
+        };
+        Self {
+            path: skipped.path.clone(),
+            reason,
+        }
+    }
 }
 
 /// Says what a folder of Palm data files without any program is, instead of
@@ -80,6 +118,7 @@ impl RescanReport {
             unidentified,
             folders_not_read: summary.folder_errors.clone(),
             palm_data: palm_data_line(summary),
+            left_out: summary.skipped_files.iter().map(LeftOutFile::of).collect(),
         }
     }
 
@@ -94,6 +133,8 @@ impl RescanReport {
         self.unidentified = self.unidentified.or(other.unidentified);
         self.folders_not_read.extend(other.folders_not_read);
         self.palm_data = self.palm_data.take().or(other.palm_data);
+        self.left_out.extend(other.left_out);
+        self.left_out.truncate(crate::MAX_RETAINED_SKIPPED_FILES);
     }
 
     /// One plain sentence for the result card, and what was found instead of
@@ -403,5 +444,49 @@ mod tests {
         assert_eq!(folders[1].reach, FolderReach::NotThere);
         assert_eq!(folders[1].reach.label(), "Not connected");
         assert_eq!(folders[1].last_scan_at, None);
+    }
+}
+
+#[cfg(test)]
+mod left_out_tests {
+    use super::*;
+    use crate::{SkipReason, SkippedFile};
+
+    fn skipped(name: &str, reason: SkipReason) -> SkippedFile {
+        SkippedFile {
+            path: PathBuf::from(name),
+            reason,
+        }
+    }
+
+    #[test]
+    fn each_reason_has_its_own_plain_sentence() {
+        let incomplete =
+            LeftOutFile::of(&skipped("/g/Saga (Disc 1).cue", SkipReason::InvalidContent));
+        let unknown = LeftOutFile::of(&skipped("/g/a.bin", SkipReason::AmbiguousPlatform));
+        let other = LeftOutFile::of(&skipped("/g/a.xyz", SkipReason::UnsupportedExtension));
+        assert!(incomplete.reason.contains("incomplete"));
+        assert!(unknown.reason.contains("which system"));
+        assert!(other.reason.contains("not a game file"));
+        assert_ne!(incomplete.reason, unknown.reason);
+    }
+
+    #[test]
+    fn adding_scans_keeps_the_list_within_its_bound() {
+        let mut all = RescanReport::default();
+        for _ in 0..3 {
+            all.add(RescanReport {
+                left_out: (0..600)
+                    .map(|n| {
+                        LeftOutFile::of(&skipped(
+                            &format!("/g/{n}.x"),
+                            SkipReason::UnsupportedExtension,
+                        ))
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(all.left_out.len(), crate::MAX_RETAINED_SKIPPED_FILES);
     }
 }

@@ -555,8 +555,8 @@ pub use ppsspp_command::{
 pub use ppsspp_execution::{
     LaunchedPpssppProcess, PpssppLaunchCommandFacts, PpssppLaunchExecutionError,
     PpssppLaunchExitReport, PpssppLaunchPreflightError, PpssppLaunchPreflightErrorKind,
-    PpssppLaunchRequest, PpssppLaunchSpawnError, preflight_and_launch_ppsspp,
-    preflight_ppsspp_launch, spawn_ppsspp,
+    PpssppLaunchRequest, PpssppLaunchSpawnError, launch_ppsspp_from_zip, ppsspp_zip_request,
+    preflight_and_launch_ppsspp, preflight_ppsspp_launch, spawn_ppsspp,
 };
 pub use readiness::{
     FirmwareReadiness, LaunchBlocker, LaunchBlockerKind, LaunchReadiness, LaunchWarning,

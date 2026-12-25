@@ -1471,3 +1471,17 @@ fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() 
     }
     assert!(state.counts_wanted(ready()));
 }
+
+#[test]
+fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
+    let hidden = "another copy of EmuWiz seems to be running (PID 4900061, \"emuwiz-gui\", command line unreadable) and EmuWiz cannot look inside it. Close that EmuWiz window or terminal copy, then try again. Organising, renaming and Undo are disabled until then. Nothing was changed";
+    let shown = gate_plain_text(hidden).unwrap();
+    assert!(shown.contains("(process 4900061"), "{shown}");
+    assert!(shown.starts_with("Another copy of EmuWiz seems to be running"));
+    assert!(!shown.contains("command line"));
+    let older = "an older EmuWiz is running: /home/user/emuwiz (PID 4900062). It does not seal its Undo records and could rewrite them, so organising, renaming and Undo are disabled here until it is closed. Nothing was changed";
+    assert!(gate_plain_text(older).unwrap().contains("(process 4900062"));
+    // Wording that names no process keeps the old plain sentence.
+    let none = "another copy of EmuWiz seems to be running";
+    assert!(!gate_plain_text(none).unwrap().contains("process "));
+}
