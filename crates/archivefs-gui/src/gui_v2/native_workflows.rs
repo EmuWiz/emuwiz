@@ -8446,44 +8446,51 @@ fn beside_kind_text(
 
 /// What the engine did at start with an installation that was interrupted
 /// (finished or removed) is said at the top of the page until it is closed,
-/// and recorded in History once. It is only a message from the start of this
-/// run: nothing was pressed on a card yet.
+/// one line per copy, and recorded in History once.
 fn lifecycle_beside_recovery_notice(ui: &mut egui::Ui, app: &mut ArchiveFsApp) {
     use crate::activity_history::{ActivityAction, ActivityOutcome, HistoryEntry};
-    let last: Option<String> = ui.data(|data| data.get_temp(egui::Id::new("beside-last-emulator")));
-    let closed_key = egui::Id::new("beside-recovery-closed");
-    let recorded_key = egui::Id::new("beside-recovery-recorded");
+    use crate::emulator_download_page::BesideRecoveryKind;
     let view = app.emulator_download_page.beside_view();
-    let Some(message) = view.message.filter(|_| last.is_none() && !view.busy) else {
+    if view.recovered.is_empty() {
         return;
-    };
+    }
+    let recorded_key = egui::Id::new("beside-recovery-recorded");
     if !ui
         .data(|data| data.get_temp::<bool>(recorded_key))
         .unwrap_or(false)
     {
         ui.data_mut(|data| data.insert_temp(recorded_key, true));
-        app.history.record(HistoryEntry::new(
-            ActivityAction::Setup,
-            None,
-            ActivityOutcome::Completed,
-            format!("Checked an earlier installation of another version at start: {message}"),
-        ));
+        for note in &view.recovered {
+            app.history.record(HistoryEntry::new(
+                ActivityAction::Setup,
+                None,
+                match note.outcome {
+                    BesideRecoveryKind::LeftAsItWas => ActivityOutcome::Failed,
+                    _ => ActivityOutcome::Completed,
+                },
+                format!(
+                    "Checked an earlier installation of another version at start ({}): {}",
+                    super::emulator_centre::display_name(&note.emulator_id),
+                    note.sentence
+                ),
+            ));
+        }
     }
-    if ui
-        .data(|data| data.get_temp::<bool>(closed_key))
-        .unwrap_or(false)
-    {
-        return;
-    }
+    let mut close = false;
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("An installation was interrupted earlier.");
-            ui.label(&message);
-            if ui.button("Close").clicked() {
-                ui.data_mut(|data| data.insert_temp(closed_key, true));
-            }
-        });
+        ui.strong("An installation was interrupted earlier.");
+        for note in &view.recovered {
+            ui.label(format!(
+                "{}: {}",
+                super::emulator_centre::display_name(&note.emulator_id),
+                note.sentence
+            ));
+        }
+        close = ui.button("Close").clicked();
     });
+    if close {
+        app.emulator_download_page.dismiss_beside_recovered();
+    }
 }
 
 /// An install beside or its Undo finished: History records it, the card says
@@ -8538,6 +8545,95 @@ fn lifecycle_beside_finished(app: &mut ArchiveFsApp, context: &egui::Context) {
     note_installations_changed(context);
 }
 
+/// One copy being opened once to set it up: held here until it is closed
+/// (EmuWiz neither waits for it nor stops it).
+enum OpenOnce {
+    Opening,
+    Open(archivefs_core::launch::process_spawn::WatchedProcess),
+    Closed,
+    Failed(String),
+}
+
+static OPEN_ONCE: std::sync::Mutex<BTreeMap<String, OpenOnce>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// "Open this version once to set it up" for a copy with its own settings: the
+/// start goes through the one common start (never a plain command), on a worker.
+fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::BesideCopy) {
+    ui.label("This version starts with its own empty settings. Open it once, then Play works.");
+    let key = format!("{}/{}", copy.emulator_id, copy.install_id);
+    let mut start = false;
+    {
+        let Ok(mut map) = OPEN_ONCE.lock() else {
+            return;
+        };
+        let mut closed_now = false;
+        match map.get_mut(&key) {
+            None => start = ui.button("Open this version once to set it up").clicked(),
+            Some(OpenOnce::Opening) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Opening it…");
+                });
+            }
+            Some(OpenOnce::Open(process)) => {
+                if process.poll().is_some() {
+                    closed_now = true;
+                } else {
+                    ui.label(
+                        "It is open. Close it when you have set it up; EmuWiz does not wait for it or stop it.",
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(500));
+                }
+            }
+            Some(OpenOnce::Closed) => {
+                ui.label("It was closed. EmuWiz has read the installed versions again.");
+                start = ui.button("Open it once more").clicked();
+            }
+            Some(OpenOnce::Failed(reason)) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("It did not open: {reason}"),
+                );
+                start = ui.button("Try again").clicked();
+            }
+        }
+        if closed_now {
+            map.insert(key.clone(), OpenOnce::Closed);
+            note_installations_changed(ui.ctx());
+        }
+        if start {
+            map.insert(key.clone(), OpenOnce::Opening);
+        }
+    }
+    if start {
+        let (emulator_id, install_id) = (copy.emulator_id.clone(), copy.install_id.clone());
+        let context = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let result = archivefs_core::app_dirs::data_dir()
+                .map_err(|error| error.to_string())
+                .and_then(|root| {
+                    archivefs_core::managed_emulator_install::beside::open_beside_once(
+                        &root,
+                        &emulator_id,
+                        &install_id,
+                    )
+                });
+            if let Ok(mut map) = OPEN_ONCE.lock() {
+                map.insert(
+                    format!("{emulator_id}/{install_id}"),
+                    match result {
+                        Ok(process) => OpenOnce::Open(process),
+                        Err(reason) => OpenOnce::Failed(reason),
+                    },
+                );
+            }
+            context.request_repaint();
+        });
+    }
+}
+
 /// "Another version" on one emulator's card: the copies EmuWiz installed beside
 /// the player's own with their Undo, progress and Cancel while it works, and
 /// the button that opens the window with the two kinds.
@@ -8563,6 +8659,10 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
         ));
         if !copy.undo_note.is_empty() {
             ui.label(&copy.undo_note);
+        }
+        if copy.profile == archivefs_core::managed_emulator_install::beside::BesideProfile::Separate
+        {
+            lifecycle_open_once(ui, copy);
         }
         if ui
             .add_enabled(!view.busy, egui::Button::new("Undo this installation"))
