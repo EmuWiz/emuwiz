@@ -94,6 +94,15 @@ impl EmulatorDownloadPageState {
         };
         let cancellation = EmulatorDownloadCancellation::default();
         self.cancellation = Some(cancellation.clone());
+        let progress_handle = Arc::clone(&self.progress);
+        if let Ok(mut current) = progress_handle.lock() {
+            *current = None;
+        }
+        let reporter = EmulatorDownloadProgressReporter::new(move |event| {
+            if let Ok(mut current) = progress_handle.lock() {
+                *current = Some(event);
+            }
+        });
         let (sender, receiver) = mpsc::channel();
         self.task = Some((id, receiver));
         self.beside_busy = true;
@@ -104,6 +113,7 @@ impl EmulatorDownloadPageState {
                 let transport = HttpsEmulatorDownloadTransport::new();
                 let options = EmulatorDownloadOptions {
                     cancellation: Some(cancellation),
+                    progress: Some(reporter),
                     ..Default::default()
                 };
                 let plan = resolve_download_plan(&root, spec, &transport, &options)
@@ -118,12 +128,31 @@ impl EmulatorDownloadPageState {
                 .map_err(|e| {
                     format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it the next time it starts.")
                 })?;
-                Ok(format!(
-                    "{} {} is now installed beside your own copy. Your own copy is unchanged and still the one that starts.",
-                    spec.display_name, manifest.installed_version
+                Ok((
+                    manifest.installed_version.clone(),
+                    format!(
+                        "{} {} is now installed beside your own copy. Your own copy is unchanged and still the one that starts.",
+                        spec.display_name, manifest.installed_version
+                    ),
                 ))
             })();
-            let _ = sender.send(TaskResult::Beside(result));
+            let done = match result {
+                Ok((version, sentence)) => BesideFinished {
+                    undo: false,
+                    emulator_id: spec.id.to_string(),
+                    version: Some(version),
+                    ok: true,
+                    sentence,
+                },
+                Err(sentence) => BesideFinished {
+                    undo: false,
+                    emulator_id: spec.id.to_string(),
+                    version: None,
+                    ok: false,
+                    sentence,
+                },
+            };
+            let _ = sender.send(TaskResult::Beside(done));
             context.request_repaint();
         });
     }
@@ -171,9 +200,85 @@ impl EmulatorDownloadPageState {
                     .map_err(|e| format!("Nothing was removed ({e})."))?;
                 Ok("The copy beside yours was removed. Your own copy was not touched.".to_string())
             })();
-            let _ = sender.send(TaskResult::Beside(result));
+            let (ok, sentence) = match result {
+                Ok(sentence) => (true, sentence),
+                Err(sentence) => (false, sentence),
+            };
+            let _ = sender.send(TaskResult::Beside(BesideFinished {
+                undo: true,
+                emulator_id: id.clone(),
+                version: None,
+                ok,
+                sentence,
+            }));
             context.request_repaint();
         });
+    }
+
+    /// What another page needs to draw the "another version" feature: nothing
+    /// is drawn here. Cheap; call it every frame.
+    pub(crate) fn beside_view(&self) -> BesideView {
+        let progress = self.progress.lock().ok().and_then(|p| p.clone());
+        BesideView {
+            busy: self.beside_busy,
+            message: self.beside_message.clone(),
+            received: progress.as_ref().map_or(0, |p| p.bytes_received),
+            total: progress.as_ref().and_then(|p| p.total_bytes),
+            copies: self
+                .beside_copies
+                .iter()
+                .map(|c| BesideCopy {
+                    emulator_id: c.emulator_id.clone(),
+                    install_id: c.install_id.clone(),
+                    version: c.version.clone(),
+                    program: managed_root()
+                        .map(|root| beside_program(&root, c))
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether "install another version" can be offered for this emulator
+    /// (an official AppImage with a catalogue entry), and nothing else runs.
+    pub(crate) fn beside_available(&self, emulator_id: &str) -> bool {
+        self.task.is_none()
+            && emulator_download_spec(emulator_id).is_some_and(|s| {
+                s.distribution == EmulatorDistribution::GithubAppImage
+                    && !archivefs_core::emulator_download::is_link_only(s.id)
+            })
+    }
+
+    /// Starts the install of the newest official release beside the player's
+    /// own copy; progress, the result sentence and the list come from
+    /// [`Self::beside_view`] as the worker advances (after [`Self::poll`]).
+    pub(crate) fn begin_install_beside(&mut self, emulator_id: &str, context: egui::Context) {
+        self.start_install_beside(emulator_id.to_string(), context);
+    }
+
+    /// Removes one copy installed beside (refused when it is chosen, runs or
+    /// was changed; the sentence says why).
+    pub(crate) fn begin_undo_beside(
+        &mut self,
+        emulator_id: &str,
+        install_id: &str,
+        context: egui::Context,
+    ) {
+        self.start_undo_beside(emulator_id.to_string(), install_id.to_string(), context);
+    }
+
+    /// Stops a running install beside (takes effect between downloaded
+    /// pieces; a quiet connection ends within about half a minute).
+    pub(crate) fn cancel_beside(&self) {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.cancel();
+        }
+    }
+
+    /// Set once an install beside or Undo finished (consumed once), so the
+    /// app can record it in History and read the installations again.
+    pub(crate) fn take_beside_finished(&mut self) -> Option<BesideFinished> {
+        self.beside_finished.take()
     }
 
     pub(super) fn show_side_by_side(
