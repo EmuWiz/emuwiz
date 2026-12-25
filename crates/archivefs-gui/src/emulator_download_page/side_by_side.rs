@@ -78,7 +78,7 @@ impl EmulatorDownloadPageState {
         self.refresh_beside_copies();
     }
 
-    pub(super) fn refresh_beside_copies(&mut self) {
+    pub(crate) fn refresh_beside_copies(&mut self) {
         self.beside_copies = managed_root()
             .map(|root| registered_beside(&root))
             .unwrap_or_default();
