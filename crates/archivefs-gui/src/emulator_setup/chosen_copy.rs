@@ -771,21 +771,36 @@ pub(crate) fn still_checking(
                 .any(|profile| profile.adapter_id == entry.adapter_id && profile.eligible)
         })
         .filter_map(|entry| {
-            let chosen = chosen(entry.choice_id)?;
+            // Only a copy the player chose is waited for, except DuckStation:
+            // what Play starts for it is worked out off the window, and until
+            // that is known no other emulator may start in its place.
+            let chosen = chosen(entry.choice_id);
+            if chosen.is_none() && entry.choice_id != "DuckStation" {
+                return None;
+            }
             let wait = ids
                 .iter()
                 .find(|(id, _)| id == entry.choice_id)
                 .map_or(Wait::Checking, |(_, wait)| *wait);
             let name = entry.display_name;
-            let sentence = match wait {
-                Wait::Checking => format!(
+            let sentence = match (&chosen, wait) {
+                (Some(chosen), Wait::Checking) => format!(
                     "EmuWiz is still checking the {name} you chose ({chosen}). Play waits until it has."
                 ),
-                Wait::NotAnswering => format!(
+                (None, Wait::Checking) => {
+                    format!("EmuWiz is still checking which {name} to use. Play waits until it has.")
+                }
+                (Some(chosen), Wait::NotAnswering) => format!(
                     "The drive with the {name} you chose ({chosen}) is not answering. Nothing starts by itself; you can fix it, play once with another emulator, or choose another."
                 ),
-                Wait::BrokeOff => format!(
+                (None, Wait::NotAnswering) => format!(
+                    "A drive that holds a {name} is not answering. Nothing starts by itself; you can fix it, play once with another emulator, or choose another."
+                ),
+                (Some(chosen), Wait::BrokeOff) => format!(
                     "EmuWiz could not look at the {name} you chose ({chosen}) just now. Nothing starts by itself; you can look again, play once with another emulator, or choose another."
+                ),
+                (None, Wait::BrokeOff) => format!(
+                    "EmuWiz could not look for a {name} just now. Nothing starts by itself; you can look again, play once with another emulator, or choose another."
                 ),
             };
             Some(Unusable {
@@ -794,7 +809,7 @@ pub(crate) fn still_checking(
                 choice_id: entry.choice_id,
                 display_name: entry.display_name,
                 problem: None,
-                chosen: Some(chosen),
+                chosen,
             })
         })
         .collect()
