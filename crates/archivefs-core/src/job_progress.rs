@@ -21,6 +21,15 @@ pub struct JobProgress {
     pub message: Option<String>,
 }
 
+/// The phase of a library scan while it reads a game folder. How many files
+/// it has looked at is known; how many there are is not, so this phase never
+/// carries a total and never shows a percentage.
+pub const READING_GAME_FOLDERS: &str = "Reading game folders";
+
+/// The phase of a library scan while it saves what it found in a game
+/// folder. How many games it found there is known, so this phase has a total.
+pub const SAVING_GAME_FOLDERS: &str = "Saving game folders";
+
 impl JobProgress {
     pub fn new(phase: impl Into<String>, unit: &'static str) -> Self {
         Self {
@@ -30,6 +39,49 @@ impl JobProgress {
             unit,
             message: None,
         }
+    }
+
+    /// A library scan reading game folder `position` of `of` (counted from
+    /// one), named `folder`, with `files` files looked at since the scan
+    /// began. The count is what the scan has measured, and no total is given
+    /// because none is known before the folder has been read to its end.
+    pub fn reading_folder(position: usize, of: usize, folder: &str, files: u64) -> Self {
+        Self::new(READING_GAME_FOLDERS, "files")
+            .at(files)
+            .with_message(format!("Reading folder {position} of {of}: {folder}"))
+    }
+
+    /// A library scan saving what it found in game folder `position` of `of`
+    /// (counted from one), named `folder`: `saved` of the `games` it found
+    /// there are saved so far.
+    pub fn saving_folder(position: usize, of: usize, folder: &str, saved: u64, games: u64) -> Self {
+        Self::new(SAVING_GAME_FOLDERS, "games")
+            .with_total(games)
+            .at(saved)
+            .with_message(format!("Saving folder {position} of {of}: {folder}"))
+    }
+
+    /// For a scan that is saving a game folder (see
+    /// [`JobProgress::saving_folder`]): which folder it is, how many games
+    /// are saved so far, and of how many. `None` in every other phase.
+    pub fn saving_folder_now(&self) -> Option<(&str, u64, u64)> {
+        if self.phase != SAVING_GAME_FOLDERS {
+            return None;
+        }
+        let folder = self.message.as_deref()?;
+        Some((folder, self.completed, self.total?))
+    }
+
+    /// For a scan that is reading a game folder (see
+    /// [`JobProgress::reading_folder`]): which folder it is, and how many
+    /// files have been looked at so far. `None` in every other phase.
+    pub fn reading_folder_now(&self) -> Option<(&str, u64)> {
+        if self.phase != READING_GAME_FOLDERS {
+            return None;
+        }
+        self.message
+            .as_deref()
+            .map(|folder| (folder, self.completed))
     }
 
     /// A zero total means "nothing to do", not "unknown": it is treated as
@@ -306,5 +358,60 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(updates < 100, "{updates} updates for 5M items");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[test]
+    fn reading_a_folder_gives_a_count_of_files_and_never_a_percentage() {
+        let reading = JobProgress::reading_folder(1, 5, "Nintendo", 12_831);
+        assert_eq!(reading.phase, READING_GAME_FOLDERS);
+        assert_eq!((reading.completed, reading.unit), (12_831, "files"));
+        assert_eq!(reading.total, None);
+        assert_eq!(reading.percent(), None);
+        assert_eq!(
+            reading.reading_folder_now(),
+            Some(("Reading folder 1 of 5: Nintendo", 12_831))
+        );
+        // The next folder goes on from the same count: it never moves back.
+        let next = JobProgress::reading_folder(2, 5, "Sega", 12_831);
+        let shown = reading.advanced_by(&next).unwrap();
+        assert_eq!(
+            shown.reading_folder_now(),
+            Some(("Reading folder 2 of 5: Sega", 12_831))
+        );
+        assert_eq!(
+            reading.advanced_by(&JobProgress::reading_folder(1, 5, "Nintendo", 12_000)),
+            None
+        );
+        // No other phase is taken for it.
+        assert_eq!(
+            JobProgress::new("Saving the library", "steps").reading_folder_now(),
+            None
+        );
+    }
+
+    #[test]
+    fn saving_a_folder_gives_games_saved_of_the_games_found() {
+        let saving = JobProgress::saving_folder(1, 5, "Nintendo", 1_000, 4_000);
+        assert_eq!(saving.phase, SAVING_GAME_FOLDERS);
+        assert_eq!(
+            saving.saving_folder_now(),
+            Some(("Saving folder 1 of 5: Nintendo", 1_000, 4_000))
+        );
+        assert_eq!(saving.percent(), Some(25));
+        assert_eq!(saving.reading_folder_now(), None);
+        // The next folder is read before it is saved, so its saving starts
+        // again from its own numbers.
+        let reading = JobProgress::reading_folder(2, 5, "Sega", 9_000);
+        let next = reading
+            .advanced_by(&JobProgress::saving_folder(2, 5, "Sega", 3, 50))
+            .unwrap();
+        assert_eq!(
+            next.saving_folder_now(),
+            Some(("Saving folder 2 of 5: Sega", 3, 50))
+        );
+        assert_eq!(
+            JobProgress::new("Saving the library", "steps").saving_folder_now(),
+            None
+        );
     }
 }

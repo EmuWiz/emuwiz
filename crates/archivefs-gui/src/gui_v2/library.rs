@@ -904,6 +904,9 @@ pub(super) struct Library {
     /// Set when the scan that produced this load was stopped (Stop or
     /// Pause): where a resumed scan carries on from.
     pub scan_stopped_at: Option<archivefs_core::ScanStoppedAt>,
+    /// Set with `scan_stopped_at`: what that scan had already saved when it
+    /// stopped, by its own summary.
+    pub scan_stopped: Option<super::scan_stopped::StoppedScan>,
     /// Superseded rows, preserved for provenance and Advanced details.
     pub historical: Vec<Game>,
     pub historical_links: HashMap<i64, HistoricalLink>,

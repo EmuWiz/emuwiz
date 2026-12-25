@@ -1010,9 +1010,9 @@ fn poll_bulk_platform_action_failure_preserves_the_cached_row_and_selection() {
     // A busy library is said in plain words; the database's own text is
     // kept as the details only.
     assert!(
-        feedback.message.starts_with(
-            "EmuWiz could not save this because the library is busy with another task."
-        )
+        feedback
+            .message
+            .starts_with("EmuWiz is saving something else in your library right now.")
     );
     assert!(
         feedback
