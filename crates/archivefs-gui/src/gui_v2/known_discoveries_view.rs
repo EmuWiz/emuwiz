@@ -933,6 +933,13 @@ fn explore_section(
     let mine = env.explore.entry() == Some(entry.id.as_str());
     // Said before the start, not only after: a controller cannot be passed
     // into the protected session by an older Flatpak.
+    match super::museum_explore::plan_before_start(entry) {
+        Some(line) => quiet(ui, line),
+        None if entry.launch.is_some() => ui
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(300)),
+        None => {}
+    }
     if let Some(note) = super::museum_explore::controller_note_before_start(entry) {
         quiet(ui, note.to_string());
     }
