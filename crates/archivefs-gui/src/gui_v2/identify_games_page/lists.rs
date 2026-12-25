@@ -471,7 +471,7 @@ impl App {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "Not counted as games on this page, and nothing to decide. Games on a drive that is only disconnected are not in this number.",
+                        "Not counted as games on this page, and nothing to decide here. They are kept for Undo and History; Game Library \u{203a} How your library adds up shows where every record is counted. Games on a drive that is only disconnected are not in this number.",
                     )
                     .size(page_kit::SMALL),
                 );
