@@ -1119,12 +1119,20 @@ fn row(
         .outcome_of(&row.source)
         .map(|outcome| outcome.row_text());
     let checked = checked.as_deref();
+    let not_in_any_list = matches!(
+        state.check_games.outcome_of(&row.source),
+        Some(super::check_games::GameOutcome::NotInCatalogue)
+    );
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::title_only(&row.source);
     let title = super::titles::new_title(row, state.kind, &state.titles);
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if !collection {
             proposed_name(ui, row, keep_title, checked);
+            if super::titles::offer_own_title(ui, row, title.as_ref(), not_in_any_list) {
+                let text = title.as_ref().map_or(row.title.as_str(), |new| new.text());
+                asks.edit_title = Some((row.source.clone(), text.to_owned()));
+            }
         } else if super::titles::cell(ui, row, title.as_ref(), checked) {
             let text = title.as_ref().map_or(row.title.as_str(), |new| new.text());
             asks.edit_title = Some((row.source.clone(), text.to_owned()));
