@@ -148,34 +148,32 @@ fn scope_card(
             None => page_kit::status_chip(ui, "Choose games or a platform", Chip::Attention),
         };
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("rename-games-platform")
-                .selected_text(if page.platform_choice.is_empty() {
-                    "Choose a platform".to_string()
-                } else {
-                    listed_name(&page.platform_choice, input.platforms)
-                })
-                .show_ui(ui, |ui| {
-                    for (name, count) in input.platforms {
-                        ui.selectable_value(
-                            &mut page.platform_choice,
-                            name.clone(),
-                            format!("{} ({count})", listed_name(name, input.platforms)),
-                        );
-                    }
-                });
-            ui.add_enabled_ui(!input.busy && !page.platform_choice.is_empty(), |ui| {
-                if page_kit::secondary_button(ui, "Use this platform").clicked() {
-                    *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
-                }
+            let before = page.platform_choice.clone();
+            ui.add_enabled_ui(!input.busy, |ui| {
+                egui::ComboBox::from_id_salt("rename-games-platform")
+                    .selected_text(if page.platform_choice.is_empty() {
+                        "Choose a platform".to_string()
+                    } else {
+                        listed_name(&page.platform_choice, input.platforms)
+                    })
+                    .show_ui(ui, |ui| {
+                        for (name, count) in input.platforms {
+                            ui.selectable_value(
+                                &mut page.platform_choice,
+                                name.clone(),
+                                format!("{} ({count})", listed_name(name, input.platforms)),
+                            );
+                        }
+                    });
             });
+            // Picking a platform in the list takes effect at once; there is
+            // no second button to press, and the check starts by itself.
+            if !input.busy && !page.platform_choice.is_empty() && page.platform_choice != before {
+                *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
+            }
             ui.add_enabled_ui(!input.busy && !input.platforms.is_empty(), |ui| {
                 if page_kit::secondary_button(ui, "Use the whole library").clicked() {
                     *action = Some(RenameAction::ChooseWholeLibrary);
-                }
-            });
-            ui.add_enabled_ui(!input.busy && state.scope().is_some(), |ui| {
-                if page_kit::primary_button(ui, "Check names").clicked() {
-                    *action = Some(RenameAction::Preview);
                 }
             });
         });
