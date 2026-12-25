@@ -127,12 +127,8 @@ fn with_kept<T>(use_it: impl FnOnce(&mut BTreeMap<String, Record>) -> T) -> T {
     use_it(kept)
 }
 
-/// Notes that `entry` opened (`None`) or did not start (`Some(why)`) just now.
-pub(super) fn note(entry: &str, did_not_start: Option<&str>) {
-    note_build(entry, did_not_start, false);
-}
-
-/// The same, saying the start used the core installed here and not the
+/// Notes that `entry` opened (`None`) or did not start (`Some(why)`) just
+/// now, saying the start used the core installed here and not the
 /// build the exhibit was tested with. It is today's fact about this
 /// computer; it never says the research was wrong.
 pub(super) fn note_build(entry: &str, did_not_start: Option<&str>, other_build: bool) {
