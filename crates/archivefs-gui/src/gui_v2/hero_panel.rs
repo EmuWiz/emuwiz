@@ -156,6 +156,9 @@ mod tests {
         assert!(used >= HEIGHT.min(COMPACT_HEIGHT));
     }
 
+    /// No picture bytes: the drawn scene is used.
+    const NO_ART: &[u8] = &[];
+
     /// A long hero line wraps onto a second line inside the fixed height; it
     /// is never cut off with "…" (the owner's "truncated information").
     #[test]
@@ -179,7 +182,7 @@ mod tests {
                     hero_panel(
                         ui,
                         "hero-test",
-                        &[],
+                        NO_ART,
                         NavIcon::Card,
                         "Title",
                         subtitle,
