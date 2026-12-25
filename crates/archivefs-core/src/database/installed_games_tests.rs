@@ -530,7 +530,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/library_platforms.rs", 2),
     // Title-only changes: every statement reads BY ID; an installed game is refused before
     // any change (a library load takes its title from the install record).
-    ("database/library_titles.rs", 3),
+    // +1 2026-12-25: reading back a title by id after a refused write (read only).
+    ("database/library_titles.rs", 4),
     // Read-only: the games whose current system is the person's own choice, with their ids, so
     // a batch can be listed and taken back; the undo itself clears by id after re-checking it.
     ("database/system_choices.rs", 1),
