@@ -75,6 +75,10 @@ pub(super) struct KnownView {
     explore: Explore,
     pub(super) code: apply_code::CodeApply,
     gallery: gallery::Gallery,
+    /// The width the Museum page had before it drew anything, so a widget that
+    /// runs past the edge cannot make later cards and tiles wider than the
+    /// window. 0 until the page has measured it.
+    pub(super) measured_width: f32,
 }
 
 impl Default for KnownView {
@@ -100,6 +104,7 @@ impl Default for KnownView {
             explore: Explore::default(),
             code: Default::default(),
             gallery: gallery::Gallery::default(),
+            measured_width: 0.0,
         }
     }
 }
@@ -151,7 +156,17 @@ struct Refresh {
     note: String,
     failed: bool,
     undo_ready: bool,
+    /// Where EmuWiz looked, for Technical details; never in the main line.
+    place: String,
 }
+
+/// Marks the refresh result "there is no list to read yet", which is not a
+/// failure: the rest of the text is where EmuWiz looked.
+const NO_LIST_YET_MARK: &str = "\u{1}no-list-yet:";
+
+/// The calm line for a refresh with no list to read.
+const NO_LIST_YET: &str = "There is no new list to read yet, so nothing was changed. \
+     When one is available, press Refresh discoveries again.";
 
 fn count_line(total: usize, counts: [usize; 4]) -> String {
     let groups: Vec<String> = MuseumKind::ALL
@@ -176,7 +191,7 @@ impl KnownView {
                 }
                 let source = refresh_source().ok_or("no home folder")?;
                 if std::fs::symlink_metadata(&source).is_err() {
-                    return Err(format!("no new list found at {}", source.display()));
+                    return Err(format!("{NO_LIST_YET_MARK}{}", source.display()));
                 }
                 refresh_known_discoveries(&source, &dest)
                     .map(Some)
@@ -187,6 +202,7 @@ impl KnownView {
         });
         self.refresh.running = Some(receiver);
         self.refresh.note.clear();
+        self.refresh.place.clear();
     }
 
     fn poll_refresh(&mut self, ctx: &egui::Context) {
@@ -225,8 +241,15 @@ impl KnownView {
                 self.load = start_load(ctx, None);
             }
             Ok(Err(message)) => {
-                self.refresh.failed = true;
-                self.refresh.note = format!("Nothing was changed: {message}");
+                if let Some(place) = message.strip_prefix(NO_LIST_YET_MARK) {
+                    self.refresh.failed = false;
+                    self.refresh.note = NO_LIST_YET.to_string();
+                    self.refresh.place = place.to_string();
+                } else {
+                    self.refresh.failed = true;
+                    self.refresh.note = format!("Nothing was changed: {message}");
+                    self.refresh.place.clear();
+                }
                 self.refresh.running = None;
             }
             Err(TryRecvError::Empty) => {
@@ -283,6 +306,12 @@ impl KnownView {
                     .size(kit::SMALL)
                     .color(colour),
             );
+            if !self.refresh.place.is_empty() {
+                let place = self.refresh.place.clone();
+                crate::ui::components::technical_details(ui, "museum_refresh_place", |ui| {
+                    ui.label(format!("EmuWiz looked for the list at {place}"));
+                });
+            }
         }
     }
 
@@ -1429,6 +1458,31 @@ pub(super) fn where_it_goes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_list_to_refresh_from_is_calm_and_keeps_the_path_for_technical_details() {
+        let mut view = KnownView::default();
+        let (sender, receiver) = channel();
+        view.refresh.running = Some(receiver);
+        sender
+            .send(Err(format!(
+                "{NO_LIST_YET_MARK}/home/user/rosetta/list.json"
+            )))
+            .unwrap();
+        view.poll_refresh(&egui::Context::default());
+        assert!(!view.refresh.failed, "an absent list is not a failure");
+        assert_eq!(view.refresh.note, NO_LIST_YET);
+        assert!(!view.refresh.note.contains('/'), "no path in the main line");
+        assert_eq!(view.refresh.place, "/home/user/rosetta/list.json");
+        // A real failure is still named.
+        let (sender, receiver) = channel();
+        view.refresh.running = Some(receiver);
+        sender.send(Err("the list is damaged".into())).unwrap();
+        view.poll_refresh(&egui::Context::default());
+        assert!(view.refresh.failed);
+        assert!(view.refresh.note.contains("damaged"));
+        assert!(view.refresh.place.is_empty());
+    }
+
     use super::*;
     use archivefs_core::patch_manager::parse_known_discoveries;
 
