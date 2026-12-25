@@ -140,7 +140,7 @@ fn check_tree(data_root: &Path, installs: &Path) -> Result<(), ManagedInstallErr
             )));
         }
         if dir.starts_with(data_root)
-            && (meta.uid() != me || !crate::emulator_update::directory_is_private(&meta))
+            && (meta.uid() != me || !crate::emulator_update::directory_is_private(&dir))
         {
             return Err(ManagedInstallError::InvalidPath(format!(
                 "the folder {} is not private to this user",
