@@ -1400,3 +1400,22 @@ fn without_a_data_folder_a_program_in_a_copys_folder_is_never_started_on_the_ord
     )));
     assert!(!looks_like_a_copy_beside(Path::new("/usr/bin/cemu")));
 }
+
+/// "Use this version" when the choices file cannot be written: the copy is
+/// used until EmuWiz closes, and that is what the page is told.
+#[test]
+fn a_choice_that_could_not_be_written_is_never_reported_as_saved() {
+    use crate::emulator_install_choice::choices_cannot_be_saved_for_test;
+    let _guard = crate::emulator_install_choice::test_guard();
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    choices_cannot_be_saved_for_test(true);
+    let told = choose_beside(&root, "mgba", &own.install_id.0);
+    choices_cannot_be_saved_for_test(false);
+    assert_eq!(told.unwrap(), BesideChosen::OnlyThisRun);
+    assert_eq!(
+        choose_beside(&root, "mgba", &own.install_id.0).unwrap(),
+        BesideChosen::Saved
+    );
+    set_in_memory_for_test("mgba", None);
+}

@@ -635,14 +635,16 @@ pub fn beside_program(data_root: &Path, journal: &BesideJournal) -> PathBuf {
 /// in the copy's record, so Undo can go back to it. Installing a copy never
 /// calls this; only the player's "use this version" does. The caller then
 /// tells the readiness code the choice changed, as every other choice does.
+/// [`BesideChosen::OnlyThisRun`] must be said on the page
+/// ([`crate::emulator_install_choice::CHOICE_NOT_SAVED_SENTENCE`]).
 pub fn choose_beside(
     data_root: &Path,
     emulator_id: &str,
     install_id: &str,
-) -> Result<(), ManagedInstallError> {
+) -> Result<BesideChosen, ManagedInstallError> {
     use crate::emulator_install_choice::{
-        Choice, choices_unreadable, get, old_layer_choice, same_program, separate_choice, set,
-        set_separate,
+        Choice, choices_unreadable, get, old_layer_choice, same_program, separate_choice,
+        set_checked, set_separate_checked,
     };
     validate_component(install_id)?;
     let installs = install_base(&managed_install_root(data_root, emulator_id)?);
@@ -674,12 +676,23 @@ pub fn choose_beside(
     // (the old file, which dev.10.6 acts on, is not touched); any other copy
     // is an ordinary choice, which also replaces a separate one.
     let chosen = Some(Choice::Path { path: program });
-    if journal.profile == BesideProfile::Separate {
-        set_separate(emulator_id, chosen);
+    let saved = if journal.profile == BesideProfile::Separate {
+        set_separate_checked(emulator_id, chosen)
     } else {
-        set(emulator_id, chosen);
-    }
-    Ok(())
+        set_checked(emulator_id, chosen)
+    };
+    Ok(match saved {
+        Ok(()) => BesideChosen::Saved,
+        Err(_) => BesideChosen::OnlyThisRun,
+    })
+}
+
+/// How far a choice made by [`choose_beside`] reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BesideChosen {
+    Saved,
+    /// The choices file could not be written: it holds until EmuWiz closes.
+    OnlyThisRun,
 }
 
 /// What Play will use after this copy is undone, in plain words, for the
@@ -771,8 +784,7 @@ fn restore_choice(installs: &Path, journal: &BesideJournal) {
     };
     if in_separate {
         // Only the second file changes: the earlier separate choice goes back,
-        // or the entry goes. The old file is left as it is, except that an
-        // earlier ordinary choice that is gone is not left behind.
+        // or the entry goes. The old file is left as it is.
         set_separate(
             emulator,
             journal
