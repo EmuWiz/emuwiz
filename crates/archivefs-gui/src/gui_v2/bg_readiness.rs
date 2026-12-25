@@ -243,6 +243,9 @@ impl EnvSnapshot {
         hash_debug(&mut hasher, &state.launch_choices.preferences);
         hash_debug(&mut hasher, &state.launch_choices.once);
         hash_debug(&mut hasher, &state.xemu_once);
+        // A look at an installed program found it changed (repaired, broken,
+        // moved): earlier "isn't ready" answers are worked out again.
+        hasher.write_u64(crate::emulator_setup::program_facts::changes());
         hash_debug(&mut hasher, &crate::mame_folders::revision());
         // The native Atari800 setup: a verdict made before its first check
         // answered, or before the setup changed, is recomputed.

@@ -93,6 +93,34 @@ impl State {
         changed
     }
 
+    /// How far a start made through here has come, for the one-time choice:
+    /// `None` when nothing was started through here.
+    pub(super) fn start_phase(&self) -> Option<super::launch_choice::StartPhase> {
+        use super::launch_choice::StartPhase;
+        match &self.launch {
+            None => None,
+            Some((_, Launch::Starting(_))) => Some(StartPhase::Starting),
+            Some((_, Launch::Failed(_))) => Some(StartPhase::Failed),
+            Some((_, Launch::Running(_))) => Some(StartPhase::Started),
+        }
+    }
+
+    /// Tests: a start through here that is preparing, or that failed.
+    #[cfg(test)]
+    pub(super) fn set_for_test(
+        &mut self,
+        request: Pcsx2LaunchRequest,
+        starting: Option<Receiver<Result<Pcsx2CheatLaunch, String>>>,
+    ) {
+        self.launch = Some((
+            request,
+            match starting {
+                Some(receiver) => Launch::Starting(receiver),
+                None => Launch::Failed("refused".into()),
+            },
+        ));
+    }
+
     pub(super) fn is_active(&self) -> bool {
         match &self.launch {
             Some((_, Launch::Starting(_))) => true,

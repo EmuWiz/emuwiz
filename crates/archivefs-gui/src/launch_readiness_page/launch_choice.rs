@@ -15,6 +15,97 @@ use archivefs_core::launch::launch_choice::{
 use archivefs_core::launch::{LaunchCandidate, LaunchPlan, LaunchTarget};
 use eframe::egui;
 
+/// The one-time choice a start was made with, taken from the plan the start
+/// was built from. It belongs to ONE start and travels in that start's own
+/// launch state; only a successful start uses the choice up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UseClaim {
+    pub(crate) game_key: String,
+    pub(crate) option_id: String,
+}
+
+impl UseClaim {
+    pub(crate) fn xemu(game: &str, program_id: &str) -> Self {
+        Self {
+            game_key: game.to_owned(),
+            option_id: format!("standalone/xemu/{program_id}"),
+        }
+    }
+}
+
+/// How far a start has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartPhase {
+    /// Nothing tracked.
+    Idle,
+    /// Being prepared; not started yet.
+    Starting,
+    /// The program started (it may have closed again at once: still started).
+    Started,
+    /// Refused or failed, or its worker vanished.
+    Failed,
+}
+
+/// Successes reported by launch states that the application does not own
+/// (a page with a launch state of its own, such as the Playing Library). The
+/// application takes them every frame and ends the one-time choice in the
+/// same place as for its own launch states, so no start route can end it
+/// anywhere else or forget to.
+static REPORTED: std::sync::Mutex<Vec<UseClaim>> = std::sync::Mutex::new(Vec::new());
+
+/// Reports the claim of a start that has started (from a page's own state).
+pub(crate) fn report_success(claim: UseClaim) {
+    REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(claim);
+}
+
+/// The successes reported since the last call.
+pub(crate) fn take_reported() -> Vec<UseClaim> {
+    std::mem::take(
+        &mut *REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// A launch state that holds the claim of its own start.
+///
+/// The claim is OFFERED just before a button's start and adopted by the
+/// start itself, at the one place it goes into preparation; a start with
+/// nothing on offer therefore clears any older claim (no start ever inherits
+/// the claim of another). The offer is withdrawn right after the start.
+pub(crate) trait ClaimedStart {
+    fn claim_slot(&mut self) -> &mut Option<UseClaim>;
+    fn offer_slot(&mut self) -> &mut Option<UseClaim>;
+    fn start_phase(&self) -> StartPhase;
+
+    fn offer_claim(&mut self, claim: Option<UseClaim>) {
+        *self.offer_slot() = claim;
+    }
+
+    /// The start has gone into preparation: it takes what was offered (also
+    /// nothing, which clears the previous start's claim).
+    fn adopt_offer(&mut self) {
+        let offered = self.offer_slot().take();
+        *self.claim_slot() = offered;
+    }
+
+    /// Once per frame: the claim of a start that has started is handed over
+    /// (once); that of a failed one is dropped, the choice staying.
+    fn take_success(&mut self) -> Option<UseClaim> {
+        match self.start_phase() {
+            StartPhase::Started => self.claim_slot().take(),
+            StartPhase::Failed | StartPhase::Idle => {
+                *self.claim_slot() = None;
+                None
+            }
+            StartPhase::Starting => None,
+        }
+    }
+}
+
 /// Saved preferences (or why they could not be read) plus the unsaved
 /// one-time choice. `Default` reads nothing from disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,11 +115,6 @@ pub(crate) struct LaunchChoiceState {
     /// The last save failure, shown until the next successful change.
     pub(crate) save_error: Option<String>,
     path: Option<PathBuf>,
-    /// Whether each launch state (RetroArch, Dolphin, PCSX2, WHDLoad) was
-    /// active when last observed: each has its own edge.
-    states_before: [bool; 4],
-    /// How many standalone starts had been pressed when last observed.
-    starts_seen: u64,
 }
 
 impl Default for LaunchChoiceState {
@@ -38,8 +124,6 @@ impl Default for LaunchChoiceState {
             once: None,
             save_error: None,
             path: None,
-            states_before: [false; 4],
-            starts_seen: 0,
         }
     }
 }
@@ -73,8 +157,6 @@ impl LaunchChoiceState {
             once: None,
             save_error: None,
             path: Some(path),
-            states_before: [false; 4],
-            starts_seen: 0,
         }
     }
 
@@ -85,69 +167,22 @@ impl LaunchChoiceState {
         }
     }
 
-    /// Call once per frame, before the launch states are polled, with whether
-    /// any launch that a choice can apply to (RetroArch or Dolphin) is
-    /// starting or running. A one-time choice is used up by the launch that
-    /// starts after it was made, from any Play or Launch button.
-    #[cfg(test)]
-    pub(crate) fn observe_launches(&mut self, launch_active: bool) {
-        self.observe_launch_states([launch_active, false, false, false]);
-    }
-
-    /// [`Self::observe_launches`] for the four launch states that have their
-    /// own (RetroArch, Dolphin, PCSX2, WHDLoad), each with its own edge: one
-    /// still running does not hide another that starts.
-    pub(crate) fn observe_launch_states(&mut self, states: [bool; 4]) {
-        // An xemu one-time choice is used up only by a successful xemu start
-        // of its game, never by another emulator's launch.
-        if states
-            .iter()
-            .zip(self.states_before)
-            .any(|(now, before)| *now && !before)
-            && !self.once_is_xemu()
-        {
+    /// A start succeeded: it uses up the one-time choice only if the choice
+    /// in force is the very one that start was made with (game AND program).
+    /// Refused or failed starts, other games, other programs and a choice
+    /// made after the start began leave it in place.
+    pub(crate) fn used_by_success(&mut self, claim: &UseClaim) {
+        if self.once.as_ref().is_some_and(|once| {
+            once.game_key == claim.game_key && once.option_id == claim.option_id
+        }) {
             self.once = None;
         }
-        self.states_before = states;
     }
 
-    /// Call once per frame with how many standalone starts have been pressed
-    /// so far. A start used the one-time choice made before it: it is used
-    /// up by the press itself, even when the start is then refused or fails
-    /// (never left behind unseen for the next Play).
-    pub(crate) fn observe_starts(&mut self, starts: u64, started_game: Option<&str>) {
-        if starts != self.starts_seen {
-            // A start of ANOTHER game (when its request names the game) does
-            // not use up this game's one-time choice.
-            let other_game = started_game
-                .zip(self.once.as_ref())
-                .is_some_and(|(game, once)| once.game_key != game);
-            if !other_game && !self.once_is_xemu() {
-                self.once = None;
-            }
-            self.starts_seen = starts;
-        }
-    }
-
-    /// Whether the one-time choice in force is an xemu setup.
-    pub(crate) fn once_is_xemu(&self) -> bool {
-        self.once
-            .as_ref()
-            .is_some_and(|once| once.option_id.starts_with("standalone/xemu/"))
-    }
-
-    /// An xemu start of `game` succeeded: it used up that game's one-time xemu
-    /// choice (and nothing else does: refused starts and other launches leave
-    /// it in place).
+    /// [`Self::used_by_success`] for an xemu start named by its game and
+    /// program (profile) id.
     pub(crate) fn xemu_started(&mut self, game: &str, program_id: &str) {
-        let option = format!("standalone/xemu/{program_id}");
-        if self
-            .once
-            .as_ref()
-            .is_some_and(|once| once.game_key == game && once.option_id == option)
-        {
-            self.once = None;
-        }
+        self.used_by_success(&UseClaim::xemu(game, program_id));
     }
 
     /// Applies one explicit user action. Saved changes are written atomically
@@ -394,5 +429,7 @@ pub(super) fn plan_if_chosen(plan: &LaunchPlan, candidate: &LaunchCandidate) -> 
     .then_some(simulated)
 }
 
+#[cfg(test)]
+mod claim_tests;
 #[cfg(test)]
 mod tests;

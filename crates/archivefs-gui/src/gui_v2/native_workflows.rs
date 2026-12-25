@@ -2627,7 +2627,19 @@ impl NativeWorkflows {
                     && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
                     && launch_readiness_page::library_cheats::has_cheats(r)
                 {
+                    let claim = launch_readiness_page::use_claim(
+                        &input,
+                        self.app.emulator_readiness.launch_choices.once.as_ref(),
+                    );
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_retroarch,
+                        claim,
+                    );
                     self.app.launch_retroarch.start_library_cheats(r.clone());
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_retroarch,
+                        None,
+                    );
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
@@ -2637,16 +2649,35 @@ impl NativeWorkflows {
                     && let launch_readiness_page::TypedLaunchRequest::Pcsx2(r, evidence) = &*request
                     && launch_readiness_page::library_cheats::has_ps2_cheats_on(r)
                 {
+                    let claim = launch_readiness_page::use_claim(
+                        &input,
+                        self.app.emulator_readiness.launch_choices.once.as_ref(),
+                    );
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_pcsx2,
+                        claim,
+                    );
                     self.app.launch_pcsx2.start_library_cheats(r, evidence);
+                    launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                        &mut self.app.launch_pcsx2,
+                        None,
+                    );
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
+                // The one-time choice this start is made with, from the same
+                // plan the request was built from; only a success uses it up.
+                let claim = launch_readiness_page::use_claim(
+                    &input,
+                    self.app.emulator_readiness.launch_choices.once.as_ref(),
+                );
                 request.start(
                     &mut self.app.launch_retroarch,
                     &mut self.app.launch_dolphin,
                     &mut self.app.launch_pcsx2,
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
+                    claim,
                 );
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
@@ -8237,6 +8268,22 @@ fn lifecycle_setup_installations(
                 ui.label("Not installed");
             }
             let installations = &projection.installations;
+            // Dolphin AppImages that fit one settings folder, none chosen:
+            // EmuWiz used to start the first by name. Said once, here, where
+            // one click chooses it (nothing is saved before that click).
+            let started_so_far: Vec<std::path::PathBuf> = match (
+                projection.emulator_id.as_str(),
+                &app.emulator_readiness.dolphin_local_profiles,
+            ) {
+                ("Dolphin", crate::DolphinLocalProfilesState::Ready(ready))
+                    if !choices.contains_key("dolphin") =>
+                {
+                    archivefs_core::patch_manager::dolphin_appimages_started_so_far(
+                        &ready.discovery.profiles,
+                    )
+                }
+                _ => Vec::new(),
+            };
             crate::ui::page_kit::card_grid(
                 ui,
                 ("installations", &projection.emulator_id),
@@ -8291,6 +8338,14 @@ fn lifecycle_setup_installations(
                     }
                     if projection.emulator_id == "xemu" {
                         ui.label(xemu_drive_note(&installation.exact_binding));
+                    }
+                    if lifecycle_executable_path(&installation.exact_binding)
+                        .is_some_and(|path| started_so_far.iter().any(|known| known == path))
+                    {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 178, 76),
+                            STARTED_SO_FAR,
+                        );
                     }
                     if let Some(launchable) = lifecycle_use_button(installation)
                         && ui
@@ -8475,6 +8530,10 @@ fn update_status_label(status: archivefs_core::emulator_update::UpdateStatus) ->
         Offline => "Offline",
     }
 }
+
+/// Beside the Dolphin AppImage EmuWiz has started so far, when several fit
+/// one settings folder and none is chosen yet.
+const STARTED_SO_FAR: &str = "EmuWiz has started this one so far. More than one Dolphin fits this settings folder, so choose which one to use: Use this installation.";
 
 /// Each xemu setup has its own virtual hard drive, and Xbox saves are inside
 /// it, so the card says which drive this installation uses.

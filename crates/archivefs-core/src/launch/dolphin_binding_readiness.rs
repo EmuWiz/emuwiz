@@ -97,7 +97,7 @@ fn message(refusal: &DolphinLaunchBlocker) -> String {
     let summary = match refusal.kind {
         K::ExecutableMissing => "No Dolphin program was found for this Dolphin settings folder.",
         K::AmbiguousExecutable => {
-            "More than one Dolphin program matches this settings folder, so none is used."
+            "More than one Dolphin program matches this settings folder, so none is used. Choose one in Emulator Setup (it marks the one EmuWiz has started so far)."
         }
         K::ExecutableUnsafe | K::ExecutableNotExecutable => {
             "The Dolphin program for this settings folder is not a safe, executable file."
