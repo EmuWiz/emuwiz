@@ -521,8 +521,8 @@ pub(crate) fn held_duckstation_selection_with(
     }
 }
 
-/// A test that wants the held route (the answer comes from a thread of its
-/// own) sets this; every other test works the answer out at once.
+// A test that wants the held route (the answer comes from a thread of its
+// own) sets this; every other test works the answer out at once.
 #[cfg(test)]
 thread_local! {
     pub(crate) static HOLD_DUCKSTATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
