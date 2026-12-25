@@ -279,7 +279,14 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn use_suggested_systems(&mut self, choices: &[(String, String)]) {
-        self.suggested.said = Some(self.try_use_suggested(choices));
+        self.suggested.said = Some(self.try_use_suggested(choices, false));
+    }
+
+    /// The person pressed "use <system>" on a catalogue set to the wrong
+    /// system: the system its header names replaces it, with the same Undo.
+    pub(super) fn use_named_system_for_wrong(&mut self, id: &str, system: &str) {
+        let choices = [(id.to_string(), system.to_string())];
+        self.suggested.said = Some(self.try_use_suggested(&choices, true));
     }
 
     pub(super) fn undo_suggested_systems(&mut self) {
@@ -299,7 +306,11 @@ impl DatSourcesPageState {
     }
 
     /// Sets all of `choices` in one save, or none.
-    fn try_use_suggested(&mut self, choices: &[(String, String)]) -> Result<String, String> {
+    fn try_use_suggested(
+        &mut self,
+        choices: &[(String, String)],
+        replaces: bool,
+    ) -> Result<String, String> {
         if self.load_error.is_some() {
             return Err("Not saved: the existing catalogue list could not be read.".into());
         }
@@ -328,7 +339,7 @@ impl DatSourcesPageState {
             // One that got a system meanwhile keeps it.
             if archivefs_core::canonical_platform_for_alias(system) == Some(system.as_str())
                 && let Some(entry) = next.get_mut(id)
-                && entry.platform.is_none()
+                && (entry.platform.is_none() || replaces)
             {
                 record.catalogues.push(SetOne {
                     id: id.clone(),

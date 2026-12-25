@@ -1801,4 +1801,22 @@ mod refiling {
         });
         assert!(safe_matches(&setup.registry()).is_empty());
     }
+
+    #[test]
+    fn a_persons_undo_of_a_refile_is_not_applied_again_at_the_next_start() {
+        let setup = applied_then_replaced("Nintendo - Game Boy Color");
+        let registry = setup.registry();
+        let preview = safe_matches(&registry);
+        apply_safe_matches(&setup.config, &setup.revision(), &registry, &preview).unwrap();
+        let batch = last_undoable_apply(&setup.registry()).unwrap().batch;
+        undo_apply(&setup.config, &setup.revision(), &batch).unwrap();
+        assert_eq!(platforms(&setup.registry())[0].1, None);
+        // The start-up apply leaves it alone: the person's Undo sticks.
+        assert!(
+            apply_automatic_matches(&setup.config, &|| true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(platforms(&setup.registry())[0].1, None);
+    }
 }
