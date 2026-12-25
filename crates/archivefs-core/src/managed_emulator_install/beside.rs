@@ -29,8 +29,20 @@ pub enum BesideState {
     Removing,
 }
 
+/// Whether the copy plays with the ordinary settings and saves of the
+/// emulator (Shared) or with a folder of its own (Separate). Recorded with the
+/// copy so Play always knows it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum BesideProfile {
+    #[default]
+    Shared,
+    Separate,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BesideJournal {
+    #[serde(default)]
+    pub profile: BesideProfile,
     pub install_id: String,
     pub emulator_id: String,
     pub version: String,
@@ -99,14 +111,38 @@ fn load(path: &Path) -> Result<BesideJournal, ManagedInstallError> {
             "the record is not a plain file of a sensible size".into(),
         ));
     }
-    serde_json::from_slice(&fs::read(path).map_err(io)?)
-        .map_err(|e| ManagedInstallError::Manifest(e.to_string()))
+    let journal: BesideJournal = serde_json::from_slice(&fs::read(path).map_err(io)?)
+        .map_err(|e| ManagedInstallError::Manifest(e.to_string()))?;
+    check_journal(path, &journal)?;
+    Ok(journal)
+}
+
+/// A record is only believed when every name in it is a plain name and is the
+/// one EmuWiz itself would have chosen: it is used to build paths that are
+/// removed, so nothing in it may point anywhere else.
+fn check_journal(path: &Path, journal: &BesideJournal) -> Result<(), ManagedInstallError> {
+    let bad = |what: &str| {
+        ManagedInstallError::Manifest(format!("the record holds an unexpected {what}"))
+    };
+    validate_component(&journal.install_id).map_err(|_| bad("name"))?;
+    validate_component(&journal.emulator_id).map_err(|_| bad("emulator"))?;
+    validate_component(&journal.binary_name).map_err(|_| bad("program name"))?;
+    let expected = format!("{JOURNAL_PREFIX}{}{JOURNAL_SUFFIX}", journal.install_id);
+    if path.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
+        return Err(bad("name"));
+    }
+    let spec = emulator_download_spec(&journal.emulator_id).ok_or_else(|| bad("emulator"))?;
+    if journal.binary_name != spec.installed_binary {
+        return Err(bad("program name"));
+    }
+    Ok(())
 }
 
 /// Every folder from the data root down to `installs` is a real directory of
 /// this user that nobody else can write to; nothing is a link.
 fn check_tree(data_root: &Path, installs: &Path) -> Result<(), ManagedInstallError> {
-    let me = fs::symlink_metadata(data_root).map_err(io)?.uid();
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
     for dir in installs.ancestors() {
         let meta = fs::symlink_metadata(dir).map_err(io)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -116,7 +152,7 @@ fn check_tree(data_root: &Path, installs: &Path) -> Result<(), ManagedInstallErr
             )));
         }
         if dir.starts_with(data_root)
-            && (meta.uid() != me || meta.permissions().mode() & 0o022 != 0)
+            && (meta.uid() != me || !crate::emulator_update::directory_is_private(&meta))
         {
             return Err(ManagedInstallError::InvalidPath(format!(
                 "the folder {} is not private to this user",
@@ -185,6 +221,25 @@ pub fn install_beside(
     options: &EmulatorDownloadOptions,
     installing_emuwiz_version: Option<String>,
 ) -> Result<ManagedInstallManifest, ManagedInstallError> {
+    install_beside_with(
+        data_root,
+        plan,
+        transport,
+        options,
+        installing_emuwiz_version,
+        BesideProfile::Shared,
+    )
+}
+
+/// [`install_beside`] with the kind of settings-and-saves the copy plays with.
+pub fn install_beside_with(
+    data_root: &Path,
+    plan: &EmulatorDownloadPlan,
+    transport: &dyn EmulatorDownloadTransport,
+    options: &EmulatorDownloadOptions,
+    installing_emuwiz_version: Option<String>,
+    profile: BesideProfile,
+) -> Result<ManagedInstallManifest, ManagedInstallError> {
     let spec = emulator_download_spec(&plan.emulator_id)
         .ok_or_else(|| ManagedInstallError::Unsupported("unknown emulator".into()))?;
     let Some(expected) = plan.expected_sha256.clone() else {
@@ -216,6 +271,7 @@ pub fn install_beside(
         ));
     }
     let mut journal = BesideJournal {
+        profile,
         install_id: id.0.clone(),
         emulator_id: plan.emulator_id.clone(),
         version: plan.release_tag.clone(),
@@ -243,8 +299,10 @@ pub fn install_beside(
         let receipt = download_and_install_resolved(&staging, &staged_plan, transport, options)
             .map_err(|e| ManagedInstallError::Io(e.to_string()))?;
         // The downloader keeps its own layout (<root>/emulators/<id>/<file>):
-        // the one file moves up and its empty folders go, so the staged folder
-        // is exactly what will be published.
+        // the one file moves up, the downloader's own record goes (the manifest
+        // written at the end replaces it) and then its empty folders, so the
+        // staged folder is exactly what will be published. Anything else left
+        // there keeps the folder from being removed and stops the install.
         let binary = staging.join(spec.installed_binary);
         if receipt.installed_path != staged_plan.destination_path {
             return Err(ManagedInstallError::Verification(
@@ -253,6 +311,7 @@ pub fn install_beside(
         }
         fs::rename(&receipt.installed_path, &binary).map_err(io)?;
         let inner = staging.join("emulators").join(spec.id);
+        fs::remove_file(inner.join("install.json")).map_err(io)?;
         fs::remove_dir(&inner).map_err(io)?;
         fs::remove_dir(staging.join("emulators")).map_err(io)?;
         let (size, hash) = executable_hash(&binary)?;
@@ -352,12 +411,48 @@ fn finish_registration(
             "the new program no longer matches what was verified".into(),
         ));
     }
+    // A separate copy's own folder lies OUTSIDE the copy's folder (Undo keeps
+    // it: it may hold new saves). Its two parents exist from the start, as in
+    // any home, because some emulators do not create them.
+    if journal.profile == BesideProfile::Separate {
+        make_profile_folder(&profile_dir_in(installs, &journal.install_id))?;
+    }
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| ManagedInstallError::Manifest(e.to_string()))?;
     write_atomic(&manifest_path(&dir), &bytes)?;
     sync_dir(&dir)?;
     journal.state = BesideState::Registered;
     save(installs, journal)
+}
+
+fn profile_dir_in(installs: &Path, install_id: &str) -> PathBuf {
+    installs
+        .parent()
+        .unwrap_or(installs)
+        .join("profiles")
+        .join(install_id)
+}
+
+/// Where a separate copy's own settings and saves live (`HOME` for its
+/// starts); beside `installs/`, never inside the copy's folder.
+pub fn profile_dir(data_root: &Path, emulator_id: &str, install_id: &str) -> PathBuf {
+    data_root
+        .join("emulators")
+        .join(emulator_id)
+        .join("profiles")
+        .join(install_id)
+}
+
+fn make_profile_folder(dir: &Path) -> Result<(), ManagedInstallError> {
+    use std::os::unix::fs::DirBuilderExt;
+    for sub in [".config", ".local/share"] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir.join(sub))
+            .map_err(io)?;
+    }
+    Ok(())
 }
 
 fn installs_dirs(data_root: &Path) -> Vec<PathBuf> {
@@ -395,7 +490,37 @@ fn journals_in(installs: &Path) -> Vec<(PathBuf, Result<BesideJournal, ManagedIn
     out
 }
 
-/// Run at start: every unfinished beside install is finished or rolled back.
+/// The finished copies installed beside the player's own, for the page's list
+/// (only records of a tree that passes the same checks Undo makes).
+pub fn registered_beside(data_root: &Path) -> Vec<BesideJournal> {
+    let mut out = Vec::new();
+    for installs in installs_dirs(data_root) {
+        if check_tree(data_root, &installs).is_err() {
+            continue;
+        }
+        for (_, journal) in journals_in(&installs) {
+            if let Ok(journal) = journal
+                && journal.state == BesideState::Registered
+            {
+                out.push(journal);
+            }
+        }
+    }
+    out
+}
+
+/// Where the program of one registered copy is.
+pub fn beside_program(data_root: &Path, journal: &BesideJournal) -> PathBuf {
+    data_root
+        .join("emulators")
+        .join(&journal.emulator_id)
+        .join("installs")
+        .join(&journal.install_id)
+        .join(&journal.binary_name)
+}
+
+/// Run at start only (never while an install is running in this process: it
+/// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
     let mut report = Vec::new();
     for installs in installs_dirs(data_root) {
@@ -560,6 +685,15 @@ pub fn undo_beside(
     if Some(&hash) != journal.exe_sha256.as_ref() {
         return Err(ManagedInstallError::Stale(
             "the program was changed since EmuWiz installed it; it is left as it is".into(),
+        ));
+    }
+    // Looked at BEFORE the state changes: a folder with something of the
+    // player's in it is refused and stays an ordinary finished copy, never
+    // stuck half-undone.
+    let plain_dir = fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir());
+    if !plain_dir || !holds_only(&dir, &[journal.binary_name.as_str(), "manifest.json"]) {
+        return Err(ManagedInstallError::Stale(
+            "the folder holds something EmuWiz did not put there; nothing was removed".into(),
         ));
     }
     journal.state = BesideState::Removing;

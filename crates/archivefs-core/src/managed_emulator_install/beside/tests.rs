@@ -313,3 +313,166 @@ fn a_folder_that_is_not_private_is_never_written_into() {
     assert!(install(&root, &bytes).is_err());
     assert!(left_over(&root).is_empty());
 }
+
+#[test]
+fn the_folder_check_accepts_my_folders_and_refuses_shared_or_linked_ones() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    let installs = root.join("emulators").join("installs");
+    std::fs::create_dir_all(&installs).unwrap();
+    let mode = |path: &std::path::Path, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    for path in [&root, &root.join("emulators"), &installs] {
+        mode(path, 0o755);
+    }
+    super::check_tree(&root, &installs).unwrap();
+    // Any folder on the way that anyone can write refuses the whole path.
+    for path in [&root, &root.join("emulators"), &installs] {
+        mode(path, 0o777);
+        let error = super::check_tree(&root, &installs).unwrap_err().to_string();
+        assert!(error.contains("not private"), "{error}");
+        mode(path, 0o755);
+    }
+    // The same rule as an ordinary update for the person's own group.
+    mode(&root, 0o775);
+    let private = crate::emulator_update::directory_is_private(&std::fs::metadata(&root).unwrap());
+    assert_eq!(super::check_tree(&root, &installs).is_ok(), private);
+    mode(&root, 0o755);
+    // A link in the path is refused even when it leads to a folder of mine.
+    let real = root.join("elsewhere");
+    std::fs::rename(root.join("emulators"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("emulators")).unwrap();
+    let error = super::check_tree(&root, &installs).unwrap_err().to_string();
+    assert!(error.contains("not a real folder"), "{error}");
+}
+
+/// "Mine" is the account EmuWiz runs as, not whoever owns the data folder.
+#[test]
+fn a_data_folder_of_another_account_is_refused() {
+    let usr = std::path::Path::new("/usr");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("SKIPPED: running as root, which owns /usr");
+        return;
+    }
+    let error = super::check_tree(usr, usr).unwrap_err().to_string();
+    assert!(error.contains("not private"), "{error}");
+}
+
+#[test]
+fn the_page_lists_finished_copies_and_where_their_program_is() {
+    let (_d, root) = data_root();
+    existing_copy(&root);
+    assert!(registered_beside(&root).is_empty());
+    let manifest = install(&root, &program()).unwrap();
+    let listed = registered_beside(&root);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].install_id, manifest.install_id.0);
+    assert_eq!(beside_program(&root, &listed[0]), manifest.executable_path);
+    // An interrupted one is not a finished copy: it is not listed.
+    stop_after(Some(BesideState::Staged));
+    let _ = install(&root, &program());
+    stop_after(None);
+    assert_eq!(registered_beside(&root).len(), 1);
+}
+
+#[test]
+fn a_record_that_names_another_place_is_never_believed_or_acted_on() {
+    let (_d, root) = data_root();
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    // Something outside the copy that a bad record would point at.
+    let outside = root.join("emulators/mgba/outside.txt");
+    fs::write(&outside, b"mine").unwrap();
+    let path = journal_path(&installs(&root), &id);
+    let good = fs::read_to_string(&path).unwrap();
+    for (from, to) in [
+        (
+            "\"binary_name\": \"mgba.AppImage\"",
+            "\"binary_name\": \"../../outside.txt\"",
+        ),
+        (
+            "\"binary_name\": \"mgba.AppImage\"",
+            "\"binary_name\": \"other-name\"",
+        ),
+        ("\"emulator_id\": \"mgba\"", "\"emulator_id\": \"../x\""),
+    ] {
+        assert!(good.contains(from), "{from}");
+        fs::write(&path, good.replace(from, to)).unwrap();
+        assert!(load(&path).is_err(), "{to}");
+        assert!(registered_beside(&root).is_empty(), "{to}");
+        assert!(undo_beside(&root, "mgba", &id, &|_| None, &|| false).is_err());
+        let _ = recover_beside(&root);
+        assert_eq!(fs::read(&outside).unwrap(), b"mine", "{to}");
+    }
+    fs::write(&path, good).unwrap();
+    assert!(manifest.executable_path.is_file());
+}
+
+#[test]
+fn a_refused_undo_leaves_the_copy_an_ordinary_finished_one() {
+    let (_d, root) = data_root();
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    fs::write(manifest.install_root.join("mine.txt"), b"x").unwrap();
+    assert!(undo_beside(&root, "mgba", &id, &|_| None, &|| false).is_err());
+    let journal = load(&journal_path(&installs(&root), &id)).unwrap();
+    assert_eq!(journal.state, BesideState::Registered);
+    assert_eq!(registered_beside(&root).len(), 1);
+    assert!(
+        recover_beside(&root)
+            .iter()
+            .all(|(_, r)| !matches!(r, BesideRecovery::NeedsAttention(_)))
+    );
+    fs::remove_file(manifest.install_root.join("mine.txt")).unwrap();
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+}
+
+#[test]
+fn a_separate_copy_gets_its_own_folder_outside_the_copy_and_undo_keeps_it() {
+    let (_d, root) = data_root();
+    let bytes = program();
+    let manifest = install_beside_with(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    let id = manifest.install_id.0.clone();
+    let own = profile_dir(&root, "mgba", &id);
+    assert!(own.join(".config").is_dir() && own.join(".local/share").is_dir());
+    assert!(!own.starts_with(&manifest.install_root));
+    let journal = registered_beside(&root).pop().unwrap();
+    assert_eq!(journal.profile, BesideProfile::Separate);
+    // Something the copy saved there stays when the copy is undone.
+    fs::write(own.join(".local/share/save.dat"), b"progress").unwrap();
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    assert!(!manifest.install_root.exists());
+    assert_eq!(
+        fs::read(own.join(".local/share/save.dat")).unwrap(),
+        b"progress"
+    );
+}
+
+#[test]
+fn a_shared_copy_makes_no_folder_of_its_own_and_an_old_record_reads_as_shared() {
+    let (_d, root) = data_root();
+    let manifest = install(&root, &program()).unwrap();
+    assert!(!profile_dir(&root, "mgba", &manifest.install_id.0).exists());
+    assert_eq!(registered_beside(&root)[0].profile, BesideProfile::Shared);
+    // A record written before the kind existed has no such field.
+    let path = journal_path(&installs(&root), &manifest.install_id.0);
+    let text = fs::read_to_string(&path).unwrap();
+    let old: String = text
+        .lines()
+        .filter(|l| !l.contains("\"profile\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, old).unwrap();
+    assert_eq!(load(&path).unwrap().profile, BesideProfile::Shared);
+}

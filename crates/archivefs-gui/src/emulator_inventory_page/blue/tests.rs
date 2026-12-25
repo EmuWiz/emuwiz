@@ -153,9 +153,15 @@ fn render(page: &mut EmulatorInventoryPageState) -> String {
         }
     }
     let ctx = egui::Context::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| page.show_blue(ui, false));
-    });
+    let mut frame = || {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| page.show_blue(ui, false));
+        })
+    };
+    // A window shown for the first time needs one settling frame before its
+    // contents are painted.
+    let _ = frame();
+    let output = frame();
     let mut rendered = String::new();
     output
         .shapes
@@ -215,12 +221,15 @@ fn full_flow_check_preview_confirm_update_and_undo_on_a_fixture() {
     settle(&mut page);
     assert_eq!(exe(dir.path()), NEW_BYTES);
     assert!(page.review.is_none());
+    // "Updated" is only said after the fresh read that follows shows the new
+    // version; otherwise the sentence says what the read found instead. Never
+    // the update route's own word alone, and never left at "checking".
+    let said = page.feedback.as_deref().unwrap();
     assert!(
-        page.feedback
-            .as_deref()
-            .unwrap()
-            .contains("Updated Cemu from 1.0 to 2.0")
+        said.contains("Updated Cemu from 1.0 to 2.0") || said.contains("was put in place, but"),
+        "{said}"
     );
+    assert!(page.blue.updated_claim.is_none(), "{said}");
     let journal = page
         .review_journal
         .clone()
@@ -797,4 +806,43 @@ fn the_update_question_alone_changes_nothing() {
     page.review = None;
     render(&mut page);
     assert!(!page.blue.confirm_update);
+}
+
+#[test]
+fn updated_is_said_from_the_fresh_read_also_for_a_linked_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut installation = install(dir.path());
+    let real = installation.executable_path.clone();
+    // The list holds a link to the program the update changed.
+    let link = dir.path().join("cemu-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    installation.executable_path = link;
+    let claim = |new: &str| UpdatedClaim {
+        target: std::fs::canonicalize(&real).unwrap(),
+        label: "Cemu".into(),
+        old_version: "1.0".into(),
+        new_version: new.into(),
+        rollback: dir.path().join("kept"),
+    };
+    let mut page = EmulatorInventoryPageState::default();
+    // Not read yet at the new version: not "Updated".
+    installation.version = Some("1.0".into());
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation.clone()],
+        ..Default::default()
+    });
+    page.blue.updated_claim = Some(claim("2.0"));
+    page.confirm_updated_claim();
+    let said = page.feedback.clone().unwrap();
+    assert!(said.contains("now reads as version 1.0, not 2.0"), "{said}");
+    // The fresh read shows the new version: now it is said.
+    installation.version = Some("2.0".into());
+    page.inventory = Some(EmulatorInventory {
+        installations: vec![installation],
+        ..Default::default()
+    });
+    page.blue.updated_claim = Some(claim("2.0"));
+    page.confirm_updated_claim();
+    let said = page.feedback.unwrap();
+    assert!(said.contains("Updated Cemu from 1.0 to 2.0"), "{said}");
 }

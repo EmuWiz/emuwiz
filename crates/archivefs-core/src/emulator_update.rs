@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod download_limits_tests;
 mod process_probe;
 mod safety;
 
@@ -297,6 +299,23 @@ pub(crate) fn next_redirect_hop(current: &str, location: &str) -> Result<String,
     Ok(next.to_string())
 }
 
+type AgentConfig = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+
+/// How long a download may take: `answer` without a single byte ends it, its
+/// length does not (up to the ceiling).
+fn download_limits(builder: AgentConfig, answer: Duration) -> AgentConfig {
+    builder
+        .timeout_global(Some(DOWNLOAD_CEILING))
+        .timeout_connect(Some(answer))
+        // ureq 3 keeps a phase's limit running through the phase after it.
+        // The request's limit therefore also ends a server that never answers.
+        // An answer limit would run on through the body: once it has passed,
+        // one second of silence cuts the download off, however steady it was.
+        .timeout_send_request(Some(answer))
+        .timeout_recv_response(None)
+        .timeout_recv_body(Some(answer))
+}
+
 impl UpdateDownloader for HttpsUpdateDownloader {
     fn watch(&mut self, watch: DownloadWatch) {
         self.watch = Some(watch);
@@ -311,16 +330,10 @@ impl UpdateDownloader for HttpsUpdateDownloader {
         // Redirects are followed by hand, one validated hop at a time: an
         // official asset URL redirects to GitHub's download hosts.
         let agent = crate::http_agent::config(|builder| {
-            builder
+            download_limits(builder, DOWNLOAD_ANSWER)
                 .https_only(true)
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(DOWNLOAD_CEILING))
-                .timeout_connect(Some(DOWNLOAD_ANSWER))
-                // The answer limit would also run while the body is read
-                // (ureq 3): only silence may end a download, never its length.
-                .timeout_recv_response(None)
-                .timeout_recv_body(Some(DOWNLOAD_ANSWER))
         })
         .new_agent();
         let mut current = url.to_string();
@@ -1107,6 +1120,17 @@ where
     }
     if observe(&plan.target_path)? != Observed::Hash(plan.target_sha256.clone()) {
         return Err(UpdateExecutionError::Stale);
+    }
+    // The same bytes under another version name are not an update.
+    if plan
+        .artifact
+        .sha256
+        .as_deref()
+        .is_some_and(|new| new.eq_ignore_ascii_case(&plan.target_sha256))
+    {
+        return Err(UpdateExecutionError::UnsafeTarget(
+            "the installed file already is exactly this release; nothing was changed".into(),
+        ));
     }
     // The plan made the folder of the real file the root.
     let root = plan
@@ -3591,6 +3615,27 @@ mod tests {
             fs::read(&installation.executable_path).unwrap(),
             b"old emulator"
         );
+    }
+
+    #[test]
+    fn a_release_that_is_the_installed_file_is_never_an_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let installation = executable_install(directory.path());
+        let update = update_result(&installation);
+        let plan = plan_staged_update(
+            &installation,
+            &update,
+            artifact(b"old emulator"),
+            QuiescenceEvidence::Stopped,
+        );
+        let mut downloader = FixtureDownloader {
+            bytes: b"old emulator".to_vec(),
+        };
+        assert!(matches!(
+            execute_staged_update(&plan, &installation, &update, stopped, &mut downloader),
+            Err(UpdateExecutionError::UnsafeTarget(_))
+        ));
+        assert!(discover_update_records(directory.path()).is_empty());
     }
 
     #[test]
