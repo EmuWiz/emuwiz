@@ -41,6 +41,15 @@ pub(crate) enum ReadinessPresentationState {
     Stale,
 }
 
+/// Which of two named programs the player keeps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProgramSide {
+    /// The path they set by hand.
+    Set,
+    /// The installation they chose in Emulator Setup.
+    Chosen,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReadinessAction {
     Play,
@@ -86,6 +95,12 @@ pub(crate) enum ReadinessAction {
     /// under) can't be started yet: choose its one other installed copy
     /// instead, through Emulator Setup's own choice, then check again.
     UseOtherCopy(&'static str),
+    /// Two different programs are named for one emulator (set by hand, and
+    /// chosen in Emulator Setup): keep this one, in both places, only now.
+    UseProgram {
+        emulator: &'static str,
+        side: ProgramSide,
+    },
     /// A held game ([`HeldChoice`]): start the other startable route for
     /// this one launch ([`play_once_choice`]). Nothing is saved: no
     /// default, no installation choice, no remembered profile; the next
@@ -468,6 +483,33 @@ pub(crate) fn held_choice_gated(
             )
         });
     let Some(stopped) = stopped else {
+        // Two different programs named for one emulator: both ways, said and
+        // offered; nothing starts, and nothing is chosen for the player.
+        if let Some(warning) = plan
+            .candidates
+            .iter()
+            .flat_map(|candidate| &candidate.warnings)
+            .find(|warning| warning.kind == LaunchWarningKind::ProgramNamedTwice)
+        {
+            return Some(HeldChoice {
+                line: warning.detail.clone(),
+                name: Some("MAME".to_owned()),
+                adapter: Some("mame"),
+                fixes: [ProgramSide::Set, ProgramSide::Chosen]
+                    .into_iter()
+                    .map(|side| {
+                        let action = ReadinessAction::UseProgram {
+                            emulator: "mame",
+                            side,
+                        };
+                        (action, action_label(action).to_owned())
+                    })
+                    .collect(),
+                unfixable: None,
+                play_once: None,
+                saved_default: true,
+            });
+        }
         // An xemu that was asked or refused by the one xemu decision (a gone
         // game or system choice, say): its own reason, Fix, and the one other
         // xemu it names for Play once; never "can't be read". A saved-choices
@@ -2238,6 +2280,14 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::PrepareCopy => "Prepare a copy",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
+        ReadinessAction::UseProgram {
+            side: ProgramSide::Set,
+            ..
+        } => "Use the one I set",
+        ReadinessAction::UseProgram {
+            side: ProgramSide::Chosen,
+            ..
+        } => "Use the one I chose",
         ReadinessAction::PlayOnceInstead => "Play once",
     }
 }

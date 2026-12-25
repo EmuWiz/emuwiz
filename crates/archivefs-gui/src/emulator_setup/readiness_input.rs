@@ -3446,6 +3446,19 @@ fn refine_arcade_set_blocker(
         if !matches!(candidate.target, LaunchTarget::RetroArchCore { .. }) {
             continue;
         }
+        if let Some(words) = held
+            && candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.kind == LaunchBlockerKind::RetroArchArcadeSetNeedsArchive)
+        {
+            candidate
+                .warnings
+                .push(archivefs_core::launch::LaunchWarning::new(
+                    archivefs_core::launch::LaunchWarningKind::ProgramNamedTwice,
+                    words,
+                ));
+        }
         for blocker in &mut candidate.blockers {
             if blocker.kind == LaunchBlockerKind::RetroArchArcadeSetNeedsArchive {
                 blocker.detail = format!("{} {advice}", blocker.detail);
@@ -4146,6 +4159,21 @@ mod arcade_set_shape_tests {
         );
         assert!(detail(&plan).contains("MAME is set to two different programs"));
         assert!(!detail(&plan).contains("Choose the MAME program"));
+        // The card offers both ways as typed actions, and nothing else.
+        let held = crate::gui_v2::launch_readiness_summary::held_choice(&plan)
+            .expect("a card that asks which program");
+        use crate::gui_v2::launch_readiness_summary::{ProgramSide, ReadinessAction};
+        assert_eq!(
+            held.fixes
+                .iter()
+                .map(|(action, _)| *action)
+                .collect::<Vec<_>>(),
+            [ProgramSide::Set, ProgramSide::Chosen].map(|side| ReadinessAction::UseProgram {
+                emulator: "mame",
+                side
+            })
+        );
+        assert!(held.play_once.is_none());
     }
 
     #[test]

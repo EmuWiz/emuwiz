@@ -23,6 +23,8 @@ mod fresh_session_cheats_tests;
 mod mesen_stop_tests;
 #[cfg(test)]
 mod play_once_tests;
+#[cfg(test)]
+mod program_press_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 #[cfg(test)]
@@ -2190,6 +2192,10 @@ impl NativeWorkflows {
                 ),
                 None => self.copies_changed = Some(game_id),
             }
+            self.recheck_readiness_in_place(context);
+        }
+        if let ReadinessAction::UseProgram { emulator, side } = action {
+            self.keep_program(emulator, side);
             self.recheck_readiness_in_place(context);
         }
         if action == ReadinessAction::LookUpOnline {
@@ -5859,6 +5865,28 @@ impl NativeWorkflows {
     /// already running is never duplicated; a new one gets a new generation, so
     /// a late result for an older check or another game is dropped by the
     /// selected-evidence pipeline.
+    /// The player pressed which of two different programs to keep: saved in
+    /// both places (the path they set and the installation choice), only now
+    /// and only when the two are still different; otherwise nothing changes.
+    /// Never reads the disk here (the real-file comparison runs in the
+    /// background; until it answers, the press does nothing and the card asks
+    /// again).
+    fn keep_program(&mut self, emulator: &str, side: launch_readiness_summary::ProgramSide) {
+        use crate::emulator_setup_overrides::{OverridableEmulator, ProgramState};
+        let Some(which) = OverridableEmulator::from_adapter_id(emulator) else {
+            return;
+        };
+        let mut overrides = self.app.emulator_readiness.emulator_setup_overrides.clone();
+        if let ProgramState::Conflict { by_hand, saved } = overrides.program(which) {
+            let keep = match side {
+                launch_readiness_summary::ProgramSide::Set => by_hand,
+                launch_readiness_summary::ProgramSide::Chosen => saved,
+            };
+            overrides.settle_program(which, &keep);
+            self.app.emulator_readiness.emulator_setup_overrides = overrides;
+        }
+    }
+
     pub(super) fn recheck_readiness_in_place(&mut self, context: &egui::Context) {
         // The library is read again too, so a game that was renamed or moved
         // is looked for at its path in the database, not the one shown. Asked
@@ -8766,7 +8794,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         | ReadinessAction::CancelCheck
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
-        | ReadinessAction::UseOtherCopy(_) => None,
+        | ReadinessAction::UseOtherCopy(_)
+        | ReadinessAction::UseProgram { .. } => None,
         ReadinessAction::PrepareCopy => Some(Route::Tool(super::routes::ToolPage::GameRecovery)),
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
