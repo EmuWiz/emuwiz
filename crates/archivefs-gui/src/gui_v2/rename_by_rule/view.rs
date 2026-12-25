@@ -379,7 +379,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         for (filter, word) in [
             (RowFilter::All, "All"),
             (RowFilter::Ready, "Ready"),
-            (RowFilter::Review, "Needs review"),
+            (RowFilter::Review, review_word(state)),
             (RowFilter::LeftOut, "Left out"),
         ] {
             let text = format!("{word} ({})", count(state, filter));
@@ -460,7 +460,7 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
             (RowFilter::Catalogue, "Catalogue match"),
             (RowFilter::Yours, "Your rule or name"),
             (RowFilter::Suggested, "Names on offer"),
-            (RowFilter::Review, "Needs review"),
+            (RowFilter::Review, review_word(state)),
         ] {
             if side_entry(ui, word, count(state, filter), state.filter == filter) {
                 set_filter(state, filter);
@@ -755,7 +755,12 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
         let kept = kept_names(state);
         let nothing_waits = kept.is_some() && count(state, RowFilter::Review) == 0;
         if busy || !nothing_waits {
-            rename_reason(ui, state.ready_count(), busy);
+            // With no catalogue for the system there is no Check button, so
+            // "check the games first" would be an instruction nobody can follow:
+            // the catalogue sentence below is the only one shown.
+            if busy || !super::check_games::needs_a_catalogue(state) {
+                rename_reason(ui, state.ready_count(), busy);
+            }
         }
         for line in kept.into_iter().flatten() {
             ui.label(
@@ -944,6 +949,24 @@ fn wrap_before(ui: &mut egui::Ui, width: f32) {
     }
 }
 
+/// The row's chip: a game that waits only for a catalogue says so.
+fn chip_for(row: &RuleRow, left_out: bool, no_catalogue: bool) -> (&'static str, Chip) {
+    match row_chip(row, left_out) {
+        ("Needs review", tone) if no_catalogue => ("Needs a catalogue", tone),
+        chip => chip,
+    }
+}
+
+/// What the list of games the person must look at is called: when the only
+/// thing missing is a catalogue, that is what it says.
+fn review_word(state: &RuleState) -> &'static str {
+    if super::check_games::needs_a_catalogue(state) {
+        "Needs a catalogue"
+    } else {
+        "Needs review"
+    }
+}
+
 /// The row's state in words.
 fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
     if unchanged(row) {
@@ -1127,6 +1150,11 @@ fn row(
         checked
     };
     let checked = checked.as_deref();
+    let no_catalogue = no_catalogue
+        || matches!(
+            state.check_games.outcome_of(&row.source),
+            Some(super::check_games::GameOutcome::NeedsCatalogue(_))
+        );
     let not_in_any_list = no_catalogue
         || matches!(
             state.check_games.outcome_of(&row.source),
@@ -1185,7 +1213,7 @@ fn row(
                             }
                         });
                         middle(ui, STATUS, |ui| {
-                            let (word, tone) = row_chip(row, left_out);
+                            let (word, tone) = chip_for(row, left_out, no_catalogue);
                             page_kit::status_chip(ui, word, tone);
                         });
                         toggle =
@@ -1195,7 +1223,7 @@ fn row(
                             current_name(ui, row, size);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
-                                let (word, tone) = row_chip(row, left_out);
+                                let (word, tone) = chip_for(row, left_out, no_catalogue);
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {
                                     pill_label(ui, display_name_for(&platform));
