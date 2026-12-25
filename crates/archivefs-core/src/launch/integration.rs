@@ -3263,12 +3263,28 @@ mod tests {
             LaunchChoiceOutcome::PreferredUnavailable { .. }
         ));
         assert_eq!(automatic(&plan), 0, "nothing takes its place");
-        assert!(plan.candidates.iter().all(|candidate| {
-            candidate
+        // The rule: every route that could have started carries the words, and
+        // every route without them was already blocked for its own reason (the
+        // gone program itself). Nothing is left ready.
+        for candidate in &plan.candidates {
+            let words = candidate
                 .warnings
                 .iter()
-                .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
-        }));
+                .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable);
+            let own_blocker = matches!(
+                &candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "custom",
+                    ..
+                }
+            );
+            assert!(
+                words || own_blocker,
+                "a route that could start has no words: {:?}",
+                candidate.target
+            );
+            assert_eq!(candidate.readiness, LaunchReadiness::Blocked);
+        }
     }
 
     #[test]

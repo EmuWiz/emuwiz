@@ -22,6 +22,14 @@ use crate::patch_manager::{
 
 const EMULATOR: &str = "duckstation";
 
+/// What Play says when the DuckStation the player chose can't be found (the
+/// one sentence every page shows; Play composes it as
+/// [`CHOSEN_GONE`] with the Emulator Setup pointer).
+pub const CHOSEN_GONE_WHAT: &str = "the DuckStation you chose can't be found";
+/// The whole sentence, as Play and every page say it.
+pub const CHOSEN_GONE: &str =
+    "The DuckStation you chose can't be found. Choose which DuckStation to use in Emulator Setup.";
+
 /// Everything the resolver reads, gathered once. Play and the pages build it
 /// the same way: the environment's roots, EmuWiz-managed AppImages and the
 /// program and settings folder named in Emulator Setup as evidence.
@@ -228,10 +236,7 @@ pub fn duckstation_play_uses(inputs: &DuckStationPlayInputs) -> PlayInstallation
     if let crate::emulator_profile_resolver::PreferenceState::PreferredBypassed(_) =
         chosen.preference
     {
-        return gone(
-            EMULATOR,
-            "the DuckStation you chose can't be found; choose it again or choose another in Emulator Setup",
-        );
+        return gone(EMULATOR, CHOSEN_GONE_WHAT);
     }
     let (roots, discovery) = narrow_for_play(
         &inputs.roots,
