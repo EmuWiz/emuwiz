@@ -129,10 +129,21 @@ pub(super) fn note(entry: &str, did_not_start: Option<&str>) {
         );
         write(kept)
     });
-    // Only a note: failing to keep it never stops the exhibit.
+    // Only a note: written whole beside the file, then renamed over it, on a
+    // thread of its own. Failing to keep it never stops or delays an exhibit.
     if let Some(path) = file() {
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
-        let _ = std::fs::write(path, kept);
+        let _ = std::thread::Builder::new()
+            .name("museum-starts".into())
+            .spawn(move || {
+                let Some(folder) = path.parent() else {
+                    return;
+                };
+                let _ = std::fs::create_dir_all(folder);
+                let part = path.with_extension("tsv.part");
+                if std::fs::write(&part, kept).is_ok() {
+                    let _ = std::fs::rename(&part, &path);
+                }
+            });
     }
 }
 

@@ -654,29 +654,104 @@ const NO_CONTROLLER_NOTE: &str = "A controller cannot be used in this protected 
     computer: its Flatpak is too old to pass one in without opening up every device. Play with \
     the keyboard.";
 
+/// How long Flatpak is given to answer the option check. It stops at option
+/// parsing, long before it would look for the application.
+const FLATPAK_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What was asked of each Flatpak so far (by program), kept for the run.
+static FLATPAK_ASKED: std::sync::Mutex<Vec<(PathBuf, Option<bool>)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Whether this computer's Flatpak knows the `input` device type (asked of
-/// Flatpak itself, once, by an option check that starts nothing: a made-up
-/// application is named, so a Flatpak that knows the type stops at "not
-/// installed", and one that does not stops at "Unknown device type"). Any
-/// doubt is "no": nothing is added to the session's permissions on a guess.
+/// Flatpak itself, once per run, by an option check that starts nothing: a
+/// made-up application is named, so a Flatpak that knows the type stops at
+/// "not installed", and one that does not stops at "Unknown device type").
+/// Waits at most [`FLATPAK_CHECK_LIMIT`]; any doubt (no Flatpak, no answer in
+/// time) is "no": nothing is added to the session's permissions on a guess.
+/// For a worker, never the window: see [`flatpak_controller_support`].
 fn flatpak_passes_controllers(flatpak: &Path) -> bool {
     {
-        static ASKED: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
-        let mut asked = ASKED.lock().unwrap_or_else(|held| held.into_inner());
-        match asked.iter().find(|(path, _)| path == flatpak) {
-            Some((_, known)) => *known,
-            None => {
-                let known = std::process::Command::new(flatpak)
-                    .args(["run", "--device=input", "org.emuwiz.NoSuchApplication"])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .map(|out| input_device_is_known(&String::from_utf8_lossy(&out.stderr)))
-                    .unwrap_or(false);
-                asked.push((flatpak.to_path_buf(), known));
-                known
+        let asked = FLATPAK_ASKED
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        if let Some((_, Some(known))) = asked.iter().find(|(path, _)| path == flatpak) {
+            return *known;
+        }
+    }
+    let known = ask_flatpak_about_input(flatpak);
+    let mut asked = FLATPAK_ASKED
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    asked.retain(|(path, _)| path != flatpak);
+    asked.push((flatpak.to_path_buf(), Some(known)));
+    known
+}
+
+fn ask_flatpak_about_input(flatpak: &Path) -> bool {
+    use std::process::Stdio;
+    let Ok(mut child) = std::process::Command::new(flatpak)
+        .args(["run", "--device=input", "org.emuwiz.NoSuchApplication"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let began = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if began.elapsed() < FLATPAK_CHECK_LIMIT => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                // This is the process just started above, by its handle.
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
         }
     }
+    let mut said = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.take(64 * 1024).read_to_string(&mut said);
+    }
+    input_device_is_known(&said)
+}
+
+/// What the exhibit's page may say before a start: whether a controller can be
+/// passed into the protected session on this computer. `None` while it is
+/// still being asked (the question runs on a thread of its own, once; the
+/// caller never waits) or when no Flatpak is used.
+#[must_use]
+pub fn flatpak_controller_support() -> Option<bool> {
+    let flatpak = Path::new("flatpak");
+    {
+        let asked = FLATPAK_ASKED
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        if let Some((_, known)) = asked.iter().find(|(path, _)| path == flatpak) {
+            return *known;
+        }
+        drop(asked);
+        FLATPAK_ASKED
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .push((flatpak.to_path_buf(), None));
+    }
+    let _ = std::thread::Builder::new()
+        .name("flatpak-input-check".into())
+        .spawn(|| {
+            flatpak_passes_controllers(Path::new("flatpak"));
+        });
+    None
+}
+
+/// The words for the exhibit's page, when no controller can be used.
+#[must_use]
+pub fn no_controller_note() -> &'static str {
+    NO_CONTROLLER_NOTE
 }
 
 /// What Flatpak's answer to the option check says: it knows `input` unless it
