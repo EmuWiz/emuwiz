@@ -477,9 +477,11 @@ impl State {
         let (Some(card), Ok(folders)) = (self.selected.clone(), self.folders()) else {
             return;
         };
-        self.start(ctx, "Backing up and verifying…", move || {
-            backup_job(&card, &folders)
-        });
+        self.start(
+            ctx,
+            "Checking the card\u{2019}s drive, then backing up and verifying…",
+            move || backup_job(&card, &folders),
+        );
     }
 
     pub(super) fn export(&mut self, ctx: &egui::Context, save_name: String, extension: &str) {
@@ -487,9 +489,11 @@ impl State {
             return;
         };
         let extension = extension.to_string();
-        self.start(ctx, "Exporting the save…", move || {
-            export_job(&card, &folders, &save_name, &extension)
-        });
+        self.start(
+            ctx,
+            "Checking the card\u{2019}s drive, then exporting the save…",
+            move || export_job(&card, &folders, &save_name, &extension),
+        );
     }
 
     pub(super) fn import(&mut self, ctx: &egui::Context) {
@@ -499,9 +503,11 @@ impl State {
         let save_file = PathBuf::from(self.import_file.trim());
         let ps1 = matches!(&self.report, Some(Ok(report)) if report.format.platform()
             == Some(manager::CardPlatform::PlayStation));
-        self.start(ctx, "Building and checking the new card…", move || {
-            import_job(&card, &folders, &save_file, ps1)
-        });
+        self.start(
+            ctx,
+            "Checking the card\u{2019}s drive, then building and checking the new card…",
+            move || import_job(&card, &folders, &save_file, ps1),
+        );
     }
 
     fn check(&mut self, ctx: &egui::Context, record: PathBuf) {
@@ -627,6 +633,9 @@ pub(super) fn show(
         state.refresh(ui.ctx());
     }
     let idle = state.job.is_none();
+    // Said beside the card's own buttons too: the line at the top of the page
+    // is out of sight once the person has scrolled down to the card.
+    let busy_now = state.busy;
     use crate::ui::page_kit;
     page_kit::page_header(ui, "Memory Cards", INTRO, None);
     ui.collapsing("About this page", |ui| {
@@ -975,6 +984,12 @@ pub(super) fn show(
                 {
                     back_up = true;
                 }
+                if let Some(busy) = busy_now {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(busy);
+                    });
+                }
                 ui.add_space(6.0);
                 ui.strong(format!("Saves ({})", report.saves.len()));
                 // A long title is shortened (the whole is on hover) so the
@@ -1088,6 +1103,12 @@ pub(super) fn show(
                             import = true;
                         }
                     });
+                    if let Some(busy) = busy_now {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(busy);
+                        });
+                    }
                 }
                 if !report.unsupported.is_empty() {
                     ui.collapsing("What EmuWiz cannot do with this card", |ui| {
