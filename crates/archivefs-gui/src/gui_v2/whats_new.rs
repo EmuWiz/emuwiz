@@ -62,7 +62,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 line: "Review update opens a window with the installed version, the new version, where it is installed and how to go back. The download shows how far it is and has a Cancel button.",
                 button: "Open Emulator Setup",
                 route: Route::Section(Section::Emulators),
-                limit: "The size of the download is not shown before it starts. Updated is said only after EmuWiz has read the new version; the old program is kept, and Undo puts it back.",
+                limit: "The size of the download is shown before it starts, when the publisher states it. Updated is said only after EmuWiz has read the new version; the old program is kept, and Undo puts it back.",
             },
             find: "Emulator Setup, on a copy that has an update: Review update.",
             picture: None,
@@ -72,12 +72,12 @@ pub(super) fn entries() -> Vec<Entry> {
             card: Card {
                 title: "Another version of an emulator, side by side",
                 icon: NavIcon::Stack,
-                line: "Install the newest official release of PPSSPP or Cemu next to the one you have, with its own settings and saves. Play stays on your version until you choose the other one.",
+                line: "Install the newest official release of PPSSPP next to the one you have, with its own settings and saves. Play stays on your version until you choose the other one.",
                 button: "Open Emulator Setup",
                 route: Route::Section(Section::Emulators),
-                limit: "PPSSPP and Cemu only. Sharing your existing settings and saves is not offered yet: EmuWiz must first be able to back them up safely. A separate copy is separate only if started from EmuWiz.",
+                limit: "PPSSPP only. Sharing your existing settings and saves is not offered yet: EmuWiz must first be able to back them up safely. A separate copy is separate only if started from EmuWiz; opened another way, it uses your normal settings and saves. Saves in its own folder are not listed in Save Centre and not kept before play yet.",
             },
-            find: "Emulator Setup, on the PPSSPP or Cemu card: Another version, then Install another version.",
+            find: "Emulator Setup, on the PPSSPP card: Another version, then Install another version.",
             picture: None,
         },
         Entry {
@@ -186,7 +186,7 @@ pub(super) fn what_to_know() -> &'static [&'static str] {
         "Searching a very large game folder can take many minutes. Other changes to your library wait until it has finished.",
         "A game folder that cannot be reached can be switched off with Disable on the Sources page, but it cannot be removed or pointed to its new place from the main window yet.",
         // RC-CONDITIONAL: stays or goes with the side-by-side card.
-        "A second version of an emulator is offered for PPSSPP and Cemu only, with its own settings and saves; one that shares your existing settings and saves is not offered yet.",
+        "A second version of an emulator is offered for PPSSPP only, with its own settings and saves; one that shares your existing settings and saves is not offered yet.",
         "Emulator updates and their Undo are on the Emulator Setup page, not yet in History & Undo.",
         "EmuWiz fetches only these emulators itself, and only a release it can check: PCSX2, PPSSPP, RPCS3, xemu, Amiberry, Flycast, Cemu, RMG, Snes9x and mGBA. Others you install; EmuWiz then finds them.",
         "A Download button for one emulator exists for PCSX2 and PPSSPP only; the other eight come with Set up what my library is missing, on the Emulators page.",
