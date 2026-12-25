@@ -36,6 +36,19 @@ pub(crate) enum DiscZipRoots {
     Ps2(Box<Ps2ZipSetup>),
     /// A PSP disc image: the PSP emulator profile that can be started.
     Psp(Box<PspZipSetup>),
+    /// A GameCube or Wii disc image: the Dolphin profile that can be started.
+    Dolphin(Box<DolphinZipSetup>),
+}
+
+/// What starts Dolphin on a disc unpacked from a ZIP.
+#[derive(Clone, Debug)]
+pub(crate) struct DolphinZipSetup {
+    pub(crate) roots: archivefs_core::patch_manager::DolphinLocalDiscoveryRoots,
+    pub(crate) profile: archivefs_core::patch_manager::DolphinLocalProfile,
+    /// "GameCube" or "Wii": the system the game is filed under.
+    pub(crate) platform: &'static str,
+    /// The game ID the library knows for this game, if any.
+    pub(crate) known_game_id: Option<String>,
 }
 
 /// What starts the PSP emulator on a disc unpacked from a ZIP.
@@ -80,6 +93,7 @@ impl DiscZipRoots {
             Self::Ps1(setup) => setup.known_serial = serial,
             Self::Ps2(setup) => setup.known_serial = serial,
             Self::Psp(setup) => setup.known_disc_id = serial,
+            Self::Dolphin(setup) => setup.known_game_id = serial,
             _ => {}
         }
         self
@@ -237,7 +251,10 @@ impl DiscZipRoots {
             }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
             // The profile was resolved when Play was pressed; the start checks it again.
-            DiscZipRoots::Ps1(_) | DiscZipRoots::Ps2(_) | DiscZipRoots::Psp(_) => Ok(()),
+            DiscZipRoots::Ps1(_)
+            | DiscZipRoots::Ps2(_)
+            | DiscZipRoots::Psp(_)
+            | DiscZipRoots::Dolphin(_) => Ok(()),
         }
     }
 }
@@ -265,6 +282,7 @@ impl DiscZipRequest {
             DiscZipRoots::Ps1(_) => "duckstation",
             DiscZipRoots::Ps2(_) => "pcsx2",
             DiscZipRoots::Psp(_) => "ppsspp",
+            DiscZipRoots::Dolphin(_) => "dolphin",
         }
     }
 
@@ -277,18 +295,22 @@ impl DiscZipRequest {
         if let DiscZipRoots::Ps1(setup) = &self.roots {
             return self.execute_ps1(setup);
         }
-        let platform = match self.roots {
+        let platform = match &self.roots {
             DiscZipRoots::Xbox(..) => "Xbox",
             DiscZipRoots::Xbox360(_) => "Xbox360",
             DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
             DiscZipRoots::Ps2(_) => "PS2",
             DiscZipRoots::Psp(_) => "PSP",
+            DiscZipRoots::Dolphin(setup) => setup.platform,
         };
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
         match &self.roots {
             DiscZipRoots::Ps2(_) => check_room_for_iso(&self.zip, &folder, &settings, "PS2")?,
             DiscZipRoots::Psp(_) => check_room_for_iso(&self.zip, &folder, &settings, "PSP")?,
+            DiscZipRoots::Dolphin(setup) => {
+                check_room_for_iso(&self.zip, &folder, &settings, setup.platform)?
+            }
             _ => {}
         }
         let progress = &self.progress;
@@ -349,6 +371,13 @@ impl DiscZipRequest {
                 setup.known_disc_id.as_deref(),
             )
             .map(StandaloneProcess::Ppsspp),
+            DiscZipRoots::Dolphin(setup) => archivefs_core::launch::launch_dolphin_from_zip(
+                staged,
+                &setup.profile,
+                &setup.roots,
+                setup.known_game_id.as_deref(),
+            )
+            .map(StandaloneProcess::Dolphin),
         }
     }
 

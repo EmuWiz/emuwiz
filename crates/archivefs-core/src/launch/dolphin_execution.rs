@@ -639,6 +639,21 @@ pub struct LaunchedDolphinProcess {
     pub pid: u32,
     pub command_facts: DolphinLaunchCommandFacts,
     watched: WatchedProcess,
+    /// The disc unpacked from a ZIP, while Dolphin plays from it.
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl Drop for LaunchedDolphinProcess {
+    /// Closing EmuWiz while Dolphin still plays from an unpacked copy must not
+    /// take the disc away: the copy stays, and a later sweep removes it once no
+    /// process has it open.
+    fn drop(&mut self) {
+        if self.watched.is_running()
+            && let Some(copy) = self.staged.take()
+        {
+            std::mem::forget(copy);
+        }
+    }
 }
 
 impl LaunchedDolphinProcess {
@@ -646,6 +661,9 @@ impl LaunchedDolphinProcess {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.staged = None;
+        }
         self.watched.poll()
     }
 
@@ -684,6 +702,7 @@ pub fn spawn_dolphin(
         pid: watched.pid,
         command_facts: facts,
         watched,
+        staged: None,
     })
 }
 
@@ -701,6 +720,65 @@ pub fn preflight_and_launch_dolphin(
 ) -> Result<LaunchedDolphinProcess, DolphinLaunchExecutionError> {
     let command = preflight_dolphin_launch(request, roots)?;
     Ok(spawn_dolphin(command)?)
+}
+
+/// Starts Dolphin on a disc unpacked from a ZIP (GameCube or Wii).
+///
+/// The game's ID is read from the unpacked image (a ZIP cannot give it); when
+/// the library knows the game's ID, the two must agree, or nothing is started.
+/// Dolphin keeps a Wii game's saves by its title ID, save states by its game
+/// ID and a GameCube card by the disc's region, all in its own user folder and
+/// never by the file's path or name, so the copy's name and place do not
+/// matter to them. The copy is held by the returned process and removed when
+/// it exits.
+pub fn launch_dolphin_from_zip(
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    profile: &crate::patch_manager::DolphinLocalProfile,
+    roots: &DolphinLocalDiscoveryRoots,
+    known_game_id: Option<&str>,
+) -> Result<LaunchedDolphinProcess, String> {
+    let request = dolphin_zip_request(staged.path(), profile, roots)?;
+    crate::launch::duckstation_execution::check_known_serial(
+        known_game_id,
+        &request.expected_game_id,
+    )?;
+    let mut process =
+        preflight_and_launch_dolphin(&request, roots).map_err(|error| format!("{error:?}"))?;
+    process.staged = Some(staged);
+    Ok(process)
+}
+
+/// The launch request for the disc unpacked from a ZIP. Starts nothing.
+pub fn dolphin_zip_request(
+    disc: &Path,
+    profile: &crate::patch_manager::DolphinLocalProfile,
+    roots: &DolphinLocalDiscoveryRoots,
+) -> Result<DolphinLaunchRequest, String> {
+    let mut status = CanonicalIdentityStatus::Unknown;
+    for platform in ["GameCube", "Wii"] {
+        let report = crate::launch::linked_content::inspect_row_identity(disc, Some(platform));
+        (status, _) = canonical_identity_from_game_report(&report);
+        if !matches!(status, CanonicalIdentityStatus::Unknown) {
+            break;
+        }
+    }
+    let CanonicalIdentityStatus::Resolved(identity) = status else {
+        return Err(
+            "the disc in this ZIP could not be identified as a GameCube or Wii game".into(),
+        );
+    };
+    if !dolphin_supported_platform(&identity.platform_id) {
+        return Err("the disc in this ZIP is not a GameCube or Wii game".into());
+    }
+    let binding = resolve_dolphin_native_launch_binding(profile, roots)
+        .map_err(|error| format!("{:?}: {}", error.kind, error.detail))?;
+    Ok(DolphinLaunchRequest {
+        selected_content_path: disc.to_path_buf(),
+        expected_game_id: identity.game_key,
+        profile_id: profile.profile_id.clone(),
+        expected_executable: binding.executable,
+        expected_user_directory_mode: binding.user_directory_mode,
+    })
 }
 
 #[cfg(test)]

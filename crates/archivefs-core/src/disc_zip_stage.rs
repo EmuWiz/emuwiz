@@ -80,7 +80,11 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
             .map_err(|error| format!("the ZIP could not be read: {error}"))?;
         let name = crate::zip_member_name::owned(member.name())
             .map_err(|_| "a file name in this ZIP cannot be read")?;
-        if !name.to_ascii_lowercase().ends_with(".iso") {
+        let lower = name.to_ascii_lowercase();
+        // A GameCube or Wii disc may also be a plain `.gcm` image.
+        let is_disc = lower.ends_with(".iso")
+            || (matches!(platform_id, "GameCube" | "Wii") && lower.ends_with(".gcm"));
+        if !is_disc {
             continue;
         }
         if found.is_some() {
@@ -99,7 +103,7 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
             skip,
         });
     }
-    let disc = found.ok_or("the ZIP holds no .iso disc image")?;
+    let disc = found.ok_or("the ZIP holds no disc image (.iso)")?;
     let plain = Path::new(&disc.member)
         .components()
         .all(|part| matches!(part, std::path::Component::Normal(_)));
@@ -374,6 +378,19 @@ mod tests {
         }
         zip.finish().unwrap();
         path
+    }
+
+    #[test]
+    fn a_gcm_disc_is_a_disc_only_for_gamecube_and_wii_and_two_discs_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip = zip_with(temp.path(), &["Made Up.gcm"], &[1_u8; 64]);
+        for platform in ["GameCube", "Wii"] {
+            assert_eq!(disc_in_zip(&zip, platform).unwrap().member, "Made Up.gcm");
+        }
+        assert!(disc_in_zip(&zip, "PS2").is_err());
+        let two = zip_with(temp.path(), &["a.iso", "b.gcm"], &[1_u8; 64]);
+        let why = disc_in_zip(&two, "Wii").unwrap_err();
+        assert!(why.contains("more than one disc image"), "{why}");
     }
 
     #[test]

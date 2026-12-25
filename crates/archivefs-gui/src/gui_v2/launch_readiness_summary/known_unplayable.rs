@@ -178,7 +178,9 @@ pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
         };
         let discs: Vec<u64> = members
             .iter()
-            .filter(|(name, _)| has_extension(Path::new(name), "iso"))
+            .filter(|(name, _)| {
+                has_extension(Path::new(name), "iso") || has_extension(Path::new(name), "gcm")
+            })
             .map(|(_, bytes)| *bytes)
             .collect();
         match discs.as_slice() {
@@ -315,18 +317,31 @@ pub(crate) fn note_known_unplayable(
             archivefs_core::launch::ppsspp_command::PPSSPP_SUPPORTED_PLATFORM_ID,
         )
     });
+    let filed_dolphin = filed_system.is_some_and(|system| {
+        system.eq_ignore_ascii_case("GameCube") || system.eq_ignore_ascii_case("Wii")
+    });
     let answer = match media_checks::unplayable(path) {
         // A CUE-and-tracks ZIP is a PlayStation game only when it is filed as one.
         Checked::Known(Some(KnownUnplayable::DiscSetInZip)) if !filed_ps1 => Checked::Known(None),
-        // A single .iso is played from its ZIP for PlayStation 2 and PSP only.
-        Checked::Known(Some(KnownUnplayable::IsoInZip)) if !filed_ps2 && !filed_psp => {
+        // A single disc image is played from its ZIP for PlayStation 2, PSP,
+        // GameCube and Wii only.
+        Checked::Known(Some(KnownUnplayable::IsoInZip))
+            if !filed_ps2 && !filed_psp && !filed_dolphin =>
+        {
             Checked::Known(None)
         }
         // A ZIP that was not looked at is only a reason for a PlayStation or PSP game.
         Checked::Known(Some(KnownUnplayable::ZipNotLookedAt))
-            if !filed_ps1 && !filed_ps2 && !filed_psp =>
+            if !filed_ps1 && !filed_ps2 && !filed_psp && !filed_dolphin =>
         {
             Checked::Known(None)
+        }
+        // A disc of an Xbox's exact size filed as another disc system is that
+        // system's disc (a dual-layer Wii or PS2 disc can match the size).
+        Checked::Known(Some(
+            KnownUnplayable::XboxDiscInZip | KnownUnplayable::Xbox360DiscInZip,
+        )) if filed_ps2 || filed_psp || filed_dolphin => {
+            Checked::Known(Some(KnownUnplayable::IsoInZip))
         }
         Checked::Known(Some(KnownUnplayable::Xbox360DiscInZip)) if filed_360 => {
             Checked::Known(Some(KnownUnplayable::Xbox360DiscInZipFiled))
@@ -662,6 +677,25 @@ mod tests {
         let before = other.clone();
         note_known_unplayable(&mut other, &path, Some("PSX"));
         assert_eq!(other, before);
+        // A GameCube or Wii game too, also when its disc is a .gcm.
+        let gcm = dir.path().join("Made Up.zip");
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&gcm).unwrap());
+            writer
+                .start_file("Made Up.gcm", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"small").unwrap();
+            writer.finish().unwrap();
+        }
+        for system in ["GameCube", "Wii"] {
+            let mut disc = super::super::not_started_summary();
+            note_known_unplayable(&mut disc, &gcm, Some(system));
+            assert_eq!(
+                disc.primary_action,
+                Some(super::super::ReadinessAction::PlayFromZip),
+                "{system}"
+            );
+        }
         // A PSP game is played from its ZIP the same way.
         let mut psp = super::super::not_started_summary();
         note_known_unplayable(&mut psp, &path, Some("PSP"));

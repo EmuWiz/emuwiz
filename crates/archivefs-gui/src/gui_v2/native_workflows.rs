@@ -2376,6 +2376,8 @@ impl NativeWorkflows {
                     system.eq_ignore_ascii_case("PSX")
                         || system.eq_ignore_ascii_case("PS2")
                         || system.eq_ignore_ascii_case("PSP")
+                        || system.eq_ignore_ascii_case("GameCube")
+                        || system.eq_ignore_ascii_case("Wii")
                 })
     }
 
@@ -2429,6 +2431,8 @@ impl NativeWorkflows {
             ("PCSX2", "pcsx2")
         } else if system.eq_ignore_ascii_case("PSP") {
             ("PPSSPP", "ppsspp")
+        } else if system.eq_ignore_ascii_case("GameCube") || system.eq_ignore_ascii_case("Wii") {
+            ("Dolphin", "dolphin")
         } else {
             ("DuckStation", "duckstation")
         };

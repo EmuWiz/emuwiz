@@ -88,6 +88,33 @@ fn psp_zip_setup(
     })
 }
 
+/// The Dolphin a zipped GameCube or Wii disc is started with: the one eligible
+/// profile that can be started (Play's own roots, which follow the saved
+/// choice), never a guess between two.
+fn dolphin_zip_setup(
+    platform: &'static str,
+) -> Option<launch_readiness_page::disc_zip::DolphinZipSetup> {
+    let mut roots =
+        archivefs_core::patch_manager::DolphinLocalDiscoveryRoots::from_environment().ok()?;
+    roots.follow_choice = !cfg!(test);
+    let discovery = archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
+    let mut startable = discovery.profiles.iter().filter(|profile| {
+        profile.eligible
+            && archivefs_core::patch_manager::resolve_dolphin_native_launch_binding(profile, &roots)
+                .is_ok()
+    });
+    let profile = startable.next()?.clone();
+    if startable.next().is_some() {
+        return None;
+    }
+    Some(launch_readiness_page::disc_zip::DolphinZipSetup {
+        roots,
+        profile,
+        platform,
+        known_game_id: None,
+    })
+}
+
 /// The DuckStation a zipped PlayStation disc is started with: the one the
 /// shared resolver authorises (the same answer Play and every page use), and
 /// only when exactly one of its profiles can be started. Never a guess between
@@ -217,6 +244,12 @@ pub(crate) fn disc_zip_roots(
         .eq_ignore_ascii_case(archivefs_core::launch::ppsspp_command::PPSSPP_SUPPORTED_PLATFORM_ID)
     {
         return psp_zip_setup(readiness).map(|setup| DiscZipRoots::Psp(Box::new(setup)));
+    }
+    if system.eq_ignore_ascii_case("GameCube") {
+        return dolphin_zip_setup("GameCube").map(|setup| DiscZipRoots::Dolphin(Box::new(setup)));
+    }
+    if system.eq_ignore_ascii_case("Wii") {
+        return dolphin_zip_setup("Wii").map(|setup| DiscZipRoots::Dolphin(Box::new(setup)));
     }
     None
 }

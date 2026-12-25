@@ -1231,8 +1231,11 @@ pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, system: &str) -> Op
         pcsx2.as_ref()?.verified_ps2_serial.clone()
     } else if system.eq_ignore_ascii_case("PSP") {
         ppsspp.as_ref()?.verified_psp_disc_id.clone()
-    } else {
+    } else if system.eq_ignore_ascii_case("PSX") {
         duckstation.as_ref()?.verified_ps1_serial.clone()
+    } else {
+        // GameCube and Wii: the disc's own ID is checked after unpacking.
+        None
     }
 }
 
@@ -2071,6 +2074,8 @@ pub(crate) enum StandaloneProcess {
     /// PCSX2 on a disc unpacked from a ZIP.
     Pcsx2(LaunchedPcsx2Process),
     Ppsspp(LaunchedPpssppProcess),
+    /// Dolphin on a disc unpacked from a ZIP.
+    Dolphin(archivefs_core::launch::LaunchedDolphinProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
     FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
     MelonDs(archivefs_core::launch::process_spawn::WatchedProcess),
@@ -2487,6 +2492,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::DuckStation(p) => p.poll().is_some(),
                     StandaloneProcess::Pcsx2(p) => p.poll().is_some(),
                     StandaloneProcess::Ppsspp(p) => p.poll().is_some(),
+                    StandaloneProcess::Dolphin(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDs(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDsCheats(session) => {
                         session.poll();
@@ -3023,6 +3029,7 @@ impl StandaloneLaunchRequest {
                 "duckstation" => "DuckStation",
                 "pcsx2" => "PCSX2",
                 "ppsspp" => "PPSSPP",
+                "dolphin" => "Dolphin",
                 _ => "Xenia",
             },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
