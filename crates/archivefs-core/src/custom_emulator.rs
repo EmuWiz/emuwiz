@@ -453,6 +453,30 @@ fn remove_at(
     Ok(held)
 }
 
+/// How many games (and systems) have this registered emulator as their saved
+/// choice: what removing it would leave held until the player chooses again.
+/// An unreadable choices file counts as none; removal still leaves those games
+/// held, never moved to another emulator.
+#[must_use]
+pub fn games_choosing(id: &str) -> usize {
+    let Ok(path) = crate::launch::launch_choice::default_launch_preferences_path() else {
+        return 0;
+    };
+    games_choosing_at(&path, id)
+}
+
+fn games_choosing_at(path: &Path, id: &str) -> usize {
+    let wanted =
+        crate::launch::launch_choice::launch_option_id(&crate::launch::LaunchTarget::Standalone {
+            adapter_id: crate::launch::CUSTOM_STANDALONE_ADAPTER,
+            profile_id: choice_id(id),
+            profile_path: None,
+        });
+    crate::launch::launch_choice::load_launch_preferences_at(path)
+        .map(|saved| saved.iter().filter(|p| p.option_id == wanted).count())
+        .unwrap_or(0)
+}
+
 /// The registered emulators as candidates for the planner: one standalone
 /// profile each, adapter `custom`, profile id `custom:<id>`. `present` says
 /// whether the program is there (a gone one is a candidate the planner blocks,
@@ -637,6 +661,23 @@ mod tests {
         .unwrap();
         assert_eq!(held, 3);
         assert!(read_at(&file).unwrap().is_empty());
+        // Games whose saved choice is this emulator are counted (one per game
+        // or system); another emulator's choice and an unreadable file are not.
+        let prefs = dir.path().join("prefs.json");
+        std::fs::write(
+            &prefs,
+            br#"{"version":1,"preferences":[
+{"scope":"game","platform_id":"NES","game_key":"a","option_id":"standalone/custom/custom:my-build"},
+{"scope":"system","platform_id":"SNES","option_id":"standalone/custom/custom:my-build"},
+{"scope":"game","platform_id":"NES","game_key":"b","option_id":"standalone/custom/custom:my-build-2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(games_choosing_at(&prefs, "my-build"), 2);
+        assert_eq!(games_choosing_at(&prefs, "my-build-2"), 1);
+        assert_eq!(
+            games_choosing_at(&dir.path().join("none.json"), "my-build"),
+            0
+        );
         // An unreadable list is said, never written over.
         std::fs::write(&file, b"{ not json").unwrap();
         assert!(read_at(&file).is_err());
