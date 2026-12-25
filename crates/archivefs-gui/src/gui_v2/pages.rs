@@ -1339,6 +1339,17 @@ impl App {
         {
             breadcrumbs.insert(0, entry.group.label().to_string());
         }
+        // An opened Identify Games list is one more level of the trail; the
+        // page's own name above it goes back to the counts (one way back per
+        // level, instead of a second "Back to Identify Games" button).
+        let mut list_parent = None;
+        if matches!(route, Route::Section(Section::Check))
+            && let Some(listed) = self.identify_games.listed
+            && !breadcrumbs.is_empty()
+        {
+            list_parent = Some(breadcrumbs.len() - 1);
+            breadcrumbs.push(listed.crumb().to_string());
+        }
         if breadcrumbs.len() < 2 {
             // Library: selecting a card adds the trail, which used to push
             // the chips and cards down under the pointer. Keep the row's
@@ -1391,6 +1402,11 @@ impl App {
                         let response = ui.label(egui::RichText::new(&shown).strong());
                         if shown != *label {
                             response.on_hover_text(label.as_str());
+                        }
+                    } else if list_parent == Some(index) {
+                        let response = ui.link(&shown).on_hover_text("Back to the counts");
+                        if response.clicked() {
+                            self.identify_games.listed = None;
                         }
                     } else {
                         let response = ui.label(egui::RichText::new(&shown).color(muted));

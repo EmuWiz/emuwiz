@@ -39,6 +39,19 @@ pub(in crate::gui_v2) enum Listed {
     SpecialListsOnly,
 }
 
+impl Listed {
+    /// The list's name in the breadcrumb ("Library / Identify Games / …").
+    pub(in crate::gui_v2) fn crumb(self) -> &'static str {
+        match self {
+            Self::Titles => "Which title is yours?",
+            Self::Folders => "Folders without a system",
+            Self::NotConfirmed => "Not confirmed",
+            Self::InNoCatalogue => "In no catalogue",
+            Self::SpecialListsOnly => "Special lists only",
+        }
+    }
+}
+
 /// One line of "What is left".
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Point {
@@ -479,7 +492,13 @@ impl App {
 
     /// The list a number opened.
     pub(in crate::gui_v2) fn identify_list(&mut self, ui: &mut egui::Ui, listed: Listed) {
-        if page_kit::secondary_button(ui, "Back to Identify Games").clicked() {
+        // The way back is the page's name in the breadcrumb above (one way
+        // back per level); Escape does the same.
+        // The classic layout has no trail, so it keeps its button.
+        if ui.input(|input| input.key_pressed(egui::Key::Escape))
+            || (!self.simple.simple_navigation()
+                && page_kit::secondary_button(ui, "Back to Identify Games").clicked())
+        {
             self.identify_games.listed = None;
             return;
         }
