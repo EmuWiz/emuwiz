@@ -9606,7 +9606,6 @@ fn choose_installation(
             .copies
             .into_iter()
             .find(|copy| copy.program == program)
-        && let Ok(root) = archivefs_core::app_dirs::data_dir()
     {
         choose_beside_copy(
             app,
