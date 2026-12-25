@@ -9579,10 +9579,13 @@ fn choose_beside_copy(
                 BesideChosen::Saved => {
                     data.remove::<String>(key);
                 }
-                BesideChosen::OnlyThisRun => data.insert_temp(
-                    key,
-                    archivefs_core::emulator_install_choice::CHOICE_NOT_SAVED_SENTENCE.to_owned(),
-                ),
+                BesideChosen::OnlyThisRun => {
+                    data.insert_temp(
+                        key,
+                        archivefs_core::emulator_install_choice::CHOICE_NOT_SAVED_SENTENCE
+                            .to_owned(),
+                    );
+                }
             });
             app.emulator_download_page.clear_beside_message();
             // The earlier choice is now in the record on disk: read the list
