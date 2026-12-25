@@ -779,12 +779,13 @@ pub(super) fn first_look(path: std::path::PathBuf) -> archivefs_core::bounded_pa
 /// shorter list is not mistaken for missing saves.
 /// `kept`: saves listed from the last check because their location was not
 /// read now. Only with none is a location's saves said to be not listed.
-/// "1 save location is" / "3 save locations are": counts said in plain English.
+/// "1 save location was" / "3 save locations were": counts said in plain
+/// English.
 fn locations(count: usize) -> String {
     if count == 1 {
-        "1 save location is".to_string()
+        "1 save location was".to_string()
     } else {
-        format!("{count} save locations are")
+        format!("{count} save locations were")
     }
 }
 
@@ -819,7 +820,7 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
         ui.colored_label(
             theme::warning(ui),
             format!(
-                "{} not answering in time and not read now. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
+                "{} not read now: it did not answer in time. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
                 locations(silent.len())
             ),
         );

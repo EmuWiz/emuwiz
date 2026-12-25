@@ -14522,7 +14522,8 @@ fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("did not answer in time and were not read")),
+            .any(|value| value
+                .contains("1 save location was not read now: it did not answer in time.")),
         "the note above the list"
     );
     assert!(
@@ -14560,7 +14561,7 @@ fn a_location_that_did_not_answer_with_kept_saves_says_they_stay_listed() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("EmuWiz last found there stay listed, marked")),
+            .any(|value| value.contains("The 1 save EmuWiz last found there stays listed, marked")),
         "{strings:?}"
     );
     assert!(
