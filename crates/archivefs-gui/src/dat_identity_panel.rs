@@ -224,6 +224,11 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
                      listed under {} entries, so EmuWiz did not pick between them.",
                     choice.offered.len()
                 ),
+                None if summary.cue_sheet_differs => format!(
+                    "{}. Every track of the disc is the catalogue's, byte for byte; the cue sheet \
+                     is text written by whatever tool made the copy, and it is left as it is.",
+                    archivefs_core::dat::library_identity_summary::CUE_SHEET_DIFFERS_WORDS
+                ),
                 None => explain_verification(&summary.verification_state),
             },
         ),
@@ -858,6 +863,7 @@ mod tests {
 
     fn summary(state: DatVerificationState) -> LibraryDatIdentitySummary {
         LibraryDatIdentitySummary {
+            cue_sheet_differs: false,
             person_choice: None,
             verification_state: state,
             source: archivefs_core::dat::library_identity_summary::DatSourceProvenance {

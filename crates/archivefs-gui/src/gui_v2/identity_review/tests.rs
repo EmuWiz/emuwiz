@@ -353,6 +353,7 @@ fn summary(state: State) -> LibraryDatIdentitySummary {
     use archivefs_core::dat::library_identity_summary::*;
     use archivefs_core::dat::model::DatEcosystem;
     LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
         person_choice: None,
         verification_state: state,
         source: DatSourceProvenance {

@@ -27965,6 +27965,7 @@ echo "$out"
         #[test]
         fn the_from_summary_builder_keeps_a_durable_matched_entry_and_snapshot() {
             let summary = LibraryDatIdentitySummary {
+                cue_sheet_differs: false,
                 person_choice: None,
                 verification_state: DatVerificationState::VerifiedSingleMatch {
                     algorithm: "MD5".into(),
