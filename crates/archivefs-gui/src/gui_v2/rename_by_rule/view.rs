@@ -718,7 +718,11 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 &state.excluded,
                 &state.check_games,
             );
-            if super::check_games::toolbar_button(ui, state, unchecked.len(), busy) {
+            // Not offered once it cannot help: no installed catalogue covers
+            // these games' system, and a check would only say so.
+            if !super::check_games::needs_a_catalogue(state)
+                && super::check_games::toolbar_button(ui, state, unchecked.len(), busy)
+            {
                 actions.check_games = true;
             }
         }
@@ -773,6 +777,11 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
         && super::check_games::show_no_catalogue(ui, state)
     {
         actions.open_catalogues = true;
+    }
+    if matches!(state.kind, super::RuleKind::Catalogue)
+        && super::check_games::show_tidy_alternative(ui, state)
+    {
+        actions.use_tidy = true;
     }
 }
 

@@ -257,6 +257,9 @@ pub(super) struct RuleState {
     pub system: String,
     /// Each previewed game's system, for the filter and the cover.
     platforms: std::collections::HashMap<std::path::PathBuf, String>,
+    /// Systems of these games with no catalogue installed, known before any
+    /// check from what is installed (empty when that cannot be proven).
+    no_catalogue_for: std::collections::BTreeSet<String>,
     /// Each game's library id, for its cover.
     art_ids: std::collections::HashMap<std::path::PathBuf, i64>,
     pub find: String,
@@ -432,6 +435,11 @@ impl RuleState {
         if !self.platforms.values().any(|name| *name == self.system) {
             self.system.clear();
         }
+        self.no_catalogue_for = if cfg!(test) {
+            Default::default()
+        } else {
+            check_games::systems_with_no_catalogue_installed(self.platforms.values())
+        };
         std::thread::spawn(move || {
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
@@ -1242,6 +1250,10 @@ impl App {
                 None => self.go(super::routes::Route::Section(super::routes::Section::Dat)),
             }
         }
+        if actions.use_tidy {
+            self.rename_rule.kind = RuleKind::Cleanup;
+            actions.preview = true;
+        }
         if actions.preview || actions.rechoose {
             self.rename_rule.art_ids = self.rule_game_ids();
             let games = self.rule_games();
@@ -1385,6 +1397,8 @@ pub(super) struct CardActions {
     pub check_games: bool,
     /// "Open DAT Catalogues": no installed catalogue names these games.
     pub open_catalogues: bool,
+    /// "Tidy up names instead": the way of naming that needs no catalogue.
+    pub use_tidy: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.
