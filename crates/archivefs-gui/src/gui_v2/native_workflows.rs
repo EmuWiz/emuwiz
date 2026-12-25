@@ -1120,6 +1120,11 @@ impl NativeWorkflows {
                     // output and how it ended are on the game's page).
                     "The emulator stopped unexpectedly. See the game's page for what happened."
                         .into()
+                } else if matches!(self.launch_kind, Some(LaunchKind::Standalone))
+                    && self.app.launch_standalone.stopped_early()
+                {
+                    "The emulator started, then stopped with an error. See the game's page for what happened."
+                        .into()
                 } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {

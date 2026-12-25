@@ -2086,6 +2086,51 @@ pub(crate) enum StandaloneProcess {
     ScummVmTrainer(Box<archivefs_core::launch::LaunchedTrainerScummVm>),
 }
 
+/// An emulator that ended with an error this soon after its start did not give
+/// the player a game. Later, a failing status alone proves nothing: some
+/// emulators end a normal session with one.
+const EARLY_ERROR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What to say when an emulator without words of its own ended with an error
+/// soon after it started, so that Play is never silent about it. `None` for a
+/// normal end, a stop that was asked for, and a later end.
+fn early_error_text(process: &mut StandaloneProcess, ran: std::time::Duration) -> Option<String> {
+    if ran >= EARLY_ERROR {
+        return None;
+    }
+    let (name, report) = match process {
+        #[cfg(target_os = "linux")]
+        StandaloneProcess::ShadPs4(p) => ("shadPS4", p.poll()),
+        StandaloneProcess::Mame(p) => ("MAME", p.poll()),
+        StandaloneProcess::Tsugaru(p) => ("Tsugaru", p.poll()),
+        StandaloneProcess::DuckStation(p) => ("DuckStation", p.poll()),
+        StandaloneProcess::Pcsx2(p) => ("PCSX2", p.poll()),
+        StandaloneProcess::Ppsspp(p) => ("PPSSPP", p.poll()),
+        StandaloneProcess::FsUae(p) => ("FS-UAE", p.poll()),
+        StandaloneProcess::FsUaeIpfZip(p) => ("FS-UAE", p.poll()),
+        StandaloneProcess::MelonDs(p) => ("melonDS", p.poll()),
+        StandaloneProcess::Rpcs3(p) => ("RPCS3", p.poll()),
+        StandaloneProcess::Cemu(p) => ("Cemu", p.poll()),
+        StandaloneProcess::Flycast(p) => ("Flycast", p.poll()),
+        StandaloneProcess::XRoar(p) => ("XRoar", p.poll()),
+        StandaloneProcess::Azahar(p) => ("Azahar", p.poll()),
+        StandaloneProcess::Vita3k(p) => ("Vita3K", p.poll()),
+        StandaloneProcess::OpenRct2(p) => ("OpenRCT2", p.poll()),
+        StandaloneProcess::Vice(p) => ("VICE", p.poll()),
+        StandaloneProcess::OpenMsx(p) => ("openMSX", p.poll()),
+        // These say it themselves, or their session keeps its own report.
+        _ => return None,
+    };
+    let report = report?;
+    // A launcher (Flatpak, a sandbox) hands on "asked to close" as a code.
+    if let Ok(status) = &report.status
+        && matches!(status.code(), Some(130 | 143))
+    {
+        return None;
+    }
+    ended_words::failure_text(name, report)
+}
+
 enum StandaloneLaunchStage {
     Starting(Receiver<Result<StandaloneProcess, String>>),
     Running(StandaloneProcess),
@@ -2352,6 +2397,11 @@ pub(crate) struct StandaloneLaunchState {
         Vec<archivefs_core::identity_source::hashing::FileFingerprint>,
     )>,
     tracked: Option<(PathBuf, String, StandaloneLaunchStage)>,
+    /// When the emulator on screen was seen to have started.
+    running_since: Option<std::time::Instant>,
+    /// What to say when it ended with an error soon after (see
+    /// [`early_error_text`]); worked out once, when its end is seen.
+    ended_early: Option<String>,
     /// The one-time choice the start in flight was made with, if any.
     claim: Option<launch_choice::UseClaim>,
     /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
@@ -2626,6 +2676,8 @@ impl StandaloneLaunchState {
                     // for a ZIP, known only after unpacking); any other
                     // start succeeds with the claim taken from its plan.
                     let claim = self.claim.take();
+                    self.running_since = Some(std::time::Instant::now());
+                    self.ended_early = None;
                     self.succeeded = match &process {
                         StandaloneProcess::Xemu(xemu) => Some(launch_choice::UseClaim::xemu(
                             &xemu.game_key,
@@ -2714,6 +2766,10 @@ impl StandaloneLaunchState {
                     StandaloneProcess::DosBox(p) => p.poll().is_some(),
                     StandaloneProcess::ScummVmTrainer(p) => p.poll().is_some(),
                 };
+                if exited {
+                    let ran = self.running_since.take().map(|since| since.elapsed());
+                    self.ended_early = ran.and_then(|ran| early_error_text(&mut process, ran));
+                }
                 (
                     if exited {
                         StandaloneLaunchStage::Exited(process)
@@ -2743,11 +2799,28 @@ impl StandaloneLaunchState {
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
-        self.specific_failure_detail().or_else(|| {
-            // Whatever the emulator, a crash is never "finished".
-            self.crash_words()
-                .map(|what| format!("The emulator stopped unexpectedly: {what}."))
-        })
+        self.specific_failure_detail()
+            .or_else(|| {
+                // Whatever the emulator, a crash is never "finished".
+                self.crash_words()
+                    .map(|what| format!("The emulator stopped unexpectedly: {what}."))
+            })
+            .or_else(|| self.early_error().map(str::to_owned))
+    }
+
+    /// The start that just ended did so with an error, soon after it began.
+    fn early_error(&self) -> Option<&str> {
+        matches!(
+            &self.tracked,
+            Some((_, _, StandaloneLaunchStage::Exited(_)))
+        )
+        .then_some(self.ended_early.as_deref())
+        .flatten()
+    }
+
+    /// For Activity: it did start, so "could not be launched" is not true.
+    pub(crate) fn stopped_early(&self) -> bool {
+        self.early_error().is_some()
     }
 
     /// The launch that just ended, ended by crashing, in words (see
@@ -10324,6 +10397,8 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
 
 #[cfg(test)]
 mod chosen_copy_reason_tests;
+#[cfg(all(test, unix))]
+mod early_error_tests;
 #[cfg(test)]
 mod mame_start_tests;
 #[cfg(test)]
