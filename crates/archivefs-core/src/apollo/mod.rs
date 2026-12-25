@@ -14,6 +14,8 @@
 //!   style maps onto FS-UAE options.
 //! * [`mame`] - MAME: which bundled screen chains this installation has, and
 //!   the launch-only options for each style.
+//! * [`dolphin`] - Dolphin (GameCube, Wii): per-start `-C` options, nothing
+//!   written, the player's own per-game settings win.
 //! * [`retroarch`] - RetroArch: which shader presets this installation has,
 //!   and the launch-only arguments for each style.
 //!
@@ -21,6 +23,7 @@
 //! remembered style that stops being supported (for example after an
 //! emulator update) is skipped with a warning; it never blocks Play.
 
+pub mod dolphin;
 pub mod duckstation;
 pub mod fsuae;
 pub mod mame;

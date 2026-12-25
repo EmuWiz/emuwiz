@@ -1011,7 +1011,7 @@ fn cheats_use_the_same_pair_launch_is_authorised_to_start() {
 }
 
 #[test]
-fn a_preferred_fallback_is_the_same_for_cheats_and_launch_and_is_announced() {
+fn a_gone_chosen_copy_holds_cheats_exactly_as_it_holds_launch() {
     use crate::emulator_setup::profile_resolution::DuckStationLaunchAuthority;
     let machine = machine();
     let gone = machine.dir.path().join("gone/DuckStation.AppImage");
@@ -1024,20 +1024,17 @@ fn a_preferred_fallback_is_the_same_for_cheats_and_launch_and_is_announced() {
     );
     let (launch, cheats) = launch_and_cheat_pairs(&machine);
     assert_eq!(cheats.authority, launch.authority);
-    let DuckStationLaunchAuthority::Authorised {
-        executable,
-        fallback,
-        ..
-    } = &launch.authority
-    else {
-        panic!("{:?}", launch.authority);
-    };
-    assert!(*fallback, "the bypassed preference is a fallback");
-    assert_eq!(
-        cheats.profile.as_ref().map(|p| &p.executable),
-        Some(executable)
+    assert!(
+        matches!(
+            &launch.authority,
+            DuckStationLaunchAuthority::Refused { .. }
+        ),
+        "{:?}",
+        launch.authority
     );
-    assert_ne!(executable, &gone);
+    // No start, with or without cheats, is given the other copy.
+    assert!(launch.discovery.profiles.is_empty());
+    assert!(cheats.profile.is_none());
     assert!(!cheats.authority.launch_notices().is_empty());
 }
 

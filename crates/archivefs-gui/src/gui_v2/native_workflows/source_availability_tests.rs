@@ -871,3 +871,26 @@ fn a_refused_xbox_zip_start_leaves_the_one_time_choice_and_only_xemu_makes_a_cla
         "a refused start leaves the one-time choice"
     );
 }
+
+/// Pressing Play on a PlayStation ZIP never uses up a waiting one-time choice
+/// for another emulator (here xemu): no claim, no use.
+#[test]
+fn a_playstation_zip_press_leaves_a_waiting_one_time_xemu_choice() {
+    use archivefs_core::launch::launch_choice::LaunchOnceChoice;
+    let once = LaunchOnceChoice {
+        platform_id: "Xbox".into(),
+        game_key: "made-up-game".into(),
+        option_id: "standalone/xemu/made-up-program".into(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(300));
+    workflows.app.catalogued_platform_hint = Some((path.clone(), "PSX".to_string()));
+    workflows.app.emulator_readiness.launch_choices.once = Some(once.clone());
+    let context = egui::Context::default();
+    workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+    assert_eq!(
+        workflows.app.emulator_readiness.launch_choices.once,
+        Some(once)
+    );
+}

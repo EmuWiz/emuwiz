@@ -1,5 +1,10 @@
 //! Explicit, asynchronous read-only review; no action dispatches a publisher.
 use super::*;
+use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
+use archivefs_core::managed_emulator_install::beside::{
+    BesideChoiceChange, BesideProfile, BesideRecovery, beside_program, install_beside_with,
+    recover_beside, registered_beside, undo_beside, undo_choice_change, undo_preview,
+};
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
 };
@@ -42,6 +47,294 @@ impl EmulatorDownloadPageState {
         });
     }
 
+    /// Once, when EmuWiz starts: an install beside that was interrupted is
+    /// finished or removed, and the list of copies is read. Small local file
+    /// work in EmuWiz's own folder.
+    pub(super) fn recover_beside_at_start(&mut self) {
+        self.beside_recovered = true;
+        let Ok(root) = managed_root() else {
+            return;
+        };
+        let mut said = Vec::new();
+        for (name, what) in recover_beside(&root) {
+            match what {
+                BesideRecovery::Finished => said.push(
+                    "An installation beside your emulator that was interrupted has been finished.".to_string(),
+                ),
+                BesideRecovery::RolledBack => said.push(
+                    "An installation beside your emulator that was interrupted has been removed. Nothing of yours was changed.".to_string(),
+                ),
+                BesideRecovery::UndoFinished => said.push(
+                    "An undo that was interrupted has been finished.".to_string(),
+                ),
+                BesideRecovery::NeedsAttention(why) => said.push(format!(
+                    "EmuWiz left {name} as it is: {why}."
+                )),
+            }
+        }
+        if !said.is_empty() {
+            self.beside_message = Some(said.join(" "));
+        }
+        self.refresh_beside_copies();
+    }
+
+    pub(crate) fn refresh_beside_copies(&mut self) {
+        self.beside_copies = managed_root()
+            .map(|root| registered_beside(&root))
+            .unwrap_or_default();
+    }
+
+    pub(super) fn start_install_beside(
+        &mut self,
+        id: String,
+        profile: BesideProfile,
+        context: egui::Context,
+    ) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(spec) = emulator_download_spec(&id)
+            .filter(|s| s.distribution == EmulatorDistribution::GithubAppImage)
+        else {
+            return;
+        };
+        if let Err(why) =
+            archivefs_core::managed_emulator_install::beside::beside_offer(spec.id, profile)
+        {
+            self.beside_message = Some(why);
+            return;
+        }
+        let cancellation = EmulatorDownloadCancellation::default();
+        self.cancellation = Some(cancellation.clone());
+        let progress_handle = Arc::clone(&self.progress);
+        if let Ok(mut current) = progress_handle.lock() {
+            *current = None;
+        }
+        let reporter = EmulatorDownloadProgressReporter::new(move |event| {
+            if let Ok(mut current) = progress_handle.lock() {
+                *current = Some(event);
+            }
+        });
+        let (sender, receiver) = mpsc::channel();
+        self.task = Some((id, receiver));
+        self.beside_busy = true;
+        self.beside_message = None;
+        thread::spawn(move || {
+            let result = (|| {
+                let root = managed_root()?;
+                let transport = HttpsEmulatorDownloadTransport::new();
+                let options = EmulatorDownloadOptions {
+                    cancellation: Some(cancellation),
+                    progress: Some(reporter),
+                    ..Default::default()
+                };
+                let plan = resolve_download_plan(&root, spec, &transport, &options)
+                    .map_err(|e| e.to_string())?;
+                let manifest = install_beside_with(
+                    &root,
+                    &plan,
+                    &transport,
+                    &options,
+                    Some(env!("CARGO_PKG_VERSION").to_string()),
+                    profile,
+                )
+                .map_err(|e| {
+                    format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it the next time it starts.")
+                })?;
+                Ok((
+                    manifest.installed_version.clone(),
+                    format!(
+                        "{} {} is now installed beside your own copy. Your own copy is unchanged and still the one that starts.",
+                        spec.display_name, manifest.installed_version
+                    ),
+                ))
+            })();
+            let done = match result {
+                Ok((version, sentence)) => BesideFinished {
+                    undo: false,
+                    emulator_id: spec.id.to_string(),
+                    version: Some(version),
+                    ok: true,
+                    sentence,
+                    profile_folder: None,
+                    choice_change: BesideChoiceChange::Unchanged,
+                },
+                Err(sentence) => BesideFinished {
+                    undo: false,
+                    emulator_id: spec.id.to_string(),
+                    version: None,
+                    ok: false,
+                    sentence,
+                    profile_folder: None,
+                    choice_change: BesideChoiceChange::Unchanged,
+                },
+            };
+            let _ = sender.send(TaskResult::Beside(done));
+            context.request_repaint();
+        });
+    }
+
+    pub(super) fn start_undo_beside(
+        &mut self,
+        id: String,
+        install_id: String,
+        context: egui::Context,
+    ) {
+        if self.task.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.task = Some((id.clone(), receiver));
+        self.beside_busy = true;
+        self.beside_message = None;
+        thread::spawn(move || {
+            let result = (|| {
+                let root = managed_root()?;
+                let journal = registered_beside(&root)
+                    .into_iter()
+                    .find(|j| j.emulator_id == id && j.install_id == install_id)
+                    .ok_or("That copy is not in EmuWiz's records any more.".to_string())?;
+                let program = beside_program(&root, &journal);
+                // The copy Play uses may be undone: Play then goes back to the
+                // earlier choice (below). Only unreadable choices refuse.
+                let chosen = |_: &std::path::Path| -> Option<String> {
+                    archivefs_core::emulator_install_choice::choices_unreadable().map(|_| {
+                        "not safe to remove, because your saved emulator choices cannot be read"
+                            .to_string()
+                    })
+                };
+                let running = || {
+                    !matches!(
+                        probe_executable_quiescence(&program),
+                        QuiescenceEvidence::Stopped
+                    )
+                };
+                // Said from the choice as it is BEFORE the undo; the undo
+                // itself puts the earlier choice back.
+                let after = undo_preview(&journal, &root);
+                let change = undo_choice_change(&journal, &root);
+                undo_beside(&root, &id, &install_id, &chosen, &running)
+                    .map_err(|e| format!("Nothing was removed ({e})."))?;
+                // A separate copy's own folder stays (it may hold new saves):
+                // the sentence names it, and says a later copy starts empty.
+                let kept = (journal.profile == BesideProfile::Separate)
+                    .then(|| {
+                        archivefs_core::managed_emulator_install::beside::profile_dir(
+                            &root,
+                            &id,
+                            &install_id,
+                        )
+                    })
+                    .filter(|p| p.is_dir());
+                let mut said =
+                    "The copy beside yours was removed. Your own copy was not touched.".to_string();
+                if let Some(folder) = &kept {
+                    said.push_str(&format!(
+                        " Its own settings and saves were kept in {}. A new copy of this emulator starts with a new, empty folder.",
+                        folder.display()
+                    ));
+                }
+                said.push(' ');
+                said.push_str(&after);
+                Ok((said, kept, change))
+            })();
+            let (ok, sentence, profile_folder, choice_change) = match result {
+                Ok((sentence, kept, change)) => (true, sentence, kept, change),
+                Err(sentence) => (false, sentence, None, BesideChoiceChange::Unchanged),
+            };
+            let _ = sender.send(TaskResult::Beside(BesideFinished {
+                undo: true,
+                emulator_id: id.clone(),
+                version: None,
+                ok,
+                sentence,
+                profile_folder,
+                choice_change,
+            }));
+            context.request_repaint();
+        });
+    }
+
+    /// What another page needs to draw the "another version" feature: nothing
+    /// is drawn here. Cheap; call it every frame.
+    pub(crate) fn beside_view(&self) -> BesideView {
+        let progress = self.progress.lock().ok().and_then(|p| p.clone());
+        BesideView {
+            busy: self.beside_busy,
+            message: self.beside_message.clone(),
+            received: progress.as_ref().map_or(0, |p| p.bytes_received),
+            total: progress.as_ref().and_then(|p| p.total_bytes),
+            copies: self
+                .beside_copies
+                .iter()
+                .map(|c| BesideCopy {
+                    emulator_id: c.emulator_id.clone(),
+                    install_id: c.install_id.clone(),
+                    version: c.version.clone(),
+                    profile: c.profile,
+                    undo_note: managed_root()
+                        .map(|root| undo_preview(c, &root))
+                        .unwrap_or_default(),
+                    program: managed_root()
+                        .map(|root| beside_program(&root, c))
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether a copy of this kind can be offered for this emulator right
+    /// now: `Ok`, or the reason in plain words (the same answer the
+    /// installer obeys; also "busy" while another task runs).
+    pub(crate) fn beside_offer(
+        &self,
+        emulator_id: &str,
+        profile: BesideProfile,
+    ) -> Result<(), String> {
+        archivefs_core::managed_emulator_install::beside::beside_offer(emulator_id, profile)?;
+        if self.task.is_some() {
+            return Err("EmuWiz is busy with another emulator task.".into());
+        }
+        Ok(())
+    }
+
+    /// Starts the install of the newest official release beside the player's
+    /// own copy; progress, the result sentence and the list come from
+    /// [`Self::beside_view`] as the worker advances (after [`Self::poll`]).
+    pub(crate) fn begin_install_beside(
+        &mut self,
+        emulator_id: &str,
+        profile: BesideProfile,
+        context: egui::Context,
+    ) {
+        self.start_install_beside(emulator_id.to_string(), profile, context);
+    }
+
+    /// Removes one copy installed beside (refused when it is chosen, runs or
+    /// was changed; the sentence says why).
+    pub(crate) fn begin_undo_beside(
+        &mut self,
+        emulator_id: &str,
+        install_id: &str,
+        context: egui::Context,
+    ) {
+        self.start_undo_beside(emulator_id.to_string(), install_id.to_string(), context);
+    }
+
+    /// Stops a running install beside (takes effect between downloaded
+    /// pieces; a quiet connection ends within about half a minute).
+    pub(crate) fn cancel_beside(&self) {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.cancel();
+        }
+    }
+
+    /// Set once an install beside or Undo finished (consumed once), so the
+    /// app can record it in History and read the installations again.
+    pub(crate) fn take_beside_finished(&mut self) -> Option<BesideFinished> {
+        self.beside_finished.take()
+    }
+
     pub(super) fn show_side_by_side(
         &self,
         ui: &mut egui::Ui,
@@ -50,7 +343,19 @@ impl EmulatorDownloadPageState {
         ui.separator();
         ui.heading("Side-by-side AppImage review");
         ui.label("Review a curated release and an optional local artifact. Review never downloads an AppImage, installs files, runs it, or changes the selected executable.");
-        ui.label("These catalogue lanes are review candidates; installation remains unavailable until the publication boundary is reviewed.");
+        ui.label("Install alongside adds the newest official release as a second copy in EmuWiz's own folder. Your own copy is not changed and keeps starting as it does now. Undo removes the second copy. If an installation is interrupted, EmuWiz finishes or removes it the next time it starts.");
+        if let Some(said) = &self.beside_message {
+            ui.label(said);
+        }
+        if self.beside_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Working on the copy beside yours…");
+                if ui.button("Cancel").clicked() {
+                    action = Some(EmulatorDownloadPageAction::Cancel(String::new()));
+                }
+            });
+        }
         for spec in Self::managed_specs() {
             ui.push_id(("side-by-side",spec.id),|ui| {
                 ui.group(|ui| {
@@ -60,7 +365,17 @@ impl EmulatorDownloadPageState {
                         let clicked=ui.add_enabled(self.task.is_none(),egui::Button::new("Verify local AppImage…")).clicked();
                         if let Some(path)=crate::ui::picker::Dialog::new().of(spec.id).set_title("Choose an already downloaded AppImage for read-only verification").pick_file_if(ui.ctx(),clicked) {action=Some(EmulatorDownloadPageAction::ReviewSideBySide(spec.id.into(),Some(path)));}
                     });
-                    if self.task.as_ref().is_some_and(|(id,_)|id==spec.id) {ui.label("Checking…");}
+                    match archivefs_core::managed_emulator_install::beside::beside_offer(spec.id, BesideProfile::Shared) {
+                        Ok(()) => { if ui.add_enabled(self.task.is_none(),egui::Button::new("Install alongside")).on_hover_text("Adds the newest official release beside your own copy. Your own copy is not changed.").clicked() {action=Some(EmulatorDownloadPageAction::InstallBeside(spec.id.into()));} }
+                        Err(why) => { ui.label(why); }
+                    }
+                    if self.task.as_ref().is_some_and(|(id,_)|id==spec.id) && !self.beside_busy {ui.label("Checking…");}
+                    for copy in self.beside_copies.iter().filter(|c|c.emulator_id==spec.id) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("{} {} installed beside yours.", spec.display_name, copy.version));
+                            if ui.add_enabled(self.task.is_none(),egui::Button::new("Undo")).on_hover_text("Removes this second copy. Your own copy is not touched.").clicked() {action=Some(EmulatorDownloadPageAction::UndoBeside(spec.id.into(),copy.install_id.clone()));}
+                        });
+                    }
                     if let Some(result)=self.side_by_side_reviews.get(spec.id) {
                         match result {
                             Err(error)=> {ui.label(format!("Review refused: {error}. Check the curated source or retry metadata retrieval. No artifact was downloaded."));}
@@ -78,7 +393,7 @@ fn show_review(ui: &mut egui::Ui, review: &AppImageInstallReview) {
     widgets::status_badge(
         ui,
         if review.refusals.is_empty() {
-            "Held — publication unavailable"
+            "Checked — nothing was changed"
         } else {
             "Refused"
         },
@@ -137,13 +452,6 @@ fn show_review(ui: &mut egui::Ui, review: &AppImageInstallReview) {
     for reason in &review.refusals {
         ui.label(format!("Refused: {reason}"));
     }
-    for reason in &review.pending {
-        ui.label(format!("Held: {reason}"));
-    }
-    ui.add_enabled(
-        false,
-        egui::Button::new("Side-by-side installation unavailable"),
-    );
 }
 
 #[cfg(test)]

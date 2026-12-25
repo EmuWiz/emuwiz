@@ -64,7 +64,9 @@ pub(super) fn show(
         }
         show_errors(ui, view);
         ui.separator();
-        show_summary(ui, view);
+        if let Some(asked) = show_summary(ui, view) {
+            action = action.take().or(Some(asked));
+        }
         ui.separator();
         for (status, installed) in family_status_panel::statuses(view) {
             let asked = show_family(ui, view, &status, installed);
@@ -276,7 +278,11 @@ fn show_no_intro_question(
 /// the page already holds; every family has its own row and button below.
 pub(super) struct Summary {
     pub working: Vec<&'static str>,
+    /// Things that need a press or a decision now.
     pub needs_you: Vec<String>,
+    /// Kinds with no catalogue yet that only the person can supply.
+    pub to_set_up: Vec<&'static str>,
+    /// Kinds EmuWiz fetches itself.
     pub by_itself: Vec<&'static str>,
 }
 
@@ -285,6 +291,7 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
     let mut summary = Summary {
         working: Vec::new(),
         needs_you: Vec::new(),
+        to_set_up: Vec::new(),
         by_itself: Vec::new(),
     };
     for (status, installed) in family_status_panel::statuses(view) {
@@ -294,7 +301,7 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
         }
         if ready {
             summary.needs_you.push(format!(
-                "{}: a downloaded pack is ready to use",
+                "{}: a downloaded pack is ready to use (press Use it below)",
                 status.name
             ));
         } else if installed == 0 {
@@ -302,9 +309,9 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
                 UpdateWay::Automatic | UpdateWay::AutomaticNotSetUp => {
                     summary.by_itself.push(status.name)
                 }
-                UpdateWay::ImportPack | UpdateWay::SuppliedByYou => summary
-                    .needs_you
-                    .push(format!("{}: add its file or pack", status.name)),
+                UpdateWay::ImportPack | UpdateWay::SuppliedByYou => {
+                    summary.to_set_up.push(status.name)
+                }
             }
         }
     }
@@ -316,7 +323,8 @@ pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
     summary
 }
 
-fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+    let mut action = None;
     let summary = summary(view);
     let line = |ui: &mut egui::Ui, mark: &str, tone, text: String| {
         ui.horizontal_wrapped(|ui| {
@@ -324,13 +332,10 @@ fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
             ui.add(egui::Label::new(text).wrap());
         });
     };
+    // A "Working" mark beside "nothing is in use" would read as a
+    // contradiction: with nothing in use the line is plain words.
     if summary.working.is_empty() {
-        line(
-            ui,
-            "Working",
-            widgets::StatusTone::Pending,
-            "No catalogue is in use yet.".to_string(),
-        );
+        ui.label("No catalogue is in use yet.");
     } else {
         line(
             ui,
@@ -347,14 +352,39 @@ fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
             summary.needs_you.join(" · "),
         );
     }
-    if !summary.by_itself.is_empty() {
+    if !summary.to_set_up.is_empty() {
         line(
             ui,
-            "EmuWiz can do it",
-            widgets::StatusTone::Info,
-            format!("{}: press its button below", summary.by_itself.join(", ")),
+            "To set up",
+            widgets::StatusTone::Pending,
+            format!(
+                "{} (add a downloaded pack or file for each you want)",
+                summary.to_set_up.join(", ")
+            ),
         );
     }
+    if !summary.by_itself.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            widgets::status_badge(ui, "EmuWiz can do it", widgets::StatusTone::Info);
+            let when = if update_all::weekly_by_itself(view) {
+                "EmuWiz fetches these by itself every week"
+            } else {
+                "EmuWiz can fetch these"
+            };
+            ui.label(format!("{}: {when}.", summary.by_itself.join(", ")));
+            if widgets::action_button(
+                ui,
+                "Fetch now",
+                widgets::ActionStyle::Secondary,
+                !view.background_busy && view.managed_load_error.is_none(),
+            )
+            .clicked()
+            {
+                action = Some(DatSourcesPageAction::UpdateAllManagedDats);
+            }
+        });
+    }
+    action
 }
 
 fn show_errors(ui: &mut egui::Ui, view: &DatSourcesPageView) {

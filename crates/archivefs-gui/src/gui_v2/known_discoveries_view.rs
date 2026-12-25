@@ -75,6 +75,10 @@ pub(super) struct KnownView {
     explore: Explore,
     pub(super) code: apply_code::CodeApply,
     gallery: gallery::Gallery,
+    /// The width the Museum page had before it drew anything, so a widget that
+    /// runs past the edge cannot make later cards and tiles wider than the
+    /// window. 0 until the page has measured it.
+    pub(super) measured_width: f32,
 }
 
 impl Default for KnownView {
@@ -100,6 +104,7 @@ impl Default for KnownView {
             explore: Explore::default(),
             code: Default::default(),
             gallery: gallery::Gallery::default(),
+            measured_width: 0.0,
         }
     }
 }
@@ -151,7 +156,17 @@ struct Refresh {
     note: String,
     failed: bool,
     undo_ready: bool,
+    /// Where EmuWiz looked, for Technical details; never in the main line.
+    place: String,
 }
+
+/// Marks the refresh result "there is no list to read yet", which is not a
+/// failure: the rest of the text is where EmuWiz looked.
+const NO_LIST_YET_MARK: &str = "\u{1}no-list-yet:";
+
+/// The calm line for a refresh with no list to read.
+const NO_LIST_YET: &str = "There is no new list to read yet, so nothing was changed. \
+     When one is available, press Refresh discoveries again.";
 
 fn count_line(total: usize, counts: [usize; 4]) -> String {
     let groups: Vec<String> = MuseumKind::ALL
@@ -176,7 +191,7 @@ impl KnownView {
                 }
                 let source = refresh_source().ok_or("no home folder")?;
                 if std::fs::symlink_metadata(&source).is_err() {
-                    return Err(format!("no new list found at {}", source.display()));
+                    return Err(format!("{NO_LIST_YET_MARK}{}", source.display()));
                 }
                 refresh_known_discoveries(&source, &dest)
                     .map(Some)
@@ -187,6 +202,7 @@ impl KnownView {
         });
         self.refresh.running = Some(receiver);
         self.refresh.note.clear();
+        self.refresh.place.clear();
     }
 
     fn poll_refresh(&mut self, ctx: &egui::Context) {
@@ -225,8 +241,15 @@ impl KnownView {
                 self.load = start_load(ctx, None);
             }
             Ok(Err(message)) => {
-                self.refresh.failed = true;
-                self.refresh.note = format!("Nothing was changed: {message}");
+                if let Some(place) = message.strip_prefix(NO_LIST_YET_MARK) {
+                    self.refresh.failed = false;
+                    self.refresh.note = NO_LIST_YET.to_string();
+                    self.refresh.place = place.to_string();
+                } else {
+                    self.refresh.failed = true;
+                    self.refresh.note = format!("Nothing was changed: {message}");
+                    self.refresh.place.clear();
+                }
                 self.refresh.running = None;
             }
             Err(TryRecvError::Empty) => {
@@ -283,6 +306,12 @@ impl KnownView {
                     .size(kit::SMALL)
                     .color(colour),
             );
+            if !self.refresh.place.is_empty() {
+                let place = self.refresh.place.clone();
+                crate::ui::components::technical_details(ui, "museum_refresh_place", |ui| {
+                    ui.label(format!("EmuWiz looked for the list at {place}"));
+                });
+            }
         }
     }
 
@@ -902,6 +931,34 @@ fn explore_section(
         );
     }
     let mine = env.explore.entry() == Some(entry.id.as_str());
+    // Said before the start, not only after: a controller cannot be passed
+    // into the protected session by an older Flatpak.
+    match super::museum_explore::plan_before_start(entry) {
+        Some(line) => quiet(ui, line),
+        None if entry.launch.is_some() => ui
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(300)),
+        None => {}
+    }
+    if let Some(note) = super::museum_explore::controller_note_before_start(entry) {
+        quiet(ui, note.to_string());
+    }
+    // Only when the tested build is not here but another build of the core is:
+    // one explicit, once-only way, never automatic.
+    let other = super::museum_explore::other_build_offer(entry);
+    if let Some(other) = &other {
+        quiet(ui, other.line.clone());
+        if other.from_the_beginning {
+            quiet(
+                ui,
+                "This exhibit's saved starting point only loads in the tested build, so with \
+                 this one the game starts from the beginning and the steps say how."
+                    .to_string(),
+            );
+        }
+    }
+    const OTHER_BUTTON: &str =
+        "Explore once with the core installed here (not the build this was tested with)";
     let thing = checked_thing(entry);
     let button = if checked_first {
         quiet(
@@ -934,6 +991,13 @@ fn explore_section(
             {
                 *env.want = Some((entry.clone(), Some(copy.path.clone())));
             }
+            if other.is_some()
+                && kit::secondary_button(ui, OTHER_BUTTON).clicked()
+                && !env.explore.busy()
+            {
+                super::museum_explore::allow_other_build_once(&entry.id);
+                *env.want = Some((entry.clone(), Some(copy.path.clone())));
+            }
             quiet(ui, format!("In {folder}"));
         }
     } else {
@@ -942,6 +1006,13 @@ fn explore_section(
             quiet(ui, format!("In your library: {}", copy.title));
         }
         if kit::primary_button(ui, &button).clicked() && !env.explore.busy() {
+            *env.want = Some((entry.clone(), only.map(|copy| copy.path.clone())));
+        }
+        if other.is_some()
+            && kit::secondary_button(ui, OTHER_BUTTON).clicked()
+            && !env.explore.busy()
+        {
+            super::museum_explore::allow_other_build_once(&entry.id);
             *env.want = Some((entry.clone(), only.map(|copy| copy.path.clone())));
         }
     }
@@ -1085,6 +1156,8 @@ fn row(
             }
             let standing = Standing::of(entry);
             wrap_chip(ui, standing.label(), standing.tone());
+            let here = crate::gui_v2::museum_starts::of(entry);
+            wrap_chip(ui, &here.label(), here.tone());
             if entry.has_kind(MuseumKind::Mystery) {
                 wrap_chip(ui, "Unsolved mystery", Chip::Attention);
             }
@@ -1144,6 +1217,17 @@ fn row(
                 .size(kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
         );
+        if let Some(why) = crate::gui_v2::museum_starts::of(entry).reason() {
+            // A "no" is never a dead end: the reason, then what can be done.
+            ui.label(
+                egui::RichText::new(format!(
+                    "It did not start on this computer: {why} You can press Explore again \
+                     once that is put right, or follow the steps below by hand."
+                ))
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
         how_tested(ui, entry);
         if !entry.text.is_empty() {
             long_text(
@@ -1380,9 +1464,8 @@ impl Thumbs {
         };
         let mut open = true;
         let limit = ctx.screen_rect().size() * 0.85;
-        egui::Window::new("Screenshot")
+        crate::ui::components::centered_window("Screenshot")
             .open(&mut open)
-            .collapsible(false)
             .show(ctx, |ui| {
                 let size = texture.size_vec2();
                 let scale = (limit.x / size.x).min(limit.y / size.y).min(2.0);
@@ -1429,6 +1512,31 @@ pub(super) fn where_it_goes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_list_to_refresh_from_is_calm_and_keeps_the_path_for_technical_details() {
+        let mut view = KnownView::default();
+        let (sender, receiver) = channel();
+        view.refresh.running = Some(receiver);
+        sender
+            .send(Err(format!(
+                "{NO_LIST_YET_MARK}/home/user/rosetta/list.json"
+            )))
+            .unwrap();
+        view.poll_refresh(&egui::Context::default());
+        assert!(!view.refresh.failed, "an absent list is not a failure");
+        assert_eq!(view.refresh.note, NO_LIST_YET);
+        assert!(!view.refresh.note.contains('/'), "no path in the main line");
+        assert_eq!(view.refresh.place, "/home/user/rosetta/list.json");
+        // A real failure is still named.
+        let (sender, receiver) = channel();
+        view.refresh.running = Some(receiver);
+        sender.send(Err("the list is damaged".into())).unwrap();
+        view.poll_refresh(&egui::Context::default());
+        assert!(view.refresh.failed);
+        assert!(view.refresh.note.contains("damaged"));
+        assert!(view.refresh.place.is_empty());
+    }
+
     use super::*;
     use archivefs_core::patch_manager::parse_known_discoveries;
 

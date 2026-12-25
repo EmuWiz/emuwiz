@@ -300,32 +300,47 @@ impl InLibrary {
             wanted.split_whitespace().all(|word| text.contains(word))
         });
         for game in matching.by_ref().take(MAX_GAMES) {
-            ui.horizontal_wrapped(|ui| {
+            // The button stays put; the name and the facts sit beside it in
+            // their own column, so a long name wraps there and can never push
+            // the page wider than the window.
+            ui.horizontal_top(|ui| {
                 if kit::secondary_button(ui, "Show").clicked() {
                     open = Some(game.id);
                 }
-                ui.label(egui::RichText::new(&game.title).size(kit::BODY).strong());
-                ui.label(
-                    egui::RichText::new(archivefs_core::platform::display_name_for(&game.platform))
-                        .size(kit::SMALL),
-                );
-                if game.verified > 0 {
-                    kit::status_chip(ui, &format!("{} verified", game.verified), Chip::Good);
-                }
-                let near = game.possible - game.other;
-                if near > 0 {
-                    kit::status_chip(ui, &format!("{near} possible"), Chip::Attention);
-                }
-                if game.other > 0 {
-                    kit::status_chip(
-                        ui,
-                        &format!("{} for another version", game.other),
-                        Chip::Neutral,
-                    );
-                }
-                if game.copies > 1 {
-                    kit::status_chip(ui, &format!("{} copies", game.copies), Chip::Neutral);
-                }
+                ui.vertical(|ui| {
+                    let room = ui.available_width().max(60.0);
+                    ui.set_max_width(room);
+                    wrapped_text(ui, &game.title, kit::BODY, true);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(archivefs_core::platform::display_name_for(
+                                &game.platform,
+                            ))
+                            .size(kit::SMALL),
+                        );
+                        if game.verified > 0 {
+                            kit::status_chip(
+                                ui,
+                                &format!("{} verified", game.verified),
+                                Chip::Good,
+                            );
+                        }
+                        let near = game.possible - game.other;
+                        if near > 0 {
+                            kit::status_chip(ui, &format!("{near} possible"), Chip::Attention);
+                        }
+                        if game.other > 0 {
+                            kit::status_chip(
+                                ui,
+                                &format!("{} for another version", game.other),
+                                Chip::Neutral,
+                            );
+                        }
+                        if game.copies > 1 {
+                            kit::status_chip(ui, &format!("{} copies", game.copies), Chip::Neutral);
+                        }
+                    });
+                });
             });
         }
         let more = matching.count();
@@ -335,6 +350,38 @@ impl InLibrary {
         ui.add_space(kit::GAP);
         open
     }
+}
+
+/// A name on as many rows as it needs inside the room there is; a name with no
+/// spaces at all (a long file name) is broken at the edge instead of running
+/// past it.
+fn wrapped_text(ui: &mut egui::Ui, text: &str, size: f32, strong: bool) {
+    let width = ui.available_width().max(1.0);
+    let font = egui::FontId::proportional(size);
+    let longest = text
+        .split_whitespace()
+        .map(|word| crate::gui_v2::title_fit::text_width(ui, word, &font))
+        .fold(0.0_f32, f32::max);
+    let mut format = egui::TextFormat {
+        font_id: font,
+        color: ui.visuals().text_color(),
+        ..Default::default()
+    };
+    if strong {
+        format.color = ui.visuals().strong_text_color();
+    }
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), format);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: 3,
+        break_anywhere: longest > width,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter()
+        .galley(rect.min, galley, ui.visuals().text_color());
+    response.on_hover_text(text);
 }
 
 impl App {

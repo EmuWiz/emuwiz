@@ -205,7 +205,10 @@ pub(crate) fn adapter_name(adapter_id: &str) -> &'static str {
 }
 
 fn finding_for<'a>(findings: &'a [Finding], adapter_id: &str, name: &str) -> Option<&'a Finding> {
-    findings.iter().find(|finding| {
+    // Doctor states one finding per discovered profile (a native one, a
+    // Flatpak one, an AppImage one...). The emulator is as ready as its best
+    // profile: a ready profile is never hidden behind another one's warning.
+    let mut matching = findings.iter().filter(|finding| {
         matches!(
             finding.category,
             DoctorCategory::Emulators | DoctorCategory::EmulatorProfiles
@@ -214,7 +217,16 @@ fn finding_for<'a>(findings: &'a [Finding], adapter_id: &str, name: &str) -> Opt
                 || finding.explanation.contains(needle)
                 || finding.evidence.iter().any(|line| line.contains(needle))
         })
-    })
+    });
+    let first = matching.next()?;
+    if finding_is_ready(first) {
+        return Some(first);
+    }
+    Some(
+        matching
+            .find(|finding| finding_is_ready(finding))
+            .unwrap_or(first),
+    )
 }
 
 /// Read the readiness verdict produced by Doctor's existing adapter-specific
@@ -735,6 +747,22 @@ pub(crate) fn show(
         );
         return action;
     }
+    // One card per emulator: systems whose card would say exactly the same
+    // (same emulator, state and reason) share it, with the systems in one line.
+    let mut groups: Vec<(EmulatorSetupCandidate, Vec<&'static str>)> = Vec::new();
+    for candidate in candidates {
+        match groups.iter_mut().find(|(first, _)| {
+            first.adapter_id == candidate.adapter_id
+                && first.state == candidate.state
+                && first.reason == candidate.reason
+        }) {
+            Some((_, systems)) => systems.push(candidate.platform_id),
+            None => {
+                let platform = candidate.platform_id;
+                groups.push((candidate, vec![platform]));
+            }
+        }
+    }
     let grid = if simple {
         CandidateGridLayout {
             columns: 1,
@@ -742,13 +770,13 @@ pub(crate) fn show(
             row_width: ui.available_width().min(900.0),
         }
     } else {
-        candidate_grid_layout(ui.available_width(), candidates.len())
+        candidate_grid_layout(ui.available_width(), groups.len())
     };
     // The opened emulator is brought into view once, at its first card: an
     // emulator with a card per system (Amiberry: Amiga, CD32, CDTV) must not
     // end with the view on the last of them.
     let focus_scrolled = std::cell::Cell::new(false);
-    for row in candidates.chunks(grid.columns) {
+    for row in groups.chunks(grid.columns) {
         // `ui.horizontal` centres its children on the cross (vertical) axis
         // by default - with cards of differing heights (a "Ready" card's
         // extra "Technical details" line, a longer reason, ...) that made
@@ -762,7 +790,7 @@ pub(crate) fn show(
         // grows the row and collapsing it shrinks the row again).
         let row_key = egui::Id::new((
             "emulator-card-row",
-            row.first().map(|c| (c.adapter_id, c.platform_id)),
+            row.first().map(|(c, _)| (c.adapter_id, c.platform_id)),
         ));
         let row_height: f32 = (0..row.len())
             .map(|i| {
@@ -779,7 +807,7 @@ pub(crate) fn show(
             // column past the right edge.
             let card_spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (index, candidate) in row.iter().enumerate() {
+            for (index, (candidate, systems)) in row.iter().enumerate() {
                 ui.allocate_ui_with_layout(
                     egui::vec2(grid.card_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
@@ -813,9 +841,20 @@ pub(crate) fn show(
                                 else { widgets::status_badge(ui, label, candidate.state.tone()); }
                             });
                             ui.label(
-                                egui::RichText::new(archivefs_core::platform::display_name_for(
-                                    candidate.platform_id,
-                                ))
+                                egui::RichText::new(
+                                    {
+                                        let names: Vec<_> = systems
+                                            .iter()
+                                            .map(|id| archivefs_core::platform::display_name_for(id))
+                                            .collect();
+                                        match names.len().checked_sub(4) {
+                                            Some(more) if more > 0 => {
+                                                format!("{} +{more} more", names[..4].join(", "))
+                                            }
+                                            _ => names.join(", "),
+                                        }
+                                    },
+                                )
                                 .color(theme::muted(ui)),
                             );
                             if simple { ui.label("Open Change setup to see what is configured and what to do next. Your games are unchanged."); }
@@ -1104,6 +1143,35 @@ mod tests {
             state_and_reason(other),
             (CandidateState::Warnings, other.to_string())
         );
+    }
+
+    /// One finding per profile: a ready Flatpak profile must not be hidden
+    /// behind the warning of an empty native profile listed before it.
+    #[test]
+    fn an_emulator_with_one_ready_profile_is_ready_whatever_the_others_say() {
+        let mut empty = finding(
+            "PPSSPP",
+            DoctorSeverity::Warning,
+            "PPSSPP is not ready to launch",
+        );
+        empty.explanation = "PPSSPP cannot launch a game yet: no PPSSPP program was found.".into();
+        let mut ready = finding("PPSSPP", DoctorSeverity::Info, "PPSSPP is ready to launch");
+        ready
+            .measurements
+            .insert("ready".into(), Measurement::Flag(true));
+        let state_of = |findings: &[Finding]| {
+            build_candidates(Some(findings), RetroArchSetupStatus::NotChecked, None, "")
+                .into_iter()
+                .find(|c| c.adapter_id == "ppsspp")
+                .map(|c| c.state)
+                .expect("the PPSSPP card")
+        };
+        assert_eq!(
+            state_of(&[empty.clone(), ready.clone()]),
+            CandidateState::Ready
+        );
+        assert_eq!(state_of(&[ready, empty.clone()]), CandidateState::Ready);
+        assert_eq!(state_of(&[empty]), CandidateState::Warnings);
     }
 
     #[test]

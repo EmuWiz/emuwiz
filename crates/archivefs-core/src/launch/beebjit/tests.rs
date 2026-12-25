@@ -583,3 +583,39 @@ fn a_same_size_same_time_edit_keeps_a_remembered_choice_but_not_a_checked_launch
     assert!(read_disc(file.path()).is_err());
     assert!(launch_disc(file.path(), &checked).is_err());
 }
+
+/// Two copies and no choice are refused (never the first by name); the chosen
+/// one alone is used; a chosen copy that has gone uses no other.
+#[test]
+fn the_chosen_copy_is_the_only_one_used_and_two_unchosen_are_refused() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+    let _guard = test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second, opt) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("opt"),
+    );
+    program(&first);
+    program(&second);
+    roms(&opt);
+    let search = vec![first.clone(), second.clone()];
+    let find = || discover_choosing(search.clone(), std::slice::from_ref(&opt));
+
+    set_in_memory_for_test("beebjit", None);
+    assert!(matches!(find(), Err(InstallationError::Several { .. })));
+
+    set_in_memory_for_test(
+        "beebjit",
+        Some(Choice::Path {
+            path: second.join(EXECUTABLE),
+        }),
+    );
+    assert_eq!(find().unwrap().executable, second.join(EXECUTABLE));
+
+    std::fs::remove_file(second.join(EXECUTABLE)).unwrap();
+    assert_eq!(find(), Err(InstallationError::NotInstalled));
+    set_in_memory_for_test("beebjit", None);
+    // One single copy, none chosen: exactly as before.
+    assert_eq!(find().unwrap().executable, first.join(EXECUTABLE));
+}

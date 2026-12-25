@@ -262,26 +262,39 @@ impl App {
                         }
                     });
                     if let Some(space) = &space {
-                        ui.horizontal_wrapped(|ui| {
-                            if space.is_short() {
-                                ui.strong(format!(
+                        let colour = ui.visuals().text_color();
+                        // The folder's long path wraps inside the banner (it
+                        // once ran past the window's edge and cut the buttons).
+                        if space.is_short() {
+                            crate::ui::page_kit::wrapping_text(
+                                ui,
+                                &format!(
                                     "Not enough free space for the safety copy: it needs about {}, and {} is free on the drive holding {}. Free some space there, then check again.",
                                     plain_bytes(space.needed),
                                     plain_bytes(space.free),
                                     space.folder.display()
-                                ));
-                                if ui.button("Check again").clicked() {
-                                    choice = Some(Choice::Remeasure);
-                                }
-                            } else {
-                                ui.label(format!(
+                                ),
+                                theme::BODY_SIZE,
+                                colour,
+                                true,
+                            );
+                            if ui.button("Check again").clicked() {
+                                choice = Some(Choice::Remeasure);
+                            }
+                        } else {
+                            crate::ui::page_kit::wrapping_text(
+                                ui,
+                                &format!(
                                     "The safety copy needs about {} free next to your library, in {} ({} is free there).",
                                     plain_bytes(space.needed),
                                     space.folder.display(),
                                     plain_bytes(space.free)
-                                ));
-                            }
-                        });
+                                ),
+                                theme::BODY_SIZE,
+                                colour,
+                                false,
+                            );
+                        }
                     }
                     ui.collapsing("Details", |ui| {
                         ui.label(egui::RichText::new(REASON).size(theme::BODY_SIZE));

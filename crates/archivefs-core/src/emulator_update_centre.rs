@@ -121,11 +121,6 @@ fn cannot_prepare(emulator: InventoryEmulator) -> Option<String> {
         || "from the emulator's own website".to_string(),
         |page| format!("from its official page, {page}"),
     );
-    if emulator == InventoryEmulator::Mgba {
-        return Some(format!(
-            "mGBA publishes no checksum EmuWiz could check a download against, so EmuWiz will not replace it. Get a newer version {where_to}."
-        ));
-    }
     let can_fetch =
         emulator_download_spec(&emulator.label().to_ascii_lowercase()).is_some_and(|spec| {
             spec.distribution == crate::emulator_download::EmulatorDistribution::GithubAppImage
@@ -241,9 +236,7 @@ pub fn file_blocker_in(
         // SAFETY: c is a valid NUL-terminated path.
         unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
     });
-    let private = std::fs::metadata(parent)
-        .map(|m| crate::emulator_update::directory_is_private(&m))
-        .unwrap_or(false);
+    let private = crate::emulator_update::directory_is_private(parent);
     if writable && !private {
         return Some(format!(
             "The folder {} can be written to by other people, so EmuWiz will not replace a program in it.",
@@ -674,6 +667,18 @@ mod tests {
         assert_eq!(InstallMethod::of(&user), InstallMethod::FlatpakUser);
         assert_eq!(InstallMethod::of(&system), InstallMethod::FlatpakSystem);
         assert!(auto_unavailable_reason(&user).unwrap().contains("Flatpak"));
+    }
+
+    /// mGBA is not refused by name: the download path itself refuses a release
+    /// that publishes no digest, so a release with one can be updated.
+    #[test]
+    fn mgba_is_not_refused_by_name() {
+        let mgba = install(
+            InventoryEmulator::Mgba,
+            "/home/u/Applications/mGBA/mGBA.AppImage",
+            InstallationType::AppImage,
+        );
+        assert!(auto_unavailable_reason(&mgba).is_none());
     }
 
     #[test]

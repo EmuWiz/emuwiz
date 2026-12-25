@@ -1138,7 +1138,7 @@ impl App {
                                         greeting_count,
                                         None,
                                     ))
-                                    .color(blue::DIM_TEXT),
+                                    .color(blue::BODY_TEXT),
                                 )
                                 .wrap(),
                             );
@@ -1150,7 +1150,7 @@ impl App {
                             RichText::new(
                                 "I explain things and point you to the right page. I only advise.",
                             )
-                            .color(blue::DIM_TEXT),
+                            .color(blue::SECONDARY_TEXT),
                         );
                         ui.add_space(4.0);
                         for (index, answer) in list.iter().enumerate() {

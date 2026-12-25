@@ -45,6 +45,15 @@ pub(crate) enum ReadinessPresentationState {
     Stale,
 }
 
+/// Which of two named programs the player keeps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProgramSide {
+    /// The path they set by hand.
+    Set,
+    /// The installation they chose in Emulator Setup.
+    Chosen,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReadinessAction {
     Play,
@@ -93,6 +102,12 @@ pub(crate) enum ReadinessAction {
     /// under) can't be started yet: choose its one other installed copy
     /// instead, through Emulator Setup's own choice, then check again.
     UseOtherCopy(&'static str),
+    /// Two different programs are named for one emulator (set by hand, and
+    /// chosen in Emulator Setup): keep this one, in both places, only now.
+    UseProgram {
+        emulator: &'static str,
+        side: ProgramSide,
+    },
     /// A held game ([`HeldChoice`]): start the other startable route for
     /// this one launch ([`play_once_choice`]). Nothing is saved: no
     /// default, no installation choice, no remembered profile; the next
@@ -479,6 +494,33 @@ pub(crate) fn held_choice_gated(
             )
         });
     let Some(stopped) = stopped else {
+        // Two different programs named for one emulator: both ways, said and
+        // offered; nothing starts, and nothing is chosen for the player.
+        if let Some(warning) = plan
+            .candidates
+            .iter()
+            .flat_map(|candidate| &candidate.warnings)
+            .find(|warning| warning.kind == LaunchWarningKind::ProgramNamedTwice)
+        {
+            return Some(HeldChoice {
+                line: warning.detail.clone(),
+                name: Some("MAME".to_owned()),
+                adapter: Some("mame"),
+                fixes: [ProgramSide::Set, ProgramSide::Chosen]
+                    .into_iter()
+                    .map(|side| {
+                        let action = ReadinessAction::UseProgram {
+                            emulator: "mame",
+                            side,
+                        };
+                        (action, action_label(action).to_owned())
+                    })
+                    .collect(),
+                unfixable: None,
+                play_once: None,
+                saved_default: true,
+            });
+        }
         // An xemu that was asked or refused by the one xemu decision (a gone
         // game or system choice, say): its own reason, Fix, and the one other
         // xemu it names for Play once; never "can't be read". A saved-choices
@@ -2324,6 +2366,14 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::PrepareCopy => "Prepare a copy",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
+        ReadinessAction::UseProgram {
+            side: ProgramSide::Set,
+            ..
+        } => "Use the one I set",
+        ReadinessAction::UseProgram {
+            side: ProgramSide::Chosen,
+            ..
+        } => "Use the one I chose",
         ReadinessAction::PlayOnceInstead => "Play once",
         ReadinessAction::InstallRatarmount => "Install Ratarmount",
     }
@@ -5589,43 +5639,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_preferred_fallback_is_visible_in_launch_readiness_and_play_stays_available() {
-        use crate::emulator_setup::profile_resolution::DuckStationLaunchAuthority as A;
+    fn a_gone_chosen_copy_is_said_in_launch_readiness_and_nothing_else_is_used() {
+        use crate::emulator_setup::profile_resolution::{
+            CHOSEN_GONE, DuckStationLaunchAuthority as A,
+        };
         let summary = project(
-            &duckstation_input(A::Authorised {
-                executable: PathBuf::from("/apps/DuckStation.AppImage"),
-                profile_root: PathBuf::from("/apps"),
-                layout: archivefs_core::emulator_profile_resolver::ProfileLayout::Portable,
-                mode: "PREFERRED",
-                fallback: true,
-                why: vec!["It is the only installation with a usable configuration.".into()],
-                notes: Vec::new(),
+            &duckstation_input(A::Refused {
+                reason: CHOSEN_GONE.into(),
             }),
             ReadinessFreshness::Current,
         );
         let text = summary.warnings.join("\n");
+        assert!(text.contains("you chose can't be found"), "{text}");
         assert!(
-            text.contains("preferred DuckStation is unavailable"),
+            text.contains("will not use any other installation"),
             "{text}"
         );
-        assert!(text.contains("/apps/DuckStation.AppImage"), "{text}");
-        assert!(
-            text.contains("only installation with a usable configuration"),
-            "{text}"
-        );
+        assert!(!text.contains("fallback"), "{text}");
     }
 
     #[test]
-    fn a_preferred_fallback_survives_the_two_warning_display_limit() {
-        use crate::emulator_setup::profile_resolution::DuckStationLaunchAuthority as A;
-        let mut input = duckstation_input(A::Authorised {
-            executable: PathBuf::from("/apps/DuckStation.AppImage"),
-            profile_root: PathBuf::from("/apps"),
-            layout: archivefs_core::emulator_profile_resolver::ProfileLayout::Portable,
-            mode: "PREFERRED",
-            fallback: true,
-            why: vec!["It is the only installation with a usable configuration.".into()],
-            notes: Vec::new(),
+    fn the_gone_chosen_copy_survives_the_two_warning_display_limit() {
+        use crate::emulator_setup::profile_resolution::{
+            CHOSEN_GONE, DuckStationLaunchAuthority as A,
+        };
+        let mut input = duckstation_input(A::Refused {
+            reason: CHOSEN_GONE.into(),
         });
         if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
             let candidate = plan.candidates.first_mut().expect("candidate");
@@ -5647,10 +5686,7 @@ pub(crate) mod tests {
         let summary = project(&input, ReadinessFreshness::Current);
         // Exactly what the summary draws: its first two warnings.
         let shown: Vec<&String> = summary.warnings.iter().take(2).collect();
-        assert!(
-            shown[0].contains("preferred DuckStation is unavailable"),
-            "{shown:?}"
-        );
+        assert!(shown[0].contains("you chose can't be found"), "{shown:?}");
         let all = summary.warnings.join("\n");
         for general in ["First general", "Second general", "Third general"] {
             assert!(all.contains(general), "general warning kept: {all}");
@@ -5683,7 +5719,6 @@ pub(crate) mod tests {
                 profile_root: PathBuf::from("/apps"),
                 layout: archivefs_core::emulator_profile_resolver::ProfileLayout::Portable,
                 mode: "AUTO",
-                fallback: false,
                 why: Vec::new(),
                 notes: Vec::new(),
             }),
@@ -6013,5 +6048,40 @@ mod drive_away_tests {
         name_the_drive(&mut summary, Path::new("/x/a.iso"), false);
         assert_eq!(summary.explanation, before);
         assert!(summary.findings.is_empty());
+    }
+}
+
+/// The held-choice card answers `ProgramNamedTwice` with MAME's two buttons
+/// and changes MAME's program. That is right only while MAME is the one
+/// emulator that raises the warning: another emulator that starts to raise it
+/// must carry its own name here first, so this fails until it does.
+#[cfg(test)]
+mod program_named_twice_is_mames {
+    #[test]
+    fn only_the_mame_arcade_refinement_raises_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut raisers = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains(concat!("LaunchWarningKind::ProgramNamed", "Twice,"))
+                {
+                    raisers.push(path.strip_prefix(&root).unwrap().to_path_buf());
+                }
+            }
+        }
+        assert_eq!(
+            raisers,
+            [std::path::PathBuf::from(
+                "emulator_setup/readiness_input.rs"
+            )],
+            "a new raiser of ProgramNamedTwice must carry its emulator to the card"
+        );
     }
 }

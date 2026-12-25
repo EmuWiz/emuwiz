@@ -88,6 +88,129 @@ pub(super) struct EnvironmentSnapshot {
     pub starter_config_path: Option<PathBuf>,
     /// The configured mount root, when it is missing and can be created.
     pub creatable_mount_root: Option<PathBuf>,
+    /// What Play really does for each emulator (lowercase id), asked of Play's
+    /// own resolver on this worker. One state per emulator, whatever the
+    /// Doctor findings say; an emulator absent here has not been wired yet.
+    pub play_states: BTreeMap<String, PlayState>,
+}
+
+/// What Play does for one emulator, in the words a player sees. The
+/// Emulators and Setup pages read it (their change follows this one).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlayState {
+    pub kind: PlayStateKind,
+    /// The plain sentence for a card that is not ready; when ready, a note that
+    /// Play picked the copy itself, else empty.
+    pub sentence: String,
+    /// Which installed copy Play starts, in plain words (ready only).
+    pub starts: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlayStateKind {
+    Ready,
+    ChooseOne,
+    NeedsAttention,
+    NotInstalled,
+}
+
+impl PlayState {
+    pub(super) fn from_play_copy<P>(
+        emulator: &str,
+        copy: &crate::emulator_setup::play_copy::PlayCopy<P>,
+    ) -> Self {
+        use crate::emulator_setup::play_copy::PlayCopy;
+        let kind = match copy {
+            PlayCopy::Exact(..) => PlayStateKind::Ready,
+            PlayCopy::ChooseOne { .. } => PlayStateKind::ChooseOne,
+            PlayCopy::NotFound => PlayStateKind::NotInstalled,
+            PlayCopy::ChosenUnusable { .. } | PlayCopy::ChoicesUnreadable { .. } => {
+                PlayStateKind::NeedsAttention
+            }
+        };
+        Self {
+            kind,
+            // Not ready: why. Ready: a note when Play picked the copy itself
+            // (the one last played with), empty otherwise.
+            sentence: copy.sentence(emulator).unwrap_or_else(|| {
+                copy.same_copy()
+                    .and_then(|same| {
+                        use archivefs_core::emulator_install_choice::Found;
+                        use archivefs_core::launch::installation::LaunchInstallation;
+                        let started = match &same.launch {
+                            LaunchInstallation::Flatpak { app_id } => Found::Flatpak(app_id),
+                            _ => Found::Program(&same.program),
+                        };
+                        archivefs_core::emulator_install_choice::auto_pick_reason(
+                            &emulator.to_ascii_lowercase(),
+                            started,
+                        )
+                    })
+                    .unwrap_or_default()
+            }),
+            starts: copy
+                .same_copy()
+                .map(|same| same.program.display().to_string()),
+        }
+    }
+}
+
+/// Play's answer for every emulator that has one, read on this worker.
+fn play_states() -> BTreeMap<String, PlayState> {
+    use crate::emulator_setup::play_copy as pc;
+    let overrides = crate::emulator_setup_overrides::EmulatorPathOverrides::load();
+    let mut states = BTreeMap::new();
+    let mut put = |id: &str, _name: &str, state: PlayState| {
+        states.insert(id.to_string(), state);
+    };
+    put(
+        "dolphin",
+        "Dolphin",
+        PlayState::from_play_copy("Dolphin", &pc::dolphin_play_copy_now()),
+    );
+    put(
+        "melonds",
+        "melonDS",
+        PlayState::from_play_copy("melonDS", &pc::melonds_play_copy_now()),
+    );
+    put(
+        "pcsx2",
+        "PCSX2",
+        PlayState::from_play_copy("PCSX2", &pc::pcsx2_play_copy_now()),
+    );
+    put(
+        "ppsspp",
+        "PPSSPP",
+        PlayState::from_play_copy("PPSSPP", &pc::ppsspp_play_copy_now(&overrides)),
+    );
+    put(
+        "rpcs3",
+        "RPCS3",
+        PlayState::from_play_copy("RPCS3", &pc::rpcs3_play_copy_now(&overrides)),
+    );
+    put(
+        "cemu",
+        "Cemu",
+        PlayState::from_play_copy("Cemu", &pc::cemu_play_copy_now()),
+    );
+    put(
+        "xemu",
+        "xemu",
+        PlayState::from_play_copy("xemu", &pc::xemu_play_copy_now(&overrides)),
+    );
+    put(
+        "duckstation",
+        "DuckStation",
+        PlayState::from_play_copy("DuckStation", &pc::duckstation_play_copy_now(&overrides)),
+    );
+    put(
+        "vice",
+        "VICE",
+        PlayState::from_play_copy("VICE", &pc::vice_play_copy_now()),
+    );
+    states
 }
 
 impl EnvironmentSnapshot {
@@ -158,6 +281,7 @@ impl Default for EnvironmentSnapshot {
             active_data_root: None,
             starter_config_path: None,
             creatable_mount_root: None,
+            play_states: BTreeMap::new(),
         }
     }
 }
@@ -337,6 +461,11 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         active_data_root,
         starter_config_path,
         creatable_mount_root,
+        play_states: {
+            let states = play_states();
+            step("what Play does for each emulator");
+            states
+        },
     }
 }
 

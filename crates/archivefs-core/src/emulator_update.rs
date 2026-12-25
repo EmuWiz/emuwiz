@@ -5,17 +5,21 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod download_limits_tests;
 mod process_probe;
 mod safety;
 
-/// See [`safety::directory_is_private`].
-pub(crate) fn directory_is_private(m: &fs::Metadata) -> bool {
-    safety::directory_is_private(m)
+/// See [`safety::directory_at_is_private`].
+pub(crate) fn directory_is_private(path: &Path) -> bool {
+    safety::directory_at_is_private(path)
 }
 pub use safety::FileIdentity;
 
@@ -245,10 +249,24 @@ impl std::error::Error for UpdateExecutionError {}
 
 pub trait UpdateDownloader {
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError>;
+
+    /// Lets the page watch and stop a download: `cancel` set ends it before
+    /// anything is replaced; `received` / `total` (0 = unknown) count bytes.
+    fn watch(&mut self, _watch: DownloadWatch) {}
+}
+
+/// Shared with the page: stop a download and read how far it is.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadWatch {
+    pub cancel: Arc<AtomicBool>,
+    pub received: Arc<AtomicU64>,
+    pub total: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
-pub struct HttpsUpdateDownloader;
+pub struct HttpsUpdateDownloader {
+    watch: Option<DownloadWatch>,
+}
 
 /// Hosts a release asset download may legitimately be redirected to: GitHub
 /// answers an asset URL with a redirect to its own download hosts.
@@ -281,7 +299,28 @@ pub(crate) fn next_redirect_hop(current: &str, location: &str) -> Result<String,
     Ok(next.to_string())
 }
 
+type AgentConfig = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+
+/// How long a download may take: `answer` without a single byte ends it, its
+/// length does not (up to the ceiling).
+fn download_limits(builder: AgentConfig, answer: Duration) -> AgentConfig {
+    builder
+        .timeout_global(Some(DOWNLOAD_CEILING))
+        .timeout_connect(Some(answer))
+        // ureq 3 keeps a phase's limit running through the phase after it.
+        // The request's limit therefore also ends a server that never answers.
+        // An answer limit would run on through the body: once it has passed,
+        // one second of silence cuts the download off, however steady it was.
+        .timeout_send_request(Some(answer))
+        .timeout_recv_response(None)
+        .timeout_recv_body(Some(answer))
+}
+
 impl UpdateDownloader for HttpsUpdateDownloader {
+    fn watch(&mut self, watch: DownloadWatch) {
+        self.watch = Some(watch);
+    }
+
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError> {
         if !url.starts_with("https://") {
             return Err(UpdateExecutionError::Download(
@@ -291,13 +330,10 @@ impl UpdateDownloader for HttpsUpdateDownloader {
         // Redirects are followed by hand, one validated hop at a time: an
         // official asset URL redirects to GitHub's download hosts.
         let agent = crate::http_agent::config(|builder| {
-            builder
+            download_limits(builder, DOWNLOAD_ANSWER)
                 .https_only(true)
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(DOWNLOAD_CEILING))
-                .timeout_connect(Some(DOWNLOAD_ANSWER))
-                .timeout_recv_response(Some(DOWNLOAD_ANSWER))
         })
         .new_agent();
         let mut current = url.to_string();
@@ -334,9 +370,43 @@ impl UpdateDownloader for HttpsUpdateDownloader {
         let mut response =
             response.ok_or_else(|| UpdateExecutionError::Download("too many redirects".into()))?;
         let output = destination;
+        if let Some(watch) = &self.watch {
+            let total = response
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            watch.total.store(total, Ordering::Relaxed);
+            watch.received.store(0, Ordering::Relaxed);
+        }
         let mut limited = response.body_mut().as_reader().take(MAX_UPDATE_BYTES + 1);
-        let copied = std::io::copy(&mut limited, output)
-            .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+        let mut copied = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            if self
+                .watch
+                .as_ref()
+                .is_some_and(|w| w.cancel.load(Ordering::Relaxed))
+            {
+                return Err(UpdateExecutionError::Download(
+                    "cancelled; nothing was replaced".into(),
+                ));
+            }
+            let read = limited
+                .read(&mut chunk)
+                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            output
+                .write_all(&chunk[..read])
+                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+            copied += read as u64;
+            if let Some(watch) = &self.watch {
+                watch.received.store(copied, Ordering::Relaxed);
+            }
+        }
         if copied > MAX_UPDATE_BYTES {
             return Err(UpdateExecutionError::Download(
                 "download exceeded size limit".into(),
@@ -1050,6 +1120,17 @@ where
     }
     if observe(&plan.target_path)? != Observed::Hash(plan.target_sha256.clone()) {
         return Err(UpdateExecutionError::Stale);
+    }
+    // The same bytes under another version name are not an update.
+    if plan
+        .artifact
+        .sha256
+        .as_deref()
+        .is_some_and(|new| new.eq_ignore_ascii_case(&plan.target_sha256))
+    {
+        return Err(UpdateExecutionError::UnsafeTarget(
+            "the installed file already is exactly this release; nothing was changed".into(),
+        ));
     }
     // The plan made the folder of the real file the root.
     let root = plan
@@ -2395,24 +2476,35 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                         ));
                         }
                     };
-                let version = crate::emulator_resolve::flatpak_remote_version(&app_id).map_err(
-                    |e| match e {
-                        crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
-                            MetadataError::Offline(m)
-                        }
-                        crate::emulator_resolve::FlatpakRemoteError::NoVersionField => {
-                            MetadataError::Unsupported(
-                                "Flathub lists this application but publishes no version number for it"
-                                    .into(),
-                            )
-                        }
-                        crate::emulator_resolve::FlatpakRemoteError::NotInstalledHere => {
-                            MetadataError::Unsupported(
-                                "This Flatpak is not installed in a way EmuWiz can query".into(),
-                            )
-                        }
-                    },
-                )?;
+                // The installation this row is about (system-wide or the
+                // user's own), not whichever `flatpak list` names first.
+                let scope = if installation
+                    .installation_root
+                    .starts_with("/var/lib/flatpak")
+                {
+                    "system"
+                } else {
+                    "user"
+                };
+                let remote_error = |e: crate::emulator_resolve::FlatpakRemoteError| match e {
+                    crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
+                        MetadataError::Offline(m)
+                    }
+                    crate::emulator_resolve::FlatpakRemoteError::NoVersionField => {
+                        MetadataError::Unsupported(
+                            "Flathub lists this application but publishes no version number for it"
+                                .into(),
+                        )
+                    }
+                    crate::emulator_resolve::FlatpakRemoteError::NotInstalledHere => {
+                        MetadataError::Unsupported(
+                            "This Flatpak is not installed in a way EmuWiz can query".into(),
+                        )
+                    }
+                };
+                let version =
+                    crate::emulator_resolve::flatpak_remote_version_in(&app_id, Some(scope))
+                        .map_err(remote_error)?;
                 let note = upstream(self);
                 Ok(AvailableVersion {
                     version,
@@ -2735,7 +2827,7 @@ pub fn compare_installation(
                         metadata.source,
                         metadata.provenance,
                         UpdateStatus::UpdateAvailable,
-                        Some("The installed version is unknown: this file is not the newest official release: it may be older, or a build or change of your own. EmuWiz never updates by itself; if you update, the old file is kept and Undo puts back exactly that file.".into()),
+                        Some("The installed version is unknown: this file differs from the newest official release; it may be older, newer or a build of your own. EmuWiz never updates by itself; if you update, the old file is kept and Undo puts back exactly that file.".into()),
                     ),
                     _ => (
                         Some(metadata.version),
@@ -2778,19 +2870,35 @@ pub fn compare_installation(
                     &metadata.version,
                 )
             } {
-                let status = match ordering {
-                    std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
-                    std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
-                    std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
-                };
-                (
-                    Some(metadata.version),
-                    channel,
-                    metadata.source,
-                    metadata.provenance,
-                    status,
-                    None,
-                )
+                // The file itself outranks its label: byte-identical to the
+                // newest official file means up to date, whatever it is called.
+                if ordering == std::cmp::Ordering::Less
+                    && unknown_version_matches_release(installation, &metadata.asset_digests)
+                        == Some(true)
+                {
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpToDate,
+                        Some("The file is exactly the newest official release (its SHA-256 matches the published one), whatever its version label says.".into()),
+                    )
+                } else {
+                    let status = match ordering {
+                        std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
+                        std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
+                        std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
+                    };
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        status,
+                        None,
+                    )
+                }
             } else {
                 (
                     Some(metadata.version),
@@ -3518,6 +3626,27 @@ mod tests {
             fs::read(&installation.executable_path).unwrap(),
             b"old emulator"
         );
+    }
+
+    #[test]
+    fn a_release_that_is_the_installed_file_is_never_an_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let installation = executable_install(directory.path());
+        let update = update_result(&installation);
+        let plan = plan_staged_update(
+            &installation,
+            &update,
+            artifact(b"old emulator"),
+            QuiescenceEvidence::Stopped,
+        );
+        let mut downloader = FixtureDownloader {
+            bytes: b"old emulator".to_vec(),
+        };
+        assert!(matches!(
+            execute_staged_update(&plan, &installation, &update, stopped, &mut downloader),
+            Err(UpdateExecutionError::UnsafeTarget(_))
+        ));
+        assert!(discover_update_records(directory.path()).is_empty());
     }
 
     #[test]

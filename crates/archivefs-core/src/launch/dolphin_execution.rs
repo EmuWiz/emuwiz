@@ -402,12 +402,13 @@ pub fn preflight_dolphin_launch(
             ),
         ));
     }
-    let command = command_plan.command.ok_or_else(|| {
+    let mut command = command_plan.command.ok_or_else(|| {
         preflight_error(
             DolphinLaunchPreflightErrorKind::CommandMissing,
             "command plan reported no blockers but also no command",
         )
     })?;
+    add_picture_style(&mut command, profile);
 
     // --- 10: recheck immediately before spawn ---
     recheck_executable(&command.executable)?;
@@ -435,6 +436,75 @@ pub fn preflight_dolphin_launch(
     }
 
     Ok(command)
+}
+
+/// Adds the remembered APOLLO picture style as Dolphin `-C` options for this
+/// start only (nothing is written). Emulator arguments come after the
+/// application name in every installation kind (Flatpak included), so the
+/// options are appended the same way. Never blocks Play.
+fn add_picture_style(
+    command: &mut DolphinCommand,
+    profile: &crate::patch_manager::DolphinLocalProfile,
+) {
+    let flatpak = matches!(
+        command.selection.installation,
+        crate::launch::installation::LaunchInstallation::Flatpak { .. }
+    );
+    // Not proven with the Flatpak Dolphin yet: no style is added there.
+    if flatpak {
+        return;
+    }
+    let probed = profile
+        .executable_candidates
+        .iter()
+        .find(|candidate| candidate.path == command.executable)
+        .and_then(|candidate| candidate.version.clone());
+    // No Dolphin is run for its version: the package description is read.
+    let described = || {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        crate::apollo::dolphin::installed_version_text(
+            flatpak,
+            &command.executable,
+            home.as_deref(),
+        )
+    };
+    let version = probed.or_else(described);
+    let version = version.as_deref();
+    // Only the game's own file by its verified id; an unreadable one is
+    // treated as absent (the note is informational).
+    let id_is_plain = !command.selection.game_id.is_empty()
+        && command
+            .selection
+            .game_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric());
+    let ini = id_is_plain
+        .then(|| {
+            std::fs::read_to_string(
+                profile
+                    .game_settings_path
+                    .join(format!("{}.ini", command.selection.game_id)),
+            )
+            .ok()
+        })
+        .flatten();
+    let platform = command.selection.platform_id.clone();
+    let game = command.selection.game_id.clone();
+    if let Some(applied) = crate::apollo::dolphin::apply_saved_dolphin_style(
+        &platform,
+        &game,
+        version,
+        ini.as_deref(),
+        &mut command.arguments,
+    ) {
+        log::info!(
+            "APOLLO: Dolphin picture style {:?} added for this start{}",
+            applied.preset,
+            crate::apollo::dolphin::game_file_note(&applied.shadowed)
+                .map(|note| format!(" ({note})"))
+                .unwrap_or_default()
+        );
+    }
 }
 
 fn inspect_and_capture_content_identity(

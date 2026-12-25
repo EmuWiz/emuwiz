@@ -87,7 +87,7 @@ fn chip(status: TileStatus) -> Chip {
 }
 
 /// "Dolphin, GameCube, Wii" style summary; long lists are cut with a count.
-fn systems_text(systems: &[String]) -> Option<String> {
+pub(super) fn systems_text(systems: &[String]) -> Option<String> {
     if systems.is_empty() {
         return None;
     }
@@ -178,7 +178,7 @@ impl App {
     /// per-emulator setup stays on the existing emulator page.
     pub(super) fn emulator_centre(&mut self, ui: &mut egui::Ui) {
         let all = match &self.environment {
-            Some(environment) => tiles(&environment.lifecycle),
+            Some(environment) => tiles(&environment.lifecycle, &environment.play_states),
             None => Vec::new(),
         };
         let (installed, rest): (Vec<&EmulatorTile>, Vec<&EmulatorTile>) =
@@ -298,6 +298,23 @@ impl App {
             self.activity.finish(job, summary, None);
             let context = ui.ctx().clone();
             self.refresh_environment(&context);
+        }
+        if self.environment.is_some() {
+            let known: Vec<String> = all.iter().map(|t| t.id.clone()).collect();
+            let flatpaks: Vec<String> = self
+                .environment
+                .iter()
+                .flat_map(|environment| environment.lifecycle.iter())
+                .flat_map(|projection| projection.installations.iter())
+                .filter_map(|installation| match &installation.exact_binding {
+                    archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } => {
+                        Some(app_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            ui.add_space(page_kit::GAP);
+            super::custom_emulators::show(ui, &known, &flatpaks);
         }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
@@ -470,30 +487,60 @@ fn install_count(
     installations.len()
 }
 
+/// The one state word for an emulator, used by its card in the Emulators list
+/// and by its card on the setup page so the two can never disagree.
+///
+/// `play` is what Play itself would do (worked out on the worker); where it
+/// knows the emulator it decides, otherwise the lifecycle's own answer stands.
+pub(super) fn projection_status(
+    p: &EmulatorLifecycleProjection,
+    play: Option<&super::environment::PlayState>,
+) -> TileStatus {
+    let installs = install_count(&p.emulator_id, &p.installations);
+    let mut status = tile_status(p.state, installs, p.selected.is_some(), p.stale_selected);
+    // Found, but not yet confirmed by the user: never "Ready".
+    if status == TileStatus::Ready
+        && !p.installations.is_empty()
+        && p.installations.iter().all(|i| {
+            matches!(
+                i.launch_support,
+                archivefs_core::launch::installation_support::LaunchSupport::AwaitingConfirmation { .. }
+            )
+        })
+    {
+        status = TileStatus::NeedsSetup;
+    }
+    use super::environment::PlayStateKind as K;
+    let answer = match (play.map(|play| play.kind), installs) {
+        (_, 0) | (None, _) => status,
+        // Ready keeps an update notice, but never hides a problem.
+        (Some(K::Ready), _) => match status {
+            TileStatus::UpdateAvailable => status,
+            _ => TileStatus::Ready,
+        },
+        (Some(K::ChooseOne), _) => TileStatus::ChooseInstall,
+        (Some(K::NeedsAttention), _) => TileStatus::NeedsSetup,
+        (Some(K::NotInstalled), _) => TileStatus::NotInstalled,
+    };
+    // A card never says "Not installed" when something was found: a copy that
+    // Play cannot start is "needs setup", with Play's reason beside it.
+    if answer == TileStatus::NotInstalled && !p.installations.is_empty() {
+        TileStatus::NeedsSetup
+    } else {
+        answer
+    }
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
-pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<EmulatorTile> {
+pub(super) fn tiles(
+    projections: &[EmulatorLifecycleProjection],
+    play_states: &std::collections::BTreeMap<String, super::environment::PlayState>,
+) -> Vec<EmulatorTile> {
     let mut out: Vec<EmulatorTile> = projections
         .iter()
         .map(|p| {
             let installs = install_count(&p.emulator_id, &p.installations);
-            let mut status = tile_status(
-                p.state,
-                installs,
-                p.selected.is_some(),
-                p.stale_selected,
-            );
-            // Found, but not yet confirmed by the user: never "Ready".
-            if status == TileStatus::Ready
-                && !p.installations.is_empty()
-                && p.installations.iter().all(|i| {
-                    matches!(
-                        i.launch_support,
-                        archivefs_core::launch::installation_support::LaunchSupport::AwaitingConfirmation { .. }
-                    )
-                })
-            {
-                status = TileStatus::NeedsSetup;
-            }
+            let status = projection_status(p, play_states.get(&p.emulator_id.to_lowercase()));
             let chosen = p
                 .installations
                 .iter()
@@ -506,9 +553,9 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs,
-                active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
-                    format!("Using the {}", install_kind_label(i.installation_type))
-                }),
+                active: chosen
+                    .filter(|i| i.selected && installs > 1)
+                    .map(|i| format!("Using the {}", install_kind_label(i.installation_type))),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {
@@ -643,10 +690,13 @@ mod tests {
             stale_selected: false,
             installations: Vec::new(),
         };
-        let all = tiles(&[
-            mk("zzz", LifecycleState::Missing),
-            mk("pcsx2", LifecycleState::Missing),
-        ]);
+        let all = tiles(
+            &[
+                mk("zzz", LifecycleState::Missing),
+                mk("pcsx2", LifecycleState::Missing),
+            ],
+            &Default::default(),
+        );
         assert!(
             all.iter()
                 .all(|t| !t.has_presets && t.primary == TileAction::SetUp)

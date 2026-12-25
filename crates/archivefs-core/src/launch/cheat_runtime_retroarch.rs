@@ -1069,6 +1069,8 @@ pub fn launch_prepared_command(
                 );
                 settings_writeback::SettingsWriteback {
                     override_paths,
+                    absent_at_launch: false,
+                    template: String::new(),
                     copy: settings.base_config_path.clone(),
                     real: real.clone(),
                     launched,

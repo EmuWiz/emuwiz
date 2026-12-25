@@ -519,3 +519,23 @@ fn an_open_card_on_a_silent_drive_refuses_every_step_at_once() {
     }
     assert_eq!(fs::read_dir(&drive).unwrap().count(), 1);
 }
+
+/// Owner 2026-12-25: a card marked Empty showed a game's cover. An empty card
+/// named after a game says so in words; a card with saves or one not read
+/// says nothing of the kind.
+#[test]
+fn an_empty_card_names_its_game_in_words_and_never_as_a_save() {
+    use super::super::card_art::Match;
+    let covers = [Match {
+        game: 7,
+        title: "Made-Up Racer".into(),
+        by_name: true,
+    }];
+    assert_eq!(
+        empty_card_for(0, true, &covers).as_deref(),
+        Some("Card for Made-Up Racer · nothing saved on it yet")
+    );
+    assert_eq!(empty_card_for(1, true, &covers), None);
+    assert_eq!(empty_card_for(0, false, &covers), None);
+    assert_eq!(empty_card_for(0, true, &[]), None);
+}

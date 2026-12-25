@@ -200,6 +200,7 @@ pub mod cheat_runtime_melonds;
 #[cfg(target_os = "linux")]
 pub mod cheat_runtime_pcsx2;
 pub mod cheat_runtime_retroarch;
+pub mod custom_start;
 pub mod installation;
 #[cfg(test)]
 mod installation_kinds_tests;
@@ -538,10 +539,10 @@ pub use pcsx2_execution::{
     spawn_pcsx2,
 };
 pub use planning::{
-    CandidatePreference, CanonicalIdentityStatus, LaunchCandidate, LaunchContainerKind,
-    LaunchContentKind, LaunchContentRef, LaunchPlan, LaunchPlanSummary, LaunchTarget,
-    RETROARCH_RECHECK_HINT, RememberedPreference, ResolvedIdentity, StandaloneProfileInput,
-    VerifiedWHDLoadContent, build_launch_plan,
+    CUSTOM_STANDALONE_ADAPTER, CandidatePreference, CanonicalIdentityStatus, LaunchCandidate,
+    LaunchContainerKind, LaunchContentKind, LaunchContentRef, LaunchPlan, LaunchPlanSummary,
+    LaunchTarget, RETROARCH_RECHECK_HINT, RememberedPreference, ResolvedIdentity,
+    StandaloneProfileInput, VerifiedWHDLoadContent, build_launch_plan,
 };
 pub use platform_map::{
     LAUNCH_COMPATIBILITY, LaunchCompatibility, MappingConfidence, extension_narrows_candidate,
@@ -555,8 +556,8 @@ pub use ppsspp_command::{
 pub use ppsspp_execution::{
     LaunchedPpssppProcess, PpssppLaunchCommandFacts, PpssppLaunchExecutionError,
     PpssppLaunchExitReport, PpssppLaunchPreflightError, PpssppLaunchPreflightErrorKind,
-    PpssppLaunchRequest, PpssppLaunchSpawnError, preflight_and_launch_ppsspp,
-    preflight_ppsspp_launch, spawn_ppsspp,
+    PpssppLaunchRequest, PpssppLaunchSpawnError, launch_ppsspp_from_zip, ppsspp_zip_request,
+    preflight_and_launch_ppsspp, preflight_ppsspp_launch, spawn_ppsspp,
 };
 pub use readiness::{
     FirmwareReadiness, LaunchBlocker, LaunchBlockerKind, LaunchReadiness, LaunchWarning,

@@ -168,13 +168,18 @@ pub(super) fn show_inline(ui: &mut egui::Ui, job: &Job) -> JobCardResponse {
     let text = describe(job);
     let mut response = JobCardResponse::default();
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let title = super::title_fit::fit(ui, &text.title, &font, 260.0);
+    // Whole words, and the room the bar has: a fixed 260 px ended
+    // "Identifying games in the bac…" in the middle of a word.
+    let room = ui.available_width();
+    let title =
+        super::title_fit::fit_words(ui, &text.title, &font, (room * 0.4).clamp(260.0, 520.0));
     ui.separator();
     ui.label(egui::RichText::new(title).strong())
         .on_hover_text(&text.title);
     let detail = text.counts.clone().or_else(|| text.phase.clone());
     if let Some(detail) = detail {
-        let shown = super::title_fit::fit(ui, &detail, &font, 240.0);
+        let shown =
+            super::title_fit::fit_words(ui, &detail, &font, (room * 0.3).clamp(240.0, 420.0));
         ui.label(shown).on_hover_text(detail);
     }
     if let Some(fraction) = job.fraction() {

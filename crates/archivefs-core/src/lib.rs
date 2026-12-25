@@ -85,6 +85,7 @@ pub mod catalogue_supersession;
 pub mod cheat_finder;
 pub mod cheat_placement;
 pub mod collection_intelligence;
+pub mod custom_emulator;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
 mod database;
@@ -100,6 +101,7 @@ pub mod emulator_coverage;
 pub mod emulator_download;
 pub mod emulator_install_choice;
 pub mod emulator_inventory;
+pub mod emulator_last_started;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
 pub mod emulator_maintenance;
@@ -136,6 +138,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub(crate) mod only_owner_writes;
 pub mod research_launch;
 pub mod research_launch_mame;
 pub mod retroarch_game_options;
