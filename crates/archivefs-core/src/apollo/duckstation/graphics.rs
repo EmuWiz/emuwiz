@@ -314,7 +314,12 @@ pub fn apply(
                 .ok_or("bad file name")?;
             // A name never used before: two Applies in one second must not
             // overwrite each other's backup.
-            let stamp = format!("{name}.{}.{}", now(), std::process::id());
+            // (Nanoseconds, so a name freed when an old record is dropped is
+            // not handed to a later backup.)
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let stamp = format!("{name}.{nanos}.{}", std::process::id());
             let path = (0u32..1000)
                 .map(|n| stores.backups.join(format!("{stamp}.{n}")))
                 .find(|p| fs::symlink_metadata(p).is_err())
