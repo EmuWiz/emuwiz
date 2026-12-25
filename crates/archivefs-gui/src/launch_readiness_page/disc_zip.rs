@@ -34,6 +34,17 @@ pub(crate) enum DiscZipRoots {
     Ps1(Box<Ps1ZipSetup>),
     /// A PlayStation 2 disc image: the PCSX2 profile that can be started.
     Ps2(Box<Ps2ZipSetup>),
+    /// A PSP disc image: the PSP emulator profile that can be started.
+    Psp(Box<PspZipSetup>),
+}
+
+/// What starts the PSP emulator on a disc unpacked from a ZIP.
+#[derive(Clone, Debug)]
+pub(crate) struct PspZipSetup {
+    pub(crate) roots: archivefs_core::patch_manager::PpssppProfileDiscoveryRoots,
+    pub(crate) profile: archivefs_core::patch_manager::PpssppProfile,
+    /// The disc ID the library knows for this game, if any.
+    pub(crate) known_disc_id: Option<String>,
 }
 
 /// What starts PCSX2 on a disc unpacked from a ZIP.
@@ -68,6 +79,7 @@ impl DiscZipRoots {
         match &mut self {
             Self::Ps1(setup) => setup.known_serial = serial,
             Self::Ps2(setup) => setup.known_serial = serial,
+            Self::Psp(setup) => setup.known_disc_id = serial,
             _ => {}
         }
         self
@@ -84,11 +96,12 @@ fn check_room_for_iso(
     zip: &std::path::Path,
     folder: &std::path::Path,
     settings: &archivefs_core::disc_keep::DiscPlaySettings,
+    platform: &str,
 ) -> Result<(), String> {
     use archivefs_core::disc_keep::DiscPlayMode;
-    let disc = disc_zip_stage::disc_in_zip(zip, "PS2")?;
+    let disc = disc_zip_stage::disc_in_zip(zip, platform)?;
     // Before a single byte is unpacked: a game with saved cheats of its size.
-    if super::library_cheats::ps2_cheats_may_be_on_for_size(disc.size) {
+    if platform == "PS2" && super::library_cheats::ps2_cheats_may_be_on_for_size(disc.size) {
         return Err(PS2_CHEATS_FROM_ZIP.into());
     }
     let copies = match settings.mode {
@@ -224,7 +237,7 @@ impl DiscZipRoots {
             }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
             // The profile was resolved when Play was pressed; the start checks it again.
-            DiscZipRoots::Ps1(_) | DiscZipRoots::Ps2(_) => Ok(()),
+            DiscZipRoots::Ps1(_) | DiscZipRoots::Ps2(_) | DiscZipRoots::Psp(_) => Ok(()),
         }
     }
 }
@@ -251,6 +264,7 @@ impl DiscZipRequest {
             DiscZipRoots::Xbox360(_) => "xenia",
             DiscZipRoots::Ps1(_) => "duckstation",
             DiscZipRoots::Ps2(_) => "pcsx2",
+            DiscZipRoots::Psp(_) => "ppsspp",
         }
     }
 
@@ -268,11 +282,14 @@ impl DiscZipRequest {
             DiscZipRoots::Xbox360(_) => "Xbox360",
             DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
             DiscZipRoots::Ps2(_) => "PS2",
+            DiscZipRoots::Psp(_) => "PSP",
         };
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
-        if matches!(self.roots, DiscZipRoots::Ps2(_)) {
-            check_room_for_iso(&self.zip, &folder, &settings)?;
+        match &self.roots {
+            DiscZipRoots::Ps2(_) => check_room_for_iso(&self.zip, &folder, &settings, "PS2")?,
+            DiscZipRoots::Psp(_) => check_room_for_iso(&self.zip, &folder, &settings, "PSP")?,
+            _ => {}
         }
         let progress = &self.progress;
         let staged = disc_zip_stage::stage_disc_for_play(
@@ -325,6 +342,13 @@ impl DiscZipRequest {
                 },
             )
             .map(StandaloneProcess::Pcsx2),
+            DiscZipRoots::Psp(setup) => archivefs_core::launch::launch_ppsspp_from_zip(
+                staged,
+                &setup.profile,
+                &setup.roots,
+                setup.known_disc_id.as_deref(),
+            )
+            .map(StandaloneProcess::Ppsspp),
         }
     }
 

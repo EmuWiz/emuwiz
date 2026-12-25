@@ -2426,6 +2426,8 @@ impl NativeWorkflows {
         let playstation = ps2 || system.eq_ignore_ascii_case("PSX");
         let (emulator, adapter) = if ps2 {
             ("PCSX2", "pcsx2")
+        } else if system.eq_ignore_ascii_case("PSP") {
+            ("PPSSPP", "ppsspp")
         } else if playstation {
             ("DuckStation", "duckstation")
         } else if system.eq_ignore_ascii_case("Xbox360") {
@@ -2457,8 +2459,8 @@ impl NativeWorkflows {
                 }
             }
         }
-        let roots = if playstation {
-            roots.with_known_serial(launch_readiness_page::known_zip_serial(input, ps2))
+        let roots = if playstation || system.eq_ignore_ascii_case("PSP") {
+            roots.with_known_serial(launch_readiness_page::known_zip_serial(input, &system))
         } else {
             roots
         };
@@ -8881,6 +8883,8 @@ fn zip_once_claim(
         "pcsx2"
     } else if system.eq_ignore_ascii_case("PSX") {
         "duckstation"
+    } else if system.eq_ignore_ascii_case("PSP") {
+        "ppsspp"
     } else {
         return None;
     };
