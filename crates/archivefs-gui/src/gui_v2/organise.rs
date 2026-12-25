@@ -1225,6 +1225,9 @@ pub(crate) struct InterruptedRename {
     pub stopped_at_unix: u64,
     /// It is an Undo that was itself interrupted.
     pub undo_interrupted: bool,
+    /// Of `renamed`, the games of steps of this rename that had finished:
+    /// Undo puts them back too.
+    pub finished_renamed: usize,
 }
 
 /// The card's first line for an Undo that was itself interrupted.
@@ -1297,6 +1300,12 @@ pub(crate) fn interrupted_renames(
             let left: Vec<_> = batches.iter().filter(|b| unfinished(b)).collect();
             let entries = || batches.iter().flat_map(|b| b.entries.iter());
             let undo_interrupted = left.iter().any(|b| b.state == T::RollingBack);
+            let finished_renamed = batches
+                .iter()
+                .filter(|b| !unfinished(b))
+                .flat_map(|b| b.entries.iter())
+                .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
+                .count();
             InterruptedRename {
                 line: if undo_interrupted {
                     INTERRUPTED_UNDO.into()
@@ -1304,6 +1313,7 @@ pub(crate) fn interrupted_renames(
                     interrupted_rename_line(&batches)
                 },
                 undo_interrupted,
+                finished_renamed,
                 transaction_id: t.transaction_id.clone(),
                 batches: left.iter().map(|b| b.transaction_id.clone()).collect(),
                 renamed: entries()
@@ -2401,6 +2411,49 @@ mod tests {
             "the time as History shows it: {words}"
         );
         assert!(!words.contains("game(s)"), "{words}");
+    }
+
+    /// ORACLE 2026-12-25 A: a bulk rename with a finished step and an
+    /// unfinished one: the card's number is every game Undo would put back,
+    /// and it says how many of them had finished, before the press.
+    #[test]
+    fn the_card_says_undo_also_puts_back_the_finished_steps_with_the_total() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        use archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY;
+        let journal = tempfile::tempdir().unwrap();
+        for (step, id, finished) in [
+            (1, "1766000000060-step1", true),
+            (2, "1766000000061-step2", false),
+        ] {
+            let mut t = interrupted_rename_in(id, false);
+            t.created_at_unix = step as u64;
+            if finished {
+                t.state = T::Applied;
+                t.entries[1].state = EntryState::Applied;
+            }
+            for e in &mut t.entries {
+                e.source_path = e.source_path.with_file_name(format!(
+                    "f{step}{}",
+                    e.source_path.file_name().unwrap().to_string_lossy()
+                ));
+                e.unknown.insert(
+                    RENAME_GROUP_KEY.into(),
+                    serde_json::json!({"id": "g3", "step": step, "of": 2, "games": 2}),
+                );
+            }
+            write(journal.path(), &t);
+        }
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        // One game renamed in each step: Undo touches both.
+        assert_eq!(found[0].renamed, 2);
+        assert_eq!(found[0].finished_renamed, 1);
+        assert_eq!(found[0].batches, vec!["1766000000061-step2"]);
+        let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
+        assert!(
+            words.contains("Undo gives all 2 games of this rename their old names back, including the 1 whose part had finished"),
+            "{words}"
+        );
     }
 
     /// Owner records of 18 Dec 2026: a rename stopped before any game was

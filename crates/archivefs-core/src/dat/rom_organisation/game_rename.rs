@@ -4056,8 +4056,18 @@ pub fn refuse_if_unfinished_rename(
                 .any(|path| paths.contains(&path.as_path()))
         })
     }) {
+        // Sent to where the button really is: an Undo that could not put
+        // this game back is tried again from History; a rename or Undo that
+        // stopped part-way is on the card at the top of Rename Games.
+        let way = if transaction.state
+            == crate::dat::rename_apply::model::TransactionState::RollbackFailed
+        {
+            "Open History and press Try Undo again on it"
+        } else {
+            "Press Undo on the card at the top of Rename Games"
+        };
         return Err(format!(
-            "An earlier rename of this game did not finish (History: {}). Open History and Undo it first; it puts the game and its saves back. Nothing was changed.",
+            "An earlier rename of this game did not finish (History: {}). {way}: the game and its saves get their old names back. Nothing was changed.",
             transaction.transaction_id
         ));
     }

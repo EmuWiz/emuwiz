@@ -1487,6 +1487,15 @@ pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRena
             name(rename.not_reached)
         ));
     }
+    if rename.finished_renamed > 0 {
+        // The real total before the press: Undo puts back every part of
+        // this rename, the finished ones too.
+        text.push_str(&format!(
+            " Undo gives all {} of this rename their old names back, including the {} whose part had finished.",
+            games(rename.renamed),
+            rename.finished_renamed
+        ));
+    }
     text.push_str(
         " These games are not renamed again until you press Undo: the old names come back and they can be renamed again.",
     );
