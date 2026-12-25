@@ -2879,6 +2879,26 @@ impl ReadinessSources<'_> {
             }
             _ => None,
         };
+        // Emulators the player registered themselves: one more candidate each
+        // for the systems and file types they named. Never picked
+        // automatically; a program that is gone is blocked, not replaced.
+        if let (archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity), Some(path)) =
+            (&identity_status, focused)
+            && let Some(extension) = path.extension().and_then(|e| e.to_str())
+            && let Ok(registered) = archivefs_core::custom_emulator::list()
+        {
+            standalone_profiles.extend(archivefs_core::custom_emulator::profile_inputs_for(
+                &registered,
+                &identity.platform_id,
+                extension,
+                |emulator| match &emulator.program {
+                    archivefs_core::custom_emulator::Program::Executable { path } => {
+                        archivefs_core::custom_emulator::is_runnable_program(path)
+                    }
+                    archivefs_core::custom_emulator::Program::Flatpak { .. } => true,
+                },
+            ));
+        }
         // Only the emulators the builder offers for this game's system are
         // asked about their chosen copy, and only for them is another copy
         // searched for.
