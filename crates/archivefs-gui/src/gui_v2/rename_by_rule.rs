@@ -1296,7 +1296,7 @@ impl super::App {
             self.interrupted_rename_told = true;
             self.notice = Some(super::Notice {
                 message: format!(
-                    "{} Open Rename Games to undo it, or look at it in History.",
+                    "{} Open Rename Games to keep the new names or undo it.",
                     first.line
                 ),
                 done: false,
@@ -1309,24 +1309,68 @@ impl super::App {
     /// The card at the top of Rename Games for a rename EmuWiz ended in the
     /// middle of: what the journal says, Undo, and History.
     fn interrupted_rename_card(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let Some(first) = self.interrupted_renames.first().cloned() else {
+        self.poll_interrupted_keep();
+        if self.interrupted_keep.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let count = self.interrupted_renames.len();
+        if count == 0 {
+            if let Some(line) = &self.interrupted_keep_line {
+                ui.label(line.as_str());
+            }
             return;
-        };
+        }
         if busy {
             return;
         }
-        let mut undo = false;
-        let mut history = false;
+        let index = self.interrupted_rename_shown.min(count - 1);
+        let shown = self.interrupted_renames[index].clone();
+        let keeping = self.interrupted_keep.is_some();
+        let (mut undo, mut keep, mut history, mut next) = (false, false, false, false);
         ui.group(|ui| {
-            ui.label(&first.line);
+            if count > 1 {
+                ui.label(
+                    egui::RichText::new(format!("Interrupted rename {} of {count}", index + 1))
+                        .strong(),
+                );
+            }
+            ui.label(&shown.line);
+            ui.label(interrupted_choice_words(&shown));
+            if let Some(line) = &self.interrupted_keep_line {
+                ui.label(line.as_str());
+            }
             ui.horizontal_wrapped(|ui| {
-                undo = ui.button("Undo it").clicked();
+                keep = ui
+                    .add_enabled(!keeping, egui::Button::new(KEEP_NEW_NAMES))
+                    .on_hover_text(KEEP_HOVER)
+                    .clicked();
+                undo = ui
+                    .add_enabled(!keeping, egui::Button::new("Undo it"))
+                    .on_hover_text("The old names come back.")
+                    .clicked();
                 history = ui.button("Look at it in History").clicked();
+                if count > 1 {
+                    next = ui.button("Next interrupted rename").clicked();
+                }
             });
+            if keeping {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Keeping the new names…");
+                });
+            }
         });
+        if next {
+            self.interrupted_rename_shown = (index + 1) % count;
+        }
+        if keep {
+            self.start_interrupted_keep(shown.clone());
+        }
         if undo {
-            self.rename_rule.last_transaction = vec![first.transaction_id.clone()];
+            self.rename_rule.last_transaction = vec![shown.transaction_id.clone()];
             self.interrupted_renames.clear();
+            self.interrupted_rename_shown = 0;
             self.interrupted_rename_undoing = true;
             self.rename_rule.start_undo();
         }
@@ -1334,6 +1378,147 @@ impl super::App {
             self.go(super::Route::Section(super::Section::History));
         }
     }
+
+    /// "Keep the new names": records, for every unfinished batch of the
+    /// shown rename, that the person chose to leave it as it is. Off the
+    /// window thread. No game or save file is touched; the record stays in
+    /// History and its Undo works as before.
+    fn start_interrupted_keep(&mut self, shown: super::organise::InterruptedRename) {
+        let journal = match self.rename_rule.locations() {
+            Ok((_, journal, _)) => journal,
+            Err(error) => {
+                self.interrupted_keep_line = Some(format!(
+                    "The new names could not be kept: {error}. Nothing was changed."
+                ));
+                return;
+            }
+        };
+        self.interrupted_keep_line = None;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(keep_new_names(&journal, shown));
+        });
+        self.interrupted_keep = Some(receiver);
+    }
+
+    /// Takes a finished Keep: a rename all of whose batches were recorded
+    /// leaves the card; one that was not keeps it, saying which.
+    fn poll_interrupted_keep(&mut self) {
+        let Some(receiver) = &self.interrupted_keep else {
+            return;
+        };
+        let kept = match receiver.try_recv() {
+            Ok(kept) => kept,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.interrupted_keep = None;
+                self.interrupted_keep_line =
+                    Some("Keeping the new names stopped unexpectedly. Nothing was changed on your disk; try again.".into());
+                return;
+            }
+        };
+        self.interrupted_keep = None;
+        self.interrupted_keep_line = Some(kept.line());
+        let failed = kept.failed();
+        if let Some(item) = self
+            .interrupted_renames
+            .iter_mut()
+            .find(|item| item.transaction_id == kept.rename.transaction_id)
+        {
+            if failed.is_empty() {
+                let id = item.transaction_id.clone();
+                self.interrupted_renames
+                    .retain(|item| item.transaction_id != id);
+                self.interrupted_rename_shown = 0;
+            } else {
+                item.batches = failed;
+            }
+        }
+        // History shows the choice without a restart.
+        self.send(0, super::Command::LoadRepairHistory);
+    }
+}
+
+/// The third choice on the interrupted-rename card.
+pub(super) const KEEP_NEW_NAMES: &str = "Keep the new names";
+/// What Keep does, before it is pressed.
+pub(super) const KEEP_HOVER: &str = "Nothing changes on your disk and EmuWiz stops asking. The rename stays in History, where Undo still puts the old names back.";
+
+/// What the person decides from, built from the journal: how many games
+/// have new names, when it stopped, what the rest is, what each choice does.
+pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRename) -> String {
+    let when = archivefs_core::database::format_unix_timestamp_utc(rename.stopped_at_unix as i64);
+    let when = when.get(..16).unwrap_or(&when).replace('T', " ");
+    let rest = match rename.not_reached {
+        0 => String::new(),
+        n => format!(
+            " {n} game(s) were not reached and still have their old names; Rename Games can rename them again."
+        ),
+    };
+    format!(
+        "It stopped on {when} UTC with {} game(s) renamed.{rest} Keep the new names: nothing changes on your disk. Undo it: the old names come back. Either way it stays in History.",
+        rename.renamed
+    )
+}
+
+/// What one Keep did: each batch with whether its choice was recorded.
+#[derive(Debug)]
+pub(super) struct KeptChoice {
+    pub rename: super::organise::InterruptedRename,
+    pub batches: Vec<(String, Result<(), String>)>,
+}
+
+impl KeptChoice {
+    fn failed(&self) -> Vec<String> {
+        self.batches
+            .iter()
+            .filter(|(_, result)| result.is_err())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn line(&self) -> String {
+        let failed: Vec<_> = self
+            .batches
+            .iter()
+            .filter_map(|(id, result)| result.as_ref().err().map(|why| format!("{id}: {why}")))
+            .collect();
+        if failed.is_empty() {
+            format!(
+                "Kept the new names of {} game(s). Nothing was changed on your disk; Undo is still in History.",
+                self.rename.renamed
+            )
+        } else {
+            format!(
+                "The choice could not be recorded for {} of {} part(s) of this rename, so it is still shown: {}. Nothing was changed on your disk.",
+                failed.len(),
+                self.batches.len(),
+                failed.join("; ")
+            )
+        }
+    }
+}
+
+/// Records "leave it as it is" for every unfinished batch of `rename`. Only
+/// EmuWiz's own record changes (`resolve_leave_untouched`: state and entries
+/// are written back unchanged); no game or save file is opened.
+pub(super) fn keep_new_names(
+    journal: &std::path::Path,
+    rename: super::organise::InterruptedRename,
+) -> KeptChoice {
+    let batches = rename
+        .batches
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                archivefs_core::dat::rename_apply::resolve_leave_untouched(journal, id)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            )
+        })
+        .collect();
+    KeptChoice { rename, batches }
 }
 
 /// Whether a row's name comes from a catalogue. A typed, rule or suggested

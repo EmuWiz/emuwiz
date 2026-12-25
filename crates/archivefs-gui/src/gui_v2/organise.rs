@@ -1205,6 +1205,15 @@ pub(crate) struct InterruptedRename {
     pub transaction_id: String,
     /// The sentence for the person, from what the journal can say.
     pub line: String,
+    /// Every unfinished batch of it (a bulk rename's steps that were left
+    /// part-way; else just this one): what "Keep the new names" records.
+    pub batches: Vec<String>,
+    /// Games the journal records with their new names.
+    pub renamed: usize,
+    /// Games of the left batches the run never reached (old names).
+    pub not_reached: usize,
+    /// When it stopped: its last recorded step, else when it started.
+    pub stopped_at_unix: u64,
 }
 
 /// The general sentence when the journal cannot say which games or saves.
@@ -1229,12 +1238,15 @@ pub(crate) fn interrupted_renames(
     let group_key = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
         rename_group_of(t).map(|group| group.id)
     };
+    let unfinished = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
+        t.state == T::Applying && still_to_undo(t) && t.recovery_resolution.is_none()
+    };
+    // A bulk rename is told once, however many of its steps were left.
+    let mut groups_told: std::collections::BTreeSet<String> = Default::default();
     transactions
         .iter()
         .filter(|t| {
-            t.state == T::Applying
-                && still_to_undo(t)
-                && t.recovery_resolution.is_none()
+            unfinished(t)
                 && archivefs_core::dat::rom_organisation::is_organisation_transaction(t)
                 && (archivefs_core::dat::rom_organisation::game_rename::rename_group_of(t)
                     .is_some()
@@ -1243,6 +1255,10 @@ pub(crate) fn interrupted_renames(
                         .all(|e| e.source_path.parent() == e.destination_path.parent()))
                 && !j::is_transaction_live(journal, &t.transaction_id)
                 && !j::running_elsewhere(journal, &t.transaction_id)
+        })
+        .filter(|t| match group_key(t) {
+            Some(group) => groups_told.insert(group),
+            None => true,
         })
         .map(|t| {
             // A bulk rename is batches in one group: say what the whole
@@ -1256,9 +1272,24 @@ pub(crate) fn interrupted_renames(
                     .collect(),
                 None => vec![*t],
             };
+            let left: Vec<_> = batches.iter().filter(|b| unfinished(b)).collect();
+            let entries = || batches.iter().flat_map(|b| b.entries.iter());
             InterruptedRename {
                 line: interrupted_rename_line(&batches),
                 transaction_id: t.transaction_id.clone(),
+                batches: left.iter().map(|b| b.transaction_id.clone()).collect(),
+                renamed: entries()
+                    .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
+                    .count(),
+                not_reached: left
+                    .iter()
+                    .flat_map(|b| b.entries.iter())
+                    .filter(|e| is_game_entry(e) && e.state == EntryState::Planned)
+                    .count(),
+                stopped_at_unix: entries()
+                    .filter_map(|e| e.applied_at_unix)
+                    .max()
+                    .unwrap_or(t.created_at_unix),
             }
         })
         .collect()
@@ -2291,6 +2322,77 @@ mod tests {
         assert_eq!(
             found[0].line,
             "A rename was interrupted. 2 game(s) were renamed, 1 of their saves were not yet. Undo puts the names back."
+        );
+    }
+
+    /// Owner point 4 (2026-12-25): an interrupted bulk rename left in two
+    /// steps is ONE card with three choices. "Keep the new names" records the
+    /// choice for both steps, writes their entries back unchanged, and the next
+    /// read (a restart) shows no card.
+    #[test]
+    fn keep_the_new_names_records_both_steps_and_the_card_does_not_come_back() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        use archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY;
+        let journal = tempfile::tempdir().unwrap();
+        let mut steps = Vec::new();
+        for (step, id) in [(2, "1766000000040-step2"), (3, "1766000000041-step3")] {
+            let mut t = interrupted_rename_in(id, false);
+            t.created_at_unix = step as u64;
+            for e in &mut t.entries {
+                e.source_path = e.source_path.with_file_name(format!(
+                    "s{step}{}",
+                    e.source_path.file_name().unwrap().to_string_lossy()
+                ));
+                e.unknown.insert(
+                    RENAME_GROUP_KEY.into(),
+                    serde_json::json!({"id": "g2", "step": step, "of": 12, "games": 24}),
+                );
+            }
+            t.entries[1]
+                .unknown
+                .remove(archivefs_core::dat::rom_organisation::SAVE_KEY);
+            assert_eq!(t.state, T::Applying);
+            write(journal.path(), &t);
+            steps.push(t);
+        }
+        let found = interrupted_renames_in(journal.path());
+        assert_eq!(found.len(), 1, "one card for the bulk rename: {found:?}");
+        let mut batches = found[0].batches.clone();
+        batches.sort();
+        assert_eq!(batches, vec!["1766000000040-step2", "1766000000041-step3"]);
+        assert_eq!(found[0].renamed, 2);
+        let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
+        assert!(
+            words.contains("Keep the new names: nothing changes on your disk"),
+            "{words}"
+        );
+        assert!(
+            words.contains("Undo it: the old names come back"),
+            "{words}"
+        );
+
+        let kept = super::super::rename_by_rule::keep_new_names(journal.path(), found[0].clone());
+        assert!(
+            kept.batches.iter().all(|(_, result)| result.is_ok()),
+            "{kept:?}"
+        );
+        let (read, _) = archivefs_core::dat::rename_apply::journal::list_journals(journal.path());
+        for step in &steps {
+            let now = read
+                .iter()
+                .find(|t| t.transaction_id == step.transaction_id)
+                .unwrap();
+            assert!(
+                now.recovery_resolution.is_some(),
+                "recorded for {}",
+                step.transaction_id
+            );
+            assert_eq!(now.state, step.state, "state unchanged");
+            assert_eq!(now.entries, step.entries, "entries unchanged");
+        }
+        assert!(
+            interrupted_renames_in(journal.path()).is_empty(),
+            "no card after a restart"
         );
     }
 

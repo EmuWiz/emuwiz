@@ -6927,3 +6927,42 @@ fn an_unsettled_mark_is_never_removed_while_the_rest_of_the_rename_follows() {
     );
     std::fs::remove_file(&witness).unwrap();
 }
+
+/// Owner point 4 (2026-12-25): "Keep the new names" on an interrupted bulk
+/// rename records the choice for every unfinished step and changes no file;
+/// History's Undo afterwards still puts every name back, byte for byte.
+#[test]
+fn keeping_the_new_names_of_an_interrupted_bulk_rename_leaves_its_undo_working() {
+    use crate::dat::rename_apply::model::{RecoveryResolution, TransactionState};
+    let mut lib = Lib::new("one_X.nes", Some("nes"));
+    let before = three_step_bulk(&mut lib);
+    let dir = lib.root.join("nes");
+    // Steps 2 and 3 were left part-way (the run ended): still "applying".
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let mut left = Vec::new();
+    for mut journal in journals {
+        if super::game_rename::rename_group_of(&journal).is_some_and(|g| g.step >= 2) {
+            journal.state = TransactionState::Applying;
+            crate::dat::rename_apply::journal::write_journal(&lib.journal(), &journal).unwrap();
+            left.push(journal.transaction_id.clone());
+        }
+    }
+    assert_eq!(left.len(), 2);
+    let renamed = snapshot(&dir);
+
+    for id in &left {
+        let kept = crate::dat::rename_apply::resolve_leave_untouched(&lib.journal(), id).unwrap();
+        assert_eq!(
+            kept.recovery_resolution,
+            Some(RecoveryResolution::LeaveUntouched)
+        );
+        assert_eq!(kept.state, TransactionState::Applying, "state unchanged");
+    }
+    assert_eq!(snapshot(&dir), renamed, "Keep changes no file");
+
+    // After a restart, History's Undo of the group still puts every name back.
+    let message =
+        super::game_rename::undo_rename_group(&lib.journal(), &left[0], &no_cancel()).unwrap();
+    assert!(!message.is_empty());
+    assert_eq!(snapshot(&dir), before, "every name back after Keep");
+}
