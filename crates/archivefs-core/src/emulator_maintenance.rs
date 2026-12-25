@@ -1731,7 +1731,7 @@ pub fn apply_scheduled_plan_while(
             to_version: &item.to,
         };
         match flatpak_update_user_with(r, app_id, &item.emulator, record_dir, trigger) {
-            Ok(rec) if rec.from_commit != rec.to_commit => {
+            Ok(rec) if rec.changed() => {
                 out.installed.push(item.emulator.clone());
             }
             Ok(_) => {}
@@ -1886,6 +1886,15 @@ pub struct FlatpakUpdateRecord {
     pub to_commit: String,
     pub from_version: Option<String>,
     pub finished_unix: u64,
+}
+
+impl FlatpakUpdateRecord {
+    /// Whether the installed build really is another one than before. False
+    /// means the newest build was installed already: no update, no Undo.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.from_commit != self.to_commit
+    }
 }
 
 /// Written (fsynced) before an update starts, removed when the final record
@@ -2222,10 +2231,17 @@ fn flatpak_update_locked(
     };
     if to_commit == from_commit {
         let _ = std::fs::remove_file(&pending);
-        return match outcome {
-            Ok(_) => Ok(unchanged(&from_commit)),
-            Err(e) => Err(format!("{e} (nothing was changed)")),
-        };
+        // `flatpak update` ends successfully with "Nothing to do" when its
+        // source cannot be reached, so its answer alone proves nothing.
+        return Err(match (outcome, remote_commit) {
+            (Err(e), _) => format!("{e} (nothing was changed)"),
+            (Ok(_), Err(_)) => "its Flatpak source could not be reached. Check your internet \
+                 connection and try again; nothing was changed"
+                .into(),
+            (Ok(_), Ok(_)) => {
+                "Flatpak did not install the newer version it offers; nothing was changed".into()
+            }
+        });
     }
     let record = FlatpakUpdateRecord {
         app_id: app_id.to_string(),
@@ -2877,6 +2893,34 @@ mod tests {
             "nothing to update"
         );
         assert_eq!(latest_flatpak_records(dir.path()), vec![real]);
+    }
+
+    /// Seen in the window 2026-12-25: without a connection `flatpak update`
+    /// says "Nothing to do", ends successfully, and EmuWiz said "updated".
+    #[test]
+    fn an_update_that_changed_nothing_is_never_a_success() {
+        for (remote, words) in [
+            (Err("exited with 1".to_string()), "could not be reached"),
+            (Ok(c('b')), "did not install the newer version"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('a'))], &c('b'));
+            fake.script
+                .lock()
+                .unwrap()
+                .retain(|(_, prefix, _)| prefix != "remote-info");
+            let fake = fake.on("flatpak", "remote-info", vec![remote]);
+            let err =
+                flatpak_update_user_with(&fake, "app.x.Y", "Y", dir.path(), UpdateTrigger::User)
+                    .unwrap_err();
+            assert!(
+                err.contains(words) && err.contains("nothing was changed"),
+                "{err}"
+            );
+            assert!(fake.calls().iter().any(|l| l.contains("update --user")));
+            assert!(latest_flatpak_records(dir.path()).is_empty());
+            assert!(pending_flatpak_updates(dir.path()).is_empty());
+        }
     }
 
     #[test]

@@ -6068,7 +6068,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's file is no longer available where it was last seen."
                 }
                 LaunchPreflightErrorKind::ContentRequiresMount => {
-                    "This game's content needs to be mounted before it can launch."
+                    "EmuWiz could not start this game from inside its archive. Technical details say why. An unpacked copy of the game may work. Nothing was started."
                 }
                 LaunchPreflightErrorKind::IdentityUnresolved
                 | LaunchPreflightErrorKind::IdentityMismatch => {

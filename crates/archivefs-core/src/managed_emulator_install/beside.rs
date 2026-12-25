@@ -106,7 +106,8 @@ fn load(path: &Path) -> Result<BesideJournal, ManagedInstallError> {
 /// Every folder from the data root down to `installs` is a real directory of
 /// this user that nobody else can write to; nothing is a link.
 fn check_tree(data_root: &Path, installs: &Path) -> Result<(), ManagedInstallError> {
-    let me = fs::symlink_metadata(data_root).map_err(io)?.uid();
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
     for dir in installs.ancestors() {
         let meta = fs::symlink_metadata(dir).map_err(io)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -116,7 +117,7 @@ fn check_tree(data_root: &Path, installs: &Path) -> Result<(), ManagedInstallErr
             )));
         }
         if dir.starts_with(data_root)
-            && (meta.uid() != me || meta.permissions().mode() & 0o022 != 0)
+            && (meta.uid() != me || !crate::emulator_update::directory_is_private(&meta))
         {
             return Err(ManagedInstallError::InvalidPath(format!(
                 "the folder {} is not private to this user",
