@@ -236,9 +236,7 @@ pub fn file_blocker_in(
         // SAFETY: c is a valid NUL-terminated path.
         unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
     });
-    let private = std::fs::metadata(parent)
-        .map(|m| crate::emulator_update::directory_is_private(&m))
-        .unwrap_or(false);
+    let private = crate::emulator_update::directory_is_private(parent);
     if writable && !private {
         return Some(format!(
             "The folder {} can be written to by other people, so EmuWiz will not replace a program in it.",

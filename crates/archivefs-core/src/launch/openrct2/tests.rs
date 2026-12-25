@@ -544,20 +544,56 @@ fn version_probe_is_not_blocked_by_a_descendant_holding_the_pipe_or_by_a_flood()
 
 #[test]
 fn owner_and_mode_rules_cover_foreign_owners_without_needing_root() {
-    assert!(check_owner_and_mode(1000, 0o755, 1000).is_ok());
-    assert!(check_owner_and_mode(0, 0o755, 1000).is_ok());
+    use crate::only_owner_writes::{Accounts, Acl, Facts, Who};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("group"), "me:x:1000:\n").unwrap();
+    std::fs::write(
+        dir.path().join("passwd"),
+        "me:x:1000:1000::/home/me:/bin/sh\n",
+    )
+    .unwrap();
+    let accounts = Accounts {
+        group_file: dir.path().join("group"),
+        passwd_file: dir.path().join("passwd"),
+    };
+    let who = Who {
+        user: 1000,
+        group: 1000,
+    };
+    let check = |owner, mode, acl| {
+        check_owner_and_mode(
+            Facts {
+                owner,
+                group: 1000,
+                mode,
+            },
+            acl,
+            who,
+            &accounts,
+        )
+    };
+    assert!(check(1000, 0o755, Acl::Absent).is_ok());
+    assert!(check(0, 0o755, Acl::Absent).is_ok());
     assert!(
-        check_owner_and_mode(1001, 0o755, 1000)
+        check(1001, 0o755, Acl::Absent)
             .unwrap_err()
             .contains("another user")
     );
+    // 775 with the person's own private group is theirs; with another
+    // member in the group, or an access list, it is not.
+    assert!(check(1000, 0o775, Acl::Absent).is_ok());
     assert!(
-        check_owner_and_mode(1000, 0o775, 1000)
+        check(1000, 0o775, Acl::Present)
             .unwrap_err()
-            .contains("writable")
+            .contains("other users")
     );
     assert!(
-        check_owner_and_mode(1000, 0o4755, 1000)
+        check(1000, 0o757, Acl::Absent)
+            .unwrap_err()
+            .contains("other users")
+    );
+    assert!(
+        check(1000, 0o4755, Acl::Absent)
             .unwrap_err()
             .contains("setuid")
     );

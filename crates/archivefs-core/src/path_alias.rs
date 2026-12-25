@@ -82,9 +82,6 @@ pub fn launcher_target(path: &Path) -> Result<PathBuf, String> {
         ));
     }
     let mode = metadata.permissions().mode();
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
-    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
     if mode & 0o111 == 0 {
         return Err(format!(
             "{} leads to {}, which cannot be run",
@@ -92,16 +89,34 @@ pub fn launcher_target(path: &Path) -> Result<PathBuf, String> {
             target.display()
         ));
     }
-    // The program must belong to this user or to root, and nobody else may be
-    // able to change it: not everyone, and not a group shared with others (a
-    // user's own private group, the usual default, is fine).
-    let changeable_by_others = mode & 0o002 != 0 || (mode & 0o020 != 0 && metadata.gid() != egid);
-    if changeable_by_others || (metadata.uid() != euid && metadata.uid() != 0) {
-        return Err(format!(
-            "{} leads to {}, which other users on this computer can change",
-            path.display(),
-            target.display()
-        ));
+    // The program may be the person's own or a system file (root's), and
+    // nobody else may be able to change it: the one shared rule.
+    let verdict = crate::only_owner_writes::judge_open_file(
+        &std::fs::File::open(&target)
+            .map_err(|error| format!("{} cannot be opened: {error}", target.display()))?,
+        true,
+    );
+    if !verdict.is_safe() {
+        if verdict == crate::only_owner_writes::Verdict::OwnerNotShown {
+            return Err(format!(
+                "{} leads to {}, whose owner cannot be identified from in here",
+                path.display(),
+                target.display()
+            ));
+        }
+        return Err(if verdict.others_can_write() {
+            format!(
+                "{} leads to {}, which other users on this computer can change",
+                path.display(),
+                target.display()
+            )
+        } else {
+            format!(
+                "{} leads to {}, which its group may change; EmuWiz could not confirm that group is yours alone",
+                path.display(),
+                target.display()
+            )
+        });
     }
     Ok(target)
 }
@@ -208,11 +223,5 @@ mod tests {
                 .unwrap_err()
                 .contains("other users")
         );
-        // The usual user-private group (mode 775) is the owner's own: fine.
-        let own = dir.path().join("own");
-        program(&own, 0o775);
-        let to_own = dir.path().join("to-own");
-        std::os::unix::fs::symlink(&own, &to_own).unwrap();
-        assert!(launcher_target(&to_own).is_ok());
     }
 }

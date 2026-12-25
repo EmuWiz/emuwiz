@@ -355,7 +355,7 @@ fn the_folder_check_accepts_my_folders_and_refuses_shared_or_linked_ones() {
     }
     // The same rule as an ordinary update for the person's own group.
     mode(&root, 0o775);
-    let private = crate::emulator_update::directory_is_private(&std::fs::metadata(&root).unwrap());
+    let private = crate::emulator_update::directory_is_private(&root);
     assert_eq!(super::check_tree(&root, &installs).is_ok(), private);
     mode(&root, 0o755);
     // A link in the path is refused even when it leads to a folder of mine.
