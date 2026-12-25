@@ -109,7 +109,7 @@ impl EmulatorDownloadPageState {
             .map(|root| registered_beside(&root))
             .unwrap_or_default();
         self.beside_listed = match managed_root() {
-            Some(root) => self
+            Ok(root) => self
                 .beside_copies
                 .iter()
                 .map(|c| {
@@ -125,7 +125,7 @@ impl EmulatorDownloadPageState {
                     }
                 })
                 .collect(),
-            None => Vec::new(),
+            Err(_) => Vec::new(),
         };
     }
 
