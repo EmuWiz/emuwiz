@@ -264,10 +264,17 @@ pub fn beside_offer(emulator_id: &str, profile: BesideProfile) -> Result<(), Str
     if spec.distribution != EmulatorDistribution::GithubAppImage
         || crate::emulator_download::is_link_only(spec.id)
     {
-        return Err(format!(
-            "EmuWiz cannot install a second version of {}: it has no official download EmuWiz can check.",
-            spec.display_name
-        ));
+        return Err(if crate::emulator_download::is_link_only(spec.id) {
+            format!(
+                "EmuWiz does not download {} itself, so it cannot install a second version.",
+                spec.display_name
+            )
+        } else {
+            format!(
+                "EmuWiz cannot install a second version of {}: it has no official download EmuWiz can check.",
+                spec.display_name
+            )
+        });
     }
     match profile {
         BesideProfile::Shared => Err(
@@ -867,16 +874,27 @@ pub fn separate_start_environment_in(
 /// refused, and so is one that lies inside the copy's own folder.
 #[must_use]
 pub fn separate_copy_chosen_for(emulator: Option<&str>, path: &Path) -> bool {
-    separate_copy_chosen_among(SEPARATE_MEASURED, emulator, path)
+    separate_copy_chosen_among(SEPARATE_MEASURED, emulator, path, None)
 }
 
-fn separate_copy_chosen_among(ids: &[&str], emulator: Option<&str>, path: &Path) -> bool {
+/// [`separate_copy_chosen_for`] for the emulators `ids`, asking the copies
+/// registered in `data_root` (the app's own data folder when `None`).
+fn separate_copy_chosen_among(
+    ids: &[&str],
+    emulator: Option<&str>,
+    path: &Path,
+    data_root: Option<&Path>,
+) -> bool {
     let name = emulator.map(str::to_ascii_lowercase);
     let path_text = path.to_string_lossy().to_ascii_lowercase();
     ids.iter().any(|id| {
         let by_name = name.as_deref().is_some_and(|n| n.starts_with(id));
         let by_path = name.is_none() && path_text.contains(id);
-        (by_name || by_path) && separate_copy_chosen(id)
+        (by_name || by_path)
+            && match data_root {
+                Some(root) => separate_copy_chosen_in(root, id),
+                None => separate_copy_chosen(id),
+            }
     })
 }
 

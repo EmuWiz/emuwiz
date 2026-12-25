@@ -512,7 +512,7 @@ fn the_offer_is_one_answer_and_the_installer_obeys_it() {
     assert!(
         beside_offer("duckstation", BesideProfile::Separate)
             .unwrap_err()
-            .contains("has not shown")
+            .contains("does not download DuckStation itself")
     );
     assert!(beside_offer("nonsense", BesideProfile::Shared).is_err());
     // The installer refuses what the offer refuses, before anything is made.
@@ -745,7 +745,12 @@ fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
     let ordinary = Path::new("/home/p/.config/mgba/saves/a.sav");
     let elsewhere = Path::new("/home/p/Documents/a.sav");
     // Not chosen: never refuses.
-    assert!(!separate_copy_chosen_among(&["mgba"], None, ordinary));
+    assert!(!separate_copy_chosen_among(
+        &["mgba"],
+        None,
+        ordinary,
+        Some(&root)
+    ));
     set_in_memory_for_test(
         "mgba",
         Some(Choice::Path {
@@ -756,19 +761,32 @@ fn an_unknown_emulator_is_decided_by_the_folder_a_write_lands_in() {
     assert!(separate_copy_chosen_among(
         &["mgba"],
         Some("MGBA"),
-        elsewhere
+        elsewhere,
+        Some(&root)
     ));
     assert!(separate_copy_chosen_among(
         &["mgba"],
         Some("MgbaGraphic"),
-        elsewhere
+        elsewhere,
+        Some(&root)
     ));
-    assert!(separate_copy_chosen_among(&["mgba"], None, ordinary));
-    assert!(!separate_copy_chosen_among(&["mgba"], None, elsewhere));
+    assert!(separate_copy_chosen_among(
+        &["mgba"],
+        None,
+        ordinary,
+        Some(&root)
+    ));
+    assert!(!separate_copy_chosen_among(
+        &["mgba"],
+        None,
+        elsewhere,
+        Some(&root)
+    ));
     assert!(!separate_copy_chosen_among(
         &["mgba"],
         Some("retroarch"),
-        ordinary
+        ordinary,
+        Some(&root)
     ));
 }
 
