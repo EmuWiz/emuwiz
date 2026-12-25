@@ -16,7 +16,7 @@ use crate::bios_projection::{
     inspect_master_root, plan_for_emulator, rollback_plan,
 };
 use crate::emulator_download::{EmulatorHttpResponse, EmulatorTransferContext, sha256_hex};
-use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+use crate::emulator_install_choice::{Choice, set};
 use crate::patch_manager::{
     PreviewAdapter, PreviewIdentity, PreviewIdentityKind, PreviewIdentityState,
     PreviewMatchStrength, PreviewSourceItem, SharedApplyConfirmation, SharedApplyOptions,
@@ -178,7 +178,7 @@ impl Player {
     }
 
     fn choose_existing(&self) {
-        set_in_memory_for_test(
+        set(
             self.emulator,
             Some(Choice::Path {
                 path: self.existing.clone(),
