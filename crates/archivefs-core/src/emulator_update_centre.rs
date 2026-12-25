@@ -121,11 +121,6 @@ fn cannot_prepare(emulator: InventoryEmulator) -> Option<String> {
         || "from the emulator's own website".to_string(),
         |page| format!("from its official page, {page}"),
     );
-    if emulator == InventoryEmulator::Mgba {
-        return Some(format!(
-            "mGBA publishes no checksum EmuWiz could check a download against, so EmuWiz will not replace it. Get a newer version {where_to}."
-        ));
-    }
     let can_fetch =
         emulator_download_spec(&emulator.label().to_ascii_lowercase()).is_some_and(|spec| {
             spec.distribution == crate::emulator_download::EmulatorDistribution::GithubAppImage
@@ -674,6 +669,18 @@ mod tests {
         assert_eq!(InstallMethod::of(&user), InstallMethod::FlatpakUser);
         assert_eq!(InstallMethod::of(&system), InstallMethod::FlatpakSystem);
         assert!(auto_unavailable_reason(&user).unwrap().contains("Flatpak"));
+    }
+
+    /// mGBA is not refused by name: the download path itself refuses a release
+    /// that publishes no digest, so a release with one can be updated.
+    #[test]
+    fn mgba_is_not_refused_by_name() {
+        let mgba = install(
+            InventoryEmulator::Mgba,
+            "/home/u/Applications/mGBA/mGBA.AppImage",
+            InstallationType::AppImage,
+        );
+        assert!(auto_unavailable_reason(&mgba).is_none());
     }
 
     #[test]

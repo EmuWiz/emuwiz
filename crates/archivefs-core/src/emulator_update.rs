@@ -5,6 +5,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -245,10 +247,24 @@ impl std::error::Error for UpdateExecutionError {}
 
 pub trait UpdateDownloader {
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError>;
+
+    /// Lets the page watch and stop a download: `cancel` set ends it before
+    /// anything is replaced; `received` / `total` (0 = unknown) count bytes.
+    fn watch(&mut self, _watch: DownloadWatch) {}
+}
+
+/// Shared with the page: stop a download and read how far it is.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadWatch {
+    pub cancel: Arc<AtomicBool>,
+    pub received: Arc<AtomicU64>,
+    pub total: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
-pub struct HttpsUpdateDownloader;
+pub struct HttpsUpdateDownloader {
+    watch: Option<DownloadWatch>,
+}
 
 /// Hosts a release asset download may legitimately be redirected to: GitHub
 /// answers an asset URL with a redirect to its own download hosts.
@@ -282,6 +298,10 @@ pub(crate) fn next_redirect_hop(current: &str, location: &str) -> Result<String,
 }
 
 impl UpdateDownloader for HttpsUpdateDownloader {
+    fn watch(&mut self, watch: DownloadWatch) {
+        self.watch = Some(watch);
+    }
+
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError> {
         if !url.starts_with("https://") {
             return Err(UpdateExecutionError::Download(
@@ -297,7 +317,10 @@ impl UpdateDownloader for HttpsUpdateDownloader {
                 .http_status_as_error(false)
                 .timeout_global(Some(DOWNLOAD_CEILING))
                 .timeout_connect(Some(DOWNLOAD_ANSWER))
-                .timeout_recv_response(Some(DOWNLOAD_ANSWER))
+                // The answer limit would also run while the body is read
+                // (ureq 3): only silence may end a download, never its length.
+                .timeout_recv_response(None)
+                .timeout_recv_body(Some(DOWNLOAD_ANSWER))
         })
         .new_agent();
         let mut current = url.to_string();
@@ -334,9 +357,43 @@ impl UpdateDownloader for HttpsUpdateDownloader {
         let mut response =
             response.ok_or_else(|| UpdateExecutionError::Download("too many redirects".into()))?;
         let output = destination;
+        if let Some(watch) = &self.watch {
+            let total = response
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            watch.total.store(total, Ordering::Relaxed);
+            watch.received.store(0, Ordering::Relaxed);
+        }
         let mut limited = response.body_mut().as_reader().take(MAX_UPDATE_BYTES + 1);
-        let copied = std::io::copy(&mut limited, output)
-            .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+        let mut copied = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            if self
+                .watch
+                .as_ref()
+                .is_some_and(|w| w.cancel.load(Ordering::Relaxed))
+            {
+                return Err(UpdateExecutionError::Download(
+                    "cancelled; nothing was replaced".into(),
+                ));
+            }
+            let read = limited
+                .read(&mut chunk)
+                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            output
+                .write_all(&chunk[..read])
+                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+            copied += read as u64;
+            if let Some(watch) = &self.watch {
+                watch.received.store(copied, Ordering::Relaxed);
+            }
+        }
         if copied > MAX_UPDATE_BYTES {
             return Err(UpdateExecutionError::Download(
                 "download exceeded size limit".into(),
@@ -2735,7 +2792,7 @@ pub fn compare_installation(
                         metadata.source,
                         metadata.provenance,
                         UpdateStatus::UpdateAvailable,
-                        Some("The installed version is unknown: this file is not the newest official release: it may be older, or a build or change of your own. EmuWiz never updates by itself; if you update, the old file is kept and Undo puts back exactly that file.".into()),
+                        Some("The installed version is unknown: this file differs from the newest official release; it may be older, newer or a build of your own. EmuWiz never updates by itself; if you update, the old file is kept and Undo puts back exactly that file.".into()),
                     ),
                     _ => (
                         Some(metadata.version),
@@ -2778,19 +2835,35 @@ pub fn compare_installation(
                     &metadata.version,
                 )
             } {
-                let status = match ordering {
-                    std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
-                    std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
-                    std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
-                };
-                (
-                    Some(metadata.version),
-                    channel,
-                    metadata.source,
-                    metadata.provenance,
-                    status,
-                    None,
-                )
+                // The file itself outranks its label: byte-identical to the
+                // newest official file means up to date, whatever it is called.
+                if ordering == std::cmp::Ordering::Less
+                    && unknown_version_matches_release(installation, &metadata.asset_digests)
+                        == Some(true)
+                {
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpToDate,
+                        Some("The file is exactly the newest official release (its SHA-256 matches the published one), whatever its version label says.".into()),
+                    )
+                } else {
+                    let status = match ordering {
+                        std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
+                        std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
+                        std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
+                    };
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        status,
+                        None,
+                    )
+                }
             } else {
                 (
                     Some(metadata.version),

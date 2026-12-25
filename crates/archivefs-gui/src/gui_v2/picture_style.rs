@@ -9,9 +9,15 @@
 //! hands the style to the emulator for that launch only. The panel never
 //! changes which emulator plays the game.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use archivefs_core::apollo::dolphin::{
+    DOLPHIN_EMULATOR_ID, DRIVER_NOTICE as DOLPHIN_DRIVER_NOTICE, DolphinDisplayCapabilities,
+    FLATPAK_NOTICE as DOLPHIN_FLATPAK_NOTICE, SESSION_NOTICE as DOLPHIN_SESSION_NOTICE,
+    game_file_note, game_settings_folder, installed_version_text, read_game_file,
+    settings_for as dolphin_settings, shadowed_by_game_file,
+};
 use archivefs_core::apollo::fsuae::{
     FsUaeDisplayCapabilities, detect_fsuae_capabilities, fsuae_preset_options,
 };
@@ -103,6 +109,24 @@ enum RetroArchDiscovery {
     Done(ProfileRef, Option<RetroArchInstallDisplay>),
 }
 
+/// What the Dolphin panel needs, read off the interface thread.
+#[derive(Debug, Clone, Default)]
+struct DolphinPanel {
+    capabilities: Option<DolphinDisplayCapabilities>,
+    /// A Flatpak Dolphin: the styles are not proven there, so none is offered.
+    flatpak: bool,
+    /// The text of the player's own file for this game, when it exists.
+    game_ini: Option<String>,
+}
+
+#[derive(Default)]
+enum DolphinDiscovery {
+    #[default]
+    NotStarted,
+    Running(String, Receiver<DolphinPanel>),
+    Done(String, DolphinPanel),
+}
+
 /// Shown with every RetroArch style: what happens to the person's RetroArch
 /// settings during a styled game.
 pub(super) const SESSION_SETTINGS_NOTICE: &str = "Settings you change in RetroArch's own menu during a styled game are saved when you quit, as usual. The picture style itself is never saved into RetroArch's settings, so your other games are not affected. If you close EmuWiz while the game is running, that session's menu changes are not saved.";
@@ -112,6 +136,7 @@ enum Route<'a> {
     FsUae(&'a FsUaeInstall),
     RetroArch(&'a RetroArchInstallDisplay),
     Mame(&'a MameDisplayCapabilities),
+    Dolphin(&'a DolphinPanel),
 }
 
 impl Route<'_> {
@@ -120,6 +145,7 @@ impl Route<'_> {
             Route::FsUae(_) => FSUAE_EMULATOR_ID,
             Route::RetroArch(_) => RETROARCH_EMULATOR_ID,
             Route::Mame(_) => MAME_EMULATOR_ID,
+            Route::Dolphin(_) => DOLPHIN_EMULATOR_ID,
         }
     }
 
@@ -128,6 +154,7 @@ impl Route<'_> {
             Route::FsUae(_) => "FS-UAE's own settings",
             Route::RetroArch(_) => "RetroArch's own settings",
             Route::Mame(_) => "MAME's own settings",
+            Route::Dolphin(_) => "Dolphin's own settings",
         }
     }
 
@@ -146,6 +173,15 @@ impl Route<'_> {
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
             Route::Mame(capabilities) => capabilities.support(preset).map(|_| ()),
+            Route::Dolphin(panel) if panel.flatpak => Err(DOLPHIN_FLATPAK_NOTICE.to_string()),
+            Route::Dolphin(panel) => match &panel.capabilities {
+                Some(caps) if caps.supports(preset) => Ok(()),
+                Some(caps) if caps.version.is_some() && dolphin_settings(preset).is_none() => Err(
+                    "Dolphin shows this style through its own shader settings, which EmuWiz does not set yet."
+                        .to_string(),
+                ),
+                _ => Err("Not available for this Dolphin yet: EmuWiz could not confirm a Dolphin version (2503 or newer) it knows these options for.".to_string()),
+            },
         }
     }
 
@@ -205,6 +241,28 @@ impl Route<'_> {
                     }
                 }
             }
+            Route::Dolphin(panel) => {
+                match selected.and_then(|p| dolphin_settings(p).map(|s| (p, s))) {
+                    Some((preset, settings))
+                        if panel
+                            .capabilities
+                            .as_ref()
+                            .is_some_and(|c| c.supports(preset)) =>
+                    {
+                        let text = settings
+                            .iter()
+                            .map(|s| format!("{} = {}", s.name, s.value))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.label("Dolphin options added at launch only (Dolphin's settings files are not changed):");
+                        ui.monospace(text);
+                    }
+                    Some(_) => {}
+                    None => {
+                        ui.label("No options are added: Dolphin uses its own settings.");
+                    }
+                }
+            }
             Route::Mame(capabilities) => {
                 match &capabilities.source {
                     Some(source) => ui.label(format!(
@@ -241,6 +299,7 @@ pub(super) struct PictureStyleState {
     discovery: Discovery,
     retroarch: RetroArchDiscovery,
     mame: MameDiscovery,
+    dolphin: DolphinDiscovery,
     /// The style highlighted in the list; `None` = the emulator's own settings.
     selected: Option<Option<VisualPreset>>,
     all_games: bool,
@@ -396,6 +455,74 @@ impl PictureStyleState {
         }
     }
 
+    /// The Dolphin version and the player's own file for this game, read off
+    /// the interface thread; `None` while that is running.
+    fn dolphin_panel(
+        &mut self,
+        ctx: &egui::Context,
+        target: &DisplayTarget,
+    ) -> Option<DolphinPanel> {
+        let key = format!(
+            "{}|{}",
+            target.profile_id.as_deref().unwrap_or(""),
+            target.game_key.as_deref().unwrap_or("")
+        );
+        let stale = match &self.dolphin {
+            DolphinDiscovery::NotStarted => true,
+            DolphinDiscovery::Running(k, _) | DolphinDiscovery::Done(k, _) => *k != key,
+        };
+        if stale {
+            let (tx, rx) = mpsc::channel();
+            let repaint = ctx.clone();
+            let flatpak = target.profile_id.as_deref().is_some_and(|id| {
+                let id = id.to_ascii_lowercase();
+                id.contains("flatpak") || id.contains("dolphinemu")
+            });
+            let game = target.game_key.clone().unwrap_or_default();
+            std::thread::Builder::new()
+                .name("apollo-dolphin-discovery".into())
+                .spawn(move || {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let version = installed_version_text(
+                        flatpak,
+                        Path::new(if flatpak {
+                            "/usr/bin/flatpak"
+                        } else {
+                            "/usr/bin/dolphin-emu"
+                        }),
+                        home.as_deref(),
+                    );
+                    let game_ini = home
+                        .as_deref()
+                        .and_then(|h| read_game_file(&game_settings_folder(flatpak, h), &game));
+                    let _ = tx.send(DolphinPanel {
+                        flatpak,
+                        capabilities: Some(DolphinDisplayCapabilities::from_version_text(
+                            version.as_deref(),
+                        )),
+                        game_ini,
+                    });
+                    repaint.request_repaint();
+                })
+                .ok();
+            self.dolphin = DolphinDiscovery::Running(key.clone(), rx);
+        }
+        if let DolphinDiscovery::Running(k, rx) = &self.dolphin {
+            let k = k.clone();
+            match rx.try_recv() {
+                Ok(found) => self.dolphin = DolphinDiscovery::Done(k, found),
+                Err(TryRecvError::Disconnected) => {
+                    self.dolphin = DolphinDiscovery::Done(k, DolphinPanel::default());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        match &self.dolphin {
+            DolphinDiscovery::Done(_, found) => Some(found.clone()),
+            _ => None,
+        }
+    }
+
     fn store(&self) -> Result<PathBuf, String> {
         default_display_presets_path()
     }
@@ -456,6 +583,25 @@ pub(super) fn offered_for(platform: &str, target: Option<&DisplayTarget>) -> boo
         || (is_retroarch_style_system(platform)
             && target.is_some_and(|t| t.retroarch_profile.is_some()))
         || (is_mame_style_platform(platform) && target.is_some_and(plays_in_mame))
+        || (DOLPHIN_STYLES_SHOWN
+            && is_dolphin_style_platform(platform)
+            && target.is_some_and(plays_in_dolphin))
+}
+
+/// Dolphin's styles are shown for GameCube and Wii: a real, isolated start
+/// showed the internal resolution and 4x anti-aliasing change the picture, the
+/// player's own game file win, and Dolphin's settings files stay unchanged.
+/// Not with the Flatpak Dolphin, which has not been measured.
+const DOLPHIN_STYLES_SHOWN: bool = true;
+
+/// GameCube and Wii games, which standalone Dolphin can style.
+pub(super) fn is_dolphin_style_platform(platform: &str) -> bool {
+    matches!(platform, "GameCube" | "Wii")
+}
+
+fn plays_in_dolphin(target: &DisplayTarget) -> bool {
+    target.retroarch_profile.is_none()
+        && target.adapter_id.eq_ignore_ascii_case(DOLPHIN_EMULATOR_ID)
 }
 
 /// Arcade and Neo Geo games, which standalone MAME can style.
@@ -489,6 +635,7 @@ pub(super) fn show(
     }
     let retroarch_install;
     let mame_capabilities;
+    let dolphin_panel;
     let fsuae_installs;
     let route = if let Some(profile) = target.and_then(|t| t.retroarch_profile) {
         match state.retroarch(ui.ctx(), profile) {
@@ -511,6 +658,20 @@ pub(super) fn show(
             Some(Some(install)) => {
                 retroarch_install = install;
                 Route::RetroArch(&retroarch_install)
+            }
+        }
+    } else if let Some(dolphin_target) = target.filter(|t| plays_in_dolphin(t)) {
+        match state.dolphin_panel(ui.ctx(), dolphin_target) {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking which picture styles your Dolphin supports…");
+                });
+                return;
+            }
+            Some(found) => {
+                dolphin_panel = found;
+                Route::Dolphin(&dolphin_panel)
             }
         }
     } else if target.is_some_and(plays_in_mame) {
@@ -635,6 +796,16 @@ pub(super) fn show(
             Err(missing) => unavailable.push((preset, missing)),
         }
     }
+    // Never an empty panel: when nothing can be offered, say why and what
+    // to do, in front.
+    if unavailable.len() == VisualPreset::ALL.len()
+        && let Some((_, why)) = unavailable.first()
+    {
+        ui.label(format!(
+            "No picture style can be offered for this game right now: {}. Check the emulator in Emulator Setup; until then the game plays with {own}.",
+            why.trim_end_matches('.')
+        ));
+    }
 
     ui.add_space(4.0);
     // Wrapped: a long system name must not widen the panel past the window.
@@ -723,6 +894,28 @@ pub(super) fn show(
             _ => ui.visuals().text_color(),
         };
         ui.label(egui::RichText::new(text).color(colour));
+    }
+
+    if let Route::Dolphin(panel) = &route
+        && let Some(preset) = selected
+        && panel
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.supports(preset))
+    {
+        ui.label(
+            "If this game starts with a Dolphin EmuWiz can confirm (2503 or newer), it is shown with this style; otherwise it starts as usual.",
+        );
+        let shadowed = panel
+            .game_ini
+            .as_deref()
+            .map(|ini| shadowed_by_game_file(preset, ini))
+            .unwrap_or_default();
+        if let Some(note) = game_file_note(&shadowed) {
+            ui.label(note);
+        }
+        ui.label(DOLPHIN_DRIVER_NOTICE);
+        ui.label(DOLPHIN_SESSION_NOTICE);
     }
 
     technical_details(ui, ("apollo_picture_details", game_id), |ui| {
@@ -834,6 +1027,32 @@ mod tests {
         assert!(offered_for("Amiga", None));
         assert!(!offered_for("Arcade", None));
         assert!(!offered_for("Nintendo DS", Some(&target(None))));
+    }
+
+    #[test]
+    fn gamecube_and_wii_games_get_the_panel_only_when_they_play_in_standalone_dolphin() {
+        let dolphin = DisplayTarget {
+            platform_id: "GameCube".into(),
+            game_key: Some("GALE01".into()),
+            adapter_id: "dolphin".into(),
+            profile_id: Some("dolphin-native".into()),
+            retroarch_profile: None,
+        };
+        let qualifies = |platform: &str, t: Option<&DisplayTarget>| {
+            is_dolphin_style_platform(platform) && t.is_some_and(plays_in_dolphin)
+        };
+        assert!(qualifies("GameCube", Some(&dolphin)));
+        assert!(qualifies("Wii", Some(&dolphin)));
+        assert!(!qualifies("GameCube", None));
+        assert!(!qualifies("SNES", Some(&dolphin)));
+        let other = DisplayTarget {
+            adapter_id: "duckstation".into(),
+            ..dolphin.clone()
+        };
+        assert!(!qualifies("GameCube", Some(&other)));
+        // Hidden until a real start has shown the options work.
+        assert!(offered_for("GameCube", Some(&dolphin)));
+        assert!(offered_for("Wii", Some(&dolphin)));
     }
 
     #[test]

@@ -47,17 +47,16 @@ use crate::patch_manager::{
     AzaharDiscoveryRoots, AzaharEvidenceState, CemuKeysState, CemuMlcState,
     CemuProfileDiscoveryRoots, DolphinProfileDiscovery, DolphinProfileDiscoveryRoots,
     DuckStationProfileDiscovery, DuckStationProfileDiscoveryRoots, EmulatorProfileSelection,
-    Pcsx2ProfileDiscovery, Pcsx2ProfileDiscoveryRoots, PpssppInstallationType, PpssppLaunchBlocker,
+    Pcsx2ProfileDiscovery, Pcsx2ProfileDiscoveryRoots, PpssppLaunchBlocker,
     PpssppLaunchBlockerKind, PpssppProfileDiscovery, PpssppProfileDiscoveryRoots, Rpcs3GameRequest,
-    Rpcs3InstallationType, Rpcs3LaunchBlocker, Rpcs3LaunchBlockerKind, Rpcs3ProfileDiscovery,
-    Rpcs3ProfileDiscoveryRoots, XemuGameRequest, XemuInstallationType, XemuLaunchBlocker,
-    XemuLaunchBlockerKind, XemuProfileDiscovery, XemuProfileDiscoveryRoots, XemuSystemFileState,
-    XeniaLaunchBlocker, XeniaLaunchBlockerKind, XeniaProfileDiscovery, XeniaProfileDiscoveryRoots,
-    discover_azahar_executable, discover_azahar_profile, discover_cemu_profiles,
-    discover_dolphin_profiles, discover_duckstation_profiles, discover_pcsx2_profiles,
-    discover_ppsspp_profiles, discover_rpcs3_profiles, discover_xemu_profiles,
-    discover_xenia_profiles, inspect_rpcs3_game, inspect_xemu_game,
-    resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
+    Rpcs3LaunchBlocker, Rpcs3LaunchBlockerKind, Rpcs3ProfileDiscovery, Rpcs3ProfileDiscoveryRoots,
+    XemuGameRequest, XemuLaunchBlocker, XemuLaunchBlockerKind, XemuProfileDiscovery,
+    XemuProfileDiscoveryRoots, XemuSystemFileState, XeniaLaunchBlocker, XeniaLaunchBlockerKind,
+    XeniaProfileDiscovery, XeniaProfileDiscoveryRoots, discover_azahar_executable,
+    discover_azahar_profile, discover_cemu_profiles, discover_dolphin_profiles,
+    discover_duckstation_profiles, discover_pcsx2_profiles, discover_ppsspp_profiles,
+    discover_rpcs3_profiles, discover_xemu_profiles, discover_xenia_profiles, inspect_rpcs3_game,
+    inspect_xemu_game, resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
     resolve_xemu_native_launch_binding, resolve_xenia_launch_binding_with, select_dolphin_profile,
 };
 
@@ -1862,24 +1861,7 @@ pub fn assess_xemu_readiness(
                     .as_ref()
                     .ok()
                     .map(|binding| EncodedPath::from_path(&binding.executable)),
-                binding_problem: binding.as_ref().err().map(|blocker| {
-                    if let Some(candidate) = profile.executable_candidates.iter().find(|candidate| {
-                        candidate.installation_type != XemuInstallationType::Native
-                    }) {
-                        format!(
-                            "{} executable found at {}; EmuWiz has not enabled direct launch for this installation form",
-                            match candidate.installation_type {
-                                XemuInstallationType::Portable => "Portable/AppImage xemu",
-                                XemuInstallationType::FlatpakUser => "Flatpak xemu",
-                                XemuInstallationType::Explicit => "Configured xemu",
-                                XemuInstallationType::Native => "Native xemu",
-                            },
-                            candidate.path.display()
-                        )
-                    } else {
-                        xemu_binding_problem(blocker)
-                    }
-                }),
+                binding_problem: binding.as_ref().err().map(xemu_binding_problem),
                 mcpx: health.mcpx,
                 flash_bios: health.flash_bios,
                 eeprom: health.eeprom,
@@ -2268,24 +2250,7 @@ pub fn assess_ppsspp_readiness(
                     .as_ref()
                     .ok()
                     .map(|binding| EncodedPath::from_path(&binding.executable)),
-                binding_problem: binding.as_ref().err().map(|blocker| {
-                    if let Some(candidate) = profile.executable_candidates.iter().find(|candidate| {
-                        candidate.installation_type != PpssppInstallationType::Native
-                    }) {
-                        format!(
-                            "{} executable found at {}; EmuWiz has not enabled direct launch for this installation form",
-                            match candidate.installation_type {
-                                PpssppInstallationType::Portable => "Portable/AppImage PPSSPP",
-                                PpssppInstallationType::FlatpakUser => "Flatpak PPSSPP",
-                                PpssppInstallationType::Explicit => "Configured PPSSPP",
-                                PpssppInstallationType::Native => "Native PPSSPP",
-                            },
-                            candidate.path.display()
-                        )
-                    } else {
-                        ppsspp_binding_problem(blocker)
-                    }
-                }),
+                binding_problem: binding.as_ref().err().map(ppsspp_binding_problem),
             }
         })
         .collect()
@@ -2442,24 +2407,7 @@ pub fn assess_rpcs3_readiness(
                     .as_ref()
                     .ok()
                     .map(|binding| EncodedPath::from_path(&binding.executable)),
-                binding_problem: binding.as_ref().err().map(|blocker| {
-                    if let Some(candidate) = profile.executable_candidates.iter().find(|candidate| {
-                        candidate.installation_type != Rpcs3InstallationType::Native
-                    }) {
-                        format!(
-                            "{} executable found at {}; EmuWiz has not enabled direct launch for this installation form",
-                            match candidate.installation_type {
-                                Rpcs3InstallationType::Portable => "Portable/AppImage RPCS3",
-                                Rpcs3InstallationType::FlatpakUser => "Flatpak RPCS3",
-                                Rpcs3InstallationType::Explicit => "Configured RPCS3",
-                                Rpcs3InstallationType::Native => "Native RPCS3",
-                            },
-                            candidate.path.display()
-                        )
-                    } else {
-                        rpcs3_binding_problem(blocker)
-                    }
-                }),
+                binding_problem: binding.as_ref().err().map(rpcs3_binding_problem),
                 firmware: rpcs3_firmware_readiness(&health.firmware),
             }
         })

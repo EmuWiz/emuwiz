@@ -49,6 +49,68 @@ pub fn dedup_by_real_path<T>(items: &mut Vec<T>, path_of: impl Fn(&T) -> &Path) 
     });
 }
 
+/// A launcher the player reaches through a link (`~/.local/bin/x64sc` pointing
+/// at the real program): the final regular executable it leads to, so that
+/// EmuWiz binds and starts that file, never the link. A path that is not a link
+/// is returned as it is (the caller's own checks apply). A link is refused when
+/// it is dangling or loops, when its target is not a regular executable file, or
+/// when its target can be changed by other users (group or world writable).
+///
+/// # Errors
+/// The reason, in plain words, the link cannot be followed safely.
+#[cfg(unix)]
+pub fn launcher_target(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let link = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("{} cannot be inspected: {error}", path.display()))?;
+    if !link.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    let target = std::fs::canonicalize(path).map_err(|_| {
+        format!(
+            "{} is a link that leads nowhere (broken or looping)",
+            path.display()
+        )
+    })?;
+    let metadata = std::fs::metadata(&target)
+        .map_err(|error| format!("{} cannot be inspected: {error}", target.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "{} leads to {}, which is not a program file",
+            path.display(),
+            target.display()
+        ));
+    }
+    let mode = metadata.permissions().mode();
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if mode & 0o111 == 0 {
+        return Err(format!(
+            "{} leads to {}, which cannot be run",
+            path.display(),
+            target.display()
+        ));
+    }
+    // The program must belong to this user or to root, and nobody else may be
+    // able to change it: not everyone, and not a group shared with others (a
+    // user's own private group, the usual default, is fine).
+    let changeable_by_others = mode & 0o002 != 0 || (mode & 0o020 != 0 && metadata.gid() != egid);
+    if changeable_by_others || (metadata.uid() != euid && metadata.uid() != 0) {
+        return Err(format!(
+            "{} leads to {}, which other users on this computer can change",
+            path.display(),
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
+#[cfg(not(unix))]
+pub fn launcher_target(path: &Path) -> Result<PathBuf, String> {
+    Ok(path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +152,67 @@ mod tests {
         ];
         dedup_by_real_path(&mut paths, |p| p.as_path());
         assert_eq!(paths.len(), 2);
+    }
+
+    #[cfg(unix)]
+    fn program(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_link_leads_to_its_regular_program_and_unsafe_ones_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-program");
+        program(&real, 0o755);
+        let link = dir.path().join("launcher");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // A link resolves to the final file; a plain file stays as it is.
+        assert_eq!(
+            launcher_target(&link).unwrap(),
+            std::fs::canonicalize(&real).unwrap()
+        );
+        assert_eq!(launcher_target(&real).unwrap(), real);
+        // Dangling, looping, not executable, not a file, writable by others.
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(launcher_target(&dangling).unwrap_err().contains("nowhere"));
+        let (a, b) = (dir.path().join("loop-a"), dir.path().join("loop-b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert!(launcher_target(&a).unwrap_err().contains("nowhere"));
+        let plain = dir.path().join("plain");
+        program(&plain, 0o644);
+        let to_plain = dir.path().join("to-plain");
+        std::os::unix::fs::symlink(&plain, &to_plain).unwrap();
+        assert!(
+            launcher_target(&to_plain)
+                .unwrap_err()
+                .contains("cannot be run")
+        );
+        let to_dir = dir.path().join("to-dir");
+        std::os::unix::fs::symlink(dir.path(), &to_dir).unwrap();
+        assert!(
+            launcher_target(&to_dir)
+                .unwrap_err()
+                .contains("not a program file")
+        );
+        let open = dir.path().join("open");
+        program(&open, 0o757);
+        let to_open = dir.path().join("to-open");
+        std::os::unix::fs::symlink(&open, &to_open).unwrap();
+        assert!(
+            launcher_target(&to_open)
+                .unwrap_err()
+                .contains("other users")
+        );
+        // The usual user-private group (mode 775) is the owner's own: fine.
+        let own = dir.path().join("own");
+        program(&own, 0o775);
+        let to_own = dir.path().join("to-own");
+        std::os::unix::fs::symlink(&own, &to_own).unwrap();
+        assert!(launcher_target(&to_own).is_ok());
     }
 }
