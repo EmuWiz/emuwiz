@@ -8,7 +8,7 @@
 //! expected name was there at that check; the table has no hashes, so it is not
 //! proof the file is the right one.
 
-use crate::bios_projection::{BiosMatchStatus, BiosProjectionPlan};
+use crate::bios_projection::BiosProjectionPlan;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -59,12 +59,13 @@ pub fn results_from_plans(plans: &[BiosProjectionPlan], checked_at: u64) -> Vec<
             if requirement.expected_filenames.is_empty() {
                 continue;
             }
-            let found = found.as_ref().is_some_and(|evidence| {
-                matches!(
-                    evidence.match_status,
-                    BiosMatchStatus::VerifiedMatch | BiosMatchStatus::FilenameOnly
-                )
-            });
+            // A plan holds the one file found by an expected name; when two
+            // of the names were there it holds none, but says so in a warning.
+            let ambiguous = format!(
+                "{} has ambiguous or conflicting source evidence.",
+                requirement.name
+            );
+            let found = found.is_some() || plan.warnings.contains(&ambiguous);
             match results.iter_mut().find(|r| r.kind == requirement.name) {
                 Some(known) => known.found |= found,
                 None => results.push(KindResult {
@@ -173,6 +174,14 @@ mod tests {
                 .iter()
                 .all(|r| r.kind != "BIOS/device ROM dependencies")
         );
+
+        // Two of the expected names in the folder: a file by name is there.
+        let both = tempfile::tempdir().unwrap();
+        std::fs::write(both.path().join("SCPH-10000.BIN"), b"x").unwrap();
+        std::fs::write(both.path().join("SCPH-30004R.BIN"), b"y").unwrap();
+        let both = plan_projections(&inspect_master_root(both.path()).unwrap()).plans;
+        let both = results_from_plans(&both, 7);
+        assert!(both.iter().find(|r| r.kind == "PS2 BIOS").unwrap().found);
 
         // Persisted and read back unchanged.
         let file = dir.path().join(FILE_NAME);
