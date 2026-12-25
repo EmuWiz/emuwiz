@@ -10811,6 +10811,19 @@ impl Database {
             .map_err(|error| db_error("failed to read expected DAT identity row", error))
     }
 
+    /// The entry names of one catalogue's persisted expected inventory.
+    pub fn expected_dat_entry_names(&self, dat_source_id: &str) -> Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT display_name FROM dat_expected_entries WHERE dat_source_id = ?1")
+            .map_err(|error| db_error("failed to prepare expected DAT name query", error))?;
+        let rows = statement
+            .query_map(params![dat_source_id], |row| row.get::<_, String>(0))
+            .map_err(|error| db_error("failed to run expected DAT name query", error))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|error| db_error("failed to read expected DAT name row", error))
+    }
+
     /// The metadata row for `dat_source_id`'s persisted expected inventory,
     /// or `None` when no successful validation has ever captured one. One
     /// primary-key lookup, no re-parse.

@@ -43,6 +43,11 @@ pub enum GameVerdict {
     /// listed in none. Says nothing against the file; the catalogues may not
     /// list this release.
     NoMatchInInstalled,
+    /// Like [`Self::NoMatchInInstalled`], but an installed catalogue that is
+    /// not in use for this system (a list of cover discs, say, which only a
+    /// person chooses) has an entry with this game's title. A hint to choose
+    /// that list; nothing is named from the title, only a hash match names.
+    InUnusedCatalogue { catalogues: Vec<String> },
     /// No installed catalogue can check this game's system, or the one that
     /// could cannot be used now. The reason is plain words for the person.
     NeedsCatalogue { reason: String },
@@ -173,6 +178,23 @@ pub fn verify_games(
 
     let after = saved_rows(database_path, &configured, games)?;
     let known = known_games(database_path, games)?;
+    // "Listed in none of the installed catalogues" is only ever said of a game
+    // whose read left that record; a game that was merely planned has none.
+    let set_no_match: BTreeSet<i64> = {
+        let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+        let mut found = BTreeSet::new();
+        for id in games {
+            if db
+                .catalogue_set_no_match_for(*id)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                found.insert(*id);
+            }
+        }
+        found
+    };
+    let unused_lists = unused_lists_for(database_path, &configured, games, &resolve);
     for id in games {
         let rows = after.get(id).map(Vec::as_slice).unwrap_or(&[]);
         let verdict = if !known.contains(id) {
@@ -204,9 +226,15 @@ pub fn verify_games(
         } else if rows.iter().any(|row| {
             row.status == SavedDatEvidenceStatus::Current && row.saved_verdict == "no_match"
         }) || first.not_listed_games.contains(id)
-            || (planned.contains(id) && !result.stopped)
+            || set_no_match.contains(id)
         {
-            GameVerdict::NoMatchInInstalled
+            unused_lists_naming(&unused_lists, id)
+        } else if planned.contains(id) && !result.stopped {
+            // Read in this run, yet no result of any kind was saved for it: that
+            // is not "no match" (nothing was proved), it is not checked.
+            GameVerdict::NotChecked {
+                reason: "no result was saved for it yet; check again".into(),
+            }
         } else if result.stopped {
             GameVerdict::NotChecked {
                 reason: "the check was stopped before this game".into(),
@@ -219,6 +247,117 @@ pub fn verify_games(
         result.games.insert(*id, verdict);
     }
     Ok(result)
+}
+
+/// What the installed lists that are not in use say about each game's title.
+struct UnusedLists(BTreeMap<i64, Vec<String>>);
+
+/// The title of a release: its name up to the first bracket, compared on
+/// letters and digits only.
+pub fn release_title_key(name: &str) -> String {
+    let stem = name
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.len() <= 4 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map_or(name, |(stem, _)| stem);
+    let title = stem.split(['(', '[']).next().unwrap_or(stem);
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// For each game, the installed catalogues of its own system that no check
+/// uses (they hold covers, magazines, multimedia and the like) and that have
+/// an entry with the game's title. Best effort: nothing found on any error.
+fn unused_lists_for(
+    database_path: &Path,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    games: &BTreeSet<i64>,
+    resolve: &dyn Fn(&str) -> Result<super::catalogue_selection::ResolvedCatalogue, String>,
+) -> UnusedLists {
+    use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
+    let mut found: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let Ok(db) = Database::open_read_only(database_path) else {
+        return UnusedLists(found);
+    };
+    let Ok(archives) = db.load_archives() else {
+        return UnusedLists(found);
+    };
+    let wanted: Vec<_> = archives.iter().filter(|a| games.contains(&a.id)).collect();
+    let systems: std::collections::HashSet<&'static str> = wanted
+        .iter()
+        .filter_map(|a| a.platform.as_deref())
+        .filter_map(crate::canonical_platform_for_alias)
+        .collect();
+    // system -> [(list name, titles)]. Only the lists of the systems asked
+    // about are read, and only now: nothing about them is saved elsewhere.
+    let mut by_system: HashMap<&'static str, Vec<(String, std::collections::HashSet<String>)>> =
+        HashMap::new();
+    for list in configured.values().filter(|list| list.needs_system) {
+        let CatalogueRecognition::Extras { platform, .. } =
+            recognise_catalogue(Some(&list.display_name), None)
+        else {
+            continue;
+        };
+        if !systems.contains(platform) {
+            continue;
+        }
+        let Ok(resolved) = resolve(&list.source_id) else {
+            continue;
+        };
+        let titles = resolved
+            .parsed
+            .games
+            .iter()
+            .map(|game| release_title_key(&game.name))
+            .collect();
+        by_system
+            .entry(platform)
+            .or_default()
+            .push((list.display_name.clone(), titles));
+    }
+    for archive in wanted {
+        let Some(platform) = archive
+            .platform
+            .as_deref()
+            .and_then(crate::canonical_platform_for_alias)
+        else {
+            continue;
+        };
+        let Some(lists) = by_system.get(platform) else {
+            continue;
+        };
+        let key = release_title_key(
+            &archive
+                .absolute_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        if key.is_empty() {
+            continue;
+        }
+        let mut names: Vec<String> = lists
+            .iter()
+            .filter(|(_, titles)| titles.contains(&key))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        if !names.is_empty() {
+            found.insert(archive.id, names);
+        }
+    }
+    UnusedLists(found)
+}
+
+fn unused_lists_naming(lists: &UnusedLists, id: &i64) -> GameVerdict {
+    match lists.0.get(id) {
+        Some(catalogues) => GameVerdict::InUnusedCatalogue {
+            catalogues: catalogues.clone(),
+        },
+        None => GameVerdict::NoMatchInInstalled,
+    }
 }
 
 fn saved_rows(
@@ -347,6 +486,25 @@ mod wording_tests {
         assert_eq!(
             reason(FirstMatchWait::NoCatalogue),
             "no catalogue is installed for this game's system"
+        );
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::release_title_key;
+
+    #[test]
+    fn a_release_title_ignores_tags_extension_and_case() {
+        let a = release_title_key(
+            "Amiga CD32 Gamer Vol. 02 (1994-06)(Paragon Publishing)[!][CDR00128].zip",
+        );
+        let b = release_title_key("Amiga CD32 Gamer Vol. 02 (1994-06)(Paragon Publishing)(GB)[!]");
+        assert_eq!(a, b);
+        assert_eq!(a, "amigacd32gamervol02");
+        assert_ne!(
+            a,
+            release_title_key("Amiga CD32 Gamer Vol. 03 (1994-08)(Paragon Publishing)")
         );
     }
 }

@@ -45,7 +45,8 @@ pub(super) const WHILE_RUNNING: Duration = Duration::from_millis(500);
 pub(super) const NEXT_PASS: Duration = Duration::from_secs(2);
 /// After other work held or stopped a pass.
 pub(super) const AFTER_OTHER_WORK: Duration = Duration::from_secs(30);
-/// After the journal-writer gate was closed, or a pass could not run.
+/// After a library backup could not be made, or a pass could not run (the
+/// closed gate looks again after [`AFTER_OTHER_WORK`]).
 pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
 
 /// How often the running programs are looked at for a game or a stream.
@@ -1001,7 +1002,10 @@ impl State {
                                 self.problem_details = None;
                             }
                         }
-                        self.ask(now + AFTER_REFUSAL);
+                        // A closed gate is looked at again soon: the look is
+                        // cheap, a closed gate is never remembered, and it
+                        // opens as soon as the other program is gone.
+                        self.ask(now + AFTER_OTHER_WORK);
                     }
                 }
             }

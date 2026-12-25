@@ -571,6 +571,7 @@ fn an_archive_whose_representative_member_is_a_cue_keeps_its_own_freshness() {
         member_index: 0,
         archive_format: "zip".into(),
         algorithm: "SHA-1".into(),
+        cue_sheet_differs: false,
     });
     assert_eq!(identity.disc_files_state(), DiscFileState::Unchanged);
     assert!(identity.disc_members_unchanged());

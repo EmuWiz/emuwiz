@@ -926,7 +926,16 @@ pub struct ArchiveMemberProvenance {
     pub archive_format: String,
     /// Algorithm the member's exact match was made on, e.g. `SHA-1`.
     pub algorithm: String,
+    /// Every track of the disc matched the catalogue exactly; only the cue
+    /// sheet (text written by whatever tool made the copy) is not the
+    /// catalogue's. Older rows say nothing and read as `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cue_sheet_differs: bool,
 }
+
+/// The words for a disc whose tracks match exactly and whose cue sheet differs.
+pub const CUE_SHEET_DIFFERS_WORDS: &str =
+    "Disc content matches the catalogue exactly; only the cue sheet differs";
 
 /// A durable pointer to one catalogue entry a library item matched. Carries
 /// only what identifies the entry to a person; the original DAT is never

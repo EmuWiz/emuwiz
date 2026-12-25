@@ -206,8 +206,13 @@ fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
     });
     assert!(!state.take_saved());
     assert!(state.status_line().contains("an older EmuWiz is running"));
-    assert!(!state.tick(t0 + AFTER_OTHER_WORK, ready()));
-    assert!(state.tick(t0 + AFTER_REFUSAL, ready()));
+    // A closed gate is looked at again after 30 s, not 300 s: the owner's
+    // identification waited five minutes behind a test copy that was gone.
+    assert!(!state.tick(
+        t0 + AFTER_OTHER_WORK - std::time::Duration::from_secs(1),
+        ready()
+    ));
+    assert!(state.tick(t0 + AFTER_OTHER_WORK, ready()));
     run(&mut state, t0, |_, _, _| Err("no library yet".into()));
     assert!(!state.take_saved());
     assert!(state.status_line().contains("no library yet"));
