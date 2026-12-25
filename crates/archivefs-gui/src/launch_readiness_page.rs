@@ -1957,6 +1957,8 @@ impl AmigaWHDLoadLaunchState {
         // Shared by Game Details and the Launch panel: a selection change
         // must not replace the process watcher while it is still active.
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         let path = request
@@ -2379,6 +2381,8 @@ impl StandaloneLaunchState {
     /// Starts a disc from its ZIP, unless something is already running.
     pub(crate) fn start_disc_zip(&mut self, request: disc_zip::DiscZipRequest) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         self.disc_progress = Some(request.progress.clone());
@@ -2479,6 +2483,8 @@ impl StandaloneLaunchState {
         prepare: impl FnOnce() -> Result<MameLaunchRequest, String> + Send + 'static,
     ) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         // The page that starts this offers the claim of its own start (or
@@ -2516,6 +2522,8 @@ impl StandaloneLaunchState {
         prepare: impl FnOnce() -> Result<MameLaunchRequest, String> + Send + 'static,
     ) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         // The page that starts this offers the claim of its own start (or
@@ -4179,6 +4187,8 @@ impl RetroArchLaunchState {
         // Visibly refused while an earlier launch waits for its RetroArch
         // to close: the page and the card say so (`waiting_for_close`).
         if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         self.cheats_left_out = None;
@@ -4297,6 +4307,8 @@ impl RetroArchLaunchState {
         // Visibly refused while an earlier launch waits for its RetroArch
         // to close: the page and the card say so (`waiting_for_close`).
         if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         let key = RetroArchLaunchKey::from_request(&request);
@@ -4335,6 +4347,8 @@ impl RetroArchLaunchState {
         // Visibly refused while an earlier launch waits for its RetroArch
         // to close: the page and the card say so (`waiting_for_close`).
         if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         self.cheats_left_out = None;
@@ -4375,6 +4389,8 @@ impl RetroArchLaunchState {
         // Visibly refused while an earlier launch waits for its RetroArch
         // to close: the page and the card say so (`waiting_for_close`).
         if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         self.cheats_left_out = None;
@@ -5039,6 +5055,8 @@ impl Pcsx2LaunchState {
         evidence: &[FirmwareIdentityRecord],
     ) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         // The cheat start has its own state: this start takes the claim
@@ -5064,6 +5082,8 @@ impl Pcsx2LaunchState {
     /// RetroArch/Dolphin/PCSX2 profiles on every click either.
     fn start(&mut self, request: Pcsx2LaunchRequest, evidence: Vec<FirmwareIdentityRecord>) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         #[cfg(target_os = "linux")]

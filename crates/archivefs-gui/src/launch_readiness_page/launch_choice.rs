@@ -85,6 +85,12 @@ pub(crate) trait ClaimedStart {
         *self.offer_slot() = claim;
     }
 
+    /// The start was refused (something is already running): what was
+    /// offered for it is dropped, so a later start can never take it.
+    fn drop_offer(&mut self) {
+        *self.offer_slot() = None;
+    }
+
     /// The start has gone into preparation: it takes what was offered (also
     /// nothing, which clears the previous start's claim).
     fn adopt_offer(&mut self) {
