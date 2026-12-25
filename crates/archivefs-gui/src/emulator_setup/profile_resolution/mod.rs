@@ -230,7 +230,16 @@ pub(crate) fn launch_authority(view: &DuckStationResolutionView) -> DuckStationL
             notes: presentation.warnings,
         },
         _ => {
-            let mut reason = format!("{}.", presentation.headline.trim_end_matches('.'));
+            // "(AUTO mode)" tells a player nothing; a pinned choice still says
+            // which mode refused it.
+            let mut reason = if presentation.mode_label == "AUTO" {
+                format!("{}.", presentation.headline.trim_end_matches('.'))
+            } else {
+                format!(
+                    "{} ({} mode).",
+                    presentation.headline, presentation.mode_label
+                )
+            };
             for line in presentation.why.iter().chain(presentation.warnings.iter()) {
                 reason.push(' ');
                 reason.push_str(line);

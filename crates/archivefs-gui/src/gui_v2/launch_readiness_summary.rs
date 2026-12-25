@@ -1134,6 +1134,15 @@ fn attach_pcsx2_choice_note(summary: &mut GameReadinessSummary, input: &LaunchRe
 
 fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
     use diagnosis::{Cause, findings_for};
+    // Several ready choices and none picked: the question is the whole card.
+    // A finding about one of the options must not turn "Choose emulator" into
+    // "Set up emulator" for a game that can start.
+    if summary.headline == CHOOSE_HEADLINE
+        && summary.primary_action == Some(ReadinessAction::ChooseEmulator)
+    {
+        summary.findings.clear();
+        return;
+    }
     let named_disc_refusal = summary
         .explanation
         .starts_with(archivefs_core::launch::evidence_bridge::CUE_BIN_REFUSED_PREFIX);
@@ -1793,7 +1802,7 @@ fn project_plan(
         return with_details(
             base(
                 ReadinessPresentationState::NeedsEmulator,
-                "Choose how to play this game",
+                CHOOSE_HEADLINE,
                 "More than one safe emulator choice is available; choose one explicitly.",
                 IdentitySummary::StrongLocal,
                 SourceSummary::Available,
@@ -2101,6 +2110,10 @@ fn with_details(mut summary: GameReadinessSummary, details: Vec<String>) -> Game
 fn checking_summary_with_details(details: Vec<String>) -> GameReadinessSummary {
     with_details(checking_summary(), details)
 }
+
+/// The card's headline when several ready emulators could start the game and
+/// none is chosen.
+pub(crate) const CHOOSE_HEADLINE: &str = "Choose how to play this game";
 
 pub(crate) fn selected_candidate(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
     let preferred = plan
@@ -4861,7 +4874,7 @@ pub(crate) mod tests {
             ];
             candidates.extend(extra);
             let summary = project(&plan(candidates), ReadinessFreshness::Current);
-            assert_eq!(summary.headline, "Choose how to play this game");
+            assert_eq!(summary.headline, CHOOSE_HEADLINE);
             assert_eq!(
                 summary.primary_action,
                 Some(ReadinessAction::ChooseEmulator)
