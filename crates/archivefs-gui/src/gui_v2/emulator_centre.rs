@@ -87,7 +87,7 @@ fn chip(status: TileStatus) -> Chip {
 }
 
 /// "Dolphin, GameCube, Wii" style summary; long lists are cut with a count.
-fn systems_text(systems: &[String]) -> Option<String> {
+pub(super) fn systems_text(systems: &[String]) -> Option<String> {
     if systems.is_empty() {
         return None;
     }
