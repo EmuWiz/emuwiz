@@ -8642,6 +8642,13 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
     let id = emulator_id.to_ascii_lowercase();
     let name = super::emulator_centre::display_name(emulator_id);
     let view = app.emulator_download_page.beside_view();
+    for note in view
+        .recovered
+        .iter()
+        .filter(|note| note.emulator_id.eq_ignore_ascii_case(&id))
+    {
+        ui.label(&note.sentence);
+    }
     let last_key = egui::Id::new("beside-last-emulator");
     let last: Option<String> = ui.data(|data| data.get_temp(last_key));
     let mine_last = last.as_deref() == Some(id.as_str());
@@ -8664,8 +8671,18 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
         {
             lifecycle_open_once(ui, copy);
         }
+        // Undo is not offered while the copy is open (the engine refuses it too).
+        let is_open = OPEN_ONCE.lock().is_ok_and(|map| {
+            matches!(
+                map.get(&format!("{}/{}", copy.emulator_id, copy.install_id)),
+                Some(OpenOnce::Opening | OpenOnce::Open(_))
+            )
+        });
         if ui
-            .add_enabled(!view.busy, egui::Button::new("Undo this installation"))
+            .add_enabled(
+                !view.busy && !is_open,
+                egui::Button::new("Undo this installation"),
+            )
             .clicked()
         {
             ui.data_mut(|data| data.insert_temp(last_key, id.clone()));
