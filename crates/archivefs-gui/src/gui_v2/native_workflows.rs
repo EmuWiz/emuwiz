@@ -8531,6 +8531,7 @@ pub(super) fn lifecycle_beside_recovery_notice(ui: &mut egui::Ui, app: &mut Arch
         .unwrap_or(false)
     {
         ui.data_mut(|data| data.insert_temp(recorded_key, true));
+        note_installations_changed(ui.ctx());
         for note in &view.recovered {
             app.history.record(HistoryEntry::new(
                 ActivityAction::Setup,

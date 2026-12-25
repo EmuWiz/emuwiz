@@ -10,6 +10,7 @@
 //! means "Ready to play".
 
 mod side_by_side;
+use archivefs_core::managed_emulator_install::beside::BesideRecovery;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -221,6 +222,9 @@ pub(crate) struct EmulatorDownloadPageState {
     beside_listed: Vec<BesideCopy>,
     /// Unfinished installs were looked at once, at the app's start.
     beside_recovered: bool,
+    /// The worker of that look (it may check, finish or remove a copy); no
+    /// install or Undo beside starts until it is done.
+    beside_recovery: Option<Receiver<Vec<(String, String, BesideRecovery)>>>,
     /// Notes from the recovery at start, kept until the person closes them.
     beside_recovery_notes: Vec<BesideRecoveryNote>,
     beside_finished: Option<BesideFinished>,
@@ -325,8 +329,9 @@ impl EmulatorDownloadPageState {
             self.refresh();
         }
         if !self.beside_recovered {
-            self.recover_beside_at_start();
+            self.recover_beside_at_start(context);
         }
+        self.poll_beside_recovery(context);
         // Live progress for whatever operation is running.
         if let Some((id, _)) = &self.task {
             let key = catalogue_id(id);
