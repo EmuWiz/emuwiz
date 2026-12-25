@@ -3489,7 +3489,7 @@ fn planned_but_already_moved(journal: &RenameTransaction) -> Vec<String> {
 fn planned_but_moved_words(moved: &[String]) -> String {
     let shown: Vec<&str> = moved.iter().take(3).map(String::as_str).collect();
     format!(
-        "Nothing was changed. {} already {} the new name although this rename's record says {} not reached: {}{}. EmuWiz does not guess which name is right; look at {} in your games folder, then try again.",
+        "Nothing was changed. {} already {} the new name although this rename's record says {} not reached: {}{}. EmuWiz records a rename before it moves a file, so something else renamed {}: if a later change in EmuWiz did, undo that change in History first; if you did it yourself, give the old name back; then press Undo again.",
         if moved.len() == 1 {
             "1 file".to_string()
         } else {
@@ -4251,6 +4251,18 @@ pub fn moved_nothing(transaction: &RenameTransaction) -> bool {
         .all(|entry| matches!(entry.state, EntryState::Planned | EntryState::RolledBack))
 }
 
+/// A rename in place (a bulk rename group, or every file keeping its
+/// folder), as opposed to an Organise move into other folders. The card of
+/// Rename Games shows exactly these; Organise Library lists the moves.
+pub fn is_rename_in_place(transaction: &RenameTransaction) -> bool {
+    super::is_organisation_transaction(transaction)
+        && (rename_group_of(transaction).is_some()
+            || transaction
+                .entries
+                .iter()
+                .all(|entry| entry.source_path.parent() == entry.destination_path.parent()))
+}
+
 /// THE one decision (ORACLE review B1): which paths `transaction` locks and
 /// where the person's way out is. The refusal and the card both read it, so
 /// a locked game always has a named, reachable button.
@@ -4265,13 +4277,7 @@ pub fn rename_lock(transaction: &RenameTransaction) -> Option<(Vec<PathBuf>, Way
     } else if transaction.state == TransactionState::Finalising {
         // Only a MAME rebuild finalises; its own page completes or cancels it.
         WayOut::History
-    } else if super::is_organisation_transaction(transaction)
-        && (rename_group_of(transaction).is_some()
-            || transaction
-                .entries
-                .iter()
-                .all(|entry| entry.source_path.parent() == entry.destination_path.parent()))
-    {
+    } else if is_rename_in_place(transaction) {
         WayOut::Card
     } else if super::is_organisation_transaction(transaction) {
         // A move into other folders: the Organise page lists it with its Undo.

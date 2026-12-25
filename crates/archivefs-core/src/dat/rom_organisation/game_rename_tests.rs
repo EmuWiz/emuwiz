@@ -7107,7 +7107,7 @@ fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
 /// pause installed and the gate opening again a moment later.
 #[test]
 fn with_the_pause_off_a_closed_gate_stops_the_step_part_way_at_once() {
-    assert!(!crate::dat::rename_apply::gate_pause::PAUSE_IN_PRODUCT);
+    const { assert!(!crate::dat::rename_apply::gate_pause::PAUSE_IN_PRODUCT) };
     let started = std::time::Instant::now();
     let (_lib, _olds, _, result, waits, _table) =
         one_step_with_gate_closing_mid_way_pause(std::time::Duration::from_secs(20), true, false);

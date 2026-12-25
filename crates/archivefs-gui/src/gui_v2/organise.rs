@@ -1265,10 +1265,15 @@ pub(crate) fn interrupted_renames(
     // (rename_lock, the same decision the refusal reads) is on the card; and
     // a rename stopped before any game, which locks nothing, so the person
     // can close it with one press.
-    use archivefs_core::dat::rom_organisation::game_rename::{WayOut, rename_lock};
+    use archivefs_core::dat::rom_organisation::game_rename::{
+        WayOut, is_rename_in_place, rename_lock,
+    };
+    // ORACLE F1: a rename in place only, in both halves (an Organise move
+    // is listed by Organise Library, where rename_lock sends it).
     let unfinished = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
         rename_lock(t).is_some_and(|(_, way)| way == WayOut::Card)
-            || (matches!(t.state, T::Applying | T::RollingBack)
+            || (is_rename_in_place(t)
+                && matches!(t.state, T::Applying | T::RollingBack)
                 && t.recovery_resolution.is_none()
                 && t.entries
                     .iter()
@@ -2384,6 +2389,34 @@ mod tests {
     /// Owner point 4 (2026-12-25): an interrupted bulk rename left in two
     /// steps is ONE card; its words say how many games have new names, how
     /// many were not reached, and what Undo does.
+    /// ORACLE F1 (2026-12-25): an Organise MOVE into other folders that was
+    /// interrupted with one game moved and one not reached is listed by
+    /// Organise Library (where the refusal sends the person), never on the
+    /// Rename Games card.
+    #[test]
+    fn an_interrupted_move_with_a_game_not_reached_is_not_on_the_rename_card() {
+        use archivefs_core::dat::rename_apply::model::TransactionState as T;
+        let journal = tempfile::tempdir().unwrap();
+        let mut t = organisation_in("1766000000090-move", T::Applying, EntryState::Applied);
+        let mut second = t.entries[0].clone();
+        second.source_path = PathBuf::from("/nonexistent/roms/b.nes");
+        second.destination_path = PathBuf::from("/nonexistent/roms/NES/b.nes");
+        second.state = EntryState::Planned;
+        second.applied_at_unix = None;
+        t.entries.push(second);
+        write(journal.path(), &t);
+        let found = interrupted_renames_in(journal.path());
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(
+            listed_ids(journal.path()),
+            vec!["1766000000090-move".to_string()]
+        );
+        assert_eq!(
+            archivefs_core::dat::rom_organisation::game_rename::rename_lock(&t).map(|(_, way)| way),
+            Some(archivefs_core::dat::rom_organisation::game_rename::WayOut::Organise)
+        );
+    }
+
     /// Window demonstration 2026-12-25: the start notice that sends the
     /// person to the card goes once History shows nothing left to undo.
     #[test]
