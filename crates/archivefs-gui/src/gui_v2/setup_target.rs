@@ -124,6 +124,13 @@ pub(super) fn take_not_installed(
     Some(adapter)
 }
 
+/// Whether a button asked for this emulator and the page has not answered yet:
+/// its card opens on its own the first time the page is drawn.
+pub(super) fn is_requested(ui: &egui::Ui, emulator: &str) -> bool {
+    ui.data(|data| data.get_temp::<Target>(key()))
+        .is_some_and(|target| same(&target.emulator, emulator))
+}
+
 /// Called after each emulator's card is drawn, with the card's place.
 pub(super) fn reveal(ui: &egui::Ui, emulator: &str, card: egui::Rect) {
     let Some(mut target) = ui.data(|data| data.get_temp::<Target>(key())) else {

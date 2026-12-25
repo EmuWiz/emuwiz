@@ -735,6 +735,22 @@ pub(crate) fn show(
         );
         return action;
     }
+    // One card per emulator: systems whose card would say exactly the same
+    // (same emulator, state and reason) share it, with the systems in one line.
+    let mut groups: Vec<(EmulatorSetupCandidate, Vec<&'static str>)> = Vec::new();
+    for candidate in candidates {
+        match groups.iter_mut().find(|(first, _)| {
+            first.adapter_id == candidate.adapter_id
+                && first.state == candidate.state
+                && first.reason == candidate.reason
+        }) {
+            Some((_, systems)) => systems.push(candidate.platform_id),
+            None => {
+                let platform = candidate.platform_id;
+                groups.push((candidate, vec![platform]));
+            }
+        }
+    }
     let grid = if simple {
         CandidateGridLayout {
             columns: 1,
@@ -742,13 +758,13 @@ pub(crate) fn show(
             row_width: ui.available_width().min(900.0),
         }
     } else {
-        candidate_grid_layout(ui.available_width(), candidates.len())
+        candidate_grid_layout(ui.available_width(), groups.len())
     };
     // The opened emulator is brought into view once, at its first card: an
     // emulator with a card per system (Amiberry: Amiga, CD32, CDTV) must not
     // end with the view on the last of them.
     let focus_scrolled = std::cell::Cell::new(false);
-    for row in candidates.chunks(grid.columns) {
+    for row in groups.chunks(grid.columns) {
         // `ui.horizontal` centres its children on the cross (vertical) axis
         // by default - with cards of differing heights (a "Ready" card's
         // extra "Technical details" line, a longer reason, ...) that made
@@ -762,7 +778,7 @@ pub(crate) fn show(
         // grows the row and collapsing it shrinks the row again).
         let row_key = egui::Id::new((
             "emulator-card-row",
-            row.first().map(|c| (c.adapter_id, c.platform_id)),
+            row.first().map(|(c, _)| (c.adapter_id, c.platform_id)),
         ));
         let row_height: f32 = (0..row.len())
             .map(|i| {
@@ -779,7 +795,7 @@ pub(crate) fn show(
             // column past the right edge.
             let card_spacing = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (index, candidate) in row.iter().enumerate() {
+            for (index, (candidate, systems)) in row.iter().enumerate() {
                 ui.allocate_ui_with_layout(
                     egui::vec2(grid.card_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
@@ -813,9 +829,13 @@ pub(crate) fn show(
                                 else { widgets::status_badge(ui, label, candidate.state.tone()); }
                             });
                             ui.label(
-                                egui::RichText::new(archivefs_core::platform::display_name_for(
-                                    candidate.platform_id,
-                                ))
+                                egui::RichText::new(
+                                    systems
+                                        .iter()
+                                        .map(|id| archivefs_core::platform::display_name_for(id))
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                )
                                 .color(theme::muted(ui)),
                             );
                             if simple { ui.label("Open Change setup to see what is configured and what to do next. Your games are unchanged."); }

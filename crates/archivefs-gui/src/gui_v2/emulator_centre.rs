@@ -470,30 +470,33 @@ fn install_count(
     installations.len()
 }
 
+/// The one state word for an emulator, used by its card in the Emulators list
+/// and by its card on the setup page so the two can never disagree.
+pub(super) fn projection_status(p: &EmulatorLifecycleProjection) -> TileStatus {
+    let installs = install_count(&p.emulator_id, &p.installations);
+    let mut status = tile_status(p.state, installs, p.selected.is_some(), p.stale_selected);
+    // Found, but not yet confirmed by the user: never "Ready".
+    if status == TileStatus::Ready
+        && !p.installations.is_empty()
+        && p.installations.iter().all(|i| {
+            matches!(
+                i.launch_support,
+                archivefs_core::launch::installation_support::LaunchSupport::AwaitingConfirmation { .. }
+            )
+        })
+    {
+        status = TileStatus::NeedsSetup;
+    }
+    status
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
 pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<EmulatorTile> {
     let mut out: Vec<EmulatorTile> = projections
         .iter()
         .map(|p| {
             let installs = install_count(&p.emulator_id, &p.installations);
-            let mut status = tile_status(
-                p.state,
-                installs,
-                p.selected.is_some(),
-                p.stale_selected,
-            );
-            // Found, but not yet confirmed by the user: never "Ready".
-            if status == TileStatus::Ready
-                && !p.installations.is_empty()
-                && p.installations.iter().all(|i| {
-                    matches!(
-                        i.launch_support,
-                        archivefs_core::launch::installation_support::LaunchSupport::AwaitingConfirmation { .. }
-                    )
-                })
-            {
-                status = TileStatus::NeedsSetup;
-            }
+            let status = projection_status(p);
             let chosen = p
                 .installations
                 .iter()
@@ -506,9 +509,9 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs,
-                active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
-                    format!("Using the {}", install_kind_label(i.installation_type))
-                }),
+                active: chosen
+                    .filter(|i| i.selected && installs > 1)
+                    .map(|i| format!("Using the {}", install_kind_label(i.installation_type))),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
                 } else {

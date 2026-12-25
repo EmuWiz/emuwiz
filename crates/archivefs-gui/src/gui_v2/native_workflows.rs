@@ -7962,8 +7962,8 @@ fn lifecycle_setup_panel(
     environment: &EnvironmentSnapshot,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    ui.heading("Emulator lifecycle health");
-    ui.label("Each emulator shows every installation EmuWiz found and which one is in use. Press Use this installation to change it; EmuWiz never runs package-manager updates here.");
+    ui.heading("Your emulators");
+    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz never installs or updates an emulator without asking you.");
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
@@ -8215,13 +8215,25 @@ fn lifecycle_setup_installations(
             let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&projection.emulator_id);
-                ui.label(lifecycle_primary_state_label(
-                    projection.state,
-                    projection.installations.len(),
-                    projection.selected.is_some(),
-                    projection.stale_selected,
-                ));
+                ui.label(super::emulator_centre::projection_status(projection).label());
+                if let Some(chosen) = projection.installations.iter().find(|i| i.selected) {
+                    ui.label(format!(
+                        "Starts the {} copy · version {}",
+                        installation_type_label(chosen.installation_type).to_lowercase(),
+                        chosen.version.version.as_deref().unwrap_or("not known"),
+                    ));
+                }
             });
+            // One card per emulator, shut to its name and one state word; it
+            // opens on its own for the emulator a button asked for, one that
+            // needs a choice, and one whose chosen copy has gone.
+            let open_at_first = super::setup_target::is_requested(ui, &projection.emulator_id)
+                || projection.stale_selected
+                || (projection.installations.len() > 1 && projection.selected.is_none());
+            egui::CollapsingHeader::new("Copies found and settings")
+                .id_salt(("emulator-card-open", &projection.emulator_id))
+                .default_open(open_at_first)
+                .show(ui, |ui| {
             if pending.contains(&projection.emulator_id) {
                 ui.label(LIFECYCLE_CHECKING_CHOICE);
             }
@@ -8392,6 +8404,7 @@ fn lifecycle_setup_installations(
                     });
                 },
             );
+                });
             });
             super::setup_target::reveal(ui, &projection.emulator_id, card.response.rect);
         });
@@ -8402,6 +8415,7 @@ fn lifecycle_setup_installations(
     !pending.is_empty()
 }
 
+#[cfg(test)]
 fn lifecycle_state_label(
     state: archivefs_core::emulator_lifecycle::LifecycleState,
 ) -> &'static str {
@@ -8418,6 +8432,7 @@ fn lifecycle_state_label(
     }
 }
 
+#[cfg(test)]
 fn lifecycle_primary_state_label(
     state: archivefs_core::emulator_lifecycle::LifecycleState,
     installation_count: usize,
