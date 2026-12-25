@@ -192,7 +192,7 @@ fn row(choice: &Choice, retroarch_installed: bool, elsewhere: Option<&'static st
 
 /// The BIOS file kind this system's emulators need from the player, unless
 /// the last BIOS check found it. Reads only that remembered check.
-fn bios_still_needed(platform: &str) -> Option<String> {
+fn bios_still_needed(platform: &str) -> Option<(String, bool)> {
     use archivefs_core::bios_last_check::{LastCheck, last_check};
     // The panel matches the platform without regard to case; the table by id.
     let id = LAUNCH_COMPATIBILITY
@@ -200,7 +200,12 @@ fn bios_still_needed(platform: &str) -> Option<String> {
         .find(|system| system.platform_id.eq_ignore_ascii_case(platform))?
         .platform_id;
     let kind = archivefs_core::bios_projection::usual_bios_file_kind_for_platform(id)?;
-    (last_check(&kind) != LastCheck::Found).then_some(kind)
+    match last_check(&kind) {
+        LastCheck::Found => None,
+        LastCheck::NotFound => Some((kind, true)),
+        // Never checked is not "missing": the sentence says so.
+        LastCheck::NeverChecked => Some((kind, false)),
+    }
 }
 
 fn how_text(how: &How) -> String {
@@ -272,12 +277,17 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
         // when the last BIOS check did not find one (same source as the game
         // cards: `usual_bios_file_kind_for_platform` and `last_check`).
         if rows.iter().all(|row| row.how != How::Ready)
-            && let Some(kind) = bios_still_needed(&game.platform)
+            && let Some((kind, checked)) = bios_still_needed(&game.platform)
         {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "{} games also need a BIOS file from your own console ({kind}). EmuWiz can't supply it.",
-                    game.platform
+                    "{} games also need a BIOS file from your own console ({kind}). EmuWiz can't supply it. {}",
+                    game.platform,
+                    if checked {
+                        "It was not in your BIOS folder at the last check."
+                    } else {
+                        "EmuWiz hasn't checked yet whether you have it."
+                    }
                 ));
                 if ui.button("BIOS / Firmware").clicked() {
                     action = Some(Action::OpenFirmware);
