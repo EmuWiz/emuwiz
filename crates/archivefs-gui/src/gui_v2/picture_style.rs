@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use archivefs_core::apollo::dolphin::{
-    DOLPHIN_EMULATOR_ID, DolphinDisplayCapabilities, SESSION_NOTICE as DOLPHIN_SESSION_NOTICE,
+    DOLPHIN_EMULATOR_ID, DRIVER_NOTICE as DOLPHIN_DRIVER_NOTICE, DolphinDisplayCapabilities,
+    FLATPAK_NOTICE as DOLPHIN_FLATPAK_NOTICE, SESSION_NOTICE as DOLPHIN_SESSION_NOTICE,
     game_file_note, game_settings_folder, installed_version_text, read_game_file,
     settings_for as dolphin_settings, shadowed_by_game_file,
 };
@@ -112,6 +113,8 @@ enum RetroArchDiscovery {
 #[derive(Debug, Clone, Default)]
 struct DolphinPanel {
     capabilities: Option<DolphinDisplayCapabilities>,
+    /// A Flatpak Dolphin: the styles are not proven there, so none is offered.
+    flatpak: bool,
     /// The text of the player's own file for this game, when it exists.
     game_ini: Option<String>,
 }
@@ -170,6 +173,7 @@ impl Route<'_> {
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
             Route::Mame(capabilities) => capabilities.support(preset).map(|_| ()),
+            Route::Dolphin(panel) if panel.flatpak => Err(DOLPHIN_FLATPAK_NOTICE.to_string()),
             Route::Dolphin(panel) => match &panel.capabilities {
                 Some(caps) if caps.supports(preset) => Ok(()),
                 Some(caps) if caps.version.is_some() && dolphin_settings(preset).is_none() => Err(
@@ -492,6 +496,7 @@ impl PictureStyleState {
                         .as_deref()
                         .and_then(|h| read_game_file(&game_settings_folder(flatpak, h), &game));
                     let _ = tx.send(DolphinPanel {
+                        flatpak,
                         capabilities: Some(DolphinDisplayCapabilities::from_version_text(
                             version.as_deref(),
                         )),
@@ -580,14 +585,13 @@ pub(super) fn offered_for(platform: &str, target: Option<&DisplayTarget>) -> boo
         || (is_mame_style_platform(platform) && target.is_some_and(plays_in_mame))
         || (DOLPHIN_STYLES_SHOWN
             && is_dolphin_style_platform(platform)
-            && platform == "GameCube"
             && target.is_some_and(plays_in_dolphin))
 }
 
-/// Dolphin's styles are shown for GameCube only: a real, isolated start showed
-/// the internal resolution change the picture (640x480 -> 1920x1440), the
-/// player's own game file win, and Dolphin's settings files stay byte-identical.
-/// Wii stays hidden until one Wii game has been measured.
+/// Dolphin's styles are shown for GameCube and Wii: a real, isolated start
+/// showed the internal resolution and 4x anti-aliasing change the picture, the
+/// player's own game file win, and Dolphin's settings files stay unchanged.
+/// Not with the Flatpak Dolphin, which has not been measured.
 const DOLPHIN_STYLES_SHOWN: bool = true;
 
 /// GameCube and Wii games, which standalone Dolphin can style.
@@ -910,6 +914,7 @@ pub(super) fn show(
         if let Some(note) = game_file_note(&shadowed) {
             ui.label(note);
         }
+        ui.label(DOLPHIN_DRIVER_NOTICE);
         ui.label(DOLPHIN_SESSION_NOTICE);
     }
 
@@ -1047,8 +1052,7 @@ mod tests {
         assert!(!qualifies("GameCube", Some(&other)));
         // Hidden until a real start has shown the options work.
         assert!(offered_for("GameCube", Some(&dolphin)));
-        // Wii stays hidden until one Wii game has been measured.
-        assert!(!offered_for("Wii", Some(&dolphin)));
+        assert!(offered_for("Wii", Some(&dolphin)));
     }
 
     #[test]

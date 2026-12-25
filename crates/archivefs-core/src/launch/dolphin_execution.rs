@@ -450,6 +450,10 @@ fn add_picture_style(
         command.selection.installation,
         crate::launch::installation::LaunchInstallation::Flatpak { .. }
     );
+    // Not proven with the Flatpak Dolphin yet: no style is added there.
+    if flatpak {
+        return;
+    }
     let probed = profile
         .executable_candidates
         .iter()
