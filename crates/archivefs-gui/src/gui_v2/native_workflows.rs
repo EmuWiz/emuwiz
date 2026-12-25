@@ -8779,6 +8779,19 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
                     ui.label(text);
                     match offer {
                         Ok(()) => {
+                            // What the backup before the first start takes and
+                            // leaves out, in the engine's own words.
+                            if kind == BesideProfile::Shared {
+                                match archivefs_core::managed_emulator_install::beside::shared_summary(&id) {
+                                    Ok(summary) => {
+                                        ui.label(summary.taken);
+                                        ui.label(summary.not_taken);
+                                    }
+                                    Err(reason) => {
+                                        ui.label(reason);
+                                    }
+                                }
+                            }
                             if ui
                                 .button(match kind {
                                     BesideProfile::Shared => "Install, using my existing settings and saves",
