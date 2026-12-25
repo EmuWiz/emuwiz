@@ -693,17 +693,26 @@ fn library_with_no_saved_games(on_disk: &Disc, catalogue: &[&Disc]) -> Library {
 }
 
 /// How many rows of the stored list still carry `mark` as the time they
-/// were last written: the rows no later save has written again.
+/// were first written: the rows no later save has written again. The time
+/// a row was last written is left as the save wrote it, because a save
+/// reads it to tell whether the list is of this run.
 fn entries_still_marked(lib: &Library, mark: &str) -> i64 {
     lib.database
         .connection
         .query_row(
             "SELECT COUNT(*) FROM dat_expected_entries \
-             WHERE dat_source_id = ?1 AND updated_at = ?2",
+             WHERE dat_source_id = ?1 AND created_at = ?2",
             [SOURCE, mark],
             |row| row.get(0),
         )
         .unwrap()
+}
+
+/// The names of the stored list, in order.
+fn stored_names(lib: &Library) -> Vec<String> {
+    let mut names = lib.database.expected_dat_entry_names(SOURCE).unwrap();
+    names.sort();
+    names
 }
 
 /// Identifying games saves batch after batch, each time with the same
@@ -719,7 +728,7 @@ fn a_second_save_of_an_unchanged_catalogue_writes_none_of_its_entries_again() {
     lib.database
         .connection
         .execute_batch(
-            "UPDATE dat_expected_entries SET updated_at = 'first save'; \
+            "UPDATE dat_expected_entries SET created_at = 'first save'; \
              UPDATE dat_expected_inventory_meta SET validated_at = 'first save';",
         )
         .unwrap();
@@ -738,6 +747,52 @@ fn a_second_save_of_an_unchanged_catalogue_writes_none_of_its_entries_again() {
         .unwrap();
     assert_ne!(record.validated_at, "first save");
     assert_eq!(record.entry_count, 2);
+}
+
+/// A list an earlier run of the program stored is written again in full by
+/// the first save of this run, although its record matches the catalogue in
+/// every respect: another version of the program may have read different
+/// entries from the same bytes. The saves after that one leave it alone.
+#[test]
+fn a_list_stored_by_an_earlier_run_is_written_again_by_the_first_save_only() {
+    let first = disc("Orbit (USA) (Disc 1)", 1);
+    let second = disc("Orbit (USA) (Disc 2)", 2);
+    let mut lib = library_with_no_saved_games(&first, &[&first, &second]);
+    lib.audit();
+    let as_read_now = stored_names(&lib);
+    assert_eq!(as_read_now.len(), 2);
+
+    // The list as an earlier run left it: every row older than this run, and
+    // one of them not as this version reads the catalogue.
+    let earlier_run = "2000-01-01T00:00:00Z";
+    lib.database
+        .connection
+        .execute(
+            "UPDATE dat_expected_entries SET created_at = ?1, updated_at = ?1",
+            [earlier_run],
+        )
+        .unwrap();
+    lib.database
+        .connection
+        .execute(
+            "UPDATE dat_expected_entries SET display_name = 'as an earlier version read it' \
+             WHERE dat_source_id = ?1 AND canonical_identity = ?2",
+            [SOURCE, first.entry.as_str()],
+        )
+        .unwrap();
+    assert_ne!(stored_names(&lib), as_read_now);
+
+    let before = lib.database.connection.total_changes();
+    lib.audit();
+    // Two entries deleted, the list's record, two entries inserted.
+    assert_eq!(lib.database.connection.total_changes() - before, 5);
+    assert_eq!(stored_names(&lib), as_read_now);
+    assert_eq!(entries_still_marked(&lib, earlier_run), 0);
+
+    let before = lib.database.connection.total_changes();
+    lib.audit();
+    assert_eq!(lib.database.connection.total_changes() - before, 1);
+    assert_eq!(stored_names(&lib), as_read_now);
 }
 
 /// Only the checksum can tell two catalogues of one name, version and size
@@ -863,7 +918,7 @@ fn a_stored_list_without_a_checksum_is_replaced_by_a_save_that_has_one() {
         .connection
         .execute_batch(
             "UPDATE dat_expected_inventory_meta SET catalogue_sha256 = NULL; \
-             UPDATE dat_expected_entries SET updated_at = 'before checksums';",
+             UPDATE dat_expected_entries SET created_at = 'before checksums';",
         )
         .unwrap();
 
