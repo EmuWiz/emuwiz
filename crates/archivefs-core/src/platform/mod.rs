@@ -1032,8 +1032,11 @@ pub const PLATFORMS: &[Platform] = &[
             "commodorecdtv",
             "amigacdtv",
             "commodoreamigacdtv",
-            // A real collection folder name (`commodore-cdtv-champion-collection`).
+            // A real collection folder name. Downloaded copies exist both
+            // whole (`commodore-cdtv-champion-collection`) and cut short by a
+            // file-name length limit (`commodore-cdtv-champion-collectio`).
             "commodorecdtvchampioncollection",
+            "commodorecdtvchampioncollectio",
         ],
         filename_aliases: &[],
         strong_extensions: &[],

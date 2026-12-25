@@ -68,18 +68,23 @@ fn a_folder_name_added_to_the_list_gives_its_games_a_system_once() {
     let mut lib = Lib::new();
     lib.game("dragon-32-slash-64/Game.cas", None);
     lib.game("commodore-cdtv-champion-collection/Disc.chd", None);
+    lib.game("commodore-cdtv-champion-collectio/Disc.chd", None);
     // Names that do not say a system keep asking.
     lib.game("roms/Thing.zip", None);
     lib.game("Hacks/Thing.zip", None);
     lib.game("ipf/Disk.ipf", None);
     let looked = lib.look().expect("the first look is due");
-    assert_eq!(looked.set, 2);
+    assert_eq!(looked.set, 3);
     assert_eq!(
         lib.system_of("dragon-32-slash-64/Game.cas"),
         folder_alias("Dragon / Tandy CoCo")
     );
     assert_eq!(
         lib.system_of("commodore-cdtv-champion-collection/Disc.chd"),
+        folder_alias("Commodore CDTV")
+    );
+    assert_eq!(
+        lib.system_of("commodore-cdtv-champion-collectio/Disc.chd"),
         folder_alias("Commodore CDTV")
     );
     for still_open in ["roms/Thing.zip", "Hacks/Thing.zip", "ipf/Disk.ipf"] {
