@@ -2870,15 +2870,6 @@ fn apply_batch_inner(
     );
     let complete =
         matches!(&result, Ok(outcome) if outcome.transaction.state == TransactionState::Applied);
-    // The automatic put-back's outcome is kept and told (F3).
-    let put_back = (!complete && transaction.applied_count() > 0).then(|| {
-        super::rollback_organisation_transaction(
-            &mut transaction,
-            journal_dir,
-            &AtomicBool::new(false),
-            &first.source_root,
-        )
-    });
     let cause = match &result {
         Err(error) => Some(error.to_string()),
         Ok(outcome) if outcome.transaction.state != TransactionState::Applied => Some(
@@ -2896,8 +2887,24 @@ fn apply_batch_inner(
         ),
         Ok(_) => None,
     };
+    let refused_by_gate = cause
+        .as_deref()
+        .is_some_and(crate::dat::rename_apply::writer_gate::is_older_writer_refusal);
+    // The automatic put-back's outcome is kept and told (F3). Not while
+    // another EmuWiz keeps the record from being written: the put-back
+    // would wait for it all over again, so the rename stops part-way at
+    // once, as the Paused line says, and Undo on the card puts the games
+    // back when the person chooses.
+    let put_back = (!complete && !refused_by_gate && transaction.applied_count() > 0).then(|| {
+        super::rollback_organisation_transaction(
+            &mut transaction,
+            journal_dir,
+            &AtomicBool::new(false),
+            &first.source_root,
+        )
+    });
     if let Some(cause) = cause {
-        *gate_closed = crate::dat::rename_apply::writer_gate::is_older_writer_refusal(&cause);
+        *gate_closed = refused_by_gate;
         let cause = plain_cause(&cause);
         let (renamed, not_reached): (Vec<PathBuf>, Vec<PathBuf>) = previews
             .iter()

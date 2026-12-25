@@ -32,6 +32,9 @@ const KEPT_MARK: &str = "\u{1f}kept:";
 /// A game its step renamed before the step stopped part-way (the step's
 /// account follows the marker, said once).
 const PART_RENAMED: &str = "\u{1f}part-renamed:";
+/// A part that stopped as a whole: its one account is told once, never once
+/// per game.
+const PART_STOPPED: &str = "\u{1f}part-stopped:";
 /// A game its step never reached before it stopped part-way: old name.
 const NOT_REACHED: &str = "Not reached: the rename stopped part-way; it keeps its old name.";
 
@@ -289,7 +292,10 @@ pub(super) fn apply_steps(
                 // stop the same way (review 2026-12-25 A1).
                 stopped_part_way |= stopped.gate_closed;
                 for preview in batch {
-                    done.push((preview.source.clone(), result.clone()));
+                    done.push((
+                        preview.source.clone(),
+                        Err(format!("{PART_STOPPED}{}", stopped.message)),
+                    ));
                 }
             }
             Ok(_) => {
@@ -894,6 +900,9 @@ impl RuleState {
                 Err(why) if why.starts_with(PART_RENAMED) => {
                     part_line.get_or_insert_with(|| why[PART_RENAMED.len()..].to_string());
                 }
+                Err(why) if why.starts_with(PART_STOPPED) => {
+                    part_line.get_or_insert_with(|| why[PART_STOPPED.len()..].to_string());
+                }
                 Err(why) => failed.push(format!("{}: {why}", path.display())),
             }
         }
@@ -914,7 +923,17 @@ impl RuleState {
             } else {
                 String::new()
             };
-            message = format!("{line}{rest}");
+            // Earlier parts that finished are told first, so "every game"
+            // in the stopped part's account is never read as all of them.
+            let first = if done_counts.games > 0 {
+                format!(
+                    "{} got their new names first (Undo in History puts them back). Then: ",
+                    games(done_counts.games)
+                )
+            } else {
+                String::new()
+            };
+            message = format!("{first}{line}{rest}");
         }
         if !kept_paths.is_empty() {
             message = with_kept_line(
@@ -2702,6 +2721,67 @@ mod tests {
             );
             assert!(game.path.exists(), "old name kept: {}", game.path.display());
         }
+    }
+
+    /// Window demonstration 2026-12-25: another EmuWiz open from the start
+    /// stops the first part as a whole. Its account is told once (one
+    /// marker per game, not the message as a failure per game), the run ends
+    /// there and nothing is renamed.
+    #[test]
+    fn a_part_stopped_as_a_whole_is_told_once() {
+        use archivefs_core::dat::rename_apply::{gate_pause, writer_gate};
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.start_preview(games.clone());
+        wait(&mut state);
+        let (database, journal, saves) = state.locations().unwrap();
+        let db = archivefs_core::Database::open_existing(&database).unwrap();
+        let table = tempfile::tempdir().unwrap();
+        let process = table.path().join("4970003");
+        let binary = table.path().join("bin").join("emuwiz-cli");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"binary").unwrap();
+        std::fs::create_dir_all(&process).unwrap();
+        std::os::unix::fs::symlink(&binary, process.join("exe")).unwrap();
+        std::fs::write(
+            process.join("stat"),
+            "4970003 (emuwiz-cli) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 81 0 0",
+        )
+        .unwrap();
+        writer_gate::set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let pause = gate_pause::GatePause {
+            bound: std::time::Duration::from_millis(300),
+            poll: std::time::Duration::from_millis(100),
+            ..Default::default()
+        };
+        let control = PreviewControl::default();
+        let followed = std::sync::OnceLock::new();
+        let done = gate_pause::during(pause, || {
+            apply_steps(
+                &db,
+                &state.rows,
+                false,
+                1,
+                &journal,
+                &saves,
+                &control,
+                &followed,
+            )
+        });
+        writer_gate::set_process_root_for_this_thread(None);
+        assert_eq!(done.len(), 3, "{done:?}");
+        let first = done[0].1.clone().unwrap_err();
+        assert!(first.starts_with(PART_STOPPED), "{first}");
+        assert!(
+            first.contains("another EmuWiz that is already running"),
+            "{first}"
+        );
+        for (path, result) in &done[1..] {
+            assert_eq!(result, &Err(NOT_STARTED.to_string()), "{}", path.display());
+        }
+        assert!(games.iter().all(|g| g.path.exists()), "nothing renamed");
     }
 
     fn synthetic_row(n: usize, candidates: Vec<CandidateName>) -> RuleRow {

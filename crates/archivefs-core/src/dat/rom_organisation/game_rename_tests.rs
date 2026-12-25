@@ -7107,6 +7107,13 @@ fn a_gate_closed_past_the_bound_stops_truthfully_and_undo_settles_it() {
         stopped.message
     );
     assert!(stopped.gate_closed);
+    // No put-back is tried while the other EmuWiz is open (it would only
+    // wait for it again): the stop is part-way at once.
+    assert!(
+        !stopped.message.contains("old names again"),
+        "{}",
+        stopped.message
+    );
     assert!(!stopped.message.contains("game(s)"), "{}", stopped.message);
     assert!(
         !stopped.message.contains("Rolled"),
