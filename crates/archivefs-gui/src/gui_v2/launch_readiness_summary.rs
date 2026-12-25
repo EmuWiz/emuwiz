@@ -3655,9 +3655,15 @@ pub(crate) mod tests {
         assert_eq!(summary.primary_action, Some(ReadinessAction::CheckFirmware));
     }
 
+    /// The remembered BIOS check is one memory for the whole test program:
+    /// a test that records into it, or reads what a card says from it, holds
+    /// this so another test cannot change it in between.
+    static BIOS_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn with_no_emulator_the_card_says_what_the_system_usually_needs_besides_one() {
         use archivefs_core::bios_last_check::record;
+        let _memory = BIOS_MEMORY.lock().unwrap_or_else(|held| held.into_inner());
         // Never checked: the hint says "usually".
         record(&[], 0);
         let said = |platform: &str| {
@@ -3705,6 +3711,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_x68000_game_names_the_core_or_the_system_file_it_lacks() {
+        let _memory = BIOS_MEMORY.lock().unwrap_or_else(|held| held.into_inner());
         let said = |platform: &str, kind, detail: &str, firmware| {
             let mut input = plan(vec![candidate(
                 LaunchReadiness::Blocked,
@@ -3749,9 +3756,14 @@ pub(crate) mod tests {
         );
         assert!(reason.contains("keropi/iplrom.dat"), "{reason}");
 
-        // Other systems keep their words.
+        // Other systems keep their words; PlayStation also says what it
+        // usually needs besides an emulator (a BIOS from the person's console).
         let (missing, short, _) = said("PSX", none, "nothing", FirmwareReadiness::Unknown);
-        assert!(missing.is_none() && short);
+        assert!(
+            missing.is_some_and(|said| said.starts_with(ALSO_NEEDED) && !said.contains("X68000")),
+            "PlayStation says only what it usually needs"
+        );
+        assert!(short);
     }
 
     #[test]
