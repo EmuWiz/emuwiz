@@ -2958,6 +2958,9 @@ pub(super) fn library_add_the_rest(
     );
     drop(archives);
     saved_media_sets.extend(confirmed);
+    library.disc_lines = std::sync::Arc::new(crate::multidisc_launch_view::disc_lines_of(
+        &saved_media_sets,
+    ));
     library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
     library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
     library.confirmed_orders_problem = confirmed_orders_problem;

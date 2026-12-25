@@ -920,14 +920,16 @@ impl super::App {
             }
         }
         if more {
-            if guidance.action == Action::Validate {
-                self.review.dat_context = Some((game.archive.id, game.platform.clone()));
-            }
             // Navigation only: the existing workflow owns selection,
             // population preview and explicit audit confirmation.
             route = Some(guidance.action.route(game));
         }
         if let Some(route) = route {
+            // The catalogues page opens for this game's system, not as the
+            // general page: the right catalogue is named there, one click away.
+            if opens_catalogues_for(&route, game) {
+                self.review.dat_context = Some((game.archive.id, game.platform.clone()));
+            }
             self.go_verification(route);
         }
     }
@@ -971,6 +973,13 @@ impl super::App {
         }
         self.go(route);
     }
+}
+
+/// The catalogues page, reached from a game whose system is known: it opens
+/// for that system. A game with no known system has none to open it for.
+pub(super) fn opens_catalogues_for(route: &super::routes::Route, game: &Game) -> bool {
+    *route == super::routes::Route::Section(super::routes::Section::Dat)
+        && archivefs_core::canonical_platform_for_alias(&game.platform).is_some()
 }
 
 /// The heading and sentence for a game that a count calls not checked, though
