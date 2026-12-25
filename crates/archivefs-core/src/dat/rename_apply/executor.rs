@@ -948,6 +948,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 }
                 transaction.entries[index].state = EntryState::Applied;
                 transaction.entries[index].applied_at_unix = Some(crate::dat::sources::now_unix());
+                super::progress::entry_done(&transaction.entries[index]);
                 #[cfg(test)]
                 test_hook::applied(execution.cancel);
             }

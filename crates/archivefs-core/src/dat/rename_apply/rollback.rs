@@ -1771,6 +1771,7 @@ fn mark_rolled_back(entry: &mut super::model::TransactionEntry) {
     entry.state = EntryState::RolledBack;
     entry.rolled_back_at_unix = Some(crate::dat::sources::now_unix());
     entry.failure_reason = None;
+    super::progress::entry_done(entry);
 }
 
 /// A cleanly refused, non-replacement entry: the pass continues around it and a

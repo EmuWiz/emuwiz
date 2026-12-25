@@ -50,6 +50,7 @@ mod lookup;
 pub mod model;
 pub mod noclobber;
 pub mod preflight;
+pub mod progress;
 pub mod reconcile;
 mod replacement;
 pub mod rollback;
