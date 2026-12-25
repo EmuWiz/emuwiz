@@ -44,6 +44,9 @@ pub(super) struct State {
     /// itself again does not wipe it.
     error_from_action: bool,
     last_was_load: bool,
+    /// Games without a system, counted once per shown library (never on every
+    /// redraw): `(App::library_number, games without a system)`.
+    without_system: Option<(u64, usize)>,
 }
 
 /// What the background job does.
@@ -165,6 +168,30 @@ fn rescan_each(
     }
     report.folders_not_read.extend(failed);
     Ok(report)
+}
+
+/// After a scan, "Detect Systems" is the main step only while some game still
+/// has no system (or the list is not read yet); with every game placed the
+/// Game Library is, so a newcomer with well-named folders takes no detour.
+fn detect_systems_is_main_step(library_loaded: bool, games_without_system: usize) -> bool {
+    !library_loaded || games_without_system > 0
+}
+
+/// The cached count for this library, counting only when a different library
+/// (a reload, however many games it holds) has taken the place of the last.
+fn counted_once(
+    cache: &mut Option<(u64, usize)>,
+    library_number: u64,
+    count: impl FnOnce() -> usize,
+) -> usize {
+    match *cache {
+        Some((number, counted)) if number == library_number => counted,
+        _ => {
+            let counted = count();
+            *cache = Some((library_number, counted));
+            counted
+        }
+    }
 }
 
 impl App {
@@ -361,6 +388,23 @@ impl App {
         // What comes next after a scan that found games; the buttons are here
         // so the person is never left on a result with nowhere to go.
         let mut next_step = None;
+        let without_system = if self.library_folders.report.is_some() {
+            let library = &self.library;
+            counted_once(
+                &mut self.library_folders.without_system,
+                self.library_number,
+                || {
+                    library
+                        .games
+                        .iter()
+                        .filter(|game| game.platform == super::library::UNKNOWN_PLATFORM)
+                        .count()
+                },
+            )
+        } else {
+            0
+        };
+        let detect_first = detect_systems_is_main_step(self.loaded, without_system);
         if let Some((folder, report)) = &self.library_folders.report {
             page_kit::card_frame(ui, |ui| {
                 ui.label(
@@ -379,13 +423,25 @@ impl App {
                         "Next: see which system each folder is for, then check what was found.",
                     );
                     ui.horizontal_wrapped(|ui| {
-                        if page_kit::primary_button(ui, "Detect Systems").clicked() {
-                            next_step = Some(Route::FolderSystems);
+                        // One main step; the others are smaller. Detect Systems
+                        // leads only when games are still without a system.
+                        let (detect, library) = (Route::FolderSystems, Route::BrowsePlay);
+                        if detect_first {
+                            if page_kit::primary_button(ui, "Detect Systems").clicked() {
+                                next_step = Some(detect);
+                            }
+                            if ui.small_button("Open Game Library").clicked() {
+                                next_step = Some(library);
+                            }
+                        } else {
+                            if page_kit::primary_button(ui, "Open Game Library").clicked() {
+                                next_step = Some(library);
+                            }
+                            if ui.small_button("Detect Systems").clicked() {
+                                next_step = Some(detect);
+                            }
                         }
-                        if page_kit::secondary_button(ui, "Open Game Library").clicked() {
-                            next_step = Some(Route::BrowsePlay);
-                        }
-                        if page_kit::secondary_button(ui, "Identify Games").clicked() {
+                        if ui.small_button("Identify Games").clicked() {
                             next_step = Some(Route::Section(Section::Check));
                         }
                     });
@@ -733,5 +789,38 @@ mod friendly_time_tests {
             "2026-12-22 04:57 (UTC)"
         );
         assert_eq!(friendly_time("yesterday"), "yesterday");
+    }
+}
+
+#[cfg(test)]
+mod next_step_tests {
+    use super::{counted_once, detect_systems_is_main_step};
+
+    #[test]
+    fn the_count_is_taken_again_when_the_library_is_reloaded_with_the_same_number_of_games() {
+        let mut cache = None;
+        // 10 games, 4 without a system.
+        assert_eq!(counted_once(&mut cache, 7, || 4), 4);
+        // Redraws of the same library never count again.
+        assert_eq!(
+            counted_once(&mut cache, 7, || panic!("counted on a redraw")),
+            4
+        );
+        // Detect Systems placed them; the library reloaded (still 10 games).
+        let after = counted_once(&mut cache, 8, || 0);
+        assert_eq!(after, 0);
+        assert!(!detect_systems_is_main_step(true, after));
+    }
+
+    #[test]
+    fn detect_systems_leads_when_games_have_no_system() {
+        assert!(detect_systems_is_main_step(true, 3));
+        // Not read yet: do not claim everything is placed.
+        assert!(detect_systems_is_main_step(false, 0));
+    }
+
+    #[test]
+    fn the_game_library_leads_when_every_game_has_a_system() {
+        assert!(!detect_systems_is_main_step(true, 0));
     }
 }
