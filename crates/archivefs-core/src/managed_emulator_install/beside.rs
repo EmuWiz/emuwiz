@@ -832,6 +832,45 @@ pub fn separate_profile_roots(emulator_id: &str) -> Option<(PathBuf, PathBuf, Pa
     Some((dir.clone(), dir.join(".config"), dir.join(".local/share")))
 }
 
+/// What Play says when it finds no settings for the chosen copy installed
+/// beside with its own settings and saves: a fresh copy has none until it was
+/// opened once in its own folder. `None` for every other program.
+#[must_use]
+pub fn first_start_sentence(emulator_id: &str) -> Option<&'static str> {
+    separate_profile_roots(emulator_id)
+        .map(|_| "Open this version once to set it up, then Play works.")
+}
+
+/// How Undo of a copy changes the saved choice (for the History entry).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BesideChoiceChange {
+    /// Play was not using this copy: the choice stays as it is.
+    Unchanged,
+    /// Play went back to the earlier choice (in plain words: a path or Flatpak).
+    WentBack(String),
+    /// The choice was cleared: Play follows its usual rule again. Whatever it
+    /// then uses by that rule is automatic, never stored as the person's choice.
+    Cleared,
+}
+
+/// [`BesideChoiceChange`] an Undo of `journal` will make, read BEFORE the undo.
+#[must_use]
+pub fn undo_choice_change(journal: &BesideJournal, data_root: &Path) -> BesideChoiceChange {
+    use crate::emulator_install_choice::Choice;
+    if !is_chosen(&journal.emulator_id, &beside_program(data_root, journal)) {
+        return BesideChoiceChange::Unchanged;
+    }
+    match undo_choice_outcome(journal) {
+        ChoiceAfterUndo::Back(Choice::Path { path }) => {
+            BesideChoiceChange::WentBack(path.display().to_string())
+        }
+        ChoiceAfterUndo::Back(Choice::Flatpak { app_id }) => {
+            BesideChoiceChange::WentBack(format!("the Flatpak {app_id}"))
+        }
+        _ => BesideChoiceChange::Cleared,
+    }
+}
+
 /// Run at start only (never while an install is running in this process: it
 /// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {

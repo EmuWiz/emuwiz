@@ -2,8 +2,8 @@
 use super::*;
 use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
 use archivefs_core::managed_emulator_install::beside::{
-    BesideProfile, BesideRecovery, beside_program, install_beside_with, recover_beside,
-    registered_beside, undo_beside, undo_preview,
+    BesideChoiceChange, BesideProfile, BesideRecovery, beside_program, install_beside_with,
+    recover_beside, registered_beside, undo_beside, undo_choice_change, undo_preview,
 };
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
@@ -157,6 +157,7 @@ impl EmulatorDownloadPageState {
                     ok: true,
                     sentence,
                     profile_folder: None,
+                    choice_change: BesideChoiceChange::Unchanged,
                 },
                 Err(sentence) => BesideFinished {
                     undo: false,
@@ -165,6 +166,7 @@ impl EmulatorDownloadPageState {
                     ok: false,
                     sentence,
                     profile_folder: None,
+                    choice_change: BesideChoiceChange::Unchanged,
                 },
             };
             let _ = sender.send(TaskResult::Beside(done));
@@ -210,6 +212,7 @@ impl EmulatorDownloadPageState {
                 // Said from the choice as it is BEFORE the undo; the undo
                 // itself puts the earlier choice back.
                 let after = undo_preview(&journal, &root);
+                let change = undo_choice_change(&journal, &root);
                 undo_beside(&root, &id, &install_id, &chosen, &running)
                     .map_err(|e| format!("Nothing was removed ({e})."))?;
                 // A separate copy's own folder stays (it may hold new saves):
@@ -231,11 +234,13 @@ impl EmulatorDownloadPageState {
                         folder.display()
                     ));
                 }
-                Ok((said, kept))
+                said.push(' ');
+                said.push_str(&after);
+                Ok((said, kept, change))
             })();
-            let (ok, sentence, profile_folder) = match result {
-                Ok((sentence, kept)) => (true, sentence, kept),
-                Err(sentence) => (false, sentence, None),
+            let (ok, sentence, profile_folder, choice_change) = match result {
+                Ok((sentence, kept, change)) => (true, sentence, kept, change),
+                Err(sentence) => (false, sentence, None, BesideChoiceChange::Unchanged),
             };
             let _ = sender.send(TaskResult::Beside(BesideFinished {
                 undo: true,
@@ -244,6 +249,7 @@ impl EmulatorDownloadPageState {
                 ok,
                 sentence,
                 profile_folder,
+                choice_change,
             }));
             context.request_repaint();
         });
