@@ -1603,7 +1603,7 @@ mod offer_layout_tests {
     /// button: it never makes the page wider than the window.
     #[test]
     fn a_long_offered_name_wraps_inside_the_page() {
-        let stem = "2 Game Pack! - Matchbox Missions - Emergency Response + Air, Land and Sea Rescue (USA) - and some more words to be sure";
+        let stem = "Made Up Pack! - Imaginary Missions - Emergency Response + Air, Land and Sea Rescue (USA) - and some more words to be sure";
         let candidate = CandidateName {
             stem: stem.into(),
             label: "catalogue No-Intro: Nintendo - Game Boy Advance".into(),
