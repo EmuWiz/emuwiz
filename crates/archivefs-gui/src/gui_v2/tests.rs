@@ -13200,7 +13200,7 @@ mod duckstation_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|text| text.contains("shared resolver selection"))
+                .any(|text| text.contains("copies EmuWiz looked at"))
         );
         assert!(
             strings
@@ -13344,7 +13344,7 @@ mod ppsspp_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|t| t == "PPSSPP: shared resolver recommendation (preview)")
+                .any(|t| t == "PPSSPP: copies EmuWiz looked at")
         );
         assert!(
             strings
@@ -13361,7 +13361,7 @@ mod ppsspp_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|t| t == "DuckStation: shared resolver selection")
+                .any(|t| t == "DuckStation: copies EmuWiz looked at")
         );
         assert!(
             strings
@@ -13393,8 +13393,8 @@ mod ppsspp_profile_resolution {
             .any(|shape| is_visible(&shape.shape, shape.clip_rect, needle))
     }
 
-    const DUCK_TITLE: &str = "DuckStation: shared resolver selection";
-    const PPSSPP_TITLE: &str = "PPSSPP: shared resolver recommendation (preview)";
+    const DUCK_TITLE: &str = "DuckStation: copies EmuWiz looked at";
+    const PPSSPP_TITLE: &str = "PPSSPP: copies EmuWiz looked at";
 
     /// Real frame rendering with real mouse-wheel input: scrolls the actual
     /// Emulators route until `needle` is fully visible inside its clip.
