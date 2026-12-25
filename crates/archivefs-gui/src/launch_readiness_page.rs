@@ -79,6 +79,7 @@ pub(crate) mod cemu;
 mod cemu_stop;
 mod classic_pokes;
 pub(crate) mod controller_readiness;
+mod custom;
 pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
@@ -826,6 +827,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Desmume(_)) => vec![desmume::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::SameBoy(_)) => vec![sameboy::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Mgba(_)) => vec![mgba::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Custom(_)) => vec![custom::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => request.caveats(),
@@ -871,6 +873,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Ryujinx(request)) => request.status_label(),
             Self::Standalone(
                 StandaloneLaunchRequest::Mgba(_)
+                | StandaloneLaunchRequest::Custom(_)
                 | StandaloneLaunchRequest::Rmg(_)
                 | StandaloneLaunchRequest::Stella(_)
                 | StandaloneLaunchRequest::Snes9x(_),
@@ -1655,6 +1658,11 @@ fn candidate_launch_request(
             StandaloneLaunchRequest::Mgba(request),
         ));
     }
+    if let Some(Ok(request)) = custom::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Custom(request),
+        ));
+    }
     if let Some(Ok(request)) = rmg::offer_for(plan, candidate) {
         return Some(TypedLaunchRequest::Standalone(
             StandaloneLaunchRequest::Rmg(request),
@@ -2005,6 +2013,7 @@ pub(crate) enum StandaloneProcess {
     Mame(archivefs_core::launch::process_spawn::WatchedProcess),
     Tsugaru(archivefs_core::launch::process_spawn::WatchedProcess),
     Mgba(archivefs_core::launch::process_spawn::WatchedProcess),
+    Custom(archivefs_core::launch::process_spawn::WatchedProcess),
     Desmume(archivefs_core::launch::process_spawn::WatchedProcess),
     Stella(archivefs_core::launch::process_spawn::WatchedProcess),
     /// Atari800 in its private scratch workspace; the sandbox owns cleanup.
@@ -2632,7 +2641,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::ShadPs4(p) => p.poll().is_some(),
                     StandaloneProcess::Mame(p) => p.poll().is_some(),
                     StandaloneProcess::Tsugaru(p) => p.poll().is_some(),
-                    StandaloneProcess::Mgba(p) => p.poll().is_some(),
+                    StandaloneProcess::Mgba(p) | StandaloneProcess::Custom(p) => p.poll().is_some(),
                     StandaloneProcess::Desmume(p) => p.poll().is_some(),
                     StandaloneProcess::Stella(p) => p.poll().is_some(),
                     #[cfg(target_os = "linux")]
@@ -2732,7 +2741,9 @@ impl StandaloneLaunchState {
             return None;
         };
         let report = match process {
-            StandaloneProcess::Mgba(p) | StandaloneProcess::Tsugaru(p) => p.exit_report(),
+            StandaloneProcess::Mgba(p)
+            | StandaloneProcess::Custom(p)
+            | StandaloneProcess::Tsugaru(p) => p.exit_report(),
             StandaloneProcess::Desmume(p) => p.exit_report(),
             StandaloneProcess::Stella(p) => p.exit_report(),
             StandaloneProcess::Hatari(p) => p.exit_report(),
@@ -2757,6 +2768,9 @@ impl StandaloneLaunchState {
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
                 process.stopped_early()
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Custom(process)))) => {
+                process.exit_report().and_then(custom::exit_failure)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(process)))) => {
                 process.exit_report().and_then(mgba::exit_failure)
@@ -3077,6 +3091,7 @@ pub(crate) enum StandaloneLaunchRequest {
     MameSoftware(mame_software::Request),
     Tsugaru(tsugaru::Request),
     Mgba(mgba::Request),
+    Custom(custom::Request),
     Desmume(desmume::Request),
     Stella(stella::Request),
     #[cfg(target_os = "linux")]
@@ -3164,6 +3179,7 @@ impl StandaloneLaunchRequest {
             Self::Mame(_) | Self::MameSoftware(_) => "MAME",
             Self::Tsugaru(_) => "Tsugaru",
             Self::Mgba(_) => "mGBA",
+            Self::Custom(_) => "Your emulator",
             Self::Desmume(_) => "DeSmuME",
             Self::Stella(_) => "Stella",
             #[cfg(target_os = "linux")]
@@ -3213,6 +3229,7 @@ impl StandaloneLaunchRequest {
             Self::MameSoftware(r) => r.key(),
             Self::Tsugaru(r) => r.key(),
             Self::Mgba(r) => r.key(),
+            Self::Custom(r) => r.key(),
             Self::Desmume(r) => r.key(),
             Self::Stella(r) => r.key(),
             #[cfg(target_os = "linux")]
@@ -3273,6 +3290,7 @@ impl StandaloneLaunchRequest {
                 .map_err(|e| format!("{:?}: {}", e.kind, e.detail)),
             Self::Tsugaru(r) => r.execute().map(StandaloneProcess::Tsugaru),
             Self::Mgba(r) => r.execute().map(StandaloneProcess::Mgba),
+            Self::Custom(r) => r.execute().map(StandaloneProcess::Custom),
             Self::Desmume(r) => r.execute().map(StandaloneProcess::Desmume),
             Self::Stella(r) => r.execute().map(StandaloneProcess::Stella),
             #[cfg(target_os = "linux")]
@@ -7042,6 +7060,7 @@ fn emulator_display_name(adapter_id: &str) -> &str {
         "azahar" => "Azahar",
         "beebjit" => "beebjit",
         "caprice32" => "Caprice32",
+        "custom" => "An emulator you added",
         "cemu" => "Cemu",
         "desmume" => "DeSmuME",
         "dolphin" => "Dolphin",
@@ -7117,6 +7136,14 @@ fn target_labels(target: &LaunchTarget) -> (String, String) {
             profile_id,
             profile_path,
         } => {
+            if *adapter_id == archivefs_core::launch::CUSTOM_STANDALONE_ADAPTER {
+                let name = archivefs_core::custom_emulator::display_name(profile_id)
+                    .unwrap_or_else(|| "An emulator you added".to_owned());
+                return (
+                    format!("{name} (an emulator you added)"),
+                    format!("Profile {profile_id}"),
+                );
+            }
             let name = emulator_display_name(adapter_id);
             (
                 match copy_words(profile_id, profile_path.as_deref()) {
@@ -8581,6 +8608,8 @@ fn show_candidate(
         );
         let mgba_offer = mgba::offer_for(plan, candidate);
         let mgba_blocked = matches!(mgba_offer, Some(Err(_)));
+        let custom_offer = custom::offer_for(plan, candidate);
+        let custom_blocked = matches!(custom_offer, Some(Err(_)));
         let desmume_offer = desmume::offer_for(plan, candidate);
         let desmume_blocked = matches!(desmume_offer, Some(Err(_)));
         let stella_offer = stella::offer_for(plan, candidate);
@@ -8608,6 +8637,7 @@ fn show_candidate(
         let readiness_override = (strict_mame_blocked
             || installation_blocked
             || mgba_blocked
+            || custom_blocked
             || desmume_blocked
             || stella_blocked
             || atari800_blocked
@@ -8770,6 +8800,9 @@ fn show_candidate(
         }
         if let Some(offer) = mgba_offer {
             mgba::show_offer(ui, standalone_launch_state, offer);
+        }
+        if let Some(offer) = custom_offer {
+            custom::show_offer(ui, standalone_launch_state, offer);
         }
         if let Some(offer) = desmume_offer {
             desmume::show_offer(ui, standalone_launch_state, offer);
@@ -8979,6 +9012,13 @@ pub(crate) fn show_standalone_launch_action(
                 | StandaloneLaunchStage::Exited(StandaloneProcess::ViceTrainers(session)),
             ) => vice::trainers::phase_label(session),
             Some(StandaloneLaunchStage::Running(_)) => "Running",
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Custom(p))) => {
+                if p.exit_report().and_then(custom::exit_failure).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(p))) => {
                 if p.exit_report().and_then(mgba::exit_failure).is_some() {
                     "Failed"
@@ -9139,6 +9179,9 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Mgba(p)))) => {
                 mgba::show_running(ui, p);
             }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Custom(p)))) => {
+                custom::show_running(ui, p);
+            }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Desmume(p)))) => {
                 desmume::show_running(ui, p);
             }
@@ -9219,6 +9262,9 @@ pub(crate) fn show_standalone_launch_action(
                 }
                 if let StandaloneProcess::Mgba(p) = process {
                     mgba::show_exited(ui, p);
+                }
+                if let StandaloneProcess::Custom(p) = process {
+                    custom::show_exited(ui, p);
                 }
                 if let StandaloneProcess::Desmume(p) = process {
                     desmume::show_exited(ui, p);

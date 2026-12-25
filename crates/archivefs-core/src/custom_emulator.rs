@@ -245,6 +245,12 @@ fn inside(path: &Path, folder: &Path) -> bool {
     path.starts_with(folder)
 }
 
+/// Whether `path` is a regular file that can be run.
+#[must_use]
+pub fn is_runnable_program(path: &Path) -> bool {
+    is_executable_file(path)
+}
+
 pub(crate) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -477,6 +483,20 @@ fn games_choosing_at(path: &Path, id: &str) -> usize {
         .unwrap_or(0)
 }
 
+static NAMES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The player's name for the registered emulator with this choice id, as last
+/// read by [`profile_inputs_for`]. Never touches the disk.
+#[must_use]
+pub fn display_name(choice_id: &str) -> Option<String> {
+    NAMES
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(id, _)| id == choice_id)
+        .map(|(_, name)| name.clone())
+}
+
 /// The registered emulators as candidates for the planner: one standalone
 /// profile each, adapter `custom`, profile id `custom:<id>`. `present` says
 /// whether the program is there (a gone one is a candidate the planner blocks,
@@ -488,6 +508,14 @@ pub fn profile_inputs_for(
     extension: &str,
     present: impl Fn(&CustomEmulator) -> bool,
 ) -> Vec<crate::launch::StandaloneProfileInput> {
+    // The window shows the player's name for a candidate without reading the
+    // disk: the background step that builds the inputs leaves the names here.
+    if let Ok(mut names) = NAMES.lock() {
+        *names = all
+            .iter()
+            .map(|e| (choice_id(&e.id), e.name.clone()))
+            .collect();
+    }
     candidates_for(all, platform_id, extension)
         .into_iter()
         .map(|emulator| crate::launch::StandaloneProfileInput {
