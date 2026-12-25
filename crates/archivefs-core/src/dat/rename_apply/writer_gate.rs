@@ -523,10 +523,16 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
         .and_then(|argument| Path::new(argument).file_name())
         .and_then(|name| name.to_str())
     else {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 1");
+            false
+        };
     };
     if !interpreter.starts_with("python") {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 2");
+            false
+        };
     }
     // Only plain mode flags may precede the script. An option that takes a
     // value or runs other code (-c, -m, -W x, -X x, a bare - for stdin, ...)
@@ -537,58 +543,123 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
             .filter(|at| rest[..*at].iter().all(|flag| is_plain_python_flag(flag)))
             .map(|at| rest[at].as_str())
     }) else {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 3");
+            false
+        };
     };
     let Some(name) = Path::new(script).file_name().and_then(|n| n.to_str()) else {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 4");
+            false
+        };
     };
     if !BUILD_HOUSEKEEPING_SCRIPTS.contains(&name) {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 5");
+            false
+        };
     }
     // `comm` is at most 15 bytes: the interpreter, or the script's name cut off.
     if !(comm.starts_with("python") || (!comm.is_empty() && name.starts_with(comm))) {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 6");
+            false
+        };
     }
     let path = if Path::new(script).is_absolute() {
         PathBuf::from(script)
     } else {
         match std::fs::read_link(process.join("cwd")) {
             Ok(cwd) => cwd.join(script),
-            Err(_) => return false,
+            Err(_) => {
+                return {
+                    eprintln!("WGDEBUG refuses at step 7");
+                    false
+                };
+            }
         }
     };
     let Ok(real) = std::fs::canonicalize(&path) else {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 8");
+            false
+        };
     };
     if real.file_name().and_then(|n| n.to_str()) != Some(name) {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 9");
+            false
+        };
     }
     let Some(folder) = real.parent() else {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 10");
+            false
+        };
     };
     if folder.file_name().and_then(|n| n.to_str()) != Some("scripts") {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 11");
+            false
+        };
     }
     if !folder
         .parent()
         .is_some_and(|root| root.join(".git").exists())
     {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 12");
+            false
+        };
     }
     let Ok(metadata) = std::fs::metadata(&real) else {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 13");
+            false
+        };
     };
     // The script, its folder and the checkout must be this user's and not
     // writable by anyone else, or the script could be swapped under its name.
     let accounts = account_files(process);
+    {
+        use std::os::unix::fs::MetadataExt;
+        for d in [folder, folder.parent().unwrap_or(folder), real.as_path()] {
+            match std::fs::metadata(d) {
+                Ok(m) => eprintln!(
+                    "WGDEBUG path {:?} owner {} group {} mode {:o} euid {} egid {}",
+                    d,
+                    m.uid(),
+                    m.gid(),
+                    m.mode() & 0o7777,
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() }
+                ),
+                Err(e) => eprintln!("WGDEBUG path {:?} metadata error {e}", d),
+            }
+        }
+    }
     for directory in [folder, folder.parent().unwrap_or(folder)] {
         match std::fs::metadata(directory) {
             Ok(meta) if meta.is_dir() && only_owner_can_write(directory, &accounts) => {}
-            _ => return false,
+            other => {
+                eprintln!(
+                    "WGDEBUG directory check failed for {:?}: is_ok={}",
+                    directory,
+                    other.is_ok()
+                );
+                return {
+                    eprintln!("WGDEBUG refuses at step 14");
+                    false
+                };
+            }
         }
     }
     if !metadata.is_file() || !only_owner_can_write(&real, &accounts) {
-        return false;
+        return {
+            eprintln!("WGDEBUG refuses at step 15");
+            false
+        };
     }
     let mut head = [0u8; 128];
     let read = std::fs::File::open(&real)
