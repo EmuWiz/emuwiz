@@ -62,3 +62,22 @@ fn a_download_that_falls_silent_ends() {
     assert!(started.elapsed() < Duration::from_secs(15));
     server.join().unwrap();
 }
+
+#[test]
+fn a_server_that_takes_the_request_and_never_answers_ends() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        // Reads until the client gives up (or 20 s pass), never replies.
+        let mut buffer = [0_u8; 512];
+        while stream.read(&mut buffer).is_ok_and(|n| n > 0) {}
+    });
+    let started = std::time::Instant::now();
+    assert!(read_all(&url).is_err());
+    assert!(started.elapsed() < Duration::from_secs(15));
+    server.join().unwrap();
+}

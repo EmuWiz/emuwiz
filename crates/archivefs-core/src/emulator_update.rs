@@ -307,10 +307,11 @@ fn download_limits(builder: AgentConfig, answer: Duration) -> AgentConfig {
     builder
         .timeout_global(Some(DOWNLOAD_CEILING))
         .timeout_connect(Some(answer))
-        // The answer limit would also run while the body is read (ureq 3):
-        // only silence may end a download, never its length.
-        // A server that accepts and never answers at all is ended by the
-        // ceiling.
+        // ureq 3 keeps a phase's limit running through the phase after it.
+        // The request's limit therefore also ends a server that never answers,
+        // and an answer limit would cut the body off by its length: only
+        // silence may end a download, never its length.
+        .timeout_send_request(Some(answer))
         .timeout_recv_response(None)
         .timeout_recv_body(Some(answer))
 }
