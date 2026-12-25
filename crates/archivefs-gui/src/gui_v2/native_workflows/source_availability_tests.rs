@@ -830,6 +830,20 @@ fn a_refused_xbox_zip_start_leaves_the_one_time_choice_and_only_xemu_makes_a_cla
     assert_eq!(claim.game_key, "made-up-game");
     assert_eq!(claim.option_id, "standalone/xemu/made-up-program");
     assert!(zip_once_claim(Some(&once), "Xbox360").is_none());
+    // The PlayStation ZIP starts claim their own emulator's one-time choice.
+    let ps2 = LaunchOnceChoice {
+        platform_id: "PS2".into(),
+        option_id: "standalone/pcsx2/made-up".into(),
+        ..once.clone()
+    };
+    assert!(zip_once_claim(Some(&ps2), "PS2").is_some());
+    assert!(zip_once_claim(Some(&ps2), "PSX").is_none());
+    let ps1_other = LaunchOnceChoice {
+        platform_id: "PSX".into(),
+        option_id: "retroarch/made-up".into(),
+        ..once.clone()
+    };
+    assert!(zip_once_claim(Some(&ps1_other), "PSX").is_none());
     assert!(zip_once_claim(None, "Xbox").is_none());
     let other = LaunchOnceChoice {
         option_id: "retroarch/made-up".into(),

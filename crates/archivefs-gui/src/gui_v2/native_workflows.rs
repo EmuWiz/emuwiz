@@ -2388,7 +2388,22 @@ impl NativeWorkflows {
         if self.selected_game != Some(game_id) {
             return;
         }
-        if self.filed_as("PSX") || self.filed_as("PS2") {
+        // A one-time choice for the emulator this ZIP starts is used up only
+        // when the start has started (its claim); any other one-time choice is
+        // not what a ZIP start uses, and ends here as before.
+        let system = self
+            .selected
+            .as_deref()
+            .and_then(|zip| self.filed_system(zip))
+            .unwrap_or_default()
+            .to_owned();
+        if (self.filed_as("PSX") || self.filed_as("PS2"))
+            && zip_once_claim(
+                self.app.emulator_readiness.launch_choices.once.as_ref(),
+                &system,
+            )
+            .is_none()
+        {
             self.end_play_once();
         }
         self.zip_play = Some(game_id);
@@ -8867,16 +8882,27 @@ fn still_checking(kind: launch_readiness_page::GamerBlockerKind) -> bool {
     matches!(kind, CheckingGame | EmulatorNotChecked)
 }
 
-/// The claim an Xbox ZIP start makes with a one-time xemu choice: only a choice
-/// for the Xbox's own xemu, which the start uses up when it has started.
+/// The claim a ZIP start makes with a one-time choice: only a choice for the
+/// emulator that system's ZIP start uses, which the start uses up when it has
+/// started (a refusal leaves it).
 fn zip_once_claim(
     once: Option<&archivefs_core::launch::launch_choice::LaunchOnceChoice>,
     system: &str,
 ) -> Option<launch_readiness_page::launch_choice::UseClaim> {
     let once = once?;
-    (system.eq_ignore_ascii_case("Xbox")
-        && once.platform_id.eq_ignore_ascii_case("Xbox")
-        && once.option_id.starts_with("standalone/xemu/"))
+    let adapter = if system.eq_ignore_ascii_case("Xbox") {
+        "xemu"
+    } else if system.eq_ignore_ascii_case("PS2") {
+        "pcsx2"
+    } else if system.eq_ignore_ascii_case("PSX") {
+        "duckstation"
+    } else {
+        return None;
+    };
+    (once.platform_id.eq_ignore_ascii_case(system)
+        && once
+            .option_id
+            .starts_with(&format!("standalone/{adapter}/")))
     .then(|| launch_readiness_page::launch_choice::UseClaim {
         game_key: once.game_key.clone(),
         option_id: once.option_id.clone(),

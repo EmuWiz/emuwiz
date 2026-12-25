@@ -473,7 +473,10 @@ mod tests {
         writer.write_all(b"small").unwrap();
         writer.finish().unwrap();
         assert_eq!(zip_index(&path), Some(vec![("game.iso".to_string(), 5)]));
-        assert_eq!(inspect(&path), None);
+        // One small disc image is recognised as a zipped disc (it is only a
+        // reason for a game filed as PlayStation 2 or PSP), but says nothing
+        // about a game that is not filed.
+        assert_eq!(inspect(&path), Some(KnownUnplayable::IsoInZip));
         let mut summary = super::super::not_started_summary();
         let before = summary.clone();
         note_known_unplayable(&mut summary, &path, None);
@@ -545,9 +548,13 @@ mod tests {
             filed.primary_action,
             Some(super::super::ReadinessAction::PlayFromZip)
         );
-        // Damaged or cut-off archives prove nothing and are never read further.
+        // Damaged or cut-off archives are never read further...
         std::fs::write(dir.path().join("cut.zip"), b"PK\x05\x06 short").unwrap();
-        assert_eq!(inspect(&dir.path().join("cut.zip")), None);
+        // ...but are named as a ZIP EmuWiz could not look into.
+        assert_eq!(
+            inspect(&dir.path().join("cut.zip")),
+            Some(KnownUnplayable::ZipNotLookedAt)
+        );
     }
 
     #[test]
