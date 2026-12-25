@@ -153,6 +153,9 @@ pub(crate) struct BesideFinished {
     /// The settings-and-saves folder of a separate copy that Undo kept, or
     /// that a new separate copy plays with (History names it).
     pub(crate) profile_folder: Option<PathBuf>,
+    /// For an Undo: how the saved choice changed (History records it). Always
+    /// `Unchanged` for an install.
+    pub(crate) choice_change: archivefs_core::managed_emulator_install::beside::BesideChoiceChange,
 }
 
 /// One finished copy beside the player's own, for a page to list.
@@ -348,6 +351,7 @@ impl EmulatorDownloadPageState {
                 version: None,
                 ok: false,
                 profile_folder: None,
+                choice_change: archivefs_core::managed_emulator_install::beside::BesideChoiceChange::Unchanged,
                 sentence: "The worker stopped before it finished. If a copy was being installed, EmuWiz finishes or removes it the next time it starts.".into(),
             }),
             Err(TryRecvError::Disconnected) if self.side_by_side_busy => {
