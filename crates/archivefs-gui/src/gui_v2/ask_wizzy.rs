@@ -293,6 +293,23 @@ enum Phase {
     Failed(String),
 }
 
+/// Which of his faces he wears now: thinking while a question is answered,
+/// sorry when it failed, otherwise welcoming. Never waits for the lock.
+fn face_now(shared: &AiBox) -> super::wizzy_faces::Face {
+    use super::wizzy_faces::Face;
+    match shared
+        .0
+        .try_lock()
+        .ok()
+        .as_deref()
+        .map(|state| &state.phase)
+    {
+        Some(Phase::Waiting(_)) => Face::Thinking,
+        Some(Phase::Failed(_)) => Face::Sorry,
+        _ => Face::Welcome,
+    }
+}
+
 /// Whether the saved address was looked at since the drawer opened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Look {
@@ -1112,14 +1129,20 @@ impl App {
                     .max_height(scroll_height(screen_height))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(archivefs_core::wizzy_voice::line(
-                                archivefs_core::wizzy_voice::Moment::Greeting,
-                                greeting_count,
-                                None,
-                            ))
-                            .color(blue::DIM_TEXT),
-                        );
+                        ui.horizontal_top(|ui| {
+                            super::wizzy_faces::show(ui, face_now(&ai_box), 48.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(archivefs_core::wizzy_voice::line(
+                                        archivefs_core::wizzy_voice::Moment::Greeting,
+                                        greeting_count,
+                                        None,
+                                    ))
+                                    .color(blue::DIM_TEXT),
+                                )
+                                .wrap(),
+                            );
+                        });
                         if let Some(route) = suggestions_section(ui, &suggestions, &current) {
                             go = Some(route);
                         }
@@ -1308,6 +1331,23 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn his_face_follows_where_the_question_has_got_to() {
+        use super::super::wizzy_faces::Face;
+        let shared = AiBox::default();
+        assert_eq!(face_now(&shared), Face::Welcome);
+        shared.0.lock().unwrap().phase = Phase::Waiting(Arc::new(AtomicBool::new(false)));
+        assert_eq!(face_now(&shared), Face::Thinking);
+        shared.0.lock().unwrap().phase = Phase::Failed("x".into());
+        assert_eq!(face_now(&shared), Face::Sorry);
+        shared.0.lock().unwrap().phase = Phase::Done("an answer".into());
+        assert_eq!(face_now(&shared), Face::Welcome);
+        // A busy lock never stalls the window: the welcoming face stays.
+        let held = shared.0.lock().unwrap();
+        assert_eq!(face_now(&shared), Face::Welcome);
+        drop(held);
+    }
+
     use super::*;
     use crate::gui_v2::launch_readiness_summary::{
         ReadinessAction, ReadinessFreshness, project, tests as fixtures,

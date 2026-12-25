@@ -174,6 +174,7 @@ mod optical_patch_apply;
 mod pages;
 mod patch_composition;
 mod patch_package_preview;
+mod plain_words;
 mod platform_aliases_page;
 mod platform_families;
 mod platforms_wizzy;
@@ -193,6 +194,7 @@ mod rename_scope;
 mod research_centre;
 mod rosetta_hub;
 mod setup_for_game;
+mod wizzy_faces;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod card_art;

@@ -668,9 +668,10 @@ impl MediaIndex {
                         records.remove(path);
                     }
                 }
-                Err(error) => index
-                    .warnings
-                    .push(format!("RomM cache could not be checked: {error:?}")),
+                Err(error) => index.warnings.push(super::plain_words::with_technical(
+                    "RomM's saved list could not be checked, so its pictures are not used for now.",
+                    &format!("{error:?}"),
+                )),
             }
         } else {
             index
