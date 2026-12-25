@@ -774,57 +774,46 @@ fn is_chosen(emulator_id: &str, program: &Path) -> bool {
 /// again). Never an automatic pick made here.
 fn restore_choice(installs: &Path, journal: &BesideJournal) {
     use crate::emulator_install_choice::{
-        Choice, old_layer_choice, same_program, separate_choice, set_old_only, set_separate,
+        Choice, old_layer_choice, replace_layers_if_unchanged, same_program, separate_choice,
     };
     let emulator = journal.emulator_id.as_str();
     let program = installs
         .join(&journal.install_id)
         .join(&journal.binary_name);
-    let is_it = |layer: Option<Choice>| matches!(layer, Some(Choice::Path { path }) if same_program(&path, &program));
-    let in_separate = is_it(separate_choice(emulator));
-    let in_old = is_it(old_layer_choice(emulator));
-    if !in_separate && !in_old {
-        return;
-    }
-    // A choice that still names something that exists (a program that is
-    // gone is never put back).
-    let usable = |choice: &Option<Choice>| match choice {
-        Some(Choice::Path { path }) if !path.is_file() => None,
-        other => other.clone(),
-    };
-    if in_separate {
-        // Only the second file changes: the earlier separate choice goes back,
-        // or the entry goes. The old file is left as it is.
-        set_separate(
-            emulator,
+    let is_it = |layer: &Option<Choice>| matches!(layer, Some(Choice::Path { path }) if same_program(path, &program));
+    // A person may press another choice while this runs on a worker: the
+    // press wins, and what is left of this copy is looked at once more.
+    for _ in 0..8 {
+        let seen = (old_layer_choice(emulator), separate_choice(emulator));
+        let (in_old, in_separate) = (is_it(&seen.0), is_it(&seen.1));
+        if !in_separate && !in_old {
+            return;
+        }
+        // An ordinary copy: the old file goes back to what it said, even when
+        // that program is away now: a choice is never cleared because its
+        // program was not found ("the chosen copy cannot be found" handling
+        // takes over, and the choice is kept for when it is back). For a copy
+        // with its own settings the old file is left as it is.
+        let old = if in_old {
+            journal
+                .earlier_choice
+                .clone()
+                .filter(|_| journal.choice_recorded)
+        } else {
+            seen.0.clone()
+        };
+        // The earlier separate choice goes back while its program exists, or
+        // the entry goes; another separate copy chosen later stays chosen.
+        let separate = if in_separate || seen.1.is_none() {
             journal
                 .earlier_separate
-                .as_ref()
-                .and_then(|c| usable(&Some(c.clone()))),
-        );
-    }
-    if in_old {
-        // An ordinary copy: the old file goes back to what it said (a copy
-        // chosen over it later, a separate one, stays chosen).
-        // What it said, even when that program is away now: a choice is never
-        // cleared because its program was not found ("the chosen copy cannot
-        // be found" handling takes over, and the choice is kept for when it
-        // is back).
-        set_old_only(
-            emulator,
-            if journal.choice_recorded {
-                journal.earlier_choice.clone()
-            } else {
-                None
-            },
-        );
-        if separate_choice(emulator).is_none()
-            && let Some(earlier) = journal
-                .earlier_separate
-                .as_ref()
-                .and_then(|c| usable(&Some(c.clone())))
-        {
-            set_separate(emulator, Some(earlier));
+                .clone()
+                .filter(|choice| !matches!(choice, Choice::Path { path } if !path.is_file()))
+        } else {
+            seen.1.clone()
+        };
+        if replace_layers_if_unchanged(emulator, &seen, (old, separate)) {
+            return;
         }
     }
 }

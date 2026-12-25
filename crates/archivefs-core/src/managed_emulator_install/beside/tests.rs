@@ -1408,7 +1408,7 @@ fn without_a_data_folder_a_program_in_a_copys_folder_is_never_started_on_the_ord
 /// used until EmuWiz closes, and that is what the page is told.
 #[test]
 fn a_choice_that_could_not_be_written_is_never_reported_as_saved() {
-    use crate::emulator_install_choice::choices_cannot_be_saved_for_test;
+    use crate::emulator_install_choice::{choices_cannot_be_saved_for_test, set};
     let _guard = crate::emulator_install_choice::test_guard();
     let (_d, root) = data_root();
     let own = separate_copy(&root, &program());
@@ -1420,5 +1420,37 @@ fn a_choice_that_could_not_be_written_is_never_reported_as_saved() {
         choose_beside(&root, "mgba", &own.install_id.0).unwrap(),
         BesideChosen::Saved
     );
-    set_in_memory_for_test("mgba", None);
+    set("mgba", None);
+}
+
+/// An interrupted Undo is finished on a worker while the page is open: what
+/// the person presses meanwhile is never overwritten by it.
+#[test]
+fn a_press_made_while_an_undo_is_finished_wins_over_it() {
+    use crate::emulator_install_choice::{
+        Choice, old_layer_choice, replace_layers_if_unchanged, separate_choice, set,
+    };
+    let _guard = crate::emulator_install_choice::test_guard();
+    let chose = |name: &str| Some(Choice::Path { path: name.into() });
+    set("mgba", chose("/copy/beside"));
+    let seen = (old_layer_choice("mgba"), separate_choice("mgba"));
+    // The press comes between looking and putting back.
+    set("mgba", chose("/my/press"));
+    assert!(!replace_layers_if_unchanged(
+        "mgba",
+        &seen,
+        (chose("/before"), None)
+    ));
+    assert_eq!(old_layer_choice("mgba"), chose("/my/press"));
+    // Nothing pressed: both layers change in one step.
+    let seen = (old_layer_choice("mgba"), separate_choice("mgba"));
+    assert!(replace_layers_if_unchanged(
+        "mgba",
+        &seen,
+        (chose("/before"), chose("/own"))
+    ));
+    assert_eq!(old_layer_choice("mgba"), chose("/before"));
+    assert_eq!(separate_choice("mgba"), chose("/own"));
+    let seen = (old_layer_choice("mgba"), separate_choice("mgba"));
+    assert!(replace_layers_if_unchanged("mgba", &seen, (None, None)));
 }

@@ -1116,11 +1116,7 @@ pub fn set_checked(emulator_id: &str, choice: Option<Choice>) -> Result<(), Choi
 /// Saves (or clears) a choice that is a copy installed beside with its OWN
 /// settings and saves. It goes into the separate file only: the old file is
 /// not touched (dev.10.6 would not know the separation).
-pub fn set_separate(emulator_id: &str, choice: Option<Choice>) {
-    let _ = set_separate_checked(emulator_id, choice);
-}
-
-/// [`set_separate`], saying whether the choice was written (as [`set_checked`]).
+/// Says whether the choice was written (as [`set_checked`]).
 pub fn set_separate_checked(
     emulator_id: &str,
     choice: Option<Choice>,
@@ -1136,17 +1132,27 @@ pub fn set_separate_checked(
     if saved { Ok(()) } else { Err(ChoiceNotSaved) }
 }
 
-/// Sets or clears the OLD layer only, leaving a separate choice as it is (the
-/// Undo of an ordinary copy that lies hidden under a chosen separate one).
-pub fn set_old_only(emulator_id: &str, choice: Option<Choice>) {
-    let _ = change(emulator_id, |layers, id| match choice {
-        Some(choice) => {
-            layers.old.insert(id.to_string(), choice);
+/// One emulator's choice in both layers: the old one and the separate one.
+pub type LayerPair = (Option<Choice>, Option<Choice>);
+
+/// Puts `new` in place of `seen`, both layers in one step, and only while they
+/// still say what was seen (the Undo of a copy beside). `false`: a person
+/// chose something meanwhile; their press stays and nothing was changed.
+pub fn replace_layers_if_unchanged(emulator_id: &str, seen: &LayerPair, new: LayerPair) -> bool {
+    let mut replaced = false;
+    let _ = change(emulator_id, |layers, id| {
+        if layers.old.get(id) != seen.0.as_ref() || layers.separate.get(id) != seen.1.as_ref() {
+            return;
         }
-        None => {
-            layers.old.remove(id);
+        replaced = true;
+        for (layer, choice) in [(&mut layers.old, new.0), (&mut layers.separate, new.1)] {
+            match choice {
+                Some(choice) => layer.insert(id.to_string(), choice),
+                None => layer.remove(id),
+            };
         }
     });
+    replaced
 }
 
 /// One change to the layers, saved old file first, then the separate file.
