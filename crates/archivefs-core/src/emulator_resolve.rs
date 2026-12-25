@@ -577,6 +577,21 @@ pub fn enrich_with(
                         VersionConfidence::FileName,
                     );
                 } else if let Some(v) = sibling_name_version(&real) {
+                    // Two witnesses that disagree (a link name, the program's
+                    // own record) leave the version unknown: said, never
+                    // compared into an "update available".
+                    if is_image
+                        && let Some(own) = appimage_version(&real)
+                        && own != v
+                    {
+                        i.warnings.push(InventoryWarning {
+                            message: format!(
+                                "Version unclear: {v} by its name, but its own record says {own}."
+                            ),
+                        });
+                        kept.push(i);
+                        continue;
+                    }
                     // The player's own naming: a link such as
                     // `Cemu-2.6-x86_64.AppImage` pointing at this file.
                     set_version(
@@ -1449,9 +1464,9 @@ mod tests {
     }
 
     /// Cemu's AppImage lists only its first release in its own metadata
-    /// (2.0) though it is 2.6: the player's link name is the better witness.
+    /// (2.0) though it is 2.6: two witnesses disagree, so it is said, not guessed.
     #[test]
-    fn a_link_name_beats_an_appimages_stale_own_version() {
+    fn a_link_name_and_an_appimages_own_version_that_disagree_leave_it_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap();
         let real = home.join("Applications/Cemu/Cemu.AppImage");
@@ -1476,7 +1491,12 @@ mod tests {
             .iter()
             .find(|i| i.emulator == InventoryEmulator::Cemu)
             .unwrap();
-        assert_eq!(cemu.version.as_deref(), Some("2.6"));
+        assert_eq!(cemu.version, None, "disagreeing witnesses: unknown");
+        assert!(
+            cemu.warnings
+                .iter()
+                .any(|w| w.message.contains("2.6 by its name"))
+        );
     }
 
     #[test]
