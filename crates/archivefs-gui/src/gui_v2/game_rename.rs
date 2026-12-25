@@ -6,6 +6,7 @@
 //! and History Undo. Nothing is changed until the person confirms a preview.
 
 use archivefs_core::dat::reaudit::{GameRecheck, ReauditCatalogues, recheck_game};
+use archivefs_core::dat::rename_apply::ApplyOutcome;
 use archivefs_core::dat::rom_organisation::game_rename::{
     ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, apply_game_rename, approve_preview,
     preview_game_folder_rename, preview_game_rename, refuse_if_unfinished_rename,
@@ -26,7 +27,18 @@ pub(super) struct State {
     with_folder: bool,
     preview: Option<Result<GameRenamePreview, String>>,
     outcome: Option<Result<String, String>>,
+    /// The raw words of a failure explained in plain words above (shown
+    /// under Technical details only).
+    technical: Option<String>,
     generation: u64,
+    /// The preview or the apply running on a worker (never on the window's
+    /// thread: opening the library can wait for its write lock, the commit
+    /// for minutes, and a drive can be slow or remote).
+    working: Option<Working>,
+    /// Test seam: the worker waits here before it starts, standing in for a
+    /// held library lock or a slow drive.
+    #[cfg(test)]
+    gate: Option<std::sync::Arc<TestGate>>,
     /// Test seam: library database and History folder (default: the user's).
     paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Test seam: where RetroArch saves are looked for (default: discovered
@@ -66,6 +78,182 @@ pub(super) struct State {
             archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
         >,
     >,
+}
+
+/// A failure because the library is busy saving something else, in plain
+/// words (owner's wording); the raw text goes under Technical details.
+/// `nothing_changed` is true only where the code knows nothing was written.
+fn plain_failure(raw: &str, nothing_changed: bool) -> Option<String> {
+    raw.contains("database is locked").then(|| {
+        let tail = if nothing_changed {
+            " Nothing was changed."
+        } else {
+            " Check History before trying again."
+        };
+        format!("EmuWiz is saving something else in your library right now. Try again in a moment.{tail}")
+    })
+}
+
+/// A rename step on a worker, with the answer it will send.
+enum Working {
+    /// Building the preview for the card's `generation`.
+    Preview {
+        generation: u64,
+        receiver: std::sync::mpsc::Receiver<Result<GameRenamePreview, String>>,
+    },
+    /// Applying the previewed rename of game `archive_id`.
+    Apply {
+        archive_id: i64,
+        receiver: std::sync::mpsc::Receiver<Applied>,
+    },
+}
+
+/// What an apply worker found: the preview it applied, the result, and the
+/// RetroArch playlist line.
+struct Applied {
+    preview: GameRenamePreview,
+    result: Result<ApplyOutcome, String>,
+    playlists: Option<String>,
+}
+
+/// A step finished by its worker, taken by [`State::take_finished`].
+enum Finished {
+    Preview(u64, Result<GameRenamePreview, String>),
+    Apply(i64, Applied),
+}
+
+/// Test seam: holds a worker until released.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TestGate {
+    open: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl TestGate {
+    pub(super) fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.changed.wait(open).unwrap();
+        }
+    }
+}
+
+/// What a preview worker needs, all owned.
+struct PreviewJob {
+    database: Result<std::path::PathBuf, String>,
+    journal: Result<std::path::PathBuf, String>,
+    saves: Option<RetroArchSaveLocations>,
+    with_folder: bool,
+    typed: String,
+    source: std::path::PathBuf,
+    generation: u64,
+}
+
+/// Builds the read-only preview against the live library (on a worker).
+fn build_preview(job: PreviewJob) -> Result<GameRenamePreview, String> {
+    let PreviewJob {
+        database,
+        journal,
+        saves,
+        with_folder,
+        typed,
+        source,
+        generation,
+    } = job;
+    database
+        .and_then(|path| {
+            archivefs_core::Database::open_read_only(path)
+                .map_err(|error| format!("Could not open the library: {error}"))
+        })
+        .map_err(|error| format!("Could not open the library: {error}"))
+        .and_then(|database| {
+            let saves = saves.unwrap_or_else(RetroArchSaveLocations::discover);
+            if with_folder {
+                preview_game_folder_rename(&database, &source, &typed, generation, &saves)
+            } else {
+                preview_game_rename(&database, &source, &typed, generation, &saves)
+            }
+        })
+        .and_then(|preview| {
+            // An unfinished earlier rename of this game shows now, with
+            // the History entry to Undo, not only at confirm.
+            refuse_if_unfinished_rename(&preview, &journal?)?;
+            Ok(preview)
+        })
+        .map(|mut preview| {
+            // Which ES-DE artwork follows (read only; never the
+            // person's own ES-DE in tests).
+            let home = (!cfg!(test))
+                .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
+                .flatten();
+            if let Some(home) = home {
+                preview
+                    .notes
+                    .extend(artwork_note(&home, &preview.source, &preview.destination));
+                // What RomM is predicted to do (its imported records;
+                // nothing is sent to RomM).
+                if let Some(cache) =
+                    archivefs_core::dat::rom_organisation::playlist_follow::romm_cache()
+                {
+                    preview
+                        .notes
+                        .extend(romm_note(&cache, &preview.source, &preview.destination));
+                }
+            }
+            preview
+        })
+}
+
+/// Applies the reviewed preview, then lets RetroArch playlists follow (on a
+/// worker). The approval is for exactly this preview.
+fn apply_preview(
+    preview: GameRenamePreview,
+    database: Result<std::path::PathBuf, String>,
+    journal: Result<std::path::PathBuf, String>,
+    saves: Option<RetroArchSaveLocations>,
+) -> Applied {
+    let result = journal.clone().and_then(|journal| {
+        let database = database.and_then(|path| {
+            archivefs_core::Database::open_existing(path)
+                .map_err(|error| format!("Could not open the library: {error}"))
+        })?;
+        // Read RetroArch's save folders again: it may have run since.
+        let saves = saves.unwrap_or_else(RetroArchSaveLocations::discover);
+        let approval = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+        apply_game_rename(
+            &preview,
+            &approval,
+            &database,
+            &journal,
+            &std::sync::atomic::AtomicBool::new(false),
+            &saves,
+        )
+    });
+    // RetroArch playlists follow the renamed game. Never part of the
+    // rename: a playlist that cannot be updated is only reported.
+    let playlists = result.as_ref().ok().and_then(|outcome| {
+        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        let home = (!cfg!(test)).then(follow::home_folder).flatten();
+        let journal = journal.ok()?;
+        follow::follow_in_home(
+            home.as_deref(),
+            &journal,
+            &[outcome.transaction.transaction_id.as_str()],
+            follow::FollowKind::Follow,
+            &follow::applied_moves(&outcome.transaction),
+        )
+    });
+    Applied {
+        preview,
+        result,
+        playlists,
+    }
 }
 
 /// The verified name proposed for a game and the catalogue it came from.
@@ -197,6 +385,9 @@ impl State {
     }
 
     pub(super) fn open(&mut self, game: &Game) {
+        // A preview still being built for another game is ignored when it
+        // arrives.
+        self.generation += 1;
         self.open_for = Some(game.archive.id);
         self.scroll_pending = true;
         self.typed = game
@@ -267,6 +458,11 @@ impl State {
             queued: std::mem::take(&mut self.queued),
             romm: self.romm.take(),
             romm_queued: std::mem::take(&mut self.romm_queued),
+            // A running step is not lost by closing the card: a rename that
+            // was started still finishes and reloads the list.
+            working: self.working.take(),
+            #[cfg(test)]
+            gate: self.gate.take(),
             ..Self::default()
         };
     }
@@ -289,113 +485,165 @@ impl State {
         }
     }
 
-    /// Builds the read-only preview against the live library.
-    pub(super) fn preview_now(&mut self, source: &std::path::Path) {
+    /// Starts building the read-only preview on a worker and returns at once.
+    /// A later answer for an older preview (the text was changed and Preview
+    /// pressed again) is ignored.
+    pub(super) fn start_preview(&mut self, source: &std::path::Path) {
+        if self.working.is_some() {
+            return;
+        }
         self.generation += 1;
         self.outcome = None;
+        self.technical = None;
         self.recheck_line = None;
-        let result = self
-            .database_path()
-            .and_then(|path| {
-                archivefs_core::Database::open_read_only(path)
-                    .map_err(|error| format!("Could not open the library: {error}"))
-            })
-            .map_err(|error| format!("Could not open the library: {error}"))
-            .and_then(|database| {
-                let saves = self
-                    .saves
-                    .clone()
-                    .unwrap_or_else(RetroArchSaveLocations::discover);
-                if self.with_folder {
-                    preview_game_folder_rename(
-                        &database,
-                        source,
-                        &self.typed,
-                        self.generation,
-                        &saves,
-                    )
-                } else {
-                    preview_game_rename(&database, source, &self.typed, self.generation, &saves)
-                }
-            })
-            .and_then(|preview| {
-                // An unfinished earlier rename of this game shows now, with
-                // the History entry to Undo, not only at confirm.
-                refuse_if_unfinished_rename(&preview, &self.journal_dir()?)?;
-                Ok(preview)
-            })
-            .map(|mut preview| {
-                // Which ES-DE artwork follows (read only; never the
-                // person's own ES-DE in tests).
-                let home = (!cfg!(test))
-                    .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
-                    .flatten();
-                if let Some(home) = home {
-                    preview.notes.extend(artwork_note(
-                        &home,
-                        &preview.source,
-                        &preview.destination,
-                    ));
-                    // What RomM is predicted to do (its imported records;
-                    // nothing is sent to RomM).
-                    if let Some(cache) =
-                        archivefs_core::dat::rom_organisation::playlist_follow::romm_cache()
-                    {
-                        preview.notes.extend(romm_note(
-                            &cache,
-                            &preview.source,
-                            &preview.destination,
-                        ));
-                    }
-                }
-                preview
-            });
-        self.preview = Some(result);
+        self.preview = None;
+        let job = PreviewJob {
+            database: self.database_path(),
+            journal: self.journal_dir(),
+            saves: self.saves.clone(),
+            with_folder: self.with_folder,
+            typed: self.typed.clone(),
+            source: source.to_path_buf(),
+            generation: self.generation,
+        };
+        #[cfg(test)]
+        let gate = self.gate.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        super::backend::spawn_worker(move || {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            let _ = sender.send(build_preview(job));
+        });
+        self.working = Some(Working::Preview {
+            generation: self.generation,
+            receiver,
+        });
     }
 
-    /// Applies the reviewed preview. Returns true when the file was renamed,
-    /// so the caller reloads the game list.
-    pub(super) fn confirm(&mut self) -> bool {
+    /// Starts applying the reviewed preview on a worker and returns at once;
+    /// the result arrives through [`State::take_finished`]. Does nothing
+    /// without a good preview, or while a step is already running.
+    pub(super) fn start_apply(&mut self, archive_id: i64) {
+        if self.working.is_some() {
+            return;
+        }
         let Some(Ok(preview)) = self.preview.take() else {
-            return false;
+            return;
         };
-        let result = self.journal_dir().and_then(|journal| {
-            let database = self.database_path().and_then(|path| {
-                archivefs_core::Database::open_existing(path)
-                    .map_err(|error| format!("Could not open the library: {error}"))
-            })?;
-            // Read RetroArch's save folders again: it may have run since.
-            let saves = self
-                .saves
-                .clone()
-                .unwrap_or_else(RetroArchSaveLocations::discover);
-            // The person pressed Apply on what the card showed: the approval is
-            // for exactly this preview.
-            let approval = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
-            apply_game_rename(
-                &preview,
-                &approval,
-                &database,
-                &journal,
-                &std::sync::atomic::AtomicBool::new(false),
-                &saves,
-            )
+        let (database, journal, saves) =
+            (self.database_path(), self.journal_dir(), self.saves.clone());
+        #[cfg(test)]
+        let gate = self.gate.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        super::backend::spawn_worker(move || {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            let _ = sender.send(apply_preview(preview, database, journal, saves));
         });
-        // RetroArch playlists follow the renamed game. Never part of the
-        // rename: a playlist that cannot be updated is only reported.
-        let playlists = result.as_ref().ok().and_then(|outcome| {
-            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-            let home = (!cfg!(test)).then(follow::home_folder).flatten();
-            let journal = self.journal_dir().ok()?;
-            follow::follow_in_home(
-                home.as_deref(),
-                &journal,
-                &[outcome.transaction.transaction_id.as_str()],
-                follow::FollowKind::Follow,
-                &follow::applied_moves(&outcome.transaction),
-            )
+        self.working = Some(Working::Apply {
+            archive_id,
+            receiver,
         });
+    }
+
+    /// The plain words for the running step, if one runs.
+    pub(super) fn working_words(&self) -> Option<&'static str> {
+        match self.working.as_ref()? {
+            Working::Preview { .. } => Some("Working out the preview. The window stays usable."),
+            Working::Apply { .. } => {
+                Some("Renaming. The window stays usable; this can take a moment.")
+            }
+        }
+    }
+
+    /// Whether a preview or an apply is running (the card shows "working" and
+    /// its buttons wait).
+    pub(super) fn is_working(&self) -> bool {
+        self.working.is_some()
+    }
+
+    /// The worker's answer, if it has arrived.
+    fn take_finished(&mut self) -> Option<Finished> {
+        use std::sync::mpsc::TryRecvError;
+        let finished = match self.working.as_ref()? {
+            Working::Preview {
+                generation,
+                receiver,
+            } => match receiver.try_recv() {
+                Ok(result) => Finished::Preview(*generation, result),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Finished::Preview(
+                    *generation,
+                    Err("The preview stopped unexpectedly. Nothing was changed.".into()),
+                ),
+            },
+            Working::Apply {
+                archive_id,
+                receiver,
+            } => match receiver.try_recv() {
+                Ok(applied) => Finished::Apply(*archive_id, applied),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return self.apply_stopped(),
+            },
+        };
+        self.working = None;
+        Some(finished)
+    }
+
+    /// The apply worker vanished without an answer: say so, never "renamed".
+    fn apply_stopped(&mut self) -> Option<Finished> {
+        self.working = None;
+        self.outcome = Some(Err(
+            "The rename stopped unexpectedly. Check History before trying again.".into(),
+        ));
+        None
+    }
+
+    /// Takes a finished preview. An answer for an older generation is
+    /// dropped. Returns the archive id and true when an apply renamed the
+    /// file, so the caller reloads the game list.
+    pub(super) fn poll_working(&mut self) -> Option<i64> {
+        match self.take_finished()? {
+            Finished::Preview(generation, result) => {
+                if generation == self.generation {
+                    self.technical = None;
+                    self.preview = Some(match result {
+                        Err(raw) => match plain_failure(&raw, true) {
+                            Some(plain) => {
+                                self.technical = Some(raw);
+                                Err(plain)
+                            }
+                            None => Err(raw),
+                        },
+                        ok => ok,
+                    });
+                }
+                None
+            }
+            Finished::Apply(archive_id, applied) => self.finish_apply(archive_id, applied),
+        }
+    }
+
+    /// Records an apply's result in the card. Some(id) when the file was renamed.
+    fn finish_apply(&mut self, archive_id: i64, applied: Applied) -> Option<i64> {
+        let Applied {
+            preview,
+            result,
+            playlists,
+        } = applied;
         let renamed = result.is_ok();
+        self.technical = None;
+        let result = result.map_err(|raw| match plain_failure(&raw, false) {
+            Some(plain) => {
+                self.technical = Some(raw);
+                plain
+            }
+            None => raw,
+        });
         self.romm_line = None;
         self.renamed =
             result
@@ -426,11 +674,64 @@ impl State {
                 preview.new_file_name
             )
         }));
-        renamed
+        renamed.then_some(archive_id)
+    }
+
+    /// Test helper: the old blocking shape, built on the worker so the same
+    /// code runs.
+    #[cfg(test)]
+    pub(super) fn preview_now(&mut self, source: &std::path::Path) {
+        self.start_preview(source);
+        self.wait_for_worker();
+    }
+
+    /// Test helper: apply and wait; true when the file was renamed.
+    #[cfg(test)]
+    pub(super) fn confirm(&mut self) -> bool {
+        self.start_apply(0);
+        self.wait_for_worker().is_some()
+    }
+
+    #[cfg(test)]
+    fn wait_for_worker(&mut self) -> Option<i64> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self.working.is_some() {
+            if let Some(id) = self.poll_working() {
+                return Some(id);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
     }
 }
 
 impl App {
+    /// Collects a finished preview or rename from its worker. After a rename
+    /// the game list reloads exactly as before: the re-check, the optional
+    /// RomM title, the list and History.
+    pub(super) fn poll_game_rename(&mut self, context: &egui::Context) {
+        if self.game_rename.is_working() {
+            context.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let Some(archive_id) = self.game_rename.poll_working() else {
+            return;
+        };
+        // The library row keeps its id; only real settings run it.
+        if self.game_rename.paths.is_none() {
+            self.start_rename_recheck(RecheckTarget::Id(archive_id));
+            if let Some(action) = self.game_rename.renamed.take() {
+                self.start_romm_title(action);
+            }
+        }
+        self.load(false);
+        // History lists the new rename (and its Undo) without a restart.
+        self.send(0, super::Command::LoadRepairHistory);
+    }
+
     /// Starts the one-game re-check for `archive_id` (after a rename or its
     /// Undo). A catalogue result is tied to the file's name, so it is read
     /// again now rather than carried over. One runs at a time; a request
@@ -564,10 +865,14 @@ impl App {
             {
                 self.game_rename.preview = None;
             }
-            let mut renamed = false;
+            let working = self.game_rename.is_working();
             ui.horizontal(|ui| {
-                if ui.button("Preview").clicked() {
-                    self.game_rename.preview_now(&game.archive.absolute_path);
+                if ui
+                    .add_enabled(!working, egui::Button::new("Preview"))
+                    .clicked()
+                {
+                    self.game_rename
+                        .start_preview(&game.archive.absolute_path);
                 }
                 let ready = matches!(self.game_rename.preview, Some(Ok(_)));
                 // The library is being read: the list after a rename would
@@ -575,8 +880,13 @@ impl App {
                 let loading = self.load_job.is_some();
                 let organising = self.folder_check.organise.changing();
                 if ui
-                    .add_enabled(ready && !loading && !organising, egui::Button::new("Rename"))
-                    .on_disabled_hover_text(if loading {
+                    .add_enabled(
+                        ready && !loading && !organising && !working,
+                        egui::Button::new("Rename"),
+                    )
+                    .on_disabled_hover_text(if working {
+                        "Working. This takes a moment."
+                    } else if loading {
                         super::library::APPLY_AFTER_LOADING
                     } else if organising {
                         super::rename_scope::ORGANISE_RUNNING_NOTICE
@@ -585,12 +895,20 @@ impl App {
                     })
                     .clicked()
                 {
-                    renamed = self.game_rename.confirm();
+                    self.game_rename.start_apply(game.archive.id);
                 }
                 if ui.button("Close").clicked() {
                     self.game_rename.close();
                 }
             });
+            if let Some(words) = self.game_rename.working_words() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(words);
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
             if self.load_job.is_some() {
                 ui.label(super::library::APPLY_AFTER_LOADING);
             } else if self.folder_check.organise.changing() {
@@ -613,6 +931,14 @@ impl App {
                     ui.colored_label(theme::warning(ui), reason);
                 }
                 None => {}
+            }
+            if let Some(raw) = &self.game_rename.technical {
+                egui::CollapsingHeader::new("Technical details")
+                    .id_salt(("rename-technical", game.archive.id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(raw);
+                    });
             }
             match &self.game_rename.outcome {
                 Some(Ok(message)) => {
@@ -646,18 +972,6 @@ impl App {
                     ui.colored_label(theme::warning(ui), reason);
                 }
                 None => {}
-            }
-            if renamed {
-                // The library row keeps its id; only real settings run it.
-                if self.game_rename.paths.is_none() {
-                    self.start_rename_recheck(RecheckTarget::Id(game.archive.id));
-                    if let Some(action) = self.game_rename.renamed.take() {
-                        self.start_romm_title(action);
-                    }
-                }
-                self.load(false);
-                // History lists the new rename (and its Undo) without a restart.
-                self.send(0, super::Command::LoadRepairHistory);
             }
         });
         if std::mem::take(&mut self.game_rename.scroll_pending) {

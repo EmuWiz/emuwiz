@@ -505,3 +505,92 @@ fn the_artwork_note_with_es_de_on_a_silent_drive_is_left_out_without_waiting() {
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
     release.send(()).unwrap();
 }
+
+fn gated(card: &mut State) -> std::sync::Arc<super::TestGate> {
+    let gate = std::sync::Arc::new(super::TestGate::default());
+    card.gate = Some(gate.clone());
+    gate
+}
+
+/// Pressing Preview returns at once even when the worker is held (a locked
+/// library, a slow drive); the card shows its working state; the second press
+/// does nothing; the answer arrives later.
+#[test]
+fn preview_returns_at_once_and_the_card_shows_working() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, _) = library(temp.path());
+    let mut card = state(temp.path(), database);
+    card.typed = "New Game (USA)".into();
+    let gate = gated(&mut card);
+    card.start_preview(&game);
+    assert!(card.is_working(), "the click returned with the worker held");
+    assert!(
+        card.working_words()
+            .is_some_and(|words| words.contains("preview"))
+    );
+    assert!(card.preview.is_none());
+    let generation = card.generation;
+    card.start_preview(&game);
+    assert_eq!(card.generation, generation, "a second press does nothing");
+    gate.release();
+    card.wait_for_worker();
+    assert!(!card.is_working());
+    assert!(matches!(card.preview, Some(Ok(_))));
+}
+
+/// Apply returns at once too: nothing is renamed while the worker is held,
+/// and the list reload is asked for only when the result arrives.
+#[test]
+fn apply_returns_at_once_and_renames_when_the_worker_answers() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, id) = library(temp.path());
+    let mut card = state(temp.path(), database);
+    card.typed = "New Game (USA)".into();
+    card.preview_now(&game);
+    assert!(matches!(card.preview, Some(Ok(_))));
+    let gate = gated(&mut card);
+    card.start_apply(id);
+    assert!(card.is_working(), "the click returned with the worker held");
+    assert!(
+        card.working_words()
+            .is_some_and(|words| words.contains("Renaming"))
+    );
+    assert!(game.exists(), "nothing is renamed before the worker runs");
+    assert_eq!(card.poll_working(), None, "no answer yet, no reload");
+    gate.release();
+    assert_eq!(card.wait_for_worker(), Some(id), "the reload is asked for");
+    assert!(!game.exists());
+    assert!(matches!(&card.outcome, Some(Ok(message)) if message.contains("Undo is in History")));
+}
+
+/// A preview answer that arrives after the card moved on (another game
+/// opened, the text changed and Preview pressed again) is dropped.
+#[test]
+fn a_preview_for_an_older_generation_is_ignored() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, _) = library(temp.path());
+    let mut card = state(temp.path(), database);
+    card.typed = "New Game (USA)".into();
+    let gate = gated(&mut card);
+    card.start_preview(&game);
+    card.generation += 1; // what opening another game does
+    gate.release();
+    card.wait_for_worker();
+    assert!(card.preview.is_none(), "the stale answer was dropped");
+}
+
+/// A busy library is explained in plain words; the raw text is kept for
+/// Technical details, and "Nothing was changed" only where it is known.
+#[test]
+fn a_locked_library_is_explained_in_plain_words() {
+    let raw = "could not write the transaction journal: database is locked";
+    let sure = super::plain_failure(raw, true).unwrap();
+    assert_eq!(
+        sure,
+        "EmuWiz is saving something else in your library right now. Try again in a moment. Nothing was changed."
+    );
+    let unsure = super::plain_failure(raw, false).unwrap();
+    assert!(unsure.ends_with("Check History before trying again."));
+    assert!(!unsure.contains("database is locked"));
+    assert!(super::plain_failure("some other problem", true).is_none());
+}

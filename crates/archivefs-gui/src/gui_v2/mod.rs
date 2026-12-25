@@ -4843,6 +4843,7 @@ impl eframe::App for App {
         self.poll_get_catalogue(ui.ctx());
         self.poll_session_checks(ui.ctx());
         self.poll_rename_rule(ui.ctx());
+        self.poll_game_rename(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
