@@ -313,7 +313,7 @@ fn inspect_destination(
                 // has nobody else in it.
                 let system_folder =
                     meta.uid() == 0 && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0);
-                if !path.starts_with(root) && !system_folder && !directory_is_private(path) {
+                if !path.starts_with(root) && !system_folder && !directory_is_private(&path) {
                     return Err(format!(
                         "Destination ancestor ownership or shared write permissions are unsafe: {}",
                         path.display()
@@ -321,7 +321,7 @@ fn inspect_destination(
                 }
                 // The chosen root and its descendants must be privately owned.
                 if path.starts_with(root) {
-                    if !directory_is_private(path) {
+                    if !directory_is_private(&path) {
                         return Err(format!(
                             "Destination must be owned by this user and not writable by other users: {}",
                             path.display()
@@ -685,8 +685,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o775)).unwrap();
-        let private =
-            crate::emulator_update::directory_is_private(&fs::metadata(dir.path()).unwrap());
+        let private = crate::emulator_update::directory_is_private(dir.path());
         let refused = review_appimage_install(&root, &plan, None)
             .refusals
             .iter()
