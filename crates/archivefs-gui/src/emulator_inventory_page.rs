@@ -304,7 +304,7 @@ impl EmulatorInventoryPageState {
             self.error = Some(format!("Update is blocked: {:?}.", review.plan.eligibility));
             return;
         }
-        let mut downloader = HttpsUpdateDownloader;
+        let mut downloader = HttpsUpdateDownloader::default();
         let tracked = self.tracked_running;
         let executable = review.plan.target_path.clone();
         // Re-evaluated at the moment of apply (and again right before the
@@ -682,11 +682,31 @@ impl EmulatorInventoryPageState {
         match result {
             Ok(done) => {
                 self.error = None;
-                self.feedback = Some(format!(
-                    "Recovery reconciled {}: record is now {:?}. Executable bytes were checked against the recorded hashes.",
-                    done.target_path.display(),
-                    done.state
-                ));
+                self.feedback = Some(
+                    if matches!(
+                        done.state,
+                        emulator_update::UpdateTransactionState::Failed
+                            | emulator_update::UpdateTransactionState::RolledBack
+                    ) {
+                        let version = if done.old_version
+                            == archivefs_core::emulator_update::UNKNOWN_VERSION
+                        {
+                            String::new()
+                        } else {
+                            format!(" {}", done.old_version)
+                        };
+                        format!(
+                            "{}{version} is unchanged and ready to use. The update did not finish; nothing was lost.",
+                            done.emulator.label()
+                        )
+                    } else {
+                        format!(
+                            "Recovery finished for {} ({:?}). The files were checked against their recorded checksums.",
+                            done.target_path.display(),
+                            done.state
+                        )
+                    },
+                );
                 // Refresh only saved evidence here; discovery must not execute
                 // version probes on bytes that were just recovered.
                 let roots = self
