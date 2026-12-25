@@ -48,6 +48,10 @@ pub struct BesideJournal {
     /// or it was never recorded; Play then asks.
     #[serde(default)]
     pub earlier_choice: Option<crate::emulator_install_choice::Choice>,
+    /// `earlier_choice` was recorded when the copy was chosen (so `None`
+    /// there means nothing had been chosen); `false` when never recorded.
+    #[serde(default)]
+    pub choice_recorded: bool,
     pub install_id: String,
     pub emulator_id: String,
     pub version: String,
@@ -327,6 +331,7 @@ pub(crate) fn install_beside_unchecked(
     let mut journal = BesideJournal {
         profile,
         earlier_choice: None,
+        choice_recorded: false,
         install_id: id.0.clone(),
         emulator_id: plan.emulator_id.clone(),
         version: plan.release_tag.clone(),
@@ -607,6 +612,7 @@ pub fn choose_beside(
     let already = matches!(&now, Some(Choice::Path { path }) if same_program(path, &program));
     if !already {
         journal.earlier_choice = now;
+        journal.choice_recorded = true;
         save(&installs, &journal)?;
     }
     set(emulator_id, Some(Choice::Path { path: program }));
@@ -616,48 +622,66 @@ pub fn choose_beside(
 /// What Play will use after this copy is undone, in plain words, for the
 /// sentence shown BEFORE the press.
 pub fn undo_preview(journal: &BesideJournal, data_root: &Path) -> String {
-    use crate::emulator_install_choice::{Choice, get, same_program};
     let program = beside_program(data_root, journal);
-    let chosen = matches!(get(&journal.emulator_id), Some(Choice::Path { path }) if same_program(&path, &program));
-    if !chosen {
+    if !is_chosen(&journal.emulator_id, &program) {
         return "Play keeps using what it uses now.".into();
     }
-    match usable_earlier(journal) {
-        Some(Choice::Path { path }) => format!(
+    match undo_choice_outcome(journal) {
+        ChoiceAfterUndo::Back(crate::emulator_install_choice::Choice::Path { path }) => format!(
             "This version is the one Play uses. After the undo Play goes back to {}.",
             path.display()
         ),
-        Some(Choice::Flatpak { app_id }) => format!(
+        ChoiceAfterUndo::Back(crate::emulator_install_choice::Choice::Flatpak { app_id }) => format!(
             "This version is the one Play uses. After the undo Play goes back to the Flatpak {app_id}."
         ),
-        None => "This version is the one Play uses. After the undo Play asks which copy to use; EmuWiz does not pick one for you.".into(),
+        ChoiceAfterUndo::NothingBefore => "This version is the one Play uses. After the undo Play works again as it did before you chose this version.".into(),
+        ChoiceAfterUndo::Gone => "This version is the one Play uses, and the version you used before is gone. After the undo Play follows its usual rule: it uses the only copy left, or asks when there are several.".into(),
+        ChoiceAfterUndo::Unknown => "This version is the one Play uses. After the undo Play follows its usual rule: it uses the only copy left, or asks when there are several.".into(),
     }
 }
 
-/// The earlier choice, when it can still be used (its program still exists).
-fn usable_earlier(journal: &BesideJournal) -> Option<crate::emulator_install_choice::Choice> {
+enum ChoiceAfterUndo {
+    Back(crate::emulator_install_choice::Choice),
+    NothingBefore,
+    Gone,
+    Unknown,
+}
+
+fn undo_choice_outcome(journal: &BesideJournal) -> ChoiceAfterUndo {
     use crate::emulator_install_choice::Choice;
-    match journal.earlier_choice.clone()? {
-        Choice::Path { path } if path.is_file() => Some(Choice::Path { path }),
-        Choice::Path { .. } => None,
-        flatpak @ Choice::Flatpak { .. } => Some(flatpak),
+    if !journal.choice_recorded {
+        return ChoiceAfterUndo::Unknown;
+    }
+    match journal.earlier_choice.clone() {
+        None => ChoiceAfterUndo::NothingBefore,
+        Some(Choice::Path { path }) if path.is_file() => {
+            ChoiceAfterUndo::Back(Choice::Path { path })
+        }
+        Some(Choice::Path { .. }) => ChoiceAfterUndo::Gone,
+        Some(flatpak @ Choice::Flatpak { .. }) => ChoiceAfterUndo::Back(flatpak),
     }
 }
 
-/// After an Undo: when Play was using the removed copy, it goes back to the
-/// earlier choice, or (if that is gone or there was none) the choice is
-/// cleared so Play asks. Never an automatic pick. `journal` is the record as
-/// it was before the Undo.
-pub fn restore_choice_after_undo(journal: &BesideJournal, data_root: &Path) {
-    use crate::emulator_install_choice::{Choice, forget, get, same_program, set};
-    let program = beside_program(data_root, journal);
-    let chosen = matches!(get(&journal.emulator_id), Some(Choice::Path { path }) if same_program(&path, &program));
-    if !chosen {
+fn is_chosen(emulator_id: &str, program: &Path) -> bool {
+    use crate::emulator_install_choice::{Choice, get, same_program};
+    matches!(get(emulator_id), Some(Choice::Path { path }) if same_program(&path, program))
+}
+
+/// Before the record of a copy being undone is deleted (by the Undo itself or
+/// by recovery finishing it): when Play was using that copy, it goes back to
+/// the earlier choice; otherwise the choice is cleared (Play's usual rule
+/// again). Never an automatic pick made here.
+fn restore_choice(installs: &Path, journal: &BesideJournal) {
+    use crate::emulator_install_choice::{forget, set};
+    let program = installs
+        .join(&journal.install_id)
+        .join(&journal.binary_name);
+    if !is_chosen(&journal.emulator_id, &program) {
         return;
     }
-    match usable_earlier(journal) {
-        Some(choice) => set(&journal.emulator_id, Some(choice)),
-        None => {
+    match undo_choice_outcome(journal) {
+        ChoiceAfterUndo::Back(choice) => set(&journal.emulator_id, Some(choice)),
+        _ => {
             let _ = forget(&journal.emulator_id);
         }
     }
@@ -762,6 +786,7 @@ fn complete(installs: &Path, journal: &mut BesideJournal) -> BesideRecovery {
 /// Removes exactly the two files EmuWiz put there, then the folder (which only
 /// goes if it is empty), then the record.
 fn remove_created(installs: &Path, journal: &BesideJournal) -> Result<(), ManagedInstallError> {
+    restore_choice(installs, journal);
     let dir = installs.join(&journal.install_id);
     if plain_dir(&dir) {
         if !holds_only(&dir, &[journal.binary_name.as_str(), "manifest.json"]) {

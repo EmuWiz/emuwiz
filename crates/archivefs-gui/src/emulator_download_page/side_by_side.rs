@@ -3,7 +3,7 @@ use super::*;
 use archivefs_core::emulator_update::{QuiescenceEvidence, probe_executable_quiescence};
 use archivefs_core::managed_emulator_install::beside::{
     BesideProfile, BesideRecovery, beside_program, install_beside_with, recover_beside,
-    registered_beside, restore_choice_after_undo, undo_beside, undo_preview,
+    registered_beside, undo_beside, undo_preview,
 };
 use archivefs_core::managed_emulator_install::review::{
     AppImageInstallReview, COMPATIBILITY, review_appimage_install,
@@ -207,10 +207,11 @@ impl EmulatorDownloadPageState {
                         QuiescenceEvidence::Stopped
                     )
                 };
+                // Said from the choice as it is BEFORE the undo; the undo
+                // itself puts the earlier choice back.
+                let after = undo_preview(&journal, &root);
                 undo_beside(&root, &id, &install_id, &chosen, &running)
                     .map_err(|e| format!("Nothing was removed ({e})."))?;
-                let after = undo_preview(&journal, &root);
-                restore_choice_after_undo(&journal, &root);
                 // A separate copy's own folder stays (it may hold new saves):
                 // the sentence names it, and says a later copy starts empty.
                 let kept = (journal.profile == BesideProfile::Separate)

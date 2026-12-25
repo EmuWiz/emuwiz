@@ -577,12 +577,11 @@ fn choosing_a_copy_keeps_the_earlier_choice_and_undo_goes_back_to_it() {
     );
     // Undo, then the choice goes back; nothing automatic.
     undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
-    restore_choice_after_undo(&journal, &root);
     assert_eq!(get("mgba"), Some(Choice::Path { path: old_exe }));
 }
 
 #[test]
-fn when_the_earlier_choice_is_gone_or_there_was_none_play_asks() {
+fn when_the_earlier_choice_is_gone_the_choice_is_cleared_and_the_usual_rule_is_said() {
     use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
     let (_d, root) = data_root();
     let (old_exe, _) = existing_copy(&root);
@@ -597,8 +596,48 @@ fn when_the_earlier_choice_is_gone_or_there_was_none_play_asks() {
     choose_beside(&root, "mgba", &id).unwrap();
     let journal = registered_beside(&root).pop().unwrap();
     fs::remove_file(&old_exe).unwrap();
-    assert!(undo_preview(&journal, &root).contains("asks which copy"));
+    assert!(undo_preview(&journal, &root).contains("the version you used before is gone"));
     undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
-    restore_choice_after_undo(&journal, &root);
     assert_eq!(get("mgba"), None, "cleared, never an automatic pick");
+}
+
+#[test]
+fn nothing_chosen_before_is_said_apart_and_an_interrupted_undo_still_restores_the_choice() {
+    use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    // Nothing was chosen before: Play works as it did, said so.
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    choose_beside(&root, "mgba", &id).unwrap();
+    let journal = registered_beside(&root).pop().unwrap();
+    assert!(journal.choice_recorded && journal.earlier_choice.is_none());
+    let said = undo_preview(&journal, &root);
+    assert!(said.contains("works again as it did before"), "{said}");
+    undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
+    assert_eq!(get("mgba"), None);
+    // A choice made before, and an Undo cut off after it started: the next
+    // start finishes it AND puts the choice back.
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: old_exe.clone(),
+        }),
+    );
+    let manifest = install(&root, &program()).unwrap();
+    let id = manifest.install_id.0.clone();
+    choose_beside(&root, "mgba", &id).unwrap();
+    let path = journal_path(&installs(&root), &id);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"Registered\""));
+    fs::write(&path, text.replace("\"Registered\"", "\"Removing\"")).unwrap();
+    let report = recover_beside(&root);
+    assert!(
+        report
+            .iter()
+            .any(|(_, r)| *r == BesideRecovery::UndoFinished),
+        "{report:?}"
+    );
+    assert!(!manifest.install_root.exists());
+    assert_eq!(get("mgba"), Some(Choice::Path { path: old_exe }));
 }
