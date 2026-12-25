@@ -17,9 +17,9 @@ mod download_limits_tests;
 mod process_probe;
 mod safety;
 
-/// See [`safety::directory_is_private`].
-pub(crate) fn directory_is_private(m: &fs::Metadata) -> bool {
-    safety::directory_is_private(m)
+/// See [`safety::directory_at_is_private`].
+pub(crate) fn directory_is_private(path: &Path) -> bool {
+    safety::directory_at_is_private(path)
 }
 pub use safety::FileIdentity;
 
@@ -2476,24 +2476,35 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                         ));
                         }
                     };
-                let version = crate::emulator_resolve::flatpak_remote_version(&app_id).map_err(
-                    |e| match e {
-                        crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
-                            MetadataError::Offline(m)
-                        }
-                        crate::emulator_resolve::FlatpakRemoteError::NoVersionField => {
-                            MetadataError::Unsupported(
-                                "Flathub lists this application but publishes no version number for it"
-                                    .into(),
-                            )
-                        }
-                        crate::emulator_resolve::FlatpakRemoteError::NotInstalledHere => {
-                            MetadataError::Unsupported(
-                                "This Flatpak is not installed in a way EmuWiz can query".into(),
-                            )
-                        }
-                    },
-                )?;
+                // The installation this row is about (system-wide or the
+                // user's own), not whichever `flatpak list` names first.
+                let scope = if installation
+                    .installation_root
+                    .starts_with("/var/lib/flatpak")
+                {
+                    "system"
+                } else {
+                    "user"
+                };
+                let remote_error = |e: crate::emulator_resolve::FlatpakRemoteError| match e {
+                    crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
+                        MetadataError::Offline(m)
+                    }
+                    crate::emulator_resolve::FlatpakRemoteError::NoVersionField => {
+                        MetadataError::Unsupported(
+                            "Flathub lists this application but publishes no version number for it"
+                                .into(),
+                        )
+                    }
+                    crate::emulator_resolve::FlatpakRemoteError::NotInstalledHere => {
+                        MetadataError::Unsupported(
+                            "This Flatpak is not installed in a way EmuWiz can query".into(),
+                        )
+                    }
+                };
+                let version =
+                    crate::emulator_resolve::flatpak_remote_version_in(&app_id, Some(scope))
+                        .map_err(remote_error)?;
                 let note = upstream(self);
                 Ok(AvailableVersion {
                     version,

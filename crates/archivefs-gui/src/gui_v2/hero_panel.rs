@@ -196,7 +196,7 @@ mod tests {
             text.clear();
             for clipped in &full.shapes {
                 if let egui::Shape::Text(shape) = &clipped.shape {
-                    text.push_str(&shape.galley.text());
+                    text.push_str(shape.galley.text());
                     text.push('\n');
                 }
             }

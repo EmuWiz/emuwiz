@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::launch::cheat_runtime::CheatRuntimeRoots;
 use archivefs_core::launch::cheat_runtime_retroarch::settings_writeback::{
+    clean_old_backups,
     kept_aside::{self, KeptChoice, KeptSummary},
     pending::{WaitingItem, WaitingState, clear_settled_launch, resume_waiting_settings},
 };
@@ -31,6 +32,9 @@ const EVERY: Duration = Duration::from_secs(30);
 struct Answer {
     items: Vec<WaitingItem>,
     kept: Vec<KeptSummary>,
+    /// Old backups made clean this look (`None`: not looked at this time).
+    cleaned:
+        Option<archivefs_core::launch::cheat_runtime_retroarch::settings_writeback::BackupClean>,
 }
 
 #[derive(Default)]
@@ -44,6 +48,8 @@ pub(super) struct WaitingSettings {
     lines: HashMap<PathBuf, String>,
     /// Old observer folders are looked for at the first look only.
     swept: bool,
+    /// The old backups were looked at (once per start, when nothing waited).
+    backups_done: bool,
     /// Launches already told as settled: one that cannot be marked finished
     /// on disk (the journal could not be updated) is found again at every
     /// look, and is said once.
@@ -176,6 +182,7 @@ impl WaitingSettings {
         let (sender, receiver) = mpsc::channel();
         self.job = Some(receiver);
         let sweep = !std::mem::replace(&mut self.swept, true);
+        let clean_backups = !self.backups_done;
         let context = context.clone();
         super::backend::spawn_worker(move || {
             let items = resume_waiting_settings(&launch_roots, &[data.join("apollo")]);
@@ -192,8 +199,20 @@ impl WaitingSettings {
                     Duration::from_secs(7 * 24 * 60 * 60),
                 );
             }
+            // Old backups of dev.10.6 hold a sign-in: made clean once, only
+            // while no settings change waits and no RetroArch runs.
+            let cleaned = (clean_backups
+                && items.iter().all(|item| item.state != WaitingState::Waiting)
+                && launch_roots.first().is_some_and(|root| {
+                    archivefs_core::cheat_finder::running_guard::retroarch_idle(root).is_ok()
+                }))
+            .then(|| clean_old_backups(&backups(&data)));
             let kept = kept_aside::list(&data.join(kept_aside::KEPT_DIR));
-            let _ = sender.send(Answer { items, kept });
+            let _ = sender.send(Answer {
+                items,
+                kept,
+                cleaned,
+            });
             context.request_repaint_after(EVERY);
         });
     }
@@ -227,11 +246,40 @@ impl WaitingSettings {
             Err(TryRecvError::Disconnected) => Answer {
                 items: Vec::new(),
                 kept: self.kept.clone(),
+                cleaned: None,
             },
         };
         self.job = None;
         self.next = Some(Instant::now() + EVERY);
         self.kept = answer.kept;
+        if let Some(report) = answer.cleaned {
+            self.backups_done = true;
+            // Said truthfully: what was cleaned, and what could not be (it may
+            // still hold a sign-in). Names only in the log, never a value.
+            if report.cleaned > 0 || !report.left.is_empty() {
+                let mut said = String::new();
+                if report.cleaned > 0 {
+                    said.push_str(&format!(
+                        "{} older RetroArch settings backups no longer hold a sign-in. ",
+                        report.cleaned
+                    ));
+                }
+                if !report.left.is_empty() {
+                    said.push_str(&format!(
+                        "{} could not be cleaned and may still hold a sign-in.",
+                        report.left.len()
+                    ));
+                }
+                let id = activity.queue("Settings backups", Route::Section(Section::Home), false);
+                activity.start(id);
+                activity.finish_minor(
+                    id,
+                    "Settings backups",
+                    said.trim().to_string(),
+                    report.left.join("\n"),
+                );
+            }
+        }
         let mut proven = false;
         let still_waiting: Vec<PathBuf> = answer
             .items
@@ -531,6 +579,7 @@ mod tests {
             .send(Answer {
                 items,
                 kept: Vec::new(),
+                cleaned: None,
             })
             .unwrap();
         waiting.job = Some(receiver);

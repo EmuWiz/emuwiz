@@ -10714,6 +10714,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub(crate) struct DatSourcesPageUi {
     /// `None`: the Advanced catalogue section starts closed (open in tests).
     pub(crate) advanced_open: Option<bool>,
+    /// "Details" on the one-line outcome of the last folder check asked for
+    /// the Advanced section to be opened at once.
+    pub(crate) open_advanced_now: bool,
     pub(crate) simple: simple::SimpleCheckUi,
     /// Session-local destination naming profile for rename previews. Linux is
     /// the implicit default so existing users retain their current behaviour.
@@ -11074,13 +11077,6 @@ fn show_dat_details(
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
 
-    if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
-        action = Some(verify_action);
-    }
-    if view.audit.is_some() {
-        show_last_folder(ui, view);
-        ui.add_space(12.0);
-    }
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
     }
@@ -11088,26 +11084,16 @@ fn show_dat_details(
         action = Some(health_action);
     }
     verify_summary::show(ui, view);
-
-    if action.is_none()
-        && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
-    {
-        action = Some(coverage_action);
-    }
-
-    egui::CollapsingHeader::new("Your No-Intro packs")
-        .default_open(cfg!(test))
-        .show(ui, |ui| {
-            verify_summary::show_no_intro(ui, view);
-            if let Some(asked) = show_no_intro_details(ui, view) {
-                action = Some(asked);
+    // What a check the person just ran found stays in sight; the full block is
+    // under Advanced.
+    if let Some(audit) = &view.audit {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(last_check_line(audit));
+            if ui.small_button("Details").clicked() {
+                ui_state.open_advanced_now = true;
             }
-            ui.add_space(10.0);
         });
-    if action.is_some() {
-        ui.ctx().request_repaint();
     }
-
     if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
         && let Some(job_action) = show_running_job(ui, running)
     {
@@ -11120,7 +11106,35 @@ fn show_dat_details(
     egui::CollapsingHeader::new("Advanced catalogue management")
         .id_salt("advanced-catalogue-management")
         .default_open(ui_state.advanced_open.unwrap_or(cfg!(test)))
+        .open(std::mem::take(&mut ui_state.open_advanced_now).then_some(true))
         .show(ui, |ui| {
+            ui.add_space(12.0);
+            // Specialist checks and per-pack detail: not needed to get
+            // catalogues, use them and see what was identified.
+            if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
+                action = Some(verify_action);
+            }
+            if view.audit.is_some() {
+                show_last_folder(ui, view);
+                ui.add_space(12.0);
+            }
+            if action.is_none()
+                && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
+            {
+                action = Some(coverage_action);
+            }
+            egui::CollapsingHeader::new("Your No-Intro packs")
+                .default_open(cfg!(test))
+                .show(ui, |ui| {
+                    verify_summary::show_no_intro(ui, view);
+                    if let Some(asked) = show_no_intro_details(ui, view) {
+                        action = Some(asked);
+                    }
+                    ui.add_space(10.0);
+                });
+            if action.is_some() {
+                ui.ctx().request_repaint();
+            }
             ui.add_space(12.0);
             if action.is_none()
                 && let Some(managed_action) = show_managed_dat_sources_section(ui, view, ui_state)
@@ -11666,6 +11680,20 @@ fn authority_coverage_presentation(
 }
 
 /// What the last check of a folder against a catalogue found.
+/// One line: which folder was last checked and how many files matched.
+fn last_check_line(audit: &AuditResultView) -> String {
+    let matched: usize = audit
+        .categories
+        .iter()
+        .filter(|category| category.label != "Not in catalogue")
+        .map(|category| category.count)
+        .sum();
+    format!(
+        "Last folder check: {} · {matched} matched a catalogue.",
+        audit.source_display_name
+    )
+}
+
 fn show_last_folder(ui: &mut egui::Ui, view: &DatSourcesPageView) {
     ui.strong("The last folder you checked");
     let Some(audit) = &view.audit else {

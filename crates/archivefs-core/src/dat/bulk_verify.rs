@@ -70,6 +70,9 @@ pub struct BulkVerification {
     pub already_current: usize,
     /// The run was stopped on request; unreached games say so in `games`.
     pub stopped: bool,
+    /// Of the verified games, those whose disc content matches the catalogue
+    /// exactly and whose only difference is the cue sheet.
+    pub cue_sheet_differs: BTreeSet<i64>,
     /// Things that went wrong beside the checks themselves. Never a result.
     pub warnings: Vec<String>,
 }
@@ -194,6 +197,27 @@ pub fn verify_games(
         }
         found
     };
+    // What the last read of a game said when it saved no result: said as it was,
+    // not as "no result was saved".
+    let attempted: HashMap<i64, String> = {
+        let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+        let mut latest: HashMap<i64, (String, String)> = HashMap::new();
+        for note in db.dat_recheck_attempts().map_err(|e| e.to_string())? {
+            if !games.contains(&note.archive_id) {
+                continue;
+            }
+            let newer = latest
+                .get(&note.archive_id)
+                .is_none_or(|(at, _)| note.attempted_at > *at);
+            if newer {
+                latest.insert(note.archive_id, (note.attempted_at, note.reason));
+            }
+        }
+        latest
+            .into_iter()
+            .map(|(id, (_, reason))| (id, reason))
+            .collect()
+    };
     let unused_lists = unused_lists_for(database_path, &configured, games, &resolve);
     for id in games {
         let rows = after.get(id).map(Vec::as_slice).unwrap_or(&[]);
@@ -233,7 +257,10 @@ pub fn verify_games(
             // Read in this run, yet no result of any kind was saved for it: that
             // is not "no match" (nothing was proved), it is not checked.
             GameVerdict::NotChecked {
-                reason: "no result was saved for it yet; check again".into(),
+                reason: attempted
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "no result was saved for it yet; check again".into()),
             }
         } else if result.stopped {
             GameVerdict::NotChecked {
@@ -244,6 +271,11 @@ pub fn verify_games(
                 reason: "no catalogue result was produced for it".into(),
             }
         };
+        if matches!(verdict, GameVerdict::Verified { .. })
+            && cue_sheet_differs_for(database_path, *id, rows)
+        {
+            result.cue_sheet_differs.insert(*id);
+        }
         result.games.insert(*id, verdict);
     }
     Ok(result)
@@ -374,6 +406,27 @@ fn saved_rows(
         by_game.insert(*id, rows);
     }
     Ok(by_game)
+}
+
+/// Whether the stored current exact match of this game says: every track is
+/// the catalogue's, only the cue sheet differs.
+fn cue_sheet_differs_for(
+    database_path: &Path,
+    archive_id: i64,
+    rows: &[crate::database::SavedDatEvidenceRow],
+) -> bool {
+    let Some(source) = verified_in(rows) else {
+        return false;
+    };
+    Database::open_read_only(database_path)
+        .ok()
+        .and_then(|db| {
+            db.library_dat_identity_for_item(archive_id, source)
+                .ok()
+                .flatten()
+        })
+        .and_then(|row| row.archive_member)
+        .is_some_and(|member| member.cue_sheet_differs)
 }
 
 fn known_games(database_path: &Path, games: &BTreeSet<i64>) -> Result<BTreeSet<i64>, String> {

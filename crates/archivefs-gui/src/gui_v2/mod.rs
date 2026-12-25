@@ -135,6 +135,7 @@ pub(crate) use media_sets::{
     remove_as_the_page_does, shown_after_library_load,
 };
 mod controller_panel;
+mod duckstation_style;
 mod enhancements_panel;
 mod media_sets_tool;
 mod media_sources;
@@ -827,6 +828,7 @@ pub(super) struct App {
     bezel: bezel::BezelPanelState,
     picture_style: picture_style::PictureStyleState,
     ps2_style: ps2_style::Ps2StyleState,
+    duckstation_style: duckstation_style::DuckStationStyleState,
     enhancements: enhancements_panel::EnhancementsState,
     pcsx2_controller: controller_panel::ControllerState,
     hackhash: hackhash::HackHashPageState,
@@ -1040,6 +1042,7 @@ impl App {
             bezel: bezel::BezelPanelState::default(),
             picture_style: picture_style::PictureStyleState::default(),
             ps2_style: ps2_style::Ps2StyleState::default(),
+            duckstation_style: duckstation_style::DuckStationStyleState::default(),
             enhancements: enhancements_panel::EnhancementsState::default(),
             pcsx2_controller: controller_panel::ControllerState::default(),
             hackhash: hackhash::HackHashPageState::new(),
@@ -4746,6 +4749,10 @@ impl eframe::App for App {
             | std::mem::take(&mut self.ps2_style.open_setup)
         {
             setup_target::request(ui.ctx(), "PCSX2");
+            self.go(Route::Section(Section::Emulators));
+        }
+        if std::mem::take(&mut self.duckstation_style.open_setup) {
+            setup_target::request(ui.ctx(), "DuckStation");
             self.go(Route::Section(Section::Emulators));
         }
         // A frame that stalls says where it was (never in tests).

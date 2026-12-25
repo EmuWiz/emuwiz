@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use archivefs_core::apollo::pcsx2::controller::{installation_version, pcsx2_run_state};
 use archivefs_core::apollo::pcsx2::{
     self, GameWeight, GpuTier, Pcsx2Stores, PreviewRow, Ps2Context, Ps2Look,
 };
@@ -16,7 +17,7 @@ use archivefs_core::game_identity::inspect_game_identity;
 use archivefs_core::patch_manager::{Pcsx2GameIdentity, Pcsx2IdentityState};
 use eframe::egui;
 
-use crate::ui::components::{StatusTone, banner};
+use crate::ui::components::{StatusTone, banner, technical_details};
 
 /// Everything the panel needs about one game, found off the interface thread.
 #[derive(Debug, Clone)]
@@ -28,11 +29,17 @@ pub(super) struct Ps2Setup {
     pub(super) executable: PathBuf,
     context: Ps2Context,
     adapter: Option<String>,
+    stores: Pcsx2Stores,
+    /// The program for the running check; `None` for a Flatpak launcher.
+    program: Option<PathBuf>,
+    /// The settings file Undo would act on, read when the panel opened and
+    /// after each Apply or Undo (never in the redraw).
+    undo_target: Option<PathBuf>,
 }
 
 enum Setup {
     Running(Receiver<Result<Ps2Setup, String>>),
-    Ready(Result<Ps2Setup, String>),
+    Ready(Result<Box<Ps2Setup>, String>),
 }
 
 #[derive(Default)]
@@ -43,11 +50,19 @@ pub(super) struct Ps2StyleState {
     setup: Option<Setup>,
     /// `None` = leave PCSX2's settings for this game alone.
     look: Option<Ps2Look>,
-    low_latency_audio: bool,
     keep_mine: bool,
     preview: Option<Result<Vec<PreviewRow>, String>>,
+    preview_job: Option<Receiver<Result<Vec<PreviewRow>, String>>>,
     message: Option<(StatusTone, String)>,
+    job: Option<Receiver<(StatusTone, String, Option<PathBuf>)>>,
+    undo_target: Option<Option<PathBuf>>,
 }
+
+/// Whether the PlayStation 2 picture-style panel can be reached. OFF in
+/// dev.10.7 (ORACLE 2026-12-25) until a non-author has seen it work through
+/// EmuWiz in a window; then `true` in a one-line commit. The code stays.
+/// (The PS2 enhancements and controller panels are not governed by this.)
+pub(super) const PS2_STYLES_SHOWN: bool = false;
 
 pub(super) fn applies_to_platform(platform: &str) -> bool {
     let p = platform.to_ascii_lowercase();
@@ -74,15 +89,23 @@ pub(super) fn installation() -> Result<pcsx2::installation::PlayInstallation, St
 /// game's verified identity, and the sizing facts. Reads one game file.
 pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
     let found = installation()?;
+    pcsx2::styles_supported(installation_version(
+        &found,
+        &super::controller_panel::flatpak_roots(),
+    ))?;
+    pcsx2::require_started(&found.config_dir)?;
+    let program = (!pcsx2::launches_flatpak(&found.executable)).then(|| found.executable.clone());
     let (executable, data_dir) = (found.executable, found.config_dir);
     let report = inspect_game_identity(path, Some("ps2"));
     let identity = Pcsx2GameIdentity::from_report(title, &report);
     let (Pcsx2IdentityState::Verified, Some(serial), Some(crc)) =
         (identity.state, identity.serial, identity.executable_crc)
     else {
-        return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it.".into());
+        return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it. The game plays with PCSX2's own settings.".into());
     };
     let game_ini = pcsx2::game_ini_path(&data_dir, &serial, &crc)?;
+    let stores = stores()?;
+    let undo_target = pcsx2::undo_target(&stores, &game_ini);
     let crc = crc.to_ascii_uppercase();
     let adapter = pcsx2::recorded_adapter(&data_dir);
     let gpu = adapter
@@ -100,6 +123,9 @@ pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
         data_dir,
         executable,
         adapter,
+        stores,
+        program,
+        undo_target,
     })
 }
 
@@ -114,7 +140,6 @@ fn label(key: &str) -> &str {
         "CASSharpness" => "Sharpening strength",
         "accurate_blending_unit" => "Blending accuracy",
         "texture_preloading" => "Texture preloading",
-        "OutputLatencyMinimal" => "Low-latency audio",
         other => other,
     }
 }
@@ -129,6 +154,7 @@ pub(super) fn show(
     if state.game != Some(game_id) {
         *state = Ps2StyleState {
             game: Some(game_id),
+            keep_mine: true,
             ..Ps2StyleState::default()
         };
     }
@@ -146,7 +172,7 @@ pub(super) fn show(
     }
     if let Some(Setup::Running(rx)) = &state.setup {
         match rx.try_recv() {
-            Ok(found) => state.setup = Some(Setup::Ready(found)),
+            Ok(found) => state.setup = Some(Setup::Ready(found.map(Box::new))),
             Err(TryRecvError::Disconnected) => {
                 state.setup = Some(Setup::Ready(Err("The check did not finish.".into())));
             }
@@ -160,11 +186,11 @@ pub(super) fn show(
         }
     }
     let setup = match &state.setup {
-        Some(Setup::Ready(Ok(setup))) => setup.clone(),
+        Some(Setup::Ready(Ok(setup))) => (**setup).clone(),
         Some(Setup::Ready(Err(reason))) => {
             banner(
                 ui,
-                "PlayStation 2 looks are not available for this game",
+                "Picture styles are not available for this game",
                 reason,
                 StatusTone::Info,
             );
@@ -175,73 +201,237 @@ pub(super) fn show(
         }
         _ => return,
     };
-    let stores = match stores() {
-        Ok(s) => s,
-        Err(e) => {
-            ui.label(format!("EmuWiz's settings folder is unavailable: {e}"));
-            return;
+    let stores = setup.stores.clone();
+    if let Some(rx) = &state.job {
+        match rx.try_recv() {
+            Ok((tone, text, undo_target)) => {
+                state.message = Some((tone, text));
+                state.undo_target = Some(undo_target);
+                state.job = None;
+                state.preview = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.job = None;
+                state.preview = None;
+            }
+            Err(TryRecvError::Empty) => {}
         }
-    };
-
-    ui.label(format!(
-        "Saved in PCSX2's own settings for this game ({}).",
-        setup.serial
-    ));
-    ui.label(egui::RichText::new(pcsx2::explain(setup.context)).weak());
-    if setup.context.weight == GameWeight::Heavy
-        && setup.context.basis == pcsx2::WeightBasis::Estimated
-    {
-        ui.small("This game is thought to be demanding, so sizes below allow for that. This is an estimate until it has been measured on your computer.");
     }
 
-    let mut changed = state.preview.is_none();
+    let mut changed = false;
     if ui
-        .radio(
-            state.look.is_none(),
-            "Leave this game's PCSX2 settings alone",
-        )
+        .radio(state.look.is_none(), "PCSX2's own settings")
+        .on_hover_text("Play with your own emulator settings, unchanged.")
         .clicked()
     {
         state.look = None;
         changed = true;
     }
     for look in Ps2Look::ALL {
-        ui.horizontal_wrapped(|ui| {
-            if ui.radio(state.look == Some(look), look.label()).clicked() {
-                state.look = Some(look);
-                changed = true;
-            }
+        if ui.radio(state.look == Some(look), look.label()).clicked() {
+            state.look = Some(look);
+            changed = true;
+        }
+        // Under its name, so it wraps inside a narrow side panel.
+        ui.indent(look.label(), |ui| {
             ui.label(egui::RichText::new(look.summary()).weak());
         });
     }
     changed |= ui
-        .checkbox(&mut state.low_latency_audio, "Low-latency audio")
+        .checkbox(&mut state.keep_mine, "Keep my own settings for this game")
         .on_hover_text(
-            "Lowers audio delay. Your audio output, device and surround settings are not changed.",
+            "Leaves any setting this game's PCSX2 file already has exactly as you set it.",
         )
         .changed();
-    changed |= ui
-        .checkbox(
-            &mut state.keep_mine,
-            "Keep values I have already set for this game",
-        )
-        .on_hover_text("Skips any setting this game's PCSX2 file already has.")
-        .changed();
-    if changed {
-        let plan = pcsx2::plan(state.look, state.low_latency_audio, setup.context);
-        state.preview = Some(pcsx2::preview(&setup.game_ini, &plan));
+    let plan = pcsx2::plan(state.look, setup.context);
+    // The file is looked at on a worker thread, once per change, never in the
+    // redraw.
+    if changed || (state.preview.is_none() && state.preview_job.is_none()) {
+        let (tx, rx) = mpsc::channel();
+        let (stores, game_ini, plan, ctx) = (
+            stores.clone(),
+            setup.game_ini.clone(),
+            plan.clone(),
+            ui.ctx().clone(),
+        );
+        std::thread::Builder::new()
+            .name("apollo-pcsx2-preview".into())
+            .spawn(move || {
+                let _ = tx.send(pcsx2::preview(&stores, &game_ini, &plan));
+                ctx.request_repaint();
+            })
+            .ok();
+        state.preview = None;
+        state.preview_job = Some(rx);
+    }
+    if let Some(rx) = &state.preview_job {
+        match rx.try_recv() {
+            Ok(rows) => {
+                state.preview = Some(rows);
+                state.preview_job = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                state.preview = Some(Err("The check did not finish.".into()));
+                state.preview_job = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
     }
 
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Preview").strong());
-    match &state.preview {
-        Some(Ok(rows)) if rows.is_empty() => {
-            ui.label("Nothing would change.");
+    if let Some(Ok(rows)) = &state.preview
+        && state.keep_mine
+        && rows.iter().any(|r| r.overrides_yours)
+    {
+        let own: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.overrides_yours)
+            .map(|r| label(r.key))
+            .collect();
+        ui.label(format!(
+            "Your own settings for this game in PCSX2 already set the {}. They are kept as you set them.",
+            own.join(" and the ")
+        ));
+    }
+    if let Some(Err(error)) = &state.preview {
+        ui.label(
+            egui::RichText::new(format!(
+                "This game's settings file can't be changed safely: {}. EmuWiz leaves it exactly as it is.",
+                error.trim_end_matches('.')
+            ))
+            .color(ui.visuals().warn_fg_color),
+        );
+    }
+
+    let blocked =
+        matches!(state.preview, Some(Err(_))) || state.job.is_some() || state.preview.is_none();
+    ui.small("Only picture settings for this game are written; your audio output, on-screen display, patches and PCSX2's global settings are never changed. Close PCSX2 before applying; the style applies from the next start of the game. Undo belongs to the PCSX2 folder used at the time of Apply.");
+    let undo_target = state
+        .undo_target
+        .clone()
+        .unwrap_or_else(|| setup.undo_target.clone());
+    ui.horizontal_wrapped(|ui| {
+        let nothing = state.look.is_none();
+        if ui
+            .add_enabled(!blocked && !nothing, egui::Button::new("Apply"))
+            .on_hover_text("Saves the style into this game's PCSX2 settings, after backing them up. Press Play to see it.")
+            .clicked()
+        {
+            let (tx, rx) = mpsc::channel();
+            let (stores, setup, look, keep, ctx) = (
+                stores.clone(),
+                setup.clone(),
+                state.look,
+                state.keep_mine,
+                ui.ctx().clone(),
+            );
+            std::thread::Builder::new()
+                .name("apollo-pcsx2-apply".into())
+                .spawn(move || {
+                    let plan = pcsx2::plan(look, setup.context);
+                    let run = || pcsx2_run_state(setup.program.as_deref());
+                    let outcome = match pcsx2::apply(&stores, &setup.game_ini, look, &plan, keep, &run) {
+                        Ok(r) if r.written == 0 && !r.kept_yours.is_empty() => (
+                            StatusTone::Info,
+                            format!(
+                                "Nothing was changed: your own values for {} are kept. Untick \"Keep my own settings for this game\" to replace them.",
+                                r.kept_yours.join(", ")
+                            ),
+                        ),
+                        Ok(r) if r.written == 0 => (
+                            StatusTone::Info,
+                            "Nothing needed changing: PCSX2 already has this style.".to_string(),
+                        ),
+                        Ok(r) => (
+                            StatusTone::Success,
+                            format!(
+                                "{} applied to this game. Press Play to see it.{}",
+                                look.map_or("The style", Ps2Look::label),
+                                r.backup
+                                    .map(|b| format!(" The file as it was is kept at {}.", b.display()))
+                                    .unwrap_or_default()
+                            ),
+                        ),
+                        Err(e) => (StatusTone::Blocked, format!("Nothing was changed: {e}")),
+                    };
+                    let target = pcsx2::undo_target(&stores, &setup.game_ini);
+                    let _ = tx.send((outcome.0, outcome.1, target));
+                    ctx.request_repaint();
+                })
+                .ok();
+            state.job = Some(rx);
         }
-        Some(Ok(rows)) => {
-            // One wrapping entry per setting (not a table): the side panel is
-            // narrow and a table clips its right-hand columns.
-            ui.push_id(("apollo_ps2_preview", game_id), |ui| {
+        if ui
+            .add_enabled(
+                undo_target.is_some() && state.job.is_none(),
+                egui::Button::new("Undo last change"),
+            )
+            .on_hover_text("Puts back what these settings were before Apply. Anything you changed yourself since stays as you set it.")
+            .clicked()
+            && let Some(undo_ini) = undo_target.clone()
+        {
+            let (tx, rx) = mpsc::channel();
+            let (stores, setup, ctx) = (stores.clone(), setup.clone(), ui.ctx().clone());
+            std::thread::Builder::new()
+                .name("apollo-pcsx2-undo".into())
+                .spawn(move || {
+                    let run = || pcsx2_run_state(setup.program.as_deref());
+                    let outcome = match pcsx2::undo(&stores, &undo_ini, &run) {
+                        Ok(Some(r)) if r.kept_as_you_set.is_empty() => (
+                            StatusTone::Success,
+                            format!("Undone: {} setting(s) put back.", r.restored),
+                        ),
+                        Ok(Some(r)) => (
+                            StatusTone::Success,
+                            format!(
+                                "Undone: {} put back. Kept as you set them: {}.",
+                                r.restored,
+                                r.kept_as_you_set.iter().map(|k| label(k)).collect::<Vec<_>>().join(", ")
+                            ),
+                        ),
+                        Ok(None) => (StatusTone::Info, "Nothing to undo.".to_string()),
+                        Err(e) => (StatusTone::Blocked, format!("Undo failed: {e}")),
+                    };
+                    let target = pcsx2::undo_target(&stores, &setup.game_ini);
+                    let _ = tx.send((outcome.0, outcome.1, target));
+                    ctx.request_repaint();
+                })
+                .ok();
+            state.job = Some(rx);
+        }
+    });
+    if state.job.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Working…");
+        });
+    }
+    if let Some((tone, text)) = &state.message {
+        let colour = match tone {
+            StatusTone::Blocked | StatusTone::Warning => ui.visuals().warn_fg_color,
+            _ => ui.visuals().text_color(),
+        };
+        ui.label(egui::RichText::new(text).color(colour));
+    }
+
+    technical_details(ui, ("apollo_ps2_details", game_id), |ui| {
+        ui.label(format!(
+            "Saved in PCSX2's own settings for this game ({}).",
+            setup.serial
+        ));
+        ui.label(egui::RichText::new(pcsx2::explain(setup.context)).weak());
+        if setup.context.weight == GameWeight::Heavy
+            && setup.context.basis == pcsx2::WeightBasis::Estimated
+        {
+            ui.small("This game is thought to be demanding, so sizes below allow for that. This is an estimate until it has been measured on your computer.");
+        }
+        if let Some(adapter) = &setup.adapter {
+            ui.small(format!("Graphics card PCSX2 uses: {adapter}"));
+        }
+        match &state.preview {
+            Some(Ok(rows)) if rows.is_empty() => {
+                ui.label("Nothing would change.");
+            }
+            Some(Ok(rows)) => {
                 for row in rows {
                     let now = row.current.as_deref().unwrap_or("PCSX2's own");
                     let new = if row.unchanged {
@@ -255,91 +445,11 @@ pub(super) fn show(
                     };
                     ui.label(egui::RichText::new(label(row.key)).strong());
                     ui.add(egui::Label::new(format!("Now: {now}    New: {new}")).wrap());
-                    ui.add_space(2.0);
                 }
-            });
-        }
-        Some(Err(error)) => {
-            ui.label(
-                egui::RichText::new(format!(
-                    "This game's settings file can't be changed safely: {error}"
-                ))
-                .color(ui.visuals().warn_fg_color),
-            );
-        }
-        None => {}
-    }
-
-    let blocked = matches!(state.preview, Some(Err(_)));
-    ui.small("Your audio output, on-screen display, patches and PCSX2's global settings are never changed. Close PCSX2 before applying, then press Play.");
-    ui.horizontal_wrapped(|ui| {
-        let nothing = state.look.is_none() && !state.low_latency_audio;
-        if ui
-            .add_enabled(!blocked && !nothing, egui::Button::new("Apply"))
-            .on_hover_text("Backs up this game's PCSX2 settings file, then saves the changes above.")
-            .clicked()
-        {
-            let plan = pcsx2::plan(state.look, state.low_latency_audio, setup.context);
-            state.message = Some(
-                match pcsx2::apply(&stores, &setup.game_ini, state.look, &plan, state.keep_mine) {
-                    Ok(r) if r.written == 0 => (
-                        StatusTone::Info,
-                        "Nothing needed changing: PCSX2 already has these settings.".into(),
-                    ),
-                    Ok(r) => (
-                        StatusTone::Success,
-                        format!(
-                            "{} setting(s) saved for this game. Press Play to see them.{}",
-                            r.written,
-                            r.backup
-                                .map(|b| format!(" The file as it was is kept at {}.", b.display()))
-                                .unwrap_or_default()
-                        ),
-                    ),
-                    Err(e) => (StatusTone::Blocked, format!("Nothing was changed: {e}")),
-                },
-            );
-            state.preview = None;
-        }
-        if ui
-            .add_enabled(
-                pcsx2::undo_target(&stores, &setup.game_ini).is_some(),
-                egui::Button::new("Undo last change"),
-            )
-            .on_hover_text("Puts back what these settings were before Apply. Anything you changed yourself since stays as you set it.")
-            .clicked()
-        {
-            let undo_ini = pcsx2::undo_target(&stores, &setup.game_ini)
-                .unwrap_or_else(|| setup.game_ini.clone());
-            state.message = Some(match pcsx2::undo(&stores, &undo_ini) {
-                Ok(Some(r)) if r.kept_as_you_set.is_empty() => (
-                    StatusTone::Success,
-                    format!("Undone: {} setting(s) put back.", r.restored),
-                ),
-                Ok(Some(r)) => (
-                    StatusTone::Success,
-                    format!(
-                        "Undone: {} put back. Kept as you set them: {}.",
-                        r.restored,
-                        r.kept_as_you_set.iter().map(|k| label(k)).collect::<Vec<_>>().join(", ")
-                    ),
-                ),
-                Ok(None) => (StatusTone::Info, "Nothing to undo.".into()),
-                Err(e) => (StatusTone::Blocked, format!("Undo failed: {e}")),
-            });
-            state.preview = None;
+            }
+            _ => {}
         }
     });
-    if let Some((tone, text)) = &state.message {
-        let colour = match tone {
-            StatusTone::Blocked | StatusTone::Warning => ui.visuals().warn_fg_color,
-            _ => ui.visuals().text_color(),
-        };
-        ui.label(egui::RichText::new(text).color(colour));
-    }
-    if let Some(adapter) = &setup.adapter {
-        ui.small(format!("Graphics card PCSX2 uses: {adapter}"));
-    }
 }
 
 #[cfg(test)]

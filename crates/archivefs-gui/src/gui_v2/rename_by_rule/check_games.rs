@@ -22,6 +22,9 @@ use crate::ui::page_kit;
 pub(super) struct Summary {
     pub asked: usize,
     pub verified: usize,
+    /// Of those, the discs whose content matches exactly and only the cue
+    /// sheet differs.
+    pub cue_sheet_differs: usize,
     pub not_in_catalogue: usize,
     /// Of those, the games an installed list that is not in use may name.
     pub in_unused_catalogue: usize,
@@ -83,6 +86,14 @@ impl Summary {
         let mut parts = Vec::new();
         if self.verified > 0 {
             parts.push(format!("{} checked and named", games(self.verified)));
+        }
+        if self.cue_sheet_differs > 0 {
+            parts.push(format!(
+                "{} of them: {} (the cue sheet is left as it is)",
+                self.cue_sheet_differs,
+                archivefs_core::dat::library_identity_summary::CUE_SHEET_DIFFERS_WORDS
+                    .to_lowercase()
+            ));
         }
         if self.not_in_catalogue > 0 {
             parts.push(format!(
@@ -297,6 +308,11 @@ fn check_now(
         &progress,
     )?;
     summary.stopped = result.stopped;
+    summary.cue_sheet_differs = ids
+        .iter()
+        .filter_map(|(_, id)| *id)
+        .filter(|id| result.cue_sheet_differs.contains(id))
+        .count();
     for (path, id) in &ids {
         let outcome = match id.and_then(|id| result.games.get(&id)) {
             None => Some(GameOutcome::Waiting("it is not in the library".into())),
@@ -533,11 +549,16 @@ pub(super) fn needs_a_catalogue(state: &RuleState) -> bool {
 /// What is installed already says that no catalogue covers any of these
 /// games' systems: said before the check, which could only say the same.
 fn known_without_catalogue(state: &RuleState) -> bool {
-    !state.platforms.is_empty()
-        && state
-            .platforms
-            .values()
-            .all(|platform| state.no_catalogue_for.contains(platform))
+    // Games whose system is not known yet cannot have a catalogue named for
+    // them: they are left out of the count either way.
+    let mut known = state
+        .platforms
+        .values()
+        .filter(|platform| {
+            !platform.is_empty() && *platform != crate::gui_v2::library::UNKNOWN_PLATFORM
+        })
+        .peekable();
+    known.peek().is_some() && known.all(|platform| state.no_catalogue_for.contains(platform))
 }
 
 /// The systems among `platforms` that no installed catalogue covers; empty
@@ -551,7 +572,9 @@ pub(super) fn systems_with_no_catalogue_installed<'a>(
     };
     let failed = std::collections::BTreeSet::new();
     platforms
-        .filter(|platform| !platform.is_empty())
+        .filter(|platform| {
+            !platform.is_empty() && platform.as_str() != crate::gui_v2::library::UNKNOWN_PLATFORM
+        })
         .filter(|platform| {
             platform_catalogue_support(platform, &inventory, &failed).state
                 != CatalogueSupport::InstalledWorking
@@ -632,6 +655,29 @@ mod tests {
             line.contains("9 games may be named by an installed list you have not chosen"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn discs_that_differ_only_in_the_cue_sheet_are_counted_apart() {
+        let line = Summary {
+            verified: 55,
+            cue_sheet_differs: 52,
+            ..Default::default()
+        }
+        .line();
+        assert!(line.contains("55 games checked and named"), "{line}");
+        assert!(
+            line.contains(
+                "52 of them: disc content matches the catalogue exactly; only the cue sheet differs"
+            ),
+            "{line}"
+        );
+        let none = Summary {
+            verified: 3,
+            ..Default::default()
+        }
+        .line();
+        assert!(!none.contains("cue sheet"), "{none}");
     }
 
     #[test]

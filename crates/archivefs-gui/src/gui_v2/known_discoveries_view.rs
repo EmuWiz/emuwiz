@@ -943,6 +943,22 @@ fn explore_section(
     if let Some(note) = super::museum_explore::controller_note_before_start(entry) {
         quiet(ui, note.to_string());
     }
+    // Only when the tested build is not here but another build of the core is:
+    // one explicit, once-only way, never automatic.
+    let other = super::museum_explore::other_build_offer(entry);
+    if let Some(other) = &other {
+        quiet(ui, other.line.clone());
+        if other.from_the_beginning {
+            quiet(
+                ui,
+                "This exhibit's saved starting point only loads in the tested build, so with \
+                 this one the game starts from the beginning and the steps say how."
+                    .to_string(),
+            );
+        }
+    }
+    const OTHER_BUTTON: &str =
+        "Explore once with the core installed here (not the build this was tested with)";
     let thing = checked_thing(entry);
     let button = if checked_first {
         quiet(
@@ -975,6 +991,13 @@ fn explore_section(
             {
                 *env.want = Some((entry.clone(), Some(copy.path.clone())));
             }
+            if other.is_some()
+                && kit::secondary_button(ui, OTHER_BUTTON).clicked()
+                && !env.explore.busy()
+            {
+                super::museum_explore::allow_other_build_once(&entry.id);
+                *env.want = Some((entry.clone(), Some(copy.path.clone())));
+            }
             quiet(ui, format!("In {folder}"));
         }
     } else {
@@ -983,6 +1006,13 @@ fn explore_section(
             quiet(ui, format!("In your library: {}", copy.title));
         }
         if kit::primary_button(ui, &button).clicked() && !env.explore.busy() {
+            *env.want = Some((entry.clone(), only.map(|copy| copy.path.clone())));
+        }
+        if other.is_some()
+            && kit::secondary_button(ui, OTHER_BUTTON).clicked()
+            && !env.explore.busy()
+        {
+            super::museum_explore::allow_other_build_once(&entry.id);
             *env.want = Some((entry.clone(), only.map(|copy| copy.path.clone())));
         }
     }

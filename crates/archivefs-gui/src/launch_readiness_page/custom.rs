@@ -18,6 +18,20 @@ pub(crate) struct Request {
     emulator: CustomEmulator,
     game: PathBuf,
     identity: archivefs_core::launch::process_spawn::CapturedFileIdentity,
+    /// The program's own file as offered (a path that is re-pointed at another
+    /// program after the offer is not started).
+    program: Option<archivefs_core::launch::process_spawn::CapturedFileIdentity>,
+}
+
+fn program_identity(
+    emulator: &CustomEmulator,
+) -> Option<archivefs_core::launch::process_spawn::CapturedFileIdentity> {
+    match &emulator.program {
+        archivefs_core::custom_emulator::Program::Executable { path } => std::fs::metadata(path)
+            .ok()
+            .map(|m| archivefs_core::launch::process_spawn::CapturedFileIdentity::capture(&m)),
+        archivefs_core::custom_emulator::Program::Flatpak { .. } => None,
+    }
 }
 
 fn registered(choice_id: &str) -> Result<CustomEmulator, String> {
@@ -67,6 +81,7 @@ impl Request {
             .ok_or("No direct game file is available.")?;
         Ok(Self {
             identity: capture(&game)?,
+            program: program_identity(&emulator),
             emulator,
             game,
         })
@@ -87,6 +102,12 @@ impl Request {
         if current != self.emulator {
             return Err(format!(
                 "{} was changed after this offer. Recheck the game.",
+                current.name
+            ));
+        }
+        if program_identity(&current) != self.program {
+            return Err(format!(
+                "The program for {} changed after this offer. Recheck the game.",
                 current.name
             ));
         }

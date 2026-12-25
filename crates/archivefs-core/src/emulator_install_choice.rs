@@ -782,18 +782,16 @@ fn auto_pick<T>(
 
 /// Why Play uses this copy with no saved choice: the sentence a card shows,
 /// or `None` when the copy is chosen by the player or there was nothing to
-/// pick between. `program` is the copy Play starts.
+/// pick between. `started` is the copy Play starts.
 #[must_use]
-pub fn auto_pick_reason(emulator_id: &str, program: &Path) -> Option<String> {
+pub fn auto_pick_reason(emulator_id: &str, started: Found<'_>) -> Option<String> {
     if get(emulator_id).is_some() {
         return None;
     }
-    match crate::emulator_last_started::last_started(emulator_id)? {
-        Choice::Path { path } if same_program(&path, program) => Some(
-            "Picked automatically: it is the one you last played with. You can change it.".into(),
-        ),
-        _ => None,
-    }
+    let last = crate::emulator_last_started::last_started(emulator_id)?;
+    last.is(started).then(|| {
+        "Picked automatically: it is the one you last played with. You can change it.".into()
+    })
 }
 
 /// How a finder identifies one installation it found.
@@ -2124,15 +2122,30 @@ mod tests {
         forget_for_test();
         // Two copies and nothing last started: both, as before.
         assert_eq!(prefer_chosen(id, items(), PathBuf::as_path), items());
-        assert_eq!(auto_pick_reason(id, &b), None);
+        assert_eq!(auto_pick_reason(id, Found::Program(&b)), None);
         // Two copies and one last started: that one, with a reason.
         note_started(id, Choice::Path { path: b.clone() });
         assert_eq!(
             prefer_chosen(id, items(), PathBuf::as_path),
             vec![b.clone()]
         );
-        assert!(auto_pick_reason(id, &b).unwrap().contains("last played"));
-        assert_eq!(auto_pick_reason(id, &a), None);
+        assert!(
+            auto_pick_reason(id, Found::Program(&b))
+                .unwrap()
+                .contains("last played")
+        );
+        note_started(
+            "autopick-flatpak",
+            Choice::Flatpak {
+                app_id: "org.example.Emu".into(),
+            },
+        );
+        assert!(auto_pick_reason("autopick-flatpak", Found::Flatpak("org.example.Emu")).is_some());
+        assert_eq!(
+            auto_pick_reason("autopick-flatpak", Found::Flatpak("org.other.Emu")),
+            None
+        );
+        assert_eq!(auto_pick_reason(id, Found::Program(&a)), None);
         // It is never shown as the player's choice.
         assert_eq!(get(id), None);
         // The last copy is gone: both again, as before.
@@ -2151,7 +2164,7 @@ mod tests {
             prefer_chosen(id, items(), PathBuf::as_path),
             vec![a.clone()]
         );
-        assert_eq!(auto_pick_reason(id, &a), None);
+        assert_eq!(auto_pick_reason(id, Found::Program(&a)), None);
         set_in_memory_for_test(id, None);
         forget_for_test();
     }

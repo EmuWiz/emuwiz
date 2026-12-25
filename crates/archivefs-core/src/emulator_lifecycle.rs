@@ -434,7 +434,7 @@ fn installation_record(
     }
 }
 
-fn flatpak_emulator_id(app_id: &str) -> Option<&'static str> {
+pub(crate) fn flatpak_emulator_id(app_id: &str) -> Option<&'static str> {
     match app_id {
         "org.libretro.RetroArch" => Some("RetroArch"),
         "net.pcsx2.PCSX2" => Some("PCSX2"),

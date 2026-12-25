@@ -276,8 +276,7 @@ pub(super) fn acquire(target: &Path) -> Result<TargetLock, UpdateExecutionError>
         .ok_or_else(|| bad("target has no directory"))?;
     let directory = pin_directory(parent)?;
     check_lock_storage(&directory)?;
-    let m = directory.metadata().map_err(io_err)?;
-    if !directory_is_private(&m) {
+    if !directory_is_private(&directory) {
         return Err(bad("installation directory is not privately owned"));
     }
     // flock belongs to the open file description. A multi-threaded process that
@@ -367,8 +366,7 @@ impl Paths {
             ));
         }
         let root_file = pin_directory(root)?;
-        let m = root_file.metadata().map_err(io_err)?;
-        if !directory_is_private(&m) {
+        if !directory_is_private(&root_file) {
             return Err(bad("installation root is not privately owned"));
         }
         let binding = SourceRootBinding::inspect(root)
@@ -405,7 +403,7 @@ impl Paths {
         }
         let parent = pin_directory(self.target.parent().unwrap())?;
         let pm = parent.metadata().map_err(io_err)?;
-        if !directory_is_private(&pm) {
+        if !directory_is_private(&parent) {
             return Err(bad("target directory is not privately owned"));
         }
         if SourceRootBinding::inspect(self.target.parent().unwrap())
@@ -547,70 +545,15 @@ pub(super) fn persist(j: &UpdateJournal) -> Result<(), UpdateExecutionError> {
     }
 }
 
-/// Whether a folder is the person's own to put programs in: theirs, not
-/// writable by everyone, and writable by its group only when that group is
-/// their own private group (the usual `umask 0002` makes folders 0775). EmuWiz
-/// never changes a folder's permissions.
-pub(crate) fn directory_is_private(m: &std::fs::Metadata) -> bool {
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o002 != 0 {
-        return false;
-    }
-    m.mode() & 0o020 == 0 || group_is_private(m.gid())
+/// Whether a folder is the person's own to put programs in: theirs and not
+/// writable by anyone else (the one shared rule: the person's own private
+/// group may write, the usual `umask 0002` makes folders 0775). EmuWiz never
+/// changes a folder's permissions. Judged from the pinned descriptor.
+pub(crate) fn directory_is_private(directory: &File) -> bool {
+    crate::only_owner_writes::judge_open_file(directory, false).is_safe()
 }
 
-/// The person's primary group, with nobody else in it (no member listed, and
-/// no other account has it as their primary group).
-fn group_is_private(gid: u32) -> bool {
-    // SAFETY: plain id lookups.
-    if gid != unsafe { libc::getegid() } {
-        return false;
-    }
-    let me = unsafe { libc::geteuid() };
-    let others_primary = std::fs::read_to_string("/etc/passwd")
-        .map(|passwd| {
-            passwd.lines().any(|line| {
-                let mut f = line.split(':');
-                let (_, _, uid, g) = (f.next(), f.next(), f.next(), f.next());
-                matches!((uid.and_then(|u| u.parse::<u32>().ok()), g.and_then(|g| g.parse::<u32>().ok())),
-                    (Some(u), Some(g)) if g == gid && u != me)
-            })
-        })
-        .unwrap_or(true);
-    if others_primary {
-        return false;
-    }
-    // The group's own line must exist (a missing line proves nothing) and list
-    // nobody but the person.
-    let me = own_name();
-    std::fs::read_to_string("/etc/group")
-        .map(|groups| {
-            let mut found = false;
-            let alone = groups.lines().all(|line| {
-                let mut f = line.split(':');
-                let (_, _, g, members) = (f.next(), f.next(), f.next(), f.next());
-                if g.and_then(|g| g.parse::<u32>().ok()) != Some(gid) {
-                    return true;
-                }
-                found = true;
-                members
-                    .unwrap_or("")
-                    .split(',')
-                    .all(|m| m.is_empty() || Some(m) == me.as_deref())
-            });
-            found && alone
-        })
-        .unwrap_or(false)
-}
-
-fn own_name() -> Option<String> {
-    let me = unsafe { libc::geteuid() };
-    std::fs::read_to_string("/etc/passwd")
-        .ok()?
-        .lines()
-        .find_map(|line| {
-            let mut f = line.split(':');
-            let name = f.next()?;
-            let uid = f.nth(1)?.parse::<u32>().ok()?;
-            (uid == me).then(|| name.to_string())
-        })
+/// [`directory_is_private`] for a folder known only by its path.
+pub(crate) fn directory_at_is_private(path: &Path) -> bool {
+    crate::only_owner_writes::judge_path(path, false).is_safe()
 }

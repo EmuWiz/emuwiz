@@ -41,10 +41,13 @@ pub(super) enum Explore {
     Idle,
     Preparing {
         entry: String,
+        /// Started with the core installed here, not the tested build.
+        other_build: bool,
         updates: Receiver<Update>,
     },
     Running {
         entry: String,
+        other_build: bool,
         instructions: Vec<String>,
         updates: Receiver<Update>,
     },
@@ -78,11 +81,21 @@ impl Explore {
             latest = Some(update);
         }
         let entry = self.entry().map(str::to_string).unwrap_or_default();
+        let other_build = matches!(
+            &*self,
+            Self::Preparing {
+                other_build: true,
+                ..
+            } | Self::Running {
+                other_build: true,
+                ..
+            }
+        );
         match latest {
             Some(Update::Running { instructions, .. }) => {
                 // It opened on this computer: said beside the research verdict.
                 if matches!(self, Self::Preparing { .. }) {
-                    super::museum_starts::note(&entry, None);
+                    super::museum_starts::note_build(&entry, None, other_build);
                 }
                 let (Self::Preparing { updates, .. } | Self::Running { updates, .. }) =
                     std::mem::take(self)
@@ -91,12 +104,13 @@ impl Explore {
                 };
                 *self = Self::Running {
                     entry,
+                    other_build,
                     instructions,
                     updates,
                 };
             }
             Some(Update::Failed(message)) => {
-                super::museum_starts::note(&entry, Some(&message));
+                super::museum_starts::note_build(&entry, Some(&message), other_build);
                 *self = Self::Failed { entry, message }
             }
             Some(Update::Ended) => *self = Self::Idle,
@@ -127,14 +141,22 @@ impl Explore {
         }
         let (sender, updates) = channel();
         let (entry_copy, repaint) = (entry.clone(), ctx.clone());
+        let other_build = take_other_build_once(&entry.id);
         std::thread::spawn(move || {
-            run(&entry_copy, &rom, list_folder.as_deref(), |update| {
-                let _ = sender.send(update);
-                repaint.request_repaint();
-            });
+            run(
+                &entry_copy,
+                &rom,
+                list_folder.as_deref(),
+                other_build,
+                |update| {
+                    let _ = sender.send(update);
+                    repaint.request_repaint();
+                },
+            );
         });
         *self = Self::Preparing {
             entry: entry.id.clone(),
+            other_build,
             updates,
         };
     }
@@ -246,13 +268,54 @@ fn plan_text(core: &str, found: &Found) -> String {
         if found.exact {
             " this was tested with"
         } else {
-            ""
+            " installed here, not the build this was tested with"
         }
     )
 }
 
 type Plans = std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>>;
 static PLANS: Plans = std::sync::Mutex::new(None);
+
+/// The one explicit way to explore with a core that is installed here but is
+/// not the build the exhibit was tested with. Never automatic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OtherBuild {
+    /// Which RetroArch and core it would use.
+    pub(super) line: String,
+    /// The saved starting point is skipped, so the game starts from the
+    /// beginning and the steps say how.
+    pub(super) from_the_beginning: bool,
+}
+
+type Offers = std::sync::Mutex<Option<std::collections::HashMap<String, Option<OtherBuild>>>>;
+static OFFERS: Offers = std::sync::Mutex::new(None);
+
+/// The other-build choice for `entry`, once its plan is known.
+pub(super) fn other_build_offer(entry: &KnownDiscovery) -> Option<OtherBuild> {
+    OFFERS
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .as_ref()
+        .and_then(|offers| offers.get(&entry.id).cloned().flatten())
+}
+
+/// Entries whose person pressed the other-build button: used by the very next
+/// start of that entry, then forgotten.
+static ONCE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn allow_other_build_once(entry: &str) {
+    let mut held = ONCE.lock().unwrap_or_else(|held| held.into_inner());
+    if !held.iter().any(|id| id == entry) {
+        held.push(entry.to_string());
+    }
+}
+
+fn take_other_build_once(entry: &str) -> bool {
+    let mut held = ONCE.lock().unwrap_or_else(|held| held.into_inner());
+    let before = held.len();
+    held.retain(|id| id != entry);
+    held.len() != before
+}
 
 /// What the exhibit's page says before a start about which RetroArch and
 /// core Explore will use, or why it cannot start. Worked out once per
@@ -275,6 +338,7 @@ pub(super) fn plan_before_start(entry: &KnownDiscovery) -> Option<String> {
         launch.core.clone(),
         launch.core_sha256.clone(),
     );
+    let has_state = !launch.state_sha256.trim().is_empty();
     let _ = std::thread::Builder::new()
         .name("museum-plan".into())
         .spawn(move || {
@@ -286,11 +350,39 @@ pub(super) fn plan_before_start(entry: &KnownDiscovery) -> Option<String> {
                     core_folders(home.as_deref()),
                     runners(home.as_deref()),
                     chosen,
+                    false,
                 )
             }) {
                 Ok(found) => plan_text(&core, &found),
                 Err(why) => format!("Explore cannot start yet. {why}"),
             };
+            // The one other way, offered only when the tested build is not
+            // there but another build of the same core is.
+            let offer = if text.starts_with("Explore cannot start yet. ") {
+                saved_side(home.as_deref())
+                    .and_then(|chosen| {
+                        choose(
+                            &core,
+                            &sha,
+                            core_folders(home.as_deref()),
+                            runners(home.as_deref()),
+                            chosen,
+                            true,
+                        )
+                    })
+                    .ok()
+                    .map(|found| OtherBuild {
+                        line: plan_text(&core, &found),
+                        from_the_beginning: has_state,
+                    })
+            } else {
+                None
+            };
+            OFFERS
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(id.clone(), offer);
             let mut held = PLANS.lock().unwrap_or_else(|held| held.into_inner());
             held.get_or_insert_with(Default::default)
                 .insert(id, Some(text));
@@ -311,6 +403,7 @@ fn choose(
     folders: [Vec<PathBuf>; 2],
     runners: [Option<Runner>; 2],
     chosen: Option<Side>,
+    allow_other: bool,
 ) -> Result<Found, String> {
     let sides = [Side::Flatpak, Side::System];
     if let Some(side) = chosen
@@ -331,7 +424,7 @@ fn choose(
     }
     let want = want.to_ascii_lowercase();
     let mut exact: Option<Found> = None;
-    let mut other_build: Option<Side> = None;
+    let mut other: Option<Found> = None;
     for side in sides {
         let at = side.index();
         if chosen.is_some_and(|c| c != side) {
@@ -352,21 +445,28 @@ fn choose(
                     exact: true,
                 });
             } else {
-                other_build.get_or_insert(side);
+                other.get_or_insert(Found {
+                    core: path,
+                    runner: runner.clone(),
+                    side,
+                    exact: false,
+                });
             }
         }
     }
     if let Some(found) = exact {
         return Ok(found);
     }
+    // Only when the person pressed the explicit button, once.
+    if allow_other && let Some(found) = other {
+        return Ok(found);
+    }
     let in_which = |side: Side| side.label();
-    Err(match other_build {
+    Err(match other.map(|found| found.side) {
         Some(side) => format!(
-            "{} has a {name} core, but not the build this was tested with. Explore does not \
-             swap in another build, or another RetroArch, because it would not show what was \
-             tested. Fix: install the tested core in {}, or choose another RetroArch under \
-             Emulators. You can still play the game itself with Play.",
-            in_which(side),
+            "{} has a {name} core, but not the build this was tested with, and that build is \
+             not installed on this computer. Explore never swaps in another build by itself. \
+             You can still play the game itself with Play.",
             in_which(side),
         ),
         None => format!(
@@ -643,6 +743,7 @@ pub(super) fn run(
     entry: &KnownDiscovery,
     rom: &Path,
     list_folder: Option<&Path>,
+    other_build: bool,
     say: impl Fn(Update),
 ) {
     let fail = |text: String| say(Update::Failed(text));
@@ -687,6 +788,7 @@ pub(super) fn run(
                 core_folders(home.as_deref()),
                 runners(home.as_deref()),
                 chosen,
+                other_build,
             )
         }) {
             Ok(found) => {
@@ -1067,8 +1169,8 @@ mod tests {
             })
         };
         let want = hex(&Sha256::digest(b"tested"));
-        let pick = |runners, chosen| {
-            choose("x_libretro", &want, folders(), runners, chosen).map(|found| {
+        let pick_with = |runners, chosen, allow_other| {
+            choose("x_libretro", &want, folders(), runners, chosen, allow_other).map(|found| {
                 (
                     found.core.starts_with(home.path().join("flatpak")),
                     matches!(found.runner, Runner::Flatpak { .. }),
@@ -1076,6 +1178,7 @@ mod tests {
                 )
             })
         };
+        let pick = |runners, chosen| pick_with(runners, chosen, false);
         let none = pick([flatpak(), system()], None).unwrap_err();
         assert!(none.contains("Install it in RetroArch"), "{none}");
         // Another build of the core only on the system: not used, and the
@@ -1086,9 +1189,16 @@ mod tests {
             refused.contains("not the build this was tested with"),
             "{refused}"
         );
+        // No "Fix": there is no known way to get that exact build; Play still works.
         assert!(
-            refused.contains("Fix:") && refused.contains("Play"),
+            !refused.contains("Fix:") && refused.contains("Play"),
             "{refused}"
+        );
+        // Only the explicit once-only choice runs the other build, and it says
+        // so: not the tested build.
+        assert_eq!(
+            pick_with([flatpak(), system()], None, true),
+            Ok((false, false, false))
         );
         // A core of the system folder never runs in the Flatpak, and the
         // other way round, even when only one program is installed.
@@ -1196,7 +1306,7 @@ mod tests {
         )
         .unwrap();
         let (sender, receiver) = channel();
-        run(&entry, Path::new("/games/pm.rar"), None, |u| {
+        run(&entry, Path::new("/games/pm.rar"), None, false, |u| {
             let _ = sender.send(u);
         });
         match receiver.try_recv() {
@@ -1248,7 +1358,7 @@ mod tests {
         let (sender, receiver) = channel();
         let rom = PathBuf::from(rom);
         let worker = std::thread::spawn(move || {
-            run(&entry, &rom, folder.as_deref(), |u| {
+            run(&entry, &rom, folder.as_deref(), false, |u| {
                 let _ = sender.send(u);
             })
         });
