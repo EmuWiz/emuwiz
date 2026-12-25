@@ -680,6 +680,272 @@ fn an_audit_with_no_library_associations_still_commits_its_exact_inventory() {
     assert!(lib.database.load_archives().unwrap().is_empty());
 }
 
+/// A library that holds no game, with `on_disk` written into its folder
+/// after the scan: an audit has real input, and all it saves is the
+/// catalogue's own list.
+fn library_with_no_saved_games(on_disk: &Disc, catalogue: &[&Disc]) -> Library {
+    let lib = library("psx", &[], catalogue);
+    fs::write(lib.cue("orbit"), &on_disk.cue).unwrap();
+    for (name, bytes) in &on_disk.tracks {
+        fs::write(lib.games.join(name), bytes).unwrap();
+    }
+    lib
+}
+
+/// How many rows of the stored list still carry `mark` as the time they
+/// were last written: the rows no later save has written again.
+fn entries_still_marked(lib: &Library, mark: &str) -> i64 {
+    lib.database
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM dat_expected_entries \
+             WHERE dat_source_id = ?1 AND updated_at = ?2",
+            [SOURCE, mark],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Identifying games saves batch after batch, each time with the same
+/// catalogue. Its list is stored by the first of those saves; writing
+/// every entry again only kept the library's write lock for longer.
+#[test]
+fn a_second_save_of_an_unchanged_catalogue_writes_none_of_its_entries_again() {
+    let first = disc("Orbit (USA) (Disc 1)", 1);
+    let second = disc("Orbit (USA) (Disc 2)", 2);
+    let mut lib = library_with_no_saved_games(&first, &[&first, &second]);
+    lib.audit();
+    assert_eq!(lib.database.expected_dat_entry_count(SOURCE).unwrap(), 2);
+    lib.database
+        .connection
+        .execute_batch(
+            "UPDATE dat_expected_entries SET updated_at = 'first save'; \
+             UPDATE dat_expected_inventory_meta SET validated_at = 'first save';",
+        )
+        .unwrap();
+
+    let before = lib.database.connection.total_changes();
+    lib.audit();
+    // One row changed: the list's record of when it was last checked. The
+    // five of a full replacement (two entries deleted, the record, two
+    // entries inserted) are not written.
+    assert_eq!(lib.database.connection.total_changes() - before, 1);
+    assert_eq!(entries_still_marked(&lib, "first save"), 2);
+    let record = lib
+        .database
+        .expected_dat_inventory_meta(SOURCE)
+        .unwrap()
+        .unwrap();
+    assert_ne!(record.validated_at, "first save");
+    assert_eq!(record.entry_count, 2);
+}
+
+/// Only the checksum can tell two catalogues of one name, version and size
+/// apart, so another checksum always replaces the stored list.
+#[test]
+fn a_catalogue_whose_bytes_changed_still_replaces_the_stored_list() {
+    let old = disc("Orbit (USA)", 1);
+    let new = disc("Comet (Europe)", 2);
+    let mut lib = library_with_no_saved_games(&old, &[&old]);
+    lib.audit();
+    let before = lib
+        .database
+        .expected_dat_inventory_meta(SOURCE)
+        .unwrap()
+        .unwrap();
+    let original = lib.database.expected_dat_inventory_sha256(SOURCE).unwrap();
+    assert!(original.is_some());
+    assert_eq!(
+        lib.database
+            .expected_dat_canonical_identities(SOURCE)
+            .unwrap(),
+        HashSet::from([old.entry.clone()])
+    );
+
+    // The same header and the same number of games, but another game.
+    let path = lib.root.join("redump.dat");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace(&dat_game(&old), &dat_game(&new));
+    fs::write(&path, text).unwrap();
+    lib.audit();
+
+    assert_eq!(
+        lib.database
+            .expected_dat_canonical_identities(SOURCE)
+            .unwrap(),
+        HashSet::from([new.entry.clone()])
+    );
+    let after = lib
+        .database
+        .expected_dat_inventory_meta(SOURCE)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.entry_count, before.entry_count);
+    assert_eq!(after.source_revision, before.source_revision);
+    assert_eq!(after.ecosystem, before.ecosystem);
+    let replaced = lib.database.expected_dat_inventory_sha256(SOURCE).unwrap();
+    assert!(replaced.is_some());
+    assert_ne!(replaced, original);
+}
+
+/// The checksum says which catalogue a stored list came from, not that the
+/// list is still whole. A list that lost a row, and a record that counts
+/// another number of entries than the catalogue has, are written again.
+#[test]
+fn an_unchanged_catalogue_still_replaces_a_stored_list_of_another_size() {
+    let first = disc("Orbit (USA) (Disc 1)", 1);
+    let second = disc("Orbit (USA) (Disc 2)", 2);
+    let both = HashSet::from([first.entry.clone(), second.entry.clone()]);
+    let mut lib = library_with_no_saved_games(&first, &[&first, &second]);
+    lib.audit();
+    let sha256 = lib.database.expected_dat_inventory_sha256(SOURCE).unwrap();
+    assert!(sha256.is_some());
+
+    // A row is gone from the list; its record still counts two.
+    lib.database
+        .connection
+        .execute(
+            "DELETE FROM dat_expected_entries \
+             WHERE dat_source_id = ?1 AND canonical_identity = ?2",
+            [SOURCE, first.entry.as_str()],
+        )
+        .unwrap();
+    assert_eq!(lib.database.expected_dat_entry_count(SOURCE).unwrap(), 1);
+    lib.audit();
+    assert_eq!(
+        lib.database
+            .expected_dat_canonical_identities(SOURCE)
+            .unwrap(),
+        both
+    );
+
+    // The list is whole; its record counts one.
+    lib.database
+        .connection
+        .execute(
+            "UPDATE dat_expected_inventory_meta SET entry_count = 1 WHERE dat_source_id = ?1",
+            [SOURCE],
+        )
+        .unwrap();
+    lib.audit();
+    assert_eq!(
+        lib.database
+            .expected_dat_inventory_meta(SOURCE)
+            .unwrap()
+            .unwrap()
+            .entry_count,
+        2
+    );
+    assert_eq!(
+        lib.database
+            .expected_dat_canonical_identities(SOURCE)
+            .unwrap(),
+        both
+    );
+    assert_eq!(
+        lib.database.expected_dat_inventory_sha256(SOURCE).unwrap(),
+        sha256
+    );
+}
+
+/// A list stored before checksums were kept has none on its record. Nothing
+/// says it came from these catalogue bytes, so it is replaced, and its
+/// record carries the checksum from then on.
+#[test]
+fn a_stored_list_without_a_checksum_is_replaced_by_a_save_that_has_one() {
+    let game = disc("Orbit (USA)", 1);
+    let mut lib = library_with_no_saved_games(&game, &[&game]);
+    lib.audit();
+    let sha256 = lib.database.expected_dat_inventory_sha256(SOURCE).unwrap();
+    assert!(sha256.is_some());
+    lib.database
+        .connection
+        .execute_batch(
+            "UPDATE dat_expected_inventory_meta SET catalogue_sha256 = NULL; \
+             UPDATE dat_expected_entries SET updated_at = 'before checksums';",
+        )
+        .unwrap();
+
+    lib.audit();
+    assert_eq!(entries_still_marked(&lib, "before checksums"), 0);
+    assert_eq!(lib.database.expected_dat_entry_count(SOURCE).unwrap(), 1);
+    assert_eq!(
+        lib.database.expected_dat_inventory_sha256(SOURCE).unwrap(),
+        sha256
+    );
+}
+
+/// A caller that has no checksum of its catalogue cannot know that the
+/// stored list is the same one. Its list is written in full every time.
+#[test]
+fn a_save_without_a_catalogue_checksum_writes_its_list_every_time() {
+    let root = tempfile::tempdir().unwrap();
+    let mut database = Database::open_or_create(root.path().join("library.sqlite3")).unwrap();
+    let entries: Vec<_> = ["Orbit (USA)", "Comet (Europe)"]
+        .iter()
+        .map(
+            |name| crate::dat::expected_inventory::ExpectedDatEntryRecord {
+                canonical_identity: (*name).to_string(),
+                display_name: (*name).to_string(),
+                dat_game_id: None,
+                rom_count: 1,
+            },
+        )
+        .collect();
+    let save = |database: &mut Database| {
+        database
+            .replace_expected_dat_inventory(SOURCE, Some("2026-10-01"), None, &entries, 0)
+            .unwrap()
+    };
+    assert_eq!(save(&mut database), 2);
+    let before = database.connection.total_changes();
+    assert_eq!(save(&mut database), 2);
+    // Two entries deleted, the list's record, two entries inserted.
+    assert_eq!(database.connection.total_changes() - before, 5);
+    assert!(
+        database
+            .expected_dat_inventory_sha256(SOURCE)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The Catalogues page says how many expected entries a check saved. A
+/// check of a catalogue whose list is already stored writes no entry again
+/// and still reports the whole list, never nought.
+#[test]
+fn checking_an_unchanged_catalogue_again_reports_its_whole_list_and_writes_no_entry() {
+    let first = disc("Orbit (USA) (Disc 1)", 1);
+    let second = disc("Orbit (USA) (Disc 2)", 2);
+    let mut lib = library("psx", &[], &[&first, &second]);
+    let (report, expected) = crate::dat::sources::validate_dat_source(
+        &crate::dat::sources::DatSourceEntry::new(
+            SOURCE.into(),
+            "Redump PSX".into(),
+            lib.root.join("redump.dat"),
+            DatSourceKind::File,
+        ),
+        DatLimits::default(),
+    );
+    assert!(expected.catalogue_sha256.is_some());
+    assert_eq!(
+        lib.database
+            .persist_validated_dat_inventory(&report, &expected)
+            .unwrap(),
+        2
+    );
+    let before = lib.database.connection.total_changes();
+    assert_eq!(
+        lib.database
+            .persist_validated_dat_inventory(&report, &expected)
+            .unwrap(),
+        2
+    );
+    assert_eq!(lib.database.connection.total_changes() - before, 1);
+    assert_eq!(lib.database.expected_dat_entry_count(SOURCE).unwrap(), 2);
+}
+
 #[test]
 fn a_rescan_of_an_unchanged_verified_disc_keeps_it_verified() {
     let game = disc("Orbit (USA)", 1);

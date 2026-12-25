@@ -10382,8 +10382,11 @@ impl Database {
         };
         let tx: &Connection = own.as_deref().unwrap_or(&self.connection);
         if let Some(scope) = scope {
+            // Membership is each game's id, place and system. The saved
+            // identity reports are no part of it and are not read here,
+            // where the library's write lock is already held.
             scope
-                .validate(&self.load_archives()?, outcome)
+                .validate(&self.load_archives_without_reports()?, outcome)
                 .map_err(ArchiveFsError::Database)?;
         }
         let now = now_utc_string();
