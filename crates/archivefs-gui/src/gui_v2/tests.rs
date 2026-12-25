@@ -8244,7 +8244,18 @@ fn history_says_no_history_only_when_no_section_has_an_entry() {
     use super::history_view::NO_OPERATIONS_BUT_OTHERS;
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    let none = page_text(&context, &mut app, Route::Section(Section::History));
+    // Tall enough for the whole page: the card stands below the import and
+    // conversion sections, and only what is inside the window is painted.
+    let history = |app: &mut App| {
+        app.router.current = Route::Section(Section::History);
+        let strings = text(&frame(&context, app, [1280.0, 2600.0]));
+        assert!(
+            has(&strings, "It is history, not the current state"),
+            "{strings:?}"
+        );
+        strings
+    };
+    let none = history(&mut app);
     assert!(has(&none, "No history yet"), "{none:?}");
     assert!(!has(&none, NO_OPERATIONS_BUT_OTHERS), "{none:?}");
     app.review.history_emulator_versions.rows_for_tests(vec![
@@ -8254,7 +8265,7 @@ fn history_says_no_history_only_when_no_section_has_an_entry() {
             sentence: "Version 1.18 was installed beside yours.".into(),
         },
     ]);
-    let some = page_text(&context, &mut app, Route::Section(Section::History));
+    let some = history(&mut app);
     assert!(!has(&some, "No history yet"), "{some:?}");
     assert!(has(&some, NO_OPERATIONS_BUT_OTHERS), "{some:?}");
 }
