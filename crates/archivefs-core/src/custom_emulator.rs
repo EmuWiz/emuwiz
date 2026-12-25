@@ -453,6 +453,32 @@ fn remove_at(
     Ok(held)
 }
 
+/// The registered emulators as candidates for the planner: one standalone
+/// profile each, adapter `custom`, profile id `custom:<id>`. `present` says
+/// whether the program is there (a gone one is a candidate the planner blocks,
+/// which holds a game that chose it; no other emulator takes its place).
+#[must_use]
+pub fn profile_inputs_for(
+    all: &[CustomEmulator],
+    platform_id: &str,
+    extension: &str,
+    present: impl Fn(&CustomEmulator) -> bool,
+) -> Vec<crate::launch::StandaloneProfileInput> {
+    candidates_for(all, platform_id, extension)
+        .into_iter()
+        .map(|emulator| crate::launch::StandaloneProfileInput {
+            adapter_id: crate::launch::CUSTOM_STANDALONE_ADAPTER,
+            profile_id: choice_id(&emulator.id),
+            profile_path: match &emulator.program {
+                Program::Executable { path } => Some(path.clone()),
+                Program::Flatpak { .. } => None,
+            },
+            eligible: present(&emulator),
+            firmware: crate::launch::FirmwareReadiness::NotRequired,
+        })
+        .collect()
+}
+
 /// The registered emulators that offer `platform_id` for a file of
 /// `extension`: more candidates for the ordinary list, never the automatic one.
 #[must_use]
