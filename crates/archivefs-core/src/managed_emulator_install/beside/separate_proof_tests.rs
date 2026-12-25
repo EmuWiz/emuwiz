@@ -5,7 +5,10 @@
 //! while the player's existing version is the chosen one.
 //!
 //! The writers ask for EmuWiz's data folder themselves, so each case runs in
-//! a child of this test program with its own HOME and data folder.
+//! a child of this test program. The child gets a private HOME from the test
+//! environment, which also clears EmuWiz's own folder settings before `main`;
+//! the child then names a data folder beside that HOME, never inside it, so
+//! "the ordinary home did not change" can be asked of the whole HOME.
 
 use super::*;
 use crate::bios_projection::{
@@ -549,6 +552,7 @@ fn separate_proof_child_entry() {
     let Ok(case) = std::env::var(CASE) else {
         return;
     };
+    own_emuwiz_folders();
     let (family, emulator) = case.split_once(' ').unwrap();
     let emulator = match emulator {
         "ppsspp" => "ppsspp",
@@ -566,26 +570,31 @@ fn separate_proof_child_entry() {
     println!("proof finished: {case}");
 }
 
+/// Gives this child EmuWiz folders of its own beside its private HOME.
+fn own_emuwiz_folders() {
+    let root = crate::test_environment::isolated_root().expect("a private HOME");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert!(home.starts_with(root), "not the private HOME");
+    for (variable, name) in [
+        (crate::app_dirs::DATA_ROOT_OVERRIDE_ENV, "data"),
+        (crate::app_dirs::CONFIG_ROOT_OVERRIDE_ENV, "config"),
+    ] {
+        let folder = root.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: this child runs this one test only (`--exact`, one test
+        // thread) and has started nothing else yet that reads variables.
+        unsafe { std::env::set_var(variable, &folder) };
+    }
+}
+
 fn in_a_home_of_its_own(family: &str) {
+    let mut wrong = Vec::new();
     for emulator in SEPARATE_MEASURED {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        for name in ["home", "data", "config", "cache"] {
-            fs::create_dir(root.join(name)).unwrap();
-            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
-        }
         let case = format!("{family} {emulator}");
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", CHILD, "--nocapture", "--test-threads=1"])
             .env(CASE, &case)
-            .env("HOME", root.join("home"))
-            .env("EMUWIZ_DATA_HOME", root.join("data"))
-            .env("EMUWIZ_CONFIG_HOME", root.join("config"))
-            .env("EMUWIZ_CACHE_HOME", root.join("cache"))
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CACHE_HOME")
-            .env_remove("XDG_STATE_HOME")
             .output()
             .unwrap();
         let said = format!(
@@ -593,12 +602,17 @@ fn in_a_home_of_its_own(family: &str) {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(output.status.success(), "{case}:\n{said}");
-        assert!(
-            said.contains(&format!("proof finished: {case}")),
-            "{case} did not run:\n{said}"
-        );
+        if !output.status.success() || !said.contains(&format!("proof finished: {case}")) {
+            // On one line: a list of failures keeps only the first lines.
+            let said: Vec<&str> = said
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            wrong.push(format!("{case}: {}", said.join(" | ")));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join(" || "));
 }
 
 #[test]
