@@ -205,7 +205,7 @@ pub(super) fn what_to_know() -> &'static [&'static str] {
         "A star pressed during a search can look set although the red sentence says it was not saved. The sentence is right: press the star again after the search.",
         "While Search for Games runs, Save Centre can stay on Looking for your saves…; open it again when the search has finished.",
         "Cancel during Search for Games stops the reading at once, but what was already read in the folder in hand is still settled first.",
-        "At the end of a search of a very large library, and after Cancel, saving can take a minute or two; the card says Saving what was found. and shows no numbers. What the search had already found is kept.",
+        "At the end of a search of a very large library, and after Cancel, saving can take a few minutes; the card says Saving what was found. and shows no numbers. What the search had already found is kept.",
         "A game folder that cannot be reached can be switched off with Disable on the Sources page, but it cannot be removed or pointed to its new place from the main window yet.",
         "A folder named for the MSX turbo R (for example “msx-turbo”) is not recognised by itself, because EmuWiz has no MSX turbo R system yet.",
         "Detect Systems asks about such a folder, with MSX filled in as a suggestion, and nothing is saved until you press the button.",
