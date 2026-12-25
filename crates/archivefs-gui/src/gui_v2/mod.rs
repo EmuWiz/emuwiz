@@ -202,6 +202,7 @@ mod computer_play;
 mod disc_play_settings;
 #[cfg(test)]
 mod folder_check_scope_tests;
+mod forget_drive;
 mod game_enhancements_card;
 #[cfg(test)]
 mod installed_game_guard_tests;
@@ -3815,6 +3816,7 @@ impl App {
                                     mut inventory,
                                     silent,
                                     silent_emulators,
+                                    disconnected,
                                     cheat_failures,
                                     adoption_offers,
                                     adopted,
@@ -3860,6 +3862,8 @@ impl App {
                                                 card_looks.insert(record.path.clone(), *look);
                                             }
                                         }
+                                        // Its disconnected drives may be forgotten.
+                                        self.saves_states.forget.disconnected = disconnected;
                                         // A fresh check replaces the kept one whole.
                                         self.saves_states.fresh_list_shown();
                                         // Kept for the next opening: only a check

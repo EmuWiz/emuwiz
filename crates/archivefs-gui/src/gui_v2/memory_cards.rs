@@ -478,9 +478,7 @@ impl State {
             return;
         };
         self.start(ctx, "Backing up and verifying…", move || {
-            let result =
-                backup::backup_card(&card, &folders.backups).map_err(|error| error.to_string());
-            Outcome::Backup(result, backup::list_backups(&folders.backups))
+            backup_job(&card, &folders)
         });
     }
 
@@ -490,14 +488,7 @@ impl State {
         };
         let extension = extension.to_string();
         self.start(ctx, "Exporting the save…", move || {
-            let result = std::fs::create_dir_all(&folders.exports)
-                .map_err(|error| error.to_string())
-                .and_then(|()| {
-                    let destination = unused_name(&folders.exports, &save_name, &extension);
-                    manager::export_save(&card, &save_name, &destination)
-                        .map_err(|error| error.to_string())
-                });
-            Outcome::Export(result)
+            export_job(&card, &folders, &save_name, &extension)
         });
     }
 
@@ -509,23 +500,7 @@ impl State {
         let ps1 = matches!(&self.report, Some(Ok(report)) if report.format.platform()
             == Some(manager::CardPlatform::PlayStation));
         self.start(ctx, "Building and checking the new card…", move || {
-            let result = std::fs::create_dir_all(&folders.copies)
-                .map_err(|error| error.to_string())
-                .and_then(|()| {
-                    let stem = format!("{}-with-{}", file_stem(&card), file_stem(&save_file));
-                    // A PS1 result is always a plain 128 KB image.
-                    let extension = if ps1 {
-                        "mcd".to_string()
-                    } else {
-                        card.extension()
-                            .map(|extension| extension.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "ps2".into())
-                    };
-                    let new_card = unused_name(&folders.copies, &stem, &extension);
-                    manager::import_save_into_copy(&card, &save_file, &new_card)
-                        .map_err(|error| error.to_string())
-                });
-            Outcome::Import(result)
+            import_job(&card, &folders, &save_file, ps1)
         });
     }
 
@@ -551,6 +526,53 @@ impl State {
             )
         });
     }
+}
+
+/// A5 (review of #1378): an open card's drive, and every other place a step
+/// reads or writes, is looked at afresh with a time limit first: one that
+/// stopped answering since the card was opened refuses at once, plainly,
+/// with nothing changed, instead of holding the step up.
+fn places_answer(places: &[&Path]) -> Result<(), String> {
+    places
+        .iter()
+        .try_for_each(|place| archivefs_core::bounded_paths::refuse_unless_answering(place))
+}
+
+fn backup_job(card: &Path, folders: &Folders) -> Outcome {
+    let result = places_answer(&[card, &folders.backups]).and_then(|()| {
+        backup::backup_card(card, &folders.backups).map_err(|error| error.to_string())
+    });
+    Outcome::Backup(result, backup::list_backups(&folders.backups))
+}
+
+fn export_job(card: &Path, folders: &Folders, save_name: &str, extension: &str) -> Outcome {
+    let result = places_answer(&[card, &folders.exports])
+        .and_then(|()| std::fs::create_dir_all(&folders.exports).map_err(|error| error.to_string()))
+        .and_then(|()| {
+            let destination = unused_name(&folders.exports, save_name, extension);
+            manager::export_save(card, save_name, &destination).map_err(|error| error.to_string())
+        });
+    Outcome::Export(result)
+}
+
+fn import_job(card: &Path, folders: &Folders, save_file: &Path, ps1: bool) -> Outcome {
+    let result = places_answer(&[card, save_file, &folders.copies])
+        .and_then(|()| std::fs::create_dir_all(&folders.copies).map_err(|error| error.to_string()))
+        .and_then(|()| {
+            let stem = format!("{}-with-{}", file_stem(card), file_stem(save_file));
+            // A PS1 result is always a plain 128 KB image.
+            let extension = if ps1 {
+                "mcd".to_string()
+            } else {
+                card.extension()
+                    .map(|extension| extension.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "ps2".into())
+            };
+            let new_card = unused_name(&folders.copies, &stem, &extension);
+            manager::import_save_into_copy(card, save_file, &new_card)
+                .map_err(|error| error.to_string())
+        });
+    Outcome::Import(result)
 }
 
 fn file_stem(path: &Path) -> String {

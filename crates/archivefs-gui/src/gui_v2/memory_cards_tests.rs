@@ -474,3 +474,48 @@ fn cards_of_a_given_up_emulator_search_are_kept_and_marked() {
     assert!(not_checked.contains(&PathBuf::from("/cards/ds/a.mcd")));
     assert!(not_checked.contains(&PathBuf::from("/gc/Card A.raw")));
 }
+
+/// A5 (review of #1378): a card that was opened, whose drive then stops
+/// answering: Back up, Export and Import refuse at once, plainly, and
+/// nothing is written anywhere (no backup, export or new card).
+#[test]
+fn an_open_card_on_a_silent_drive_refuses_every_step_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let drive = dir.path().join("drive");
+    fs::create_dir(&drive).unwrap();
+    let card = drive.join("card.mcd");
+    fs::write(&card, vec![0u8; 128 * 1024]).unwrap();
+    let save_file = dir.path().join("save.mcs");
+    fs::write(&save_file, b"save").unwrap();
+    let folders = Folders {
+        backups: dir.path().join("backups"),
+        exports: dir.path().join("exports"),
+        copies: dir.path().join("copies"),
+    };
+    archivefs_core::bounded_paths::pretend_not_answering_for_tests(&drive);
+    let started = Instant::now();
+    let refused = |result: &Result<_, String>| match result {
+        Err(why) => assert!(
+            why.contains("is not answering, so nothing was changed"),
+            "{why}"
+        ),
+        Ok(_) => panic!("not refused"),
+    };
+    match backup_job(&card, &folders) {
+        Outcome::Backup(result, _) => refused(&result.map(|_| ())),
+        _ => panic!("not a backup outcome"),
+    }
+    match export_job(&card, &folders, "SAVE", "mcs") {
+        Outcome::Export(result) => refused(&result.map(|_| ())),
+        _ => panic!("not an export outcome"),
+    }
+    match import_job(&card, &folders, &save_file, true) {
+        Outcome::Import(result) => refused(&result.map(|_| ())),
+        _ => panic!("not an import outcome"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "held up");
+    for folder in [&folders.backups, &folders.exports, &folders.copies] {
+        assert!(!folder.exists(), "{} was written", folder.display());
+    }
+    assert_eq!(fs::read_dir(&drive).unwrap().count(), 1);
+}

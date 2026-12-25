@@ -516,6 +516,15 @@ impl PathGate {
         (mount != Path::new("/") && !self.points.contains(&mount)).then_some(mount)
     }
 
+    /// The drive a disconnected folder `path` belongs to: the remembered
+    /// mount that has gone, or else the mount it is on now (a share whose
+    /// connection ended). Never the system's own root.
+    pub fn drive_of(&self, path: &Path) -> Option<PathBuf> {
+        self.gone_mount(path)
+            .or_else(|| self.mount_of(path))
+            .filter(|drive| drive != Path::new("/"))
+    }
+
     /// See [`judged`].
     pub fn judged(&self, path: &Path, found: Storage) -> Storage {
         if !matches!(found, Storage::Missing | Storage::Present) || self.gone_mount(path).is_none()
