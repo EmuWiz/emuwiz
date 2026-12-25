@@ -344,7 +344,7 @@ impl DatSourcesPageState {
                 record.catalogues.push(SetOne {
                     id: id.clone(),
                     system: system.clone(),
-                    declined_before: entry.automatic_system_declined,
+                    declined_before: entry.automatic_system_declined || replaces,
                 });
                 entry.set_platform_by_person(Some(system.clone()));
             } else if let Some(entry) = self.saved.get(id) {
