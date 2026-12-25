@@ -1130,7 +1130,7 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
             .all(|pair| pair[0].program == pair[1].program);
         return match fits.as_slice() {
             [] if id.contains("app.xemu.xemu") => cannot(
-                "the Flatpak xemu you chose for this game or for Xbox can't be started (it may have been removed)"
+                "the Flatpak xemu you chose for this game or for Xbox can't be found or started"
                     .into(),
             ),
             [] => cannot("the xemu you chose for this game can't be started".into()),

@@ -145,11 +145,11 @@ mod tests {
         );
         let e = from_answer(Answer::Gone {
             emulator: "pcsx2".into(),
-            what: "the PCSX2 you chose has been removed.".into(),
+            what: "the PCSX2 you chose can't be found".into(),
         })
         .unwrap_err();
         assert!(
-            e.contains("removed.") && e.contains("Emulator Setup"),
+            e.contains("can't be found.") && e.contains("Emulator Setup"),
             "{e}"
         );
         let e = from_answer(Answer::NotYetShared {

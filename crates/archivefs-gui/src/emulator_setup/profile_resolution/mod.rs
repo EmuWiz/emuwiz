@@ -196,7 +196,8 @@ pub(crate) struct DuckStationLaunchSelection {
 }
 
 /// What every page says when the DuckStation the player chose can't be found.
-pub(crate) const CHOSEN_GONE: &str = "The DuckStation you chose can't be found; choose it again or choose another in Emulator Setup.";
+pub(crate) const CHOSEN_GONE: &str =
+    archivefs_core::launch::play_installation::duckstation::CHOSEN_GONE;
 
 pub(crate) fn launch_authority(view: &DuckStationResolutionView) -> DuckStationLaunchAuthority {
     if view.choice_unreadable {

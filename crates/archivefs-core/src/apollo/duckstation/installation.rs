@@ -164,7 +164,17 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             e,
-            "The DuckStation you chose can't be found. Choose which DuckStation to use in Emulator Setup."
+            crate::launch::play_installation::duckstation::CHOSEN_GONE
+        );
+        // The one wording every page and Play share.
+        let e = from_answer(Answer::Gone {
+            emulator: "duckstation".into(),
+            what: crate::launch::play_installation::duckstation::CHOSEN_GONE_WHAT.into(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            e,
+            crate::launch::play_installation::duckstation::CHOSEN_GONE
         );
     }
 }
