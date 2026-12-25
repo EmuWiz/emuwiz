@@ -965,8 +965,8 @@ pub(super) const OTHER_CHANGE_RUNNING: &str =
     "Another rename or Undo is running. Wait for it to finish, then rename this game.";
 
 /// What "Close anyway" means, before it is pressed.
-pub(super) const CLOSE_ANYWAY_HOVER: &str = "The rename is cut short. Its History record is kept, \
-     and History can undo it. No file is lost.";
+pub(super) const CLOSE_ANYWAY_HOVER: &str = "The rename is cut short. No file is lost: the next \
+     start tells you it was interrupted, and Undo puts the game back with its saves.";
 
 /// Said on another game's card while a rename is still finishing.
 pub(super) const RENAME_STILL_FINISHING: &str =
@@ -981,8 +981,9 @@ pub(super) fn renaming_line(waited: std::time::Duration) -> String {
     }
     format!(
         "Renaming… still waiting for the game's drive to answer ({} s). Nothing is lost: \
-         the rename finishes when the drive answers. If you close EmuWiz first, History \
-         keeps the rename's record and can undo it.",
+         the rename finishes when the drive answers. If you close EmuWiz first, the next \
+         start tells you the rename was interrupted, and Undo puts the game back with its \
+         saves.",
         waited.as_secs()
     )
 }

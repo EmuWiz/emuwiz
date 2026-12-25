@@ -602,3 +602,65 @@ fn a_long_rename_says_it_is_waiting_for_the_drive() {
     );
     assert!(long.contains("Nothing is lost"), "{long}");
 }
+
+/// ORACLE (2026-12-25): "Close anyway" while one game is renamed with its
+/// save. The process ends with the journal still Applying (here: written
+/// back as a run cut short leaves it). The next start's check finds it and
+/// says so, and Undo then puts the game and its save back together, by
+/// content.
+#[test]
+fn a_rename_cut_short_by_close_anyway_is_found_next_start_and_undo_keeps_game_and_save_together() {
+    use archivefs_core::dat::rename_apply::model::TransactionState;
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, _) = library(temp.path());
+    let save = game.with_extension("srm");
+    std::fs::write(&save, b"save made before the rename").unwrap();
+    let mut card = state(temp.path(), database);
+    card.saves = Some(
+        archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations {
+            directories: vec![game.parent().unwrap().to_path_buf()],
+            ..Default::default()
+        },
+    );
+    card.typed = "New Game (USA)".into();
+    card.preview_now(&game);
+    assert!(
+        matches!(&card.preview, Some(Ok(preview)) if !preview.saves.is_empty()),
+        "the save goes with the game: {:?}",
+        card.preview.as_ref().map(|r| r.as_ref().err())
+    );
+    assert!(card.confirm());
+    let journal = temp.path().join("journal");
+    let (read, _) = archivefs_core::dat::rename_apply::journal::list_journals(&journal);
+    assert_eq!(read.len(), 1);
+    let mut cut_short = read[0].clone();
+    // The window closed before the run recorded its end.
+    cut_short.state = TransactionState::Applying;
+    archivefs_core::dat::rename_apply::journal::write_journal(&journal, &cut_short).unwrap();
+
+    // The next start: History's journals are read and the rename is named.
+    let (read, _) = archivefs_core::dat::rename_apply::journal::list_journals(&journal);
+    let found = super::super::organise::interrupted_renames(&journal, &read);
+    assert_eq!(found.len(), 1, "found at the next start");
+    assert_eq!(found[0].transaction_id, cut_short.transaction_id);
+
+    // Undo puts both back, each with its own content.
+    let said = archivefs_core::dat::rom_organisation::game_rename::undo_rename_by_id(
+        &journal,
+        &cut_short.transaction_id,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    assert!(said.is_ok(), "{said:?}");
+    assert_eq!(std::fs::read(&game).unwrap(), b"NES\x1a synthetic");
+    assert_eq!(
+        std::fs::read(&save).unwrap(),
+        b"save made before the rename"
+    );
+    assert!(!game.with_file_name("New Game (USA).nes").exists());
+    assert!(!game.with_file_name("New Game (USA).srm").exists());
+    let (read, _) = archivefs_core::dat::rename_apply::journal::list_journals(&journal);
+    assert!(
+        super::super::organise::interrupted_renames(&journal, &read).is_empty(),
+        "not named again once undone"
+    );
+}
