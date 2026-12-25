@@ -344,6 +344,10 @@ pub(super) fn decode_platform(
                 .and_then(|bundled| decode_bundled_platform_artwork(bundled.png).ok())
         })
         .or_else(|| {
+            super::platform_motifs::motif_png(asset_id)
+                .and_then(|png| decode_bundled_platform_artwork(png).ok())
+        })
+        .or_else(|| {
             (fallback_id != asset_id)
                 .then(|| custom(fallback_id))
                 .flatten()
@@ -509,6 +513,9 @@ mod tests {
     fn platform_without_any_artwork_falls_back_to_the_glyph() {
         assert!(decode_platform(None, "unknown", "unknown").is_none());
         assert!(decode_platform(None, "no-such-platform", "console").is_none());
+        // A system with no hardware picture gets its own stand-in motif.
+        let motif = decode_platform(None, "oric", "computer").expect("Oric stand-in");
+        assert_eq!(motif.size, [256, 256]);
     }
 
     #[test]

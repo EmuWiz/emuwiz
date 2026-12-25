@@ -177,6 +177,7 @@ mod patch_package_preview;
 mod plain_words;
 mod platform_aliases_page;
 mod platform_families;
+mod platform_motifs;
 mod platforms_wizzy;
 mod played_page;
 mod plays_best;
