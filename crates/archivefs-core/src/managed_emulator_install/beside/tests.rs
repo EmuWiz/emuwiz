@@ -639,7 +639,7 @@ fn choosing_a_copy_keeps_the_earlier_choice_and_undo_goes_back_to_it() {
 }
 
 #[test]
-fn when_the_earlier_choice_is_gone_the_choice_is_cleared_and_the_usual_rule_is_said() {
+fn when_the_earlier_choice_is_away_undo_keeps_it_and_says_so() {
     use crate::emulator_install_choice::{Choice, get, set_in_memory_for_test};
     let (_d, root) = data_root();
     let (old_exe, _) = existing_copy(&root);
@@ -654,9 +654,16 @@ fn when_the_earlier_choice_is_gone_the_choice_is_cleared_and_the_usual_rule_is_s
     choose_beside(&root, "mgba", &id).unwrap();
     let journal = registered_beside(&root).pop().unwrap();
     fs::remove_file(&old_exe).unwrap();
-    assert!(undo_preview(&journal, &root).contains("the version you used before is gone"));
+    assert!(
+        undo_preview(&journal, &root).contains("which can't be found now. Your choice is kept")
+    );
     undo_beside(&root, "mgba", &id, &|_| None, &|| false).unwrap();
-    assert_eq!(get("mgba"), None, "cleared, never an automatic pick");
+    assert_eq!(
+        crate::emulator_install_choice::old_layer_choice("mgba"),
+        Some(Choice::Path { path: old_exe }),
+        "kept as it was: a choice is never cleared because its program is away"
+    );
+    assert_ne!(get("mgba"), None);
 }
 
 #[test]
@@ -966,13 +973,14 @@ fn a_shared_copy_without_a_recorded_backup_is_refused_by_the_one_start() {
     // Play's start: refused with the sentence; the person's own version is
     // another program and is not asked.
     assert_eq!(
-        separate_start_environment_in(&root, &own.executable_path).unwrap_err(),
+        separate_start_environment_with(&root, &own.executable_path, true).unwrap_err(),
         SHARED_NO_BACKUP_SENTENCE
     );
-    assert!(separate_start_environment_in(&root, Path::new("/usr/bin/other")).is_ok());
+    assert!(separate_start_environment_with(&root, Path::new("/usr/bin/other"), true).is_ok());
     // "Open this version once" has the same entry.
+    // (While that kind is not ready it says so instead.)
     let refused = open_beside_once(&root, "ppsspp", &own.install_id.0).err();
-    assert_eq!(refused.as_deref(), Some(SHARED_NO_BACKUP_SENTENCE));
+    assert_eq!(refused.as_deref(), Some(SHARED_NOT_READY_START_SENTENCE));
     // Once the backup is recorded the start no longer refuses.
     let installs = install_base(&managed_install_root(&root, "ppsspp").unwrap());
     let path = journal_path(&installs, &own.install_id.0);
@@ -980,7 +988,7 @@ fn a_shared_copy_without_a_recorded_backup_is_refused_by_the_one_start() {
     journal.shared_backup_id = Some("b1".into());
     save(&installs, &journal).unwrap();
     assert!(
-        separate_start_environment_in(&root, &own.executable_path)
+        separate_start_environment_with(&root, &own.executable_path, true)
             .unwrap()
             .is_empty()
     );
@@ -1064,7 +1072,7 @@ fn the_backup_of_a_shared_copy_is_made_once_recorded_and_changes_nothing_of_the_
     assert_eq!(fs::read(saves.join("DATA.BIN")).unwrap(), b"progress");
     // Now the copy may start.
     assert!(
-        separate_start_environment_in(&root, &own.executable_path)
+        separate_start_environment_with(&root, &own.executable_path, true)
             .unwrap()
             .is_empty()
     );
@@ -1081,23 +1089,23 @@ fn a_damaged_record_or_an_unsafe_folder_means_no_start_never_the_ordinary_folder
     let record = journal_path(&installs, &own.install_id.0);
     // Healthy: the copy's own folder is used.
     assert!(
-        !separate_start_environment_in(&root, &own.executable_path)
+        !separate_start_environment_with(&root, &own.executable_path, true)
             .unwrap()
             .is_empty()
     );
     // Damaged record: no start (not "an ordinary program").
     let good = fs::read(&record).unwrap();
     fs::write(&record, b"{ not json").unwrap();
-    let why = separate_start_environment_in(&root, &own.executable_path).unwrap_err();
+    let why = separate_start_environment_with(&root, &own.executable_path, true).unwrap_err();
     assert!(why.contains("cannot be started"), "{why}");
     fs::write(&record, &good).unwrap();
     // Unsafe folder (others may write there): no start.
     fs::set_permissions(&installs, fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(separate_start_environment_in(&root, &own.executable_path).is_err());
+    assert!(separate_start_environment_with(&root, &own.executable_path, true).is_err());
     fs::set_permissions(&installs, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(separate_start_environment_in(&root, &own.executable_path).is_ok());
+    assert!(separate_start_environment_with(&root, &own.executable_path, true).is_ok());
     // A program that is not under a copy's folder is not asked.
-    assert!(separate_start_environment_in(&root, Path::new("/usr/bin/other")).is_ok());
+    assert!(separate_start_environment_with(&root, Path::new("/usr/bin/other"), true).is_ok());
 }
 
 #[test]
@@ -1343,4 +1351,51 @@ fn a_separate_copy_that_was_last_started_is_never_in_plays_list_without_a_choice
     let picked = prefer_chosen("ppsspp", items, |p| p.as_path());
     assert!(!picked.contains(&own.executable_path));
     assert!(picked.iter().all(|p| !p.starts_with(&root)));
+}
+
+#[test]
+fn the_way_back_to_the_original_uses_the_ordinary_folders_for_cemu_and_ppsspp() {
+    for id in ["cemu", "ppsspp"] {
+        let (_d, root) = data_root();
+        let bytes = program();
+        let manifest = install_beside_unchecked(
+            &root,
+            &plan_for(id, &bytes),
+            &Feed(bytes.clone()),
+            &EmulatorDownloadOptions::default(),
+            None,
+            BesideProfile::Separate,
+        )
+        .unwrap();
+        let original = Path::new("/usr/bin/the-original");
+        // The second version chosen: its own folders.
+        let own = separate_profile_roots_in(&root, id, &manifest.executable_path)
+            .unwrap_or_else(|| panic!("{id}: no own folders for the second version"));
+        assert!(own.0.starts_with(&root), "{id}");
+        // The original chosen again: the ordinary folders (none of ours).
+        assert_eq!(separate_profile_roots_in(&root, id, original), None, "{id}");
+    }
+}
+
+#[test]
+fn a_record_without_a_profile_is_not_started_while_shared_is_not_ready() {
+    let (_d, root) = data_root();
+    let own = separate_copy(&root, &program());
+    let record = journal_path(&installs(&root), &own.install_id.0);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("profile");
+    fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(load(&record).unwrap().profile, BesideProfile::Shared);
+    assert_eq!(
+        separate_start_environment_in(&root, &own.executable_path).unwrap_err(),
+        SHARED_NOT_READY_START_SENTENCE
+    );
+}
+
+#[test]
+fn without_a_data_folder_a_program_in_a_copys_folder_is_never_started_on_the_ordinary_one() {
+    assert!(looks_like_a_copy_beside(Path::new(
+        "/h/.local/share/emuwiz/emulators/cemu/installs/id1/Cemu.AppImage"
+    )));
+    assert!(!looks_like_a_copy_beside(Path::new("/usr/bin/cemu")));
 }
