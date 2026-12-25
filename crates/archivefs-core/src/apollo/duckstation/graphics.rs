@@ -101,6 +101,17 @@ pub fn disc_serial(path: &Path) -> Result<String, String> {
         .ok_or_else(|| "This disc has no normal PlayStation serial (DuckStation names its settings by a checksum instead), so styles are not offered for it.".to_string())
 }
 
+/// DuckStation must have been started once: its own settings file exists.
+/// EmuWiz never makes an emulator's first folder, which could make it skip its
+/// first-time set-up or take another folder (portable or user).
+pub fn require_started(settings_file: &Path) -> Result<(), String> {
+    if fs::metadata(settings_file).is_ok_and(|m| m.is_file()) {
+        Ok(())
+    } else {
+        Err("Start DuckStation once, then choose a style. EmuWiz does not create DuckStation's first folders itself.".into())
+    }
+}
+
 /// A game's settings file is named by its serial (`SLUS-00123`). Anything
 /// that is not a plain serial is refused, so a name can never leave the folder.
 pub fn game_ini_path(game_settings_dir: &Path, serial: &str) -> Result<PathBuf, String> {
@@ -464,6 +475,18 @@ mod tests {
 
     fn closed() -> RunState {
         RunState::Stopped
+    }
+
+    #[test]
+    fn an_emulator_that_was_never_started_gets_no_style_and_no_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("DuckStation").join("settings.ini");
+        let why = require_started(&settings).unwrap_err();
+        assert!(why.starts_with("Start DuckStation once, then choose a style."));
+        assert!(!dir.path().join("DuckStation").exists());
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, "[Main]\n").unwrap();
+        assert!(require_started(&settings).is_ok());
     }
 
     #[test]
