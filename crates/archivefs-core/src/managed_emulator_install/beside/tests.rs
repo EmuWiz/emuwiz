@@ -1429,6 +1429,7 @@ fn a_choice_that_could_not_be_written_is_never_reported_as_saved() {
 fn a_press_made_while_an_undo_is_finished_wins_over_it() {
     use crate::emulator_install_choice::{
         Choice, old_layer_choice, replace_layers_if_unchanged, separate_choice, set,
+        set_separate_checked,
     };
     let _guard = crate::emulator_install_choice::test_guard();
     let chose = |name: &str| Some(Choice::Path { path: name.into() });
@@ -1442,6 +1443,17 @@ fn a_press_made_while_an_undo_is_finished_wins_over_it() {
         (chose("/before"), None)
     ));
     assert_eq!(old_layer_choice("mgba"), chose("/my/press"));
+    assert_eq!(separate_choice("mgba"), None, "not half of the earlier one");
+    // The same when only the SEPARATE choice was pressed: neither goes back.
+    let seen = (old_layer_choice("mgba"), separate_choice("mgba"));
+    set_separate_checked("mgba", chose("/my/second")).unwrap();
+    assert!(!replace_layers_if_unchanged(
+        "mgba",
+        &seen,
+        (chose("/before"), chose("/own"))
+    ));
+    assert_eq!(old_layer_choice("mgba"), chose("/my/press"));
+    assert_eq!(separate_choice("mgba"), chose("/my/second"));
     // Nothing pressed: both layers change in one step.
     let seen = (old_layer_choice("mgba"), separate_choice("mgba"));
     assert!(replace_layers_if_unchanged(
