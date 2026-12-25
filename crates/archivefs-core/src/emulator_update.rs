@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod download_limits_tests;
 mod process_probe;
 mod safety;
 
@@ -281,6 +283,20 @@ pub(crate) fn next_redirect_hop(current: &str, location: &str) -> Result<String,
     Ok(next.to_string())
 }
 
+type AgentConfig = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+
+/// How long a download may take: `answer` without a single byte ends it, its
+/// length does not (up to the ceiling).
+fn download_limits(builder: AgentConfig, answer: Duration) -> AgentConfig {
+    builder
+        .timeout_global(Some(DOWNLOAD_CEILING))
+        .timeout_connect(Some(answer))
+        // The answer limit would also run while the body is read (ureq 3):
+        // only silence may end a download, never its length.
+        .timeout_recv_response(None)
+        .timeout_recv_body(Some(answer))
+}
+
 impl UpdateDownloader for HttpsUpdateDownloader {
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError> {
         if !url.starts_with("https://") {
@@ -291,16 +307,10 @@ impl UpdateDownloader for HttpsUpdateDownloader {
         // Redirects are followed by hand, one validated hop at a time: an
         // official asset URL redirects to GitHub's download hosts.
         let agent = crate::http_agent::config(|builder| {
-            builder
+            download_limits(builder, DOWNLOAD_ANSWER)
                 .https_only(true)
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(DOWNLOAD_CEILING))
-                .timeout_connect(Some(DOWNLOAD_ANSWER))
-                // The answer limit would also run while the body is read
-                // (ureq 3): only silence may end a download, never its length.
-                .timeout_recv_response(None)
-                .timeout_recv_body(Some(DOWNLOAD_ANSWER))
         })
         .new_agent();
         let mut current = url.to_string();
