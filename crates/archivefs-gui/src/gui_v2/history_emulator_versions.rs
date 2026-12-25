@@ -13,8 +13,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 pub(super) const HEADING: &str = "Emulator versions";
 const LOOKING: &str = "Looking up the other versions you installed…";
 pub(super) const NONE_YET: &str = "No other emulator version has been installed yet.";
-pub(super) const UNDO_STAYS: &str =
-    "Other versions installed beside yours are undone on the Emulators page.";
+pub(super) const UNDO_STAYS: &str = "Other versions installed beside yours are undone on the Emulators page. Emulator updates and their Undo are on the Emulators page.";
 const OPEN_EMULATORS: &str = "Open Emulators";
 const SHOWN: usize = 50;
 
@@ -153,7 +152,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) -> Option<super::rou
         state.start_load(ui.ctx());
     }
     if let Some(error) = &state.error {
-        ui.label(format!("The list could not be read: {error}"));
+        ui.label(format!(
+            "The record of other emulator versions cannot be read ({error})."
+        ));
     }
     if state.rows.is_empty() && state.error.is_none() {
         ui.label(if state.loading.is_some() {

@@ -185,7 +185,7 @@ impl EmulatorDownloadPageState {
                     profile,
                 )
                 .map_err(|e| {
-                    format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it when you next open Emulators.")
+                    format!("The installation did not finish ({e}). Your own copy was not touched. If a copy had already been put in place, EmuWiz finishes it or removes it the next time you start EmuWiz and open Emulators.")
                 })?;
                 Ok((
                     manifest.installed_version.clone(),
@@ -220,7 +220,9 @@ impl EmulatorDownloadPageState {
             if let Ok(root) = managed_root() {
                 let told = if done.ok {
                     done.sentence.clone()
-                } else if pressed_cancel.is_cancelled() {
+                } else if pressed_cancel.is_cancelled()
+                    && done.sentence.to_lowercase().contains("cancel")
+                {
                     "The installation was cancelled. Nothing of yours was changed.".to_string()
                 } else {
                     done.sentence.clone()
@@ -229,7 +231,8 @@ impl EmulatorDownloadPageState {
                     spec.id,
                     done.version.clone(),
                     done.ok,
-                    pressed_cancel.is_cancelled(),
+                    pressed_cancel.is_cancelled()
+                        && done.sentence.to_lowercase().contains("cancel"),
                     told,
                 );
                 if let Err(error) = record_beside_event(&root, &event) {
@@ -287,7 +290,7 @@ impl EmulatorDownloadPageState {
                 // itself puts the earlier choice back.
                 let change = undo_choice_change(&journal, &root);
                 undo_beside(&root, &id, &install_id, &chosen, &running)
-                    .map_err(|e| format!("Nothing was removed ({e})."))?;
+                    .map_err(|e| format!("The Undo did not finish ({e}). EmuWiz checks it again when you next start it."))?;
                 // A separate copy's own folder stays (it may hold new saves):
                 // the sentence names it, and says a later copy starts empty.
                 let kept = (journal.profile == BesideProfile::Separate)
