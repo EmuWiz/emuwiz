@@ -2357,14 +2357,6 @@ impl NativeWorkflows {
         }
     }
 
-    /// Whether the selected game is filed under `system` (case-insensitive).
-    fn filed_as(&self, system: &str) -> bool {
-        self.selected
-            .as_deref()
-            .and_then(|zip| self.filed_system(zip))
-            .is_some_and(|filed| filed.eq_ignore_ascii_case(system))
-    }
-
     /// Play pressed on a disc game kept in a ZIP (PlayStation, PlayStation 2,
     /// Xbox, Xbox 360): the same storage check, BIOS check and "already running"
     /// answer as an ordinary Play, then the unpacked disc takes the place of the
