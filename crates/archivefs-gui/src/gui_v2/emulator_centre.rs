@@ -299,6 +299,23 @@ impl App {
             let context = ui.ctx().clone();
             self.refresh_environment(&context);
         }
+        if self.environment.is_some() {
+            let known: Vec<String> = all.iter().map(|t| t.id.clone()).collect();
+            let flatpaks: Vec<String> = self
+                .environment
+                .iter()
+                .flat_map(|environment| environment.lifecycle.iter())
+                .flat_map(|projection| projection.installations.iter())
+                .filter_map(|installation| match &installation.exact_binding {
+                    archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } => {
+                        Some(app_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            ui.add_space(page_kit::GAP);
+            super::custom_emulators::show(ui, &known, &flatpaks);
+        }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
         collapsible_section(
