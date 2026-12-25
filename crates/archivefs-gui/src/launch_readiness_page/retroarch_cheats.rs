@@ -55,7 +55,7 @@ pub(super) const APPROVED_LABEL: &str = "  User-approved (not checksum-verified)
 
 /// One cheat in the chooser.
 #[derive(Clone, Debug)]
-pub(super) struct Row {
+pub(crate) struct Row {
     pub(super) candidate: CheatCandidate,
     pub(super) ticked: bool,
     /// Index into `candidate.variants`, when the user has chosen one.
@@ -92,7 +92,7 @@ impl Row {
 
 /// The user's cheat file and choices, for one specific launch request.
 #[derive(Clone, Debug)]
-pub(super) struct Choice {
+pub(crate) struct Choice {
     pub(super) content: PathBuf,
     /// The verified game identity the review was given for.
     pub(super) game_key: String,

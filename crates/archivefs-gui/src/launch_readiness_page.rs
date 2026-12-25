@@ -83,6 +83,7 @@ pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
 pub(crate) mod flycast;
+pub(crate) mod installed_cheats;
 pub(crate) mod library_cheats;
 mod melonds_cheats;
 mod mgba;
@@ -3468,6 +3469,9 @@ pub(crate) fn cheat_tracking_warning(
     })
 }
 
+/// A check a cheat launch repeats in its worker just before RetroArch starts.
+type StartCheck = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 /// What the worker said about turned-on cheats it left out.
 enum CheatsLeftOut {
     Waiting(mpsc::Receiver<String>),
@@ -4123,6 +4127,51 @@ impl RetroArchLaunchState {
             self.start(request, None);
             return;
         };
+        self.start_chosen(request, choice, None);
+    }
+
+    /// Plain Play of a game whose cheat file EmuWiz wrote and left unchanged:
+    /// the cheats switched on in it start on, through the same checked cheat
+    /// launch. `note` is what the Play card says. Every refusal comes back as
+    /// the launch's own reason, and "Play without cheats" stays one click away.
+    pub(crate) fn start_installed_cheats(
+        &mut self,
+        request: RetroArchLaunchRequest,
+        choice: retroarch_cheats::Choice,
+        note: String,
+    ) {
+        if self.is_active() {
+            return;
+        }
+        let key = RetroArchLaunchKey::from_request(&request);
+        // Checked again in the worker, just before RetroArch starts: the game
+        // and its cheat file must still be what the answer on the page was.
+        let game = request.selected_content_path.clone();
+        let file = choice.file.clone();
+        let check: StartCheck = Box::new(move || {
+            let data_dir = archivefs_core::app_dirs::data_dir()
+                .map_err(|e| format!("RetroArch was not started: {e}"))?;
+            match archivefs_core::patch_manager::written_cht_for_game(&game, &data_dir) {
+                archivefs_core::patch_manager::WrittenCht::Ours(now) if now == file => Ok(()),
+                _ => Err("RetroArch was not started: the game or its cheat file changed a moment ago, so no cheat was applied. Press Play again, or choose Play without cheats.".into()),
+            }
+        });
+        self.start_chosen(request, choice, Some(check));
+        self.cheats_left_out = Some((key, CheatsLeftOut::Known(note)));
+    }
+
+    /// Says on the card why a plain Play did not use a cheat that is switched on.
+    pub(crate) fn note_not_used(&mut self, request: &RetroArchLaunchRequest, note: String) {
+        let key = RetroArchLaunchKey::from_request(request);
+        self.cheats_left_out = Some((key, CheatsLeftOut::Known(note)));
+    }
+
+    fn start_chosen(
+        &mut self,
+        request: RetroArchLaunchRequest,
+        choice: retroarch_cheats::Choice,
+        check: Option<StartCheck>,
+    ) {
         let key = RetroArchLaunchKey::from_request(&request);
         self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
@@ -4135,6 +4184,7 @@ impl RetroArchLaunchState {
             let environment =
                 environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
             let result = crate::storage_gate::before_launch(&request.selected_content_path)
+                .and_then(|()| check.map_or(Ok(()), |check| check()))
                 .and_then(|()| {
                     retroarch_cheats::launch(&request, &choice, probe.as_ref(), &environment)
                 });
@@ -4267,8 +4317,10 @@ impl RetroArchLaunchState {
         let left_out = self
             .cheats_left_out_for_key(&key)
             .map(|text| CheatTrackingNote {
+                // "Started with 2 cheats on: …" is good news; only a cheat that
+                // was left out is a warning.
+                attention: !text.starts_with(installed_cheats::STARTED_WITH),
                 text,
-                attention: true,
             });
         left_out
             .into_iter()
