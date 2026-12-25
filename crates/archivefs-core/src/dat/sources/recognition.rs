@@ -418,7 +418,9 @@ pub fn apply_automatic_matches(
         .entries()
         .iter()
         // Cheapest first: an assigned catalogue's file is not looked at.
-        .filter(|entry| entry.platform.is_none() && !entry.automatic_system_declined)
+        .filter(|entry| {
+            (entry.platform.is_none() || refilable(entry)) && !entry.automatic_system_declined
+        })
         .filter_map(|entry| safe_match(entry, &recognition_state(entry)))
         .collect();
     if matches.is_empty() || !wanted() {
@@ -474,8 +476,19 @@ pub fn apply_automatic_match_for(
     }
 }
 
+/// The system was applied by EmuWiz from a recognised header, not chosen by a
+/// person and not left by an unknown older build.
+fn refilable(entry: &DatSourceEntry) -> bool {
+    entry.platform.is_some() && assigned_by_recognition(entry)
+}
+
 fn safe_match(entry: &DatSourceEntry, state: &RecognitionState) -> Option<SafeMatch> {
-    if group(entry, state) != RecognitionGroup::SafeMatch {
+    // A system EmuWiz itself applied from an earlier reading of the header, and
+    // the header now says another one for certain (an older version filed the
+    // Apple IIGS lists under Apple II): safe to file again, with Undo. A system
+    // a person chose is never touched.
+    let refiled = group(entry, state) == RecognitionGroup::Conflict && refilable(entry);
+    if group(entry, state) != RecognitionGroup::SafeMatch && !refiled {
         return None;
     }
     let RecognitionState::Recognised(CatalogueRecognition::Games { platform }) = *state else {
@@ -578,7 +591,9 @@ pub fn apply_safe_matches(
         if saved.path != checked_entry.path || saved.kind != checked_entry.kind {
             return Err(stale("now points at a different file"));
         }
-        if saved.platform.is_some() || checked_entry.platform.is_some() {
+        if (saved.platform.is_some() && !refilable(saved))
+            || (checked_entry.platform.is_some() && !refilable(checked_entry))
+        {
             return Err(stale("now has a system set"));
         }
         if !saved.enabled || !checked_entry.enabled {

@@ -1758,3 +1758,47 @@ fn a_list_without_comparable_checksums_is_not_in_use() {
         );
     }
 }
+
+mod refiling {
+    use super::*;
+
+    #[test]
+    fn a_system_set_from_an_older_reading_is_filed_again_when_the_header_names_another() {
+        // Filed under Game Boy by EmuWiz; the header now says Game Boy Color
+        // for certain (an older version filed Apple IIGS lists under Apple II).
+        let setup = applied_then_replaced("Nintendo - Game Boy Color");
+        let registry = setup.registry();
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::Conflict);
+        let preview = safe_matches(&registry);
+        assert_eq!(preview.len(), 1, "{preview:?}");
+        assert_eq!(preview[0].platform, "Game Boy Color");
+        apply_safe_matches(&setup.config, &setup.revision(), &registry, &preview).unwrap();
+        let registry = setup.registry();
+        assert_eq!(platforms(&registry)[0].1.as_deref(), Some("Game Boy Color"));
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::AlreadySet);
+        // Undo is offered for it, like any other apply.
+        assert!(last_undoable_apply(&registry).is_some());
+    }
+
+    #[test]
+    fn a_system_a_person_chose_is_never_filed_again() {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            let entry = registry.get_mut("gb").unwrap();
+            entry.platform = Some("Game Boy".into());
+            entry.platform_chosen_by_person = true;
+        });
+        let registry = setup.registry();
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::Conflict);
+        assert!(safe_matches(&registry).is_empty());
+    }
+
+    #[test]
+    fn a_system_saved_without_a_record_of_who_set_it_is_not_filed_again() {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            registry.get_mut("gb").unwrap().platform = Some("Game Boy".into());
+        });
+        assert!(safe_matches(&setup.registry()).is_empty());
+    }
+}
