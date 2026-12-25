@@ -185,7 +185,12 @@ fn probe_live_lock(journal_dir: &Path, transaction_id: &str) -> LiveLock {
 /// The look itself, on the open of the lock file made for it.
 fn probe_open_lock(file: &std::fs::File) -> LiveLock {
     match file.try_lock() {
-        Ok(()) => LiveLock::Free,
+        Ok(()) => {
+            // Released explicitly before the close, for the reason given in
+            // `LiveTransactionGuard`'s drop.
+            let _ = file.unlock();
+            LiveLock::Free
+        }
         Err(std::fs::TryLockError::WouldBlock) => LiveLock::Held,
         Err(std::fs::TryLockError::Error(error)) => LiveLock::Unknown(error.to_string()),
     }
@@ -308,13 +313,18 @@ impl Drop for LiveTransactionGuard {
         let mut state = live_state();
         release(&mut state.live, &self.key);
         if !state.live.contains_key(&self.key) {
-            // Closing the last open of it releases the lock; the file stays,
+            // The lock is released explicitly, not left to the close: a
+            // program another thread is starting at this instant holds a
+            // copy of the open file until its exec, and closing ours alone
+            // would leave the lock taken until then (the next review or run
+            // would be told this one is still running). The file stays,
             // unless this run made it and never wrote its journal (refused
             // by its checks): then it is removed while still held.
             if let Some(held) = state.locks.remove(&self.key) {
                 if held.made_for.is_some_and(|journal| !journal.exists()) {
                     let _ = std::fs::remove_file(&held.lock_path);
                 }
+                let _ = held.file.unlock();
                 drop(held.file);
             }
         }
@@ -359,7 +369,7 @@ impl Drop for UndoSerialGuard {
 /// transaction (or settles it) while this one reads and writes its journal.
 pub(super) struct ReconcileGuard {
     key: LiveKey,
-    _lock: Option<std::fs::File>,
+    lock: Option<std::fs::File>,
 }
 
 /// Atomically refuses a live transaction or claims it for reconciliation;
@@ -387,13 +397,18 @@ pub(super) fn begin_reconcile(journal_dir: &Path, transaction_id: &str) -> Optio
         Err(_) => return None,
     };
     *state.reconciling.entry(key.clone()).or_insert(0) += 1;
-    Some(ReconcileGuard { key, _lock: lock })
+    Some(ReconcileGuard { key, lock })
 }
 
 impl Drop for ReconcileGuard {
     fn drop(&mut self) {
         release(&mut live_state().reconciling, &self.key);
         LIVE_CHANGED.notify_all();
+        // Released explicitly before the file closes, for the reason given
+        // in `LiveTransactionGuard`'s drop.
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
     }
 }
 
@@ -1785,7 +1800,7 @@ mod tests {
         let id = "reviewed-then-started";
         let review = begin_reconcile(journals.path(), id).expect("nothing runs it");
         let copy = review
-            ._lock
+            .lock
             .as_ref()
             .expect("the review holds the lock")
             .try_clone()
