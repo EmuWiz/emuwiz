@@ -348,7 +348,7 @@ pub(super) fn record_check(data_root: &Path, executable: &Path) -> Result<(), St
             None => format!("{name} (the copy {id})"),
         };
         format!(
-            "{which}, installed by EmuWiz beside yours, cannot be started: its record cannot be read, is not finished, or its folder is not safe. Nothing was started and nothing was changed. You can remove this version and install it again, or choose another version; your ordinary settings are never used instead."
+            "{which}, installed by EmuWiz beside yours, cannot be started: its record cannot be read, is not finished, or its folder is not safe. Nothing was started and nothing was changed. Choose another version to play; your ordinary settings are never used instead."
         )
     };
     let Ok(rest) = executable.strip_prefix(data_root.join("emulators")) else {

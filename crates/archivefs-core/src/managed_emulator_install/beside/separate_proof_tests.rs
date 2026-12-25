@@ -133,6 +133,7 @@ impl Player {
             spec.asset_prefix.unwrap()
         );
         let plan = EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: emulator.into(),
             display_name: spec.display_name.into(),
             distribution: spec.distribution,

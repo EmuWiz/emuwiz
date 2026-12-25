@@ -143,6 +143,40 @@ pub struct UpdateArtifact {
     pub sha256: Option<String>,
     pub source: UpdateMetadataSource,
     pub provenance: String,
+    /// The download's size in bytes as the release states it: shown in the
+    /// review, never kept in a record.
+    #[serde(skip)]
+    pub size: Option<u64>,
+}
+
+/// Why a download ended, in plain words for the connection faults a person
+/// meets; anything else keeps its own text.
+fn plain_download_words(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if has(&["timeout", "timed out"]) {
+        "the server stopped answering, so EmuWiz gave up waiting".into()
+    } else if has(&[
+        "disconnected",
+        "connection reset",
+        "unexpected eof",
+        "unexpected end",
+        "broken pipe",
+        "connection closed",
+    ]) {
+        "the connection was cut before the download was complete".into()
+    } else if has(&[
+        "host not found",
+        "failed to lookup",
+        "dns",
+        "network is unreachable",
+        "connection refused",
+        "no route to host",
+    ]) {
+        "EmuWiz could not reach the server; check your internet connection".into()
+    } else {
+        error.to_string()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -346,7 +380,9 @@ impl UpdateDownloader for HttpsUpdateDownloader {
                     concat!("archivefs/", env!("CARGO_PKG_VERSION")),
                 )
                 .call()
-                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+                .map_err(|error| {
+                    UpdateExecutionError::Download(plain_download_words(&error.to_string()))
+                })?;
             let status = reply.status().as_u16();
             if (300..400).contains(&status) {
                 let location = reply
@@ -393,9 +429,9 @@ impl UpdateDownloader for HttpsUpdateDownloader {
                     "cancelled; nothing was replaced".into(),
                 ));
             }
-            let read = limited
-                .read(&mut chunk)
-                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+            let read = limited.read(&mut chunk).map_err(|error| {
+                UpdateExecutionError::Download(plain_download_words(&error.to_string()))
+            })?;
             if read == 0 {
                 break;
             }
@@ -3493,6 +3529,7 @@ mod tests {
 
     fn artifact(bytes: &[u8]) -> UpdateArtifact {
         UpdateArtifact {
+            size: None,
             version: "2.0".into(),
             channel: BuildChannel::Stable,
             url: "https://example.invalid/dolphin".into(),

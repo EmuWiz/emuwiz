@@ -280,6 +280,9 @@ pub struct ReleaseAsset {
     pub download_url: String,
     #[serde(default)]
     pub digest: Option<String>,
+    /// The size in bytes the release states for this file, if it does.
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,6 +701,8 @@ pub struct EmulatorDownloadPlan {
     /// The raw upstream digest string as published, retained for the
     /// receipt/provenance.
     pub upstream_digest: Option<String>,
+    /// The download's size in bytes as the release states it (shown only).
+    pub asset_size: Option<u64>,
     /// Where the validated AppImage will be installed:
     /// `<root>/emulators/<id>/<installed_binary>`. Not created here.
     pub destination_path: PathBuf,
@@ -787,6 +792,7 @@ pub fn resolve_download_plan(
         asset_url: asset.download_url,
         expected_sha256,
         upstream_digest: asset.digest,
+        asset_size: asset.size,
         destination_path,
         selection_policy: options.release_policy,
         replaces_existing_managed,
@@ -1657,6 +1663,7 @@ mod tests {
 
     fn asset(digest: Option<String>) -> ReleaseAsset {
         ReleaseAsset {
+            size: None,
             name: "pcsx2-x86_64.AppImage".into(),
             download_url:
                 "https://github.com/PCSX2/pcsx2/releases/download/v1.2.3/pcsx2-x86_64.AppImage"
@@ -1822,6 +1829,7 @@ mod tests {
             let assets: Vec<ReleaseAsset> = names
                 .iter()
                 .map(|name| ReleaseAsset {
+                    size: None,
                     name: (*name).into(),
                     download_url: format!("https://github.com/{repo}/releases/download/x/{name}"),
                     digest: None,
@@ -1837,12 +1845,14 @@ mod tests {
     fn asset_selection_rejects_wrong_architecture_and_unexpected_names() {
         let assets = vec![
             ReleaseAsset {
+                size: None,
                 name: "pcsx2-arm64.AppImage".into(),
                 download_url:
                     "https://github.com/PCSX2/pcsx2/releases/download/x/pcsx2-arm64.AppImage".into(),
                 digest: None,
             },
             ReleaseAsset {
+                size: None,
                 name: "pcsx2-debug-x86_64.AppImage".into(),
                 download_url:
                     "https://github.com/PCSX2/pcsx2/releases/download/x/pcsx2-debug-x86_64.AppImage"
@@ -1875,6 +1885,7 @@ mod tests {
     #[test]
     fn missing_linux_asset_is_refused_instead_of_using_an_archive_or_other_architecture() {
         let assets = vec![ReleaseAsset {
+            size: None,
             name: "pcsx2-arm64.tar.xz".into(),
             download_url: "https://github.com/PCSX2/pcsx2/releases/download/v1/pcsx2-arm64.tar.xz"
                 .into(),
@@ -1929,6 +1940,7 @@ mod tests {
     #[test]
     fn valid_asset_is_selected_only_from_allowlisted_https_hosts() {
         let assets = vec![ReleaseAsset {
+            size: None,
             name: "pcsx2-x86_64.AppImage".into(),
             download_url:
                 "https://github.com/PCSX2/pcsx2/releases/download/x/pcsx2-x86_64.AppImage".into(),
@@ -2517,6 +2529,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let old_bytes = image();
         let plan = EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: "pcsx2".into(),
             display_name: "PCSX2".into(),
             distribution: EmulatorDistribution::GithubAppImage,
@@ -2598,6 +2611,7 @@ mod tests {
             ..Default::default()
         };
         let plan = EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: "pcsx2".into(),
             display_name: "PCSX2".into(),
             distribution: EmulatorDistribution::GithubAppImage,

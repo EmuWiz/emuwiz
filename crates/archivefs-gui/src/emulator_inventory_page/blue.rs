@@ -216,6 +216,8 @@ pub(super) struct BlueUpdateState {
     /// An update the route reports as done: "Updated" is said only after the
     /// next fresh read of that installation shows the new version.
     pub(super) updated_claim: Option<UpdatedClaim>,
+    /// An update or Undo changed a program and the emulator cards do not know.
+    pub(super) installations_changed: bool,
     /// Saved update records have been read once for this page.
     pub(super) records_loaded: bool,
     /// The review's file facts, read once per review (never per frame):
@@ -783,11 +785,7 @@ impl EmulatorInventoryPageState {
                             },
                         );
                     });
-                    ui.label(format!(
-                        "You have {}; newest is {}",
-                        result.installed_version.as_deref().unwrap_or("a version EmuWiz cannot read"),
-                        result.available_version.as_deref().unwrap_or("not known yet")
-                    ));
+                    ui.label(versions_sentence(result));
                     // Where the file is and why a check was uncertain are
                     // for troubleshooting, not for the first glance.
                     egui::CollapsingHeader::new("Advanced Details")
@@ -955,6 +953,7 @@ impl EmulatorInventoryPageState {
         for (label, value) in [
             ("Installed version", plan.installed_version.clone()),
             ("New version", plan.new_version.clone()),
+            ("Download", download_size_words(plan.artifact.size)),
             ("Installed at", plan.target_path.display().to_string()),
             (
                 "How it is installed",
@@ -1340,6 +1339,34 @@ fn check_summary(results: &[UpdateResult]) -> String {
 
 /// A "newer release" claim with no known installed version is not a confirmed
 /// update: the file only differs from the newest official release.
+/// Which version is installed and which is newest. The newest official file may
+/// call itself something else (Cemu 2.6 says 2.0): then both numbers together
+/// would look like an update that is missing.
+fn versions_sentence(result: &UpdateResult) -> String {
+    let plain = |v: &str| v.trim().trim_start_matches('v').to_owned();
+    match (&result.installed_version, &result.available_version) {
+        (Some(own), Some(newest))
+            if result.status == UpdateStatus::UpToDate && plain(own) != plain(newest) =>
+        {
+            format!(
+                "This is the newest official release, {newest}. The program only calls itself {own}."
+            )
+        }
+        (own, newest) => format!(
+            "You have {}; newest is {}",
+            own.as_deref().unwrap_or("a version EmuWiz cannot read"),
+            newest.as_deref().unwrap_or("not known yet")
+        ),
+    }
+}
+
+fn download_size_words(size: Option<u64>) -> String {
+    size.filter(|bytes| *bytes > 0).map_or_else(
+        || "size not stated by the publisher".into(),
+        |bytes| format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+    )
+}
+
 fn r_unknown(result: &UpdateResult) -> bool {
     result.status == UpdateStatus::UpdateAvailable && result.installed_version.is_none()
 }

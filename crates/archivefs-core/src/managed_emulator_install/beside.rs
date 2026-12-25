@@ -707,7 +707,7 @@ fn undo_preview_choice(journal: &BesideJournal, data_root: &Path) -> String {
             "This version is the one Play uses. After the undo Play goes back to the Flatpak {app_id}."
         ),
         ChoiceAfterUndo::NothingBefore => "This version is the one Play uses. After the undo Play works again as it did before you chose this version.".into(),
-        ChoiceAfterUndo::Gone => "This version is the one Play uses, and the version you used before is gone. After the undo Play follows its usual rule: it uses the only copy left, or asks when there are several.".into(),
+        ChoiceAfterUndo::Gone(_) => "This version is the one Play uses. After the undo Play goes back to your own copy, which can't be found now. Your choice is kept for when it is back.".into(),
         ChoiceAfterUndo::Unknown => "This version is the one Play uses. After the undo Play follows its usual rule: it uses the only copy left, or asks when there are several.".into(),
     }
 }
@@ -715,7 +715,8 @@ fn undo_preview_choice(journal: &BesideJournal, data_root: &Path) -> String {
 enum ChoiceAfterUndo {
     Back(crate::emulator_install_choice::Choice),
     NothingBefore,
-    Gone,
+    /// The earlier choice is a program that cannot be found now (kept as it is).
+    Gone(PathBuf),
     Unknown,
 }
 
@@ -734,7 +735,7 @@ fn undo_choice_outcome(journal: &BesideJournal) -> ChoiceAfterUndo {
         Some(Choice::Path { path }) if path.is_file() => {
             ChoiceAfterUndo::Back(Choice::Path { path })
         }
-        Some(Choice::Path { .. }) => ChoiceAfterUndo::Gone,
+        Some(Choice::Path { path }) => ChoiceAfterUndo::Gone(path),
         Some(flatpak @ Choice::Flatpak { .. }) => ChoiceAfterUndo::Back(flatpak),
     }
 }
@@ -768,7 +769,6 @@ fn restore_choice(installs: &Path, journal: &BesideJournal) {
         Some(Choice::Path { path }) if !path.is_file() => None,
         other => other.clone(),
     };
-    let outcome = undo_choice_outcome(journal);
     if in_separate {
         // Only the second file changes: the earlier separate choice goes back,
         // or the entry goes. The old file is left as it is, except that an
@@ -780,17 +780,18 @@ fn restore_choice(installs: &Path, journal: &BesideJournal) {
                 .as_ref()
                 .and_then(|c| usable(&Some(c.clone()))),
         );
-        if matches!(outcome, ChoiceAfterUndo::Gone) && journal.earlier_separate.is_none() {
-            set_old_only(emulator, None);
-        }
     }
     if in_old {
         // An ordinary copy: the old file goes back to what it said (a copy
         // chosen over it later, a separate one, stays chosen).
+        // What it said, even when that program is away now: a choice is never
+        // cleared because its program was not found ("the chosen copy cannot
+        // be found" handling takes over, and the choice is kept for when it
+        // is back).
         set_old_only(
             emulator,
             if journal.choice_recorded {
-                usable(&journal.earlier_choice)
+                journal.earlier_choice.clone()
             } else {
                 None
             },
@@ -857,7 +858,13 @@ pub fn separate_start_environment(
     executable: &Path,
 ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
     let Ok(root) = crate::app_dirs::data_dir() else {
-        return Ok(Vec::new());
+        // No data folder to look in: a program that lies in a copy's own
+        // folder is never started on the ordinary one.
+        return if looks_like_a_copy_beside(executable) {
+            Err("EmuWiz could not find its own folder, so it cannot tell how to start this version. Nothing was started.".into())
+        } else {
+            Ok(Vec::new())
+        };
     };
     separate_start_environment_in(&root, executable)
 }
@@ -867,9 +874,45 @@ pub fn separate_start_environment_in(
     data_root: &Path,
     executable: &Path,
 ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
+    separate_start_environment_with(data_root, executable, SHARED_READY)
+}
+
+/// Said when a copy that shares the ordinary settings is asked to start while
+/// that kind is not ready.
+pub const SHARED_NOT_READY_START_SENTENCE: &str = "This version would share your settings and saves, which EmuWiz cannot back up safely yet, so it was not started. Nothing was changed.";
+
+/// Whether a program path lies in a copy's own folder
+/// (`.../emulators/<id>/installs/<install-id>/...`).
+fn looks_like_a_copy_beside(executable: &Path) -> bool {
+    let parts: Vec<_> = executable
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts
+        .windows(3)
+        .any(|w| w[0] == "emulators" && w[2] == "installs")
+}
+
+/// [`separate_start_environment_in`] with the readiness of the SHARED kind
+/// given (tests prove the shared start as it will be once it is ready).
+pub(crate) fn separate_start_environment_with(
+    data_root: &Path,
+    executable: &Path,
+    shared_ready: bool,
+) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
     use crate::emulator_install_choice::same_program;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     record_check(data_root, executable)?;
+    // A record without a profile reads as SHARED; while that kind is not
+    // ready nothing of it starts (it would use the ordinary folder).
+    if !shared_ready
+        && registered_beside(data_root).iter().any(|j| {
+            j.profile == BesideProfile::Shared
+                && same_program(executable, &beside_program(data_root, j))
+        })
+    {
+        return Err(SHARED_NOT_READY_START_SENTENCE.into());
+    }
     // A shared copy starts only when the backup of the ordinary settings and
     // saves it needs is recorded (the same check for Play and "open once").
     if registered_beside(data_root).iter().any(|j| {
@@ -984,10 +1027,23 @@ fn separate_copy_chosen_among(
 pub fn separate_profile_roots(emulator_id: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let root = crate::app_dirs::data_dir().ok()?;
     let chosen = crate::emulator_install_choice::chosen_program(emulator_id)?;
+    separate_profile_roots_in(&root, emulator_id, &chosen)
+}
+
+/// [`separate_profile_roots`] for a given data folder and chosen program: the
+/// copy's own folders only while the chosen program IS that copy; the
+/// ordinary program (the way back) gives `None`, so Play uses the ordinary
+/// folders.
+pub fn separate_profile_roots_in(
+    root: &Path,
+    emulator_id: &str,
+    chosen: &Path,
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let root = root.to_path_buf();
     let journal = registered_beside(&root).into_iter().find(|j| {
         j.profile == BesideProfile::Separate
             && j.emulator_id.eq_ignore_ascii_case(emulator_id)
-            && crate::emulator_install_choice::same_program(&chosen, &beside_program(&root, j))
+            && crate::emulator_install_choice::same_program(chosen, &beside_program(&root, j))
     })?;
     let dir = profile_dir(&root, &journal.emulator_id, &journal.install_id);
     Some((dir.clone(), dir.join(".config"), dir.join(".local/share")))

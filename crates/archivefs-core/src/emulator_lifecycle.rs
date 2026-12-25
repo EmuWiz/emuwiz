@@ -586,6 +586,40 @@ fn native_retroarch_record(
     }
 }
 
+/// The version of an AppImage without running it: what EmuWiz's own update
+/// record says of exactly this file, else the version in its name.
+pub(crate) fn appimage_version_evidence(path: &Path) -> VersionEvidence {
+    // An update in place keeps the file's NAME: what EmuWiz itself put
+    // there is the better witness, as on the updates list.
+    let recorded = crate::emulator_update::recorded_version(
+        &crate::emulator_update_centre::real_executable(path),
+    );
+    let named = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(crate::emulator_inventory::version_from_file_name);
+    match named {
+        _ if recorded.is_some() => VersionEvidence {
+            version: recorded,
+            raw_output: None,
+            source: VersionSource::PackageMetadata,
+            confidence: VersionConfidence::PackageMetadata,
+        },
+        Some(version) => VersionEvidence {
+            version: Some(version),
+            raw_output: None,
+            source: VersionSource::FileName,
+            confidence: VersionConfidence::FileName,
+        },
+        None => VersionEvidence {
+            version: None,
+            raw_output: None,
+            source: VersionSource::Unknown,
+            confidence: VersionConfidence::Unknown,
+        },
+    }
+}
+
 /// An AppImage found in a known location. Its version is not probed (that
 /// would run it), so it is reported with an unknown version rather than a
 /// guessed one.
@@ -610,27 +644,7 @@ fn appimage_record(
         exact_binding: binding,
         installation_type,
         ownership_category: OwnershipCategory::PortableUserManaged,
-        version: {
-            let named = app
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(crate::emulator_inventory::version_from_file_name);
-            match named {
-                Some(version) => VersionEvidence {
-                    version: Some(version),
-                    raw_output: None,
-                    source: VersionSource::FileName,
-                    confidence: VersionConfidence::FileName,
-                },
-                None => VersionEvidence {
-                    version: None,
-                    raw_output: None,
-                    source: VersionSource::Unknown,
-                    confidence: VersionConfidence::Unknown,
-                },
-            }
-        },
+        version: appimage_version_evidence(&app.path),
         channel: LifecycleChannel::Unknown,
         local_health: local_health(&app.path, installation_type),
         launch_readiness: context.launch_readiness.get(app.emulator_id).copied(),
