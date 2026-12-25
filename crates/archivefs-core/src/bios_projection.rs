@@ -856,6 +856,16 @@ pub fn apply_plan(
     approved_target_root: &Path,
     confirmation: &str,
 ) -> Result<BiosProjectionTransaction, BiosProjectionApplyError> {
+    // R4: nothing is linked into the ordinary folder while the version
+    // installed beside, with its own settings and saves, is the one Play uses.
+    if crate::managed_emulator_install::beside::separate_copy_chosen_for(
+        Some(&plan.emulator),
+        approved_target_root,
+    ) {
+        return Err(BiosProjectionApplyError::Io(
+            crate::managed_emulator_install::beside::SEPARATE_CHOSEN_SENTENCE.into(),
+        ));
+    }
     if confirmation != apply_confirmation(plan.requirements.len()) {
         return Err(BiosProjectionApplyError::ConfirmationRequired);
     }
@@ -1011,6 +1021,14 @@ fn inspect_link_target(path: &Path, source: &Path) -> BiosTargetState {
 pub fn rollback_plan(
     transaction: &BiosProjectionTransaction,
 ) -> Result<(), BiosProjectionApplyError> {
+    if crate::managed_emulator_install::beside::separate_copy_chosen_for(
+        Some(&transaction.emulator),
+        Path::new(""),
+    ) {
+        return Err(BiosProjectionApplyError::Io(
+            crate::managed_emulator_install::beside::SEPARATE_CHOSEN_SENTENCE.into(),
+        ));
+    }
     for item in transaction.applied.iter().rev() {
         let metadata = fs::symlink_metadata(&item.target)
             .map_err(|error| BiosProjectionApplyError::Io(error.to_string()))?;
