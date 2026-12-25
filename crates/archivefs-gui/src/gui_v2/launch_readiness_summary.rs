@@ -950,6 +950,40 @@ fn name_what_x68000_misses(findings: &mut [diagnosis::Finding], plan: &LaunchPla
     }
 }
 
+/// Start of the line that says what a system usually needs besides an emulator.
+pub(crate) const ALSO_NEEDED: &str = "Usually also needed";
+
+/// With no emulator yet, what the system's emulator usually needs besides
+/// itself (a BIOS file from the player's own console), from the table BIOS
+/// Setup already uses. Said only when every emulator EmuWiz could suggest for
+/// the system names the same one file kind; never a download source.
+fn name_what_else_the_system_needs(findings: &mut [diagnosis::Finding], plan: &LaunchPlan) {
+    let Some(platform) = plan.platform_id.as_deref() else {
+        return;
+    };
+    let Some(kind) = archivefs_core::bios_projection::usual_bios_file_kind_for_platform(platform)
+    else {
+        return;
+    };
+    // Only what the last BIOS Setup check remembered is read here.
+    use archivefs_core::bios_last_check::{LastCheck, last_check};
+    let words = match last_check(&kind) {
+        // Already there: nothing to tell.
+        LastCheck::Found => return,
+        LastCheck::NotFound => format!(
+            "{ALSO_NEEDED}, and not in your BIOS folder at the last check: {kind} from your own console, added in BIOS Setup"
+        ),
+        LastCheck::NeverChecked => format!(
+            "{ALSO_NEEDED}: {kind} from your own console, added in BIOS Setup once an emulator is set up"
+        ),
+    };
+    for finding in findings {
+        if finding.cause == diagnosis::Cause::EmulatorMissing && finding.missing.is_none() {
+            finding.missing = Some(words.clone());
+        }
+    }
+}
+
 /// Play is ready but the game's own saves would be lost: said on the card,
 /// and on the small one, which shows only the first warning.
 fn attach_lost_saves_notice(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
@@ -1064,6 +1098,7 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
     };
     if let LaunchReadinessInput::Plan { plan, .. } = input {
         name_what_x68000_misses(&mut findings, plan);
+        name_what_else_the_system_needs(&mut findings, plan);
     }
     // The named disc refusal already explains the missing/unsafe companion.
     // Do not replace its recheck with a misleading missing-drive finding;
@@ -1112,7 +1147,7 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
         IdentityUnknownReason::SystemNotChosen => base(
             ReadinessPresentationState::NeedsSystem,
             "Choose a system for this game",
-            "EmuWiz has no trusted system for this file, so it cannot pick an emulator. Choose system lets you set it after reviewing its confirmation. Optional catalogue (DAT) verification is separate and is not what is stopping Play.",
+            "EmuWiz does not know which system this game is for, so it cannot pick an emulator. Choose its system here, or open Detect Systems to settle a whole folder at once. Checking against a catalogue is optional and is not what is stopping Play.",
             IdentitySummary::NeedsReview,
             SourceSummary::RecheckNeeded,
             FirmwareSummary::Unknown,
@@ -2571,7 +2606,11 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
         }
         (ReadinessPresentationState::NeedsEmulator, Some(ReadinessAction::SetUpEmulator))
             if summary.findings.iter().all(|finding| {
-                finding.title == diagnosis::NO_EMULATOR && finding.missing.is_none()
+                finding.title == diagnosis::NO_EMULATOR
+                    && finding
+                        .missing
+                        .as_deref()
+                        .is_none_or(|m| m.starts_with(ALSO_NEEDED))
             }) =>
         {
             Some(
@@ -3609,6 +3648,54 @@ pub(crate) mod tests {
         );
         assert_eq!(summary.status, ReadinessPresentationState::NeedsFirmware);
         assert_eq!(summary.primary_action, Some(ReadinessAction::CheckFirmware));
+    }
+
+    #[test]
+    fn with_no_emulator_the_card_says_what_the_system_usually_needs_besides_one() {
+        use archivefs_core::bios_last_check::record;
+        // Never checked: the hint says "usually".
+        record(&[], 0);
+        let said = |platform: &str| {
+            let mut input = plan(vec![]);
+            if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
+                plan.platform_id = Some(platform.into());
+            }
+            let summary = project(&input, ReadinessFreshness::Current);
+            assert_eq!(summary.status, ReadinessPresentationState::NeedsEmulator);
+            (summary.findings[0].missing.clone(), short_words(&summary))
+        };
+        let (ps2, short) = said("PS2");
+        let ps2 = ps2.expect("PS2 needs a BIOS besides PCSX2");
+        assert!(ps2.starts_with(ALSO_NEEDED), "{ps2}");
+        assert!(ps2.contains("PS2 BIOS from your own console"), "{ps2}");
+        assert!(ps2.contains("BIOS Setup"), "{ps2}");
+        assert!(!ps2.contains("http"), "never a download source: {ps2}");
+        // The short line about Set up emulator is still said.
+        assert!(short.is_some_and(|line| line.starts_with("Set up emulator")));
+        assert!(said("PSX").0.unwrap().contains("PS1 BIOS"));
+        // A system whose emulators differ or need more says nothing extra.
+        assert_eq!(said("Amiga").0, None, "emulators differ");
+        assert_eq!(said("NES").0, None);
+
+        // After a BIOS check: found = nothing said; not found = said so.
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("SCPH-10000.BIN"), b"x").unwrap();
+        let inventory =
+            archivefs_core::bios_projection::inspect_master_root(folder.path()).unwrap();
+        let plans = archivefs_core::bios_projection::plan_projections(&inventory).plans;
+        record(&plans, 1);
+        assert_eq!(
+            said("PS2").0,
+            None,
+            "the PS2 BIOS was found at the last check"
+        );
+        let ps1 = said("PSX").0.expect("no PS1 BIOS was found");
+        assert!(
+            ps1.contains("not in your BIOS folder at the last check"),
+            "{ps1}"
+        );
+        assert!(ps1.contains("PS1 BIOS"), "{ps1}");
+        record(&[], 2);
     }
 
     #[test]

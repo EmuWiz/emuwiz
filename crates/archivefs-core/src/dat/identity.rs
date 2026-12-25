@@ -461,7 +461,7 @@ impl PlatformRefusal {
     pub fn reason(self) -> &'static str {
         match self {
             Self::NoSystem => {
-                "the game has no system and this result did not give it one (that needs a single exact SHA-256 or SHA-1 match from a complete check with no conflicting evidence, saved from DAT Management)"
+                "the game has no system and this result did not give it one (that needs a single exact SHA-256 or SHA-1 match from a complete check with no conflicting evidence, saved from DAT Catalogues)"
             }
             Self::NoSystemSeveralSystems => {
                 "the game has no system and the catalogue names several, so it cannot say which"

@@ -30,6 +30,10 @@ pub(super) enum Action {
     BackToGame(i64),
     CheckAgain,
     Dismiss,
+    /// Start EmuWiz's own download of this emulator (managed id).
+    Download(&'static str),
+    /// Open BIOS / Firmware for this game's system.
+    OpenFirmware,
 }
 
 /// How the player gets one option.
@@ -63,6 +67,10 @@ pub(super) enum How {
 pub(super) struct Row {
     pub name: String,
     pub how: How,
+    /// The managed-download id when EmuWiz can download this emulator itself:
+    /// the panel then has a button that starts it (the install still asks the
+    /// person its usual questions).
+    pub download: Option<&'static str>,
 }
 
 /// Emulators the Download emulator section offers today (the bootstrap
@@ -168,7 +176,31 @@ fn row(choice: &Choice, retroarch_installed: bool, elsewhere: Option<&'static st
             None => How::Manual,
         }
     };
-    Row { name, how }
+    let download = match (
+        &how,
+        emulator_download_spec(&choice.emulator.to_ascii_lowercase()),
+    ) {
+        (How::DownloadBelow, Some(spec)) => Some(spec.id),
+        _ => None,
+    };
+    Row {
+        name,
+        how,
+        download,
+    }
+}
+
+/// The BIOS file kind this system's emulators need from the player, unless
+/// the last BIOS check found it. Reads only that remembered check.
+fn bios_still_needed(platform: &str) -> Option<String> {
+    use archivefs_core::bios_last_check::{LastCheck, last_check};
+    // The panel matches the platform without regard to case; the table by id.
+    let id = LAUNCH_COMPATIBILITY
+        .iter()
+        .find(|system| system.platform_id.eq_ignore_ascii_case(platform))?
+        .platform_id;
+    let kind = archivefs_core::bios_projection::usual_bios_file_kind_for_platform(id)?;
+    (last_check(&kind) != LastCheck::Found).then_some(kind)
 }
 
 fn how_text(how: &How) -> String {
@@ -178,7 +210,7 @@ fn how_text(how: &How) -> String {
             "Found on this computer, but EmuWiz can't start it for this game yet. Choose the installation to use on the emulator cards below."
         }
         How::DownloadBelow => {
-            "EmuWiz can download it: use Download emulator further down this page."
+            "EmuWiz can download it for you. Nothing is installed until you approve it."
         }
         How::Official { .. } => "Install it from its official page, then press Check again.",
         How::Manual => "Install it the usual way for your computer, then press Check again.",
@@ -205,6 +237,7 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
     let rows: Vec<Row> = rows
         .iter()
         .map(|row| Row {
+            download: row.download,
             name: row.name.clone(),
             how: if row.how == How::Ready && answer == Some(false) {
                 How::FoundNotStartable
@@ -235,6 +268,22 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
                 game.platform
             ));
         }
+        // Before the download button: a BIOS the person must bring, said only
+        // when the last BIOS check did not find one (same source as the game
+        // cards: `usual_bios_file_kind_for_platform` and `last_check`).
+        if rows.iter().all(|row| row.how != How::Ready)
+            && let Some(kind) = bios_still_needed(&game.platform)
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} games also need a BIOS file from your own console ({kind}). EmuWiz can't supply it.",
+                    game.platform
+                ));
+                if ui.button("BIOS / Firmware").clicked() {
+                    action = Some(Action::OpenFirmware);
+                }
+            });
+        }
         for row in rows {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&row.name);
@@ -244,6 +293,11 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
                         ui.hyperlink_to("Official page", url);
                     }
                     _ => {}
+                }
+                if let Some(id) = row.download
+                    && ui.button(format!("Download {}", row.name)).clicked()
+                {
+                    action = Some(Action::Download(id));
                 }
             });
         }

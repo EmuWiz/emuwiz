@@ -218,7 +218,7 @@ fn real_database_gbc_rename_preview() {
 /// Owner 2026-11-27: "Reverify the copied GBC files before testing Rename and
 /// Undo on those copies." On a fresh copy of the real database (its RomM
 /// metadata and history kept), the copied GBC folder is checked again against
-/// the No-Intro GBC catalogue and saved, as DAT Management does; then the
+/// the No-Intro GBC catalogue and saved, as DAT Catalogues does; then the
 /// real preview, Apply of every Ready row and Undo, on the copies only.
 /// EMUWIZ_RP_DAT: the registry's catalogue file (read only).
 #[test]
@@ -294,7 +294,7 @@ fn real_database_gbc_reverify_rename_and_undo() {
     let before = hash_all(&games);
     let mut report = String::new();
 
-    // 1. Check the copies again and save, as DAT Management does.
+    // 1. Check the copies again and save, as DAT Catalogues does.
     let request = DatAuditRequest {
         source_id: "165".into(),
         source_display_name: "No-Intro: Nintendo - Game Boy Color".into(),

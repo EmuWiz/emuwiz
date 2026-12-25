@@ -246,11 +246,19 @@ impl BiosProjectionPageState {
         self.error = None;
         self.feedback = None;
         let folder = PathBuf::from(self.master_root.trim());
-        self.read(ctx, move || PageAnswer::Inspected {
-            result: bios_projection::inspect_master_root(&folder)
+        self.read(ctx, move || {
+            let result = bios_projection::inspect_master_root(&folder)
                 .map(|inventory| bios_projection::plan_projections(&inventory))
-                .map_err(|error| error.to_string()),
-            folder,
+                .map_err(|error| error.to_string());
+            // The game cards read what this check found (on this worker, not
+            // the window's thread).
+            if let Ok(done) = &result {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs());
+                archivefs_core::bios_last_check::record_and_save(&done.plans, now);
+            }
+            PageAnswer::Inspected { result, folder }
         });
     }
 

@@ -853,6 +853,9 @@ pub(super) struct App {
     folder_names_running: bool,
     /// The look changed something: the library is read again, quietly.
     folder_names_reload: bool,
+    /// What the look at folder names just did, shown once on Home and the
+    /// Library with Show and Undo, until it is used or hidden.
+    folder_names_notice: Option<String>,
     library_folders: library_folders_page::State,
     identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
@@ -1058,6 +1061,7 @@ impl App {
             folder_systems: Default::default(),
             folder_names_running: false,
             folder_names_reload: false,
+            folder_names_notice: None,
             library_folders: Default::default(),
             identify_games: Default::default(),
             multi: Default::default(),
@@ -2364,9 +2368,10 @@ impl App {
     ) {
         match action {
             None => {}
-            Some(onboarding::Action::DismissWelcome) => {
+            Some(onboarding::Action::DismissAndAddFolder) => {
                 self.welcome_dismissed = true;
                 self.preferences_dirty = Some(Instant::now());
+                self.quick_target(quick_actions::QuickTarget::AddFolder);
             }
             Some(onboarding::Action::DismissAndGoHome) => {
                 self.welcome_dismissed = true;
@@ -2374,6 +2379,11 @@ impl App {
                 self.go(Route::Home);
             }
             Some(onboarding::Action::Refresh) => self.refresh_environment(context),
+            // Adding a game folder is the one-step picker, not the technical
+            // Sources page.
+            Some(onboarding::Action::Open(Section::Sources)) => {
+                self.quick_target(quick_actions::QuickTarget::AddFolder)
+            }
             Some(onboarding::Action::Open(section)) => self.go(Route::Section(section)),
             Some(onboarding::Action::OpenTool(page)) => self.go(Route::Tool(page)),
             Some(onboarding::Action::OpenPlatform(platform)) => {
@@ -4222,6 +4232,7 @@ impl App {
                                 Payload::FolderNamesLooked(note) => match note {
                                     Some(summary) => {
                                         self.folder_names_running = false;
+                                        self.folder_names_notice = Some(summary.clone());
                                         self.activity.settle(
                                             id,
                                             summary.clone(),

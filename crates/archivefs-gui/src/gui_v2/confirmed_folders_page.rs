@@ -579,6 +579,46 @@ impl App {
         self.folder_systems.show_first = true;
     }
 
+    /// One line where the person is looking (Home, Library) after EmuWiz set
+    /// systems from folder names: what it did, Show (the page), Undo (the one
+    /// bulk Undo) or Hide. Nothing here changes anything but Undo.
+    pub(super) fn folder_names_notice_row(&mut self, ui: &mut egui::Ui) {
+        let Some(text) = self.folder_names_notice.clone() else {
+            return;
+        };
+        let mut show = false;
+        let mut undo = false;
+        let mut hide = false;
+        page_kit::card_frame(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text);
+                ui.label("Set from the folder names; nothing was renamed or moved.");
+                if ui.button("Show").clicked() {
+                    show = true;
+                }
+                if ui
+                    .add_enabled(self.folder_systems.job.is_none(), egui::Button::new("Undo"))
+                    .on_hover_text("Puts those games back as they were. A folder or game you set yourself stays.")
+                    .clicked()
+                {
+                    undo = true;
+                }
+                if ui.small_button("Hide").clicked() {
+                    hide = true;
+                }
+            });
+        });
+        ui.add_space(page_kit::GAP);
+        if show || undo || hide {
+            self.folder_names_notice = None;
+        }
+        if undo {
+            self.start_folder_action(FolderAction::UndoFolderNames);
+        } else if show {
+            self.go(Route::FolderSystems);
+        }
+    }
+
     fn start_folder_action(&mut self, action: FolderAction) {
         if self.folder_systems.job.is_some() {
             return;

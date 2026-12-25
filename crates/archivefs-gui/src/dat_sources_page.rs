@@ -11408,8 +11408,9 @@ fn show_catalogue_list(
         widgets::empty_state(
             ui,
             &crate::ui::icons::with_icon(crate::ui::icons::VERIFY, "No catalogues yet"),
-            "Add a catalogue to verify your games. Nothing is downloaded and nothing is \
-             changed.",
+            "Catalogues are optional: your games can be played without one. Add a catalogue \
+             only if you want EmuWiz to confirm exactly which release each file is. Nothing is \
+             downloaded and nothing is changed.",
             None,
         );
     } else {

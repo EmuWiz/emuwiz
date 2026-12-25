@@ -283,7 +283,7 @@ fn catalogue_fits(
         // Says where it is fixed too: the preview has no control for it
         // (#753 acceptance, Amiberry B1).
         return Err(
-            "Catalogue platform is unknown, ambiguous or incompatible with the selected system. To fix it, open All Tools > DAT Management, select this catalogue and use \"Change…\" beside Platform to set the system it is for."
+            "Catalogue platform is unknown, ambiguous or incompatible with the selected system. To fix it, open All Tools > DAT Catalogues, select this catalogue and use \"Change…\" beside Platform to set the system it is for."
                 .into(),
         );
     }

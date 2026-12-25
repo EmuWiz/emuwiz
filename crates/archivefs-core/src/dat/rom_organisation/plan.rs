@@ -269,7 +269,7 @@ pub(crate) enum SourceCapture<'a> {
 
 /// Why an evidence-first preview holds back an otherwise ready rename.
 pub const NEEDS_VERIFICATION_REASON: &str = "Needs verification: no current catalogue check \
-     records this exact file. Check it again in DAT Management, then preview again.";
+     records this exact file. Check it again in DAT Catalogues, then preview again.";
 
 /// Standard Bulk Rename preview from saved evidence: [`build_organisation_plan_reporting`]
 /// for `RenameInPlace`, except that no file is read. Each source is recorded

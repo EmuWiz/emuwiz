@@ -92,7 +92,7 @@ The sidebar groups the main areas:
 - **Storage** shows where your space is going. It only looks.
 - **Organisation** plans a separate, tidy library (see below).
 - **Converter**, **Tape Inspector** and **Mods & Cheats** are specialist tools.
-- **Sources**, **DAT Management** and **RomM Library** manage where information
+- **Sources**, **DAT Catalogues** and **RomM Library** manage where information
   comes from. **RomM Library** is a read-only browser for a RomM server you
   already run.
 - **Saves & States**, **Activity**, **History** and **Settings**. **Advanced**
@@ -155,7 +155,7 @@ specialist interface. EmuWiz does not offer a universal save restore.
 
 Arcade verification data can come from a DAT you import or from a MAME you
 choose. Imported data works without an installed MAME, and EmuWiz marks it as
-imported rather than official. Import it from **DAT Management** under **Import
+imported rather than official. Import it from **DAT Catalogues** under **Import
 verification data**.
 
 ## If something is not ready
