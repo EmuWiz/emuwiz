@@ -100,7 +100,8 @@ pub(super) struct EnvironmentSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlayState {
     pub kind: PlayStateKind,
-    /// The plain sentence for a card that is not ready; empty when ready.
+    /// The plain sentence for a card that is not ready; when ready, a note that
+    /// Play picked the copy itself, else empty.
     pub sentence: String,
     /// Which installed copy Play starts, in plain words (ready only).
     pub starts: Option<String>,
@@ -131,7 +132,18 @@ impl PlayState {
         };
         Self {
             kind,
-            sentence: copy.sentence(emulator).unwrap_or_default(),
+            // Not ready: why. Ready: a note when Play picked the copy itself
+            // (the one last played with), empty otherwise.
+            sentence: copy.sentence(emulator).unwrap_or_else(|| {
+                copy.same_copy()
+                    .and_then(|same| {
+                        archivefs_core::emulator_install_choice::auto_pick_reason(
+                            &emulator.to_ascii_lowercase(),
+                            &same.program,
+                        )
+                    })
+                    .unwrap_or_default()
+            }),
             starts: copy
                 .same_copy()
                 .map(|same| same.program.display().to_string()),
