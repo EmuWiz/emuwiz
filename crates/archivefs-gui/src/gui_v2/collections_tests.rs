@@ -1605,6 +1605,37 @@ fn a_change_refused_while_this_emuwiz_scans_says_the_scan_is_why_and_names_no_ot
 }
 
 #[test]
+fn the_sentence_about_a_scan_goes_when_no_scan_runs_any_more() {
+    let library = Arc::new(library());
+    let mut state = State::default();
+    let (shown, details) = super::not_saved_while(LIBRARY_BUSY, true, Some(12_831));
+    state.message = Some(shown.clone());
+    state.details = details;
+
+    // While the scan runs the sentence stays, frame after frame.
+    state.scanning = Some(12_900);
+    state.poll(&library);
+    assert_eq!(state.message.as_deref(), Some(shown.as_str()));
+    assert_eq!(state.details.as_deref(), Some(LIBRARY_BUSY));
+
+    // The scan is over (finished or stopped): nothing on the page still
+    // tells the person to cancel it.
+    state.scanning = None;
+    state.poll(&library);
+    assert_eq!(state.message, None);
+    assert_eq!(state.details, None);
+
+    // The sentence for a library that is busy for another reason names no
+    // scan, so it stays until the person acts.
+    let (general, details) = super::not_saved(LIBRARY_BUSY, true);
+    state.message = Some(general.clone());
+    state.details = details;
+    state.poll(&library);
+    assert_eq!(state.message.as_deref(), Some(general.as_str()));
+    assert_eq!(state.details.as_deref(), Some(LIBRARY_BUSY));
+}
+
+#[test]
 fn another_database_error_on_a_collection_change_keeps_its_own_text() {
     let raw = "database error: failed to add the game: FOREIGN KEY constraint failed";
     assert_eq!(

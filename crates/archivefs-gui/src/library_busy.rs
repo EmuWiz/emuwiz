@@ -69,6 +69,13 @@ pub(crate) fn plain_during_scan(raw: &str, saved: Saved, files_looked_at: u64) -
     })
 }
 
+/// Whether `shown` is the message of [`plain_during_scan`]. It names a scan
+/// of this EmuWiz and offers to cancel it, so it is only true while that scan
+/// runs.
+pub(crate) fn names_a_scan(shown: &str) -> bool {
+    shown.starts_with(SCANNING)
+}
+
 /// 38421 -> "38,421".
 fn grouped(value: u64) -> String {
     let digits = value.to_string();
