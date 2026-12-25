@@ -369,6 +369,10 @@ pub enum InstallationError {
     RomsNotFound {
         executable: PathBuf,
     },
+    /// More than one beebjit is installed and none is chosen.
+    Several {
+        executables: Vec<PathBuf>,
+    },
 }
 
 impl InstallationError {
@@ -376,6 +380,14 @@ impl InstallationError {
         match self {
             Self::NotInstalled => format!(
                 "beebjit, the BBC Micro emulator EmuWiz uses, is not installed. Its official home is {OFFICIAL_SOURCE}, where its author explains how to build it. Put the finished `beebjit` program, with its `roms` folder beside it, in {INSTALL_FOLDER} in your home folder, then re-check. EmuWiz does not supply the BBC's ROMs."
+            ),
+            Self::Several { executables } => format!(
+                "More than one beebjit is installed ({}). Choose the one to use in Emulator Setup (\"Use this installation\"); EmuWiz will not pick one by name.",
+                executables
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Self::RomsNotFound { executable } => format!(
                 "beebjit was found at {}, but the BBC's ROMs were not ({}). They belong in beebjit's own `roms` folder: put that folder beside the program, or in {INSTALL_FOLDER} in your home folder, then re-check. beebjit's official home is {OFFICIAL_SOURCE}. EmuWiz does not supply these ROMs.",
@@ -446,16 +458,38 @@ pub fn discover() -> Result<Installation, InstallationError> {
         rom_roots.insert(1, home.join(".local/share/beebjit"));
     }
     search.extend(rom_roots.iter().cloned());
-    // The copy the player chose in Emulator Setup is the only one offered;
-    // one that has gone (or unreadable choices) offers none, so another copy
-    // never stands in for it.
-    let mut programs: Vec<PathBuf> = search
-        .iter()
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(EXECUTABLE))
-        .filter(|program| is_executable(program))
-        .collect();
-    if let Some(chosen) = crate::emulator_install_choice::get_in_force("beebjit")
+    discover_choosing(search, &rom_roots)
+}
+
+/// [`discover_in`] after the player's choice in Emulator Setup: the chosen
+/// copy is the only one used; one that has gone uses none (another copy never
+/// stands in for it); several copies and none chosen are refused as
+/// [`InstallationError::Several`] (never the first by name); a single copy is
+/// used as before.
+pub fn discover_choosing(
+    search: Vec<PathBuf>,
+    rom_roots: &[PathBuf],
+) -> Result<Installation, InstallationError> {
+    let mut programs: Vec<PathBuf> = Vec::new();
+    for directory in search.iter().filter(|directory| directory.is_absolute()) {
+        let program = directory.join(EXECUTABLE);
+        if !is_executable(&program) {
+            continue;
+        }
+        let same = |other: &PathBuf| match (
+            std::fs::canonicalize(other),
+            std::fs::canonicalize(&program),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => *other == program,
+        };
+        if !programs.iter().any(same) {
+            programs.push(program);
+        }
+    }
+    let chosen = crate::emulator_install_choice::get_in_force("beebjit");
+    if let Some(chosen) = chosen
+        .as_ref()
         .and_then(|choice| choice.path().map(Path::to_path_buf))
         && chosen.file_name().is_some_and(|name| name == EXECUTABLE)
         && is_executable(&chosen)
@@ -465,16 +499,19 @@ pub fn discover() -> Result<Installation, InstallationError> {
     }
     let programs =
         crate::emulator_install_choice::prefer_chosen("beebjit", programs, PathBuf::as_path);
-    if crate::emulator_install_choice::get_in_force("beebjit").is_some() {
-        search = programs
-            .iter()
-            .filter_map(|program| program.parent().map(Path::to_path_buf))
-            .collect();
-        if search.is_empty() {
-            return Err(InstallationError::NotInstalled);
-        }
+    if chosen.is_none() && programs.len() > 1 {
+        return Err(InstallationError::Several {
+            executables: programs,
+        });
     }
-    discover_in(&search, &rom_roots)
+    let search: Vec<PathBuf> = programs
+        .iter()
+        .filter_map(|program| program.parent().map(Path::to_path_buf))
+        .collect();
+    if search.is_empty() {
+        return Err(InstallationError::NotInstalled);
+    }
+    discover_in(&search, rom_roots)
 }
 
 /// beebjit places its code at fixed addresses and, about once in two hundred
