@@ -235,6 +235,7 @@ pub use database::library_titles;
 pub use database::list_new_folder_at;
 pub use database::remove_unfinished_library_backups;
 pub use database::says_library_is_busy;
+pub use database::says_scan_was_not_saved;
 pub use database::unlist_removed_folder_at;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,

@@ -121,6 +121,10 @@ pub(crate) fn load_busy() -> String {
     format!("{LOAD_BUSY} {ADVICE}")
 }
 
+/// In place of [`load_busy`] when it was a search that could not save what it
+/// had found (`archivefs_core::says_scan_was_not_saved`): no reading failed.
+pub(crate) const SEARCH_NOT_SAVED: &str = "The search could not save what it found because the library stayed busy. Nothing was changed. Search again.";
+
 /// The process holding a write lock on the file with this device and
 /// inode, read off the kernel's lock table (`/proc/locks`) given as
 /// `locks`. A reader's shared lock is not a writer at work, and a process
