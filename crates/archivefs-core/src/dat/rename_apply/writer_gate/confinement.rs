@@ -348,9 +348,9 @@ pub(super) struct Inspector<'a> {
     /// Journal folders and game folders of the work in hand.
     pub working: &'a [PathBuf],
     pub mount_of: &'a dyn Fn(&Path) -> Option<u64>,
-    /// This process's own user namespace and every one above it, by kernel
-    /// identity (device, inode), nearest first.
-    pub own_user_chain: &'a dyn Fn() -> Option<Vec<(u64, u64)>>,
+    /// Whether the user namespace behind a `ns/user` handle lies strictly
+    /// below this process's own (see [`peer_is_below_us`]).
+    pub peer_below: &'a dyn Fn(&Path) -> bool,
     /// The kernel identity (device, inode) of the namespace a `ns/user`
     /// handle leads to.
     pub user_identity: &'a dyn Fn(&Path) -> Option<(u64, u64)>,
@@ -395,18 +395,16 @@ impl Inspector<'_> {
         // the same capabilities could remount anything.
         if before.capable {
             // Capabilities hold in their own user namespace and in every
-            // namespace below it. So the peer must be in none of ours or of
-            // those above ours: not our own, and not an ancestor (the checking
-            // EmuWiz may itself run in a container, with the peer a real root
-            // process of the namespace outside).
-            let chain = (self.own_user_chain)()
-                .ok_or("this process's own user namespaces could not be read")?;
-            let theirs = before
-                .user_namespace
-                .ok_or("its user namespace could not be read")?;
-            if chain.contains(&theirs) {
+            // namespace below it. They are harmless to us only if that
+            // namespace is shown to lie strictly below ours; a sibling, an
+            // ancestor (the checking EmuWiz may itself run in a container,
+            // with the peer a real root process outside it), our own, or
+            // anything not shown is conflicting.
+            if before.user_namespace.is_none()
+                || !(self.peer_below)(&self.table.join(pid.to_string()).join("ns/user"))
+            {
                 return Err(
-                    "it holds capabilities in this process's user namespace or one above it",
+                    "its capabilities are not shown to be confined to a user namespace below this process's own",
                 );
             }
             // In our network namespace it could reach this user's abstract
@@ -500,32 +498,46 @@ fn namespace_identity(handle: &Path) -> Option<(u64, u64)> {
     Some((facts.dev(), facts.ino()))
 }
 
-/// This process's user namespace and each one above it (`NS_GET_PARENT`),
-/// nearest first. `None` when any step fails, including a parent outside
-/// what this process may see: then nothing is known about what is above.
-fn own_user_chain() -> Option<Vec<(u64, u64)>> {
+/// Whether the user namespace behind this `ns/user` handle lies strictly
+/// BELOW this process's own: walking up from it (`NS_GET_PARENT`) meets ours
+/// after at least one step. Capabilities held there reach only namespaces
+/// below it, never ours. Positive proof only: an error (EPERM included, which
+/// also means "the parent is outside what we may see"), a walk of more than 32
+/// steps, or never meeting ours is "not shown", and not shown counts as
+/// conflicting. A sibling or an ancestor is never shown below us.
+fn peer_is_below_us(handle: &Path) -> bool {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     // _IO(0xb7, 2)
     const NS_GET_PARENT: libc::c_ulong = 0xb702;
-    let mut current = OwnedFd::from(std::fs::File::open("/proc/self/ns/user").ok()?);
-    let mut chain = Vec::new();
+    let Some(ours) = namespace_identity(Path::new("/proc/self/ns/user")) else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(handle) else {
+        return false;
+    };
+    let mut current = OwnedFd::from(file);
     for _ in 0..32 {
-        let facts = std::fs::File::from(current.try_clone().ok()?)
-            .metadata()
-            .ok()?;
-        chain.push((facts.dev(), facts.ino()));
         // SAFETY: a plain ioctl on an open namespace descriptor; the result
         // is a new descriptor owned here, or -1.
         let parent = unsafe { libc::ioctl(current.as_raw_fd(), NS_GET_PARENT) };
         if parent < 0 {
-            // The initial user namespace has no parent (EPERM): the end of
-            // the chain. Any other error is not known to be the end.
-            return (std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-                .then_some(chain);
+            return false;
         }
+        // SAFETY: `parent` is a fresh descriptor returned by the kernel
+        // that nothing else owns.
         current = unsafe { OwnedFd::from_raw_fd(parent) };
+        let Ok(facts) = std::fs::File::from(match current.try_clone() {
+            Ok(copy) => copy,
+            Err(_) => return false,
+        })
+        .metadata() else {
+            return false;
+        };
+        if (facts.dev(), facts.ino()) == ours {
+            return true;
+        }
     }
-    None
+    false
 }
 
 /// Journal folders and game folders this process is working on, remembered
@@ -557,7 +569,7 @@ pub(super) fn verified_confined(table: &Path, pid: u32, environment: &Environmen
         environment,
         working: &working,
         mount_of: &mount_id_of,
-        own_user_chain: &own_user_chain,
+        peer_below: &peer_is_below_us,
         user_identity: &namespace_identity,
     }
     .confined(pid, || {})
@@ -577,7 +589,7 @@ pub(in crate::dat::rename_apply) fn why_not_confined(pid: u32) -> Option<&'stati
         environment: &environment,
         working: &working,
         mount_of: &mount_id_of,
-        own_user_chain: &own_user_chain,
+        peer_below: &peer_is_below_us,
         user_identity: &namespace_identity,
     }
     .examine(pid, || {})

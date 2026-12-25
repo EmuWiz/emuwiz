@@ -15,6 +15,8 @@ struct Fixture {
     table: tempfile::TempDir,
     ours: tempfile::TempDir,
     scratch: PathBuf,
+    /// The user namespaces shown to lie strictly below ours.
+    below: std::cell::RefCell<Vec<u64>>,
 }
 
 impl Fixture {
@@ -23,6 +25,7 @@ impl Fixture {
             table: fake_table("emuwiz", PEER, "82"),
             ours: tempfile::tempdir().unwrap(),
             scratch: PathBuf::from("/scratch/accept/run1"),
+            below: std::cell::RefCell::new(vec![4_026_539_000, 4_026_539_001]),
         };
         for tail in [".config/emuwiz", ".local/share/emuwiz/rename-transactions"] {
             std::fs::create_dir_all(f.ours.path().join(tail)).unwrap();
@@ -138,7 +141,17 @@ impl Fixture {
             working,
             // The fake host table has one mount.
             mount_of: &|_| Some(22),
-            own_user_chain: &|| Some(vec![(0, 4_026_531_837), (0, 4_026_531_000)]),
+            peer_below: &|handle| {
+                let link = std::fs::read_link(handle).ok();
+                let number = link.as_deref().and_then(|l| l.to_str()).and_then(|l| {
+                    l.trim_end_matches(']')
+                        .rsplit('[')
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                });
+                number.is_some_and(|n| self.below.borrow().contains(&n))
+            },
             user_identity: &|handle| {
                 let link = std::fs::read_link(handle).ok()?;
                 let number = link.to_str()?.trim_end_matches(']').rsplit(':').next()?;
@@ -432,7 +445,7 @@ fn a_place_of_ours_on_a_fuse_or_union_filesystem_closes_the_gate() {
             environment: &environment,
             working: std::slice::from_ref(&games),
             mount_of: &games_mount,
-            own_user_chain: &|| Some(vec![(0, 4_026_531_837)]),
+            peer_below: &|_| true,
             user_identity: &|_| Some((0, 1)),
         }
         .confined(PEER, || {})
@@ -605,14 +618,30 @@ fn a_capable_jail_whose_mounts_change_while_they_are_read_closes_the_gate() {
 }
 
 #[test]
-fn a_capable_process_in_a_user_namespace_above_ours_closes_the_gate() {
+fn a_capable_peer_passes_only_when_shown_to_be_in_a_user_namespace_below_ours() {
     let f = Fixture::new();
-    // We may run inside a container: the namespace outside it is above ours,
-    // and capabilities held there reach everything below.
-    fuse_jail(&f, "user:[4026531000]");
-    assert!(!f.confined());
-    // A sibling or a child namespace is the jail case and passes.
+    // A child and a grandchild namespace: the jail case.
     fuse_jail(&f, "user:[4026539000]");
+    assert!(f.confined());
+    fuse_jail(&f, "user:[4026539001]");
+    assert!(f.confined());
+    // An ancestor of ours (we may run in a container), a sibling and our own
+    // are never shown below us.
+    for other in [
+        "user:[4026531000]",
+        "user:[4026539555]",
+        "user:[4026531837]",
+    ] {
+        fuse_jail(&f, other);
+        assert!(!f.confined(), "{other}");
+    }
+    // Nothing shown (the walk failed, or is refused from inside a
+    // container): conflicting.
+    fuse_jail(&f, "user:[4026539000]");
+    f.below.borrow_mut().clear();
+    assert!(!f.confined());
+    // Without capabilities no such proof is needed.
+    f.status("0000000000000000", "1");
     assert!(f.confined());
 }
 
@@ -624,4 +653,37 @@ fn a_capable_peer_that_changes_its_network_namespace_between_the_reads_closes_th
         std::fs::remove_file(f.peer().join("ns/net")).unwrap();
         symlink("net:[4026539222]", f.peer().join("ns/net")).unwrap();
     }));
+}
+
+/// The real kernel walk: a child process that moved into a user namespace of
+/// its own is below ours; ours and an unrelated handle are not.
+#[test]
+fn the_real_walk_shows_a_new_user_namespace_below_ours_and_not_our_own() {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new("sleep");
+    command.arg("30");
+    // SAFETY: only an async-signal-safe call between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::unshare(libc::CLONE_NEWUSER) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("SKIPPED (not a pass): user namespaces are refused here: {error}");
+            return;
+        }
+    };
+    let handle = PathBuf::from(format!("/proc/{}/ns/user", child.id()));
+    let below = peer_is_below_us(&handle);
+    let own = peer_is_below_us(Path::new("/proc/self/ns/user"));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(below, "a child's new user namespace is below ours");
+    assert!(!own, "our own namespace is never below us");
 }
