@@ -46,7 +46,7 @@ fn systems() -> Vec<(&'static str, String)> {
             ));
         }
     }
-    out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    out.sort_by_key(|entry| entry.1.to_lowercase());
     out
 }
 
