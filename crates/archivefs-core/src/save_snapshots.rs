@@ -31,10 +31,10 @@ pub mod large_file_swap;
 pub mod emulator_backup;
 pub use emulator_backup::{
     BackedUpPlace, BackupPurpose, BackupSummary, EmulatorBackup, EmulatorBackupError,
-    EmulatorBackupRequest, EmulatorPlace, EmulatorPlaces, EmulatorRestore, PlaceKind,
-    RecoveryReport, RestoreScope, back_up_emulator_for_shared, backup_summary,
-    default_emulator_backup_root, emulator_places, list_emulator_backups, newer_save_files,
-    recover_interrupted_restores, restore_emulator_backup,
+    EmulatorBackupRequest, EmulatorPlace, EmulatorPlaces, EmulatorRestore, FolderChoice,
+    FolderFacts, KeepFolder, PlaceKind, RecoveryReport, RestoreScope, back_up_emulator_for_shared,
+    backup_summary, default_emulator_backup_root, emulator_places, list_emulator_backups,
+    newer_save_files, recover_interrupted_restores, restore_emulator_backup, settle_choice,
 };
 
 use serde::{Deserialize, Serialize};

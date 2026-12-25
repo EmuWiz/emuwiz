@@ -85,6 +85,9 @@ pub enum BackupPurpose {
     BeforeSharedVersion,
     /// What was there when an earlier backup was put back.
     BeforeRestore,
+    /// The folder the person did not choose after a restore that stopped
+    /// part-way left two (see [`settle_choice`]).
+    KeptByChoice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +115,11 @@ pub struct EmulatorBackup {
     pub purpose: BackupPurpose,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_version: Option<String>,
+    /// For [`BackupPurpose::BeforeRestore`]: the backup that restore put
+    /// back, so a restore that stopped part-way can tell its own copy from a
+    /// folder made since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_of: Option<String>,
     pub places: Vec<BackedUpPlace>,
     #[serde(skip)]
     pub storage_path: PathBuf,
@@ -757,7 +765,7 @@ fn back_up(
     };
     let (_lock, dir) = lock_emulator(&request.storage_root, request.emulator)?;
     settle(request.emulator, &request.profile_root, &dir)?;
-    back_up_places(request, purpose, space, places, after_place).map(|(backup, _)| backup)
+    back_up_places(request, purpose, space, places, after_place, None).map(|(backup, _)| backup)
 }
 
 /// Copies `places` (the caller holds the emulator's lock). Returns the backup
@@ -768,6 +776,7 @@ fn back_up_places(
     space: &dyn RestoreSpaceProvider,
     places: Vec<EmulatorPlace>,
     after_place: &mut dyn FnMut(usize),
+    restore_of: Option<&str>,
 ) -> Result<(EmulatorBackup, Vec<Option<Look>>), EmulatorBackupError> {
     use_check(request.emulator_use)?;
     // Measure first: nothing is written before the space is known.
@@ -905,6 +914,7 @@ fn back_up_places(
             made_unix_seconds: now,
             purpose,
             for_version: request.for_version.clone(),
+            restore_of: restore_of.map(str::to_string),
             places: backed,
             storage_path: final_dir.clone(),
         };
@@ -1042,9 +1052,90 @@ pub struct RecoveryReport {
     /// and hidden copies beside the emulator's folders that are also in a
     /// checked backup.
     pub removed_copies: usize,
-    /// Hidden folders EmuWiz could not settle. Backups and restores of this
-    /// emulator are refused until they are.
+    /// Hidden folders EmuWiz could not put back. Backups and restores of
+    /// this emulator are refused until they are.
     pub needs_attention: Vec<PlaceKind>,
+    /// A folder set aside by a stopped restore while a folder has been made
+    /// in its place since: both are kept, neither is changed, and the person
+    /// chooses ([`settle_choice`]). Backups and restores of this emulator are
+    /// refused until then; starting the emulator is not.
+    pub choices: Vec<FolderChoice>,
+}
+
+/// What a folder holds, for the person's choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderFacts {
+    pub files: usize,
+    /// The newest file's time.
+    pub last_changed_unix_seconds: Option<u64>,
+}
+
+impl FolderFacts {
+    fn of(path: &Path) -> Self {
+        let entries = super::collect_files(path).unwrap_or_default();
+        Self {
+            files: entries.len(),
+            last_changed_unix_seconds: entries
+                .iter()
+                .filter_map(|(_, meta)| {
+                    meta.modified()
+                        .ok()?
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .map(|age| age.as_secs())
+                })
+                .max(),
+        }
+    }
+
+    fn words(&self) -> String {
+        let files = if self.files == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{} files", self.files)
+        };
+        match self.last_changed_unix_seconds {
+            Some(seconds) => format!("{files}, last changed {}", utc(seconds)),
+            None => files,
+        }
+    }
+}
+
+/// Two folders for one place after a restore stopped part-way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderChoice {
+    pub kind: PlaceKind,
+    /// The emulator's folder (pass it to [`settle_choice`]).
+    pub place: PathBuf,
+    /// The folder as it was before the restore (set aside, hidden).
+    pub before_restore: FolderFacts,
+    /// The folder made in its place since.
+    pub made_since: FolderFacts,
+}
+
+/// "2026-12-25 07:40 UTC".
+fn utc(seconds: u64) -> String {
+    // Days to a calendar date (proleptic Gregorian).
+    let days = (seconds / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60
+    )
 }
 
 impl RecoveryReport {
@@ -1077,6 +1168,17 @@ impl RecoveryReport {
                  or restore this emulator until it is gone: open the emulator's folder, move what you \
                  need out of it, then delete it.",
                 kinds(&self.needs_attention)
+            ));
+        }
+        for choice in &self.choices {
+            parts.push(format!(
+                "A restore of this emulator stopped part-way, and a new {} folder has been made in its place since. \
+                 EmuWiz kept both and changed neither: the folder from before the restore ({}) and the folder made since ({}). \
+                 Choose which one the emulator uses; the other is kept as a backup. Until then EmuWiz does not back up or \
+                 put back this emulator's settings and saves; the emulator itself can still be started.",
+                kinds(&[choice.kind]),
+                choice.before_restore.words(),
+                choice.made_since.words()
             ));
         }
         (!parts.is_empty()).then(|| parts.join(" "))
@@ -1119,7 +1221,7 @@ fn settle(
     dir: &Path,
 ) -> Result<(), EmulatorBackupError> {
     let report = recover_locked(emulator, profile_root, dir);
-    if report.needs_attention.is_empty() {
+    if report.needs_attention.is_empty() && report.choices.is_empty() {
         Ok(())
     } else {
         Err(EmulatorBackupError::NeedsAttention(
@@ -1171,20 +1273,179 @@ fn recover_locked(emulator: StateEmulator, profile_root: &Path, dir: &Path) -> R
                 }
                 continue;
             }
-            // The restored copy is in place; the hidden one may go only if
-            // the backup made just before holds every file of it.
-            let kept = content_of(&backup, place)
-                .is_ok_and(|content| holds(&aside, &content, place.was_file));
-            if kept {
+            // Settled without asking only when both are proved: the live
+            // folder is exactly this restore's own copy, and the hidden one
+            // is exactly what the backup made just before holds. Anything
+            // else (a folder made since, a changed hidden folder) is the
+            // person's choice; neither folder is touched.
+            let ours = restored_holds(dir, &backup, place, target)
+                && content_of(&backup, place)
+                    .is_ok_and(|content| holds(&aside, &content, place.was_file));
+            if ours {
                 remove_any(&aside);
                 report.removed_copies += 1;
                 report.kept_restored.push(kind);
             } else {
-                report.needs_attention.push(kind);
+                report.choices.push(FolderChoice {
+                    kind,
+                    place: target.clone(),
+                    before_restore: FolderFacts::of(&aside),
+                    made_since: FolderFacts::of(target),
+                });
             }
         }
     }
     report
+}
+
+/// Whether `live` holds exactly what the restore recorded in `before`
+/// (its `restore_of`) put there.
+fn restored_holds(dir: &Path, before: &EmulatorBackup, place: &BackedUpPlace, live: &Path) -> bool {
+    let Some(id) = before.restore_of.as_deref() else {
+        return false;
+    };
+    let Some(restored) = backups_in(dir).into_iter().find(|b| b.backup_id == id) else {
+        return false;
+    };
+    let Some(then) = restored.places.iter().find(|p| p.place == place.place) else {
+        return false;
+    };
+    content_of(&restored, then).is_ok_and(|content| holds(live, &content, then.was_file))
+}
+
+/// Which folder to use when a stopped restore left two ([`FolderChoice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepFolder {
+    /// The folder as it was before the restore.
+    BeforeRestore,
+    /// The folder made in its place since.
+    MadeSince,
+}
+
+/// Uses the chosen folder. The other one is first kept as its own checked
+/// backup ([`BackupPurpose::KeptByChoice`], restorable like any other), and
+/// only then removed. Returns that backup.
+pub fn settle_choice(
+    emulator: StateEmulator,
+    profile_root: &Path,
+    storage_root: &Path,
+    place: &Path,
+    keep: KeepFolder,
+    emulator_use: EmulatorUseStatus,
+) -> Result<EmulatorBackup, EmulatorBackupError> {
+    use_check(emulator_use)?;
+    let (_lock, dir) = lock_emulator(storage_root, emulator)?;
+    let found = backups_in(&dir)
+        .into_iter()
+        .filter(|b| {
+            b.purpose == BackupPurpose::BeforeRestore
+                && b.emulator == emulator.as_str()
+                && b.profile_root == profile_root
+        })
+        .find_map(|b| {
+            let known = b
+                .places
+                .iter()
+                .find(|p| p.place.path == place)?
+                .place
+                .clone();
+            let aside = beside(place, "old", &b.backup_id)?;
+            fs::symlink_metadata(&aside)
+                .is_ok()
+                .then_some((known, aside, b.backup_id.clone()))
+        });
+    let nothing = || {
+        EmulatorBackupError::RestoreFailed(
+            "There is nothing to choose for this folder any more. Nothing was changed.".into(),
+        )
+    };
+    let Some((known, aside, token)) = found else {
+        return Err(nothing());
+    };
+    if fs::symlink_metadata(place).is_err() {
+        return Err(nothing());
+    }
+    let since = beside(place, "since", &token).ok_or_else(nothing)?;
+    let request = EmulatorBackupRequest {
+        emulator,
+        profile_root: profile_root.to_path_buf(),
+        storage_root: storage_root.to_path_buf(),
+        emulator_use,
+        now_unix_seconds: None,
+        for_version: None,
+    };
+    let unchanged = |what: &str| {
+        EmulatorBackupError::RestoreFailed(format!(
+            "The choice could not be made: {what}. Both folders are as they were."
+        ))
+    };
+    match keep {
+        KeepFolder::BeforeRestore => {
+            // KeepFolder the folder made since as a backup, then put the earlier
+            // one back.
+            let (kept, _) = back_up_places(
+                &request,
+                BackupPurpose::KeptByChoice,
+                &FilesystemSpace,
+                vec![known],
+                &mut |_| {},
+                None,
+            )?;
+            if fs::rename(place, &since).is_err() {
+                return Err(unchanged("a folder could not be moved"));
+            }
+            if fs::rename(&aside, place).is_err() {
+                let _ = fs::rename(&since, place);
+                return Err(unchanged("a folder could not be moved"));
+            }
+            remove_any(&since);
+            Ok(kept)
+        }
+        KeepFolder::MadeSince => {
+            // KeepFolder the earlier folder as a backup under its own place: it is
+            // swapped in just for the copy, then the folder made since comes
+            // back.
+            if fs::rename(place, &since).is_err() {
+                return Err(unchanged("a folder could not be moved"));
+            }
+            if fs::rename(&aside, place).is_err() {
+                let _ = fs::rename(&since, place);
+                return Err(unchanged("a folder could not be moved"));
+            }
+            let made = back_up_places(
+                &request,
+                BackupPurpose::KeptByChoice,
+                &FilesystemSpace,
+                vec![known],
+                &mut |_| {},
+                None,
+            );
+            match made {
+                Ok((kept, _)) => {
+                    remove_any(place);
+                    if fs::rename(&since, place).is_err() {
+                        return Err(EmulatorBackupError::RestoreFailed(
+                            "The folder from before the restore is kept as a backup, but the folder made since could not be moved back into place: it is beside it in a hidden folder whose name contains \"emuwiz-since\"."
+                                .into(),
+                        ));
+                    }
+                    Ok(kept)
+                }
+                Err(error) => {
+                    let back =
+                        fs::rename(place, &aside).is_ok() && fs::rename(&since, place).is_ok();
+                    if back {
+                        Err(error)
+                    } else {
+                        Err(EmulatorBackupError::RestoreFailed(
+                            "The choice could not be made, and the folders could not all be moved back: the folder made since is in a hidden folder whose name contains \"emuwiz-since\". Nothing was deleted."
+                                .into(),
+                        ))
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1519,7 +1780,7 @@ fn restore_with(
                 .into(),
         ));
     }
-    // Keep what is there now (only the folders about to be replaced).
+    // KeepFolder what is there now (only the folders about to be replaced).
     let (before, looks) = back_up_places(
         &EmulatorBackupRequest {
             emulator,
@@ -1533,6 +1794,7 @@ fn restore_with(
         space,
         chosen.iter().map(|place| place.place.clone()).collect(),
         &mut |_| {},
+        Some(&backup.backup_id),
     )?;
     let token = before.backup_id.clone();
     let mut swaps: Vec<Swap> = chosen

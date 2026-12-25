@@ -778,3 +778,169 @@ fn save_centre_and_the_backup_agree_on_where_the_saves_are() {
         }
     }
 }
+
+#[test]
+fn utc_dates_are_plain() {
+    assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+    assert_eq!(utc(1_500_000_000), "2017-07-14 02:40 UTC");
+    assert_eq!(utc(951_782_400), "2000-02-29 00:00 UTC");
+}
+
+#[test]
+fn a_restore_stopped_after_its_first_swap_settles_its_own_copy_without_asking() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    ppsspp_profile(&root);
+    let backup = backup_of(&root, store.path());
+    play_on(&root);
+    // SAVEDATA (0) already has the restored copy; PPSSPP_STATE (1) is set
+    // aside when EmuWiz stops.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restore_with(
+            &backup,
+            store.path(),
+            EmulatorUseStatus::NotDetected,
+            RestoreScope::SavesOnly,
+            &PLENTY,
+            &mut stop_at(Step::SetAside(1)),
+        )
+    }));
+    assert!(stopped.is_err());
+    let report = recover_interrupted_restores(StateEmulator::Ppsspp, &root, store.path()).unwrap();
+    assert_eq!(report.kept_restored, vec![PlaceKind::Saves], "{report:?}");
+    assert_eq!(report.put_back, vec![PlaceKind::Saves], "{report:?}");
+    assert!(report.choices.is_empty() && report.needs_attention.is_empty());
+    assert_eq!(read(&root.join(SAVE)), b"made-up save 1");
+    assert!(hidden_neighbours(&root.join("PSP")).is_empty());
+}
+
+/// Owner rule (interrupted renames, 24 Dec): keep the newest save, never
+/// overwrite or throw away progress, say plainly which is which.
+fn stopped_restore_then_a_new_folder(root: &Path, store: &Path) {
+    ppsspp_profile(root);
+    let backup = backup_of(root, store);
+    play_on(root);
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restore_with(
+            &backup,
+            store,
+            EmulatorUseStatus::NotDetected,
+            RestoreScope::SavesOnly,
+            &PLENTY,
+            &mut stop_at(Step::SetAside(0)),
+        )
+    }));
+    assert!(stopped.is_err());
+    // Before EmuWiz opens again, the emulator is started and saves anew.
+    write(&root.join("PSP/SAVEDATA/ULUS44444/DATA.BIN"), b"new since");
+}
+
+#[test]
+fn a_folder_made_after_a_stopped_restore_is_kept_beside_the_old_one_until_the_person_chooses() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    stopped_restore_then_a_new_folder(&root, store.path());
+    let report = recover_interrupted_restores(StateEmulator::Ppsspp, &root, store.path()).unwrap();
+    let [choice] = report.choices.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(choice.kind, PlaceKind::Saves);
+    assert_eq!(choice.place, root.join("PSP/SAVEDATA"));
+    assert_eq!(
+        choice.before_restore.files, 3,
+        "two saves and the new one from before"
+    );
+    assert_eq!(choice.made_since.files, 1);
+    let message = report.message().unwrap();
+    assert!(
+        message.contains("kept both") && message.contains("3 files") && message.contains("1 file"),
+        "{message}"
+    );
+    // Nothing overwritten, nothing merged.
+    assert_eq!(
+        read(&root.join("PSP/SAVEDATA/ULUS44444/DATA.BIN")),
+        b"new since"
+    );
+    assert!(!root.join(SAVE).exists());
+    let aside = hidden_neighbours(&root.join("PSP"))
+        .into_iter()
+        .find(|name| name.contains("emuwiz-old"))
+        .unwrap();
+    assert_eq!(
+        read(&root.join("PSP").join(&aside).join("ULUS00000/DATA.BIN")),
+        b"newer progress"
+    );
+    // Backups and restores wait for the choice; asking again changes nothing.
+    assert!(matches!(
+        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())),
+        Err(EmulatorBackupError::NeedsAttention(_))
+    ));
+    let again = recover_interrupted_restores(StateEmulator::Ppsspp, &root, store.path()).unwrap();
+    assert_eq!(again.choices.len(), 1);
+    // The person keeps the folder made since; the earlier one becomes a backup.
+    let kept = settle_choice(
+        StateEmulator::Ppsspp,
+        &root,
+        store.path(),
+        &root.join("PSP/SAVEDATA"),
+        KeepFolder::MadeSince,
+        EmulatorUseStatus::NotDetected,
+    )
+    .unwrap();
+    assert_eq!(kept.purpose, BackupPurpose::KeptByChoice);
+    assert_eq!(kept.files(), 3);
+    assert_eq!(
+        read(&root.join("PSP/SAVEDATA/ULUS44444/DATA.BIN")),
+        b"new since"
+    );
+    assert!(!root.join(SAVE).exists());
+    assert!(hidden_neighbours(&root.join("PSP")).is_empty());
+    assert_eq!(
+        recover_interrupted_restores(StateEmulator::Ppsspp, &root, store.path()).unwrap(),
+        RecoveryReport::default()
+    );
+    // ...and can still be put back later.
+    restore_emulator_backup(
+        &kept,
+        store.path(),
+        EmulatorUseStatus::NotDetected,
+        RestoreScope::SavesOnly,
+    )
+    .unwrap();
+    assert_eq!(read(&root.join(SAVE)), b"newer progress");
+}
+
+#[test]
+fn choosing_the_folder_from_before_the_restore_keeps_the_new_one_as_a_backup() {
+    let profile = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let root = profile.path().join("ppsspp");
+    stopped_restore_then_a_new_folder(&root, store.path());
+    let running = settle_choice(
+        StateEmulator::Ppsspp,
+        &root,
+        store.path(),
+        &root.join("PSP/SAVEDATA"),
+        KeepFolder::BeforeRestore,
+        EmulatorUseStatus::Running,
+    );
+    assert_eq!(running, Err(EmulatorBackupError::EmulatorRunning));
+    let kept = settle_choice(
+        StateEmulator::Ppsspp,
+        &root,
+        store.path(),
+        &root.join("PSP/SAVEDATA"),
+        KeepFolder::BeforeRestore,
+        EmulatorUseStatus::NotDetected,
+    )
+    .unwrap();
+    assert_eq!(kept.files(), 1);
+    assert_eq!(read(&root.join(SAVE)), b"newer progress");
+    assert!(!root.join("PSP/SAVEDATA/ULUS44444").exists());
+    assert!(hidden_neighbours(&root.join("PSP")).is_empty());
+    assert!(
+        back_up_emulator_for_shared(&request(StateEmulator::Ppsspp, &root, store.path())).is_ok()
+    );
+}
