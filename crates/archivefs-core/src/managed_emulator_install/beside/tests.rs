@@ -641,3 +641,47 @@ fn nothing_chosen_before_is_said_apart_and_an_interrupted_undo_still_restores_th
     assert!(!manifest.install_root.exists());
     assert_eq!(get("mgba"), Some(Choice::Path { path: old_exe }));
 }
+
+#[test]
+fn the_shared_question_is_yes_only_for_a_chosen_copy_with_its_own_settings() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, set_unreadable_for_test};
+    let (_d, root) = data_root();
+    let (old_exe, _) = existing_copy(&root);
+    let bytes = program();
+    // Nobody installed a copy: silent no, whatever the choices say.
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    // A shared copy never stops a feature (it uses the ordinary folder).
+    let shared = install(&root, &bytes).unwrap();
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: shared.executable_path.clone(),
+        }),
+    );
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    // A separate copy: yes while it is the one Play uses, no after going back.
+    let own = install_beside_unchecked(
+        &root,
+        &plan(&bytes),
+        &Feed(bytes.clone()),
+        &EmulatorDownloadOptions::default(),
+        None,
+        BesideProfile::Separate,
+    )
+    .unwrap();
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    set_in_memory_for_test(
+        "mgba",
+        Some(Choice::Path {
+            path: own.executable_path.clone(),
+        }),
+    );
+    assert!(separate_copy_chosen_in(&root, "mgba"));
+    assert!(separate_copy_chosen_in(&root, "MGBA"));
+    set_in_memory_for_test("mgba", Some(Choice::Path { path: old_exe }));
+    assert!(!separate_copy_chosen_in(&root, "mgba"));
+    // Choices that cannot be read: with such a copy present, fail closed.
+    set_unreadable_for_test(Some(root.join("kept-copy")));
+    assert!(separate_copy_chosen_in(&root, "mgba"));
+    set_unreadable_for_test(None);
+}

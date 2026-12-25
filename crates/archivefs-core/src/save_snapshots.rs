@@ -275,6 +275,9 @@ pub enum SaveRestoreRefusal {
     EmulatorStateUnknown,
     DestinationChanged,
     BackupFailed,
+    /// The version of this emulator installed beside (with its own settings
+    /// and saves) is the one Play uses: this would change the ordinary folder.
+    SeparateVersionChosen,
     StagingFailed,
     StagedHashMismatch,
     PublicationFailed,
@@ -329,6 +332,13 @@ impl std::fmt::Display for SaveRestoreRefusal {
                     "this save state is kept, but it is not put back: {reason}"
                 );
             }
+            Self::SeparateVersionChosen => {
+                return write!(
+                    f,
+                    "{}",
+                    crate::managed_emulator_install::beside::SEPARATE_CHOSEN_SENTENCE
+                );
+            }
             _ => {}
         }
         let message = match self {
@@ -354,7 +364,8 @@ impl std::fmt::Display for SaveRestoreRefusal {
             Self::SaveStateCompatibilityUnknown(_)
             | Self::SaveStateIncompatible(_)
             | Self::DamagedRestoreRecord(_)
-            | Self::RestoreRecordsUnreadable(_) => {
+            | Self::RestoreRecordsUnreadable(_)
+            | Self::SeparateVersionChosen => {
                 unreachable!("written above")
             }
             Self::EmulatorRunning => "close the emulator before restoring this save",
@@ -1109,6 +1120,18 @@ fn apply_single_file(
     options: &SaveRestoreApplyOptions,
     still_safe: &dyn Fn() -> bool,
 ) -> Result<SaveRestoreResult, SaveRestoreError> {
+    // R4: nothing is put back into the ordinary folder while the version
+    // installed beside, with its own saves, is the one Play uses.
+    if snapshot
+        .manifest
+        .emulator
+        .as_deref()
+        .is_some_and(crate::managed_emulator_install::beside::separate_copy_chosen)
+    {
+        return Err(SaveRestoreError::Refused(
+            SaveRestoreRefusal::SeparateVersionChosen,
+        ));
+    }
     if !preflight.ready() {
         return Err(SaveRestoreError::Refused(
             preflight

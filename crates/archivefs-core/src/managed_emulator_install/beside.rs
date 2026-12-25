@@ -687,6 +687,48 @@ fn restore_choice(installs: &Path, journal: &BesideJournal) {
     }
 }
 
+/// The one sentence a feature gives when it is stopped because the version
+/// installed beside (with its own settings and saves) is the one Play uses.
+pub const SEPARATE_CHOSEN_SENTENCE: &str = "Not available for the version installed beside yours; it keeps its own settings and saves. It is available again after you choose your existing version.";
+
+/// The shared question (R4), asked by every feature that writes an emulator's
+/// settings or saves, at its own entry: is the program Play uses for this
+/// emulator a copy installed beside with its OWN settings and saves? Then the
+/// feature must not write (it would change the ordinary folder, which that
+/// copy does not use). Cheap and silent for everybody who never installed such
+/// a copy. Fails closed: with such a copy present and the saved choices
+/// unreadable, the answer is yes.
+#[must_use]
+pub fn separate_copy_chosen(emulator_id: &str) -> bool {
+    match crate::app_dirs::data_dir() {
+        Ok(root) => separate_copy_chosen_in(&root, emulator_id),
+        Err(_) => false,
+    }
+}
+
+/// [`separate_copy_chosen`] for one data folder.
+#[must_use]
+pub fn separate_copy_chosen_in(data_root: &Path, emulator_id: &str) -> bool {
+    use crate::emulator_install_choice::{choices_unreadable, chosen_program, same_program};
+    let wanted = emulator_id.to_ascii_lowercase();
+    let separate: Vec<BesideJournal> = registered_beside(data_root)
+        .into_iter()
+        .filter(|j| j.profile == BesideProfile::Separate && j.emulator_id == wanted)
+        .collect();
+    if separate.is_empty() {
+        return false;
+    }
+    if choices_unreadable().is_some() {
+        return true;
+    }
+    let Some(chosen) = chosen_program(&wanted) else {
+        return false;
+    };
+    separate
+        .iter()
+        .any(|j| same_program(&chosen, &beside_program(data_root, j)))
+}
+
 /// Run at start only (never while an install is running in this process: it
 /// would roll back that install's own journal): every unfinished beside install is finished or rolled back.
 pub fn recover_beside(data_root: &Path) -> Vec<(String, BesideRecovery)> {
