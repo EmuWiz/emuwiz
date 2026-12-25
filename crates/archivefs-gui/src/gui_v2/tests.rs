@@ -13211,8 +13211,7 @@ mod duckstation_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|text| text.contains("not connected to it yet")
-                    && text.contains("Changing saved preferences is not supported"))
+                .any(|text| text.contains("Use the card above to change which copy starts"))
         );
         // Rendering does not restart the scan for a current answer.
         assert_eq!(readiness(&mut app).duckstation_resolution_generation, 7);
@@ -13355,7 +13354,7 @@ mod ppsspp_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|t| t.contains("not connected to it yet"))
+                .any(|t| t.contains("Use the card above to change which copy starts"))
         );
         // The DuckStation card is still present (Launch now consumes its result, so it is no longer labelled a preview).
         assert!(
