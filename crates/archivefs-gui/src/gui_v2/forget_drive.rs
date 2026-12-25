@@ -108,11 +108,7 @@ pub(super) fn offer(ui: &mut egui::Ui, state: &State, kept: &[&Path], checking: 
             ui.label(format!(
                 "Disconnected drive {}: {} listed from the last check.",
                 drive.display(),
-                if saves == 1 {
-                    "1 save".to_string()
-                } else {
-                    format!("{saves} saves")
-                }
+                kept_items(saves)
             ));
             if state.asked.as_ref() != Some(&drive) && ui.button(OFFER).clicked() {
                 ui.ctx()
@@ -145,6 +141,27 @@ pub(super) fn offer(ui: &mut egui::Ui, state: &State, kept: &[&Path], checking: 
 
 /// Does what [`offer`] was asked last frame. Forget changes the list at
 /// once and the two record files on a short worker thread.
+/// What a count of kept records is, in plain words: the same records the
+/// page's tiles count apart as game saves, save states and memory cards, so
+/// one number never reads as only "saves".
+pub(super) fn kept_items(count: usize) -> String {
+    if count == 1 {
+        "1 save, save state or memory card".to_string()
+    } else {
+        format!("{count} saves, save states and memory cards")
+    }
+}
+
+/// The sentence shown once a drive is forgotten, with the count in plain words.
+fn forgotten(drive: &Path, taken: usize) -> String {
+    let verb = if taken == 1 { "is" } else { "are" };
+    format!(
+        "Forgot {}: {} from it {verb} no longer listed. No file was deleted.",
+        drive.display(),
+        kept_items(taken)
+    )
+}
+
 pub(super) fn apply(context: &egui::Context, saves: &mut super::saves_states::SavesStatesState) {
     let Some(request) = context.data_mut(|data| {
         let request = data.get_temp::<Request>(request_id());
@@ -185,10 +202,7 @@ pub(super) fn apply(context: &egui::Context, saves: &mut super::saves_states::Sa
                 .forget
                 .disconnected
                 .retain(|(_, known)| *known != drive);
-            saves.forget.done = Some(format!(
-                "Forgot {}: {taken} save(s) from it are no longer listed. No file was deleted.",
-                drive.display()
-            ));
+            saves.forget.done = Some(forgotten(&drive, taken));
             forget_records(
                 drive,
                 inventory.clone(),

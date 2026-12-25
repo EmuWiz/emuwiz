@@ -791,10 +791,14 @@ fn locations(count: usize) -> String {
 
 fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
     let listed = if kept == 1 {
-        "The 1 save EmuWiz last found there stays listed, marked, and cannot be changed until the drive answers.".to_string()
+        format!(
+            "The {} EmuWiz last found there stays listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
+        )
     } else if kept > 0 {
         format!(
-            "The {kept} saves EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers."
+            "The {} EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
         )
     } else {
         "So any saves there are not listed.".to_string()
