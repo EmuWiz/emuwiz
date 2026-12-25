@@ -242,11 +242,16 @@ pub(super) fn show(
     // redraw.
     if changed || (state.preview.is_none() && state.preview_job.is_none()) {
         let (tx, rx) = mpsc::channel();
-        let (game_ini, plan, ctx) = (setup.game_ini.clone(), plan.clone(), ui.ctx().clone());
+        let (stores, game_ini, plan, ctx) = (
+            stores.clone(),
+            setup.game_ini.clone(),
+            plan.clone(),
+            ui.ctx().clone(),
+        );
         std::thread::Builder::new()
             .name("apollo-pcsx2-preview".into())
             .spawn(move || {
-                let _ = tx.send(pcsx2::preview(&game_ini, &plan));
+                let _ = tx.send(pcsx2::preview(&stores, &game_ini, &plan));
                 ctx.request_repaint();
             })
             .ok();
@@ -319,6 +324,13 @@ pub(super) fn show(
                     let plan = pcsx2::plan(look, setup.context);
                     let run = || pcsx2_run_state(setup.program.as_deref());
                     let outcome = match pcsx2::apply(&stores, &setup.game_ini, look, &plan, keep, &run) {
+                        Ok(r) if r.written == 0 && !r.kept_yours.is_empty() => (
+                            StatusTone::Info,
+                            format!(
+                                "Nothing was changed: your own values for {} are kept. Untick \"Keep my own settings for this game\" to replace them.",
+                                r.kept_yours.join(", ")
+                            ),
+                        ),
                         Ok(r) if r.written == 0 => (
                             StatusTone::Info,
                             "Nothing needed changing: PCSX2 already has this style.".to_string(),

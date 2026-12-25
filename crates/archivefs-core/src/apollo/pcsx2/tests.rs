@@ -270,10 +270,65 @@ fn keep_my_values_skips_keys_the_file_already_sets() {
 }
 
 #[test]
+fn a_second_style_replaces_the_values_the_first_one_wrote_even_with_keep_mine_on() {
+    let f = fixture(Some("[EmuCore/GS]\nOsdShowFPS = true\n"));
+    let ctx = ctx(GpuTier::High, GameWeight::Standard);
+    let sharp = plan(Some(Ps2Look::Sharp), ctx);
+    let smooth = plan(Some(Ps2Look::Smooth), ctx);
+    let first = apply(
+        &f.stores,
+        &f.ini,
+        Some(Ps2Look::Sharp),
+        &sharp,
+        true,
+        &stopped,
+    )
+    .unwrap();
+    assert!(first.written > 0);
+    // Sharp -> Smooth with "keep my own settings": EmuWiz's own values go.
+    let rows = preview(&f.stores, &f.ini, &smooth).unwrap();
+    assert!(
+        rows.iter()
+            .filter(|r| !r.unchanged)
+            .all(|r| !r.overrides_yours)
+    );
+    let second = apply(
+        &f.stores,
+        &f.ini,
+        Some(Ps2Look::Smooth),
+        &smooth,
+        true,
+        &stopped,
+    )
+    .unwrap();
+    assert!(second.written > 0, "switching style must write");
+    assert!(second.kept_yours.is_empty());
+    let text = fs::read_to_string(&f.ini).unwrap();
+    assert!(text.contains("OsdShowFPS = true"));
+    // A value the player had before any style is theirs, and is named when kept.
+    let g = fixture(Some("[EmuCore/GS]\nupscale_multiplier = 7\n"));
+    let report = apply(
+        &g.stores,
+        &g.ini,
+        Some(Ps2Look::Sharp),
+        &sharp,
+        true,
+        &stopped,
+    )
+    .unwrap();
+    assert!(report.kept_yours.contains(&"upscale_multiplier"));
+    assert!(
+        fs::read_to_string(&g.ini)
+            .unwrap()
+            .contains("upscale_multiplier = 7")
+    );
+}
+
+#[test]
 fn preview_shows_what_changes_and_flags_the_persons_own_values() {
     let f = fixture(Some(OWNER_SOTC));
     let p = plan(Some(Ps2Look::Sharp), ctx(GpuTier::High, GameWeight::Heavy));
-    let rows = preview(&f.ini, &p).unwrap();
+    let rows = preview(&f.stores, &f.ini, &p).unwrap();
     let row = |k: &str| rows.iter().find(|r| r.key == k).unwrap().clone();
     assert!(row("MaxAnisotropy").unchanged);
     // On this card, for this heavy game, Sharp's size equals the owner's own 3x.

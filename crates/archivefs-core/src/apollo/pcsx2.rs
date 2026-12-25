@@ -719,16 +719,22 @@ pub struct PreviewRow {
 }
 
 /// Compares `plan` with the game's file. Read-only.
-pub fn preview(game_ini: &Path, plan: &[KeyChange]) -> Result<Vec<PreviewRow>, String> {
+pub fn preview(
+    stores: &Pcsx2Stores,
+    game_ini: &Path,
+    plan: &[KeyChange],
+) -> Result<Vec<PreviewRow>, String> {
     let ini = IniText::parse(&current_text(game_ini)?.unwrap_or_default());
+    let ours = values_we_wrote(stores, game_ini);
     plan.iter()
         .map(|c| {
             let current = ini.get(c.section, c.key)?;
             let unchanged = current.as_deref() == Some(c.value.as_str());
+            let ours = is_ours(&ours, c, current.as_deref());
             Ok(PreviewRow {
                 section: c.section,
                 key: c.key,
-                overrides_yours: current.is_some() && !unchanged,
+                overrides_yours: current.is_some() && !unchanged && !ours,
                 unchanged,
                 current,
                 new: c.value.clone(),
@@ -738,6 +744,37 @@ pub fn preview(game_ini: &Path, plan: &[KeyChange]) -> Result<Vec<PreviewRow>, S
 }
 
 // ---------------------------------------------------------------- journal
+
+/// The value EmuWiz last wrote for each key of this game file, from the
+/// journal (empty when it cannot be read: then nothing counts as ours).
+fn values_we_wrote(
+    stores: &Pcsx2Stores,
+    game_ini: &Path,
+) -> std::collections::HashMap<(String, String), String> {
+    let mut wrote = std::collections::HashMap::new();
+    if let Ok(journal) = load_journal(&stores.journal) {
+        for entry in journal.entries.iter().filter(|e| e.ini_path == game_ini) {
+            for k in &entry.keys {
+                wrote.insert((k.section.clone(), k.key.clone()), k.written.clone());
+            }
+        }
+    }
+    wrote
+}
+
+/// A value still exactly as EmuWiz wrote it is EmuWiz's, not the player's:
+/// a later style may replace it even when "keep my own settings" is on.
+fn is_ours(
+    wrote: &std::collections::HashMap<(String, String), String>,
+    c: &KeyChange,
+    current: Option<&str>,
+) -> bool {
+    current.is_some()
+        && wrote
+            .get(&(c.section.to_string(), c.key.to_string()))
+            .map(String::as_str)
+            == current
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct KeyRecord {
@@ -807,6 +844,8 @@ pub struct Pcsx2Stores {
 pub struct ApplyReport {
     pub written: usize,
     pub already_set: usize,
+    /// Keys left alone because the player's own value is there.
+    pub kept_yours: Vec<&'static str>,
     pub backup: Option<PathBuf>,
 }
 
@@ -833,13 +872,16 @@ pub fn apply(
     let mut ini = IniText::parse(original.as_deref().unwrap_or_default());
     let mut records = Vec::new();
     let mut already = 0;
+    let mut kept: Vec<&'static str> = Vec::new();
+    let ours = values_we_wrote(stores, game_ini);
     for c in plan {
         let previous = ini.get(c.section, c.key)?;
         if previous.as_deref() == Some(c.value.as_str()) {
             already += 1;
             continue;
         }
-        if keep_existing && previous.is_some() {
+        if keep_existing && previous.is_some() && !is_ours(&ours, c, previous.as_deref()) {
+            kept.push(c.key);
             continue;
         }
         ini.set(c.section, c.key, &c.value)?;
@@ -854,6 +896,7 @@ pub fn apply(
         return Ok(ApplyReport {
             written: 0,
             already_set: already,
+            kept_yours: kept,
             backup: None,
         });
     }
@@ -926,6 +969,7 @@ pub fn apply(
     Ok(ApplyReport {
         written: records.len(),
         already_set: already,
+        kept_yours: kept,
         backup,
     })
 }
