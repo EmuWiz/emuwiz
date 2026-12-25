@@ -247,7 +247,7 @@ fn quarantine_destination_is_deterministic_and_preserves_the_basename() {
             .unwrap()
             .to_string_lossy()
             .ends_with("game.zip"),
-        "{first:?}"
+        "the quarantine destination keeps the file's name"
     );
 }
 
@@ -264,13 +264,13 @@ fn a_7z_or_rar_keeps_its_exact_name_inside_a_checksum_folder() {
         assert_eq!(
             destination.file_name().unwrap().to_string_lossy(),
             name,
-            "the exact file name stays: {destination:?}"
+            "the exact file name stays"
         );
         let quarantine = fx.root().join(QUARANTINE_DIRECTORY_NAME);
         assert_eq!(
             destination.parent().unwrap().parent().unwrap().parent(),
             Some(quarantine.as_path()),
-            "bucket/<checksum>/<name>: {destination:?}"
+            "the layout is bucket/<checksum>/<name>"
         );
     }
 }
