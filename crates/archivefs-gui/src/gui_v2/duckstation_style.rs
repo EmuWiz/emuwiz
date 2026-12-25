@@ -88,7 +88,7 @@ fn stores() -> Result<DuckStationStores, String> {
 /// The DuckStation Play starts and the disc's own serial. Reads the disc.
 fn discover(path: &Path) -> Result<DuckSetup, String> {
     let found = installation::play_installation()?;
-    graphics::require_started(&found.settings_file)?;
+    graphics::require_started(&found.settings_file())?;
     let serial = disc_serial(path)?;
     let game_ini = game_ini_path(&found.game_settings_dir(), &serial)?;
     let stores = stores()?;
