@@ -707,7 +707,7 @@ fn undo_preview_choice(journal: &BesideJournal, data_root: &Path) -> String {
             "This version is the one Play uses. After the undo Play goes back to the Flatpak {app_id}."
         ),
         ChoiceAfterUndo::NothingBefore => "This version is the one Play uses. After the undo Play works again as it did before you chose this version.".into(),
-        ChoiceAfterUndo::Gone(_) => "This version is the one Play uses. After the undo Play goes back to your own copy, which can't be found now. Your choice is kept for when it is back.".into(),
+        ChoiceAfterUndo::Gone => "This version is the one Play uses. After the undo Play goes back to your own copy, which can't be found now. Your choice is kept for when it is back.".into(),
         ChoiceAfterUndo::Unknown => "This version is the one Play uses. After the undo Play follows its usual rule: it uses the only copy left, or asks when there are several.".into(),
     }
 }
@@ -716,7 +716,7 @@ enum ChoiceAfterUndo {
     Back(crate::emulator_install_choice::Choice),
     NothingBefore,
     /// The earlier choice is a program that cannot be found now (kept as it is).
-    Gone(PathBuf),
+    Gone,
     Unknown,
 }
 
@@ -735,7 +735,7 @@ fn undo_choice_outcome(journal: &BesideJournal) -> ChoiceAfterUndo {
         Some(Choice::Path { path }) if path.is_file() => {
             ChoiceAfterUndo::Back(Choice::Path { path })
         }
-        Some(Choice::Path { path }) => ChoiceAfterUndo::Gone(path),
+        Some(Choice::Path { .. }) => ChoiceAfterUndo::Gone,
         Some(flatpak @ Choice::Flatpak { .. }) => ChoiceAfterUndo::Back(flatpak),
     }
 }
