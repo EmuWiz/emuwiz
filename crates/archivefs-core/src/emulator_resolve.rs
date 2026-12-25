@@ -576,13 +576,6 @@ pub fn enrich_with(
                         VersionSource::FileName,
                         VersionConfidence::FileName,
                     );
-                } else if is_image && let Some(v) = appimage_version(&real) {
-                    set_version(
-                        &mut i,
-                        v,
-                        VersionSource::PackageMetadata,
-                        VersionConfidence::PackageMetadata,
-                    );
                 } else if let Some(v) = sibling_name_version(&real) {
                     // The player's own naming: a link such as
                     // `Cemu-2.6-x86_64.AppImage` pointing at this file.
@@ -591,6 +584,13 @@ pub fn enrich_with(
                         v,
                         VersionSource::FileName,
                         VersionConfidence::FileName,
+                    );
+                } else if is_image && let Some(v) = appimage_version(&real) {
+                    set_version(
+                        &mut i,
+                        v,
+                        VersionSource::PackageMetadata,
+                        VersionConfidence::PackageMetadata,
                     );
                 }
             }
@@ -1446,6 +1446,37 @@ mod tests {
         assert_eq!(sibling_name_version(&real), None);
         std::os::unix::fs::symlink(&real, real.with_file_name("Cemu-2.6-x86_64.AppImage")).unwrap();
         assert_eq!(sibling_name_version(&real).as_deref(), Some("2.6"));
+    }
+
+    /// Cemu's AppImage lists only its first release in its own metadata
+    /// (2.0) though it is 2.6: the player's link name is the better witness.
+    #[test]
+    fn a_link_name_beats_an_appimages_stale_own_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let real = home.join("Applications/Cemu/Cemu.AppImage");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"x").unwrap();
+        std::os::unix::fs::symlink(
+            &real,
+            home.join("Applications/Cemu/Cemu-2.6-x86_64.AppImage"),
+        )
+        .unwrap();
+        let mut inv = EmulatorInventory::default();
+        enrich_with(
+            &mut inv,
+            Some(&home),
+            &[],
+            &|_| None,
+            &[("Cemu".to_string(), real.clone(), false)],
+            &|_| Some("2.0".to_string()),
+        );
+        let cemu = inv
+            .installations
+            .iter()
+            .find(|i| i.emulator == InventoryEmulator::Cemu)
+            .unwrap();
+        assert_eq!(cemu.version.as_deref(), Some("2.6"));
     }
 
     #[test]

@@ -237,7 +237,9 @@ pub struct PlannedUpdate {
 #[must_use]
 pub fn bulk_update_plan(rows: &[UpdateCentreRow], prefs: &MaintenancePrefs) -> Vec<PlannedUpdate> {
     rows.iter()
-        .filter(|r| r.result.status == UpdateStatus::UpdateAvailable)
+        .filter(|r| {
+            r.result.status == UpdateStatus::UpdateAvailable && r.result.installed_version.is_some()
+        })
         .filter_map(|row| {
             let result = &row.result;
             let to = result.available_version.clone()?;

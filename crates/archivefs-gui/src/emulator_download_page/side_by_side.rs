@@ -50,7 +50,7 @@ impl EmulatorDownloadPageState {
         ui.separator();
         ui.heading("Side-by-side AppImage review");
         ui.label("Review a curated release and an optional local artifact. Review never downloads an AppImage, installs files, runs it, or changes the selected executable.");
-        ui.label("These catalogue lanes are review candidates; installation remains unavailable until the publication boundary is reviewed.");
+        ui.label("EmuWiz cannot install a second copy next to your current one yet. To get a newer version, use Update on the Emulators page: it keeps the old file and Undo puts it back.");
         for spec in Self::managed_specs() {
             ui.push_id(("side-by-side",spec.id),|ui| {
                 ui.group(|ui| {
