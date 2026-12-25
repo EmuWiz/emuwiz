@@ -11074,13 +11074,6 @@ fn show_dat_details(
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
 
-    if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
-        action = Some(verify_action);
-    }
-    if view.audit.is_some() {
-        show_last_folder(ui, view);
-        ui.add_space(12.0);
-    }
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
     }
@@ -11088,25 +11081,6 @@ fn show_dat_details(
         action = Some(health_action);
     }
     verify_summary::show(ui, view);
-
-    if action.is_none()
-        && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
-    {
-        action = Some(coverage_action);
-    }
-
-    egui::CollapsingHeader::new("Your No-Intro packs")
-        .default_open(cfg!(test))
-        .show(ui, |ui| {
-            verify_summary::show_no_intro(ui, view);
-            if let Some(asked) = show_no_intro_details(ui, view) {
-                action = Some(asked);
-            }
-            ui.add_space(10.0);
-        });
-    if action.is_some() {
-        ui.ctx().request_repaint();
-    }
 
     if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
         && let Some(job_action) = show_running_job(ui, running)
@@ -11121,6 +11095,33 @@ fn show_dat_details(
         .id_salt("advanced-catalogue-management")
         .default_open(ui_state.advanced_open.unwrap_or(cfg!(test)))
         .show(ui, |ui| {
+            ui.add_space(12.0);
+            // Specialist checks and per-pack detail: not needed to get
+            // catalogues, use them and see what was identified.
+            if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
+                action = Some(verify_action);
+            }
+            if view.audit.is_some() {
+                show_last_folder(ui, view);
+                ui.add_space(12.0);
+            }
+            if action.is_none()
+                && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
+            {
+                action = Some(coverage_action);
+            }
+            egui::CollapsingHeader::new("Your No-Intro packs")
+                .default_open(cfg!(test))
+                .show(ui, |ui| {
+                    verify_summary::show_no_intro(ui, view);
+                    if let Some(asked) = show_no_intro_details(ui, view) {
+                        action = Some(asked);
+                    }
+                    ui.add_space(10.0);
+                });
+            if action.is_some() {
+                ui.ctx().request_repaint();
+            }
             ui.add_space(12.0);
             if action.is_none()
                 && let Some(managed_action) = show_managed_dat_sources_section(ui, view, ui_state)
