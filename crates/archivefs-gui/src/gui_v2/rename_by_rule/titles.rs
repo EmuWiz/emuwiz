@@ -131,6 +131,12 @@ pub(super) fn suggestion(row: &RuleRow) -> Option<&CandidateName> {
 /// What would change for one row, if anything. A typed title wins, then the
 /// person's rule, then a verified name, then a suggestion they accepted.
 pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Option<NewTitle> {
+    // A title the person typed is theirs for any game: it changes only what
+    // EmuWiz shows, never a file.
+    if let Some(title) = titles.typed.get(&row.source) {
+        let new = NewTitle::Typed(title.clone());
+        return (new.text() != row.title).then_some(new);
+    }
     if !title_only(&row.source) {
         return None;
     }
@@ -353,6 +359,35 @@ pub(super) fn cell(
     .inner
 }
 
+/// On a game no catalogue names, and on one whose typed title is waiting:
+/// the way to a title of the person's own. True when "Give it a title
+/// yourself" (or "Edit title") is pressed.
+pub(super) fn offer_own_title(
+    ui: &mut egui::Ui,
+    row: &RuleRow,
+    new: Option<&NewTitle>,
+    not_in_any_list: bool,
+) -> bool {
+    if let Some(new) = new {
+        ui.label(
+            egui::RichText::new(format!("Title: {}. The file keeps its name.", new.text()))
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+        return ui.small_button("Edit title").clicked();
+    }
+    let _ = row;
+    not_in_any_list
+        && ui
+            .small_button(OWN_TITLE_BUTTON)
+            .on_hover_text(OWN_TITLE_HOVER)
+            .clicked()
+}
+
+pub(super) const OWN_TITLE_BUTTON: &str = "Give it a title yourself";
+pub(super) const OWN_TITLE_HOVER: &str =
+    "Changes only the title EmuWiz shows. The file keeps its name.";
+
 /// The toolbar button, the typing box and the confirmation.
 pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     let count = pending(&state.rows, &state.excluded, state.kind, &state.titles).len();
@@ -536,5 +571,16 @@ impl TitleHistory {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod own_title_tests {
+    use super::*;
+
+    #[test]
+    fn the_words_say_the_file_keeps_its_name() {
+        assert!(OWN_TITLE_HOVER.contains("keeps its name"));
+        assert_eq!(OWN_TITLE_BUTTON, "Give it a title yourself");
     }
 }

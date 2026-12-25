@@ -1021,6 +1021,15 @@ fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
     let mut page = fixture.page();
     let step = use_step(&page).expect("offered");
     assert!(page.view().ready_pack.is_some(), "beside TOSEC too");
+    let summary = front::summary(&page.view());
+    assert!(
+        summary
+            .needs_you
+            .iter()
+            .any(|line| line.contains("ready to use")),
+        "{:?}",
+        summary.needs_you
+    );
     no_row_is_wider_than_the_window(&page.view());
     assert!(page.take_status_step(&step));
     page.wait_tosec_job();

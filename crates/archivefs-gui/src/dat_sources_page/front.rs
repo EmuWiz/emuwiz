@@ -64,6 +64,8 @@ pub(super) fn show(
         }
         show_errors(ui, view);
         ui.separator();
+        show_summary(ui, view);
+        ui.separator();
         for (status, installed) in family_status_panel::statuses(view) {
             let asked = show_family(ui, view, &status, installed);
             action = action.take().or(asked);
@@ -269,6 +271,92 @@ fn show_no_intro_question(
 }
 
 /// Why the last thing asked for was not done, whichever import it was.
+/// The three groups the rows below fall into, in one line each: what works,
+/// what needs the person, and what EmuWiz does by itself. Counts only what
+/// the page already holds; every family has its own row and button below.
+pub(super) struct Summary {
+    pub working: Vec<&'static str>,
+    pub needs_you: Vec<String>,
+    pub by_itself: Vec<&'static str>,
+}
+
+pub(super) fn summary(view: &DatSourcesPageView) -> Summary {
+    use archivefs_core::dat::catalogue_status::{Family, UpdateWay};
+    let mut summary = Summary {
+        working: Vec::new(),
+        needs_you: Vec::new(),
+        by_itself: Vec::new(),
+    };
+    for (status, installed) in family_status_panel::statuses(view) {
+        let ready = view.ready_pack.is_some() && status.family == Family::Tosec;
+        if installed > 0 {
+            summary.working.push(status.name);
+        }
+        if ready {
+            summary.needs_you.push(format!(
+                "{}: a downloaded pack is ready to use",
+                status.name
+            ));
+        } else if installed == 0 {
+            match status.way {
+                UpdateWay::Automatic | UpdateWay::AutomaticNotSetUp => {
+                    summary.by_itself.push(status.name)
+                }
+                UpdateWay::ImportPack | UpdateWay::SuppliedByYou => summary
+                    .needs_you
+                    .push(format!("{}: add its file or pack", status.name)),
+            }
+        }
+    }
+    if view.load_error.is_some() {
+        summary
+            .needs_you
+            .push("The catalogue list could not be loaded".to_string());
+    }
+    summary
+}
+
+fn show_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+    let summary = summary(view);
+    let line = |ui: &mut egui::Ui, mark: &str, tone, text: String| {
+        ui.horizontal_wrapped(|ui| {
+            widgets::status_badge(ui, mark, tone);
+            ui.add(egui::Label::new(text).wrap());
+        });
+    };
+    if summary.working.is_empty() {
+        line(
+            ui,
+            "Working",
+            widgets::StatusTone::Pending,
+            "No catalogue is in use yet.".to_string(),
+        );
+    } else {
+        line(
+            ui,
+            "Working",
+            widgets::StatusTone::Success,
+            summary.working.join(", "),
+        );
+    }
+    if !summary.needs_you.is_empty() {
+        line(
+            ui,
+            "Needs you",
+            widgets::StatusTone::Warning,
+            summary.needs_you.join(" · "),
+        );
+    }
+    if !summary.by_itself.is_empty() {
+        line(
+            ui,
+            "EmuWiz can do it",
+            widgets::StatusTone::Info,
+            format!("{}: press its button below", summary.by_itself.join(", ")),
+        );
+    }
+}
+
 fn show_errors(ui: &mut egui::Ui, view: &DatSourcesPageView) {
     let errors: std::collections::BTreeSet<&String> = [
         &view.action_error,
