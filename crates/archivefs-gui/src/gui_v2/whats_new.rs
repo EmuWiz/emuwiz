@@ -62,24 +62,24 @@ pub(super) fn entries() -> Vec<Entry> {
                 line: "Review update opens a window with the installed version, the new version, where it is installed and how to go back. The download shows how far it is and has a Cancel button.",
                 button: "Open Emulator Setup",
                 route: Route::Section(Section::Emulators),
-                limit: "The size of the download is not shown before it starts. Updated is said only after EmuWiz has read the new version; the old program is kept, and Undo puts it back.",
+                limit: "The download size is shown first if the publisher states it. Updated is said only after EmuWiz has read the new version; the old program is kept, and Undo puts it back.",
             },
             find: "Emulator Setup, on a copy that has an update: Review update.",
             picture: None,
         },
-        // RC-CONDITIONAL: the joined side-by-side head.
         Entry {
             card: Card {
                 title: "Another version of an emulator, side by side",
                 icon: NavIcon::Stack,
-                line: "Install the newest official release of PPSSPP or Cemu next to the one you have, with its own settings and saves. Play stays on your version until you choose the other one.",
+                line: "Install the newest official release of PPSSPP next to the one you have, with its own settings and saves. Play stays on your version until you choose the other one.",
                 button: "Open Emulator Setup",
                 route: Route::Section(Section::Emulators),
-                limit: "PPSSPP and Cemu only. Sharing your existing settings and saves is not offered yet: EmuWiz must first be able to back them up safely. A separate copy is separate only if started from EmuWiz.",
+                limit: "PPSSPP only, and separate only when you start it from EmuWiz: opened another way, it uses your normal settings and saves.",
             },
-            find: "Emulator Setup, on the PPSSPP or Cemu card: Another version, then Install another version.",
+            find: "Emulator Setup, on the PPSSPP card: Another version, then Install another version.",
             picture: None,
         },
+        // RC-CONDITIONAL: window: Save Centre's list and one restore.
         Entry {
             card: Card {
                 title: "Save Centre shows saves, not settings files",
@@ -129,6 +129,7 @@ pub(super) fn entries() -> Vec<Entry> {
             find: "Game Library, open the game, then the Play area.",
             picture: None,
         },
+        // RC-CONDITIONAL: window: the Museum steps.
         Entry {
             card: Card {
                 title: "The Museum says which RetroArch and core Explore uses",
@@ -147,13 +148,12 @@ pub(super) fn entries() -> Vec<Entry> {
 /// One line each. Only changes a player can notice.
 pub(super) fn smaller_improvements() -> &'static [&'static str] {
     &[
-        // RC-CONDITIONAL: window evidence that a disc plays from its ZIP.
-        "A PlayStation 1 or 2, PSP, Xbox or Xbox 360 disc in a ZIP can be played from there: EmuWiz unpacks the disc to a temporary copy, plays it and removes the copy when you close the emulator.",
         "Emulators has a section Your own emulators: register an emulator EmuWiz does not list, such as a build you made yourself. It is used only when you choose it.",
-        "When Play is not possible, the game's page says what is missing and, for most causes, the step to take. An emulator that started and then stopped with an error is reported in those words.",
+        "When Play is not possible, the game's page says what is missing and, for most causes, the step to take.",
+        // RC-CONDITIONAL: the late side-by-side head and ROSETTA's window run.
+        "An emulator that started and then stopped with an error is reported in those words.",
         "A game whose drive is away says whether the drive is not connected or not answering, and offers Open Game Folders, which lists each folder and whether its drive can be reached.",
-        // RC-CONDITIONAL: window run J6.
-        "Save Centre can forget a disconnected drive with Forget this drive. Only EmuWiz's list changes: no save, backup or snapshot is deleted, and the saves are found again when the drive is back.",
+        "Save Centre can forget a disconnected drive with Forget this drive. Only EmuWiz's list changes: no save, backup or snapshot is deleted.",
         "Get a catalogue on a game's page opens DAT Catalogues at the catalogue for that game's system.",
         "Rename Games says before any check when none of the listed games' systems has a catalogue, and offers Tidy up names instead. A game no catalogue names can be given a title; its file keeps its name.",
         "A disc in an archive whose tracks all match one catalogue game exactly, and whose only difference is the cue sheet, now counts as verified and says so.",
@@ -166,6 +166,17 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
         "Systems that had no picture of their own now have a drawn stand-in, and Mr Wizzy has three faces in Ask Mr Wizzy: smiling, thinking and sorry.",
         "The question Upgrade your library database? now names the room the safety copy needs and where, and the button stays off while there is too little.",
         "When another copy of EmuWiz is in the way, automatic identification waits, tries again after 30 seconds and names the process it is waiting for.",
+        // RC-CONDITIONAL: window: the count line on DAT Catalogues.
+        "DAT Catalogues says where its games number comes from, and Game Library, How your library adds up, counts every record EmuWiz keeps: games shown, missing games, older versions and removed folders.",
+        // RC-CONDITIONAL: window: the one-click setup with a real download, and Play of a PSP game.
+        "Set up what my library is missing, on the Emulators page, now fetches the emulators it offers. Before, it answered for most of them that they could not be set up automatically.",
+        // RC-CONDITIONAL: window: the TOSEC question not coming back for an unchanged pack.
+        "DAT Catalogues no longer asks again whether to start using a TOSEC pack that has not changed.",
+        // RC-CONDITIONAL: window: the Needs setup page for a system without a catalogue.
+        "For a system with no catalogue set up, Check My Games now starts with the button Import verification data…, uses the system's everyday name, and says who publishes the catalogue where that is known.",
+        // RC-CONDITIONAL: window: the Apple IIGS lists.
+        "Catalogues that an older version filed under the wrong system by itself, such as the Apple IIGS lists under Apple II, are now filed under the right one, with Undo. A system you chose is never changed.",
+        "Folders of Commodore CDTV games are now recognised under their usual names. This is built and tested, but was not yet seen in a window.",
     ]
 }
 
@@ -173,23 +184,39 @@ pub(super) fn smaller_improvements() -> &'static [&'static str] {
 pub(super) fn what_to_know() -> &'static [&'static str] {
     &[
         "Picture styles for PlayStation 1, PlayStation 2, GameCube and Wii games are not offered in this build.",
+        "A PlayStation 1 or 2, PSP, Xbox or Xbox 360 disc in a ZIP has a Play from ZIP button. A game was not yet seen playing this way.",
+        "For PSP, Play from ZIP was seen to unpack the disc to a temporary copy and to remove the copy when the emulator closed; the other four systems were not tried.",
         "A disc is unpacked for play from a ZIP file only, not from a 7z or RAR file, and the temporary copy needs room on your drive.",
         "A Nintendo DS game inside a ZIP, 7z or RAR is not started, because its save would be lost.",
+        // RC-CONDITIONAL: the late side-by-side head and ROSETTA's window run.
+        "Play reports an emulator that stops with an error within a minute of starting. One that closes at once without an error is not reported, and DOSBox, ScummVM and Amiberry are not covered yet.",
         "EmuWiz fetches only some catalogues itself. No-Intro and TOSEC packs are downloaded by you in a browser; the one list it adds by itself is libretro's Sharp X68000 list.",
+        "A catalogue you filed under another system stays there until you press the button on its row, for example Use Apple IIGS; Undo takes the system off again.",
         "EmuWiz renames or moves files only when you confirm it, or when you have ticked Organise newly confirmed games automatically. Undo puts them back.",
         "7z and RAR files are never renamed by any tool.",
         "An emulator you registered yourself is started as you described it; EmuWiz cannot back up, restore or update it.",
         "The Play sessions & save history page only looks: a snapshot it shows as kept cannot be put back from that page yet.",
         "With Play with cheats in RetroArch, settings you change are not kept when you have no settings file yet.",
         "Renaming can still wait for a drive that does not answer.",
-        // RC-CONDITIONAL: the final sentence comes with the head that searches game folders.
-        "Searching a very large game folder can take many minutes. Other changes to your library wait until it has finished.",
+        "Renaming one game: while Preview or Rename is working on a large file or a slow drive, the window does not respond until it is done.",
+        "Searching a very large game folder can take many minutes.",
+        "Until a search has finished or you cancel it, EmuWiz cannot save other changes to your library (a star, a title, a collection): it says so, and you make the change again afterwards.",
+        "Cancel stops the search when the folder it is saving is finished, which can take a few minutes for a very large one; the window says Cancelling until then. What the search has already saved is kept.",
         "A game folder that cannot be reached can be switched off with Disable on the Sources page, but it cannot be removed or pointed to its new place from the main window yet.",
-        // RC-CONDITIONAL: stays or goes with the side-by-side card.
-        "A second version of an emulator is offered for PPSSPP and Cemu only, with its own settings and saves; one that shares your existing settings and saves is not offered yet.",
+        "A folder named for the MSX turbo R (for example “msx-turbo”) is not recognised by itself, because EmuWiz has no MSX turbo R system yet.",
+        "Detect Systems asks about such a folder, with MSX filled in as a suggestion, and nothing is saved until you press the button.",
+        "A second version of an emulator is offered for PPSSPP only, with its own settings and saves; one that shares your existing settings and saves is not offered yet.",
+        "If you open a second version another way, such as from your file manager or a shortcut of your own, it uses your normal settings and saves, and a newer version could change them.",
+        "Saves a second version keeps in its own folder are not listed in Save Centre and not kept before play yet.",
+        "A version installed later starts with new, empty settings and saves, also after an Undo; the kept folder is not used again by itself.",
+        // RC-CONDITIONAL: ORACLE to confirm for the final build; not found in the second-version words.
+        "After moving an emulator's folder, EmuWiz may refuse to update it there; Play is not affected.",
         "Emulator updates and their Undo are on the Emulator Setup page, not yet in History & Undo.",
-        "EmuWiz fetches only these emulators itself, and only a release it can check: PCSX2, PPSSPP, RPCS3, xemu, Amiberry, Flycast, Cemu, RMG, Snes9x and mGBA. Others you install; EmuWiz then finds them.",
-        "A Download button for one emulator exists for PCSX2 and PPSSPP only; the other eight come with Set up what my library is missing, on the Emulators page.",
+        "Updating an emulator that is installed as a Flatpak is built, but was not tested in a window.",
+        "A Download button for one emulator exists for PCSX2 and PPSSPP only: Download emulator on the Emulator Setup page, and Download PCSX2 or Download PPSSPP when you set up for a game.",
+        "“Set up what my library is missing” fetches PCSX2, PPSSPP, RPCS3 and xemu. Flycast, RMG, mGBA and Amiberry you install yourself: Play does not use EmuWiz's own copy of those yet.",
+        "Wii U: Play works only with a Cemu installed as a normal program. A Cemu that comes as an AppImage file can be listed and updated, but Play is off for it and says why.",
+        "No screen offers to download Cemu.",
         "An emulator's channel, such as Stable, Beta or Nightly, is shown under Advanced details, but you cannot choose between channels yet.",
         "A RetroArch PlayStation memory card kept as a .srm file appears in Save Centre as a memory card and again as a game save for each save on it; it is the same file.",
         "Save Centre looks in your emulators' save folders. A RetroArch save kept beside its game may not be listed there; Rename Games still renames it with its game.",
