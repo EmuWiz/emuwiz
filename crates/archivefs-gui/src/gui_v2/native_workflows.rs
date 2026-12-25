@@ -8854,7 +8854,10 @@ fn lifecycle_beside_section(ui: &mut egui::Ui, app: &mut ArchiveFsApp, emulator_
             } else {
                 ""
             };
-            ui.label(format!("If you undo this installation: {}{kept}", copy.undo_note));
+            ui.label(format!(
+                "If you undo this installation: {}{kept}",
+                copy.undo_note
+            ));
         }
         // Undo is not offered while the copy is open (the engine refuses it too).
         let is_open = OPEN_ONCE.lock().is_ok_and(|map| {
@@ -9056,12 +9059,13 @@ fn lifecycle_setup_installations(
         view.iter().collect();
     // A card stays for a found copy, a selected one, or a saved choice (also
     // one whose program is gone: the reason and "Forget" live on the card).
-    let has_card = |projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection| {
-        !projection.installations.is_empty()
-            || projection.selected.is_some()
-            || projection.stale_selected
-            || choices.contains_key(&projection.emulator_id.to_ascii_lowercase())
-    };
+    let has_card =
+        |projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection| {
+            !projection.installations.is_empty()
+                || projection.selected.is_some()
+                || projection.stale_selected
+                || choices.contains_key(&projection.emulator_id.to_ascii_lowercase())
+        };
     view_order.sort_by_key(|projection| !has_card(projection));
     // Emulators nothing was found for are one line each in one shut section at
     // the bottom, so the page stays as long as what the person actually has.
