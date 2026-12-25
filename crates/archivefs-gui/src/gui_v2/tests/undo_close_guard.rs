@@ -104,6 +104,29 @@ fn a_running_organise_undo_holds_back_a_scan_a_reload_and_renaming() {
     assert!(!app.catalogue_being_changed());
 }
 
+/// Final acceptance (2026-12-25): the one-game Rename card uses the same
+/// "something is changing the library" check as every other starter, and says
+/// why it waits in the words of what is running.
+#[test]
+fn the_one_game_rename_card_waits_for_any_change_and_says_why() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    frame(&context, &mut app, SIZE);
+    assert!(!app.catalogue_being_changed());
+    assert_eq!(
+        app.change_running_notice(),
+        super::super::game_rename::CHANGE_RUNNING_NOTICE
+    );
+    app.folder_check.organise.pretend_undo_running();
+    assert!(app.catalogue_being_changed());
+    assert_eq!(
+        app.change_running_notice(),
+        super::super::rename_scope::ORGANISE_RUNNING_NOTICE,
+        "Organise Library has its own sentence"
+    );
+    app.folder_check.organise.stop_pretending();
+}
+
 /// A close asked for during an Undo must not wait for a mouse move to be
 /// noticed: the window keeps asking for a repaint while a change runs.
 #[test]

@@ -7447,6 +7447,89 @@ fn a_busy_library_at_the_first_game_changes_nothing_and_locks_nothing() {
     assert_eq!(lib.id_at(&lib.game), Some(lib.id));
 }
 
+/// Final acceptance (2026-12-25), concurrency: two approved renames of the SAME
+/// game start at the same moment (two windows of the engine, each with its own
+/// library connection). Exactly one renames it; the other is refused with a
+/// reason and changes nothing. The files, the library row and the History are
+/// consistent afterwards (one name on disk, the same record, nothing locked)
+/// and the winner's Undo puts it all back.
+#[test]
+fn two_renames_of_one_game_at_once_apply_exactly_one() {
+    use super::game_rename::rename_lock;
+    for round in 0..6 {
+        let lib = Lib::new("Quest.nes", Some("nes"));
+        let renamed = lib.root.join("nes").join("Quest (USA).nes");
+        let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+        let first = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+        let second = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+        let db_a = crate::Database::open_or_create(lib.db.path()).unwrap();
+        let db_b = crate::Database::open_or_create(lib.db.path()).unwrap();
+        let journal = lib.journal();
+        let start = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let run = |approval: RenameApproval, db: crate::Database| {
+                let (preview, journal, start) = (&preview, &journal, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    super::game_rename::apply_game_rename(
+                        preview,
+                        &approval,
+                        &db,
+                        journal,
+                        &no_cancel(),
+                        &none(),
+                    )
+                })
+            };
+            let a = run(first, db_a);
+            let b = run(second, db_b);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let oks = [&a, &b].iter().filter(|result| result.is_ok()).count();
+        assert_eq!(oks, 1, "round {round}: exactly one applies: {a:?} / {b:?}");
+        let refused = [&a, &b]
+            .into_iter()
+            .find_map(|result| result.as_ref().err())
+            .expect("the other is refused");
+        assert!(!refused.trim().is_empty(), "round {round}: says why");
+        assert!(
+            renamed.exists() && !lib.game.exists(),
+            "round {round}: one name on disk"
+        );
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"NES\x1a synthetic rom");
+        assert_eq!(
+            lib.id_at(&renamed),
+            Some(lib.id),
+            "round {round}: same record"
+        );
+        assert_eq!(lib.id_at(&lib.game), None, "round {round}: no old row");
+        let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&journal);
+        assert!(problems.is_empty(), "round {round}: History readable");
+        for record in &journals {
+            assert!(
+                rename_lock(record).is_none(),
+                "round {round}: nothing left locked: {:?}",
+                record.state
+            );
+        }
+        let winner = [&a, &b]
+            .into_iter()
+            .find_map(|result| result.as_ref().ok())
+            .unwrap();
+        super::game_rename::undo_rename_group(
+            &journal,
+            &winner.transaction.transaction_id,
+            &no_cancel(),
+        )
+        .expect("the winner's Undo works");
+        assert!(
+            lib.game.exists() && !renamed.exists(),
+            "round {round}: back"
+        );
+        assert_eq!(lib.id_at(&lib.game), Some(lib.id));
+    }
+}
+
 /// ORACLE review B1 (2026-12-25): for every state recovery knows, a record
 /// that moved nothing locks nothing (the same game can be renamed again),
 /// and a record that locks a game names a way out that frees it: the card's

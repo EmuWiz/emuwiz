@@ -573,13 +573,15 @@ impl App {
                 // The library is being read: the list after a rename would
                 // not be read again, so the old name could stay on screen.
                 let loading = self.load_job.is_some();
-                let organising = self.folder_check.organise.changing();
+                // The one check every other starter makes: a bulk rename, an
+                // Undo or an organisation that is writing to the library now.
+                let organising = self.catalogue_being_changed();
                 if ui
                     .add_enabled(ready && !loading && !organising, egui::Button::new("Rename"))
                     .on_disabled_hover_text(if loading {
                         super::library::APPLY_AFTER_LOADING
                     } else if organising {
-                        super::rename_scope::ORGANISE_RUNNING_NOTICE
+                        self.change_running_notice()
                     } else {
                         "Preview first."
                     })
@@ -593,8 +595,8 @@ impl App {
             });
             if self.load_job.is_some() {
                 ui.label(super::library::APPLY_AFTER_LOADING);
-            } else if self.folder_check.organise.changing() {
-                ui.label(super::rename_scope::ORGANISE_RUNNING_NOTICE);
+            } else if self.catalogue_being_changed() {
+                ui.label(self.change_running_notice());
             }
             match &self.game_rename.preview {
                 Some(Ok(preview)) => {
@@ -758,4 +760,20 @@ pub(super) fn artwork_preview_line(
         ));
     }
     Some(line)
+}
+
+/// Said on the card while another change to the library's files is running.
+pub(super) const CHANGE_RUNNING_NOTICE: &str = "A rename or an Undo is changing your library. Wait for it to finish, then try again. Nothing was started.";
+
+impl App {
+    /// The words for the card's disabled Rename: Organise Library has its own
+    /// sentence; any other writer (a bulk rename, an Undo in History) the
+    /// general one.
+    pub(super) fn change_running_notice(&self) -> &'static str {
+        if self.folder_check.organise.changing() {
+            super::rename_scope::ORGANISE_RUNNING_NOTICE
+        } else {
+            CHANGE_RUNNING_NOTICE
+        }
+    }
 }
