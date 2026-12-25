@@ -9765,7 +9765,9 @@ fn choose_binding(
         Ok(()) => {
             data.remove::<bool>(not_saved_key);
         }
-        Err(_) => data.insert_temp(not_saved_key, true),
+        Err(_) => {
+            data.insert_temp(not_saved_key, true);
+        }
     });
     app.emulator_readiness
         .installation_choice_changed(emulator_id);
