@@ -959,10 +959,13 @@ mod tests {
     #[test]
     fn the_exhibit_window_opens_wide_and_tall_in_a_large_window() {
         let (width, height) = exhibit_window_size(egui::vec2(2200.0, 1200.0), false);
-        assert!(width >= 900.0 && width <= 1000.0, "{width}");
+        assert!((900.0..=1000.0).contains(&width), "{width}");
         assert!(height >= 800.0, "{height}");
         let (small_w, small_h) = exhibit_window_size(egui::vec2(700.0, 500.0), false);
-        assert!(small_w <= 700.0 && small_h <= 450.0, "{small_w} x {small_h}");
+        assert!(
+            small_w <= 700.0 && small_h <= 450.0,
+            "{small_w} x {small_h}"
+        );
     }
 
     /// The exhibit window once opened in the top left corner, over the sidebar.
