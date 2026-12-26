@@ -504,7 +504,8 @@ pub(crate) fn show_rebind_dialog(
         ui.set_width(width);
         ui.heading("Check this game folder");
         ui.add_space(6.0);
-        egui::ScrollArea::vertical().min_scrolled_height(200.0)
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(200.0)
             .id_salt("check_game_folder_text")
             .max_height((screen.y - 260.0).max(120.0))
             .auto_shrink([false, true])

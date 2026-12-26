@@ -189,7 +189,8 @@ fn bounded_box<R>(ui: &mut egui::Ui, path: &Path, content: impl FnOnce(&mut egui
     let max_height = (ui.available_height() * BOX_SHARE).max(BOX_MIN_HEIGHT);
     egui::Frame::group(ui.style())
         .show(ui, |ui| {
-            egui::ScrollArea::vertical().min_scrolled_height(200.0)
+            egui::ScrollArea::vertical()
+                .min_scrolled_height(200.0)
                 .id_salt(("computer-play-box", path))
                 .max_height(max_height)
                 .auto_shrink([false, true])

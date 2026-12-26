@@ -498,7 +498,8 @@ fn show(ui: &mut egui::Ui, state: &mut State, app: &mut App<'_>) {
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().min_scrolled_height(200.0)
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(200.0)
                     .id_salt("homebrew_details")
                     .max_height(height)
                     .auto_shrink([false, false])
@@ -613,7 +614,8 @@ fn list(ui: &mut egui::Ui, state: &mut State, found: &[usize], height: f32) {
         return;
     }
     let spacing = ui.spacing().item_spacing.y;
-    egui::ScrollArea::vertical().min_scrolled_height(200.0)
+    egui::ScrollArea::vertical()
+        .min_scrolled_height(200.0)
         .id_salt("homebrew_entries")
         .max_height(height)
         .auto_shrink([false, false])

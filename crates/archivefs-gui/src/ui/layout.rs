@@ -141,7 +141,10 @@ mod tests {
             });
         });
         assert!(heights[0] >= 60.0 && heights[0] <= 360.0);
-        assert_eq!(heights[1], 210.0, "below the first screen: the middle of the range, never the minimum");
+        assert_eq!(
+            heights[1], 210.0,
+            "below the first screen: the middle of the range, never the minimum"
+        );
     }
 
     #[test]

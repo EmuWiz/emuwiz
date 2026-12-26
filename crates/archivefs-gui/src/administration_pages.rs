@@ -106,7 +106,8 @@ pub(super) fn show_library_view_plan_summary(
     ui.ctx().data_mut(|data| data.insert_temp(page_id, page));
     egui::ScrollArea::vertical()
         .id_salt("library_view_plan_details")
-        .max_height(240.0).min_scrolled_height(240.0)
+        .max_height(240.0)
+        .min_scrolled_height(240.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for entry in visible.into_iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
@@ -140,7 +141,8 @@ pub(super) fn show_library_view_source_selection(
         );
         egui::ScrollArea::vertical()
             .id_salt("library_view_form_sources")
-            .max_height(210.0).min_scrolled_height(210.0)
+            .max_height(210.0)
+            .min_scrolled_height(210.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if sources.is_empty() {
@@ -176,7 +178,8 @@ pub(super) fn show_library_view_platform_selection(
         );
         egui::ScrollArea::vertical()
             .id_salt("library_view_form_platforms")
-            .max_height(210.0).min_scrolled_height(210.0)
+            .max_height(210.0)
+            .min_scrolled_height(210.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for platform in canonical_platform_names() {
@@ -417,7 +420,8 @@ pub(super) fn show_library_views_editor(
     } else {
         egui::ScrollArea::vertical()
             .id_salt("library_views_list")
-            .max_height(320.0).min_scrolled_height(320.0)
+            .max_height(320.0)
+            .min_scrolled_height(320.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for view in views {
@@ -1208,7 +1212,8 @@ pub(super) fn show_mount_page(
         return action;
     }
 
-    egui::ScrollArea::vertical().min_scrolled_height(200.0)
+    egui::ScrollArea::vertical()
+        .min_scrolled_height(200.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let mut toggle: Option<(PathBuf, bool)> = None;
@@ -1401,7 +1406,8 @@ pub(super) fn show_active_mounts_page(
         });
     }
     ui.separator();
-    egui::ScrollArea::vertical().min_scrolled_height(200.0)
+    egui::ScrollArea::vertical()
+        .min_scrolled_height(200.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for item in &mounted {
@@ -3604,7 +3610,8 @@ pub(super) fn show_duplicate_review_panel(
     ui.strong("Likely duplicate groups");
     egui::ScrollArea::vertical()
         .id_salt("duplicate_group_list")
-        .max_height(180.0).min_scrolled_height(180.0)
+        .max_height(180.0)
+        .min_scrolled_height(180.0)
         .show(ui, |ui| {
             for index in &visible {
                 let group = &report.groups[*index];
@@ -4380,7 +4387,8 @@ pub(super) fn show_health_dashboard_panel(
     ui.strong("Health issues");
     egui::ScrollArea::vertical()
         .id_salt("health_issue_list")
-        .max_height(220.0).min_scrolled_height(220.0)
+        .max_height(220.0)
+        .min_scrolled_height(220.0)
         .show_rows(
             ui,
             ui.spacing().interact_size.y,

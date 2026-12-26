@@ -265,9 +265,12 @@ fn render_route(app: &mut ArchiveFsApp, click: Option<usize>) -> egui::FullOutpu
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().min_scrolled_height(200.0).show(ui, |ui| {
-                        let _ = show_cheat_route_panel(ui, app.cheat_workflow.as_mut().unwrap());
-                    });
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(200.0)
+                        .show(ui, |ui| {
+                            let _ =
+                                show_cheat_route_panel(ui, app.cheat_workflow.as_mut().unwrap());
+                        });
                 });
             },
         )

@@ -266,7 +266,8 @@ pub(super) fn card(
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("recognition-preview")
-                    .max_height(220.0).min_scrolled_height(220.0)
+                    .max_height(220.0)
+                    .min_scrolled_height(220.0)
                     .show(ui, |ui| {
                         for item in &recognition.safe {
                             ui.label(format!(

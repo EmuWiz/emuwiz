@@ -512,7 +512,8 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
         }
         egui::ScrollArea::vertical()
             .id_salt("rename-systems")
-            .max_height(220.0).min_scrolled_height(220.0)
+            .max_height(220.0)
+            .min_scrolled_height(220.0)
             .show(ui, |ui| {
                 for (name, number) in &systems {
                     if side_entry(ui, display_name_for(name), *number, picked == *name) {

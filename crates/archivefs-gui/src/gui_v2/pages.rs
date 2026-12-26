@@ -1168,7 +1168,8 @@ impl App {
                         ui.set_max_height(popup_height);
                         ui.label("Feature families");
                         ui.separator();
-                        egui::ScrollArea::vertical().min_scrolled_height(200.0)
+                        egui::ScrollArea::vertical()
+                            .min_scrolled_height(200.0)
                             .max_height(popup_height)
                             .show(ui, |ui| {
                                 for family in [
@@ -2456,7 +2457,8 @@ impl App {
         // grid's edge, so the cover is sized to keep a whole card in view.
         let cover_height = super::museum_card::cover_height(ui, ui.available_height());
         let row_height = cover_height + super::museum_card::height_around_cover(ui);
-        egui::ScrollArea::vertical().min_scrolled_height(200.0)
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(200.0)
             .id_salt(("v2_museum_titles", &selected_platform))
             .show_rows(ui, row_height, rows, |ui, visible| {
                 for row in visible {
@@ -2670,7 +2672,8 @@ impl App {
             let mut open = None;
             egui::ScrollArea::vertical()
                 .id_salt(("v2_check_rows", &platform))
-                .max_height(360.0).min_scrolled_height(360.0)
+                .max_height(360.0)
+                .min_scrolled_height(360.0)
                 .show_rows(ui, 30.0, rows.len(), |ui, range| {
                     for (id, label) in &rows[range] {
                         if let Some(game) = self.library.game(*id) {

@@ -1143,7 +1143,8 @@ fn checksums(ui: &mut egui::Ui, creator: &mut Creator) {
             }
             egui::ScrollArea::vertical()
                 .id_salt("creator_sums")
-                .max_height(240.0).min_scrolled_height(240.0)
+                .max_height(240.0)
+                .min_scrolled_height(240.0)
                 .show(ui, |ui| {
                     for (index, one) in findings.found.iter().enumerate() {
                         ui.horizontal_wrapped(|ui| {

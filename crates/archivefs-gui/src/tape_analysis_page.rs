@@ -218,7 +218,8 @@ fn show_library_browser(
         }
         egui::ScrollArea::vertical()
             .id_salt("tape_inspector_library_browser")
-            .max_height(240.0).min_scrolled_height(240.0)
+            .max_height(240.0)
+            .min_scrolled_height(240.0)
             .show(ui, |ui| {
                 for candidate in &visible {
                     ui.horizontal(|ui| {

@@ -501,7 +501,8 @@ fn show_review_and_outcome(ui: &mut egui::Ui, state: &mut ZipConverterPageState)
         }
         ui.small("Apply requires local ext4, anonymous staging and /proc/self/fd. Source media is never modified. Interrupted publication may need manual inspection; no automatic Undo or retry.");
         egui::ScrollArea::vertical()
-            .max_height(140.0).min_scrolled_height(140.0)
+            .max_height(140.0)
+            .min_scrolled_height(140.0)
             .show(ui, |ui| {
                 for entry in preview.entries.iter().take(200) {
                     ui.label(format!(

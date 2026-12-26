@@ -158,7 +158,8 @@ impl State {
                         format!("First {} missing catalogue entries", coverage.missing.len()),
                         |ui| {
                             egui::ScrollArea::vertical()
-                                .max_height(440.0).min_scrolled_height(440.0)
+                                .max_height(440.0)
+                                .min_scrolled_height(440.0)
                                 .show(ui, |ui| {
                                     for name in &coverage.missing {
                                         ui.label(name);

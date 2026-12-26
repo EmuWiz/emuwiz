@@ -436,7 +436,8 @@ impl App {
             .cheats_centre
             .game
             .and_then(|id| library.game(id).cloned());
-        egui::ScrollArea::vertical().min_scrolled_height(200.0)
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(200.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let margin = if blue_compact(ui) { 0 } else { 12 };
