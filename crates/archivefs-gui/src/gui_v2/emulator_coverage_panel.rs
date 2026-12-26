@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 
 use archivefs_core::emulator_coverage::{
-    BulkSetupItem, CoverageState, InstalledSet, SystemCoverage, bulk_setup_plan, coverage,
-    describe, manual_line, manual_suggestions, with_fetched_copies,
+    BulkSetupItem, CoverageState, FetchedCopy, InstalledSet, SystemCoverage, bulk_setup_plan,
+    coverage, describe, first_start_settings_exist, manual_line, manual_suggestions,
+    with_fetched_copies,
 };
 use eframe::egui;
 
@@ -37,15 +38,41 @@ pub(super) fn installed_set(environment: &EnvironmentSnapshot) -> InstalledSet {
             &environment.retroarch_cores_by_install,
         ),
         missing_rom_zip: missing_rom_zips(),
+        unstarted: BTreeMap::new(),
     };
-    // A copy the one-click setup fetched is not in the lifecycle list, but
-    // Play finds it (a bounded, read-only look at a few files).
-    let fetched: Vec<String> =
+    // A copy the one-click setup fetched is not in the lifecycle list. Play
+    // finds it, but only once the emulator has made its own settings; both
+    // are cheap, read-only looks, repeated at most every few seconds.
+    with_fetched_copies(installed, &fetched_copies())
+}
+
+/// The fetched copies and whether each has been started once, looked up at
+/// most every 3 seconds (the settings check reads a few small files).
+fn fetched_copies() -> Vec<FetchedCopy> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Vec<FetchedCopy>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, copies)) = cache.as_ref()
+        && at.elapsed() < Duration::from_secs(3)
+    {
+        return copies.clone();
+    }
+    let copies: Vec<FetchedCopy> =
         archivefs_core::diagnostics::profiles::discover_managed_appimage_installations()
             .into_iter()
-            .map(|found| found.emulator)
+            .map(|found| FetchedCopy {
+                has_settings: first_start_settings_exist(&found.emulator),
+                program: found
+                    .executable
+                    .as_ref()
+                    .map(|path| path.display.clone())
+                    .unwrap_or_default(),
+                emulator: found.emulator,
+            })
             .collect();
-    with_fetched_copies(installed, &fetched)
+    *cache = Some((Instant::now(), copies.clone()));
+    copies
 }
 
 /// Systems MAME plays through a machine whose ROM zip is not in a ROM folder,
@@ -83,6 +110,7 @@ fn chip(state: &CoverageState) -> (&'static str, Chip) {
         CoverageState::Alternative { .. } => ("Plays", Chip::Neutral),
         CoverageState::NeedsBios { .. } => ("Needs BIOS", Chip::Attention),
         CoverageState::Available { .. } => ("Not set up", Chip::Attention),
+        CoverageState::NotStarted { .. } => ("Open it once", Chip::Attention),
         CoverageState::Unsupported => ("Not supported", Chip::Neutral),
     }
 }

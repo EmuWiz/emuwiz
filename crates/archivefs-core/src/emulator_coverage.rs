@@ -124,6 +124,9 @@ pub enum CoverageState {
     /// The emulator is installed but the system's ROM zip is not in any of its
     /// ROM folders, so the system cannot start yet.
     NeedsBios { via: String, file: String },
+    /// EmuWiz fetched the emulator but it has never been opened, so it has
+    /// not created the settings Play needs; until then Play cannot use it.
+    NotStarted { emulator: String, program: String },
     /// No emulator or core is known for this system.
     Unsupported,
 }
@@ -145,6 +148,9 @@ pub struct InstalledSet {
     /// Systems (lower-case names) whose required ROM zip is missing, with the
     /// zip's file name, as found by the MAME setup check.
     pub missing_rom_zip: BTreeMap<String, String>,
+    /// EmuWiz-fetched emulators (lower-case names) whose own settings do not
+    /// exist yet, with the program's path: installed, but Play cannot use them.
+    pub unstarted: BTreeMap<String, String>,
 }
 
 impl InstalledSet {
@@ -191,18 +197,77 @@ pub fn is_bulk_fetchable(emulator: &str) -> bool {
     BULK_FETCHABLE.contains(&id.as_str()) && is_automatic(&id)
 }
 
-/// Adds EmuWiz's own fetched copies (found by name in the managed-install
-/// scan) to what counts as installed, for the emulators the one-click plan
-/// may fetch. Play finds those copies, so their systems are playable and the
-/// plan must not offer them again.
+/// One copy EmuWiz fetched itself, as the managed-install scan found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedCopy {
+    /// The catalogue's display name, such as "PCSX2".
+    pub emulator: String,
+    /// The program's path, for the sentence that says where it is.
+    pub program: String,
+    /// Whether the emulator's own settings exist (it has been started once):
+    /// the same test Play's finder applies, see [`first_start_settings_exist`].
+    pub has_settings: bool,
+}
+
+/// Adds EmuWiz's own fetched copies to what counts as installed, for the
+/// emulators the one-click plan may fetch. Only a copy whose settings exist
+/// is playable (Play's finder needs them); one that was never opened is
+/// listed as `unstarted` and is not counted, but is not offered again either.
 #[must_use]
-pub fn with_fetched_copies(mut installed: InstalledSet, fetched: &[String]) -> InstalledSet {
-    for name in fetched {
-        if is_bulk_fetchable(name) && !installed.has_standalone(name) {
-            installed.standalone.insert(name.clone());
+pub fn with_fetched_copies(mut installed: InstalledSet, fetched: &[FetchedCopy]) -> InstalledSet {
+    for copy in fetched {
+        if !is_bulk_fetchable(&copy.emulator) || installed.has_standalone(&copy.emulator) {
+            continue;
+        }
+        if copy.has_settings {
+            installed.standalone.insert(copy.emulator.clone());
+        } else {
+            installed
+                .unstarted
+                .insert(copy.emulator.to_ascii_lowercase(), copy.program.clone());
         }
     }
     installed
+}
+
+/// Whether the settings Play's finder requires for `emulator` exist, asked of
+/// the finders themselves (PPSSPP, PCSX2, RPCS3, xemu): true when any profile
+/// they discover is eligible. An emulator EmuWiz fetched but never started has
+/// none. Read-only.
+#[must_use]
+pub fn first_start_settings_exist(emulator: &str) -> bool {
+    use crate::patch_manager as pm;
+    match emulator.to_ascii_lowercase().as_str() {
+        "ppsspp" => pm::PpssppProfileDiscoveryRoots::from_environment()
+            .map(|roots| {
+                pm::discover_ppsspp_profiles(&roots)
+                    .profiles
+                    .iter()
+                    .any(|p| p.eligible)
+            })
+            .unwrap_or(false),
+        "pcsx2" => pm::Pcsx2ProfileDiscoveryRoots::from_environment()
+            .ok()
+            .and_then(|roots| pm::discover_pcsx2_profiles(&roots).ok())
+            .is_some_and(|found| found.profiles.iter().any(|p| p.eligible)),
+        "rpcs3" => pm::Rpcs3ProfileDiscoveryRoots::from_environment()
+            .map(|roots| {
+                pm::discover_rpcs3_profiles(&roots)
+                    .profiles
+                    .iter()
+                    .any(|p| p.eligible)
+            })
+            .unwrap_or(false),
+        "xemu" => pm::XemuProfileDiscoveryRoots::from_environment()
+            .map(|roots| {
+                pm::discover_xemu_profiles(&roots)
+                    .profiles
+                    .iter()
+                    .any(|p| p.eligible)
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// Coverage for every library system, most games first. Systems with no
@@ -265,6 +330,17 @@ fn state_for(row: &SystemPreference, installed: &InstalledSet) -> CoverageState 
                 preferred: preferred.to_string(),
             },
             None => CoverageState::Working { via },
+        };
+    }
+    if let Some((id, program)) = row.standalone.iter().find_map(|id| {
+        installed
+            .unstarted
+            .get(&id.to_ascii_lowercase())
+            .map(|p| (*id, p))
+    }) {
+        return CoverageState::NotStarted {
+            emulator: id.to_string(),
+            program: program.clone(),
         };
     }
     match first_standalone {
@@ -442,7 +518,10 @@ pub fn bulk_install(
                     journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "installed", "path": receipt.installed_path, "sha256": receipt.sha256, "digest_verified": receipt.digest_verified}));
                     BulkOutcome {
                         emulator,
-                        result: Ok(format!("{} installed; Play will use it", receipt.release_tag)),
+                        result: Ok(format!(
+                            "{} installed. It has not been opened yet: open it once and close it so it can create its settings; after that Play can use it.",
+                            receipt.release_tag
+                        )),
                     }
                 }
                 Err(e) => {
@@ -474,7 +553,9 @@ pub fn bulk_setup_plan(
         let gap = matches!(entry.state, CoverageState::Available { .. });
         if matches!(
             entry.state,
-            CoverageState::Working { .. } | CoverageState::Unsupported
+            CoverageState::Working { .. }
+                | CoverageState::Unsupported
+                | CoverageState::NotStarted { .. }
         ) {
             continue;
         }
@@ -580,8 +661,23 @@ pub fn describe(state: &CoverageState) -> String {
                 format!("No emulator yet; {emulator} is a manual download")
             }
         }
+        CoverageState::NotStarted { emulator, program } => not_started_line(emulator, program),
         CoverageState::Unsupported => "EmuWiz cannot play this system yet".into(),
     }
+}
+
+/// The one sentence for a fetched emulator that has never been opened.
+#[must_use]
+pub fn not_started_line(emulator: &str, program: &str) -> String {
+    let mut line = format!(
+        "{emulator} was fetched but has never been opened. Its program is at {program}. Open it once and close it so it can create its settings; after that Play can use it."
+    );
+    if ["pcsx2", "rpcs3", "xemu"].contains(&emulator.to_ascii_lowercase().as_str()) {
+        line.push_str(&format!(
+            " {emulator} also needs the console's own startup software (BIOS / firmware): add your own legally obtained files in BIOS Setup."
+        ));
+    }
+    line
 }
 
 #[cfg(test)]
@@ -781,7 +877,12 @@ mod tests {
         let none = installed(&[], false, &[]);
         let before = bulk_setup_plan(&coverage(&lib, &none), &none);
         assert!(before.iter().any(|p| p.emulator == "xemu"));
-        let have = with_fetched_copies(none, &["xemu".to_string(), "Flycast".to_string()]);
+        let copy = |name: &str, has_settings: bool| FetchedCopy {
+            emulator: name.to_string(),
+            program: "/data/emulators/x/x.AppImage".to_string(),
+            has_settings,
+        };
+        let have = with_fetched_copies(none, &[copy("xemu", true), copy("Flycast", true)]);
         let c = coverage(&lib, &have);
         let plan = bulk_setup_plan(&c, &have);
         assert!(plan.iter().all(|p| p.emulator != "xemu"));
@@ -790,6 +891,39 @@ mod tests {
         assert!(matches!(&xbox.state, CoverageState::Working { via } if via == "xemu"));
         // A fetched copy of an emulator the plan may not fetch is not counted.
         assert!(!have.standalone.contains("Flycast"));
+    }
+
+    #[test]
+    fn a_fetched_copy_that_was_never_opened_is_not_counted_as_playable() {
+        let lib = library(&[("Xbox", 1), ("PSP", 1)]);
+        let copy = |name: &str, has_settings: bool| FetchedCopy {
+            emulator: name.to_string(),
+            program: "/data/emulators/x/x.AppImage".to_string(),
+            has_settings,
+        };
+        let start = installed(&[], false, &[]);
+        let have = with_fetched_copies(start, &[copy("xemu", false), copy("PPSSPP", true)]);
+        let c = coverage(&lib, &have);
+        let xbox = c.iter().find(|r| r.system == "Xbox").unwrap();
+        assert!(
+            matches!(&xbox.state, CoverageState::NotStarted { emulator, .. } if emulator == "xemu"),
+            "{:?}",
+            xbox.state
+        );
+        let psp = c.iter().find(|r| r.system == "PSP").unwrap();
+        assert!(matches!(&psp.state, CoverageState::Working { via } if via == "PPSSPP"));
+        // Not playable, and not offered again.
+        let plan = bulk_setup_plan(&c, &have);
+        assert!(plan.iter().all(|p| p.emulator != "xemu"));
+        let words = describe(&xbox.state);
+        assert!(
+            words.starts_with("xemu was fetched but has never been opened."),
+            "{words}"
+        );
+        assert!(words.contains("/data/emulators/x/x.AppImage"), "{words}");
+        assert!(words.contains("Open it once and close it"), "{words}");
+        assert!(words.contains("BIOS / firmware"), "{words}");
+        assert!(!not_started_line("PPSSPP", "p").contains("BIOS"));
     }
 
     struct Offline;
