@@ -680,7 +680,9 @@ fn preview_verification(
                 && super::dim_contents::raw_disk_name(&path))
             // A CHD holds a Redump disc's tracks; the audit hashes each one as
             // Redump hashed its `.bin` (see `dat::chd_track_audit`).
-            && !(ext(&path) == "chd" && parsed.source.ecosystem == DatEcosystem::Redump)
+            && !(ext(&path) == "chd"
+                && (parsed.source.ecosystem == DatEcosystem::Redump
+                    || super::chd_track_audit::lists_disc_files(&parsed.games)))
         {
             Some(NOT_IN_CATALOGUE_FORMATS)
         } else {
