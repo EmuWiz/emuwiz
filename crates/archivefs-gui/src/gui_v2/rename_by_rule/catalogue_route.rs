@@ -140,6 +140,7 @@ pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
         },
         // Its list is installed but cannot be used: as good as not there.
         Some(GameOutcome::NeedsCatalogue(_)) => CheckState::CatalogueNotInstalled,
+        Some(GameOutcome::KindNotListed) => CheckState::FormatNotSupported,
         Some(GameOutcome::NotInCatalogue) => CheckState::AbsentFromCatalogues,
         Some(GameOutcome::FitsSeveral) => CheckState::Inconclusive,
         Some(GameOutcome::InUnusedCatalogue(_)) => CheckState::CatalogueInstalledButUnassigned,
@@ -292,7 +293,7 @@ pub(super) fn waiting_without_known_list(state: &RuleState, platform: &str) -> u
         .filter(|row| {
             matches!(
                 state.check_games.outcome_of(&row.source),
-                Some(GameOutcome::NeedsCatalogue(_))
+                Some(GameOutcome::NeedsCatalogue(_) | GameOutcome::KindNotListed)
             )
         })
         .count()

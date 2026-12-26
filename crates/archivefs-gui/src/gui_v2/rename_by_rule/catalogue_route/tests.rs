@@ -276,3 +276,48 @@ fn an_unusable_list_is_named_with_what_is_wrong() {
     assert!(said.contains("empty or cannot be read"), "{said}");
     assert!(said.contains("Import it again"), "{said}");
 }
+
+/// Seen in the window: the check reads a CHD and compares it with the
+/// installed lists of its system; a list that does not hold its kind of file
+/// comes back as "format not represented". That game was checked, so it is
+/// offered the system's Redump list and is not asked to be checked again.
+#[test]
+fn a_disc_the_installed_lists_do_not_list_in_its_form_is_offered_its_list() {
+    use archivefs_core::dat::bulk_verify::GameVerdict;
+    use archivefs_core::dat::library_verification::NOT_IN_CATALOGUE_FORMATS;
+    let outcome = super::super::check_games::outcome_for(Some(&GameVerdict::NotChecked {
+        reason: NOT_IN_CATALOGUE_FORMATS.into(),
+    }));
+    assert_eq!(outcome, Some(GameOutcome::KindNotListed));
+    let mut state = RuleState::default();
+    for path in ["/g/x.chd", "/g/y.chd"] {
+        state.rows.push(row(path));
+        state.platforms.insert(PathBuf::from(path), CDTV.into());
+        state
+            .check_games
+            .set_outcome(path.into(), outcome.clone().unwrap());
+    }
+    let needs = read(&state, &tosec_only());
+    state.no_catalogue_for = needs.none_for;
+    state.needed_lists = needs.needed;
+    let x = &state.rows[0];
+    assert_eq!(state_of(&state, x), Some(CheckState::FormatNotSupported));
+    assert!(has_box(&state, CDTV));
+    assert_eq!(waiting_for_list(&state, CDTV).len(), 2);
+    // Checked already: Mr Wizzy does not ask for a check that cannot help.
+    assert!(
+        super::super::check_games::unchecked_paths(
+            &state.rows,
+            &state.excluded,
+            &state.check_games
+        )
+        .is_empty()
+    );
+    // Any other reason the engine gives stays "could not be checked".
+    assert!(matches!(
+        super::super::check_games::outcome_for(Some(&GameVerdict::NotChecked {
+            reason: "the drive is away".into(),
+        })),
+        Some(GameOutcome::Waiting(_))
+    ));
+}
