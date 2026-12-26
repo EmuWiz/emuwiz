@@ -2323,6 +2323,8 @@ pub struct OfficialMetadataProvider {
     agent: ureq::Agent,
     /// Project release looked up this session, so one check asks each feed once.
     upstream_cache: std::collections::BTreeMap<&'static str, Option<String>>,
+    /// Where earlier answers are kept (see `release_feed`); none in tests.
+    cache_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for OfficialMetadataProvider {
@@ -2337,40 +2339,60 @@ impl Default for OfficialMetadataProvider {
         Self {
             agent: config.new_agent(),
             upstream_cache: std::collections::BTreeMap::new(),
+            cache_dir: crate::release_feed::default_dir(),
         }
     }
 }
 
 impl OfficialMetadataProvider {
+    /// The newest stable version from the project's public releases page,
+    /// used only when the API allowance is used up and nothing is saved.
+    /// No file list and no checksums: it can show "newer version exists",
+    /// and an update still needs the full release information.
+    fn newest_from_web(&self, url: &'static str) -> Option<AvailableVersion> {
+        let (tag, page) = crate::release_feed::newest_tag_from_web(&self.agent, url)?;
+        let version = release_version(&tag, None);
+        version
+            .starts_with(|c: char| c.is_ascii_digit())
+            .then(|| AvailableVersion {
+                version,
+                channel: BuildChannel::Stable,
+                source: UpdateMetadataSource::OfficialReleaseApi,
+                provenance: page,
+                checked_unix_seconds: crate::release_feed::now(),
+                asset_digests: Vec::new(),
+            })
+    }
+
     fn fetch_release(&mut self, url: &'static str) -> Result<AvailableVersion, MetadataError> {
-        let mut response = self
-            .agent
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .header(
-                "User-Agent",
-                concat!("archivefs/", env!("CARGO_PKG_VERSION")),
-            )
-            .call()
-            .map_err(|e| MetadataError::Offline(e.to_string()))?;
-        if !(200..300).contains(&response.status().as_u16()) {
-            return Err(MetadataError::Offline(format!(
-                "official metadata returned HTTP {}",
-                response.status()
-            )));
-        }
-        let mut bytes = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .take((MAX_RELEASE_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| MetadataError::Offline(e.to_string()))?;
-        if bytes.len() > MAX_RELEASE_BYTES {
-            return Err(MetadataError::Malformed(
-                "metadata response exceeded size limit".into(),
-            ));
-        }
+        use crate::release_feed::{self, FeedError};
+        let bytes = match release_feed::fetch(
+            &self.agent,
+            self.cache_dir.as_deref(),
+            url,
+            "application/vnd.github+json",
+            MAX_RELEASE_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(FeedError::RateLimited(sentence)) => {
+                // The limit is used up and nothing was saved: the public
+                // releases page still names the newest version.
+                return self
+                    .newest_from_web(url)
+                    .ok_or(MetadataError::Offline(sentence));
+            }
+            Err(FeedError::Status(status)) => {
+                return Err(MetadataError::Offline(format!(
+                    "official metadata returned HTTP {status}"
+                )));
+            }
+            Err(FeedError::Io(message)) => return Err(MetadataError::Offline(message)),
+            Err(FeedError::TooLarge) => {
+                return Err(MetadataError::Malformed(
+                    "metadata response exceeded size limit".into(),
+                ));
+            }
+        };
         let json: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| MetadataError::Malformed(e.to_string()))?;
         let tag = json

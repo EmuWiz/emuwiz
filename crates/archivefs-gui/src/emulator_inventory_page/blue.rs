@@ -1318,10 +1318,17 @@ fn check_summary(results: &[UpdateResult]) -> String {
         .iter()
         .filter(|r| r.status == UpdateStatus::UpdateAvailable && r.installed_version.is_some())
         .count();
-    let mut reasons: Vec<&'static str> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
     let mut unchecked = 0;
     for result in results {
         let reason = match result.status {
+            UpdateStatus::Offline
+                if result.warning.as_deref().is_some_and(|w| {
+                    w.starts_with(archivefs_core::release_feed::RATE_LIMITED_PREFIX)
+                }) =>
+            {
+                "GitHub's free hourly limit was reached; try again in a few minutes, nothing is wrong with your connection"
+            }
             UpdateStatus::Offline => "no internet connection",
             UpdateStatus::LatestUnknown => "no release information could be read",
             UpdateStatus::VersionUnknown => "the installed version could not be read",
@@ -1334,8 +1341,8 @@ fn check_summary(results: &[UpdateResult]) -> String {
             _ => continue,
         };
         unchecked += 1;
-        if !reasons.contains(&reason) {
-            reasons.push(reason);
+        if !reasons.iter().any(|known| known == reason) {
+            reasons.push(reason.to_string());
         }
     }
     let mut parts = Vec::new();
@@ -1372,6 +1379,9 @@ fn versions_sentence(result: &UpdateResult) -> String {
                 "This is the newest official release, {newest}. The program only calls itself {own}."
             )
         }
+        (None, Some(newest)) if result.status == UpdateStatus::UpToDate => format!(
+            "This file is exactly the newest official release, {newest} (its checksum matches the published one). The program does not report a version of its own."
+        ),
         (own, newest) => format!(
             "You have {}; newest is {}",
             own.as_deref().unwrap_or("a version EmuWiz cannot read"),
