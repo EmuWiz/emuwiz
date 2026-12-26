@@ -5605,6 +5605,8 @@ fn setup_game(
 
 #[cfg(test)]
 mod notice_dismiss_tests {
+    use super::notice_button;
+    use crate::gui_v2::routes::Route;
     #[test]
     fn a_notice_button_belongs_to_its_own_message_only() {
         let made = (

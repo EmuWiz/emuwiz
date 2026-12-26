@@ -228,6 +228,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         history_settled_seen: (0, 0),
         interrupted_renames: Vec::new(),
         interrupted_rename_told: false,
+        notice_action: None,
         interrupted_rename_undoing: false,
         interrupted_rename_shown: 0,
         mods: super::mods::ModsPageState::default(),
