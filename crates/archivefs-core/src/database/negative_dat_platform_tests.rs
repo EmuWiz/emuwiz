@@ -783,6 +783,8 @@ fn an_unassigned_arcade_catalogue_speaks_only_for_arcade_systems() {
         let psp = seed(&mut db, 3, Some("PSP"));
         let nes = seed(&mut db, 4, Some("NES"));
         let unclassified = seed(&mut db, 5, None);
+        // A laserdisc arcade game is a MAME machine too.
+        let daphne = seed(&mut db, 6, Some("Daphne"));
         let (identities, platforms) = db
             .persist_library_dat_identities_and_platforms_from_audit(
                 &arcade_audit(
@@ -793,15 +795,17 @@ fn an_unassigned_arcade_catalogue_speaks_only_for_arcade_systems() {
                         exact(&psp),
                         exact(&nes),
                         exact(&unclassified),
+                        exact(&daphne),
                     ],
                 ),
                 1,
             )
             .unwrap();
-        assert_eq!(identities.inserted, 2, "{ecosystem:?}");
+        assert_eq!(identities.inserted, 3, "{ecosystem:?}");
         assert_eq!(identities.platform_refused, 3, "{ecosystem:?}");
         assert_eq!(db.library_dat_identities_for_item(1).unwrap().len(), 1);
         assert_eq!(db.library_dat_identities_for_item(2).unwrap().len(), 1);
+        assert_eq!(db.library_dat_identities_for_item(6).unwrap().len(), 1);
         for id in [3, 4, 5] {
             assert!(
                 db.library_dat_identities_for_item(id).unwrap().is_empty(),
