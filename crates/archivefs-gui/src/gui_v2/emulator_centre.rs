@@ -192,8 +192,21 @@ impl App {
             Some(environment) => tiles(&environment.lifecycle, &environment.play_states),
             None => Vec::new(),
         };
-        let (installed, rest): (Vec<&EmulatorTile>, Vec<&EmulatorTile>) =
+        let (installed, mut rest): (Vec<&EmulatorTile>, Vec<&EmulatorTile>) =
             all.iter().partition(|t| t.status.is_installed());
+        // Emulators EmuWiz downloaded have no tile of their own yet: they are
+        // named in the first line, and never called "not installed".
+        let downloaded: Vec<String> = super::emulator_coverage_panel::fetched_copies()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|copy| copy.emulator)
+            .filter(|name| !installed.iter().any(|t| t.id.eq_ignore_ascii_case(name)))
+            .collect();
+        rest.retain(|t| {
+            !downloaded
+                .iter()
+                .any(|name| t.id.eq_ignore_ascii_case(name))
+        });
         let attention = installed
             .iter()
             .filter(|t| !matches!(t.status, TileStatus::Ready | TileStatus::ChooseInstall))
@@ -207,13 +220,18 @@ impl App {
         let subtitle = if self.environment.is_none() {
             "Checking which emulators are installed…".to_string()
         } else if attention == 0 {
-            format!("{} installed and ready to play games.", installed.len())
+            ready_line(installed.len(), &downloaded)
         } else {
-            format!(
+            let mut line = format!(
                 "{} installed; {}.",
                 installed.len(),
                 attention_sentence(&names)
-            )
+            );
+            if !downloaded.is_empty() {
+                line.push(' ');
+                line.push_str(&downloaded_line(&downloaded));
+            }
+            line
         };
         ui.label(egui::RichText::new(subtitle).size(page_kit::BODY));
         if attention > 0 && self.environment.is_some() {
@@ -562,6 +580,24 @@ fn using_text(
     }
 }
 
+/// The first line when nothing needs attention. With only downloaded emulators
+/// it does not say "0 installed": the count below would contradict it.
+fn ready_line(installed: usize, downloaded: &[String]) -> String {
+    match (installed, downloaded.is_empty()) {
+        (_, true) => format!("{installed} installed and ready to play games."),
+        (0, false) => downloaded_line(downloaded),
+        (_, false) => format!(
+            "{installed} installed and ready to play games. {}",
+            downloaded_line(downloaded)
+        ),
+    }
+}
+
+/// Whether each of them can play is said by its own step and by the count.
+fn downloaded_line(downloaded: &[String]) -> String {
+    format!("Downloaded by EmuWiz: {}.", downloaded.join(", "))
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
 pub(super) fn tiles(
     projections: &[EmulatorLifecycleProjection],
@@ -616,6 +652,17 @@ pub(super) fn tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_line_never_says_none_when_emuwiz_downloaded_one() {
+        let one = ["PPSSPP".to_owned()];
+        assert_eq!(ready_line(0, &one), "Downloaded by EmuWiz: PPSSPP.");
+        assert_eq!(ready_line(0, &[]), "0 installed and ready to play games.");
+        assert_eq!(
+            ready_line(2, &one),
+            "2 installed and ready to play games. Downloaded by EmuWiz: PPSSPP."
+        );
+    }
 
     fn s(state: LifecycleState, n: usize, sel: bool, stale: bool) -> TileStatus {
         tile_status(state, n, sel, stale)

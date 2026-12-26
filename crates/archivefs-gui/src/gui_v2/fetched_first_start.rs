@@ -150,6 +150,10 @@ fn show_copies(
                         ui.spinner();
                         ui.label("Opening it…");
                     });
+                } else if copy.has_settings {
+                    ui.label(format!(
+                        "{name} is open and has made its settings. Close it when you are done."
+                    ));
                 } else {
                     ui.label(format!(
                         "{name} is open. Finish its own first questions, if it asks any, then close it."
