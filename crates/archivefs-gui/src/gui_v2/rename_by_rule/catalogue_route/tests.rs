@@ -352,3 +352,39 @@ fn after_a_list_arrives_only_its_recheck_is_offered() {
         "both are rechecked"
     );
 }
+
+/// Seen in the window: a disc read and compared with the system's TOSEC list,
+/// which neither names it nor rules it out, comes back "no definitive content
+/// identity". It was checked, and the system's Redump list is offered.
+#[test]
+fn a_disc_no_installed_list_names_with_certainty_is_offered_its_list() {
+    use archivefs_core::dat::bulk_verify::GameVerdict;
+    use archivefs_core::dat::library_verification::NO_DEFINITIVE_RESULT;
+    let outcome = super::super::check_games::outcome_for(Some(&GameVerdict::NotChecked {
+        reason: NO_DEFINITIVE_RESULT.into(),
+    }))
+    .unwrap();
+    assert_eq!(outcome, GameOutcome::NotProvenByLists);
+    let mut state = RuleState::default();
+    state.rows.push(row("/g/b.chd"));
+    state
+        .platforms
+        .insert(PathBuf::from("/g/b.chd"), CDTV.into());
+    state.check_games.set_outcome("/g/b.chd".into(), outcome);
+    let needs = read(&state, &tosec_only());
+    state.no_catalogue_for = needs.none_for;
+    state.needed_lists = needs.needed;
+    assert_eq!(
+        state_of(&state, &state.rows[0]),
+        Some(CheckState::AbsentFromCatalogues)
+    );
+    assert!(has_box(&state, CDTV));
+    assert!(
+        super::super::check_games::unchecked_paths(
+            &state.rows,
+            &state.excluded,
+            &state.check_games
+        )
+        .is_empty()
+    );
+}
