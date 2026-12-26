@@ -198,10 +198,10 @@ fn nothing_an_arcade_machine_owns_can_be_moved_by_a_bulk_rename_wherever_it_sits
             format!("Friendly Title {index}.{extension}")
         })
         .collect();
-    let renames: Vec<(&std::path::PathBuf, &str)> = cases
+    let renames: Vec<(&Path, &str)> = cases
         .iter()
         .zip(&names)
-        .map(|(path, name)| (path, name.as_str()))
+        .map(|(path, name)| (path.as_path(), name.as_str()))
         .collect();
     let mut plan = lib.plan(OrganisationMode::RenameInPlace, &renames);
     assert_eq!(
