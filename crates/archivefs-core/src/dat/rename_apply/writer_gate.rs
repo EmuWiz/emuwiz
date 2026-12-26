@@ -22,6 +22,81 @@ use std::path::{Path, PathBuf};
 mod confinement;
 mod profile;
 
+/// Why a running EmuWiz is not (yet) shown to be separate from this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    /// It can reach something of this process, or can never be shown not to:
+    /// the gate closes at once.
+    Conflict(&'static str),
+    /// This reading could not be completed, because something changed or was
+    /// closed meanwhile. That proves nothing either way: it may be read again
+    /// for a moment ([`SETTLE_BOUND`]), and still closes the gate after that.
+    Unsettled(&'static str),
+}
+
+impl Blocked {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Conflict(reason) | Self::Unsettled(reason) => reason,
+        }
+    }
+}
+
+/// How long one look at the process table may keep re-reading programs whose
+/// evidence would not hold still, all of them together, and how long it waits
+/// between two readings.
+const SETTLE_BOUND: std::time::Duration = std::time::Duration::from_millis(500);
+const SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// What a process is to this gate.
+enum Peer {
+    /// Not another EmuWiz, gone by now, or one that follows the same rules.
+    Harmless,
+    /// An EmuWiz shown to be separate from this one.
+    Separate,
+    /// An EmuWiz that could write journals behind this one's back.
+    Writer(PathBuf),
+}
+
+/// Judges one process; `trusted` says whether it is registered as a build that
+/// may share journals with this one. A process that ends, or becomes another
+/// program, while it is examined is looked at again: what it was then no
+/// longer says anything.
+fn judge(
+    root: &Path,
+    own: u32,
+    pid: u32,
+    trusted: fn(&Path, u32) -> bool,
+    settle_until: &mut Option<std::time::Instant>,
+) -> Result<Peer, String> {
+    loop {
+        let Some(executable) = candidate_executable(&root.join(pid.to_string()))? else {
+            return Ok(Peer::Harmless);
+        };
+        let name = executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .trim_end_matches(" (deleted)");
+        if !EMUWIZ_EXECUTABLES.contains(&name) || own_helper(root, own, pid) || trusted(root, pid) {
+            return Ok(Peer::Harmless);
+        }
+        let examined = profile::process_identity(root, pid);
+        let Err(blocked) = profile::separate(root, pid) else {
+            return Ok(Peer::Separate);
+        };
+        let same = examined.is_some() && profile::process_identity(root, pid) == examined;
+        if same && matches!(blocked, Blocked::Conflict(_)) {
+            return Ok(Peer::Writer(executable));
+        }
+        let now = std::time::Instant::now();
+        if now >= *settle_until.get_or_insert(now + SETTLE_BOUND) {
+            return Ok(Peer::Writer(executable));
+        }
+        std::thread::sleep(SETTLE_PAUSE);
+    }
+}
+
 /// Remembers a journal folder or a game folder this process is working on: an
 /// unregistered EmuWiz that could write there always closes the gate, however
 /// it is sandboxed.
@@ -49,6 +124,9 @@ pub const PROC_ROOT_ENV: &str = "EMUWIZ_WRITER_GATE_PROC_ROOT";
 pub const SEALED_WRITERS_DIR: &str = "sealed-writers";
 /// Prefix of the refusal while an older writer is running.
 pub const OLDER_WRITER_RUNNING: &str = "an older EmuWiz is running";
+
+/// Start of the refusal while a running process cannot be inspected.
+const CANNOT_INSPECT: &str = "cannot inspect running process";
 
 /// Executable names of EmuWiz builds that can write journals.
 const EMUWIZ_EXECUTABLES: &[&str] = &[
@@ -367,8 +445,7 @@ fn candidate_executable(process: &Path) -> Result<Option<PathBuf>, String> {
     use std::os::unix::fs::MetadataExt;
     let inspection_error = |error| {
         format!(
-            "cannot inspect running process {} ({}): {error}; journal work is disabled. Nothing \
-             was changed",
+            "{CANNOT_INSPECT} {} ({}): {error}; journal work is disabled. Nothing was changed",
             process.display(),
             describe_process(process)
         )
@@ -1083,6 +1160,7 @@ fn try_finalise_incompatible_writers() -> Result<Vec<OlderWriter>, String> {
     let own = std::process::id();
     let entries = process_entries(&root)?;
     let mut found = Vec::new();
+    let mut settle_until = None;
     for entry in entries {
         let entry = entry.map_err(|error| format!("cannot inspect running processes: {error}; journal work is disabled. Nothing was changed"))?;
         let Some(pid) = entry
@@ -1095,18 +1173,8 @@ fn try_finalise_incompatible_writers() -> Result<Vec<OlderWriter>, String> {
         if pid == own {
             continue;
         }
-        let Some(executable) = candidate_executable(&entry.path())? else {
-            continue;
-        };
-        let name = executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .trim_end_matches(" (deleted)");
-        if EMUWIZ_EXECUTABLES.contains(&name)
-            && !own_helper(&root, own, pid)
-            && !finalise_capable(&root, pid)
-            && !profile::verified_isolated(&root, pid)
+        if let Peer::Writer(executable) =
+            judge(&root, own, pid, finalise_capable, &mut settle_until)?
         {
             found.push(OlderWriter { pid, executable });
         }
@@ -1177,8 +1245,10 @@ impl Drop for Registration {
         if let Ok(dir) = finalise_registrations_dir() {
             let _ = std::fs::remove_file(dir.join(&pid));
         }
-        if let Some(dir) = runtime_registry_in(&runtime_base(), FINALISE_WRITERS_DIR, false) {
-            let _ = std::fs::remove_file(dir.join(&pid));
+        for kind in [SEALED_WRITERS_DIR, FINALISE_WRITERS_DIR] {
+            if let Some(dir) = runtime_registry_in(&runtime_base(), kind, false) {
+                let _ = std::fs::remove_file(dir.join(&pid));
+            }
         }
     }
 }
@@ -1190,6 +1260,12 @@ pub fn register_at_startup() -> Result<Registration, String> {
     super::seal::self_check()?;
     register_self()?;
     register_finalise_self()?;
+    // The record in the data directory is seen only by an EmuWiz with the same
+    // data directory. This program seals its journals whatever its directory
+    // is, so it also says so where every EmuWiz of this user looks; without
+    // that, a copy with folders of its own looked like an older build to the
+    // installed one. Best effort: without it the other proofs still decide.
+    let _ = register_reader_at_startup().map(std::mem::forget);
     Ok(Registration {
         path: registrations_dir()?.join(std::process::id().to_string()),
     })
@@ -1275,6 +1351,7 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
     let own = std::process::id();
     let entries = process_entries(&root)?;
     let mut found = Vec::new();
+    let mut settle_until = None;
     let mut excluded_profile = false;
     for entry in entries {
         let entry = entry.map_err(|error| format!("cannot inspect running processes: {error}; journal work is disabled. Nothing was changed"))?;
@@ -1288,28 +1365,11 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
         if pid == own {
             continue;
         }
-        let Some(executable) = candidate_executable(&entry.path())? else {
-            continue;
-        };
-        let name = executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .trim_end_matches(" (deleted)");
-        if !EMUWIZ_EXECUTABLES.contains(&name) {
-            continue;
+        match judge(&root, own, pid, registered, &mut settle_until)? {
+            Peer::Harmless => {}
+            Peer::Separate => excluded_profile = true,
+            Peer::Writer(executable) => found.push(OlderWriter { pid, executable }),
         }
-        if own_helper(&root, own, pid) {
-            continue;
-        }
-        if registered(&root, pid) {
-            continue;
-        }
-        if profile::verified_isolated(&root, pid) {
-            excluded_profile = true;
-            continue;
-        }
-        found.push(OlderWriter { pid, executable });
     }
     found.sort_by_key(|writer| writer.pid);
     Ok((found, excluded_profile))
@@ -1365,6 +1425,14 @@ pub fn check() -> Result<(), String> {
 /// Whether an error is the older-writer refusal.
 pub fn is_older_writer_refusal(error: &str) -> bool {
     error.contains(OLDER_WRITER_RUNNING) || error.contains(HIDDEN_WRITER_RUNNING)
+}
+
+/// Whether an error is this gate refusing for any reason that may pass by
+/// itself: another EmuWiz, or a process that could not be inspected. Nothing
+/// was written then.
+pub fn is_gate_refusal(error: &str) -> bool {
+    is_older_writer_refusal(error)
+        || (error.contains(CANNOT_INSPECT) && error.contains("Nothing was changed"))
 }
 
 #[cfg(test)]
@@ -1451,6 +1519,62 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(check().is_err());
+    }
+
+    /// A separate copy whose evidence does not hold still at first is read
+    /// again; one that never settles closes the gate, and so does a real
+    /// conflict, which is never read again in the hope of a better answer.
+    #[test]
+    fn evidence_that_does_not_hold_still_is_read_again_within_a_bound() {
+        use std::time::{Duration, Instant};
+        let table = fake_table("emuwiz-gui", 4_800_009, "81");
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        let (peer, ours) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for home in [peer.path(), ours.path()] {
+            for tail in [".config/emuwiz", ".local/share/emuwiz"] {
+                std::fs::create_dir_all(home.join(tail)).unwrap();
+            }
+        }
+        profile::tests::configure_process(table.path(), 4_800_009, peer.path());
+        let own = table.path().join(std::process::id().to_string());
+        add_process(table.path(), "emuwiz-gui", std::process::id(), "82");
+        let home = format!("HOME={}\0", ours.path().display());
+        std::fs::write(own.join("environ"), home).unwrap();
+        std::fs::write(own.join("cmdline"), b"emuwiz-gui\0").unwrap();
+        check().unwrap();
+
+        // Two names for one file, as in the middle of a safe replace.
+        let data = peer.path().join(".local/share/emuwiz");
+        std::fs::write(data.join("record.new"), b"record").unwrap();
+        std::fs::hard_link(data.join("record.new"), data.join("record")).unwrap();
+        let settle = {
+            let staging = data.join("record.new");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                std::fs::remove_file(staging).unwrap();
+            })
+        };
+        check().expect("read again until it held still");
+        settle.join().unwrap();
+
+        std::fs::hard_link(data.join("record"), data.join("record.new")).unwrap();
+        let started = Instant::now();
+        assert!(is_older_writer_refusal(&check().unwrap_err()));
+        assert!(started.elapsed() >= SETTLE_BOUND);
+        assert!(started.elapsed() < SETTLE_BOUND * 10);
+        std::fs::remove_file(data.join("record.new")).unwrap();
+        check().unwrap();
+
+        let journal = ours.path().join(".local/share/emuwiz/journal");
+        std::fs::write(&journal, b"journal").unwrap();
+        std::os::unix::fs::symlink(&journal, table.path().join("4800009/fd/3")).unwrap();
+        let started = Instant::now();
+        assert!(is_older_writer_refusal(&check().unwrap_err()));
+        assert!(
+            started.elapsed() < SETTLE_BOUND,
+            "a conflict answers at once"
+        );
     }
 
     #[test]

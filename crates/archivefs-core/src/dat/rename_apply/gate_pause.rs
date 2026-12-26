@@ -22,13 +22,18 @@ use std::time::{Duration, Instant};
 /// How long a step waits for the gate before it stops.
 pub const DEFAULT_BOUND: Duration = Duration::from_secs(120);
 
-/// OFF for dev.10.7 (ORACLE review B2, 2026-12-25): a checkpoint must not
-/// wait while a library transaction is open, and the entry after a wait
-/// would be moved on a pre-flight made before it. Until both hold, a
-/// refused checkpoint ends the run part-way at once, on record and on the
-/// interrupted-rename card. Test builds keep the machinery testable and can
-/// switch it off per thread ([`hooks::PAUSE_ON`]).
-pub const PAUSE_IN_PRODUCT: bool = false;
+/// It was off in dev.10.7 (ORACLE review B2, 2026-12-25) until two things
+/// held, which the callers now see to:
+///
+/// - a checkpoint never waits while a library transaction is open: only
+///   [`super::journal::checkpoint_journal_waiting`] waits, and it is used only
+///   where none is; a refused checkpoint that has one open gives the library
+///   back first and starts that file over ([`wait_until_open`]);
+/// - no file is moved on a check made before a wait: after one, the next file
+///   is checked again before it moves.
+///
+/// Test builds can switch it off per thread ([`hooks::PAUSE_ON`]).
+pub const PAUSE_IN_PRODUCT: bool = true;
 
 fn pause_on() -> bool {
     #[cfg(any(test, feature = "test-support"))]
@@ -159,22 +164,40 @@ impl Drop for Installed {
     }
 }
 
-/// Calls `attempt` (one journal checkpoint); while it is refused by the
-/// writer gate and a pause is in force, waits and tries again.
-pub(crate) fn retry_while_gate_closed<T>(
-    mut attempt: impl FnMut() -> Result<T, crate::ArchiveFsError>,
-) -> Result<T, crate::ArchiveFsError> {
+/// Whether a refused checkpoint on this thread may wait and try again.
+pub(super) fn may_wait() -> bool {
+    pause_on() && CURRENT.with(|cell| cell.borrow().is_some())
+}
+
+/// Waits, within the pause in force, until the writer gate is open; at once
+/// `true` when it is. `false`: still closed, stopped, or no pause in force.
+/// The caller holds no library transaction, and checks again whatever it is
+/// about to move.
+pub(super) fn wait_until_open() -> bool {
+    retry_while_gate_closed(|| super::writer_gate::check().map_err(crate::ArchiveFsError::Config))
+        .is_ok()
+}
+
+/// Test seam: called before each journal checkpoint.
+pub(super) fn before_checkpoint() {
     #[cfg(any(test, feature = "test-support"))]
     hooks::BEFORE_CHECKPOINT.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
             hook();
         }
     });
+}
+
+/// Calls `attempt` (one journal checkpoint); while it is refused by the
+/// writer gate and a pause is in force, waits and tries again.
+pub(crate) fn retry_while_gate_closed<T>(
+    mut attempt: impl FnMut() -> Result<T, crate::ArchiveFsError>,
+) -> Result<T, crate::ArchiveFsError> {
     let first = attempt();
     let Err(error) = &first else {
         return first;
     };
-    if !super::writer_gate::is_older_writer_refusal(&error.to_string()) {
+    if !super::writer_gate::is_gate_refusal(&error.to_string()) {
         return first;
     }
     if !pause_on() {
@@ -200,7 +223,7 @@ pub(crate) fn retry_while_gate_closed<T>(
     let mut told = false;
     loop {
         let refusal = match &last {
-            Err(error) if super::writer_gate::is_older_writer_refusal(&error.to_string()) => {
+            Err(error) if super::writer_gate::is_gate_refusal(&error.to_string()) => {
                 error.to_string()
             }
             _ => return last,

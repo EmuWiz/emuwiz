@@ -6958,6 +6958,22 @@ fn one_step_with_gate_closing_mid_way_pause(
     reopen_on_first_wait: bool,
     pause_on: bool,
 ) -> GateStep {
+    one_step_with_gate_closing(
+        bound,
+        pause_on,
+        |_, olds| olds.iter().any(|old| !old.exists()),
+        move |_, _| reopen_on_first_wait,
+    )
+}
+
+/// `close_now` is asked before every checkpoint (told how many there were and
+/// the games' old paths) until the gate closes; `reopen` on every wait.
+fn one_step_with_gate_closing(
+    bound: std::time::Duration,
+    pause_on: bool,
+    mut close_now: impl FnMut(usize, &[PathBuf]) -> bool + 'static,
+    mut reopen: impl FnMut(&Path, &[PathBuf]) -> bool + 'static,
+) -> GateStep {
     use super::name_sources::{
         NameSource, RuleGame, apply_by_rule_detailed, preview_by_rule, rule_previews,
     };
@@ -7019,19 +7035,22 @@ fn one_step_with_gate_closing_mid_way_pause(
     let waits = Rc::new(Cell::new(0usize));
     {
         let (closed, olds, root) = (closed.clone(), olds.clone(), table.path().to_path_buf());
+        let mut checkpoints = 0usize;
         gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
-                if !closed.get() && olds.iter().any(|old| !old.exists()) {
+                checkpoints += 1;
+                if !closed.get() && close_now(checkpoints, &olds) {
                     writer_gate::tests::add_process(&root, "emuwiz-cli", 4_970_001, "81");
                     closed.set(true);
                 }
             }))
         });
         let (waits, root) = (waits.clone(), table.path().to_path_buf());
+        let (olds, library) = (olds.clone(), lib.temp.path().join("library.sqlite3"));
         gate_pause::hooks::ON_WAIT.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 waits.set(waits.get() + 1);
-                if reopen_on_first_wait {
+                if reopen(&library, &olds) {
                     let _ = std::fs::remove_dir_all(root.join("4970001"));
                 }
             }))
@@ -7102,12 +7121,11 @@ fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
     assert!(olds.iter().all(|old| old.exists()));
 }
 
-/// ORACLE review B2 (2026-12-25): in dev.10.7 the pause is off. A gate that
-/// closes during a step ends it part-way at once, with no wait, even with a
-/// pause installed and the gate opening again a moment later.
+/// With the pause switched off a gate that closes during a step ends it
+/// part-way at once, with no wait, even with a pause installed and the gate
+/// opening again a moment later (dev.10.7).
 #[test]
 fn with_the_pause_off_a_closed_gate_stops_the_step_part_way_at_once() {
-    const { assert!(!crate::dat::rename_apply::gate_pause::PAUSE_IN_PRODUCT) };
     let started = std::time::Instant::now();
     let (_lib, _olds, _, result, waits, _table) =
         one_step_with_gate_closing_mid_way_pause(std::time::Duration::from_secs(20), true, false);
@@ -8161,4 +8179,120 @@ fn undo_frees_the_games_of_a_rename_stopped_before_any_game_and_of_an_interrupte
             );
         }
     }
+}
+
+/// ORACLE review B2 (2026-12-25), the two conditions for waiting. The gate
+/// closes exactly before the checkpoint that puts the games in flight, when
+/// the library is already reserved for the first of them. While the step
+/// waits, the library is free for everybody else; and a game changed during
+/// the wait is not moved on the check made before it.
+#[test]
+fn a_wait_holds_no_library_and_every_file_is_checked_again_after_it() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let library_free = Rc::new(Cell::new(false));
+    let seen = library_free.clone();
+    let (lib, olds, _, result, waits, _table) = one_step_with_gate_closing(
+        std::time::Duration::from_secs(20),
+        true,
+        // The two records before any move, then the one that starts it.
+        |checkpoints, _| checkpoints == 3,
+        move |library, olds| {
+            let other = rusqlite::Connection::open(library).unwrap();
+            other
+                .busy_timeout(std::time::Duration::from_millis(50))
+                .unwrap();
+            seen.set(other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok());
+            assert!(olds.iter().all(|old| old.exists()), "nothing moved yet");
+            std::fs::write(&olds[0], b"NES\x1a changed while it waited").unwrap();
+            true
+        },
+    );
+    crate::dat::rename_apply::writer_gate::set_process_root_for_this_thread(None);
+    assert_eq!(waits, 1, "it waited once");
+    assert!(library_free.get(), "the library was free during the wait");
+    assert!(result.is_err(), "the changed game is refused");
+    assert_eq!(
+        std::fs::read(&olds[0]).unwrap(),
+        b"NES\x1a changed while it waited",
+        "it stays where it is, as it is"
+    );
+    assert!(lib.id_at(&olds[0]).is_some(), "and the library says so");
+}
+
+/// The same moment, nothing else changed: the step completes as one applied
+/// transaction, every game and save moved once.
+#[test]
+fn a_gate_closing_just_before_the_games_start_moving_only_delays_the_step() {
+    let (lib, olds, before, result, waits, _table) = one_step_with_gate_closing(
+        std::time::Duration::from_secs(20),
+        true,
+        |checkpoints, _| checkpoints == 3,
+        |_, _| true,
+    );
+    crate::dat::rename_apply::writer_gate::set_process_root_for_this_thread(None);
+    let id = result.expect("the step completes after the wait");
+    assert_eq!(waits, 1);
+    assert!(olds.iter().all(|old| !old.exists()));
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    assert_eq!(journals.len(), 1, "one transaction");
+    assert_eq!(journals[0].state, TransactionState::Applied);
+    super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel()).unwrap();
+    assert_eq!(
+        snapshot(&lib.root.join("nes")),
+        before,
+        "Undo, byte for byte"
+    );
+}
+
+/// An Undo that meets a closed gate part-way waits and then finishes, instead
+/// of leaving some games under each name.
+#[test]
+fn an_undo_waits_for_the_gate_and_then_finishes() {
+    use crate::dat::rename_apply::{gate_pause, writer_gate};
+    let (lib, olds, before, result, _, table) =
+        one_step_with_gate_closing_mid_way(std::time::Duration::from_secs(20), true);
+    let id = result.expect("renamed");
+    let root = table.path().to_path_buf();
+    writer_gate::set_process_root_for_this_thread(Some(root.clone()));
+    let waits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    {
+        // Another EmuWiz opens once the first group of files is back.
+        let (olds, root) = (olds.clone(), root.clone());
+        let mut closed = false;
+        gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let whole = olds
+                    .iter()
+                    .any(|old| old.exists() && old.with_extension("srm").exists());
+                if !closed && whole {
+                    writer_gate::tests::add_process(&root, "emuwiz-cli", 4_970_001, "81");
+                    closed = true;
+                }
+            }))
+        });
+    }
+    {
+        let (waits, root) = (waits.clone(), root.clone());
+        gate_pause::hooks::ON_WAIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                waits.set(waits.get() + 1);
+                let _ = std::fs::remove_dir_all(root.join("4970001"));
+            }))
+        });
+    }
+    let pause = gate_pause::GatePause {
+        bound: std::time::Duration::from_secs(20),
+        poll: std::time::Duration::from_millis(100),
+        ..Default::default()
+    };
+    let undone = gate_pause::during(pause, || {
+        super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel())
+    });
+    gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+    gate_pause::hooks::ON_WAIT.with(|hook| *hook.borrow_mut() = None);
+    writer_gate::set_process_root_for_this_thread(None);
+    undone.unwrap_or_else(|why| panic!("Undo: {why}"));
+    assert!(waits.get() >= 1, "it waited");
+    assert_eq!(snapshot(&lib.root.join("nes")), before);
 }

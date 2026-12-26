@@ -447,3 +447,41 @@ fn an_unresolvable_name_with_no_open_file_is_unknown() {
     symlink("/definitely/not/here (deleted)", f.process().join("fd/5")).unwrap();
     assert!(!f.isolated());
 }
+
+/// Both programs are at work: files come and go in both profiles, and in the
+/// peer's open files, between the readings. Nothing of that is shared.
+#[test]
+fn separate_profiles_whose_files_change_while_they_are_read_stay_separate() {
+    let f = Fixture::new();
+    let theirs = f.peer.path().join(".local/share/emuwiz");
+    let ours = f.ours.path().join(".local/share/emuwiz");
+    std::fs::write(theirs.join("library.sqlite3-journal"), b"theirs").unwrap();
+    symlink(
+        theirs.join("library.sqlite3-journal"),
+        f.process().join("fd/7"),
+    )
+    .unwrap();
+    let result = isolated(f.table.path(), 4_800_002, &f.env(), || {
+        std::fs::remove_file(f.process().join("fd/7")).unwrap();
+        std::fs::remove_file(theirs.join("library.sqlite3-journal")).unwrap();
+        std::fs::write(theirs.join("scan"), b"new").unwrap();
+        symlink(theirs.join("scan"), f.process().join("fd/8")).unwrap();
+        std::fs::write(ours.join("rename-transactions/1.json"), b"ours").unwrap();
+    });
+    assert!(result.is_some());
+}
+
+#[test]
+fn a_file_of_ours_opened_between_the_readings_is_a_conflict() {
+    let f = Fixture::new();
+    let journal = f.ours.path().join(".local/share/emuwiz/journal");
+    std::fs::write(&journal, b"synthetic journal").unwrap();
+    let result = examine(
+        f.table.path(),
+        4_800_002,
+        &f.env(),
+        || symlink(&journal, f.process().join("fd/9")).unwrap(),
+        root_context,
+    );
+    assert!(matches!(result, Err(Conflict(_))), "{result:?}");
+}

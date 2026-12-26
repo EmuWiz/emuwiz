@@ -2925,7 +2925,7 @@ fn apply_batch_inner(
     };
     let refused_by_gate = cause
         .as_deref()
-        .is_some_and(crate::dat::rename_apply::writer_gate::is_older_writer_refusal);
+        .is_some_and(crate::dat::rename_apply::writer_gate::is_gate_refusal);
     // The automatic put-back's outcome is kept and told (F3). Not while
     // another EmuWiz keeps the record from being written: the put-back
     // would wait for it all over again, so the rename stops part-way at

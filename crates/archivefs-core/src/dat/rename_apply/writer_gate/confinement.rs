@@ -30,7 +30,15 @@
 //!   folder handed down from outside the jail reaches everything below it);
 //! - none of those places is on a FUSE or union filesystem, whose real
 //!   storage a mount of another device could alias;
-//! - and all of that reads the same before and after.
+//! - its identity, namespaces, privileges and mounts read the same before and
+//!   after, and its descriptors and working directory are harmless in BOTH
+//!   readings. They need not be the same ones: a program at work opens and
+//!   closes files all the time, and demanding an unchanged list closed the
+//!   gate of the installed EmuWiz at random whenever a sandboxed copy was busy
+//!   (two bulk renames cut off, 2026-12-26). Nothing is lost by it: what the
+//!   peer opens through its own mounts is harmless by the mounts, and a
+//!   descriptor handed down from outside stays open until it is closed, so it
+//!   is seen and judged.
 //!
 //! Every writable mount counts, reachable or shadowed: the check never tries
 //! to work out which mount is on top. Anything unreadable, unparsable or
@@ -38,6 +46,7 @@
 //! only by rules another process cannot see (Landlock, seccomp) shares this
 //! mount namespace and is never excepted here.
 
+use super::Blocked;
 use super::profile::{Environment, process_identity, read_bounded_text, resolved, roots};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -275,7 +284,8 @@ fn powers(process: &Path) -> Option<bool> {
     Some(!(zero("CapEff") && zero("CapPrm") && zero("CapInh") && zero("CapAmb")))
 }
 
-/// Everything read about the peer, compared before and after.
+/// What must not change about the peer while it is read, compared before and
+/// after.
 #[derive(PartialEq, Eq)]
 struct Evidence {
     identity: (String, (u64, u64)),
@@ -290,9 +300,40 @@ struct Evidence {
     capable: bool,
     root: (u64, u64),
     mounts: Vec<Mount>,
+}
+
+/// What the peer has open right now. It changes all the time in a program at
+/// work, so each reading is judged by itself.
+struct Openings {
     working_folder: PathBuf,
     /// Open descriptors: where each leads and the mount it is on.
     handles: Vec<(PathBuf, u64)>,
+}
+
+/// `None` when any of it cannot be read. A descriptor closed while the list
+/// is read is no longer open and is passed over; one whose number was given to
+/// another file meanwhile makes the reading unknown.
+fn openings(process: &Path) -> Option<Openings> {
+    let working_folder = std::fs::read_link(process.join("cwd")).ok()?;
+    let mut handles = Vec::new();
+    for entry in std::fs::read_dir(process.join("fd")).ok()? {
+        let entry = entry.ok()?;
+        let target = match std::fs::read_link(entry.path()) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let mount = descriptor_mount(&process.join("fdinfo").join(entry.file_name()));
+        match std::fs::read_link(entry.path()) {
+            Ok(again) if again == target => handles.push((target, mount?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    Some(Openings {
+        working_folder,
+        handles,
+    })
 }
 
 /// The `mnt_id:` line of a descriptor's `fdinfo`.
@@ -309,14 +350,6 @@ fn evidence(
 ) -> Option<Evidence> {
     let process = table.join(pid.to_string());
     let root = std::fs::metadata(process.join("root")).ok()?;
-    let working_folder = std::fs::read_link(process.join("cwd")).ok()?;
-    let mut handles = Vec::new();
-    for entry in std::fs::read_dir(process.join("fd")).ok()? {
-        let entry = entry.ok()?;
-        let mount = descriptor_mount(&process.join("fdinfo").join(entry.file_name()))?;
-        handles.push((std::fs::read_link(entry.path()).ok()?, mount));
-    }
-    handles.sort();
     let capable = powers(&process)?;
     Some(Evidence {
         identity: process_identity(table, pid)?,
@@ -335,8 +368,6 @@ fn evidence(
         capable,
         root: (root.dev(), root.ino()),
         mounts: parse(&read_bounded_text(&process.join("mountinfo"))?)?,
-        working_folder,
-        handles,
     })
 }
 
@@ -358,34 +389,40 @@ pub(super) struct Inspector<'a> {
 
 impl Inspector<'_> {
     /// `Some` only when the kernel shows `pid` cannot write any place of ours.
-    pub(super) fn confined(&self, pid: u32, between: impl FnOnce()) -> Option<()> {
+    #[cfg(test)]
+    fn confined(&self, pid: u32, between: impl FnOnce()) -> Option<()> {
         self.examine(pid, between).ok()
     }
 
     /// As [`Self::confined`], naming the first thing that kept the gate
-    /// closed (for a diagnostic; the decision is the same).
-    fn examine(&self, pid: u32, between: impl FnOnce()) -> Result<(), &'static str> {
+    /// closed, and whether it was shown ([`Blocked::Conflict`]) or only could
+    /// not be settled in this reading ([`Blocked::Unsettled`]).
+    pub(super) fn examine(&self, pid: u32, between: impl FnOnce()) -> Result<(), Blocked> {
+        use Blocked::{Conflict, Unsettled};
         let own_process = self.table.join(self.own_pid.to_string());
         let own_table = || parse(&read_bounded_text(&own_process.join("mountinfo"))?);
-        let own = own_table().ok_or("this process's own mount table could not be read")?;
+        let own = own_table().ok_or(Unsettled(
+            "this process's own mount table could not be read",
+        ))?;
         let own_namespace = std::fs::read_link(own_process.join("ns/mnt"))
-            .map_err(|_| "this process's own mount namespace could not be read")?;
+            .map_err(|_| Unsettled("this process's own mount namespace could not be read"))?;
         let own_root = std::fs::metadata(own_process.join("root"))
-            .map_err(|_| "this process's own root could not be read")?;
-        let before = evidence(self.table, pid, self.user_identity)
-            .ok_or("its mounts, open files or privileges could not be read, or it can remount")?;
+            .map_err(|_| Unsettled("this process's own root could not be read"))?;
+        let before = evidence(self.table, pid, self.user_identity).ok_or(Unsettled(
+            "its mounts or privileges could not be read, or it can remount",
+        ))?;
         // The same namespace proves nothing here (the profile proof covers
         // that case); another root would make paths incomparable.
         if before.namespace == own_namespace {
-            return Err("it shares this process's mount namespace");
+            return Err(Conflict("it shares this process's mount namespace"));
         }
         if before.root != (own_root.dev(), own_root.ino()) {
-            return Err("its root folder is not this process's root");
+            return Err(Conflict("its root folder is not this process's root"));
         }
         let own_process_namespace = std::fs::read_link(own_process.join("ns/pid"))
-            .map_err(|_| "this process's own process namespace could not be read")?;
+            .map_err(|_| Unsettled("this process's own process namespace could not be read"))?;
         if before.process_namespace == own_process_namespace {
-            return Err("it shares this process's process namespace");
+            return Err(Conflict("it shares this process's process namespace"));
         }
         // Capabilities are harmless to us only inside a user namespace that
         // is not ours: there they hold over that namespace's own mounts, and
@@ -403,16 +440,18 @@ impl Inspector<'_> {
             if before.user_namespace.is_none()
                 || !(self.peer_below)(&self.table.join(pid.to_string()).join("ns/user"))
             {
-                return Err(
+                return Err(Conflict(
                     "its capabilities are not shown to be confined to a user namespace below this process's own",
-                );
+                ));
             }
             // In our network namespace it could reach this user's abstract
             // sockets (services that write for it, such as another EmuWiz).
             let own_network = std::fs::read_link(own_process.join("ns/net"))
-                .map_err(|_| "this process's own network namespace could not be read")?;
+                .map_err(|_| Unsettled("this process's own network namespace could not be read"))?;
             if before.network_namespace == own_network {
-                return Err("it holds capabilities in this process's network namespace");
+                return Err(Conflict(
+                    "it holds capabilities in this process's network namespace",
+                ));
             }
         }
         // This process's /proc: through /proc/<pid>/root it reaches every
@@ -423,7 +462,7 @@ impl Inspector<'_> {
                 && own_proc.iter().any(|ours| ours.device == mount.device)
                 && !covered_by_own_proc(mount, &before.mounts)
         }) {
-            return Err("it can see this process's /proc");
+            return Err(Conflict("it can see this process's /proc"));
         }
         // A descriptor on our /proc, through our own mount or through the
         // jail's copy of it (another mount id, the same procfs device).
@@ -435,57 +474,79 @@ impl Inspector<'_> {
             })
             .map(|mount| mount.id)
             .collect();
-        if before.handles.iter().any(|(_, mount)| {
-            own_proc.iter().any(|ours| ours.id == *mount) || proc_copies.contains(mount)
-        }) || own_proc
-            .iter()
-            .any(|ours| before.working_folder.starts_with(&ours.point))
-        {
-            return Err("it has this process's /proc open");
-        }
         let mut places = Vec::new();
-        let roots = roots(self.environment).ok_or("this process's profile folders are not set")?;
+        let roots = roots(self.environment)
+            .ok_or(Conflict("this process's profile folders are not set"))?;
         for host in roots.iter().chain(self.working) {
-            places.push(
-                place(host, &own, self.mount_of)
-                    .ok_or("a folder of this process could not be placed on a mount")?,
-            );
+            places.push(place(host, &own, self.mount_of).ok_or(Unsettled(
+                "a folder of this process could not be placed on a mount",
+            ))?);
         }
         for mount in &before.mounts {
             for place in &places {
-                if exposes(mount, place).ok_or("one of its mounts could not be understood")? {
-                    return Err("one of its writable mounts reaches a folder of this process");
+                if exposes(mount, place)
+                    .ok_or(Conflict("one of its mounts could not be understood"))?
+                {
+                    return Err(Conflict(
+                        "one of its writable mounts reaches a folder of this process",
+                    ));
                 }
             }
         }
-        // Pipes, sockets and anonymous objects are not files of ours;
-        // "/memfd:name (deleted)" and the like never lie under a place.
-        if places
-            .iter()
-            .any(|place| before.working_folder.starts_with(&place.host))
-        {
-            return Err("it has a file or folder of this process open");
-        }
-        for (handle, _) in &before.handles {
-            if handle.is_absolute() && places.iter().any(|place| handle.starts_with(&place.host)) {
-                return Err("it has a file or folder of this process open");
+        // Judged by itself in each reading (see the module text).
+        let open_files = || -> Result<(), Blocked> {
+            let open = openings(&self.table.join(pid.to_string()))
+                .ok_or(Unsettled("its open files could not be read"))?;
+            if open.handles.iter().any(|(_, mount)| {
+                own_proc.iter().any(|ours| ours.id == *mount) || proc_copies.contains(mount)
+            }) || own_proc
+                .iter()
+                .any(|ours| open.working_folder.starts_with(&ours.point))
+            {
+                return Err(Conflict("it has this process's /proc open"));
             }
-            // A folder above a place, opened outside the jail and handed
-            // down, reaches the place through its own mount, not the
-            // jail's. (The working folder needs no such check: entering a
-            // namespace moves it onto that namespace's mounts, checked above.)
-            if handle.is_absolute() && places.iter().any(|place| place.host.starts_with(handle)) {
-                return Err("it has a folder containing one of this process's folders open");
+            // Pipes, sockets and anonymous objects are not files of ours;
+            // "/memfd:name (deleted)" and the like never lie under a place.
+            if places
+                .iter()
+                .any(|place| open.working_folder.starts_with(&place.host))
+            {
+                return Err(Conflict("it has a file or folder of this process open"));
             }
-        }
+            for (handle, _) in open.handles.iter().filter(|(path, _)| path.is_absolute()) {
+                if places.iter().any(|place| handle.starts_with(&place.host)) {
+                    return Err(Conflict("it has a file or folder of this process open"));
+                }
+                // A folder above a place, opened outside the jail and handed
+                // down, reaches the place through its own mount, not the
+                // jail's. (The working folder needs no such check: entering a
+                // namespace moves it onto that namespace's mounts, checked
+                // above.)
+                if places.iter().any(|place| place.host.starts_with(handle)) {
+                    return Err(Conflict(
+                        "it has a folder containing one of this process's folders open",
+                    ));
+                }
+            }
+            Ok(())
+        };
+        open_files()?;
         between();
+        open_files()?;
         let after = evidence(self.table, pid, self.user_identity)
-            .ok_or("it could not be read a second time")?;
+            .ok_or(Unsettled("it could not be read a second time"))?;
         if after != before {
-            return Err("its mounts or open files changed while they were read");
+            return Err(Unsettled(
+                "its mounts or privileges changed while they were read",
+            ));
         }
-        if own_table().ok_or("this process's own mount table could not be read")? != own {
-            return Err("this process's own mounts changed while they were read");
+        if own_table().ok_or(Unsettled(
+            "this process's own mount table could not be read",
+        ))? != own
+        {
+            return Err(Unsettled(
+                "this process's own mounts changed while they were read",
+            ));
         }
         Ok(())
     }
@@ -559,9 +620,16 @@ pub(in crate::dat::rename_apply) fn protect(path: &Path) {
     }
 }
 
-pub(super) fn verified_confined(table: &Path, pid: u32, environment: &Environment) -> bool {
+/// Whether the kernel shows that `pid` cannot write any place of ours.
+pub(super) fn verified_confined(
+    table: &Path,
+    pid: u32,
+    environment: &Environment,
+) -> Result<(), Blocked> {
     let Ok(working) = working().lock().map(|guard| guard.clone()) else {
-        return false;
+        return Err(Blocked::Conflict(
+            "the list of folders in hand could not be read",
+        ));
     };
     Inspector {
         table,
@@ -572,8 +640,7 @@ pub(super) fn verified_confined(table: &Path, pid: u32, environment: &Environmen
         peer_below: &peer_is_below_us,
         user_identity: &namespace_identity,
     }
-    .confined(pid, || {})
-    .is_some()
+    .examine(pid, || {})
 }
 
 /// Why the EmuWiz with this PID is not shown to be unable to write here
@@ -594,6 +661,7 @@ pub(in crate::dat::rename_apply) fn why_not_confined(pid: u32) -> Option<&'stati
     }
     .examine(pid, || {})
     .err()
+    .map(Blocked::reason)
 }
 
 #[cfg(test)]

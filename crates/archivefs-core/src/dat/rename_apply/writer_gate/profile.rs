@@ -4,7 +4,14 @@
 //! XDG and HOME roots, with both application names. Never infer isolation from
 //! HOME alone. Non-default command lines remain subject to the original gate:
 //! they can select journals outside the profile, including positional paths.
+//!
+//! Both profiles belong to programs at work, so their files come and go while
+//! they are read. What must hold is that each of the two readings shows them
+//! separate, not that nothing changed between the readings (demanding that
+//! closed the gate at random, 2026-12-26). A reading that could not be
+//! completed is [`Unsettled`], never proof, and may be taken again.
 
+use super::Blocked::{self, Conflict, Unsettled};
 use super::{executable_identity, start_time};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -157,14 +164,23 @@ pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     }
 }
 
-#[derive(PartialEq, Eq)]
 struct State {
     paths: Vec<PathBuf>,
     identities: HashSet<Identity>,
 }
 
-fn state(roots: &[PathBuf]) -> Option<State> {
-    let paths: Vec<_> = roots.iter().map(|p| resolved(p)).collect::<Option<_>>()?;
+fn resolved_all(roots: &[PathBuf]) -> Result<Vec<PathBuf>, Blocked> {
+    roots
+        .iter()
+        .map(|path| resolved(path))
+        .collect::<Option<_>>()
+        .ok_or(Unsettled("a profile folder could not be resolved"))
+}
+
+fn state(roots: &[PathBuf]) -> Result<State, Blocked> {
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let unread = Unsettled("a profile folder could not be read");
+    let paths = resolved_all(roots)?;
     let mut identities = HashSet::new();
     let mut pending = paths.clone();
     let mut visited_paths = HashSet::new();
@@ -175,32 +191,42 @@ fn state(roots: &[PathBuf]) -> Option<State> {
         }
         visited += 1;
         if visited > 16_384 {
-            return None;
+            return Err(Conflict("its profile is too large to check"));
         }
         let m = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return Err(unread),
         };
         // A nested alias can route a database or journal outside its root.
+        if m.file_type().is_symlink() {
+            return Err(Conflict("a profile holds a symbolic link"));
+        }
         // Hard-linked files can share data even when canonical paths differ.
-        if m.file_type().is_symlink() || (m.is_file() && m.nlink() != 1) {
-            return None;
+        if m.is_file() && m.nlink() != 1 {
+            return Err(Unsettled("a profile holds a hard-linked file"));
         }
         if !identities.insert((m.dev(), m.ino())) {
             // Distinct bind aliases can have different child mount topology.
             // Identical inode numbers do not justify skipping the second tree.
-            return None;
+            // (A file renamed during the walk also shows twice: only a new
+            // reading can tell.)
+            return Err(Unsettled("a profile shows one file under two names"));
         }
         if m.is_dir() {
-            for entry in std::fs::read_dir(&path).ok()? {
-                pending.push(entry.ok()?.path());
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(e) if gone(&e) => continue,
+                Err(_) => return Err(unread),
+            };
+            for entry in entries {
+                pending.push(entry.map_err(|_| unread)?.path());
             }
         } else if !m.is_file() {
-            return None;
+            return Err(Conflict("a profile holds something that is not a file"));
         }
     }
-    Some(State { paths, identities })
+    Ok(State { paths, identities })
 }
 
 /// What this process proves about its own profile roots. Aliasing between two
@@ -213,8 +239,10 @@ fn state(roots: &[PathBuf]) -> Option<State> {
 /// possible second writer. The roots themselves and their direct entries are
 /// still inspected, so a root or a top-level folder that is an alias fails
 /// closed.
-fn own_state(roots: &[PathBuf]) -> Option<State> {
-    let paths: Vec<_> = roots.iter().map(|p| resolved(p)).collect::<Option<_>>()?;
+fn own_state(roots: &[PathBuf]) -> Result<State, Blocked> {
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let unread = Unsettled("this process's own profile could not be read");
+    let paths = resolved_all(roots)?;
     let mut identities = HashSet::new();
     let mut visited = HashSet::new();
     for path in &paths {
@@ -226,22 +254,26 @@ fn own_state(roots: &[PathBuf]) -> Option<State> {
         }
         let m = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return Err(unread),
         };
         if m.file_type().is_symlink() {
-            return None;
+            return Err(Conflict("this process's own profile is a symbolic link"));
         }
         if !identities.insert((m.dev(), m.ino())) {
-            return None;
+            return Err(Conflict("this process's own profile has two names"));
         }
         if m.is_dir() {
-            for entry in std::fs::read_dir(path).ok()? {
-                let entry = entry.ok()?;
-                let child = entry.metadata().ok()?;
+            for entry in std::fs::read_dir(path).map_err(|_| unread)? {
+                let entry = entry.map_err(|_| unread)?;
+                let child = match entry.metadata() {
+                    Ok(child) => child,
+                    Err(e) if gone(&e) => continue,
+                    Err(_) => return Err(unread),
+                };
                 // `DirEntry::metadata` does not follow a symlink.
                 if child.file_type().is_symlink() {
-                    return None;
+                    return Err(Conflict("this process's own profile holds a symbolic link"));
                 }
                 identities.insert((child.dev(), child.ino()));
                 // Everything is walked in full except the explicitly listed
@@ -254,7 +286,7 @@ fn own_state(roots: &[PathBuf]) -> Option<State> {
             }
         }
     }
-    Some(State { paths, identities })
+    Ok(State { paths, identities })
 }
 
 /// Known bulky folders of a profile that hold only rebuildable downloads and
@@ -273,26 +305,109 @@ fn bulky_folder(name: &std::ffi::OsStr) -> bool {
     BULKY_FOLDERS.iter().any(|known| name == *known)
 }
 
-fn disjoint(a: &State, b: &State) -> bool {
-    a.identities.is_disjoint(&b.identities)
-        && a.paths.iter().all(|a| {
-            b.paths
-                .iter()
-                .all(|b| !a.starts_with(b) && !b.starts_with(a))
-        })
+fn disjoint(a: &State, b: &State) -> Result<(), Blocked> {
+    let apart = a.paths.iter().all(|a| {
+        b.paths
+            .iter()
+            .all(|b| !a.starts_with(b) && !b.starts_with(a))
+    });
+    if !apart {
+        return Err(Conflict("its profile overlaps this process's"));
+    }
+    // The two walks are moments apart, and the number of a file deleted in
+    // one profile may already belong to a new file in the other. A file that
+    // is really shared is found again by every reading.
+    if !a.identities.is_disjoint(&b.identities) {
+        return Err(Unsettled("a file seems to be in both profiles"));
+    }
+    Ok(())
 }
 
+/// Whether nothing the process has open (its working folder included) is ours.
+/// A descriptor closed while the list is read is no longer open and is passed
+/// over; any other unreadable one is unknown, never proof of separation.
+fn opens_nothing_of(ours: &State, process: &Path) -> Result<(), Blocked> {
+    let unread = Unsettled("its open files could not be read");
+    let mut handles = vec![process.join("cwd")];
+    std::fs::read_link(&handles[0]).map_err(|_| unread)?;
+    for entry in std::fs::read_dir(process.join("fd")).map_err(|_| unread)? {
+        handles.push(entry.map_err(|_| unread)?.path());
+    }
+    for handle in handles {
+        let target = match std::fs::read_link(&handle) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(unread),
+        };
+        if !target.is_absolute() {
+            continue;
+        }
+        let held = Conflict("it has a file or folder of this process open");
+        // By the kernel's own name first: it also names a file of ours that
+        // was deleted or replaced while the peer kept it open.
+        if ours.paths.iter().any(|path| target.starts_with(path)) {
+            return Err(held);
+        }
+        let closed = || {
+            std::fs::read_link(&handle)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        match std::fs::canonicalize(&handle) {
+            Ok(canonical) => {
+                if ours.paths.iter().any(|path| canonical.starts_with(path)) {
+                    return Err(held);
+                }
+            }
+            // An unresolvable name is accepted only for a provably anonymous
+            // memory file (a software graphics driver keeps
+            // "/memfd:... (deleted)" open), never for any deleted file:
+            // a file of ours replaced by rename keeps its old inode open
+            // in the peer, and that inode is one we cannot name.
+            Err(_) => {
+                if closed() {
+                    continue;
+                }
+                if !anonymous_memory_file(&handle) {
+                    return Err(Unsettled("it has a deleted file open"));
+                }
+            }
+        }
+        match identity(&handle) {
+            Some(identity) if ours.identities.contains(&identity) => {
+                return Err(Unsettled("a file it has open seems to be this process's"));
+            }
+            None if !closed() => return Err(unread),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn isolated(root: &Path, pid: u32, ours: &Environment, after: impl FnOnce()) -> Option<()> {
     isolated_in_context(root, pid, ours, after, root_context)
 }
 
+#[cfg(test)]
 fn isolated_in_context(
     root: &Path,
     pid: u32,
     ours: &Environment,
     after: impl FnOnce(),
-    mut context: impl FnMut(&Path) -> Option<RootContext>,
+    context: impl FnMut(&Path) -> Option<RootContext>,
 ) -> Option<()> {
+    examine(root, pid, ours, after, context).ok()
+}
+
+/// `Ok` only when both readings show the peer's profile separate from ours.
+fn examine(
+    root: &Path,
+    pid: u32,
+    ours: &Environment,
+    after: impl FnOnce(),
+    mut context: impl FnMut(&Path) -> Option<RootContext>,
+) -> Result<(), Blocked> {
+    let unread = Unsettled("the process could not be read");
     let process = root.join(pid.to_string());
     // Retain the kernel process-directory object: a replacement with the same
     // PID and a coincidentally equal start-time tick is still a different task.
@@ -300,73 +415,53 @@ fn isolated_in_context(
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&process)
-        .ok()?;
-    let metadata = directory.metadata().ok()?;
+        .map_err(|_| unread)?;
+    let metadata = directory.metadata().map_err(|_| unread)?;
     let directory_identity = (metadata.dev(), metadata.ino());
-    let before = process_identity(root, pid)?;
-    let namespace = std::fs::read_link(process.join("ns/mnt")).ok()?;
-    let peer_root = context(&process.join("root"))?;
-    let own_root = context(Path::new("/"))?;
-    let command = read_bounded(&process.join("cmdline"))?;
+    let before = process_identity(root, pid).ok_or(unread)?;
+    let namespace = std::fs::read_link(process.join("ns/mnt")).map_err(|_| unread)?;
+    let peer_root = context(&process.join("root")).ok_or(unread)?;
+    let own_root = context(Path::new("/")).ok_or(unread)?;
+    let command = read_bounded(&process.join("cmdline")).ok_or(unread)?;
     // Environment paths must mean the same thing in both processes.
-    if namespace != std::fs::read_link("/proc/self/ns/mnt").ok()?
+    if namespace != std::fs::read_link("/proc/self/ns/mnt").map_err(|_| unread)?
         || peer_root.identity != own_root.identity
     {
-        return None;
+        return Err(Conflict("it sees another file tree than this process"));
     }
-    default_gui(&process.join("cmdline"))?;
-    default_gui(&root.join(std::process::id().to_string()).join("cmdline"))?;
-    let peer_env = environment(&process.join("environ"))?;
-    let our_roots = roots(ours)?;
-    let peer_roots = roots(&peer_env)?;
-    let our_state = own_state(&our_roots)?;
-    let peer_state = state(&peer_roots)?;
-    if !disjoint(&our_state, &peer_state) {
-        return None;
-    }
-    // Even a default-profile process may retain a previously selected journal.
-    // An unreadable cwd/fd entry is unknown, never proof of separation.
-    let mut handles = vec![process.join("cwd")];
-    for entry in std::fs::read_dir(process.join("fd")).ok()? {
-        handles.push(entry.ok()?.path());
-    }
-    for handle in handles {
-        let target = std::fs::read_link(&handle).ok()?;
-        if target.is_absolute() {
-            match std::fs::canonicalize(&handle) {
-                Ok(canonical) => {
-                    if our_state.paths.iter().any(|p| canonical.starts_with(p)) {
-                        return None;
-                    }
-                }
-                // An unresolvable name is accepted only for a provably anonymous
-                // memory file (a software graphics driver keeps
-                // "/memfd:... (deleted)" open), never for any deleted file:
-                // a file of ours replaced by rename keeps its old inode open
-                // in the peer, and that inode is one we cannot name.
-                Err(_) => {
-                    if !anonymous_memory_file(&handle) {
-                        return None;
-                    }
-                }
-            }
-            if our_state.identities.contains(&identity(&handle)?) {
-                return None;
-            }
-        }
-    }
+    default_gui(&process.join("cmdline")).ok_or(Conflict("it was started with arguments"))?;
+    default_gui(&root.join(std::process::id().to_string()).join("cmdline"))
+        .ok_or(Conflict("this process was started with arguments"))?;
+    let peer_env = environment(&process.join("environ")).ok_or(unread)?;
+    let our_roots = roots(ours).ok_or(Conflict("this process's profile folders are not set"))?;
+    let peer_roots = roots(&peer_env).ok_or(Conflict("its profile folders are not set"))?;
+    let read_profiles = || -> Result<(State, State), Blocked> {
+        let ours = own_state(&our_roots)?;
+        let theirs = state(&peer_roots)?;
+        disjoint(&ours, &theirs)?;
+        // Even a default-profile process may retain a previously selected
+        // journal.
+        opens_nothing_of(&ours, &process)?;
+        Ok((ours, theirs))
+    };
+    let first = read_profiles()?;
     after();
+    let second = read_profiles()?;
     // Bracket the evidence with process identity and filesystem observations.
     // Exit, exec, PID reuse or a changed root/alias invalidates the exception.
-    (identity(&process)? == directory_identity
-        && process_identity(root, pid)? == before
-        && std::fs::read_link(process.join("ns/mnt")).ok()? == namespace
-        && context(&process.join("root"))?.identity == peer_root.identity
-        && read_bounded(&process.join("cmdline"))? == command
-        && environment(&process.join("environ"))? == peer_env
-        && own_state(&our_roots)? == our_state
-        && state(&peer_roots)? == peer_state)
-        .then_some(())
+    let unchanged = identity(&process) == Some(directory_identity)
+        && process_identity(root, pid) == Some(before)
+        && std::fs::read_link(process.join("ns/mnt")).is_ok_and(|now| now == namespace)
+        && context(&process.join("root")).is_some_and(|now| now.identity == peer_root.identity)
+        && read_bounded(&process.join("cmdline")).is_some_and(|now| now == command)
+        && environment(&process.join("environ")).is_some_and(|now| now == peer_env)
+        && first.0.paths == second.0.paths
+        && first.1.paths == second.1.paths;
+    if unchanged {
+        Ok(())
+    } else {
+        Err(Unsettled("the process changed while it was read"))
+    }
 }
 
 /// The device of the kernel's internal memory-file filesystem, read from a
@@ -422,25 +517,30 @@ fn anonymous_memory_file(handle: &Path) -> bool {
         && memory_file_device() == Some(facts.dev())
 }
 
-pub(super) fn verified_isolated(root: &Path, pid: u32) -> bool {
+/// Whether a running EmuWiz is shown to be unable to touch anything of this
+/// process. Which proof applies is the kernel's answer: a process that sees
+/// the same file tree must have a separate profile; one in another mount
+/// namespace (a sandboxed instance) must be unable to write here.
+pub(super) fn separate(root: &Path, pid: u32) -> Result<(), Blocked> {
     let ours = std::env::vars_os().collect();
     // The existing fake process table also supplies this process's environment,
     // so gate tests never share or mutate the test runner's profile roots.
     #[cfg(test)]
     let ours = if super::process_root_overridden() {
-        let Some(ours) = environment(&root.join(std::process::id().to_string()).join("environ"))
-        else {
-            return false;
-        };
-        ours
+        environment(&root.join(std::process::id().to_string()).join("environ"))
+            .ok_or(Conflict("this process's own environment could not be read"))?
     } else {
         ours
     };
-    isolated(root, pid, &ours, || {}).is_some()
-        // Or the kernel shows it cannot write anything of ours (a sandboxed
-        // instance): see `confinement`.
-        || super::confinement::verified_confined(root, pid, &ours)
+    let unread = Unsettled("its mount namespace could not be read");
+    let namespace =
+        std::fs::read_link(root.join(pid.to_string()).join("ns/mnt")).map_err(|_| unread)?;
+    if namespace == std::fs::read_link("/proc/self/ns/mnt").map_err(|_| unread)? {
+        examine(root, pid, &ours, || {}, root_context)
+    } else {
+        super::confinement::verified_confined(root, pid, &ours)
+    }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
