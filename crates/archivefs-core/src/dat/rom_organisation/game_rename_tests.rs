@@ -7492,6 +7492,66 @@ fn race_two_renames_of_one_game() -> Raced {
     (lib, renamed, a, b)
 }
 
+/// The first, combined form of the race test failed once on GitLab with no
+/// readable text. This runs every promise in one round, 30 rounds, and on the
+/// first broken one writes WHAT was seen (the check that broke and the two
+/// outcomes; temporary folders only) to `results/diag-two-renames.txt`, which
+/// the test job keeps, and then fails.
+#[test]
+fn two_renames_of_one_game_at_once_keep_every_promise_and_say_what_broke() {
+    use super::game_rename::rename_lock;
+    let round = |n: usize| -> Result<(), String> {
+        let (lib, renamed, a, b) = race_two_renames_of_one_game();
+        let seen = format!("round {n}: first = {a:?} / second = {b:?}");
+        let oks = [&a, &b].iter().filter(|result| result.is_ok()).count();
+        if oks != 1 {
+            return Err(format!("{oks} renames applied, wanted exactly 1. {seen}"));
+        }
+        if !(renamed.exists() && !lib.game.exists()) {
+            return Err(format!("not one name on disk. {seen}"));
+        }
+        if lib.id_at(&renamed) != Some(lib.id) || lib.id_at(&lib.game).is_some() {
+            return Err(format!("library row not on the new path only. {seen}"));
+        }
+        let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+        if !problems.is_empty() {
+            return Err(format!("History not readable: {problems:?}. {seen}"));
+        }
+        for record in &journals {
+            if rename_lock(record).is_some() {
+                return Err(format!(
+                    "a record locks the game: {:?}. {seen}",
+                    record.state
+                ));
+            }
+        }
+        let winner = [&a, &b].into_iter().find_map(|r| r.as_ref().ok()).unwrap();
+        super::game_rename::undo_rename_group(
+            &lib.journal(),
+            &winner.transaction.transaction_id,
+            &no_cancel(),
+        )
+        .map_err(|why| format!("the winner's Undo failed: {why}. {seen}"))?;
+        if !(lib.game.exists() && !renamed.exists()) || lib.id_at(&lib.game) != Some(lib.id) {
+            return Err(format!("Undo did not put the game back. {seen}"));
+        }
+        Ok(())
+    };
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    let note = |text: &str| {
+        let _ = std::fs::create_dir_all(&folder);
+        let _ = std::fs::write(folder.join("diag-two-renames.txt"), text);
+    };
+    for n in 0..30 {
+        if let Err(what) = round(n) {
+            note(&format!("BROKEN {what}"));
+            panic!("{what}");
+        }
+    }
+    // Also written on success, so the job's keeping of this file is proven.
+    note("PASSED 30 of 30 rounds");
+}
+
 #[test]
 fn two_renames_of_one_game_at_once_one_applies_and_the_other_says_why() {
     for round in 0..6 {
