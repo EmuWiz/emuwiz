@@ -820,6 +820,28 @@ pub(crate) fn reference_inventory() -> Option<archivefs_core::identity_attention
     catalogue_inventory().map(|(inventory, _)| inventory)
 }
 
+/// The publisher a locally registered list's current, validated header names
+/// (No-Intro, Redump, TOSEC, ...); `None` for a generic or unread header.
+fn local_header_ecosystem(
+    registry: &DatSourceRegistry,
+    reference: &CatalogueRef,
+) -> Option<archivefs_core::dat::model::DatEcosystem> {
+    use archivefs_core::dat::model::DatEcosystem;
+    let CatalogueRef::Local { source_id, .. } = reference else {
+        return None;
+    };
+    let ecosystem = registry
+        .get(source_id)?
+        .health
+        .current_header()?
+        .ecosystem?;
+    (!matches!(
+        ecosystem,
+        DatEcosystem::GenericLogiqx | DatEcosystem::GenericClrMamePro
+    ))
+    .then_some(ecosystem)
+}
+
 /// An installed, switched-on catalogue of a known system that cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unusable {
@@ -870,11 +892,17 @@ pub(crate) fn catalogue_inventory() -> Option<(
             }
             continue;
         }
+        // A list the person imported keeps no parsed ecosystem in its summary;
+        // its validated header names the publisher, so a Redump list imported
+        // by hand counts as the Redump list it is.
+        let ecosystem = summary.ecosystem.confirmed().copied().or_else(|| {
+            local_header_ecosystem(&loaded.snapshot.local_registry, &summary.reference)
+        });
         match &summary.platform {
             EvidenceValue::Assigned(platform) | EvidenceValue::Confirmed(platform) => {
                 let platform =
                     archivefs_core::canonical_platform_for_alias(platform).unwrap_or(platform);
-                if let Some(ecosystem) = summary.ecosystem.confirmed() {
+                if let Some(ecosystem) = &ecosystem {
                     inventory.platform_ecosystems.extend(
                         archivefs_core::platform::equivalent_platform_ids(platform)
                             .into_iter()
@@ -893,7 +921,7 @@ pub(crate) fn catalogue_inventory() -> Option<(
             }
             _ => inventory.has_unattributed = true,
         }
-        match summary.ecosystem.confirmed() {
+        match &ecosystem {
             Some(ecosystem) => {
                 if !inventory.ecosystems.contains(ecosystem) {
                     inventory.ecosystems.push(*ecosystem);

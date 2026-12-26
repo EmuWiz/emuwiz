@@ -321,3 +321,34 @@ fn a_disc_the_installed_lists_do_not_list_in_its_form_is_offered_its_list() {
         Some(GameOutcome::Waiting(_))
     ));
 }
+
+/// Seen in the window: nothing was installed for the system, the person
+/// imported a list and came back. Its recheck is offered; no "still not
+/// verified" box is shown for games that were never checked against it.
+#[test]
+fn after_a_list_arrives_only_its_recheck_is_offered() {
+    let mut state = RuleState::default();
+    for path in ["/g/a.chd", "/g/b.chd"] {
+        state.rows.push(row(path));
+        state.platforms.insert(PathBuf::from(path), CDTV.into());
+    }
+    let needs = read(&state, &ReferenceInventory::default());
+    state.no_catalogue_for = needs.none_for;
+    state.needed_lists = needs.needed;
+    assert!(has_box(&state, CDTV));
+    // A list of the system is there now, its publisher not yet proven.
+    let imported = ReferenceInventory {
+        platforms: [CDTV.to_lowercase()].into(),
+        has_unattributed: true,
+        ..ReferenceInventory::default()
+    };
+    let now = read(&state, &imported);
+    take_new_needs(&mut state, now);
+    assert!(state.lists_arrived.contains_key(CDTV));
+    assert!(!has_box(&state, CDTV), "only the recheck is offered");
+    assert_eq!(
+        waiting_for_list(&state, CDTV).len(),
+        2,
+        "both are rechecked"
+    );
+}

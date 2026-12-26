@@ -366,6 +366,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<R
         });
     }
     for (platform, needed) in &state.needed_lists {
+        // A list has just arrived: its recheck comes first. What is still
+        // missing is only known once the games were checked against it.
+        if state.lists_arrived.contains_key(platform) {
+            continue;
+        }
         let waiting = waiting_for_list(state, platform).len();
         if waiting == 0 {
             continue;
@@ -434,6 +439,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<R
 pub(super) fn has_box(state: &RuleState, platform: &str) -> bool {
     state.no_list_known.contains(platform)
         || (state.needed_lists.contains_key(platform)
+            && !state.lists_arrived.contains_key(platform)
             && !waiting_for_list(state, platform).is_empty())
 }
 
