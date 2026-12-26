@@ -707,9 +707,21 @@ pub(crate) fn classify_archive_sets(
     games: &[DatGameEntry],
     source_id: &str,
 ) -> Vec<SetResolution> {
-    let touched = attribute_archive_members(archive, games);
+    let mut touched = attribute_archive_members(archive, games);
     let archive_pass_complete = matches!(archive.completion, ArchivePassCompletion::Complete);
     let disk_summary = summarize_disk_evidence(disk_evidence, games);
+    settle_shared_chips_by_content(archive, games, &mut touched, &|name, touch| {
+        classify_one_set(
+            name,
+            touch,
+            &archive.archive_path,
+            archive_pass_complete,
+            &disk_summary,
+            disk_scan_complete,
+            games,
+            source_id,
+        )
+    });
 
     let mut resolutions = Vec::with_capacity(touched.len());
     for (game_name, touch) in &touched {
@@ -727,6 +739,93 @@ pub(crate) fn classify_archive_sets(
         }
     }
     resolutions
+}
+
+/// An archive whose chips are shared by several machines and whose name is
+/// none of them (a laserdisc game's `cliff.zip` for the machine `cliffhgr`)
+/// is judged by what it holds: when exactly one candidate machine's whole
+/// manifest is present, by checksum, in this archive, the archive is that
+/// machine's set. Two or more such machines (or none) leave it ambiguous, as
+/// before. The archive's name takes no part, and nothing is guessed: every
+/// member of the winning machine has already matched by checksum for the
+/// set to be Complete. An archive named for one of the candidates is left to
+/// [`named_arcade_refs`], exactly as before.
+fn settle_shared_chips_by_content(
+    archive: &DatArchiveAudit,
+    games: &[DatGameEntry],
+    touched: &mut BTreeMap<String, TouchedSet>,
+    classify: &dyn Fn(&str, &TouchedSet) -> Option<SetResolution>,
+) {
+    let candidates: Vec<String> = touched
+        .iter()
+        .filter(|(_, touch)| touch.ambiguous && !touch.duplicate_evidence)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if candidates.len() < 2 {
+        return;
+    }
+    // A name that picks one candidate is the existing, narrower rule.
+    let stem = archive
+        .archive_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    if candidates.iter().any(|name| name == stem) {
+        return;
+    }
+    let mut winners: Vec<(String, TouchedSet)> = Vec::new();
+    for name in &candidates {
+        let mut keys: HashSet<DatMemberKey> = touched[name].verified_member_keys.clone();
+        for member in &archive.members {
+            let strong = matches!(
+                member.verdict,
+                Some(AuditVerdict::Exact { .. })
+                    | Some(AuditVerdict::ExactMultipleCandidates { .. })
+            );
+            if !strong
+                || !member
+                    .matched_refs
+                    .iter()
+                    .all(|candidate| ref_matches_catalogue(candidate, games))
+            {
+                continue;
+            }
+            keys.extend(
+                member
+                    .matched_refs
+                    .iter()
+                    .filter(|candidate| &candidate.game_name == name)
+                    .map(DatRomRef::key),
+            );
+        }
+        let hypothetical = TouchedSet {
+            verified_member_keys: keys,
+            legacy_verified_rom_names: touched[name].legacy_verified_rom_names.clone(),
+            used_legacy_evidence: touched[name].used_legacy_evidence,
+            ambiguous: false,
+            duplicate_evidence: false,
+        };
+        if classify(name, &hypothetical).is_some_and(|set| set.state == SetState::Complete)
+            && !has_identical_manifest_rival(games, name)
+        {
+            winners.push((name.clone(), hypothetical));
+        }
+    }
+    let [(winner, hypothetical)] = winners.as_mut_slice() else {
+        return;
+    };
+    let winner = winner.clone();
+    let hypothetical = std::mem::take(hypothetical);
+    touched.insert(winner.clone(), hypothetical);
+    for name in &candidates {
+        let loser = &touched[name];
+        if *name != winner
+            && loser.verified_member_keys.is_empty()
+            && loser.legacy_verified_rom_names.is_empty()
+        {
+            touched.remove(name);
+        }
+    }
 }
 
 /// Classifies every disk-only catalogue set (a game declaring `<disk>` members
@@ -2424,6 +2523,71 @@ mod tests {
 
         assert_eq!(resolutions.len(), 1);
         assert_eq!(resolutions[0].state, SetState::Incomplete);
+    }
+
+    #[test]
+    fn an_archive_named_for_no_machine_is_the_one_machine_whose_manifest_it_holds() {
+        // A laserdisc game's file is named by the person (`cliff.zip`), not by
+        // the machine. Its files match shared chips; only one machine's whole
+        // manifest is present, so it is that machine's set, by content.
+        let games = shared_chip_games();
+        let mut audit = archive(shared_chip_members(&games, false), complete_pass());
+        audit.archive_path = "cliff.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        assert_eq!(resolutions.len(), 1, "{resolutions:?}");
+        assert_eq!(resolutions[0].identity.game_name, "pacman");
+        assert_eq!(resolutions[0].state, SetState::Complete);
+    }
+
+    #[test]
+    fn an_archive_named_for_no_machine_that_holds_two_whole_manifests_stays_ambiguous() {
+        let games = vec![
+            game("pacman", vec![sha_rom("a.6e", '1'), sha_rom("b.6f", '2')]),
+            game(
+                "puckman",
+                vec![
+                    sha_rom("a.6e", '1'),
+                    sha_rom("b.6f", '2'),
+                    sha_rom("d.6h", '4'),
+                ],
+            ),
+        ];
+        let mut audit = archive(
+            vec![
+                keyed_member(0, vec![top_ref(0, &games[0], 0), top_ref(1, &games[1], 0)]),
+                keyed_member(1, vec![top_ref(0, &games[0], 1), top_ref(1, &games[1], 1)]),
+                keyed_member(2, vec![top_ref(1, &games[1], 2)]),
+            ],
+            complete_pass(),
+        );
+        audit.archive_path = "cliff.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        assert!(
+            resolutions
+                .iter()
+                .all(|resolution| resolution.state != SetState::Complete),
+            "no machine is picked when two are whole: {resolutions:?}"
+        );
+    }
+
+    #[test]
+    fn an_archive_named_for_no_machine_that_holds_only_part_is_not_complete() {
+        let games = shared_chip_games();
+        let mut audit = archive(shared_chip_members(&games, true), complete_pass());
+        audit.archive_path = "cliff.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        assert!(
+            resolutions
+                .iter()
+                .all(|resolution| resolution.state != SetState::Complete),
+            "{resolutions:?}"
+        );
     }
 
     /// pacman owns a.6e and b.6f. puckman is a split clone: a.6e is borrowed

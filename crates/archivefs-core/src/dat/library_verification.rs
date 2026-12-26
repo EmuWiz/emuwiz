@@ -39,6 +39,8 @@ pub const MEMBERS_WITHOUT_RESULT: &str =
     "Archive member evidence is ambiguous, partial, weak or outside this catalogue's formats";
 /// Everything that counts in an archive is in the catalogue, by exact content,
 /// yet nothing in the catalogue says that this is all of one game.
+/// No installed list holds any of an arcade-machine archive's files.
+pub const NO_LIST_COVERS_SET: &str = "No approved list covers this set: none of its files is in the arcade list that is installed, so nothing can be confirmed. Add a list that holds it, such as a Daphne or Hypseus list.";
 pub const EXACT_NOT_WHOLE: &str = "Every game file in it matches the catalogue exactly, but the catalogue cannot confirm that this is the whole game";
 /// A game on network or archive-mounted storage, skipped by a check of many
 /// games. It was not read: it neither failed nor is it unmatched.
@@ -237,6 +239,55 @@ pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 
 /// Whether `platform` is a system whose games are arcade machines
 /// ([`super::identity::ARCADE_MACHINE_SYSTEMS`]).
+/// Why an arcade-machine game's archive got no result from a MAME list, in
+/// the game's own terms: which set it holds part of, or that no list covers
+/// it. `None` for any other system (their wording is unchanged), and when
+/// the archive's files are not all read. Never a title: only a complete set
+/// is verified, by what it holds and never by its name.
+fn arcade_machine_set_reason(
+    outcome: &DatAuditOutcome,
+    archive: &super::sources::audit_run::DatArchiveAudit,
+) -> Option<String> {
+    if !is_arcade_machine_system(outcome.platform.as_deref()?) {
+        return None;
+    }
+    let mut sets: Vec<&super::set::SetResolution> = outcome
+        .sets
+        .iter()
+        .filter(|set| set.archive_path == archive.archive_path)
+        .collect();
+    if sets.is_empty() {
+        return Some(NO_LIST_COVERS_SET.into());
+    }
+    sets.sort_by_key(|set| std::cmp::Reverse(set.members_verified.len()));
+    let named = |set: &super::set::SetResolution| {
+        format!(
+            "\"{}\" ({} of {} files)",
+            set.identity.game_name,
+            set.members_verified.len(),
+            set.members_required.len()
+        )
+    };
+    let listed: Vec<String> = sets.iter().take(3).map(|set| named(set)).collect();
+    let more = sets.len().saturating_sub(listed.len());
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(if sets.len() == 1 {
+        format!(
+            "It holds only part of the set {}; no title is applied. Add the missing files to complete it.",
+            listed[0]
+        )
+    } else {
+        format!(
+            "More than one set could be this one: {}{tail}; no title is applied, and none is picked.",
+            listed.join(", ")
+        )
+    })
+}
+
 pub(crate) fn is_arcade_machine_system(platform: &str) -> bool {
     super::identity::ARCADE_MACHINE_SYSTEMS
         .iter()
@@ -1395,6 +1446,8 @@ impl VerificationPreview {
                     })
                 {
                     archive_not_read(&archive.completion)
+                } else if let Some(why) = arcade_machine_set_reason(&outcome, archive) {
+                    why
                 } else if super::library_identity_projection::only_exact_members(archive) {
                     EXACT_NOT_WHOLE.into()
                 } else {
