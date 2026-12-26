@@ -575,7 +575,10 @@ fn card_body(ui: &mut egui::Ui, item: &Card, find: &str) -> bool {
             rect,
             crate::ui::theme::blue::ACCENT,
         );
-        ui.label(RichText::new(item.title).size(page_kit::H3).strong());
+        // A row laid out sideways does not wrap a label by itself: a long
+        // title made its card, and with it the whole page, wider than the
+        // window. Asked to wrap, it breaks within the room beside the icon.
+        ui.add(egui::Label::new(RichText::new(item.title).size(page_kit::H3).strong()).wrap());
     });
     ui.label(RichText::new(item.line).size(page_kit::BODY));
     if !find.is_empty() {
@@ -728,6 +731,51 @@ mod tests {
             },
         );
         super::super::tests::text(&output)
+    }
+
+    /// The page was wider than the window: a long card title did not wrap, its
+    /// card grew past its column, and every line below then wrapped at that
+    /// wider width and was cut off at the right edge. Drawn here at the widths
+    /// the page has beside the navigation in a 1280 and a 1920 window and at
+    /// those full widths, with the cards of both "Earlier" sections as they
+    /// are drawn when opened.
+    #[test]
+    fn the_page_is_never_wider_than_the_room_it_is_given() {
+        for width in [1000.0_f32, 1280.0, 1640.0, 1920.0] {
+            let context = egui::Context::default();
+            crate::gui_v2::readable_style(&context);
+            let (mut used, mut room) = (0.0_f32, 0.0_f32);
+            for _ in 0..3 {
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().show(context, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                room = ui.max_rect().right();
+                                let _ = show(ui);
+                                let _ = grid(ui, "width-dev106", &earlier_dev106_cards());
+                                let _ = grid(ui, "width-dev105", &earlier_cards());
+                                used = ui.min_rect().right();
+                            });
+                        });
+                    },
+                );
+            }
+            assert!(
+                room > 0.0 && room <= width,
+                "at {width} the room was {room}"
+            );
+            assert!(
+                used <= room + 0.5,
+                "at {width} the page used {used} of {room}"
+            );
+        }
     }
 
     /// Home said "New in this build" while the page said "New in dev.10.6".
