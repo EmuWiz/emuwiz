@@ -156,15 +156,17 @@ mod tests {
     use std::path::PathBuf;
 
     fn ppsspp_roots(home: &Path) -> pm::PpssppProfileDiscoveryRoots {
-        let mut roots = pm::PpssppProfileDiscoveryRoots::from_environment().unwrap();
-        roots.home = home.to_path_buf();
-        roots.xdg_config_home = home.join(".config");
-        roots.xdg_data_home = home.join(".local/share");
-        roots.explicit_configuration_roots.clear();
-        roots.portable_configuration_roots.clear();
-        roots.appimage_directory = None;
-        roots.explicit_executables.clear();
-        roots
+        pm::PpssppProfileDiscoveryRoots {
+            home: home.to_path_buf(),
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        }
     }
 
     fn write(path: PathBuf, text: &str) {

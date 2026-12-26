@@ -37,18 +37,19 @@ static OPENED: Mutex<OpenedMap> = Mutex::new(BTreeMap::new());
 
 thread_local! {
     // Counted and read by the window's own thread only.
-    static CLOSED: Cell<u64> = const { Cell::new(0) };
+    static CHANGES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// How many of them were closed in this session: part of what the Library's
-/// remembered Play answers depend on. Opening an emulator changes no choice
-/// and no setting of EmuWiz, so nothing else tells the Library to ask again.
-pub(super) fn closed_count() -> u64 {
-    CLOSED.with(Cell::get)
+/// How often a downloaded emulator was closed, or its settings came or went:
+/// part of what the Library's remembered Play answers depend on. Opening an
+/// emulator changes no choice and no setting of EmuWiz, so nothing else tells
+/// the Library to ask again.
+pub(super) fn change_count() -> u64 {
+    CHANGES.with(Cell::get)
 }
 
-pub(super) fn count_closed() {
-    CLOSED.with(|closed| closed.set(closed.get() + 1));
+pub(super) fn count_change() {
+    CHANGES.with(|count| count.set(count.get() + 1));
 }
 
 /// The emulators closed since the last call. Asked on every frame of every
@@ -60,9 +61,6 @@ pub(super) fn closed_now(context: &egui::Context) -> Vec<String> {
     let closed = settle(&mut opened);
     if opened.values().any(|one| matches!(one, Opened::Open(_))) {
         context.request_repaint_after(Duration::from_millis(500));
-    }
-    if !closed.is_empty() {
-        count_closed();
     }
     closed
 }
@@ -115,6 +113,7 @@ fn show_copies(
     lifecycle: &[EmulatorLifecycleProjection],
     chosen: &BTreeMap<String, PathBuf>,
     opened: &OpenedMap,
+    in_doubt: bool,
 ) -> Option<Pressed> {
     let mut pressed = None;
     for copy in copies {
@@ -141,6 +140,10 @@ fn show_copies(
                 return;
             }
             ui.strong(format!("{name}: one more step before you can play"));
+            if in_doubt && matches!(state, Some(Opened::Closed)) {
+                ui.label("It was closed. Checking its settings…");
+                return;
+            }
             if running {
                 if matches!(state, Some(Opened::Opening)) {
                     ui.horizontal(|ui| {
@@ -219,7 +222,9 @@ impl App {
     /// person has another copy is not known until then.
     pub(super) fn fetched_first_start_section(&self, ui: &mut egui::Ui) -> Option<Route> {
         let environment = self.environment.as_ref()?;
-        let copies = super::emulator_coverage_panel::fetched_copies();
+        super::emulator_coverage_panel::look_at_fetched_copies(ui.ctx());
+        let copies = super::emulator_coverage_panel::fetched_copies()?;
+        let in_doubt = super::emulator_coverage_panel::fetched_copies_in_doubt();
         let chosen: BTreeMap<String, PathBuf> = copies
             .iter()
             .filter(|copy| !copy.has_settings)
@@ -230,7 +235,14 @@ impl App {
             .collect();
         let pressed = {
             let opened = OPENED.lock().ok()?;
-            show_copies(ui, &copies, &environment.lifecycle, &chosen, &opened)
+            show_copies(
+                ui,
+                &copies,
+                &environment.lifecycle,
+                &chosen,
+                &opened,
+                in_doubt,
+            )
         };
         match pressed? {
             Pressed::Open(emulator) => {
@@ -265,7 +277,7 @@ mod tests {
             .collect();
         let output = context.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_copies(ui, copies, &[], &chosen, opened);
+                show_copies(ui, copies, &[], &chosen, opened, false);
             });
         });
         crate::transaction_outcome::test_support::rendered_text(&output)

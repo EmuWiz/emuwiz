@@ -127,6 +127,9 @@ pub enum CoverageState {
     /// EmuWiz fetched the emulator but it has never been opened, so it has
     /// not created the settings Play needs; until then Play cannot use it.
     NotStarted { emulator: String, program: String },
+    /// EmuWiz fetched the emulator, but its settings folder is one EmuWiz
+    /// refuses (a link, for example), so Play cannot use it.
+    SettingsRefused { emulator: String },
     /// No emulator or core is known for this system.
     Unsupported,
 }
@@ -151,6 +154,9 @@ pub struct InstalledSet {
     /// EmuWiz-fetched emulators (lower-case names) whose own settings do not
     /// exist yet, with the program's path: installed, but Play cannot use them.
     pub unstarted: BTreeMap<String, String>,
+    /// EmuWiz-fetched emulators (lower-case names) whose settings folder
+    /// EmuWiz refuses: opening them would not help.
+    pub settings_refused: BTreeSet<String>,
 }
 
 impl InstalledSet {
@@ -224,6 +230,10 @@ pub fn with_fetched_copies(mut installed: InstalledSet, fetched: &[FetchedCopy])
         }
         if copy.has_settings {
             installed.standalone.insert(copy.emulator.clone());
+        } else if copy.settings_refused {
+            installed
+                .settings_refused
+                .insert(copy.emulator.to_ascii_lowercase());
         } else {
             installed
                 .unstarted
@@ -312,6 +322,15 @@ fn state_for(row: &SystemPreference, installed: &InstalledSet) -> CoverageState 
         return CoverageState::NotStarted {
             emulator: id.to_string(),
             program: program.clone(),
+        };
+    }
+    if let Some(id) = row.standalone.iter().find(|id| {
+        installed
+            .settings_refused
+            .contains(&id.to_ascii_lowercase())
+    }) {
+        return CoverageState::SettingsRefused {
+            emulator: id.to_string(),
         };
     }
     match first_standalone {
@@ -487,12 +506,16 @@ pub fn bulk_install(
             match outcome {
                 Ok(receipt) => {
                     journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "installed", "path": receipt.installed_path, "sha256": receipt.sha256, "digest_verified": receipt.digest_verified}));
+                    let name = emulator_download_spec(&emulator)
+                        .map_or(emulator.as_str(), |spec| spec.display_name);
+                    let settings =
+                        crate::managed_emulator_install::first_start::first_start_settings(
+                            &emulator,
+                        );
+                    let line = installed_line(name, &receipt.release_tag, settings);
                     BulkOutcome {
                         emulator,
-                        result: Ok(format!(
-                            "{} installed. It has not been opened yet: open it once and close it so it can create its settings; after that Play can use it.",
-                            receipt.release_tag
-                        )),
+                        result: Ok(line),
                     }
                 }
                 Err(e) => {
@@ -527,6 +550,7 @@ pub fn bulk_setup_plan(
             CoverageState::Working { .. }
                 | CoverageState::Unsupported
                 | CoverageState::NotStarted { .. }
+                | CoverageState::SettingsRefused { .. }
         ) {
             continue;
         }
@@ -633,6 +657,7 @@ pub fn describe(state: &CoverageState) -> String {
             }
         }
         CoverageState::NotStarted { emulator, program } => not_started_line(emulator, program),
+        CoverageState::SettingsRefused { emulator } => settings_refused_line(emulator),
         CoverageState::Unsupported => "EmuWiz cannot play this system yet".into(),
     }
 }
@@ -648,6 +673,37 @@ pub fn not_started_line(emulator: &str, program: &str) -> String {
         line.push_str(&note);
     }
     line
+}
+
+/// The sentence for a fetched emulator whose settings folder EmuWiz refuses.
+/// Neither opening the emulator nor choosing its program changes that folder,
+/// so it promises neither.
+#[must_use]
+pub fn settings_refused_line(emulator: &str) -> String {
+    format!(
+        "{emulator} was fetched, but EmuWiz cannot use the settings folder that is already there (it may be a link to another folder, or not readable), so Play cannot start it yet. Nothing in that folder was changed."
+    )
+}
+
+/// What a one-click install says when it is done, by what the emulator's
+/// ordinary settings are at that moment.
+fn installed_line(
+    emulator: &str,
+    release: &str,
+    settings: crate::managed_emulator_install::first_start::FirstStartSettings,
+) -> String {
+    use crate::managed_emulator_install::first_start::FirstStartSettings;
+    match settings {
+        FirstStartSettings::Exist => {
+            format!("{release} installed. It uses the {emulator} settings you already have.")
+        }
+        FirstStartSettings::Missing => format!(
+            "{release} installed. One step is left: press \"Open {emulator} once to set it up\" at the top of the Emulators page."
+        ),
+        FirstStartSettings::CannotTell => {
+            format!("{release} installed. {}", settings_refused_line(emulator))
+        }
+    }
 }
 
 /// What an emulator needs besides its settings: the console's own startup
@@ -907,6 +963,37 @@ mod tests {
         assert!(words.contains("Open it once and close it"), "{words}");
         assert!(words.contains("BIOS / firmware"), "{words}");
         assert!(!not_started_line("PPSSPP", "p").contains("BIOS"));
+    }
+
+    #[test]
+    fn a_refused_settings_folder_is_never_called_not_opened_yet() {
+        let mut copy = FetchedCopy {
+            emulator: "PPSSPP".into(),
+            program: "/data/emulators/x/x.AppImage".into(),
+            has_settings: false,
+            settings_refused: true,
+        };
+        let have = with_fetched_copies(installed(&[], false, &[]), &[copy.clone()]);
+        let c = coverage(&library(&[("PSP", 1)]), &have);
+        let words = describe(&c[0].state);
+        assert!(words.contains("cannot use the settings folder"), "{words}");
+        assert!(!words.to_lowercase().contains("opened"), "{words}");
+        assert!(!words.contains("Open it once"), "{words}");
+        assert!(bulk_setup_plan(&c, &have).is_empty(), "not offered again");
+        copy.settings_refused = false;
+        let have = with_fetched_copies(installed(&[], false, &[]), &[copy]);
+        let c = coverage(&library(&[("PSP", 1)]), &have);
+        assert!(matches!(c[0].state, CoverageState::NotStarted { .. }));
+    }
+
+    #[test]
+    fn the_install_result_names_the_step_only_when_it_is_needed() {
+        use crate::managed_emulator_install::first_start::FirstStartSettings as S;
+        let line = |settings| installed_line("PPSSPP", "v1.20", settings);
+        assert!(line(S::Missing).contains("Open PPSSPP once to set it up"));
+        assert!(line(S::Exist).contains("settings you already have"));
+        assert!(!line(S::Exist).contains("once"));
+        assert!(!line(S::CannotTell).contains("once"));
     }
 
     struct Offline;

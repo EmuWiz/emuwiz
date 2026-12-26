@@ -108,6 +108,10 @@ impl App {
         let Some(environment) = &self.environment else {
             return;
         };
+        super::emulator_coverage_panel::look_at_fetched_copies(ui.ctx());
+        if super::emulator_coverage_panel::fetched_copies().is_none() {
+            return;
+        }
         let installed = installed_set(environment);
         let counts = library_counts(self.library.games.iter().map(|g| g.platform.as_str()));
         let rows = coverage(&counts, &installed);

@@ -4771,10 +4771,16 @@ impl eframe::App for App {
                 .emulator_inventory_page
                 .take_installations_changed()
         });
-        // An emulator opened once to set it up was closed (on whatever page
-        // the person is now): the cards, the count and Play look again.
-        for emulator in fetched_first_start::closed_now(ui.ctx()) {
+        // An emulator opened once to set it up was closed, or a downloaded
+        // one got its settings in another way (on whatever page the person is
+        // now): the cards, the count and Play look again.
+        let closed = fetched_first_start::closed_now(ui.ctx());
+        if !closed.is_empty() {
             emulator_coverage_panel::refresh_fetched_copies();
+        }
+        let changed = emulator_coverage_panel::settings_changed_now(ui.ctx());
+        for emulator in closed.into_iter().chain(changed) {
+            fetched_first_start::count_change();
             if let Some(workflows) = self.native_workflows.as_mut() {
                 workflows
                     .app
