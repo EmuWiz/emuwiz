@@ -2652,15 +2652,18 @@ fn plain_cause(cause: &str) -> Cause {
         );
         let list = cause.find(&marker).map(|start| {
             let rest = &cause[start + marker.len()..];
-            rest.split(". It does not")
+            rest.split(". It could rewrite")
                 .next()
                 .unwrap_or(rest)
                 .to_string()
         });
         return Cause {
-            words:
-                "another EmuWiz that is already running (an older version of EmuWiz) stayed open"
-                    .into(),
+            words: if list.is_some() {
+                "another EmuWiz that could write to this library's folders stayed open"
+            } else {
+                "another EmuWiz that cannot be checked stayed open"
+            }
+            .into(),
             detail: Some(list.unwrap_or_else(|| cause.to_string())),
         };
     }
@@ -2925,7 +2928,7 @@ fn apply_batch_inner(
     };
     let refused_by_gate = cause
         .as_deref()
-        .is_some_and(crate::dat::rename_apply::writer_gate::is_older_writer_refusal);
+        .is_some_and(crate::dat::rename_apply::writer_gate::is_gate_refusal);
     // The automatic put-back's outcome is kept and told (F3). Not while
     // another EmuWiz keeps the record from being written: the put-back
     // would wait for it all over again, so the rename stops part-way at
@@ -2956,9 +2959,16 @@ fn apply_batch_inner(
             // disk for any entry in flight. What the person meets next
             // depends on whether the record could be ended.
             return Err(match &put_back {
-                None => format!(
-                    "The rename did not complete ({cause}). Nothing was changed.{technical}"
-                ),
+                None => {
+                    // Nothing moved, so no list or picture has to follow.
+                    super::playlist_follow::clear_follow_pending(
+                        journal_dir,
+                        &transaction.transaction_id,
+                    );
+                    format!(
+                        "The rename did not complete ({cause}). Nothing was changed.{technical}"
+                    )
+                }
                 Some(Ok(done))
                     if done.rollback.result
                         == crate::dat::rename_apply::RollbackResult::FullyRolledBack =>
@@ -3081,6 +3091,9 @@ fn undo_one(
             .unknown
             .contains_key(crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY)
     });
+    let owed_before =
+        super::playlist_follow::follow_is_pending(journal_dir, &opened.transaction_id);
+    let states_before: Vec<_> = opened.entries.iter().map(|entry| entry.state).collect();
     super::playlist_follow::mark_follow_pending(journal_dir, &opened.transaction_id);
     let done = match super::rollback_organisation_transaction(
         &mut opened,
@@ -3103,6 +3116,17 @@ fn undo_one(
                 entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
             });
             if !some_back {
+                // Refused before the first file: only what the rename itself
+                // still owed, if anything, stays noted.
+                if !owed_before
+                    && now
+                        .entries
+                        .iter()
+                        .map(|entry| entry.state)
+                        .eq(states_before)
+                {
+                    super::playlist_follow::clear_follow_pending(journal_dir, transaction_id);
+                }
                 return Err(error);
             }
             let cause = plain_cause(&error);

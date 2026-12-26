@@ -329,8 +329,6 @@ fn evidence_that_changes_while_it_is_read_closes_the_gate() {
     let data = f.data();
     assert!(!f.confined_with(&[], || f.mounts(&f.jail(&f.rw_bind(&data)))));
     f.mounts(&f.jail(""));
-    assert!(!f.confined_with(&[], || f.fd("11", "/somewhere/new", 903)));
-    f.close("11");
     // Another process took the PID.
     assert!(!f.confined_with(&[], || {
         // The same PID with another start time is another process.
@@ -683,4 +681,62 @@ fn the_real_walk_shows_a_new_user_namespace_below_ours_and_not_our_own() {
     let _ = child.wait();
     assert!(below, "a child's new user namespace is below ours");
     assert!(!own, "our own namespace is never below us");
+}
+
+/// Two bulk renames of an installed dev.10.7 were cut off while a sandboxed
+/// copy was busy (2026-12-26): its list of open files was not the same in both
+/// readings, and that alone closed the gate.
+#[test]
+fn a_busy_jail_that_opens_and_closes_its_own_files_does_not_close_the_gate() {
+    let f = Fixture::new();
+    let scratch = f.scratch.clone();
+    f.fd("11", scratch.join("library.sqlite3-journal"), 903);
+    assert!(f.confined_with(&[], || {
+        f.close("11");
+        f.fd("12", scratch.join("another game.nes"), 903);
+        f.fd("13", "socket:[4242]", 14);
+        // Its working folder may move too.
+        std::fs::remove_file(f.peer().join("cwd")).unwrap();
+        symlink(&scratch, f.peer().join("cwd")).unwrap();
+    }));
+}
+
+/// The second reading is judged as strictly as the first.
+#[test]
+fn a_file_of_ours_opened_between_the_readings_still_closes_the_gate() {
+    let f = Fixture::new();
+    let journal = f.data().join("journal.json");
+    assert!(!f.confined_with(&[], || f.fd("11", &journal, 903)));
+    assert!(!f.confined(), "and stays open");
+    f.close("11");
+    assert!(!f.confined_with(&[], || f.fd("11", "/", 22)));
+    f.close("11");
+    assert!(!f.confined_with(&[], || {
+        std::fs::remove_file(f.peer().join("cwd")).unwrap();
+        symlink(f.data(), f.peer().join("cwd")).unwrap();
+    }));
+}
+
+/// A sandboxed copy sees the whole computer through its read-only root. It
+/// may look at any folder there, one above ours included, without being taken
+/// for a writer; the same folder handed down from outside still counts, and
+/// so does a writable mount that reaches ours.
+#[test]
+fn looking_through_its_own_read_only_mounts_does_not_close_the_gate() {
+    let f = Fixture::new();
+    let home = f.ours.path().canonicalize().unwrap();
+    let journal = f.data().join("journal.json");
+    for seen in [Path::new("/"), home.as_path(), journal.as_path()] {
+        f.fd("15", seen, 900);
+        assert!(f.confined(), "{}", seen.display());
+        f.fd("15", seen, 22);
+        assert!(!f.confined(), "handed down: {}", seen.display());
+    }
+    // On a writable mount of its own it is never passed over.
+    f.fd("15", &journal, 903);
+    assert!(!f.confined(), "open on a writable mount");
+    f.close("15");
+    assert!(f.confined());
+    f.mounts(&f.jail(&f.rw_bind(&f.data())));
+    assert!(!f.confined(), "through a writable mount");
 }
