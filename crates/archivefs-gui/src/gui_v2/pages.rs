@@ -1477,6 +1477,14 @@ impl App {
         self.page_notices(ui);
     }
 
+    /// Puts the message at the top of the page away. Only the message goes:
+    /// what it speaks of (the journal, the interrupted-rename card in Rename
+    /// Games, History) is not touched.
+    pub(super) fn dismiss_notice(&mut self) {
+        self.notice = None;
+        self.notice_action = None;
+    }
+
     fn page_notices(&mut self, ui: &mut egui::Ui) {
         if let Some(notice) = &self.notice {
             let mut dismiss = false;
@@ -1527,7 +1535,7 @@ impl App {
             } else if let Some(route) = open {
                 self.go(route);
             } else if dismiss {
-                self.notice = None;
+                self.dismiss_notice();
             }
         }
         if let Some(status) = self.handoff_status.clone() {
