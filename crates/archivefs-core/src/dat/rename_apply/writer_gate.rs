@@ -1378,6 +1378,16 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
 /// Opens the gate for journal work, or explains which older EmuWiz must be
 /// closed first. Registers this process as a sealing writer when open.
 pub fn check() -> Result<(), String> {
+    let answer = check_unlogged();
+    // The only trace a refusal leaves: the journal it kept from being written
+    // cannot say why it stops there.
+    if let Err(refusal) = &answer {
+        log::warn!("Undo records cannot be written now: {refusal}");
+    }
+    answer
+}
+
+fn check_unlogged() -> Result<(), String> {
     static OPEN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let now = std::time::Instant::now();
     let cacheable = !process_root_overridden();
@@ -1409,6 +1419,15 @@ pub fn check() -> Result<(), String> {
             *guard = Some(now + std::time::Duration::from_secs(2));
         }
         return Ok(());
+    }
+    for writer in &older {
+        if let Err(blocked) = profile::separate(&root, writer.pid) {
+            log::warn!(
+                "EmuWiz with PID {} is not shown to be separate: {}",
+                writer.pid,
+                blocked.reason()
+            );
+        }
     }
     let list = older
         .iter()

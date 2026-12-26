@@ -233,8 +233,13 @@ pub(crate) fn retry_while_gate_closed<T>(
             if let Some(told) = &self.0.on_wait {
                 told(None);
             }
+            log::info!("The wait for the other EmuWiz is over.");
         }
     }
+    log::warn!(
+        "A change waits for another EmuWiz, at most {} s.",
+        pause.bound.as_secs()
+    );
     let _clear = Clear(pause.clone());
     let mut told = false;
     loop {
