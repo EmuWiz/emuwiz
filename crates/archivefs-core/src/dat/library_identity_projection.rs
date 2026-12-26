@@ -572,11 +572,22 @@ fn narrow_named_arcade_archive(
     archive: &DatArchiveAudit,
 ) -> Option<DatArchiveAudit> {
     let stem = archive.archive_path.file_stem()?.to_str()?;
-    outcome.sets.iter().find(|set| {
-        set.archive_path == archive.archive_path
-            && set.identity.game_name == stem
-            && set.state == SetState::Complete
-    })?;
+    let complete: Vec<&super::set::SetResolution> = outcome
+        .sets
+        .iter()
+        .filter(|set| set.archive_path == archive.archive_path && set.state == SetState::Complete)
+        .collect();
+    // The machine the archive is named for; else, when the archive's name is
+    // none of the machines, the one machine whose whole manifest the archive
+    // holds (the set audit only leaves one Complete when no other does). The
+    // name decides nothing in the second case.
+    let (game, by_name) = match complete.iter().find(|set| set.identity.game_name == stem) {
+        Some(set) => (set.identity.game_name.as_str(), true),
+        None => match complete.as_slice() {
+            [only] => (only.identity.game_name.as_str(), false),
+            _ => return None,
+        },
+    };
     let mut narrowed = archive.clone();
     let mut changed = false;
     for member in &mut narrowed.members {
@@ -584,13 +595,22 @@ fn narrow_named_arcade_archive(
             continue;
         };
         let algorithm = *algorithm;
-        let Some(named) =
+        let named = if by_name {
             super::set::named_arcade_refs(&archive.archive_path, &member.matched_refs)
-        else {
+        } else {
+            let refs: Vec<_> = member
+                .matched_refs
+                .iter()
+                .filter(|candidate| candidate.game_name == game)
+                .cloned()
+                .collect();
+            (!refs.is_empty()).then_some(refs)
+        };
+        let Some(named) = named else {
             continue;
         };
         member.verdict = Some(AuditVerdict::Exact {
-            game_name: stem.to_string(),
+            game_name: game.to_string(),
             rom_name: named[0].rom_name.clone(),
             algorithm,
         });
