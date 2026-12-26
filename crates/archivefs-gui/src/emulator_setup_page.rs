@@ -691,7 +691,7 @@ fn problem_sentence(
         return None;
     };
     let chosen = chosen.as_ref().map(|path| path.display().to_string());
-    Some(chosen_copy::sentence(
+    Some(chosen_copy::sentence_here(
         display_name,
         problem,
         chosen.as_deref(),
@@ -902,8 +902,28 @@ pub(crate) fn show(
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
-                            if let Some(line) = saved_choice_problem(candidate) {
+                            let saved_problem = saved_choice_problem(candidate);
+                            if let Some(line) = &saved_problem {
                                 ui.colored_label(egui::Color32::from_rgb(235, 178, 76), line);
+                            }
+                            // The sentence above points at this button: the
+                            // action is given where the problem is said.
+                            let look_again_here = saved_problem.is_some()
+                                && candidate.reason != NOT_LOOKED_FOR
+                                && candidate.reason != NOT_FOUND;
+                            if look_again_here
+                                && ui
+                                    .add_enabled(
+                                        !checking,
+                                        egui::Button::new(if checking {
+                                            "Looking for it…"
+                                        } else {
+                                            "Look again"
+                                        }),
+                                    )
+                                    .clicked()
+                            {
+                                action = Some(EmulatorSetupAction::CheckEmulators);
                             }
                             if (candidate.reason == NOT_LOOKED_FOR || candidate.reason == NOT_FOUND)
                                 && ui
@@ -1166,6 +1186,28 @@ mod tests {
             others: vec![],
         };
         assert_eq!(problem_sentence("DuckStation", &fine), None);
+    }
+
+    #[test]
+    fn the_setup_card_never_sends_the_player_to_the_page_they_are_on() {
+        use crate::emulator_setup::program_facts::ProgramFacts;
+        use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+        for problem in [ChosenCopyProblem::NotReady, ChosenCopyProblem::Gone] {
+            let facts = ProgramFacts::Copies {
+                chosen: None,
+                problem: Some(problem),
+                others: vec![],
+            };
+            let said = problem_sentence("xemu", &facts).expect("a sentence");
+            assert!(!said.contains("Emulator Setup"), "{said}");
+        }
+        let not_ready = ProgramFacts::Copies {
+            chosen: None,
+            problem: Some(ChosenCopyProblem::NotReady),
+            others: vec![],
+        };
+        let said = problem_sentence("xemu", &not_ready).expect("a sentence");
+        assert!(said.contains("press Look again on this card"), "{said}");
     }
 
     fn finding(name: &str, severity: DoctorSeverity, title: &str) -> Finding {

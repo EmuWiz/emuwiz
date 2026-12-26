@@ -244,6 +244,26 @@ pub(crate) fn sentence(
     }
 }
 
+/// [`sentence`] for the Emulator Setup page itself, where "open Emulator Setup"
+/// would send the player to the page they are already on. The next step is
+/// said where the buttons are: Look again on the same card.
+#[must_use]
+pub(crate) fn sentence_here(
+    display_name: &str,
+    problem: &ChosenCopyProblem,
+    chosen: Option<&str>,
+) -> String {
+    sentence(display_name, problem, chosen)
+        .replace(
+            "Open it once on its own, or open Emulator Setup to choose another copy.",
+            "Open it once on its own, then press Look again on this card.",
+        )
+        .replace(
+            "Open Emulator Setup to choose another copy.",
+            "Press Look again on this card to check for another copy.",
+        )
+}
+
 /// [`sentence`] for a chosen copy that has gone, naming the one other copy
 /// "Use … instead" offers (an AppImage an update renamed, say).
 #[must_use]

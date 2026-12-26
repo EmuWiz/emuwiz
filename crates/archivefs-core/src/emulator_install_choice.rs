@@ -1071,10 +1071,16 @@ fn flatpak_problem(
             ChosenCopyProblem::Gone
         };
     }
-    if crate::launch::installation_known::resolve_flatpak_launch(app_id, roots).is_err() {
-        ChosenCopyProblem::Gone
-    } else {
-        ChosenCopyProblem::NotReady
+    // `resolve_flatpak_launch` only knows the emulators in its own table (xemu
+    // is not one), so its "not installed" answer is not proof that the chosen
+    // Flatpak is gone: when the Flatpak is installed, the copy is there but
+    // Play cannot start it yet, which is never "can't be found".
+    match crate::launch::installation_known::resolve_flatpak_launch(app_id, roots) {
+        Ok(_) => ChosenCopyProblem::NotReady,
+        Err(_) if crate::launch::installation_known::flatpak_installed(app_id, roots) => {
+            ChosenCopyProblem::NotReady
+        }
+        Err(_) => ChosenCopyProblem::Gone,
     }
 }
 
@@ -1689,6 +1695,36 @@ mod tests {
                 "{id}: the Flatpak replaced the native choice"
             );
         }
+    }
+
+    /// An installed Flatpak of an emulator the Flatpak table does not list
+    /// (xemu) is a copy that is there: Play cannot start it, but it is never
+    /// "can't be found" (the owner's contradiction: "can't be found" beside
+    /// the same installation shown as chosen).
+    #[test]
+    fn an_installed_flatpak_outside_the_table_is_not_called_gone() {
+        use crate::launch::installation_known::KnownInstallRoots;
+        let _guard = test_guard();
+        let folder = tempfile::TempDir::new().unwrap();
+        let roots = KnownInstallRoots {
+            home: folder.path().join("home"),
+            user_data: folder.path().join("home/.local/share"),
+            system_data: folder.path().join("var/lib"),
+            path_dirs: Vec::new(),
+        };
+        let metadata = roots
+            .user_data
+            .join("flatpak/app/app.xemu.xemu/current/active/metadata");
+        assert_eq!(
+            flatpak_problem("xemu", "app.xemu.xemu", &roots),
+            ChosenCopyProblem::Gone
+        );
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, "[Application]\n").unwrap();
+        assert_eq!(
+            flatpak_problem("xemu", "app.xemu.xemu", &roots),
+            ChosenCopyProblem::NotReady
+        );
     }
 
     /// Where Play can start a chosen Flatpak as a program, its export or a
