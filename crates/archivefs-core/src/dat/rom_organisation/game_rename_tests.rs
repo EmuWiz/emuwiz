@@ -7527,7 +7527,7 @@ fn two_renames_of_one_game_at_once_leave_one_name_and_the_same_record() {
 #[test]
 fn two_renames_of_one_game_at_once_leave_history_readable_and_nothing_locked() {
     use super::game_rename::rename_lock;
-    for round in 0..6 {
+    for round in 0..25 {
         let (lib, _renamed, a, b) = race_two_renames_of_one_game();
         let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
         assert!(
@@ -7538,6 +7538,60 @@ fn two_renames_of_one_game_at_once_leave_history_readable_and_nothing_locked() {
             assert!(
                 rename_lock(record).is_none(),
                 "round {round}: nothing left locked: {:?} / {a:?} / {b:?}",
+                record.state
+            );
+            assert_ne!(
+                record.state,
+                TransactionState::Applying,
+                "round {round}: no finished record is left saying it is still applying / {a:?} / {b:?}"
+            );
+        }
+    }
+}
+
+/// The same, for the two renames of one multi-disc game at once.
+#[test]
+fn two_renames_of_one_disc_set_at_once_leave_nothing_locked() {
+    for round in 0..12 {
+        let mut lib = Lib::new("other.nes", Some("nes"));
+        let m3u = multi_disc_set(&mut lib);
+        let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &none()).unwrap();
+        let first = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+        let second = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+        let db_a = crate::Database::open_or_create(lib.db.path()).unwrap();
+        let db_b = crate::Database::open_or_create(lib.db.path()).unwrap();
+        let journal = lib.journal();
+        let start = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let run = |approval: RenameApproval, db: crate::Database| {
+                let (preview, journal, start) = (&preview, &journal, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    super::game_rename::apply_game_rename(
+                        preview,
+                        &approval,
+                        &db,
+                        journal,
+                        &no_cancel(),
+                        &none(),
+                    )
+                })
+            };
+            let a = run(first, db_a);
+            let b = run(second, db_b);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&journal);
+        assert!(problems.is_empty(), "round {round}: {problems:?}");
+        assert_eq!(
+            [&a, &b].iter().filter(|r| r.is_ok()).count(),
+            1,
+            "round {round}: exactly one set renamed: {a:?} / {b:?}"
+        );
+        for record in &journals {
+            assert!(
+                rename_lock(record).is_none(),
+                "round {round}: nothing locked: {:?} / {a:?} / {b:?}",
                 record.state
             );
         }
@@ -7564,6 +7618,195 @@ fn after_two_renames_of_one_game_at_once_the_winners_undo_puts_it_back() {
         );
         assert_eq!(lib.id_at(&lib.game), Some(lib.id));
     }
+}
+
+/// A real, applied one-game rename, and the record it left.
+fn one_applied_rename() -> (Lib, PathBuf, crate::dat::rename_apply::RenameTransaction) {
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let renamed = lib.root.join("nes").join("Quest (USA).nes");
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let approval = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+    let outcome = super::game_rename::apply_game_rename(
+        &preview,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    )
+    .expect("one rename applies");
+    (lib, renamed, outcome.transaction)
+}
+
+/// The record of the loser of a lost race: refused by the check just before
+/// its move, so the entry is ApplyFailed with the executor's mark.
+fn lost_race_record(
+    winner: &crate::dat::rename_apply::RenameTransaction,
+    id: &str,
+) -> crate::dat::rename_apply::RenameTransaction {
+    use crate::dat::rename_apply::model::{EntryState, NOTHING_MOVED_KEY};
+    let mut loser = winner.clone();
+    loser.transaction_id = id.to_string();
+    loser.state = TransactionState::ApplyFailed;
+    for entry in &mut loser.entries {
+        entry.state = EntryState::ApplyFailed;
+        entry.applied_at_unix = None;
+        entry.preflight_passed = false;
+        entry.preflight_failures = vec!["the destination name now exists".into()];
+        entry
+            .unknown
+            .insert(NOTHING_MOVED_KEY.into(), serde_json::Value::Bool(true));
+    }
+    loser
+}
+
+/// Which records lock a game, from their items alone (deterministic).
+#[test]
+fn only_a_record_that_really_moved_something_locks_a_game() {
+    use crate::dat::rename_apply::model::{EntryState, NOTHING_MOVED_KEY};
+    let (_lib, _renamed, winner) = one_applied_rename();
+    // Refused before it moved, marked: locks nothing.
+    let loser = lost_race_record(&winner, "loser-marked");
+    assert!(
+        rename_lock(&loser).is_none(),
+        "a marked refusal locks nothing"
+    );
+    // The same without the mark (an older record, or a failure after a move
+    // began) keeps locking.
+    let mut unmarked = lost_race_record(&winner, "loser-unmarked");
+    for entry in &mut unmarked.entries {
+        entry.unknown.remove(NOTHING_MOVED_KEY);
+    }
+    assert!(rename_lock(&unmarked).is_some(), "no mark: still locks");
+    // The mark means nothing on an entry that is not ApplyFailed.
+    for state in [
+        EntryState::Applying,
+        EntryState::Applied,
+        EntryState::RollingBack,
+        EntryState::RollbackFailed,
+        EntryState::Skipped,
+    ] {
+        let mut record = lost_race_record(&winner, "loser-moved");
+        record.entries[0].state = state;
+        assert!(
+            rename_lock(&record).is_some(),
+            "{state:?} with a mark still locks"
+        );
+    }
+    // A game of two files where the first moved and the second was refused
+    // keeps locking, with its Undo.
+    let mut partial = lost_race_record(&winner, "partial");
+    let mut second = partial.entries[0].clone();
+    second.source_path = second.source_path.with_file_name("Quest.sav");
+    second.destination_path = second.destination_path.with_file_name("Quest (USA).sav");
+    partial.entries[0].state = EntryState::Applied;
+    partial.entries.push(second);
+    let (paths, _way) = rename_lock(&partial).expect("a partly moved game stays locked");
+    assert!(!paths.is_empty());
+    // Everything put back, or never started, locks nothing (unchanged).
+    let mut back = lost_race_record(&winner, "back");
+    back.entries[0].state = EntryState::RolledBack;
+    assert!(rename_lock(&back).is_none());
+}
+
+/// The other way to lose: the name is free at the check but taken a moment
+/// later, so the move itself is refused. Nothing moved, so nothing locks.
+#[test]
+fn a_rename_refused_by_the_move_itself_locks_nothing() {
+    use crate::dat::rename_apply::executor::set_test_before_rename_hook;
+    fn take_the_name(source: &Path) {
+        std::fs::write(source.with_file_name("Quest (USA).nes"), b"someone else").unwrap();
+    }
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let taken = lib.root.join("nes").join("Quest (USA).nes");
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let approval = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+    set_test_before_rename_hook(Some(take_the_name));
+    let refused = super::game_rename::apply_game_rename(
+        &preview,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &none(),
+    );
+    set_test_before_rename_hook(None);
+    assert!(refused.is_err(), "the move is refused: {refused:?}");
+    assert!(lib.game.exists(), "the game stays where it was");
+    assert_eq!(std::fs::read(&taken).unwrap(), b"someone else");
+    let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(!journals.is_empty(), "the refusal is in History");
+    for record in &journals {
+        assert!(
+            rename_lock(record).is_none(),
+            "nothing moved, so nothing locks: {:?}",
+            record.state
+        );
+    }
+}
+
+/// A mark cannot outlive a later start of the same entry: once the entry is
+/// started again and then fails (as it can after its file moved), it locks.
+#[test]
+fn a_nothing_moved_mark_does_not_survive_the_entry_starting_again() {
+    use crate::dat::rename_apply::model::{EntryState, NOTHING_MOVED_KEY};
+    let (_lib, _renamed, winner) = one_applied_rename();
+    let mut record = lost_race_record(&winner, "retried");
+    assert!(
+        rename_lock(&record).is_none(),
+        "refused once: nothing locks"
+    );
+    crate::dat::rename_apply::executor::start_entry(&mut record.entries[0]);
+    assert!(!record.entries[0].unknown.contains_key(NOTHING_MOVED_KEY));
+    // It then fails after its move began.
+    record.entries[0].state = EntryState::ApplyFailed;
+    assert!(
+        rename_lock(&record).is_some(),
+        "a failure after a later start keeps the game locked"
+    );
+}
+
+/// The way out of a lost race's record never touches the winner's file: its
+/// Undo (or any pass over it) leaves the correctly renamed file where it is.
+#[test]
+fn undo_of_a_lost_race_record_never_moves_the_winners_file() {
+    let (lib, renamed, winner) = one_applied_rename();
+    let before = std::fs::read(&renamed).unwrap();
+    let loser = lost_race_record(&winner, "1798250471-9999");
+    crate::dat::rename_apply::journal::write_journal(&lib.journal(), &loser).unwrap();
+    let _ =
+        super::game_rename::undo_rename_group(&lib.journal(), &loser.transaction_id, &no_cancel());
+    assert!(
+        renamed.exists() && !lib.game.exists(),
+        "the winner's file stays at its new name"
+    );
+    assert_eq!(std::fs::read(&renamed).unwrap(), before, "and is untouched");
+    assert_eq!(lib.id_at(&renamed), Some(lib.id), "its library row stays");
+    // Recovery at start reads the same record and leaves the winner's file and
+    // the record's entries as they are.
+    let mut found = crate::dat::rename_apply::journal::list_journals(&lib.journal())
+        .0
+        .into_iter()
+        .find(|record| record.transaction_id == loser.transaction_id)
+        .expect("the loser's record is still in History");
+    let states: Vec<_> = found.entries.iter().map(|entry| entry.state).collect();
+    let _ = crate::dat::rename_apply::reconcile::reconcile_recovery(&mut found, &lib.journal());
+    assert_eq!(
+        found
+            .entries
+            .iter()
+            .map(|entry| entry.state)
+            .collect::<Vec<_>>(),
+        states,
+        "recovery leaves the refused entries as they are"
+    );
+    assert!(renamed.exists() && !lib.game.exists());
+    assert_eq!(std::fs::read(&renamed).unwrap(), before);
+    // The winner's own Undo still puts the game back.
+    super::game_rename::undo_rename_group(&lib.journal(), &winner.transaction_id, &no_cancel())
+        .expect("the winner's Undo works");
+    assert!(lib.game.exists() && !renamed.exists());
 }
 
 /// Final acceptance (2026-12-26), identification beside a rename: a background

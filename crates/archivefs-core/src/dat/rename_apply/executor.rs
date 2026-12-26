@@ -769,6 +769,14 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             if let Some((member, failures)) = refused {
                 let reasons: Vec<String> = failures.iter().map(|f| f.reason()).collect();
                 let entry = &mut transaction.entries[member];
+                if entry.state == EntryState::Planned || member < window_end {
+                    // Refused before any file of the set moved, and the file
+                    // had not been started in an earlier run: nothing moved.
+                    entry.unknown.insert(
+                        super::model::NOTHING_MOVED_KEY.to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 entry.preflight_passed = false;
                 entry.preflight_failures = reasons.clone();
                 entry.state = EntryState::ApplyFailed;
@@ -792,7 +800,18 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         // Preflight (before entering the mutation window).
         // Every entry is checked again just before it moves, window or not: a
         // rename earlier in the batch may have changed what this one meets.
+        let never_started_here =
+            index < window_end || transaction.entries[index].state == EntryState::Planned;
         if let Err(failures) = run_preflight(&transaction.entries[index], &preflight_options) {
+            if never_started_here {
+                // Refused before its own move began in this run: nothing of
+                // this entry moved. A resumed entry (already `Applying` from
+                // an earlier run) gets no such mark.
+                transaction.entries[index].unknown.insert(
+                    super::model::NOTHING_MOVED_KEY.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
             transaction.entries[index].preflight_passed = false;
             transaction.entries[index].preflight_failures =
                 failures.iter().map(|f| f.reason()).collect();
@@ -825,7 +844,10 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             Ok(catalogue) => catalogue,
             Err(error) => {
                 // The entry before this one may be waiting for this
-                // entry's checkpoint: record it before leaving.
+                // entry's checkpoint: record it before leaving. Nothing
+                // moved and the run stops here, so the record says the apply
+                // failed (not that it is still running).
+                transaction.state = TransactionState::ApplyFailed;
                 write_journal(&execution.journal_dir, transaction)
                     .map_err(|error| ApplyError::Journal(error.to_string()))?;
                 return Err(ApplyError::Journal(error.to_string()));
@@ -863,7 +885,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         // Durable `Applying` checkpoint BEFORE the rename syscall. If this
         // write fails, no mutation may happen.
         let in_window = index < window_end;
-        transaction.entries[index].state = EntryState::Applying;
+        start_entry(&mut transaction.entries[index]);
         #[cfg(target_os = "linux")]
         if let Some(result) = super::compact_recovery::fd_prepare_apply_entry(
             &execution.journal_dir,
@@ -952,6 +974,19 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 test_hook::applied(execution.cancel);
             }
             Err((state, reason)) => {
+                if state == EntryState::ApplyFailed
+                    && reason == DESTINATION_APPEARED
+                    && matches!(
+                        transaction.entries[index].operation,
+                        TransactionOperation::RenameMove
+                    )
+                {
+                    // The kernel refused the rename itself: nothing moved.
+                    transaction.entries[index].unknown.insert(
+                        super::model::NOTHING_MOVED_KEY.to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 let uncertain_link = matches!(
                     &transaction.entries[index].operation,
                     TransactionOperation::CreateSymlink { expected_target, .. }
@@ -1133,7 +1168,7 @@ fn open_window(
     let mark = |transaction: &mut RenameTransaction, from: usize, count: usize| {
         for entry in &mut transaction.entries[from..from + count] {
             entry.preflight_passed = true;
-            entry.state = EntryState::Applying;
+            start_entry(entry);
         }
     };
     let mut end = index + 1;
@@ -1356,13 +1391,27 @@ pub(crate) fn apply_mutation_in(
                 Err(reason) => restore_failed_rename(entry, &dirs, reason),
             }
         }
-        Err(NoClobberError::DestinationExists) => Err((
-            EntryState::ApplyFailed,
-            "the destination appeared during apply and was never overwritten".to_string(),
-        )),
+        Err(NoClobberError::DestinationExists) => {
+            Err((EntryState::ApplyFailed, DESTINATION_APPEARED.to_string()))
+        }
         Err(error) => Err((EntryState::ApplyFailed, error.to_string())),
     }
 }
+
+/// Records that `entry` is about to start moving (the durable `Applying`
+/// checkpoint). Any earlier "nothing moved" mark is dropped here, so a mark
+/// can never outlive a later start of the same entry: from now on a failure
+/// may have happened after the file moved.
+pub(crate) fn start_entry(entry: &mut TransactionEntry) {
+    entry.unknown.remove(super::model::NOTHING_MOVED_KEY);
+    entry.state = EntryState::Applying;
+}
+
+/// The no-replace rename was refused because the destination name had been
+/// taken since the check: the syscall changed nothing. The apply loop reads
+/// this exact reason to mark the entry as nothing moved.
+const DESTINATION_APPEARED: &str =
+    "the destination appeared during apply and was never overwritten";
 
 /// A swap landing between the source re-proof and the rename can still move a
 /// replacement object. Never report that as success: if the object now at the

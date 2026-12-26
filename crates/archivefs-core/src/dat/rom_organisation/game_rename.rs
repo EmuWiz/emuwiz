@@ -4241,14 +4241,27 @@ pub enum WayOut {
 }
 
 /// Whether `transaction` changed nothing on disk and has nothing in flight:
-/// every item still Planned, or already put back. Such a record never locks
-/// a game (nothing of it is out of place); the card can still close it.
+/// every item still Planned, already put back, or refused by the check just
+/// before its move (`ApplyFailed` carrying the executor's NOTHING_MOVED mark,
+/// as the loser of two renames of one game at once is). Decided from the
+/// record's items alone, never from the disk. Any item Applied, Applying,
+/// RollingBack, RollbackFailed or Skipped, or an `ApplyFailed` without the mark
+/// (older records, a failure after a move began), keeps the record locking.
+/// Such a record never locks a game (nothing of it is out of place); the card
+/// can still close it.
 pub fn moved_nothing(transaction: &RenameTransaction) -> bool {
-    use crate::dat::rename_apply::model::EntryState;
-    transaction
-        .entries
-        .iter()
-        .all(|entry| matches!(entry.state, EntryState::Planned | EntryState::RolledBack))
+    use crate::dat::rename_apply::model::{EntryState, NOTHING_MOVED_KEY};
+    transaction.entries.iter().all(|entry| match entry.state {
+        EntryState::Planned | EntryState::RolledBack => true,
+        EntryState::ApplyFailed => {
+            entry
+                .unknown
+                .get(NOTHING_MOVED_KEY)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        }
+        _ => false,
+    })
 }
 
 /// A rename in place (a bulk rename group, or every file keeping its
