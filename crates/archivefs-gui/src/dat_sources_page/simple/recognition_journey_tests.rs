@@ -896,6 +896,16 @@ fn read_with_automatic_off(root: &Path) -> (PathBuf, PathBuf, DatSourcesPageStat
     state.apply(DatSourcesPageAction::ValidateAll);
     state.pack_checks_autosave = true;
     finish(&mut state);
+    // The save above asks for a reconcile on its own thread, started while the
+    // switch is off. A test that turns the switch on next must not meet it
+    // half done (it would read the switch on, and file a system), so it
+    // finishes here, as the answer of a look that found nothing to do.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.pack_reconcile.is_some() {
+        state.poll();
+        assert!(Instant::now() < deadline, "the reconcile never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     (config, automatic, state)
 }
 
