@@ -1499,8 +1499,14 @@ impl super::App {
             && self.notice.is_none()
         {
             self.interrupted_rename_told = true;
+            let message = format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line);
+            self.notice_action = Some((
+                "Open Rename Games".into(),
+                super::routes::Route::RenameGames,
+                message.clone(),
+            ));
             self.notice = Some(super::Notice {
-                message: format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line),
+                message,
                 done: false,
                 technical: format!("Transaction {}", first.transaction_id),
             });
