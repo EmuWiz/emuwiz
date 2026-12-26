@@ -3549,7 +3549,7 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
         }
     }
     let mut message = format!(
-        "Partly undone: {back} of {} games of this bulk rename are back under their old names; {still} are still renamed and stay in History, so Undo again does only the rest.",
+        "Partly undone: {back} of {} games are back under their old names; {still} are still renamed. Press Undo again to do the rest.",
         back + still + unsure
     );
     if unsure > 0 {
@@ -3557,12 +3557,21 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
             " {unsure} game(s) were interrupted mid-rename and need checking."
         ));
     }
-    for failure in failures.iter().take(3) {
-        message.push(' ');
-        message.push_str(failure);
-    }
-    if failures.len() > 3 {
-        message.push_str(&format!(" And {} more step(s).", failures.len() - 3));
+    // What stopped it: a short line to act on, the full wording under the
+    // technical details (the page shows them folded).
+    if !failures.is_empty() {
+        message.push_str(" Technical details: ");
+        message.push_str(
+            &failures
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        if failures.len() > 3 {
+            message.push_str(&format!(" And {} more step(s).", failures.len() - 3));
+        }
     }
     message
 }
