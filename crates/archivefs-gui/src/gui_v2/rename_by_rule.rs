@@ -2903,7 +2903,7 @@ mod tests {
         let first = done[0].1.clone().unwrap_err();
         assert!(first.starts_with(PART_STOPPED), "{first}");
         assert!(
-            first.contains("another EmuWiz that is already running"),
+            first.contains("another EmuWiz that could write to this library's folders"),
             "{first}"
         );
         for (path, result) in &done[1..] {

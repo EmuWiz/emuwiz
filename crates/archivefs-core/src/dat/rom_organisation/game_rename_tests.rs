@@ -7211,7 +7211,7 @@ fn a_gate_closed_past_the_bound_stops_truthfully_and_undo_settles_it() {
     assert!(
         stopped
             .message
-            .contains("another EmuWiz that is already running"),
+            .contains("another EmuWiz that could write to this library's folders"),
         "{}",
         stopped.message
     );
@@ -8333,7 +8333,7 @@ fn a_refusal_before_the_first_move_leaves_nothing_waiting_to_follow() {
         refused.contains("could write to this library's folders"),
         "{refused}"
     );
-    assert!(!refused.contains("older"), "{refused}");
+    assert!(!refused.contains("older version"), "{refused}");
     assert!(olds.iter().all(|old| old.exists()));
     assert_eq!(snapshot(&lib.root.join("nes")), before);
     assert_eq!(pending_follow_count(&lib.journal()), 0);
