@@ -255,7 +255,8 @@ pub(crate) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 /// The words that mark where a result's long account starts. Composers write
 /// the summary and the next step first, then this, then the full wording.
-pub(crate) const DETAILS_MARK: &str = " Technical details: ";
+pub(crate) const DETAILS_MARK: &str =
+    archivefs_core::dat::rom_organisation::game_rename::DETAILS_MARK;
 
 /// A result message as (summary and next step, folded technical details).
 /// Further marks inside the details become line breaks.

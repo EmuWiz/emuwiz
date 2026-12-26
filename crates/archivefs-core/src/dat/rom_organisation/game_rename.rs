@@ -2643,15 +2643,59 @@ impl Cause {
     }
 }
 
+/// Where a result's long account starts: the summary and the next step come
+/// before it, the full wording after.
+pub const DETAILS_MARK: &str = " Technical details: ";
+
+/// Several messages as one: every summary first, every account of details
+/// last, so a line that follows another message is never folded away with
+/// its details.
+pub fn summaries_first<S: AsRef<str>>(parts: &[S]) -> String {
+    let mut summaries: Vec<&str> = Vec::new();
+    let mut details: Vec<&str> = Vec::new();
+    for part in parts {
+        let part = part.as_ref().trim();
+        match part.split_once(DETAILS_MARK) {
+            Some((summary, detail)) => {
+                summaries.push(summary.trim());
+                details.push(detail.trim());
+            }
+            None => summaries.push(part),
+        }
+    }
+    summaries.retain(|summary| !summary.is_empty());
+    let mut out = summaries.join(" ");
+    for detail in details {
+        out.push_str(DETAILS_MARK);
+        out.push_str(detail);
+    }
+    out
+}
+
 fn plain_cause(cause: &str) -> Cause {
     let cause = cause.trim();
+    // A step that itself stopped part way has already said why: its cause
+    // only, not its counts again.
+    if cause.starts_with("Partly undone:")
+        && let Some(at) = cause.rfind("It stopped because ")
+    {
+        let rest = &cause[at + "It stopped because ".len()..];
+        let (words, detail) = match rest.split_once(DETAILS_MARK) {
+            Some((words, detail)) => (words, Some(detail.trim().to_string())),
+            None => (rest, None),
+        };
+        return Cause {
+            words: words.trim().trim_end_matches('.').to_string(),
+            detail,
+        };
+    }
     // A program EmuWiz could not look inside whose name looks like EmuWiz: it
     // was never established to be an older EmuWiz, so it is not called one.
     if cause.contains(crate::dat::rename_apply::writer_gate::HIDDEN_WRITER_RUNNING)
         && !cause.contains(crate::dat::rename_apply::writer_gate::OLDER_WRITER_RUNNING)
     {
         return Cause {
-            words: "a program that looks like another EmuWiz was running, so EmuWiz paused to protect your Undo records"
+            words: "a program that looks like another EmuWiz was running, so EmuWiz stopped to protect your Undo records"
                 .into(),
             detail: Some(cause.to_string()),
         };
@@ -3448,7 +3492,7 @@ fn undo_group(
             failures.push((
                 format!("Step {step} of {}", group.of),
                 Cause {
-                    words: "it was stopped before this part".into(),
+                    words: "you cancelled it".into(),
                     detail: None,
                 },
             ));
@@ -3570,7 +3614,10 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[(String, C
         back + still + unsure
     );
     if let Some((_, first)) = failures.first() {
-        message.push_str(&format!(" It stopped because {}.", first.words));
+        message.push_str(&format!(
+            " It stopped because {}.",
+            first.words.trim_end_matches('.')
+        ));
     }
     if still > 0 {
         message.push_str(&format!(
@@ -5295,6 +5342,43 @@ mod plain_words_tests {
         assert!(!cause.words.contains("older"), "{}", cause.words);
         assert!(!cause.words.contains("4242"), "no PID in the sentence");
         assert_eq!(cause.detail.as_deref(), Some(refusal.as_str()));
+    }
+
+    /// A line that follows an error is never folded away with the error's
+    /// details: every summary comes first, every account of details last.
+    #[test]
+    fn a_following_line_stays_in_the_summary_and_details_go_last() {
+        let error = format!(
+            "Partly undone: 34 of 114 games are back. It stopped because a program that looks like another EmuWiz was running. 80 games still have their new names. Press Undo again to put them back.{DETAILS_MARK}Step 2 of 12: (PID 4242)"
+        );
+        let follow = format!(
+            "Followed: 166 files. 24 files were left as they are (not changed).{DETAILS_MARK}a.lpl (not valid UTF-8); b.lpl (not valid UTF-8)."
+        );
+        let joined = summaries_first(&[error, follow]);
+        let (summary, details) = joined.split_once(DETAILS_MARK).unwrap();
+        assert!(summary.contains("were left as they are"), "{summary}");
+        assert!(summary.contains("Press Undo again"), "{summary}");
+        assert!(
+            !summary.contains("PID 4242") && !summary.contains(".lpl"),
+            "{summary}"
+        );
+        assert!(
+            details.contains("PID 4242") && details.contains("a.lpl"),
+            "{details}"
+        );
+        assert_eq!(summaries_first(&["One.", "Two."]), "One. Two.");
+    }
+
+    /// A step that stopped part way has said why already: its cause is taken
+    /// once, not wrapped in its counts a second time.
+    #[test]
+    fn a_stopped_step_is_not_wrapped_in_its_own_counts_again() {
+        let step = format!(
+            "Partly undone: 3 files are back. It stopped because the library was busy. 2 files still have their new names.{DETAILS_MARK}raw text"
+        );
+        let cause = plain_cause(&step);
+        assert_eq!(cause.words, "the library was busy");
+        assert_eq!(cause.detail.as_deref(), Some("raw text"));
     }
 
     /// A refusal that does name an older EmuWiz keeps saying so.
