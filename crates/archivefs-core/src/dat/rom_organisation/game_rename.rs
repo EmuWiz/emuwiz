@@ -2645,6 +2645,17 @@ impl Cause {
 
 fn plain_cause(cause: &str) -> Cause {
     let cause = cause.trim();
+    // A program EmuWiz could not look inside whose name looks like EmuWiz: it
+    // was never established to be an older EmuWiz, so it is not called one.
+    if cause.contains(crate::dat::rename_apply::writer_gate::HIDDEN_WRITER_RUNNING)
+        && !cause.contains(crate::dat::rename_apply::writer_gate::OLDER_WRITER_RUNNING)
+    {
+        return Cause {
+            words: "a program that looks like another EmuWiz was running, so EmuWiz paused to protect your Undo records"
+                .into(),
+            detail: Some(cause.to_string()),
+        };
+    }
     if crate::dat::rename_apply::writer_gate::is_older_writer_refusal(cause) {
         let marker = format!(
             "{}: ",
@@ -3428,17 +3439,23 @@ fn undo_group(
         })
         .collect();
     steps.sort_by_key(|step| std::cmp::Reverse(step.0));
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures: Vec<(String, Cause)> = Vec::new();
     for (step, id, settled) in &steps {
         if *settled {
             continue;
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            failures.push(format!("Step {step} of {} was not started.", group.of));
+            failures.push((
+                format!("Step {step} of {}", group.of),
+                Cause {
+                    words: "it was stopped before this part".into(),
+                    detail: None,
+                },
+            ));
             continue;
         }
         if let Err(why) = undo_one(journal_dir, id, cancel, held) {
-            failures.push(format!("Step {step} of {}: {why}", group.of));
+            failures.push((format!("Step {step} of {}", group.of), plain_cause(&why)));
         }
     }
     if !failures.is_empty() {
@@ -3530,7 +3547,7 @@ pub fn never_changed(journal: &RenameTransaction) -> bool {
 
 /// What a group Undo that could not finish left behind, read from the
 /// journals as they are now.
-fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -> String {
+fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[(String, Cause)]) -> String {
     use crate::dat::rename_apply::model::EntryState;
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let (mut back, mut still, mut unsure) = (0, 0, 0);
@@ -3549,9 +3566,20 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
         }
     }
     let mut message = format!(
-        "Partly undone: {back} of {} games are back under their old names; {still} are still renamed. Press Undo again to do the rest.",
+        "Partly undone: {back} of {} games are back under their old names.",
         back + still + unsure
     );
+    if let Some((_, first)) = failures.first() {
+        message.push_str(&format!(" It stopped because {}.", first.words));
+    }
+    if still > 0 {
+        message.push_str(&format!(
+            " {} still {} their new names. Press Undo again to put {} back.",
+            count(still, "game", "games"),
+            if still == 1 { "has" } else { "have" },
+            if still == 1 { "it" } else { "them" },
+        ));
+    }
     if unsure > 0 {
         message.push_str(&format!(
             " {unsure} game(s) were interrupted mid-rename and need checking."
@@ -3560,18 +3588,26 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
     // What stopped it: a short line to act on, the full wording under the
     // technical details (the page shows them folded).
     if !failures.is_empty() {
-        message.push_str(" Technical details: ");
-        message.push_str(
-            &failures
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        let mut lines: Vec<String> = failures
+            .iter()
+            .take(3)
+            .map(|(step, cause)| {
+                format!(
+                    "{step}: {}{}",
+                    cause.words,
+                    cause
+                        .detail
+                        .as_ref()
+                        .map(|detail| format!(" ({detail})"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
         if failures.len() > 3 {
-            message.push_str(&format!(" And {} more step(s).", failures.len() - 3));
+            lines.push(format!("And {} more step(s).", failures.len() - 3));
         }
+        message.push_str(" Technical details: ");
+        message.push_str(&lines.join(" "));
     }
     message
 }
@@ -5234,5 +5270,37 @@ mod mount_list_tests {
     fn the_real_mount_list_is_read_and_holds_the_root() {
         let points = read_mount_points().expect("/proc/self/mountinfo is readable");
         assert!(points.contains(Path::new("/")), "{points:?}");
+    }
+}
+
+#[cfg(test)]
+mod plain_words_tests {
+    use super::*;
+    use crate::dat::rename_apply::writer_gate::{HIDDEN_WRITER_RUNNING, OLDER_WRITER_RUNNING};
+
+    /// A program EmuWiz could not look inside is never called an older EmuWiz,
+    /// and the refusal's raw words (PID, program) stay as technical detail.
+    #[test]
+    fn a_hidden_program_is_not_called_an_older_emuwiz() {
+        let refusal = format!(
+            "{HIDDEN_WRITER_RUNNING} (PID 4242, \"python3\") and EmuWiz cannot look inside it. Close that EmuWiz window or terminal copy, then try again. Nothing was changed"
+        );
+        let cause = plain_cause(&refusal);
+        assert!(
+            cause.words.contains("looks like another EmuWiz"),
+            "{}",
+            cause.words
+        );
+        assert!(!cause.words.contains("older"), "{}", cause.words);
+        assert!(!cause.words.contains("4242"), "no PID in the sentence");
+        assert_eq!(cause.detail.as_deref(), Some(refusal.as_str()));
+    }
+
+    /// A refusal that does name an older EmuWiz keeps saying so.
+    #[test]
+    fn a_named_older_emuwiz_is_still_said() {
+        let refusal =
+            format!("{OLDER_WRITER_RUNNING}: PID 7 (emuwiz). It does not seal its Undo records");
+        assert!(plain_cause(&refusal).words.contains("older version"));
     }
 }
