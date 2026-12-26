@@ -275,9 +275,12 @@ fn first_executable(home: &Path, names: &[&str]) -> Option<PathBuf> {
 /// enough to call from a per-frame launch-readiness projection, unlike the
 /// full sweep. Returns an empty vec when `$HOME` is unset.
 pub fn discover_managed_appimage_installations() -> Vec<LinuxEmulatorInstallationEvidence> {
-    match env::var_os("HOME").map(PathBuf::from) {
-        Some(home) => discover_managed_emulator_installations(&home),
-        None => Vec::new(),
+    // The same folder the one-click setup and the downloader write to, so a
+    // data-folder override (EMUWIZ_DATA_HOME, XDG_DATA_HOME) is honoured and
+    // a fetched copy is found where it was put.
+    match crate::app_dirs::data_dir() {
+        Ok(data_dir) => managed_installations_in(&data_dir),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -286,9 +289,13 @@ fn discover_managed_emulator_installations(home: &Path) -> Vec<LinuxEmulatorInst
     let Ok(data_dir) = crate::app_dirs::data_dir_in(home) else {
         return Vec::new();
     };
+    managed_installations_in(&data_dir)
+}
+
+fn managed_installations_in(data_dir: &Path) -> Vec<LinuxEmulatorInstallationEvidence> {
     let mut evidence = Vec::new();
     for spec in crate::emulator_download::EMULATOR_DOWNLOAD_CATALOGUE {
-        if let Some(binary) = crate::emulator_download::managed_appimage_install(&data_dir, spec) {
+        if let Some(binary) = crate::emulator_download::managed_appimage_install(data_dir, spec) {
             evidence.push(LinuxEmulatorInstallationEvidence {
                 emulator: spec.display_name.to_string(),
                 installation_form: MANAGED_APPIMAGE_INSTALLATION_FORM.to_string(),
@@ -4423,6 +4430,29 @@ mod tests {
                 .iter()
                 .any(|item| item.installation_form == "Qt launcher")
         );
+    }
+
+    #[test]
+    fn a_fetched_copy_is_found_in_a_data_folder_that_is_not_under_home() {
+        // The one-click setup writes to the resolved data folder, which an
+        // override can put anywhere; the finder must look in that folder.
+        let data = TempTree::new("managed-override-data");
+        let elsewhere = TempTree::new("managed-override-home");
+        let spec = crate::emulator_download::emulator_download_spec("xemu").unwrap();
+        let directory = data.path().join("emulators").join(spec.id);
+        fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join(spec.installed_binary);
+        fs::write(&binary, b"\x7fELF managed fixture").unwrap();
+        fs::write(directory.join("install.json"), b"{\"emulator\":\"x\"}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = managed_installations_in(data.path());
+        assert!(found.iter().any(|e| e.emulator == spec.display_name));
+        // Looked up through an unrelated home, the same copy is not there.
+        assert!(discover_managed_emulator_installations(elsewhere.path()).is_empty());
     }
 
     /// Lays out a successful EmuWiz-managed AppImage install for `id` under
