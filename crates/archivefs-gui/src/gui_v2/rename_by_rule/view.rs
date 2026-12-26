@@ -978,6 +978,10 @@ fn table(
         if listed.is_empty() {
             ui.label(egui::RichText::new("No games match this filter.").size(page_kit::BODY));
         }
+        // One width for every row of the list: a row measured from the room
+        // its neighbour left over drifts right by the overflow of the one above.
+        let list_width = ui.available_width();
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("rename-rows-width"), list_width));
         for index in listed
             .iter()
             .copied()
@@ -1358,7 +1362,11 @@ fn row(
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(SPACE, 2.0);
                 ui.spacing_mut().interact_size.y = 28.0;
-                let layout = columns(ui.available_width());
+                // Frame margin (8 + 8) and stroke (1 + 1) of this row.
+                let row_width = ui
+                    .data(|data| data.get_temp::<f32>(egui::Id::new("rename-rows-width")))
+                    .map_or_else(|| ui.available_width(), |width| width - 18.0);
+                let layout = columns(row_width);
                 ui.horizontal_top(|ui| {
                     middle(ui, CHECK, |ui| {
                         include_box(ui, row, left_out, title.is_some(), asks)
