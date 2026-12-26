@@ -1184,6 +1184,7 @@ fn row(
             Some(
                 super::check_games::GameOutcome::NotInCatalogue
                     | super::check_games::GameOutcome::KindNotListed
+                    | super::check_games::GameOutcome::NotProvenByLists
             )
         );
     // A game in a collection archive offers a new title, never a new file name.

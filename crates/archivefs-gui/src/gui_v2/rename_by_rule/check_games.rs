@@ -53,6 +53,9 @@ pub(super) enum GameOutcome {
     /// Read and compared with the installed lists of its system, which do
     /// not list this kind of file, or list only part of it.
     KindNotListed,
+    /// Read and compared with the installed lists of its system, which can
+    /// neither name it nor rule it out: no entry is a definitive match.
+    NotProvenByLists,
     /// Could not be checked, in plain words (a catalogue is missing, the
     /// drive is away, ...).
     Waiting(String),
@@ -80,6 +83,7 @@ impl GameOutcome {
                 "Checked: the file fits more than one catalogue entry, so it is not renamed".into()
             }
             Self::KindNotListed => "Checked: the lists you have for its system do not list this kind of file, or match it only in part, so it is not renamed".into(),
+            Self::NotProvenByLists => "Checked: the lists you have for its system do not list it with certainty, so it is not renamed".into(),
             Self::Waiting(why) => format!("Could not be checked: {why}"),
             Self::NeedsCatalogue(why) => format!("Needs a catalogue: {why}"),
             Self::Outdated(why) => format!("Check out of date: {why}. Check again"),
@@ -116,7 +120,7 @@ impl Summary {
         }
         if self.kind_not_listed > 0 {
             parts.push(format!(
-                "{} not listed in this form by the lists you have for {}",
+                "{} not listed with certainty by the lists you have for {}",
                 games(self.kind_not_listed),
                 if self.kind_not_listed == 1 {
                     "its system"
@@ -215,6 +219,7 @@ impl CheckGames {
             Some(
                 GameOutcome::NotInCatalogue
                     | GameOutcome::KindNotListed
+                    | GameOutcome::NotProvenByLists
                     | GameOutcome::FitsSeveral
                     | GameOutcome::InUnusedCatalogue(_)
             )
@@ -328,7 +333,9 @@ pub(super) fn unchecked_paths(
 /// verified. A disc the installed lists were compared with but do not list in
 /// its form was checked: it is not "waiting" for a check that cannot help.
 pub(super) fn outcome_for(verdict: Option<&GameVerdict>) -> Option<GameOutcome> {
-    use archivefs_core::dat::library_verification::NOT_IN_CATALOGUE_FORMATS;
+    use archivefs_core::dat::library_verification::{
+        NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+    };
     Some(match verdict {
         None => GameOutcome::Waiting("it is not in the library".into()),
         Some(GameVerdict::Verified { .. }) => return None,
@@ -341,6 +348,9 @@ pub(super) fn outcome_for(verdict: Option<&GameVerdict>) -> Option<GameOutcome> 
         Some(GameVerdict::Outdated { reason }) => GameOutcome::Outdated(reason.clone()),
         Some(GameVerdict::NotChecked { reason }) if reason == NOT_IN_CATALOGUE_FORMATS => {
             GameOutcome::KindNotListed
+        }
+        Some(GameVerdict::NotChecked { reason }) if reason == NO_DEFINITIVE_RESULT => {
+            GameOutcome::NotProvenByLists
         }
         Some(GameVerdict::NotChecked { reason }) => GameOutcome::Waiting(reason.clone()),
     })
@@ -408,7 +418,9 @@ fn check_now(
         match &outcome {
             None => summary.verified += 1,
             Some(GameOutcome::NotInCatalogue) => summary.not_in_catalogue += 1,
-            Some(GameOutcome::KindNotListed) => summary.kind_not_listed += 1,
+            Some(GameOutcome::KindNotListed | GameOutcome::NotProvenByLists) => {
+                summary.kind_not_listed += 1
+            }
             Some(GameOutcome::InUnusedCatalogue(_)) => summary.in_unused_catalogue += 1,
             Some(GameOutcome::FitsSeveral) => summary.need_choice += 1,
             Some(_) => {}
