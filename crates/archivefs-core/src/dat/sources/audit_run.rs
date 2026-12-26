@@ -915,6 +915,7 @@ pub fn run_dat_audit_with_targets(
                 chd_known.insert(local_path, hashes);
             }
         }
+        crate::dat::chd_track_audit::save_kept_reads();
     }
     // `forcepacking="fileonly"` (see `DatPackingPolicy::FileOnly`): the
     // archive file itself is the hashed DAT item, already matched above

@@ -61,6 +61,53 @@ static RECENT: Mutex<Vec<Read>> = Mutex::new(Vec::new());
 /// catalogues screen it, not once per catalogue.
 const RECENT_READS: usize = 4096;
 
+/// What earlier runs read, kept beside the audit's other hash cache. Never
+/// opened by a test build (a test must not touch the real data folder).
+static KEPT: Mutex<
+    Option<(
+        super::chd_evidence_cache::ChdEvidenceCache,
+        std::time::Instant,
+    )>,
+> = Mutex::new(None);
+
+fn kept_lookup(path: &Path) -> Option<Read> {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (cache, _) = kept.get_or_insert_with(|| {
+        let cache = if cfg!(test) {
+            super::chd_evidence_cache::ChdEvidenceCache::disabled()
+        } else {
+            crate::app_dirs::data_dir()
+                .map(|root| {
+                    super::chd_evidence_cache::ChdEvidenceCache::at(
+                        root.join("audit-cache").join("chd-evidence.jsonl"),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        (cache, std::time::Instant::now())
+    });
+    cache.lookup(path)
+}
+
+fn kept_insert(read: &Read) {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cache, last_save)) = kept.as_mut() {
+        cache.insert(read);
+        if last_save.elapsed() >= std::time::Duration::from_secs(2) {
+            cache.save();
+            *last_save = std::time::Instant::now();
+        }
+    }
+}
+
+/// Writes any read not yet saved. Called when a run ends.
+pub fn save_kept_reads() {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cache, _)) = kept.as_mut() {
+        cache.save();
+    }
+}
+
 /// Test-only record of every complete read, to prove a disc is read once.
 #[cfg(test)]
 pub(crate) static DECODED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
@@ -144,6 +191,11 @@ fn audit_chd(
             .filter(|(hashes, _, _)| open_as(&hashes.fingerprint).is_some())
     };
     let mut recent = find_recent();
+    // An earlier run's read of the same unchanged file serves a save too: it
+    // is trusted exactly as far as the fingerprint check below allows.
+    if recent.is_none() {
+        recent = kept_lookup(path).filter(|(hashes, _, _)| open_as(&hashes.fingerprint).is_some());
+    }
     // Only one heavy read per drive at a time. A reader that waited re-checks
     // for a read another thread finished meanwhile, so a disc two threads
     // want is decoded once.
@@ -195,6 +247,8 @@ fn audit_chd(
                 recent.remove(0);
             }
             recent.push((container.clone(), observed.clone(), whole_disc.clone()));
+            drop(recent);
+            kept_insert(&(container.clone(), observed.clone(), whole_disc.clone()));
             (container, observed, whole_disc)
         }
     };

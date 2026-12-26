@@ -49,7 +49,7 @@ pub enum TrackVerificationStatus {
     Incomplete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SubchannelState {
     Present,
     Absent,
@@ -57,7 +57,7 @@ pub enum SubchannelState {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrackHashes {
     pub crc32: Option<String>,
     pub md5: Option<String>,
@@ -97,7 +97,7 @@ pub struct ExpectedTrack {
     pub hashes: TrackHashes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObservedTrack {
     pub number: u32,
     pub track_type: String,
