@@ -255,7 +255,7 @@ fn a_friendly_title_on_a_laserdisc_arcade_game_changes_nothing_a_launch_keys_off
             .unwrap()
     };
     let before = row(&database);
-    let key_before = crate::metadata_engine::GameKey::from_path(&before.absolute_path);
+    let key_before = crate::metadata_engine::evidence::GameKey::from_path(&before.absolute_path);
     let request = TitleRequest {
         path: game.clone(),
         seen_title: before.display_name.clone(),
@@ -272,7 +272,7 @@ fn a_friendly_title_on_a_laserdisc_arcade_game_changes_nothing_a_launch_keys_off
     assert_ne!(after.display_name, before.display_name);
     assert_eq!(after.absolute_path, before.absolute_path, "the file");
     assert_eq!(
-        crate::metadata_engine::GameKey::from_path(&after.absolute_path),
+        crate::metadata_engine::evidence::GameKey::from_path(&after.absolute_path),
         key_before,
         "the artwork and metadata key"
     );
