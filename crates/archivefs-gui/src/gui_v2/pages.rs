@@ -4499,6 +4499,15 @@ impl App {
             self.dat_page_part(ui, DatPagePart::System);
         });
         ui.add_space(8.0);
+        // The file chosen on Rename Games goes through the page's own import
+        // (its check, its save, its Undo) once the page is free.
+        let free = self.catalogue_page().is_some_and(|page| !page.is_busy());
+        if free
+            && let Some(path) = self.review.dat_pending_add.take()
+            && let Some(page) = self.catalogue_page()
+        {
+            page.apply(crate::dat_sources_page::DatSourcesPageAction::AddCatalogues { path });
+        }
     }
 
     fn dat_sources(&mut self, ui: &mut egui::Ui) {

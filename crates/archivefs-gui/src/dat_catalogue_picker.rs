@@ -817,8 +817,28 @@ fn load_inventory() -> archivefs_core::Result<LoadedInventory> {
 /// `has_unattributed`, so "nothing is installed" is only reported when proven.
 pub(crate) fn reference_inventory() -> Option<archivefs_core::identity_attention::ReferenceInventory>
 {
+    catalogue_inventory().map(|(inventory, _)| inventory)
+}
+
+/// An installed, switched-on catalogue of a known system that cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unusable {
+    /// Canonical platform name.
+    pub(crate) platform: String,
+    pub(crate) name: String,
+    /// Why, in a few words: "its file is no longer there", ...
+    pub(crate) what: &'static str,
+}
+
+/// What [`reference_inventory`] reads, and the installed catalogues of a known
+/// system that are switched on but cannot be used, from the same one read.
+pub(crate) fn catalogue_inventory() -> Option<(
+    archivefs_core::identity_attention::ReferenceInventory,
+    Vec<Unusable>,
+)> {
     let loaded = load_inventory().ok()?;
     let mut inventory = archivefs_core::identity_attention::ReferenceInventory::default();
+    let mut unusable = Vec::new();
     for summary in &loaded.summaries {
         let usable = summary.enabled
             && matches!(
@@ -826,12 +846,42 @@ pub(crate) fn reference_inventory() -> Option<archivefs_core::identity_attention
                 CatalogueAvailability::Ready | CatalogueAvailability::NeedsValidation { .. }
             );
         if !usable {
+            let what = match &summary.availability {
+                CatalogueAvailability::Missing { .. } => Some("its file is no longer there"),
+                CatalogueAvailability::Corrupt { .. } => Some("it is empty or cannot be read"),
+                CatalogueAvailability::StaleManagedState { .. } => {
+                    Some("its download is not complete")
+                }
+                _ => None,
+            };
+            if let (
+                true,
+                Some(what),
+                EvidenceValue::Assigned(platform) | EvidenceValue::Confirmed(platform),
+            ) = (summary.enabled, what, &summary.platform)
+            {
+                unusable.push(Unusable {
+                    platform: archivefs_core::canonical_platform_for_alias(platform)
+                        .unwrap_or(platform)
+                        .to_string(),
+                    name: summary.display_name.clone(),
+                    what,
+                });
+            }
             continue;
         }
         match &summary.platform {
             EvidenceValue::Assigned(platform) | EvidenceValue::Confirmed(platform) => {
                 let platform =
                     archivefs_core::canonical_platform_for_alias(platform).unwrap_or(platform);
+                if let Some(ecosystem) = summary.ecosystem.confirmed() {
+                    inventory.platform_ecosystems.extend(
+                        archivefs_core::platform::equivalent_platform_ids(platform)
+                            .into_iter()
+                            .chain([platform])
+                            .map(|name| (name.to_lowercase(), *ecosystem)),
+                    );
+                }
                 // One list serves both names of a system, such as PC Engine
                 // and TurboGrafx-16.
                 inventory.platforms.extend(
@@ -852,7 +902,7 @@ pub(crate) fn reference_inventory() -> Option<archivefs_core::identity_attention
             None => inventory.has_unattributed = true,
         }
     }
-    Some(inventory)
+    Some((inventory, unusable))
 }
 
 fn summary_usable(workflow: DatCatalogueWorkflow, summary: &InstalledCatalogueSummary) -> bool {

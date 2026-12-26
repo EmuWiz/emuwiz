@@ -10018,6 +10018,7 @@ fn review_identity_explains_each_failed_state_with_its_direct_next_action() {
             platforms: Default::default(),
             ecosystems: Vec::new(),
             has_unattributed: false,
+            platform_ecosystems: Default::default(),
         });
     let strings = render_review(&context, &mut app, 1);
     assert!(

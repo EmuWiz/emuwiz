@@ -566,7 +566,11 @@ fn a_known_provider_page_is_offered_below_the_import_button() {
     );
     assert!(support.source_link.is_some());
     let publisher = support.ecosystems[0].label().to_string();
-    view.catalogue_coverage = vec![super::super::update_all::CoverageRow { games: 3, support }];
+    view.catalogue_coverage = vec![super::super::update_all::CoverageRow {
+        games: 3,
+        support,
+        needed: None,
+    }];
     let mut state = DatSourcesPageUi::default();
     state.simple.select_platform("AmigaCD32");
     let texts = render_placed(&view, &mut state);

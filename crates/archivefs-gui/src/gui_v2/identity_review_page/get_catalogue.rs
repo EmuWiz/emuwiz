@@ -125,7 +125,7 @@ fn downloadable(platform: &str) -> Option<&'static str> {
 }
 
 /// Why nothing was added.
-fn failure(run: &CatalogueRun) -> String {
+pub(in crate::gui_v2) fn failure(run: &CatalogueRun) -> String {
     if let Ok(report) = run
         && let Some(label) = report.gone.first()
     {
@@ -144,7 +144,7 @@ fn failure(run: &CatalogueRun) -> String {
     not_added(&why)
 }
 
-fn not_added(why: &str) -> String {
+pub(in crate::gui_v2) fn not_added(why: &str) -> String {
     format!("The catalogue was not added: {why}. Try again, or import one yourself.")
 }
 

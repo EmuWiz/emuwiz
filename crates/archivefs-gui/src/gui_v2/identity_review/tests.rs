@@ -259,6 +259,7 @@ fn missing_identification_data_does_not_verify_and_is_named() {
         platforms: Default::default(),
         ecosystems: Vec::new(),
         has_unattributed: false,
+        ..ReferenceInventory::default()
     });
     let review = review_for(&game(1, "Game.sfc", "SNES"), &context, None);
     assert_eq!(
