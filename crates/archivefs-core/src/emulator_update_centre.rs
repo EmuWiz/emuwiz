@@ -113,8 +113,190 @@ fn arch() -> &'static str {
     }
 }
 
+/// Why EmuWiz cannot fetch and check this emulator's update itself, with what
+/// the person can do instead: the official page. `None` when it can.
+fn cannot_prepare(emulator: InventoryEmulator) -> Option<String> {
+    let page = download_page(emulator);
+    let where_to = page.map_or_else(
+        || "from the emulator's own website".to_string(),
+        |page| format!("from its official page, {page}"),
+    );
+    let can_fetch =
+        emulator_download_spec(&emulator.label().to_ascii_lowercase()).is_some_and(|spec| {
+            spec.distribution == crate::emulator_download::EmulatorDistribution::GithubAppImage
+        });
+    (!can_fetch).then(|| {
+        format!(
+            "EmuWiz does not download {} itself, so there is nothing for it to replace. Get a newer version {where_to}.",
+            emulator.label()
+        )
+    })
+}
+
 fn download_page(emulator: InventoryEmulator) -> Option<&'static str> {
     emulator_download_spec(&emulator.label().to_ascii_lowercase()).map(|spec| spec.project_url)
+}
+
+/// Marks an AppImage manager leaves in the launcher entry it makes for a file:
+/// (text, who).
+const MANAGER_TRACES: [(&str, &str); 4] = [
+    ("x-appimagelauncher", "AppImageLauncher"),
+    ("appimagekit", "AppImageLauncher"),
+    ("x-gearlever", "Gear Lever"),
+    ("it.mijorus.gearlever", "Gear Lever"),
+];
+
+/// Which AppImage manager looks after this file, from the launcher entries in
+/// the person's own applications folder that name it. A folder's name says
+/// nothing: `~/Applications` is where many people keep plain files.
+fn managed_by(real: &std::path::Path) -> Option<&'static str> {
+    let home = std::env::var_os("HOME")?;
+    managed_by_in(
+        real,
+        &std::path::Path::new(&home).join(".local/share/applications"),
+    )
+}
+
+/// [`managed_by`] against one applications folder (the tests give their own).
+fn managed_by_in(real: &std::path::Path, dir: &std::path::Path) -> Option<&'static str> {
+    let name = real.file_name()?.to_string_lossy().into_owned();
+    let full = real.to_string_lossy().into_owned();
+    for entry in std::fs::read_dir(dir).ok()?.flatten().take(2000) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !(text.contains(&full) || text.contains(&name)) {
+            continue;
+        }
+        let lower = text.to_ascii_lowercase();
+        if let Some((_, who)) = MANAGER_TRACES.iter().find(|(key, _)| lower.contains(key)) {
+            return Some(who);
+        }
+    }
+    None
+}
+
+/// The real file an installation's executable stands for: a link is followed
+/// (the link itself stays), anything else is the path itself.
+#[must_use]
+pub fn real_executable(path: &std::path::Path) -> std::path::PathBuf {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Why this exact file cannot be exchanged by EmuWiz, in plain words, or `None`.
+/// A file that does not exist is left to the other checks.
+#[must_use]
+pub fn file_blocker(path: &std::path::Path) -> Option<String> {
+    file_blocker_in(path, None)
+}
+
+/// [`file_blocker`] with the applications folder whose launcher entries show
+/// which program looks after a file (`None`: the person's own). Tests hand in
+/// a folder of their own and never touch the real one.
+#[must_use]
+pub fn file_blocker_in(
+    path: &std::path::Path,
+    applications: Option<&std::path::Path>,
+) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let real = real_executable(path);
+    let Ok(meta) = std::fs::symlink_metadata(&real) else {
+        return None;
+    };
+    if !meta.is_file() {
+        return Some(format!(
+            "{} is not a plain file (or its link leads somewhere else), so EmuWiz will not replace it.",
+            real.display()
+        ));
+    }
+    if let Some(who) = match applications {
+        Some(folder) => managed_by_in(&real, folder),
+        None => managed_by(&real),
+    } {
+        return Some(format!(
+            "{who} looks after this file, so EmuWiz does not replace it behind its back. Update it there, or tell EmuWiz to use a copy of its own."
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Some("This file belongs to another user, so EmuWiz will not replace it.".into());
+    }
+    let parent = real.parent()?;
+    let writable = std::ffi::CString::new(parent.as_os_str().as_bytes()).is_ok_and(|c| {
+        // SAFETY: c is a valid NUL-terminated path.
+        unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    });
+    let private = crate::emulator_update::directory_is_private(parent);
+    if writable && !private {
+        return Some(format!(
+            "The folder {} can be written to by other people, so EmuWiz will not replace a program in it.",
+            parent.display()
+        ));
+    }
+    if !writable {
+        return Some(format!(
+            "The folder {} is not writable for you, so the new version cannot be put beside the old one.",
+            parent.display()
+        ));
+    }
+    if let Ok(c) = std::ffi::CString::new(parent.as_os_str().as_bytes()) {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: c is valid and st is a writable statvfs.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+            let free = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+            if free < meta.len().saturating_mul(2) {
+                return Some(format!(
+                    "There is not room for both versions in {}; free some space first.",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The one decision: why EmuWiz cannot update this installation itself, or
+/// `None` when it can. The Update Centre row and the update plan both use this.
+#[must_use]
+pub fn update_blocker(installation: &EmulatorInstallation) -> Option<String> {
+    update_blocker_in(installation, None)
+}
+
+/// [`update_blocker`] with an applications folder handed in (see
+/// [`file_blocker_in`]).
+#[must_use]
+pub fn update_blocker_in(
+    installation: &EmulatorInstallation,
+    applications: Option<&std::path::Path>,
+) -> Option<String> {
+    auto_unavailable_reason(installation)
+        .or_else(|| own_build_blocker(installation))
+        .or_else(|| file_blocker_in(&installation.executable_path, applications))
+}
+
+/// A program EmuWiz did not get from an official release file (a build of the
+/// person's own, a hand-made install) is never replaced.
+#[must_use]
+pub fn own_build_blocker(installation: &EmulatorInstallation) -> Option<String> {
+    use crate::emulator_inventory::InstallationType as T;
+    (!matches!(
+        installation.installation_type,
+        T::AppImage | T::Portable | T::Managed
+    ))
+    .then(|| {
+        "This is your own build, or an install EmuWiz cannot match to an official release file; EmuWiz never replaces it."
+            .to_string()
+    })
 }
 
 /// Why EmuWiz cannot update this installation itself, or `None` when it can.
@@ -145,19 +327,12 @@ pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<St
                      tell which file to fetch.",
                     installation.emulator.label()
                 ))
-            } else if download_page(installation.emulator).is_none() {
-                Some(format!(
-                    "EmuWiz can see {}'s newest release but has no verified recipe for \
-                     installing it yet, so it will not replace the program itself.",
-                    installation.emulator.label()
-                ))
+            } else if let Some(why) = cannot_prepare(installation.emulator) {
+                Some(why)
             } else if InstallMethod::of(installation) == InstallMethod::Custom
                 && installation.channel == BuildChannel::Custom
             {
-                Some(
-                    "This is a custom build. EmuWiz will not replace it with an official one."
-                        .into(),
-                )
+                Some("This is your own build; EmuWiz never replaces it.".into())
             } else {
                 None
             }
@@ -169,7 +344,7 @@ pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<St
 #[must_use]
 pub fn row_for(installation: &EmulatorInstallation, result: UpdateResult) -> UpdateCentreRow {
     let method = InstallMethod::of(installation);
-    let reason = auto_unavailable_reason(installation);
+    let reason = update_blocker(installation);
     let manual = reason.as_ref().and_then(|_| {
         let url = download_page(installation.emulator)?;
         Some(ManualDownload {
@@ -494,14 +669,37 @@ mod tests {
         assert!(auto_unavailable_reason(&user).unwrap().contains("Flatpak"));
     }
 
+    /// mGBA is not refused by name: the download path itself refuses a release
+    /// that publishes no digest, so a release with one can be updated.
+    #[test]
+    fn mgba_is_not_refused_by_name() {
+        let mgba = install(
+            InventoryEmulator::Mgba,
+            "/home/u/Applications/mGBA/mGBA.AppImage",
+            InstallationType::AppImage,
+        );
+        assert!(auto_unavailable_reason(&mgba).is_none());
+    }
+
     #[test]
     fn an_appimage_of_a_known_feed_is_one_click_and_others_explain_why() {
+        let cemu = install(
+            InventoryEmulator::Cemu,
+            "/home/u/Applications/Cemu/Cemu.AppImage",
+            InstallationType::AppImage,
+        );
+        assert!(auto_unavailable_reason(&cemu).is_none());
+        // Dolphin has no official download EmuWiz can fetch from.
         let dolphin = install(
             InventoryEmulator::Dolphin,
             "/home/u/Applications/Dolphin/d.AppImage",
             InstallationType::AppImage,
         );
-        assert!(auto_unavailable_reason(&dolphin).is_none());
+        assert!(
+            auto_unavailable_reason(&dolphin)
+                .unwrap()
+                .contains("does not download Dolphin itself")
+        );
         let stella = install(
             InventoryEmulator::Stella,
             "/home/u/Applications/stella",
@@ -523,10 +721,18 @@ mod tests {
 
     #[test]
     fn a_row_without_a_feed_offers_the_exact_download_when_known() {
+        // A real file in a folder of its own: the row also looks at the file.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let file = dir.path().join("Cemu.AppImage");
+        std::fs::write(&file, b"x").unwrap();
         let shad = install(
-            InventoryEmulator::ShadPs4,
-            "/home/u/Applications/shadPS4/shadps4",
-            InstallationType::Manual,
+            InventoryEmulator::Cemu,
+            file.to_str().unwrap(),
+            InstallationType::AppImage,
         );
         let row = row_for(
             &shad,
@@ -537,8 +743,33 @@ mod tests {
                 )),
             ),
         );
-        // shadPS4 now has a feed, so it is one-click and needs no manual page.
+        // An AppImage of an emulator with a feed is one-click and needs no manual page.
         assert!(row.auto_unavailable_reason.is_none());
         assert!(row.manual.is_none());
+    }
+
+    #[test]
+    fn a_launcher_entry_of_an_appimage_manager_names_who_looks_after_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let applications = dir.path().join("applications");
+        std::fs::create_dir(&applications).unwrap();
+        let file = dir.path().join("Cemu.AppImage");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(managed_by_in(&file, &applications), None);
+        std::fs::write(
+            applications.join("appimagekit_cemu.desktop"),
+            format!(
+                "[Desktop Entry]\nExec={} %U\nX-AppImageLauncher-Version=2\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            managed_by_in(&file, &applications),
+            Some("AppImageLauncher")
+        );
+        let other = dir.path().join("Other.AppImage");
+        std::fs::write(&other, b"x").unwrap();
+        assert_eq!(managed_by_in(&other, &applications), None);
     }
 }

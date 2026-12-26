@@ -67,12 +67,12 @@ pub struct RetroArchCheatSetupDiscovery {
     #[serde(skip_serializing)]
     pub environment: RetroArchEnvironmentReport,
     /// Per profile, why a zipped cartridge's launch would be refused because
-    /// RetroArch's save setup would lose saves (empty = safe), from
+    /// RetroArch's save setup would lose saves, core and game overrides included, from
     /// [`crate::launch::zipped_cartridge_save_findings`] over this same scan.
     /// Computed once here (off the GUI thread) so readiness never reads files
     /// per frame; the launch re-runs the full check itself.
     #[serde(skip_serializing)]
-    pub zipped_save_findings: Vec<(ProfileRef, Vec<String>)>,
+    pub zipped_save_findings: Vec<(ProfileRef, crate::launch::ZippedSaveCheck)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

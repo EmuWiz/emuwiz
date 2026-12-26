@@ -583,11 +583,11 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
     let accounts = account_files(process);
     for directory in [folder, folder.parent().unwrap_or(folder)] {
         match std::fs::metadata(directory) {
-            Ok(meta) if meta.is_dir() && only_owner_can_write(&meta, &accounts) => {}
+            Ok(meta) if meta.is_dir() && only_owner_can_write(directory, &accounts) => {}
             _ => return false,
         }
     }
-    if !metadata.is_file() || !only_owner_can_write(&metadata, &accounts) {
+    if !metadata.is_file() || !only_owner_can_write(&real, &accounts) {
         return false;
     }
     let mut head = [0u8; 128];
@@ -604,63 +604,35 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
 /// The group and passwd files used to prove a group private. A test's fake
 /// process table carries its own copies; a missing or unreadable file means
 /// "cannot show it", which refuses.
-fn account_files(process: &Path) -> (PathBuf, PathBuf) {
+fn account_files(process: &Path) -> crate::only_owner_writes::Accounts {
     if process_root_overridden() {
         let root = process.parent().unwrap_or(process);
-        (root.join(".etc-group"), root.join(".etc-passwd"))
-    } else {
-        (PathBuf::from("/etc/group"), PathBuf::from("/etc/passwd"))
-    }
-}
-
-/// Whether nobody but this user can change the file or folder: it is owned by
-/// this user, never world-writable, and group-writable only when its group is
-/// this user's own effective group and that group is provably private.
-fn only_owner_can_write(meta: &std::fs::Metadata, accounts: &(PathBuf, PathBuf)) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    if meta.uid() != euid || meta.mode() & 0o002 != 0 {
-        return false;
-    }
-    meta.mode() & 0o020 == 0 || (meta.gid() == egid && group_is_private(egid, euid, accounts))
-}
-
-/// A user-private group: no other member is listed for it in the group file and
-/// no other account has it as its primary group. Unreadable files, or no entry
-/// for the group, mean it cannot be shown.
-fn group_is_private(gid: u32, uid: u32, (group_file, passwd_file): &(PathBuf, PathBuf)) -> bool {
-    let (Ok(groups), Ok(passwd)) = (
-        std::fs::read_to_string(group_file),
-        std::fs::read_to_string(passwd_file),
-    ) else {
-        return false;
-    };
-    // The user's own name, from the passwd entry for this uid.
-    let own_name = passwd.lines().find_map(|line| {
-        let f: Vec<&str> = line.split(':').collect();
-        (f.len() >= 4 && f[2].parse() == Ok(uid)).then_some(f[0])
-    });
-    let Some(own_name) = own_name else {
-        return false;
-    };
-    let mut listed = false;
-    for line in groups.lines() {
-        let f: Vec<&str> = line.split(':').collect();
-        if f.len() >= 4 && f[2].parse() == Ok(gid) {
-            listed = true;
-            if f[3]
-                .split(',')
-                .any(|member| !member.is_empty() && member != own_name)
-            {
-                return false;
-            }
+        crate::only_owner_writes::Accounts {
+            group_file: root.join(".etc-group"),
+            passwd_file: root.join(".etc-passwd"),
         }
+    } else {
+        crate::only_owner_writes::Accounts::system()
     }
-    let others_with_primary = passwd.lines().any(|line| {
-        let f: Vec<&str> = line.split(':').collect();
-        f.len() >= 4 && f[3].parse() == Ok(gid) && f[2].parse() != Ok(uid)
-    });
-    listed && !others_with_primary
+}
+
+/// Whether nobody but this user can change the file or folder at `path`:
+/// the one shared rule (owned by this user, never world-writable, and
+/// group-writable only through the user's own provably private group with no
+/// access list).
+fn only_owner_can_write(path: &Path, accounts: &crate::only_owner_writes::Accounts) -> bool {
+    use crate::only_owner_writes::{Facts, Who, acl_of_path, judge};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    judge(
+        Facts::of(&meta),
+        || acl_of_path(path),
+        false,
+        Who::this_process(),
+        accounts,
+    )
+    .is_safe()
 }
 
 /// A strict `#!` line: the interpreter is `python*` (or `env` followed by a
@@ -799,6 +771,19 @@ fn parent_pid(process: &Path) -> Option<u32> {
         .nth(1)?
         .parse()
         .ok()
+}
+
+/// Whether `pid` is a helper this process started from its own program file
+/// (the core probe, the storage probe, a manual's pages, a disc's check).
+/// Such a child is this build at work: it is this process's child and runs the
+/// very file this process runs, so it cannot be an older EmuWiz. (The window
+/// EmuWiz opens with `--legacy` is such a child too, until it registers.)
+/// Another program file, or another parent, is judged exactly as before.
+fn own_helper(root: &Path, own: u32, pid: u32) -> bool {
+    let own_program = executable_identity(root, own);
+    own_program.is_some()
+        && parent_pid(&root.join(pid.to_string())) == Some(own)
+        && executable_identity(root, pid) == own_program
 }
 
 /// One `Uid:`/`Gid:`/`CapPrm:` line of `status`, as its fields.
@@ -1014,6 +999,7 @@ fn try_finalise_incompatible_writers() -> Result<Vec<OlderWriter>, String> {
             .unwrap_or_default()
             .trim_end_matches(" (deleted)");
         if EMUWIZ_EXECUTABLES.contains(&name)
+            && !own_helper(&root, own, pid)
             && !finalise_capable(&root, pid)
             && !profile::verified_isolated(&root, pid)
         {
@@ -1206,6 +1192,9 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
             .unwrap_or_default()
             .trim_end_matches(" (deleted)");
         if !EMUWIZ_EXECUTABLES.contains(&name) {
+            continue;
+        }
+        if own_helper(&root, own, pid) {
             continue;
         }
         if registered(&root, pid) {
@@ -1755,8 +1744,13 @@ pub(crate) mod tests {
         std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
         let scripts = checkout.path().join("scripts");
         std::fs::create_dir_all(&scripts).unwrap();
-        // Independent of the umask of whoever runs the tests.
-        std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Independent of the umask of whoever runs the tests: the checkout
+        // folder follows it too (0775 under a 0002 umask, as on GitLab's
+        // runner), and a group-writable checkout is only passed over when the
+        // group is proven private, which these fixtures do not write files for.
+        for directory in [checkout.path(), scripts.as_path()] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let script = scripts.join(name);
         std::fs::write(&script, content).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -2464,6 +2458,75 @@ pub(crate) mod tests {
             vec![4_200_002]
         );
         assert!(is_older_writer_refusal(&check().unwrap_err()));
+    }
+
+    /// A table with this test process itself ("emuwiz") and one more
+    /// unregistered "emuwiz" process: started by `parent`, running this
+    /// process's own program file or, with `own_file` false, another file of
+    /// the same name. Returns the table and the other process's PID.
+    fn table_with_own_process_and_one_more(
+        parent: u32,
+        own_file: bool,
+    ) -> (tempfile::TempDir, u32) {
+        let own = std::process::id();
+        let other = own + 1;
+        let table = fake_table("emuwiz", own, "71");
+        if own_file {
+            let process = table.path().join(other.to_string());
+            std::fs::create_dir_all(&process).unwrap();
+            let program =
+                std::fs::read_link(table.path().join(own.to_string()).join("exe")).unwrap();
+            std::os::unix::fs::symlink(program, process.join("exe")).unwrap();
+        } else {
+            add_process(table.path(), "emuwiz", other, "72");
+        }
+        std::fs::write(
+            table.path().join(other.to_string()).join("stat"),
+            format!("{other} (emuwiz) S {parent} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 72 0 0"),
+        )
+        .unwrap();
+        (table, other)
+    }
+
+    fn found_by_both_lists() -> (Vec<u32>, Vec<u32>) {
+        let pids = |writers: Vec<OlderWriter>| writers.iter().map(|w| w.pid).collect::<Vec<_>>();
+        (
+            pids(try_older_writers().unwrap().0),
+            pids(try_finalise_incompatible_writers().unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_helper_this_process_started_from_its_own_program_file_closes_neither_gate() {
+        let (table, _) = table_with_own_process_and_one_more(std::process::id(), true);
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        assert_eq!(found_by_both_lists(), (vec![], vec![]));
+        check().unwrap();
+        check_finalise().unwrap();
+    }
+
+    #[test]
+    fn a_child_of_this_process_running_another_emuwiz_file_still_closes_both_gates() {
+        let (table, child) = table_with_own_process_and_one_more(std::process::id(), false);
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        assert_eq!(found_by_both_lists(), (vec![child], vec![child]));
+        let refusal = check().unwrap_err();
+        assert!(is_older_writer_refusal(&refusal), "{refusal}");
+        assert!(refusal.contains(&format!("PID {child}")), "{refusal}");
+    }
+
+    #[test]
+    fn a_process_running_this_program_file_that_this_process_did_not_start_still_closes_both_gates()
+    {
+        let (table, stranger) = table_with_own_process_and_one_more(1, true);
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        assert_eq!(found_by_both_lists(), (vec![stranger], vec![stranger]));
+        let refusal = check().unwrap_err();
+        assert!(is_older_writer_refusal(&refusal), "{refusal}");
+        assert!(refusal.contains(&format!("PID {stranger}")), "{refusal}");
     }
 
     #[test]

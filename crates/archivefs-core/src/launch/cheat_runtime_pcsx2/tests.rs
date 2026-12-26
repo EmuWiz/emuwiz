@@ -80,6 +80,35 @@ fn ambiguous_ini_and_escaping_memory_cards_are_refused() {
     }
 }
 
+/// Two bindings on one button are ordinary; they are carried over in full.
+/// Repeats of anything EmuWiz reads are still refused.
+#[test]
+fn repeated_bindings_are_kept_and_other_repeats_refused() {
+    let two = |section: &str, key: &str| format!("[{section}]\n{key} = one\n{key} = two\n");
+    for section in ["Pad1", "Pad8", "USB1", "USB2", "Hotkeys"] {
+        let text = two(section, "Cross");
+        let ini = config::Ini::parse(&text).unwrap();
+        assert_eq!(
+            ini.section(section).unwrap(),
+            ["Cross = one", "Cross = two"]
+        );
+        assert!(ini.text().contains("Cross = one\nCross = two\n"));
+    }
+    for (section, key) in [
+        ("Folders", "MemoryCards"),
+        ("MemoryCards", "Slot1_Filename"),
+        ("Filenames", "BIOS"),
+        ("EmuCore", "EnableCheats"),
+        ("Cheats", "Enable"),
+        ("Achievements", "Enabled"),
+        ("Pad9", "Cross"),
+        ("Pad", "Cross"),
+        ("InputSources", "SDL"),
+    ] {
+        assert!(config::Ini::parse(&two(section, key)).is_err(), "{section}");
+    }
+}
+
 #[test]
 fn path_normalization_never_hides_parent_traversal_or_links() {
     let dir = tempfile::tempdir().unwrap();
@@ -242,6 +271,74 @@ fn bios_and_console_state_are_copied_verified_and_never_pointed_back_at_producti
         b"original console state"
     );
     assert!(!workspace.exists());
+}
+
+#[test]
+fn a_bios_that_is_a_link_to_a_catalogue_file_works_with_cheats_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    for name in ["bios", "memcards", "sstates", "snaps", "videos"] {
+        std::fs::create_dir_all(real.join(name)).unwrap();
+    }
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let bios = b"linked synthetic BIOS fixture";
+    std::fs::write(elsewhere.join("kept.bin"), bios).unwrap();
+    symlink(elsewhere.join("kept.bin"), real.join("bios/test.bin")).unwrap();
+    let ini = config::Ini::parse("[Filenames]\nBIOS=test.bin\n").unwrap();
+    let workspace = dir.path().join("cheats-bios-link");
+    let mut overlay = config::overlay(
+        ini,
+        &profile(&real),
+        &workspace,
+        &dir.path().join("game.iso"),
+    )
+    .unwrap();
+    use md5::Md5;
+    use sha1::{Sha1, digest::Digest};
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let evidence = FirmwareIdentityRecord {
+        system: crate::dat::firmware_evidence::FirmwareSystem::PlayStation2,
+        provider: crate::dat::model::DatEcosystem::Redump,
+        name: "Synthetic fixture".into(),
+        description: None,
+        size_bytes: bios.len() as u64,
+        crc32: crate::identity_source::hashing::Crc32::of(bios),
+        md5: hex(&Md5::digest(bios)),
+        sha1: hex(&Sha1::digest(bios)),
+        dat_version: None,
+    };
+    let (mut sources, mut files) = (vec![], vec![]);
+    config::stage_bios(
+        &mut overlay,
+        &[evidence],
+        &workspace.join("PCSX2"),
+        &mut sources,
+        &mut files,
+    )
+    .expect("a linked BIOS is resolved, opened and fingerprinted");
+    let image = files
+        .iter()
+        .find(|f| f.kind == RuntimeFileKind::VerifiedResource)
+        .unwrap();
+    assert_eq!(image.bytes, bios);
+    assert_eq!(
+        image.path,
+        workspace.join("PCSX2/bios/test.bin"),
+        "staged under the name the settings give"
+    );
+    // A catalogue mismatch behind the link is still refused.
+    let (mut sources, mut files) = (vec![], vec![]);
+    assert!(
+        config::stage_bios(
+            &mut overlay,
+            &[],
+            &workspace.join("PCSX2"),
+            &mut sources,
+            &mut files
+        )
+        .is_err()
+    );
 }
 
 #[test]

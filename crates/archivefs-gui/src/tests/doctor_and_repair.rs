@@ -1842,6 +1842,7 @@ fn add_games_button_shows_only_for_the_true_first_run_empty_state() {
 #[test]
 fn gamer_view_first_scan_message_uses_plain_language() {
     let mut summary = ScanPersistSummary {
+        arcade_check_note: None,
         scummvm: Default::default(),
         scan_run_id: 1,
         counts: archivefs_core::ScanRunCounts::default(),
@@ -2579,7 +2580,7 @@ fn emulator_setup_groups_the_unchecked_state_instead_of_repeating_nine_rows() {
     assert!(rendered_text_contains(&output, "Not checked"));
     assert!(!rendered_text_contains(
         &output,
-        "Run an emulator check to inspect this candidate."
+        "EmuWiz has not looked for it on this computer yet."
     ));
 }
 

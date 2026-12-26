@@ -1229,6 +1229,12 @@ pub(super) fn show_page_scroll<R>(
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) {
     let salt = page_scroll_salt(section);
+    let content = |ui: &mut egui::Ui| {
+        crate::dat_sources_page::in_place::note_page_top(ui);
+        let shown = content(ui);
+        crate::dat_sources_page::in_place::keep_page_long(ui);
+        shown
+    };
     if manage {
         show_reveal_scroll(
             ui,
@@ -1991,7 +1997,7 @@ mod tests {
             )),
             Some(Destination::Settings)
         );
-        // Opening DAT Management from its hub no longer moves the highlight.
+        // Opening DAT Catalogues from its hub no longer moves the highlight.
         assert_eq!(
             destination_for(&Route::Section(Section::DatVerification)),
             destination_for(&Route::Section(Section::Dat))

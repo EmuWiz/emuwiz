@@ -491,7 +491,7 @@ pub struct PatchApplyReport {
 
 /// Writes a backup under a name no earlier backup has: a second Apply in the
 /// same second must not replace the first one's original.
-fn new_backup(folder: &Path, stem: &str, text: &str) -> Result<PathBuf, String> {
+pub(super) fn new_backup(folder: &Path, stem: &str, text: &str) -> Result<PathBuf, String> {
     for n in 0..1000 {
         let path = folder.join(format!("{stem}.{n}"));
         match fs::OpenOptions::new()
@@ -587,6 +587,26 @@ pub fn can_undo(stores: &Pcsx2Stores, game_ini: &Path) -> bool {
     load_journal(&journal_path(stores))
         .map(|j| j.entries.iter().any(|e| e.ini_path == game_ini))
         .unwrap_or(false)
+}
+
+/// The settings file Undo should act on for this game: the one in the
+/// journal (possibly a different PCSX2 than today's lookup finds), else none.
+pub fn undo_target(stores: &Pcsx2Stores, game_ini: &Path) -> Option<PathBuf> {
+    let journal = load_journal(&journal_path(stores)).ok()?;
+    let name = game_ini.file_name()?;
+    journal
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.ini_path == game_ini)
+        .or_else(|| {
+            journal
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.ini_path.file_name() == Some(name))
+        })
+        .map(|e| e.ini_path.clone())
 }
 
 /// What Undo did.

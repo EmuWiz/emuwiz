@@ -178,6 +178,8 @@ pub(crate) struct ArchiveFsApp {
     pub(crate) catalogued_platform_source: Option<(PathBuf, String)>,
     /// The system a current verified match gives this path (launch only).
     pub(crate) catalogued_verified_system: Option<(PathBuf, archivefs_core::VerifiedSystem)>,
+    /// The page showing that game is still confirming the match behind it.
+    pub(crate) catalogued_proof_pending: bool,
     /// A one-launch "Try anyway" system for one file. In memory only: never
     /// saved, never a manual choice, consumed by the next launch attempt.
     pub(crate) launch_system_trial: Option<(PathBuf, &'static str)>,
@@ -533,6 +535,7 @@ impl ArchiveFsApp {
             catalogued_platform_hint: None,
             catalogued_platform_source: None,
             catalogued_verified_system: None,
+            catalogued_proof_pending: false,
             launch_system_trial: None,
             launch_remember_choice: None,
             launch_remember_error: None,
@@ -849,9 +852,47 @@ impl ArchiveFsApp {
             .and_then(|mut database| {
                 database.apply_screenscraper_enrichment(archive_id, &values, &receipt)
             });
+        self.finish_screenscraper_enrichment(context, archive_id, &receipt, result);
+    }
+
+    /// The Blue single-game write: it goes by id and is refused when the game
+    /// (path, size, time, system) or its earlier accepted metadata is no longer
+    /// what the person saw. `prior` is that earlier accepted metadata.
+    pub(crate) fn apply_screenscraper_enrichment_if_current(
+        &mut self,
+        context: egui::Context,
+        expected: &archivefs_core::PersistedArchive,
+        prior: Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+        values: archivefs_core::screenscraper_enrichment::AcceptedScreenScraperMetadata,
+        receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+    ) {
+        let result = archivefs_core::default_database_path()
+            .and_then(archivefs_core::Database::open_or_create)
+            .and_then(|mut database| {
+                database.apply_screenscraper_enrichment_if_current(
+                    expected,
+                    prior.map(|item| &item.values),
+                    prior.map(|item| &item.receipt),
+                    &values,
+                    &receipt,
+                )
+            });
+        self.finish_screenscraper_enrichment(context, expected.id, &receipt, result);
+    }
+
+    fn finish_screenscraper_enrichment(
+        &mut self,
+        context: egui::Context,
+        archive_id: i64,
+        receipt: &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        result: archivefs_core::Result<
+            archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        >,
+    ) {
         match result {
-            Ok(()) => {
-                self.screenscraper_enrichment.mark_applied_for(archive_id);
+            Ok(stored) => {
+                self.screenscraper_enrichment
+                    .mark_applied_for(archive_id, stored);
                 self.feedback = Some(ActionFeedback {
                     succeeded: true,
                     message:
@@ -867,13 +908,99 @@ impl ArchiveFsApp {
                 self.start_database_action(context, false);
             }
             Err(error) => {
+                let text = error.to_string();
+                let changed = text.contains("changed during review");
+                let message: String = if changed {
+                    "The game changed since you looked it up, so nothing was written. Look it up again."
+                } else {
+                    "Metadata could not be applied; the previous library state was preserved."
+                }
+                .into();
+                // Told on the metadata page itself, where the button is.
+                self.screenscraper_enrichment
+                    .mark_failed_for(message.clone());
                 self.feedback = Some(ActionFeedback {
                     succeeded: false,
-                    message:
-                        "Metadata could not be applied; the previous library state was preserved."
-                            .into(),
+                    message,
                     cleanup: None,
-                    warning: Some(error.to_string()),
+                    warning: Some(text),
+                    more_information: None,
+                });
+            }
+        }
+    }
+
+    /// "Undo this batch": what this batch applied is put back; a game that
+    /// cannot be is left as it is and named on the batch page.
+    pub(crate) fn undo_screenscraper_batch(
+        &mut self,
+        context: egui::Context,
+        applied: &[(
+            i64,
+            archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        )],
+    ) {
+        let results = archivefs_core::default_database_path()
+            .and_then(archivefs_core::Database::open_existing)
+            .map(|mut database| database.undo_screenscraper_enrichments(applied))
+            .unwrap_or_else(|error| {
+                let text = error.to_string();
+                applied
+                    .iter()
+                    .map(|(id, _)| (*id, Err(text.clone())))
+                    .collect()
+            });
+        self.screenscraper_enrichment.batch.finish_undo(&results);
+        let done = results.iter().filter(|(_, result)| result.is_ok()).count();
+        self.feedback = Some(ActionFeedback {
+            succeeded: done == results.len(),
+            message: format!(
+                "Undone for {done} of {} games. Identity and source files were unchanged.",
+                results.len()
+            ),
+            cleanup: None,
+            warning: None,
+            more_information: None,
+        });
+        self.start_database_action(context, false);
+    }
+
+    /// Puts back what the last Apply for this game replaced (one step). The
+    /// core refuses, with a plain sentence, when it cannot be done exactly.
+    pub(crate) fn undo_screenscraper_enrichment(
+        &mut self,
+        context: egui::Context,
+        archive_id: i64,
+        receipt: &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+    ) {
+        let result = archivefs_core::default_database_path()
+            .and_then(archivefs_core::Database::open_existing)
+            .and_then(|mut database| database.undo_screenscraper_enrichment(archive_id, receipt));
+        match result {
+            Ok(()) => {
+                self.screenscraper_enrichment.mark_undone();
+                self.feedback = Some(ActionFeedback {
+                    succeeded: true,
+                    message: "The earlier metadata was put back. Identity and source files were unchanged.".into(),
+                    cleanup: None,
+                    warning: None,
+                    more_information: None,
+                });
+                self.start_database_action(context, false);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let message = message
+                    .strip_prefix("database error: ")
+                    .unwrap_or(&message)
+                    .to_string();
+                self.screenscraper_enrichment
+                    .mark_failed_for(message.clone());
+                self.feedback = Some(ActionFeedback {
+                    succeeded: false,
+                    message,
+                    cleanup: None,
+                    warning: None,
                     more_information: None,
                 });
             }

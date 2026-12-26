@@ -250,6 +250,42 @@ fn failed_database_apply_is_in_flight_and_recovers_after_restart() {
     assert_eq!(f.path_id(&f.source), Some(f.id));
 }
 
+/// A move was cut off, and then the undo of a library repair: finishing the
+/// move must not write into the half-saved library that stands there now.
+#[test]
+fn an_interrupted_move_is_not_finished_in_a_half_undone_library() {
+    let state = |library: &Path| {
+        let written = std::fs::metadata(library).unwrap().modified().unwrap();
+        (written, std::fs::read(library).unwrap())
+    };
+    for put_back in [false, true] {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        f.fault();
+        assert!(f.apply().is_err());
+        f.clear_fault();
+        f.reload();
+        let library = f.db.path().to_path_buf();
+        let folder = crate::database::mark_half_undone(&library);
+        let before = state(&library);
+        if put_back {
+            let _ = f.undo();
+            assert_ne!(f.tx.state, TransactionState::RolledBack);
+        } else {
+            f.reconcile();
+            assert_eq!(f.tx.entries[0].state, EntryState::Applying);
+        }
+        assert!(state(&library) == before, "the library was written to");
+        if !put_back {
+            // Once the undo of the repair is finished, the move can be, too.
+            std::fs::rename(&folder, f.temp.path().join("finished")).unwrap();
+            f.reload();
+            f.reconcile();
+            assert_eq!(f.tx.state, TransactionState::Applied);
+            assert_eq!(f.path_id(&f.destination), Some(f.id));
+        }
+    }
+}
+
 #[test]
 fn failed_database_undo_is_in_flight_and_generic_undo_recovers() {
     let mut f = Fixture::new(OrganisationMode::MoveRealFile);
@@ -2314,4 +2350,299 @@ mod carried_catalogue_checks {
             }
         }
     }
+}
+
+/// Leaves the fixture's library as a writer that was killed would: part of an
+/// uncommitted change in the very same file, and its journal beside it.
+fn cut_off_a_write(library: &Path, spare: &Path) -> PathBuf {
+    let journal = PathBuf::from(format!("{}-journal", library.display()));
+    let writer = Connection::open(library).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA cache_size=5; BEGIN;
+             UPDATE archives SET display_name = hex(randomblob(200000));",
+        )
+        .unwrap();
+    std::fs::copy(library, spare.join("cut-off")).unwrap();
+    std::fs::copy(&journal, spare.join("cut-off-journal")).unwrap();
+    drop(writer);
+    std::fs::copy(spare.join("cut-off"), library).unwrap();
+    std::fs::copy(spare.join("cut-off-journal"), &journal).unwrap();
+    journal
+}
+
+fn repair(library: &Path) -> PathBuf {
+    let folder = crate::prepare_journal_recovery(library)
+        .unwrap()
+        .recovery_dir;
+    crate::apply_journal_recovery(library, &folder).unwrap();
+    folder
+}
+
+/// What the library file is now, with a second name kept for it, or the file
+/// that takes its place could get the number of the one that is gone.
+fn library_file_kept(f: &Fixture, library: &Path) -> crate::LibraryFile {
+    std::fs::hard_link(library, f.temp.path().join("the-first-library-file")).unwrap();
+    crate::LibraryFile::at(library).unwrap()
+}
+
+/// The library closed, repaired, the repair undone, and repaired again: from
+/// then on another file is the library.
+fn repair_undo_and_repair_again(f: &mut Fixture) -> PathBuf {
+    let library = f.db.path().to_path_buf();
+    f.db = crate::Database::open_or_create(f.temp.path().join("other.sqlite3")).unwrap();
+    let before = library_file_kept(f, &library);
+    cut_off_a_write(&library, f.temp.path());
+    let folder = repair(&library);
+    crate::undo_journal_recovery(&library, &folder).unwrap();
+    repair(&library);
+    assert_ne!(crate::LibraryFile::at(&library).unwrap(), before);
+    f.db = crate::Database::open_existing(&library).unwrap();
+    library
+}
+
+#[test]
+fn renames_can_be_undone_and_finished_after_a_repair_was_undone() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.apply().unwrap();
+    repair_undo_and_repair_again(&mut f);
+    f.undo().unwrap();
+    assert_eq!(f.tx.state, TransactionState::RolledBack);
+    assert!(f.source.exists() && !f.destination.exists());
+    assert_eq!(f.path_id(&f.source), Some(f.id));
+
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.fault();
+    assert!(f.apply().is_err());
+    f.clear_fault();
+    repair_undo_and_repair_again(&mut f);
+    f.reload();
+    f.reconcile();
+    assert_eq!(f.tx.state, TransactionState::Applied);
+    assert_eq!(f.path_id(&f.destination), Some(f.id));
+}
+
+#[test]
+fn renames_can_be_undone_after_a_restore_and_after_its_rollback() {
+    for roll_back in [false, true] {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        f.apply().unwrap();
+        let library = f.db.path().to_path_buf();
+        f.db = crate::Database::open_or_create(f.temp.path().join("other.sqlite3")).unwrap();
+        let before = library_file_kept(&f, &library);
+        let backup = crate::create_verified_library_backup(&library, "manual")
+            .unwrap()
+            .backup_path;
+        let plan = crate::database::prepare_database_restore(&library, &backup).unwrap();
+        let phrase = "RESTORE DATABASE";
+        let restored = crate::database::restore_database(&plan, phrase).unwrap();
+        if roll_back {
+            crate::database::rollback_database_restore(&restored.receipt, phrase).unwrap();
+        }
+        assert_ne!(crate::LibraryFile::at(&library).unwrap(), before);
+        f.db = crate::Database::open_existing(&library).unwrap();
+        f.undo().unwrap();
+        assert_eq!(f.path_id(&f.source), Some(f.id), "rolled back: {roll_back}");
+    }
+}
+
+/// A copy somebody else put there is refused, receipts or not.
+#[test]
+fn a_library_file_emuwiz_did_not_put_there_is_still_refused() {
+    for repaired_before in [false, true] {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        f.apply().unwrap();
+        let library = f.db.path().to_path_buf();
+        if repaired_before {
+            repair_undo_and_repair_again(&mut f);
+        }
+        let foreign = f.temp.path().join("foreign");
+        std::fs::copy(&library, &foreign).unwrap();
+        std::fs::rename(&library, f.temp.path().join("kept")).unwrap();
+        std::fs::rename(&foreign, &library).unwrap();
+        let before = std::fs::read(&library).unwrap();
+        let entry = &f.tx.entries[0];
+        let error = crate::database::organisation_paths::begin(entry, true, false)
+            .err()
+            .unwrap();
+        assert!(error.contains("put the earlier one back"), "{error}");
+        assert!(f.undo().is_err());
+        assert!(f.destination.exists() && !f.source.exists());
+        assert_eq!(std::fs::read(&library).unwrap(), before);
+    }
+}
+
+/// Even a file EmuWiz put there itself may not arrive during an operation:
+/// the change would go to the file that is no longer the library.
+#[test]
+fn a_library_replaced_during_an_undo_is_noticed() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.apply().unwrap();
+    let library = f.db.path().to_path_buf();
+    let (first, second) = (f.temp.path().join("first"), f.temp.path().join("second"));
+    std::fs::hard_link(&library, &first).unwrap();
+    repair_undo_and_repair_again(&mut f);
+    std::fs::rename(&library, &second).unwrap();
+    std::fs::rename(&first, &library).unwrap();
+    let undo = crate::database::organisation_paths::begin(&f.tx.entries[0], true, false)
+        .unwrap()
+        .unwrap();
+    std::fs::rename(&library, &first).unwrap();
+    std::fs::rename(&second, &library).unwrap();
+    let error = undo.commit().unwrap_err();
+    assert!(error.contains("identity changed"), "{error}");
+}
+
+/// A restart may give a drive another number. Its filesystem's own identity
+/// decides then; without one, or with another one, the change is refused.
+#[test]
+fn a_new_drive_number_is_accepted_only_with_the_same_filesystem() {
+    for other_filesystem in [false, true] {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        f.apply().unwrap();
+        let sealed = f.tx.entries[0]
+            .unknown
+            .get_mut(crate::database::organisation_paths::CATALOGUE_BINDING_KEY)
+            .unwrap();
+        let named = sealed.get("filesystem").is_some();
+        let renumber = |device: &mut serde_json::Value| {
+            *device = (device.as_u64().unwrap() + 1).into();
+        };
+        renumber(&mut sealed["device"]);
+        for side in ["old", "new"] {
+            renumber(&mut sealed[side]["root_identity"]["device"]);
+        }
+        if other_filesystem && named {
+            let byte = &mut sealed["filesystem"]["filesystem_id"][0];
+            *byte = (byte.as_u64().unwrap() ^ 1).into();
+        }
+        let begun =
+            crate::database::organisation_paths::begin(&f.tx.entries[0], true, false).map(drop);
+        assert_eq!(begun.is_ok(), named && !other_filesystem, "{begun:?}");
+    }
+}
+
+use crate::dat::rename_apply::drive_number::testing::{record_another_number, recorded_roots};
+
+/// The journal as it would be had the drive had another number at the rename.
+/// Whether the filesystem has an identity of its own, which decides.
+fn recorded_with_another_number(f: &mut Fixture) -> bool {
+    let proves = record_another_number(&mut f.tx.entries[0], 1);
+    crate::dat::rename_apply::write_journal(&f.journal(), &f.tx).unwrap();
+    proves
+}
+
+/// FAT and exFAT give the device number again as the filesystem's id: such
+/// an id proves no drive, also where it is the same.
+#[test]
+fn a_filesystem_id_that_is_only_the_device_number_proves_nothing() {
+    use crate::catalogue_health::{SourceRootBinding, own_filesystem_id};
+    let sdc1 = [0x21, 0x08, 0, 0, 0, 0, 0, 0];
+    let own = [7, 1, 9, 4, 2, 6, 5, 3];
+    assert!(!own_filesystem_id(0x0821, &sdc1));
+    assert!(!own_filesystem_id(0x0821, &[0; 8]));
+    assert!(own_filesystem_id(0x0821, &own));
+    let root = |device, filesystem_id: &[u8]| SourceRootBinding {
+        device,
+        inode: 1,
+        filesystem_type: 0x4d44,
+        filesystem_id: filesystem_id.to_vec(),
+    };
+    assert!(!root(0x0821, &sdc1).same_storage(&root(0x0831, &sdc1)));
+    assert!(!root(0x0831, &sdc1).same_storage(&root(0x0821, &sdc1)));
+    assert!(root(0x0821, &own).same_storage(&root(0x0831, &own)));
+}
+
+#[test]
+fn a_rename_is_undone_after_its_drive_got_another_number() {
+    use std::os::unix::fs::MetadataExt;
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.apply().unwrap();
+    let named = recorded_with_another_number(&mut f);
+    let undone = f.undo();
+    assert_eq!(f.source.exists(), named, "{undone:?}");
+    assert_eq!(f.destination.exists(), !named);
+    if named {
+        assert_eq!(f.tx.state, TransactionState::RolledBack);
+        assert_eq!(f.path_id(&f.source), Some(f.id));
+        // The number of now is on record.
+        f.reload();
+        let live = std::fs::metadata(&f.source).unwrap().dev();
+        assert_eq!(f.tx.entries[0].identity.dev, live);
+    }
+}
+
+#[test]
+fn an_interrupted_rename_is_settled_after_its_drive_got_another_number() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.fault();
+    assert!(f.apply().is_err());
+    f.clear_fault();
+    f.reload();
+    let named = recorded_with_another_number(&mut f);
+    f.reconcile();
+    assert_eq!(f.tx.state == TransactionState::Applied, named);
+    // The record on disk and the one in hand are the same afterwards.
+    f.reconcile();
+    if named {
+        assert_eq!(f.path_id(&f.destination), Some(f.id));
+    }
+}
+
+/// Another filesystem at the same place, one without an identity, and a file
+/// with other content, even with the same inode, size and time.
+#[test]
+fn another_number_alone_proves_nothing() {
+    for case in ["another filesystem", "no identity", "other content"] {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        f.apply().unwrap();
+        recorded_with_another_number(&mut f);
+        if case == "other content" {
+            let modified = std::fs::metadata(&f.destination)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let mut content = std::fs::read(&f.destination).unwrap();
+            content[0] ^= 1;
+            std::fs::write(&f.destination, content).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&f.destination)
+                .unwrap();
+            file.set_modified(modified).unwrap();
+        } else {
+            for root in recorded_roots(&mut f.tx.entries[0]) {
+                for byte in root["filesystem_id"].as_array_mut().unwrap() {
+                    *byte = if case == "no identity" {
+                        0.into()
+                    } else {
+                        (byte.as_u64().unwrap() ^ 1).into()
+                    };
+                }
+            }
+            crate::dat::rename_apply::write_journal(&f.journal(), &f.tx).unwrap();
+        }
+        let undone = f.undo();
+        assert!(f.destination.exists() && !f.source.exists(), "{case}");
+        assert_ne!(f.tx.state, TransactionState::RolledBack, "{case}");
+        if case != "other content" {
+            let error = undone.unwrap_err();
+            assert!(error.contains("connect the right one"), "{case}: {error}");
+        }
+    }
+}
+
+/// The rule looks at source folders only, so it costs no reading of games.
+#[test]
+fn drive_numbers_are_settled_without_looking_at_any_file() {
+    use crate::dat::rename_apply::drive_number::take_numbers_now;
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.apply().unwrap();
+    let before = f.tx.clone();
+    assert!(!take_numbers_now(&mut f.tx), "the numbers are the same");
+    assert_eq!(f.tx, before);
+    let named = recorded_with_another_number(&mut f);
+    std::fs::rename(&f.destination, f.temp.path().join("away")).unwrap();
+    assert_eq!(take_numbers_now(&mut f.tx), named);
+    assert_eq!(f.tx == before, named);
 }

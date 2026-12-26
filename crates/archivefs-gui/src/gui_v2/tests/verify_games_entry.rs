@@ -79,18 +79,30 @@ fn library_verify_games_keeps_the_chosen_system() {
     let mut app = blue_app(&context, games());
     app.router.current = Route::BrowsePlay;
     app.filter.select_platform("SNES".into());
+    // Verify Games is in the Library's Quick actions menu.
+    click_text(&context, &mut app, DESKTOP, "Quick actions");
     click_text(&context, &mut app, DESKTOP, VERIFY_GAMES);
     assert_eq!(app.router.current, Route::Section(Section::Check));
     assert_eq!(app.check_platform.as_deref(), Some("SNES"));
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(
-        strings.iter().any(|line| line == "SNES games"),
+        strings
+            .iter()
+            .any(|line| line == "Super Nintendo Entertainment System games"),
         "{strings:?}"
     );
-    // The existing tally, from saved results only: nothing is checked yet,
-    // so nothing is called verified.
+    // The collection is not counted yet: the page says so and gives no
+    // number of identified games.
     assert!(
-        strings.iter().any(|line| line == "0 verified"),
+        strings
+            .iter()
+            .any(|line| line == "Checking\u{2026} 2 games here."),
+        "{strings:?}"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|line| line.contains("identified,") || line.ends_with("games identified.")),
         "{strings:?}"
     );
     assert!(
@@ -106,6 +118,8 @@ fn library_verify_games_without_a_system_opens_the_platform_choice() {
     app.router.current = Route::BrowsePlay;
     // A system chosen earlier on Check Games must not leak into "All systems".
     app.check_platform = Some("Mega Drive".into());
+    // Verify Games is in the Library's Quick actions menu.
+    click_text(&context, &mut app, DESKTOP, "Quick actions");
     click_text(&context, &mut app, DESKTOP, VERIFY_GAMES);
     assert_eq!(app.router.current, Route::Section(Section::Check));
     assert_eq!(app.check_platform, None);
@@ -198,6 +212,7 @@ fn an_invalidated_proof_or_re_check_guidance_is_offered_as_a_re_check() {
         reason: "Audit has no usable exact result",
         explanation: String::new(),
         action: Action::Recheck,
+        checked: None,
     };
     assert_eq!(
         Action::one_game_check(&unchecked, Some(&recheck)),
@@ -217,10 +232,10 @@ fn a_missing_catalogue_is_explained_and_links_dat_management() {
         action = game_dat_check::show(ui, &mut state, 1);
     });
     for wanted in [
-        "No ready catalogue covers SNES. Set one up first; nothing has been checked.",
+        "No ready catalogue covers Super Nintendo Entertainment System. Set one up first; nothing has been checked.",
         MISSING_CATALOGUE_HELP,
         "Set up verification",
-        "Choose a catalogue for SNES",
+        "Choose a catalogue for Super Nintendo Entertainment System",
         game_dat_check::NOT_NEEDED_TO_PLAY,
     ] {
         assert!(painted.contains(wanted), "{wanted}: {painted}");

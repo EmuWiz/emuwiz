@@ -699,7 +699,7 @@ impl SourceProber {
     /// [`probe`]: Self::probe
     pub fn read_bounded(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadRefusal> {
         let place = Mounts::live().place(path);
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             return read_local(path, max_bytes).map(|(bytes, _)| bytes);
         }
         self.read_on(path, max_bytes, place.storage, place.mount_id)
@@ -718,7 +718,7 @@ impl SourceProber {
     /// read from: compare it with a later one to know the file is the same.
     pub fn read_whole(&self, path: &Path, max: usize) -> Result<(Vec<u8>, FileState), ReadRefusal> {
         let place = Mounts::live().place(path);
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             return read_local(path, max);
         }
         self.read_whole_on(path, max, place.storage, place.mount_id)
@@ -941,7 +941,7 @@ impl SourceProber {
 
     /// The same, for a place already looked up.
     pub fn mount_state_at(&self, place: &Place) -> MountState {
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             return MountState::Local;
         }
         self.ledger.state(place.mount_id)
@@ -959,7 +959,7 @@ impl SourceProber {
     /// `overdue_after` from now marks its mount as not answering. Refused,
     /// with how many readers there are, when the budget is spent.
     pub fn permit_at(&self, place: &Place, overdue_after: Duration) -> Result<Permit, usize> {
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             return Ok(Permit::local());
         }
         let slot = self
@@ -984,21 +984,36 @@ impl SourceProber {
     /// probe. Never reads the file.
     pub fn stat_bounded(&self, path: &Path, follow: bool) -> Bounded<FileFacts> {
         let place = Mounts::live().place(path);
+        if place.absent && !place.through_link {
+            // The walk to it has just looked on this computer's own disk and
+            // found a name not there: no reader to ask (in a test binary or
+            // with the readers' cap reached, asking would turn a folder that
+            // was simply never made into "no answer"). Not when a link led
+            // there: a no-follow look must still see the link itself, and a
+            // link to nowhere may be storage that is not connected.
+            return Bounded::Absent;
+        }
         self.stat_at(path, follow, &place)
     }
 
+    /// The file's facts, looked at directly by the calling thread (for a disk
+    /// that can be asleep, a thread of its own, not the window's).
+    pub(super) fn stat_here(path: &Path, follow: bool) -> Bounded<FileFacts> {
+        let metadata = if follow {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+        match metadata {
+            Ok(metadata) => Bounded::Answered(FileFacts::of(&metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Bounded::Absent,
+            Err(error) => Bounded::Unreadable(error.kind().to_string()),
+        }
+    }
+
     pub fn stat_at(&self, path: &Path, follow: bool, place: &Place) -> Bounded<FileFacts> {
-        if place.storage == Storage::Local {
-            let metadata = if follow {
-                std::fs::metadata(path)
-            } else {
-                std::fs::symlink_metadata(path)
-            };
-            return match metadata {
-                Ok(metadata) => Bounded::Answered(FileFacts::of(&metadata)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Bounded::Absent,
-                Err(error) => Bounded::Unreadable(error.kind().to_string()),
-            };
+        if place.reads_in_place() {
+            return Self::stat_here(path, follow);
         }
         let mode = [
             OsString::from(STAT_MODE),
@@ -1018,12 +1033,17 @@ impl SourceProber {
     ///
     /// [`stat_bounded`]: Self::stat_bounded
     pub fn list_bounded(&self, path: &Path, max_names: usize) -> Bounded<Listing> {
-        self.list_at(path, max_names, &Mounts::live().place(path))
+        let place = Mounts::live().place(path);
+        if place.absent && !place.through_link {
+            // As in `stat_bounded`: found not there on this computer's own disk.
+            return Bounded::Absent;
+        }
+        self.list_at(path, max_names, &place)
     }
 
     pub fn list_at(&self, path: &Path, max_names: usize, place: &Place) -> Bounded<Listing> {
         let max_names = max_names.min(MAX_LIST_NAMES);
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             let entries = match std::fs::read_dir(path) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Bounded::Absent,
@@ -1071,12 +1091,18 @@ impl SourceProber {
     /// [`stat_bounded`]: Self::stat_bounded
     pub fn read_link_bounded(&self, path: &Path) -> Bounded<PathBuf> {
         let parent = path.parent().unwrap_or(Path::new("/"));
-        self.read_link_at(path, &Mounts::live().place(parent))
+        let place = Mounts::live().place(parent);
+        if place.absent && !place.through_link {
+            // Its folder was found not there on this computer's own disk, so
+            // the link is not there either (as in `stat_bounded`).
+            return Bounded::Absent;
+        }
+        self.read_link_at(path, &place)
     }
 
     /// `place`: where the link's own folder is kept.
     pub fn read_link_at(&self, path: &Path, place: &Place) -> Bounded<PathBuf> {
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             return match std::fs::read_link(path) {
                 Ok(target) => Bounded::Answered(target),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Bounded::Absent,
@@ -1112,7 +1138,7 @@ impl SourceProber {
 
     pub fn read_prefix_at(&self, path: &Path, bytes: usize, place: &Place) -> Bounded<Vec<u8>> {
         let bytes = bytes.min(MAX_PREFIX_BYTES);
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             let mut prefix = Vec::new();
             return match std::fs::File::open(path)
                 .and_then(|file| file.take(bytes as u64).read_to_end(&mut prefix))
@@ -1173,7 +1199,7 @@ impl SourceProber {
         place: &Place,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Bounded<Result<Vec<u8>, String>> {
-        if place.storage == Storage::Local {
+        if place.reads_in_place() {
             return match job(name, arguments, path) {
                 Some(answer) => Bounded::Answered(answer),
                 None => Bounded::Unreadable("There is no such job.".into()),

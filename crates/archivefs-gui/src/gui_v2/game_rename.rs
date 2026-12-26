@@ -52,9 +52,12 @@ pub(super) struct State {
     /// replaces it only while the person has not typed anything else.
     opened_with: String,
     /// The verified catalogue name being looked up for the open game.
-    suggestion: Option<std::sync::mpsc::Receiver<Option<Suggestion>>>,
+    suggestion: Option<std::sync::mpsc::Receiver<Option<Suggested>>>,
     /// The catalogue the pre-filled name came from, shown under the field.
     pub(super) suggested_from: Option<String>,
+    /// Why no verified name was filled in, when that is worth saying (a title
+    /// the person chose has no catalogue file name to rename by yet).
+    pub(super) not_suggested_because: Option<String>,
     /// Test seam: the configured catalogues (default: the person's). With
     /// the database test seam set and this unset, nothing is looked up.
     catalogues: Option<
@@ -70,6 +73,13 @@ pub(super) struct State {
 pub(super) struct Suggestion {
     pub stem: String,
     pub catalogue: String,
+}
+
+/// What the lookup found: a name, or the reason there is none worth saying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Suggested {
+    Name(Suggestion),
+    Because(String),
 }
 
 /// The name (without extension; the file's own extension always stays) that
@@ -117,7 +127,7 @@ fn suggest_now(
             archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
         >,
     >,
-) -> Option<Suggestion> {
+) -> Option<Suggested> {
     let catalogues = match catalogues {
         Some(catalogues) => catalogues,
         None => ReauditCatalogues::load_default().ok()?.configured(),
@@ -126,7 +136,17 @@ fn suggest_now(
         .ok()?
         .verified_dat_name_for_archive(archive_id, &catalogues)
         .ok()?;
-    suggested_stem(dat, source)
+    // A 7z or RAR is never renamed by any tool, so "choose again" would be
+    // a promise nothing can keep: the ordinary rule speaks for it.
+    let never_renamed = archivefs_core::dat::rename_policy::name_policy_by_name(source)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName;
+    if let archivefs_core::VerifiedDatName::NotUsable(why) = &dat
+        && why.starts_with("you chose this title yourself")
+        && !never_renamed
+    {
+        return Some(Suggested::Because(why.clone()));
+    }
+    suggested_stem(dat, source).map(Suggested::Name)
 }
 
 /// A running re-check: its Activity job and the worker's answer.
@@ -160,11 +180,12 @@ fn recheck_now(database: &std::path::Path, game: RecheckTarget) -> Result<GameRe
         .as_ref()
         .map(archivefs_core::safe_read::TrustedRoots::from_config)
         .unwrap_or_else(archivefs_core::safe_read::TrustedRoots::none);
+    let configured = catalogues.configured();
     recheck_game(
         database,
         archive_id,
-        &catalogues.configured(),
-        &|source| catalogues.resolve(source),
+        &configured,
+        &|source| catalogues.resolve_in(&configured, source),
         &trusted,
         &std::sync::atomic::AtomicBool::new(false),
     )
@@ -186,6 +207,7 @@ impl State {
             .unwrap_or_default();
         self.opened_with = self.typed.clone();
         self.suggested_from = None;
+        self.not_suggested_because = None;
         self.preview = None;
         self.outcome = None;
         self.recheck_line = None;
@@ -223,12 +245,15 @@ impl State {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         self.suggestion = None;
-        if let Some(found) = found
-            && self.typed == self.opened_with
-            && self.preview.is_none()
-        {
-            self.typed = found.stem;
-            self.suggested_from = Some(found.catalogue);
+        match found {
+            Some(Suggested::Name(found))
+                if self.typed == self.opened_with && self.preview.is_none() =>
+            {
+                self.typed = found.stem;
+                self.suggested_from = Some(found.catalogue);
+            }
+            Some(Suggested::Because(why)) => self.not_suggested_because = Some(why),
+            _ => {}
         }
     }
 
@@ -519,6 +544,9 @@ impl App {
                 self.game_rename.preview = None;
                 self.game_rename.suggested_from = None;
             }
+            if let Some(why) = &self.game_rename.not_suggested_because {
+                ui.label(RichText::new(format!("No catalogue name was filled in: {why}.")).color(theme::muted(ui)));
+            }
             if let Some(catalogue) = &self.game_rename.suggested_from {
                 ui.label(
                     RichText::new(format!(
@@ -542,9 +570,21 @@ impl App {
                     self.game_rename.preview_now(&game.archive.absolute_path);
                 }
                 let ready = matches!(self.game_rename.preview, Some(Ok(_)));
+                // The library is being read: the list after a rename would
+                // not be read again, so the old name could stay on screen.
+                let loading = self.load_job.is_some();
+                // The one check every other starter makes: a bulk rename, an
+                // Undo or an organisation that is writing to the library now.
+                let organising = self.catalogue_being_changed();
                 if ui
-                    .add_enabled(ready, egui::Button::new("Rename"))
-                    .on_disabled_hover_text("Preview first.")
+                    .add_enabled(ready && !loading && !organising, egui::Button::new("Rename"))
+                    .on_disabled_hover_text(if loading {
+                        super::library::APPLY_AFTER_LOADING
+                    } else if organising {
+                        self.change_running_notice()
+                    } else {
+                        "Preview first."
+                    })
                     .clicked()
                 {
                     renamed = self.game_rename.confirm();
@@ -553,6 +593,11 @@ impl App {
                     self.game_rename.close();
                 }
             });
+            if self.load_job.is_some() {
+                ui.label(super::library::APPLY_AFTER_LOADING);
+            } else if self.catalogue_being_changed() {
+                ui.label(self.change_running_notice());
+            }
             match &self.game_rename.preview {
                 Some(Ok(preview)) => {
                     // A short summary; everything else follows in Details.
@@ -655,6 +700,11 @@ pub(super) fn artwork_note(
 ) -> Option<String> {
     use archivefs_core::es_de_gamelist_relink as es_de;
     use archivefs_core::es_de_media_follow as media;
+    // Read on the window thread: ES-DE's folders are asked through the
+    // storage gate first, and a silent one gives no note rather than a freeze.
+    if archivefs_core::dat::rom_organisation::playlist_follow::home_lists_not_answering(home) {
+        return None;
+    }
     let moves =
         std::collections::BTreeMap::from([(source.to_path_buf(), destination.to_path_buf())]);
     let plan = media::plan(
@@ -710,4 +760,20 @@ pub(super) fn artwork_preview_line(
         ));
     }
     Some(line)
+}
+
+/// Said on the card while another change to the library's files is running.
+pub(super) const CHANGE_RUNNING_NOTICE: &str = "A rename or an Undo is changing your library. Wait for it to finish, then try again. Nothing was started.";
+
+impl App {
+    /// The words for the card's disabled Rename: Organise Library has its own
+    /// sentence; any other writer (a bulk rename, an Undo in History) the
+    /// general one.
+    pub(super) fn change_running_notice(&self) -> &'static str {
+        if self.folder_check.organise.changing() {
+            super::rename_scope::ORGANISE_RUNNING_NOTICE
+        } else {
+            CHANGE_RUNNING_NOTICE
+        }
+    }
 }

@@ -444,6 +444,52 @@ pub fn display_name_for(id: &str) -> &str {
     platform_by_id(id).map_or(id, |platform| platform.display_name)
 }
 
+/// Systems whose games never come on several discs, disks or tapes, so there
+/// is no disc order to save for them. An unknown system is not one of them.
+pub fn comes_without_discs(id: &str) -> bool {
+    [
+        "AmstradGX4000",
+        "Atari2600",
+        "Atari5200",
+        "Atari7800",
+        "Atari Jaguar",
+        "Atari Lynx",
+        "WonderSwan",
+        "WonderSwan Color",
+        "CasioLoopy",
+        "ColecoVision",
+        "Vectrex",
+        "J2ME",
+        "Intellivision",
+        "NeoGeo",
+        "NeoGeo64",
+        "Neo Geo Pocket",
+        "Neo Geo Pocket Color",
+        "Nintendo 3DS",
+        "N64",
+        "Nintendo DS",
+        "NES",
+        "Game Boy",
+        "Game Boy Advance",
+        "Game Boy Color",
+        "Pokemon Mini",
+        "Switch",
+        "Virtual Boy",
+        "NGage",
+        "Palm OS",
+        "Videopac",
+        "Sega 32X",
+        "GameGear",
+        "MasterSystem",
+        "MegaDrive",
+        "Sega Pico",
+        "PlayStation Vita",
+        "SNES",
+        "Watara Supervision",
+    ]
+    .contains(&id)
+}
+
 /// `name` with the indefinite article it is spoken with: "an Amstrad CPC",
 /// "an MSX", "a Sega Saturn". For sentences such as "this is {…} game"; a
 /// fixed "a" read "a Amstrad CPC game" (#753 acceptance at 3e641d7c).
@@ -643,15 +689,7 @@ pub const PLATFORMS: &[Platform] = &[
     Platform {
         id: "Apple II",
         display_name: "Apple II",
-        folder_aliases: &[
-            "appleii",
-            "apple2",
-            "apple2e",
-            "appleiie",
-            "apple2c",
-            "apple2gs",
-            "appleiigs",
-        ],
+        folder_aliases: &["appleii", "apple2", "apple2e", "appleiie", "apple2c"],
         filename_aliases: &[],
         strong_extensions: &["do", "po", "woz", "2mg", "nib"],
         weak_extensions: &["dsk", "img", "zip"],
@@ -660,6 +698,19 @@ pub const PLATFORMS: &[Platform] = &[
         conflicts_with: &["Macintosh"],
         preferred_emulator: None,
         explanation: "`.woz`/`.2mg`/`.nib` are Apple II disk formats. `.dsk` is shared with several other systems and is only weak evidence.",
+    },
+    Platform {
+        id: "Apple IIGS",
+        display_name: "Apple IIGS",
+        folder_aliases: &["appleiigs", "apple2gs", "iigs", "appleiigsgames"],
+        filename_aliases: &[],
+        strong_extensions: &[],
+        weak_extensions: &[],
+        magic: &[],
+        layout: &[],
+        conflicts_with: &[],
+        preferred_emulator: None,
+        explanation: "IIGS software shares disk formats with the Apple II, so a file ending alone never names the IIGS; only its folder does. It needs its own emulator, not the Apple II one.",
     },
     Platform {
         id: "Macintosh",
@@ -976,7 +1027,17 @@ pub const PLATFORMS: &[Platform] = &[
     Platform {
         id: "Commodore CDTV",
         display_name: "Commodore CDTV",
-        folder_aliases: &["cdtv", "commodorecdtv", "amigacdtv", "commodoreamigacdtv"],
+        folder_aliases: &[
+            "cdtv",
+            "commodorecdtv",
+            "amigacdtv",
+            "commodoreamigacdtv",
+            // A real collection folder name. Downloaded copies exist both
+            // whole (`commodore-cdtv-champion-collection`) and cut short by a
+            // file-name length limit (`commodore-cdtv-champion-collectio`).
+            "commodorecdtvchampioncollection",
+            "commodorecdtvchampioncollectio",
+        ],
         filename_aliases: &[],
         strong_extensions: &[],
         weak_extensions: &["iso", "cue", "bin", "chd"],
@@ -1011,6 +1072,19 @@ pub const PLATFORMS: &[Platform] = &[
         conflicts_with: &["Commodore 64", "Commodore 16", "Commodore Plus-4"],
         preferred_emulator: None,
         explanation: "The VIC-20 shares `.prg`/`.crt`/`.tap` with the rest of the Commodore range and has no extension of its own, so it is recognised from folder evidence.",
+    },
+    Platform {
+        id: "Daphne",
+        display_name: "Daphne (laserdisc arcade)",
+        folder_aliases: &["daphne", "laserdiscarcade"],
+        filename_aliases: &[],
+        strong_extensions: &[],
+        weak_extensions: &[],
+        magic: &[],
+        layout: &[],
+        conflicts_with: &[],
+        preferred_emulator: None,
+        explanation: "Daphne laserdisc games are folders of video and ROM files; only the folder names the system.",
     },
     Platform {
         id: "Dragon / Tandy CoCo",
@@ -1083,6 +1157,24 @@ pub const PLATFORMS: &[Platform] = &[
         conflicts_with: &[],
         preferred_emulator: None,
         explanation: "`.vec` is Vectrex specific; a bare `.bin` is shared with many systems.",
+    },
+    Platform {
+        id: "VC 4000",
+        display_name: "Interton VC 4000",
+        folder_aliases: &[
+            "vc4000",
+            "intertonvc4000",
+            "interton",
+            "intertonvc4000games",
+        ],
+        filename_aliases: &[],
+        strong_extensions: &[],
+        weak_extensions: &[],
+        magic: &[],
+        layout: &[],
+        conflicts_with: &[],
+        preferred_emulator: None,
+        explanation: "VC 4000 cartridges are raw dumps with no header; only folder evidence names the system.",
     },
     Platform {
         id: "J2ME",
@@ -1711,6 +1803,19 @@ pub const PLATFORMS: &[Platform] = &[
         conflicts_with: &["MegaDrive", "Sega CD"],
         preferred_emulator: None,
         explanation: "A 32X cartridge carries the same `SEGA` header as a Mega Drive one, so the header cannot separate them; folder evidence does.",
+    },
+    Platform {
+        id: "Sega Beena",
+        display_name: "Sega Beena",
+        folder_aliases: &["beena", "segabeena"],
+        filename_aliases: &[],
+        strong_extensions: &[],
+        weak_extensions: &[],
+        magic: &[],
+        layout: &[],
+        conflicts_with: &[],
+        preferred_emulator: None,
+        explanation: "Sega Beena software has no usable header or emulator signature; only folder evidence names the system.",
     },
     Platform {
         id: "Dreamcast",

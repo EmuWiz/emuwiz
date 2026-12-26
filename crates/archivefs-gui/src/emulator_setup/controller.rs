@@ -1,3 +1,4 @@
+use super::media_checks::Checked;
 use crate::*;
 
 use super::profile_resolution::ppsspp::{
@@ -19,8 +20,8 @@ impl ArchiveFsApp {
     pub(crate) fn catalogued_loose_content_ref(
         &self,
         path: &Path,
-    ) -> super::media_checks::Checked<Option<archivefs_core::launch::LaunchContentRef>> {
-        use super::media_checks::{self, Checked};
+    ) -> Checked<Option<archivefs_core::launch::LaunchContentRef>> {
+        use super::media_checks;
         match self.catalogued_loose_content.as_ref() {
             // Not "no content" while the file's kind is still being read.
             // A file that cannot be read has no runnable content, as before.
@@ -490,10 +491,20 @@ impl ArchiveFsApp {
             self.invalidate_duckstation_resolution();
             self.invalidate_ppsspp_resolution();
         }
-        // Below the main controls on purpose: neither resolver panel may push
-        // the page's primary actions further down.
-        self.show_duckstation_profile_resolution(ui, context);
-        self.show_ppsspp_profile_resolution(ui, context);
+        // Below the main controls on purpose, and shut: these two read-outs are
+        // technical detail; the card above is what Play really does.
+        egui::CollapsingHeader::new("Advanced details")
+            .id_salt("emulator-setup-advanced-details")
+            // Tests read the panels inside, so they start open there.
+            .default_open(cfg!(test))
+            .show(ui, |ui| {
+                ui.label(
+                    "How EmuWiz looked at DuckStation and PPSSPP. For your information only: \
+                     the cards above show what happens when you press Play.",
+                );
+                self.show_duckstation_profile_resolution(ui, context);
+                self.show_ppsspp_profile_resolution(ui, context);
+            });
         ui.add_space(theme::SECTION_GAP);
         // The managed-emulator download catalogue is always shown: a beginner
         // must be able to see whether an emulator is installed, available to
@@ -1010,6 +1021,7 @@ impl ArchiveFsApp {
     /// is only trusted when its exact path matches the focused archive. This
     /// keeps launch planning on the core identity bridge while making it
     /// available without opening Cheats & Mods first.
+    #[cfg(test)]
     pub(crate) fn build_launch_readiness_input(
         &self,
         live: Option<&LoadedData>,
@@ -1020,7 +1032,8 @@ impl ArchiveFsApp {
     /// The same input, for the drawn readiness card and nothing else: its
     /// PCSX2 and Flycast BIOS answers may be ones already held while they are
     /// verified again off the interface thread (see `firmware_answers`).
-    /// Never use this for anything that can lead to a launch.
+    /// Play itself is not decided here: Classic's Play uses this input too
+    /// (app_pages.rs), and the launch verifies the firmware again.
     pub(crate) fn build_shown_launch_readiness_input(
         &self,
         live: Option<&LoadedData>,
@@ -1062,6 +1075,32 @@ impl ArchiveFsApp {
         (input, answer)
     }
 
+    /// The system a current verified match gives `path`. `Checking` while
+    /// that is still being found out: never the same as "not verified".
+    pub(crate) fn verified_system_now(&self, path: &Path) -> Checked<Option<&'static str>> {
+        let Some((path, system)) = self
+            .catalogued_verified_system
+            .as_ref()
+            .filter(|(hinted, _)| hinted == path)
+        else {
+            return Checked::Known(None);
+        };
+        if self.catalogued_proof_pending {
+            return crate::storage_gate::not_yet(crate::storage_gate::MATCH, path);
+        }
+        crate::storage_gate::settled(crate::storage_gate::MATCH, path);
+        // Compares the file's stamp: looked at here only on this computer's
+        // own disks, otherwise off this thread.
+        let system = system.clone();
+        crate::storage_gate::looked_checked(
+            "verified-system",
+            path,
+            crate::storage_gate::also(&system),
+            move |path| system.current_for(path),
+        )
+        .map(|found| Checked::Known(found.and_then(|found| *found)))
+    }
+
     fn build_launch_readiness_input_for(
         &self,
         live: Option<&LoadedData>,
@@ -1095,36 +1134,24 @@ impl ArchiveFsApp {
                 .filter(|(hinted, _)| hinted == path)
                 .map(|(_, source)| source.clone())
         };
-        let verified_system = |path: &Path| {
-            self.catalogued_verified_system
-                .as_ref()
-                .filter(|(hinted, _)| hinted == path)
-                .and_then(|(path, system)| {
-                    // Compares the file's stamp: looked at here only on
-                    // this computer's own disks, otherwise off this thread.
-                    let system = system.clone();
-                    *crate::storage_gate::looked(
-                        "verified-system",
-                        path,
-                        crate::storage_gate::also(&system),
-                        move |path| system.current_for(path),
-                    )?
-                })
-        };
+        let verified_system = |path: &Path| self.verified_system_now(path);
         let verified_then_changed = |path: &Path| {
-            self.catalogued_verified_system
+            let Some((path, system)) = self
+                .catalogued_verified_system
                 .as_ref()
                 .filter(|(hinted, _)| hinted == path)
-                .and_then(|(path, system)| {
-                    // Compares the file's stamp, as above.
-                    let system = system.clone();
-                    *crate::storage_gate::looked(
-                        "verified-then-changed",
-                        path,
-                        crate::storage_gate::also(&system),
-                        move |path| system.changed_since_verified(path),
-                    )?
-                })
+            else {
+                return Checked::Known(None);
+            };
+            // Compares the file's stamp, as in `verified_system_now`.
+            let system = system.clone();
+            crate::storage_gate::looked_checked(
+                "verified-then-changed",
+                path,
+                crate::storage_gate::also(&system),
+                move |path| system.changed_since_verified(path),
+            )
+            .map(|found| Checked::Known(found.and_then(|found| *found)))
         };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
@@ -1682,12 +1709,12 @@ impl ArchiveFsApp {
         let mut recheck = false;
         widgets::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("DuckStation: shared resolver selection");
+                ui.strong("DuckStation: copies EmuWiz looked at");
                 recheck = ui.button("Re-check").clicked();
             });
             ui.label(
                 egui::RichText::new(
-                    "This is EmuWiz's shared resolver selection. Launch uses this result for DuckStation; Cheats & Mods is not connected to it yet. Changing saved preferences is not supported here yet.",
+                    "What EmuWiz found for DuckStation. Use the card above to change which copy starts.",
                 )
                 .small()
                 .color(theme::muted(ui)),
@@ -1786,12 +1813,12 @@ impl ArchiveFsApp {
         let mut recheck = false;
         widgets::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("PPSSPP: shared resolver recommendation (preview)");
+                ui.strong("PPSSPP: copies EmuWiz looked at");
                 recheck = ui.button("Re-check PPSSPP").clicked();
             });
             ui.label(
                 egui::RichText::new(
-                    "This is what EmuWiz's shared resolver recommends. Launch and Cheats & Mods are not connected to it yet, so it does not guarantee which installation they use. Changing saved preferences is not supported here yet.",
+                    "What EmuWiz found for PPSSPP. Use the card above to change which copy starts.",
                 )
                 .small()
                 .color(theme::muted(ui)),

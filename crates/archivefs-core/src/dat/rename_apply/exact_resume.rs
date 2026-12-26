@@ -63,6 +63,9 @@ pub enum ExactResumeRefusal {
     CannotProveRemaining(PathBuf),
     /// Filesystem evidence is unavailable; no permanent verdict or replay.
     EvidenceUnavailable(PathBuf),
+    /// An unfinished Undo needs a name, or History did not answer; Resume
+    /// can be pressed again.
+    NameReserved(String),
     AlreadySettled(TransactionState),
     InconsistentCompletion,
     NotResumable,
@@ -117,6 +120,7 @@ impl std::fmt::Display for ExactResumeRefusal {
                 "the filesystem evidence for {} is unavailable; nothing was resumed or recorded",
                 path.display()
             ),
+            Self::NameReserved(why) => write!(f, "{why}"),
             Self::AlreadySettled(state) => {
                 write!(f, "the transaction is already settled as {state:?}")
             }
@@ -373,7 +377,8 @@ pub fn resume_exact_transaction(
     let _live = super::journal::mark_transaction_live(
         &execution.journal_dir,
         &execution.transaction.transaction_id,
-    );
+    )
+    .map_err(ExactResumeError::Journal)?;
     super::journal::verify_applied_containment(execution.transaction)
         .map_err(|e| ExactResumeError::Journal(e.to_string()))?;
     let envelope = match read_envelope(execution.transaction) {
@@ -459,6 +464,19 @@ pub fn resume_exact_transaction(
         });
     }
 
+    // The same names as every rename: asked for all before the first write,
+    // and again before each one (an Undo may start meanwhile).
+    let reserved = |why| ExactResumeError::Refused(ExactResumeRefusal::NameReserved(why));
+    let mut watch = crate::dat::rom_organisation::game_rename::ReservedWatch::open(
+        &execution.journal_dir,
+        &execution.transaction.transaction_id,
+        false,
+    )
+    .map_err(reserved)?;
+    for &index in &pending {
+        name_is_free(&mut watch, &execution.transaction.entries[index]).map_err(reserved)?;
+    }
+
     execution.transaction.state = TransactionState::Applying;
     set_state(execution.transaction, ExactResumeState::Pending);
     persist(execution)?;
@@ -478,6 +496,12 @@ pub fn resume_exact_transaction(
                 result: ExactResumeResult::Interrupted,
                 transaction: execution.transaction.clone(),
             });
+        }
+        if let Err(why) = name_is_free(&mut watch, &execution.transaction.entries[index]) {
+            execution.transaction.state = TransactionState::ApplyFailed;
+            set_state(execution.transaction, ExactResumeState::Interrupted);
+            persist(execution)?;
+            return Err(reserved(why));
         }
         let options = PreflightOptions {
             plan_generation: envelope.approved_generation,
@@ -535,6 +559,16 @@ pub fn resume_exact_transaction(
         result: ExactResumeResult::Completed,
         transaction: execution.transaction.clone(),
     })
+}
+
+fn name_is_free(
+    watch: &mut crate::dat::rom_organisation::game_rename::ReservedWatch,
+    entry: &super::model::TransactionEntry,
+) -> Result<(), String> {
+    watch
+        .current()?
+        .conflict(&entry.source_path, &entry.destination_path)
+        .map_or(Ok(()), Err)
 }
 
 fn persist(execution: &ExactResumeExecution<'_>) -> Result<(), ExactResumeError> {
@@ -856,6 +890,39 @@ mod tests {
             journal_dir: fixture.journal.clone(),
             cancel: &cancel,
         })
+    }
+
+    /// Resume writes names too: refused while an unfinished Undo needs one,
+    /// nothing changed, and possible again once that Undo has finished.
+    #[test]
+    fn resume_waits_while_an_unfinished_undo_needs_a_name() {
+        use crate::dat::rom_organisation::rename_guard_tests::{
+            cut_off_undo, finish_undo, unfinished_undo,
+        };
+        let mut fixture = fixture(true);
+        let wanted = fixture.transaction.entries[1].destination_path.clone();
+        let mut undo = unfinished_undo(&fixture.journal, &wanted, &wanted.with_extension("now"));
+        cut_off_undo(&fixture.journal, &mut undo);
+        let error = resume(&mut fixture).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ExactResumeError::Refused(ExactResumeRefusal::NameReserved(_))
+            ),
+            "{error}"
+        );
+        assert!(
+            fixture
+                .transaction
+                .entries
+                .iter()
+                .all(|entry| entry.source_path.exists() && !entry.destination_path.exists())
+        );
+        finish_undo(&fixture.journal, &mut undo);
+        assert_eq!(
+            resume(&mut fixture).unwrap().result,
+            ExactResumeResult::Completed
+        );
     }
 
     #[test]

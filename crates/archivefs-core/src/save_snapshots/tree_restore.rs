@@ -103,6 +103,9 @@ pub struct DisplacedFile {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeRestoreRefusal {
+    /// The version of this emulator installed beside (own settings and
+    /// saves) is the one Play uses: this would change the ordinary folder.
+    SeparateVersionChosen,
     SnapshotIncomplete,
     SnapshotUnreadable,
     SaveStateNotSupported,
@@ -246,6 +249,9 @@ pub enum TreeRestoreError {
 impl std::fmt::Display for TreeRestoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Refused(reasons) if reasons == &[TreeRestoreRefusal::SeparateVersionChosen] => {
+                f.write_str(crate::managed_emulator_install::beside::SEPARATE_CHOSEN_SENTENCE)
+            }
             Self::Refused(reasons) => write!(f, "tree restore refused: {reasons:?}"),
             Self::Snapshot(error) => write!(f, "tree restore snapshot failed: {error}"),
             Self::Io { path, detail } => {

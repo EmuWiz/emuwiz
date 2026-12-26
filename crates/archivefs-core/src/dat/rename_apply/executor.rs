@@ -48,6 +48,8 @@ pub enum HardConflictMode {
 pub enum ApplyError {
     /// No proposals were both approved and actionable.
     NothingApproved,
+    /// Everything approved was a 7z or RAR archive, which keeps its file name.
+    NameKept(Vec<PathBuf>),
     /// The plan is stale (its generation no longer matches the current one).
     StalePlan { plan: u64, current: u64 },
     /// The plan was generated with different (or unknown) classification
@@ -90,6 +92,23 @@ impl std::fmt::Display for ApplyError {
         match self {
             Self::NothingApproved => {
                 write!(f, "no approved, actionable proposals were selected")
+            }
+            Self::NameKept(paths) => {
+                let mut reasons: Vec<&str> = paths
+                    .iter()
+                    .filter_map(|path| crate::dat::rename_policy::keeps_its_name(path))
+                    .collect();
+                reasons.sort_unstable();
+                reasons.dedup();
+                let why = match reasons.as_slice() {
+                    [one] => (*one).to_string(),
+                    _ => crate::dat::rename_policy::KEEPS_ITS_NAME_WHY.to_string(),
+                };
+                write!(
+                    f,
+                    "{} file(s) keep their file name, so nothing was renamed: {why}",
+                    paths.len()
+                )
             }
             Self::StalePlan { plan, current } => write!(
                 f,
@@ -165,6 +184,17 @@ pub fn build_transaction(
     approved_paths: &BTreeSet<String>,
     current_generation: u64,
 ) -> Result<RenameTransaction, ApplyError> {
+    build_transaction_reporting_kept(plan, approved_paths, current_generation)
+        .map(|(transaction, _)| transaction)
+}
+
+/// [`build_transaction`], also returning the approved 7z and RAR archives
+/// whose names are kept (they are not in the transaction).
+pub fn build_transaction_reporting_kept(
+    plan: &RenamePlan,
+    approved_paths: &BTreeSet<String>,
+    current_generation: u64,
+) -> Result<(RenameTransaction, Vec<PathBuf>), ApplyError> {
     validate_classifier_version(Some(&plan.classifier_version))?;
     if plan.generation != current_generation {
         return Err(ApplyError::StalePlan {
@@ -175,6 +205,7 @@ pub fn build_transaction(
     let BuiltEntries {
         entries,
         changed_since_audit,
+        name_kept,
     } = build_transaction_entries(plan, approved_paths);
     if !changed_since_audit.is_empty() {
         // Refuse the whole batch: the reviewed plan no longer describes the
@@ -183,6 +214,9 @@ pub fn build_transaction(
         return Err(ApplyError::SourceChangedSinceAudit(changed_since_audit));
     }
     if entries.is_empty() {
+        if !name_kept.is_empty() {
+            return Err(ApplyError::NameKept(name_kept));
+        }
         return Err(ApplyError::NothingApproved);
     }
     let transaction_id = new_transaction_id(crate::dat::sources::now_unix());
@@ -204,7 +238,7 @@ pub fn build_transaction(
         super::exact_resume::build_envelope(plan, approved_paths, &transaction, created_at_unix);
     super::exact_resume::store_envelope(&mut transaction, envelope);
     super::exact_resume::set_state(&mut transaction, super::model::ExactResumeState::Pending);
-    Ok(transaction)
+    Ok((transaction, name_kept))
 }
 
 /// Why an approved source no longer matches its audit evidence.
@@ -306,6 +340,11 @@ pub struct BuiltEntries {
     /// audit evidence of the *unchanged* files is untouched by the refusal:
     /// a fresh audit reuses their cached hashes and hashes only these.
     pub changed_since_audit: Vec<ChangedSource>,
+    /// Approved proposals for a 7z or RAR archive (by name or by content):
+    /// never renamed, whatever an old preview or a saved approval says. The
+    /// other files of the batch go through; these are reported as "name kept"
+    /// (owner decision 26 Nov 2026, [`crate::dat::rename_policy`]).
+    pub name_kept: Vec<PathBuf>,
 }
 
 /// Builds the transaction entries for the approved, actionable proposals of a
@@ -335,6 +374,13 @@ pub fn build_transaction_entries(
         let Some(parent) = proposal.source_path.parent() else {
             continue;
         };
+        // Forward renames only: undo and recovery never come through here.
+        if crate::dat::rename_policy::name_policy(&proposal.source_path)
+            == crate::dat::rename_policy::NamePolicy::KeepsItsName
+        {
+            built.name_kept.push(proposal.source_path.clone());
+            continue;
+        }
         if let Some(audited) = proposal.audited_fingerprint.as_ref() {
             let current =
                 crate::identity_source::hashing::FileFingerprint::observe(&proposal.source_path);
@@ -490,7 +536,8 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     let _live = super::journal::mark_transaction_live(
         &execution.journal_dir,
         &execution.transaction.transaction_id,
-    );
+    )
+    .map_err(ApplyError::Journal)?;
     validate_classifier_version(execution.transaction.classifier_version.as_deref())?;
     if cancelled(execution.cancel) {
         return Err(ApplyError::Cancelled);
@@ -627,6 +674,9 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     // After Cancel, only disc sets already started are finished (a set is
     // never left split by a cancel); nothing new is started.
     let mut finishing: Option<std::collections::BTreeSet<String>> = None;
+    // And the saves of a game that already moved (a save entry names its
+    // game): a game is never left without its saves by a cancel.
+    let mut owed_saves: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     // Entries before this index were journalled `Applying` together with an
     // earlier one (one write for the window) and are already checked.
     let mut window_end = 0usize;
@@ -643,13 +693,15 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 .filter(|entry| entry.state == EntryState::Applied)
                 .filter_map(crate::database::organisation_paths::disc_set_of)
                 .collect();
-            if !started.is_empty() {
+            owed_saves = saves_of_moved_games(transaction, index);
+            if !started.is_empty() || !owed_saves.is_empty() {
                 finishing = Some(started);
             }
         }
         if let Some(started) = &finishing {
             if !crate::database::organisation_paths::disc_set_of(&transaction.entries[index])
                 .is_some_and(|lead| started.contains(&lead))
+                && !owed_saves.contains(&index)
             {
                 continue;
             }
@@ -671,6 +723,17 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             });
         }
         if transaction.entries[index].state == EntryState::Skipped {
+            continue;
+        }
+        // Held back since the preview (O8): skipped with the reason, never
+        // once it is in flight.
+        if index >= window_end
+            && finishing.is_none()
+            && transaction.entries[index].state == EntryState::Planned
+            && let Some(reason) = held_back(&transaction.entries[index])
+        {
+            transaction.entries[index].state = EntryState::Skipped;
+            transaction.entries[index].failure_reason = Some(reason);
             continue;
         }
 
@@ -706,6 +769,14 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             if let Some((member, failures)) = refused {
                 let reasons: Vec<String> = failures.iter().map(|f| f.reason()).collect();
                 let entry = &mut transaction.entries[member];
+                if entry.state == EntryState::Planned || member < window_end {
+                    // Refused before any file of the set moved, and the file
+                    // had not been started in an earlier run: nothing moved.
+                    entry.unknown.insert(
+                        super::model::NOTHING_MOVED_KEY.to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 entry.preflight_passed = false;
                 entry.preflight_failures = reasons.clone();
                 entry.state = EntryState::ApplyFailed;
@@ -729,7 +800,18 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         // Preflight (before entering the mutation window).
         // Every entry is checked again just before it moves, window or not: a
         // rename earlier in the batch may have changed what this one meets.
+        let never_started_here =
+            index < window_end || transaction.entries[index].state == EntryState::Planned;
         if let Err(failures) = run_preflight(&transaction.entries[index], &preflight_options) {
+            if never_started_here {
+                // Refused before its own move began in this run: nothing of
+                // this entry moved. A resumed entry (already `Applying` from
+                // an earlier run) gets no such mark.
+                transaction.entries[index].unknown.insert(
+                    super::model::NOTHING_MOVED_KEY.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
             transaction.entries[index].preflight_passed = false;
             transaction.entries[index].preflight_failures =
                 failures.iter().map(|f| f.reason()).collect();
@@ -762,7 +844,10 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             Ok(catalogue) => catalogue,
             Err(error) => {
                 // The entry before this one may be waiting for this
-                // entry's checkpoint: record it before leaving.
+                // entry's checkpoint: record it before leaving. Nothing
+                // moved and the run stops here, so the record says the apply
+                // failed (not that it is still running).
+                transaction.state = TransactionState::ApplyFailed;
                 write_journal(&execution.journal_dir, transaction)
                     .map_err(|error| ApplyError::Journal(error.to_string()))?;
                 return Err(ApplyError::Journal(error.to_string()));
@@ -800,7 +885,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         // Durable `Applying` checkpoint BEFORE the rename syscall. If this
         // write fails, no mutation may happen.
         let in_window = index < window_end;
-        transaction.entries[index].state = EntryState::Applying;
+        start_entry(&mut transaction.entries[index]);
         #[cfg(target_os = "linux")]
         if let Some(result) = super::compact_recovery::fd_prepare_apply_entry(
             &execution.journal_dir,
@@ -889,6 +974,19 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
                 test_hook::applied(execution.cancel);
             }
             Err((state, reason)) => {
+                if state == EntryState::ApplyFailed
+                    && reason == DESTINATION_APPEARED
+                    && matches!(
+                        transaction.entries[index].operation,
+                        TransactionOperation::RenameMove
+                    )
+                {
+                    // The kernel refused the rename itself: nothing moved.
+                    transaction.entries[index].unknown.insert(
+                        super::model::NOTHING_MOVED_KEY.to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 let uncertain_link = matches!(
                     &transaction.entries[index].operation,
                     TransactionOperation::CreateSymlink { expected_target, .. }
@@ -985,6 +1083,36 @@ impl Drop for WindowGuard {
     }
 }
 
+pub type HoldBackGate = Box<dyn FnMut(&TransactionEntry) -> Option<String>>;
+
+thread_local! {
+    static HOLD_BACK: std::cell::RefCell<Option<HoldBackGate>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While entered, asked before each entry starts (and before one joins a
+/// window; for a disc set the answer has to be the same for all its files): `Some(reason)` skips it, with
+/// the reason, and the run carries on. Bulk Rename uses it for games that
+/// RetroArch loads during a long run (O8).
+pub struct HoldBack(());
+
+impl HoldBack {
+    pub fn enter(gate: HoldBackGate) -> Self {
+        HOLD_BACK.with(|slot| *slot.borrow_mut() = Some(gate));
+        HoldBack(())
+    }
+}
+
+impl Drop for HoldBack {
+    fn drop(&mut self) {
+        HOLD_BACK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn held_back(entry: &TransactionEntry) -> Option<String> {
+    HOLD_BACK.with(|slot| slot.borrow_mut().as_mut().and_then(|gate| gate(entry)))
+}
+
 pub(crate) fn windows_enabled() -> bool {
     WINDOWS.with(|depth| depth.get() > 0)
 }
@@ -1040,7 +1168,7 @@ fn open_window(
     let mark = |transaction: &mut RenameTransaction, from: usize, count: usize| {
         for entry in &mut transaction.entries[from..from + count] {
             entry.preflight_passed = true;
-            entry.state = EntryState::Applying;
+            start_entry(entry);
         }
     };
     let mut end = index + 1;
@@ -1060,6 +1188,10 @@ fn open_window(
     while end < transaction.entries.len() && end - index < WINDOW_ENTRIES {
         let entry = &transaction.entries[end];
         if entry.state != EntryState::Planned || !is_windowable(entry) {
+            break;
+        }
+        // One to hold back is reached alone, outside the window.
+        if held_back(entry).is_some() {
             break;
         }
         let count = match crate::database::organisation_paths::disc_set_of(entry) {
@@ -1221,7 +1353,9 @@ pub(crate) fn apply_mutation_in(
         Ok(_) => {
             return Err((
                 EntryState::ApplyFailed,
-                "the source changed after review; it was not moved".to_string(),
+                "the source changed after review, or its drive has another number now; it was not \
+                 moved. Make a new preview to rename it"
+                    .to_string(),
             ));
         }
         Err(error) => {
@@ -1257,13 +1391,27 @@ pub(crate) fn apply_mutation_in(
                 Err(reason) => restore_failed_rename(entry, &dirs, reason),
             }
         }
-        Err(NoClobberError::DestinationExists) => Err((
-            EntryState::ApplyFailed,
-            "the destination appeared during apply and was never overwritten".to_string(),
-        )),
+        Err(NoClobberError::DestinationExists) => {
+            Err((EntryState::ApplyFailed, DESTINATION_APPEARED.to_string()))
+        }
         Err(error) => Err((EntryState::ApplyFailed, error.to_string())),
     }
 }
+
+/// Records that `entry` is about to start moving (the durable `Applying`
+/// checkpoint). Any earlier "nothing moved" mark is dropped here, so a mark
+/// can never outlive a later start of the same entry: from now on a failure
+/// may have happened after the file moved.
+pub(crate) fn start_entry(entry: &mut TransactionEntry) {
+    entry.unknown.remove(super::model::NOTHING_MOVED_KEY);
+    entry.state = EntryState::Applying;
+}
+
+/// The no-replace rename was refused because the destination name had been
+/// taken since the check: the syscall changed nothing. The apply loop reads
+/// this exact reason to mark the entry as nothing moved.
+const DESTINATION_APPEARED: &str =
+    "the destination appeared during apply and was never overwritten";
 
 /// A swap landing between the source re-proof and the rename can still move a
 /// replacement object. Never report that as success: if the object now at the
@@ -1315,6 +1463,38 @@ fn restore_failed_rename(
 #[cfg(test)]
 thread_local! {
     static TEST_BEFORE_RENAME: std::cell::Cell<Option<fn(&std::path::Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Indexes of the save entries (organisation_paths SAVE_KEY, naming their
+/// game) not yet moved whose game has moved: finished after a cancel. Not
+/// yet moved = from `from` (the entry the loop is at) on, `Planned`, or
+/// `Applying` because an open window marked it ahead (Bulk Rename).
+fn saves_of_moved_games(
+    transaction: &RenameTransaction,
+    from: usize,
+) -> std::collections::BTreeSet<usize> {
+    let moved: std::collections::BTreeSet<&std::path::Path> = transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::Applied)
+        .map(|entry| entry.source_path.as_path())
+        .collect();
+    transaction
+        .entries
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(_, entry)| matches!(entry.state, EntryState::Planned | EntryState::Applying))
+        .filter(|(_, entry)| {
+            entry
+                .unknown
+                .get(crate::database::organisation_paths::SAVE_KEY)
+                .and_then(|value| value.get("game"))
+                .and_then(|value| value.as_str())
+                .is_some_and(|game| moved.contains(std::path::Path::new(game)))
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 #[cfg(test)]

@@ -208,6 +208,32 @@ fn use_this_one_again_brings_back_the_exact_bytes_and_deletes_nothing() {
     assert_eq!(fs::read(&game.row).unwrap(), [0x62; 4096]);
 }
 
+/// A copy that reports success and is not the recorded disk: one byte is
+/// wrong, or the end is missing.
+#[test]
+fn a_copy_that_did_not_arrive_whole_is_never_used() {
+    let _serial = staging_serial();
+    let game = game(&[0x64; 4096]);
+    let kept = game.played(b"first playthrough");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    game.played(b"second playthrough");
+    let before = everything(&game.data);
+
+    for arrived in [&b"first plaything!!"[..], b"first play"] {
+        let refused = use_again_copying(&game.root, &aside.entry, &NoEmulator, &|_, to| {
+            fs::write(to, arrived)?;
+            Ok(arrived.len() as u64)
+        })
+        .unwrap_err();
+        assert!(refused.contains("Nothing was changed"), "{refused}");
+        // The current disk is where it was and nothing is left over.
+        assert_eq!(everything(&game.data), before);
+        assert_eq!(earlier(&game.root, &aside.record.key).len(), 1);
+    }
+    use_again(&game.root, &aside.entry, &NoEmulator).unwrap();
+    assert_eq!(fs::read(&game.keep().handed).unwrap(), b"first playthrough");
+}
+
 #[test]
 fn nothing_is_moved_while_the_saved_disk_is_open_for_writing() {
     let _serial = staging_serial();
@@ -226,6 +252,27 @@ fn nothing_is_moved_while_the_saved_disk_is_open_for_writing() {
     reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
 }
 
+/// The refusal `attempt` gives, with the one transient answer waited out: a
+/// program another test starts at that moment holds, between its fork and its
+/// exec, a copy of whatever write handle this process had open a moment ago
+/// (every handle is close-on-exec, so only that short window exists), and the
+/// kept-folder check then says "another program has its saved disk open".
+/// Anything else is returned at once; the answer wanted is still required
+/// (the callers assert on it), and a handle that never goes away fails after
+/// the bound instead of passing.
+fn refusal_once_nothing_transient_holds_the_disk<T: std::fmt::Debug>(
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let refused = attempt().expect_err("it must be refused");
+        if !refused.contains(IN_USE) || std::time::Instant::now() >= until {
+            return refused;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn reset_and_use_again_are_refused_while_the_emulator_runs_and_work_once_it_has_closed() {
     let _serial = staging_serial();
@@ -236,17 +283,25 @@ fn reset_and_use_again_are_refused_while_the_emulator_runs_and_work_once_it_has_
     let before = everything(&game.data);
 
     // Running, with no file of the kept folder open: the disk is not inserted.
-    let refused = reset(&game.root, &kept.folder, Reason::Reset, &EmulatorRuns).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        reset(&game.root, &kept.folder, Reason::Reset, &EmulatorRuns)
+    });
     assert!(refused.contains("emulator is running"), "{refused}");
     assert!(refused.contains("Nothing was changed"), "{refused}");
-    let refused = use_again(&game.root, &aside.entry, &EmulatorRuns).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        use_again(&game.root, &aside.entry, &EmulatorRuns)
+    });
     assert!(refused.contains("emulator is running"), "{refused}");
     assert_eq!(everything(&game.data), before);
 
     // An emulator the scan cannot identify is refused too, never "closed".
-    let refused = reset(&game.root, &kept.folder, Reason::Reset, &CannotTell).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        reset(&game.root, &kept.folder, Reason::Reset, &CannotTell)
+    });
     assert!(refused.contains("cannot tell"), "{refused}");
-    let refused = use_again(&game.root, &aside.entry, &CannotTell).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        use_again(&game.root, &aside.entry, &CannotTell)
+    });
     assert!(refused.contains("cannot tell"), "{refused}");
     assert_eq!(everything(&game.data), before);
 
@@ -323,6 +378,11 @@ fn an_earlier_disk_that_is_not_what_was_recorded_is_not_used() {
     let refused = use_again(&game.root, &aside.entry, &NoEmulator).unwrap_err();
 
     assert!(refused.contains("Nothing was changed"), "{refused}");
+    // The player is told where it is.
+    assert!(
+        refused.contains(&aside.copy.display().to_string()),
+        "{refused}"
+    );
     assert_eq!(fs::read(&current.disk).unwrap(), b"newer progress");
     assert_eq!(earlier(&game.root, &aside.record.key).len(), 1);
     // Something that is not an earlier saved disk at all is refused too.
@@ -750,4 +810,127 @@ fn set_moved(entry: &Path, unix_seconds: u64) {
     let mut record: EarlierRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     record.moved_unix_seconds = unix_seconds;
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+type Happens = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    static SECOND_LOOK: std::cell::RefCell<Option<Happens>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called by `move_aside` just before it lists the files again.
+pub(super) fn before_second_look(folder: &Path) {
+    if let Some(happens) = SECOND_LOOK.with(|slot| slot.borrow_mut().take()) {
+        happens(folder);
+    }
+}
+
+/// The lease is on the old file: another program could be writing the new one,
+/// and what was recorded about the old one would not describe it.
+#[test]
+fn a_file_replaced_by_one_of_the_same_size_stops_the_move() {
+    let _serial = staging_serial();
+    let game = game(&[0x73; 4096]);
+    let kept = game.played(b"first");
+    let disk = kept.disk.clone();
+    SECOND_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |folder: &Path| {
+            let new = folder.with_file_name("new.tmp");
+            fs::write(&new, b"other").unwrap();
+            fs::rename(&new, &disk).unwrap();
+        }));
+    });
+
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap_err();
+
+    assert!(refused.contains("changed while"), "{refused}");
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"other");
+    let key = kept.folder.file_name().unwrap().to_str().unwrap();
+    assert!(earlier(&game.root, key).is_empty());
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    // What is recorded now describes the file that was moved.
+    let new = sha256(b"other");
+    assert!(aside.record.files.iter().any(|file| file.sha256 == new));
+}
+
+#[test]
+fn a_file_added_while_waiting_stops_the_move_and_nothing_is_changed() {
+    let _serial = staging_serial();
+    let game = game(&[0x72; 4096]);
+    let kept = game.played(b"first");
+    SECOND_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|folder: &Path| {
+            fs::write(folder.join("added.sav"), b"late").unwrap();
+        }));
+    });
+
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap_err();
+
+    assert!(refused.contains("changed while"), "{refused}");
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"first");
+    assert_eq!(fs::read(kept.folder.join("added.sav")).unwrap(), b"late");
+    let key = kept.folder.file_name().unwrap().to_str().unwrap();
+    assert!(earlier(&game.root, key).is_empty());
+    // The next try moves both, and records both.
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    assert!(
+        aside
+            .record
+            .files
+            .iter()
+            .any(|file| file.path == Path::new("added.sav"))
+    );
+}
+
+/// A game that is just being started has neither a process nor an open file
+/// yet; its disk is not moved all the same.
+#[test]
+fn nothing_is_moved_while_a_game_of_ours_is_being_started() {
+    let _serial = staging_serial();
+    let game = game(&[0x75; 4096]);
+    let kept = game.played(b"first playthrough");
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    let current = game.played(b"second playthrough");
+    let before = everything(&game.data);
+
+    let starting = Turn::start(&game.root).unwrap();
+    let refused = reset(&game.root, &current.folder, Reason::Reset, &NoEmulator).unwrap_err();
+    assert!(refused.contains("being started"), "{refused}");
+    let refused = use_again(&game.root, &aside.entry, &NoEmulator).unwrap_err();
+    assert!(refused.contains("being started"), "{refused}");
+    assert_eq!(everything(&game.data), before);
+
+    drop(starting);
+    use_again(&game.root, &aside.entry, &NoEmulator).unwrap();
+}
+
+/// The moment itself: a start asked for just before the disk is moved, or
+/// while the earlier one is being copied back, is refused.
+#[test]
+fn no_game_starts_in_the_middle_of_a_move() {
+    let _serial = staging_serial();
+    let game = game(&[0x76; 4096]);
+    let kept = game.played(b"first playthrough");
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (root, seen) = (game.root.clone(), asked.clone());
+    SECOND_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_: &Path| {
+            assert!(Turn::start(&root).is_err());
+            seen.set(seen.get() + 1);
+        }));
+    });
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    assert_eq!(asked.get(), 1);
+    assert!(Turn::start(&game.root).is_ok());
+
+    game.played(b"second playthrough");
+    use_again_copying(&game.root, &aside.entry, &NoEmulator, &|from, to| {
+        assert!(Turn::start(&game.root).is_err());
+        asked.set(asked.get() + 1);
+        fs::copy(from, to)
+    })
+    .unwrap();
+    assert!(asked.get() > 1);
+    assert!(Turn::start(&game.root).is_ok());
 }

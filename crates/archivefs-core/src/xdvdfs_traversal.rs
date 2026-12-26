@@ -453,8 +453,9 @@ pub fn read_file_prefix_in_disc_image(
 /// Test-only helpers for building minimal, hand-assembled XDVDFS images -
 /// shared with [`crate::xbox_boot_evidence`]/[`crate::xbox360_boot_evidence`]'s
 /// own tests so neither has to re-derive this module's on-disk layout.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
     const SECTOR: usize = xdvdfs::layout::SECTOR_SIZE as usize;
 
     fn pad_to_sector(buf: &mut Vec<u8>) {
@@ -466,7 +467,7 @@ pub(crate) mod test_support {
 
     /// A minimal valid XDVDFS image containing exactly one root file named
     /// `filename` with `content` as its bytes.
-    pub(crate) fn synthetic_single_root_file_image(filename: &str, content: &[u8]) -> Vec<u8> {
+    pub fn synthetic_single_root_file_image(filename: &str, content: &[u8]) -> Vec<u8> {
         // Sector 32 is reserved for the volume descriptor (written last);
         // real content starts at sector 33.
         let mut image = vec![0u8; 33 * SECTOR];

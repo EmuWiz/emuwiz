@@ -1536,7 +1536,7 @@ mod first_matching {
     const GB_DAT: &str = "<datafile><header><name>Nintendo - Game Boy</name><description>Nintendo - Game Boy</description><version>1</version><author>No-Intro</author><homepage>No-Intro</homepage><url>https://www.no-intro.org</url></header><game name=\"X\"><rom name=\"x.gb\" size=\"1\" sha1=\"0000000000000000000000000000000000000001\"/></game></datafile>";
 
     /// Checked as the DAT page does: single-catalogue use needs it.
-    fn validated(entry: &mut DatSourceEntry) {
+    pub(super) fn validated(entry: &mut DatSourceEntry) {
         let (report, _) =
             crate::dat::sources::validation::validate_dat_source(entry, DatLimits::default());
         entry.health = report.to_health(&entry.path, entry.kind);
@@ -1743,6 +1743,336 @@ mod first_matching {
         f.add(6, "mystery.bin", Some(b"?"), None);
         f.add(7, "gone.tap", None, Some("ZX Spectrum"));
         f
+    }
+
+    /// Undo of a chosen system: the check with that list would be refused, so
+    /// its games are not planned again and again. Another list takes them.
+    #[test]
+    fn games_of_a_list_that_lost_its_system_wait_unless_another_list_can_check_them() {
+        let f = Fixture::new();
+        f.write_games_dat(2, "v1");
+        let ordinary = std::fs::read_to_string(&f.dat).unwrap();
+        let name = "Sinclair ZX Spectrum - Games - [TAP]";
+        std::fs::write(&f.dat, ordinary.replace(name, "Tapes of a friend")).unwrap();
+        for n in 0..2 {
+            let file = format!("g{n:04}.tap");
+            f.add(n + 1, &file, Some(&body(n as usize)), Some("ZX Spectrum"));
+        }
+        f.sized();
+        let list = |system: Option<&str>| {
+            let mut entry = DatSourceEntry::new(
+                "friend".into(),
+                "Tapes of a friend".into(),
+                f.dat.clone(),
+                DatSourceKind::File,
+            );
+            entry.set_platform_by_person(system.map(str::to_string));
+            validated(&mut entry);
+            let mut registry = DatSourceRegistry::default();
+            registry.add(entry).unwrap();
+            registry
+        };
+        let chosen = list(Some("ZX Spectrum"));
+        let report = read_all(&f, inputs_for(&chosen, &f));
+        assert_eq!(report.verified, 2);
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        conn.execute(
+            "UPDATE library_dat_identities SET revision_marked_stale = 1",
+            [],
+        )
+        .unwrap();
+
+        let recheck = |registry: &DatSourceRegistry| {
+            let inputs = inputs_for(registry, &f);
+            let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+            plan_reaudit(&f.db, &configured).unwrap()
+        };
+        assert_eq!(recheck(&chosen).games(), 2, "with its system");
+        let mut undone = list(None);
+        let plan = recheck(&undone);
+        assert_eq!(plan.games(), 0);
+        assert_eq!(plan.blocked.len(), 2);
+        let waits = ReauditBlock::CatalogueUnavailable;
+        assert!(plan.blocked.iter().all(|blocked| blocked.block == waits));
+        assert_eq!(plan_with(&f.db, inputs_for(&undone, &f)).plan.games(), 0);
+
+        let path = f.dir.path().join("ordinary.dat");
+        std::fs::write(&path, ordinary).unwrap();
+        let mut other =
+            DatSourceEntry::new("other".into(), "Other".into(), path, DatSourceKind::File);
+        validated(&mut other);
+        // Without a system it is no list for these games either.
+        let mut without = undone.clone();
+        without.add(other.clone()).unwrap();
+        assert_eq!(recheck(&without).games(), 0);
+        assert_eq!(plan_with(&f.db, inputs_for(&without, &f)).plan.games(), 0);
+
+        // EmuWiz sets it by itself from the list's own header, once the list
+        // is added and checked; the list nobody can tell stays without one.
+        undone.add(other).unwrap();
+        let config = f.dir.path().join("dat_sources.toml");
+        crate::dat::sources::save_dat_sources_config_to(&config, &undone.to_config()).unwrap();
+        let set =
+            crate::dat::sources::recognition::apply_automatic_matches(&config, &|| true).unwrap();
+        let undone = set.expect("the header names the system").registry;
+        let system = |id: &str| undone.get(id).unwrap().platform.clone();
+        assert_eq!(system("friend"), None);
+        assert_eq!(system("other").as_deref(), Some("ZX Spectrum"));
+        assert_eq!(recheck(&undone).games(), 0);
+        let planned = plan_with(&f.db, inputs_for(&undone, &f));
+        assert_eq!(planned.plan.games(), 2, "{planned:#?}");
+        let report = read_all(&f, inputs_for(&undone, &f));
+        assert_eq!(report.verified, 2, "{report:#?}");
+    }
+
+    // ---- X68000 answers from before raw disks were compared with DIM images.
+
+    /// `lists` catalogues of X68000 games; none lists what [`old_library`] has.
+    fn x68000_lists(f: &Fixture, lists: usize) -> DatSourceRegistry {
+        let mut registry = DatSourceRegistry::default();
+        for n in 0..lists {
+            let id = format!("x68k-{n}");
+            let path = f.dir.path().join(format!("{id}.dat"));
+            let dat = std::fs::read_to_string(&f.dat).unwrap();
+            std::fs::write(&path, dat.replace("synthetic-1", &format!("synthetic-{n}"))).unwrap();
+            let mut entry = DatSourceEntry::new(id.clone(), id, path, DatSourceKind::File);
+            entry.set_platform_by_person(Some("Sharp X68000".into()));
+            validated(&mut entry);
+            registry.add(entry).unwrap();
+        }
+        registry
+    }
+
+    /// What a start does by itself: the games it would read.
+    fn automatic_games(f: &Fixture, inputs: CatalogueInventoryInputs<'_>) -> usize {
+        let mut plan = plan_with(&f.db, inputs);
+        plan.for_automatic_run();
+        plan.plan.games()
+    }
+
+    fn read_all(f: &Fixture, inputs: CatalogueInventoryInputs<'_>) -> ReauditReport {
+        let plan = plan_with(&f.db, inputs);
+        run_with(
+            &f.db,
+            inputs,
+            &plan.plan,
+            10,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Building the list opens every installed catalogue. Once per catalogue
+    /// looked up made the first count of a large set take minutes.
+    #[test]
+    fn a_count_lists_the_catalogues_no_more_often_when_there_are_more() {
+        use crate::dat::configured_catalogues::LISTS_BUILT;
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.sized();
+        let mut registry = x68000_lists(&f, 5);
+        // An extras list and its main list are both looked up as well.
+        let path = f.dir.path().join("extras.dat");
+        std::fs::copy(f.dir.path().join("x68k-0.dat"), &path).unwrap();
+        let mut extras = DatSourceEntry::new(
+            "extras".into(),
+            "x68k-0 (Video)".into(),
+            path,
+            DatSourceKind::File,
+        );
+        validated(&mut extras);
+        registry.add(extras).unwrap();
+        let before = LISTS_BUILT.with(|built| built.get());
+        let counts =
+            crate::dat::collection_counts::collection_counts(&f.db, inputs_for(&registry, &f))
+                .unwrap();
+        assert_eq!(counts.ready_to_check, 1, "{counts:?}");
+        // One to count with, one to see that no update arrived meanwhile.
+        assert_eq!(LISTS_BUILT.with(|built| built.get()) - before, 2);
+    }
+
+    /// Rewrites one catalogue as an update would.
+    fn update_list(f: &Fixture, id: &str, version: usize) {
+        let path = f.dir.path().join(format!("{id}.dat"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let end = format!("<!-- update {version} --></datafile>");
+        std::fs::write(&path, text.replace("</datafile>", &end)).unwrap();
+    }
+
+    #[test]
+    fn a_catalogue_updated_after_the_list_was_built_is_read_as_it_is_now() {
+        use crate::dat::configured_catalogues::{
+            configured_catalogues, resolve_configured_catalogue_in, same_catalogues,
+        };
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        let registry = x68000_lists(&f, 2);
+        let inputs = inputs_for(&registry, &f);
+        let configured = configured_catalogues(inputs);
+        assert!(same_catalogues(&configured, &configured_catalogues(inputs)));
+        update_list(&f, "x68k-0", 1);
+        for id in ["x68k-0", "x68k-1"] {
+            assert!(resolve_configured_catalogue_in(&configured, id, inputs).is_ok());
+        }
+        assert!(!same_catalogues(
+            &configured,
+            &configured_catalogues(inputs)
+        ));
+    }
+
+    /// Nobody has to ask again: a list that arrives while the games are
+    /// counted is used by the same count.
+    #[test]
+    fn a_catalogue_updated_during_a_count_is_used_by_the_same_count() {
+        use crate::dat::collection_counts::{collection_counts, collection_counts_while};
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.add(2, "x.nes", Some(b"nes game"), Some("NES"));
+        f.sized();
+        // A list is used only as it was when it was validated. Until the
+        // validated one arrives, another content is in its place.
+        let registry = x68000_lists(&f, 1);
+        let inputs = inputs_for(&registry, &f);
+        let path = f.dir.path().join("x68k-0.dat");
+        let validated_at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let validated = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, validated.replace(".dim\"", ".adf\"")).unwrap();
+        let arrives = || {
+            std::fs::write(&path, &validated).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(validated_at).unwrap();
+        };
+        let before = collection_counts(&f.db, inputs).unwrap();
+        assert_eq!((before.ready_to_check, before.waiting_total()), (0, 2));
+        let mut listed = 0;
+        let counted = collection_counts_while(&f.db, inputs, &mut || {
+            listed += 1;
+            if listed == 1 {
+                arrives();
+            }
+        })
+        .unwrap();
+        assert_eq!(listed, 2, "looked again once, without being asked");
+        assert!(!counted.catalogues_changed);
+        assert_eq!(counted, collection_counts(&f.db, inputs).unwrap());
+        assert_eq!((counted.ready_to_check, counted.waiting_total()), (1, 1));
+
+        // Updates that keep coming neither hold the count up nor fail it. It
+        // says so instead, and the application counts again.
+        let mut version = 1;
+        let counted = collection_counts_while(&f.db, inputs, &mut || {
+            version += 1;
+            update_list(&f, "x68k-0", version);
+        })
+        .unwrap();
+        assert!(counted.catalogues_changed && counted.is_consistent());
+    }
+
+    #[test]
+    fn an_older_undecided_x68000_answer_is_read_once_more() {
+        let disk = raw_disk(3);
+        for lists in [1, 2] {
+            let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+            f.add(1, "game.zip", Some(b"placeholder"), Some("Sharp X68000"));
+            f.zip_members("game.zip", &[("Game.hdm", &raw_disk(9))]);
+            f.sized();
+            let registry = x68000_lists(&f, lists);
+            let inputs = inputs_for(&registry, &f);
+            assert_eq!(automatic_games(&f, inputs), 1);
+            let report = read_all(&f, inputs);
+            assert_eq!(report.not_checked.len(), 1, "{report:#?}");
+            assert_eq!(automatic_games(&f, inputs), 0, "answered, {lists} list(s)");
+
+            // The digests earlier versions kept with their answer: from
+            // before the DIM comparison, and from its first version.
+            let shas: Vec<(String, String)> = (0..lists)
+                .map(|n| {
+                    let id = format!("x68k-{n}");
+                    let path = f.dir.path().join(format!("{id}.dat"));
+                    (id, digest(&path).unwrap())
+                })
+                .collect();
+            let first = &shas[0].1;
+            let mut set = serde_json::json!({"platform": "Sharp X68000", "catalogues": shas});
+            let olds = if lists == 1 {
+                let dim = sha256_hex(format!("raw disks as DIM\n{first}").as_bytes());
+                [first.clone(), dim]
+            } else {
+                let before = sha256_hex(&serde_json::to_vec(&set).unwrap());
+                set["raw_disks_as_dim"] = true.into();
+                [before, sha256_hex(&serde_json::to_vec(&set).unwrap())]
+            };
+            for old in olds {
+                let conn = rusqlite::Connection::open(&f.db).unwrap();
+                let changed = conn
+                    .execute(
+                        "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
+                        [old],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+                drop(conn);
+                assert_eq!(automatic_games(&f, inputs), 1, "{lists} list(s)");
+                read_all(&f, inputs);
+                assert_eq!(
+                    automatic_games(&f, inputs),
+                    0,
+                    "second start, {lists} list(s)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_saved_x68000_no_match_is_read_once_more() {
+        let disk = raw_disk(3);
+        // The list also has raw images, so "not listed" was a saved result.
+        let raw = ("Raw (1990)(Maker)", "hdm", 5, 1, sha1_hex(b"raw"));
+        let f = Fixture::x68000(&[raw, as_dim(ONE_DISK, &disk)]);
+        f.add(1, "Unknown.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.sized();
+        let registry = x68000_lists(&f, 1);
+        let inputs = inputs_for(&registry, &f);
+        assert_eq!(read_all(&f, inputs).no_match, 1);
+        assert_eq!(automatic_games(&f, inputs), 0);
+
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE library_dat_identities SET facts_json = \
+                 CAST(json_remove(CAST(facts_json AS TEXT), '$.raw_disks_as_dim') AS BLOB)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        assert_eq!(automatic_games(&f, inputs), 1);
+        assert_eq!(read_all(&f, inputs).no_match, 1);
+        assert_eq!(automatic_games(&f, inputs), 0, "second start");
+    }
+
+    #[test]
+    fn an_x68000_disk_that_could_not_be_read_again_is_tried_later() {
+        let disk = raw_disk(3);
+        for lists in [1, 2] {
+            let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+            zip_with_a_disk_that_cannot_be_read_again(&f, &disk);
+            f.sized();
+            let registry = x68000_lists(&f, lists);
+            let inputs = inputs_for(&registry, &f);
+            let report = read_all(&f, inputs);
+            assert_eq!(report.not_checked.len(), 1, "{report:#?}");
+            let plan = plan_with(&f.db, inputs);
+            assert!(plan.settled_before.is_empty(), "{lists} list(s)");
+            assert!(plan.retry_later.contains(&1), "{lists} list(s)");
+        }
     }
 
     /// Owner report 2026-11-26: one catalogue of a system's set that lists
@@ -2165,8 +2495,11 @@ mod first_matching {
                         "<datafile><header><name>{header}</name><description>{header}</description><version>2025-03-13</version><author>TOSEC</author></header>"
                     );
                     for (game, content) in games {
+                        // A packed one is listed as it is.
+                        let packed = [".rar", ".7z", ".zip"].iter().any(|k| game.ends_with(k));
+                        let kind = if packed { "" } else { ".tap" };
                         xml.push_str(&format!(
-                            "<game name=\"{game}\"><rom name=\"{game}.tap\" size=\"{}\" sha1=\"{}\"/></game>",
+                            "<game name=\"{game}\"><rom name=\"{game}{kind}\" size=\"{}\" sha1=\"{}\"/></game>",
                             content.len(),
                             sha1(content)
                         ));
@@ -2457,6 +2790,632 @@ mod first_matching {
             ));
         }
 
+        /// A zip is opened by one plan only while it stays the same; the plan
+        /// says the same thing without opening it, and a file put in its place
+        /// is planned at once.
+        #[test]
+        fn planning_again_opens_no_unchanged_zip_and_sees_a_replaced_one() {
+            use std::sync::atomic::Ordering;
+            let c = c64();
+            let zip = |member: &str| crate::synthetic_media::stored_zip(&[(member, b"disk")]);
+            c.f.add(51, "game.zip", Some(&zip("game.dim")), Some(C64));
+            let notes = crate::dat::zip_kinds::ZipKinds::beside(&c.f.db);
+            for _ in 0..2 {
+                assert!(matches!(
+                    c.plan().waiting_games.get(&51),
+                    Some((_, FirstMatchWait::KindNotListed))
+                ));
+                assert_eq!(notes.opened.load(Ordering::Relaxed), 1);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::fs::write(c.f.root.join("game.zip"), zip("game.tap")).unwrap();
+            assert!(!c.plan().waiting_games.contains_key(&51));
+            assert_eq!(notes.opened.load(Ordering::Relaxed), 2);
+        }
+
+        /// Four lists of one system, one unpacking: a zip none of them lists is
+        /// opened once, and one that a list names once more, for the save.
+        #[test]
+        fn an_archive_is_unpacked_once_for_all_catalogues_of_its_system() {
+            use crate::dat::rename_apply::identity::full_reads;
+            use crate::dat::sources::archive_reads::{UNPACKED, let_files_settle};
+            let c = c64();
+            let zip = |name: &str| {
+                crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
+            };
+            c.f.add(51, "unlisted.zip", Some(&zip("In no list")), Some(C64));
+            c.f.add(52, "listed.zip", Some(&zip("Arcade Only")), Some(C64));
+            c.f.add(53, "shared.zip", Some(&zip("Shared")), Some(C64));
+            let_files_settle();
+            let unpacked = |ids: &[i64]| {
+                let mut plan = c.plan().plan;
+                for group in &mut plan.groups {
+                    group.items.retain(|item| ids.contains(&item.archive_id));
+                }
+                plan.groups.retain(|group| !group.items.is_empty());
+                assert_eq!(plan.games(), ids.len());
+                let before = UNPACKED.with(std::cell::Cell::get);
+                let report = c.run(&plan, &AtomicBool::new(false), &|_| {});
+                let count = UNPACKED.with(std::cell::Cell::get) - before;
+                (count, report.verified, report.no_match)
+            };
+            let reads = full_reads();
+            assert_eq!(unpacked(&[51]), (1, 0, 1));
+            assert_eq!(full_reads() - reads, 1, "one proof for all four lists");
+            assert_eq!(unpacked(&[52]), (2, 1, 0));
+            // Every list judged the kept hashes for itself.
+            let verified = |list: &str| (list.to_string(), "verified_single_match".to_string());
+            assert_eq!(rows_of(&c, 52), vec![verified("c64-arcade")]);
+            assert_eq!(unpacked(&[53]), (3, 1, 0));
+            let mut both = rows_of(&c, 53);
+            both.sort();
+            assert_eq!(
+                both,
+                vec![verified("c64-adventure"), verified("c64-arcade")]
+            );
+        }
+
+        /// Whether a drive or the zip is at fault is found out by reading the
+        /// file once for all lists, and only for a zip that looks damaged:
+        /// never for a locked one or one a list knows.
+        #[test]
+        fn only_a_damaged_archive_is_read_through_and_once_for_all_catalogues() {
+            use crate::dat::sources::archive_reads::{READ_THROUGH, let_files_settle};
+            let c = c64();
+            let zip = |name: &str| {
+                crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
+            };
+            let mut damaged = zip("Damaged");
+            let body = tape("Damaged");
+            let at = damaged
+                .windows(body.len())
+                .position(|part| part == body)
+                .unwrap();
+            damaged[at] ^= 1;
+            let mut locked = zip("Locked");
+            for (header, flags) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+                let at = locked.windows(4).position(|part| part == header).unwrap();
+                locked[at + flags] |= 1;
+            }
+            c.f.add(51, "damaged.zip", Some(&damaged), Some(C64));
+            c.f.add(52, "locked.zip", Some(&locked), Some(C64));
+            c.f.add(53, "listed.zip", Some(&zip("Arcade Only")), Some(C64));
+            let_files_settle();
+            let read_through = |id: i64| {
+                let mut plan = c.plan().plan;
+                for group in &mut plan.groups {
+                    group.items.retain(|item| item.archive_id == id);
+                }
+                plan.groups.retain(|group| !group.items.is_empty());
+                assert_eq!(plan.games(), 1);
+                let before = READ_THROUGH.with(std::cell::Cell::get);
+                c.run(&plan, &AtomicBool::new(false), &|_| {});
+                READ_THROUGH.with(std::cell::Cell::get) - before
+            };
+            assert_eq!(read_through(51), 1, "four lists, one read");
+            assert_eq!(read_through(52), 0, "locked");
+            assert_eq!(read_through(53), 0, "listed");
+        }
+
+        /// While alive, unpacking an archive whose name starts with "slow"
+        /// takes too long.
+        struct SlowArchives;
+
+        impl SlowArchives {
+            fn begin() -> Self {
+                use crate::dat::archive::{ArchiveMemberSourceError, rar::RarError};
+                crate::dat::sources::archive_reads::PRETEND.with_borrow_mut(|pretend| {
+                    *pretend = Some(Box::new(|path| {
+                        let name = path.file_name()?.to_str()?;
+                        name.starts_with("slow").then(|| {
+                            Err(ArchiveMemberSourceError::Open {
+                                detail: RarError::Timeout.to_string(),
+                            })
+                        })
+                    }));
+                });
+                Self
+            }
+        }
+
+        impl Drop for SlowArchives {
+            fn drop(&mut self) {
+                crate::dat::sources::archive_reads::PRETEND
+                    .with_borrow_mut(|pretend| *pretend = None);
+            }
+        }
+
+        fn note_of(c: &C64Library, id: i64) -> Option<crate::database::DatRecheckAttempt> {
+            c.f.notes().into_iter().find(|note| note.archive_id == id)
+        }
+
+        fn only(plan: &mut FirstMatchPlan, ids: &[i64]) {
+            for group in &mut plan.plan.groups {
+                group.items.retain(|item| ids.contains(&item.archive_id));
+            }
+            plan.plan.groups.retain(|group| !group.items.is_empty());
+        }
+
+        /// [`c64`], whose lists have an entry packed as .rar: only then is such a
+        /// file unpacked for them.
+        fn c64_with_rar() -> C64Library {
+            let mut c = c64();
+            for (_, _, games) in &mut c.dats[..4] {
+                games.push(("Packed.rar".into(), b"a listed archive".to_vec()));
+            }
+            c.write();
+            c
+        }
+
+        /// Four lists, one wait. The other game of its set gets its result.
+        #[test]
+        fn an_archive_that_takes_too_long_is_waited_for_once_for_all_lists() {
+            use crate::dat::sources::archive_reads::{UNPACKED, let_files_settle};
+            let c = c64_with_rar();
+            let zip = |name: &str| {
+                crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
+            };
+            c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
+            c.f.add(52, "listed.zip", Some(&zip("Arcade Only")), Some(C64));
+            let_files_settle();
+            let _slow = SlowArchives::begin();
+            let mut plan = c.plan();
+            only(&mut plan, &[51]);
+            let before = UNPACKED.with(std::cell::Cell::get);
+            c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(UNPACKED.with(std::cell::Cell::get) - before, 1);
+            assert!(note_of(&c, 51).unwrap().reason.ends_with("took too long"));
+
+            // Held back for a day by an automatic run, and counted as that.
+            let mut plan = c.plan();
+            assert_eq!(plan.for_automatic_run().1, 1);
+            only(&mut plan, &[51, 52]);
+            assert_eq!(plan.plan.games(), 1);
+            let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(report.verified, 1, "the others are not held back");
+            // Together in one set, the other one is saved as well.
+            let mut plan = c.plan();
+            only(&mut plan, &[51, 2]);
+            assert_eq!(plan.plan.games(), 2);
+            let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!((report.verified, report.not_checked.len()), (1, 1));
+            assert!(rows_of(&c, 51).is_empty());
+        }
+
+        /// A .rar whose files were all read has its answer from them: the
+        /// file itself is not read once more to find out what went wrong.
+        #[test]
+        fn a_rar_that_was_read_is_not_asked_why_it_was_not() {
+            use crate::dat::archive::{
+                ArchiveMemberEvidence, ArchiveMemberHashes, ArchiveMemberStatus,
+                ArchivePassCompletion, ArchivePassOutcome,
+            };
+            use crate::dat::sources::archive_reads::{PRETEND, READ_THROUGH};
+            let c = c64_with_rar();
+            c.f.add(61, "read.rar", Some(b"a stand-in"), Some(C64));
+            c.f.add(62, "damaged.rar", Some(b"a stand-in too"), Some(C64));
+            PRETEND.with_borrow_mut(|pretend| {
+                *pretend = Some(Box::new(|path| {
+                    let whole = match path.file_name()?.to_str()? {
+                        "read.rar" => true,
+                        "damaged.rar" => false,
+                        _ => return None,
+                    };
+                    let content = tape("Arcade Only");
+                    let member = ArchiveMemberEvidence {
+                        archive_path: path.to_path_buf(),
+                        member_name_raw: b"game.tap".to_vec(),
+                        member_name_display: "game.tap".into(),
+                        index: 0,
+                        logical_size: content.len() as u64,
+                        is_nested_archive: false,
+                        status: if whole {
+                            ArchiveMemberStatus::HashComplete
+                        } else {
+                            ArchiveMemberStatus::Corrupt {
+                                detail: "checksum".into(),
+                            }
+                        },
+                        hashes: whole.then(|| ArchiveMemberHashes {
+                            crc32: String::new(),
+                            md5: String::new(),
+                            sha1: sha1(&content),
+                            sha256: String::new(),
+                        }),
+                    };
+                    Some(Ok(ArchivePassOutcome {
+                        members: vec![member],
+                        total_members: 1,
+                        completion: ArchivePassCompletion::Complete,
+                    }))
+                }));
+            });
+            let read_through = |id: i64| {
+                let mut plan = c.plan();
+                only(&mut plan, &[id]);
+                assert_eq!(plan.plan.games(), 1);
+                let before = READ_THROUGH.with(std::cell::Cell::get);
+                let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                let asked = READ_THROUGH.with(std::cell::Cell::get) - before;
+                (report.verified, asked)
+            };
+            let (read, damaged) = (read_through(61), read_through(62));
+            PRETEND.with_borrow_mut(|pretend| *pretend = None);
+            assert_eq!(read, (1, 0), "answered by what is in it");
+            assert_eq!(damaged, (0, 1), "asked once for four lists");
+        }
+
+        #[test]
+        fn the_third_timeout_of_the_same_file_waits_a_week() {
+            use crate::dat::reaudit::{PriorAttempt, prior_attempt};
+            let c = c64_with_rar();
+            c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
+            let _slow = SlowArchives::begin();
+            let mut reasons = Vec::new();
+            for _ in 0..4 {
+                let mut plan = c.plan();
+                only(&mut plan, &[51]);
+                c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                reasons.push(note_of(&c, 51).unwrap());
+            }
+            let said: Vec<bool> = [2, 3, 4]
+                .iter()
+                .zip(&reasons[1..])
+                .map(|(n, note)| note.reason.ends_with(&format!("(tried {n} times)")))
+                .collect();
+            assert_eq!(said, [true; 3], "{reasons:?}");
+            let now = crate::retroachievements::now_unix_seconds();
+            let after = |note: &crate::database::DatRecheckAttempt, hours: i64| {
+                let digest = note.catalogue_sha256.as_deref();
+                prior_attempt(note, digest, &note.path, now + hours * 3600)
+            };
+            use PriorAttempt::{RetryDue, RetryLater};
+            assert_eq!(after(&reasons[0], 23), Some(RetryLater));
+            assert_eq!(after(&reasons[1], 25), Some(RetryDue));
+            assert_eq!(after(&reasons[2], 25), Some(RetryLater));
+            assert_eq!(after(&reasons[2], 6 * 24), Some(RetryLater));
+            assert_eq!(after(&reasons[3], 7 * 24 + 1), Some(RetryDue));
+
+            // Another file in its place starts over, and at once.
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            std::fs::write(c.f.root.join("slow.rar"), b"another one").unwrap();
+            assert_eq!(after(&reasons[3], 1), None);
+            let mut plan = c.plan();
+            assert!(!plan.retry.contains(&51));
+            only(&mut plan, &[51]);
+            c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            assert!(note_of(&c, 51).unwrap().reason.ends_with("took too long"));
+        }
+
+        /// Lists with packed entries compare a ZIP or 7z as it is too, and do
+        /// not have it. That says nothing about what is in it: when that took
+        /// too long, it is noted and waits like any other.
+        #[test]
+        fn a_zip_or_7z_compared_as_a_whole_is_still_one_that_took_too_long() {
+            use crate::dat::reaudit::{PriorAttempt, prior_attempt};
+            let mut c = c64();
+            for (_, _, games) in &mut c.dats[..4] {
+                for name in ["Packed.zip", "Packed.7z"] {
+                    games.push((name.into(), b"a listed archive".to_vec()));
+                }
+            }
+            c.write();
+            let packed =
+                |file: &str| crate::synthetic_media::stored_zip(&[(file, tape(file).as_slice())]);
+            c.f.add(51, "slow.zip", Some(&packed("one.tap")), Some(C64));
+            c.f.add(52, "slow.7z", Some(&packed("two.tap")), Some(C64));
+            let _slow = SlowArchives::begin();
+            for time in 1..=3 {
+                let mut plan = c.plan();
+                only(&mut plan, &[51, 52]);
+                assert_eq!(plan.plan.games(), 2, "time {time}");
+                let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                assert_eq!((report.verified, report.no_match), (0, 0), "time {time}");
+            }
+            let now = crate::retroachievements::now_unix_seconds();
+            for id in [51, 52] {
+                let note = note_of(&c, id).unwrap();
+                assert!(note.reason.ends_with("(tried 3 times)"), "{note:?}");
+                let digest = note.catalogue_sha256.as_deref();
+                let after =
+                    |hours: i64| prior_attempt(&note, digest, &note.path, now + hours * 3600);
+                assert_eq!(after(6 * 24), Some(PriorAttempt::RetryLater));
+                assert_eq!(after(7 * 24 + 1), Some(PriorAttempt::RetryDue));
+                assert!(rows_of(&c, id).is_empty());
+            }
+            let not_listed = c.not_listed_rows();
+            assert!(not_listed.iter().all(|row| ![51, 52].contains(&row.0)));
+        }
+
+        /// Reads slow.rar, which is noted while it is read; what is noted then
+        /// is what stays when EmuWiz ends in the middle of it. The read itself
+        /// is stopped in good order, as for a pause or a started game.
+        fn stopped_in_the_middle(c: &C64Library) -> crate::database::DatRecheckAttempt {
+            use crate::dat::archive::ArchiveMemberSourceError;
+            use crate::dat::sources::archive_reads::{LONG_IN_TESTS, PRETEND};
+            let before = note_of(c, 51).map(|note| note.reason);
+            let meanwhile = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let kept = meanwhile.clone();
+            let database = c.f.db.clone();
+            PRETEND.with_borrow_mut(|pretend| {
+                *pretend = Some(Box::new(move |path| {
+                    path.ends_with("slow.rar").then(|| {
+                        let started = std::time::Instant::now();
+                        while kept.borrow().is_none() && started.elapsed().as_secs() < 30 {
+                            let db = Database::open_read_only(&database).unwrap();
+                            let mut notes = db.dat_recheck_attempts().unwrap();
+                            notes.retain(|note| {
+                                note.archive_id == 51 && Some(&note.reason) != before.as_ref()
+                            });
+                            *kept.borrow_mut() = notes.pop();
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(ArchiveMemberSourceError::Cancelled)
+                    })
+                }));
+            });
+            LONG_IN_TESTS.with(|long| long.set(Some(std::time::Duration::ZERO)));
+            let mut plan = c.plan();
+            only(&mut plan, &[51]);
+            let cancel = AtomicBool::new(false);
+            let report = c.run(&plan.plan, &cancel, &|p| {
+                // Every later list and every retry: EmuWiz is closing.
+                if matches!(p, ReauditProgress::SetNotSaved { .. }) {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            LONG_IN_TESTS.with(|long| long.set(None));
+            PRETEND.with_borrow_mut(|pretend| *pretend = None);
+            assert_eq!(report.verified + report.no_match, 0);
+            let noted = meanwhile.borrow_mut().take();
+            noted.expect("noted while it was read")
+        }
+
+        /// EmuWiz ended in the middle: the next session does not begin with
+        /// the same archive again.
+        #[test]
+        fn a_long_read_in_which_emuwiz_ended_counts_as_a_try() {
+            let c = c64_with_rar();
+            c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
+            let left = stopped_in_the_middle(&c);
+            assert!(left.reason.ends_with("took too long"));
+            let note = [(51, left.path.clone(), left.reason.clone())];
+            let mut db = Database::open_existing(&c.f.db).unwrap();
+            db.record_dat_recheck_attempts(
+                &left.dat_source_id,
+                left.catalogue_sha256.as_deref(),
+                &note,
+            )
+            .unwrap();
+            assert_eq!(c.plan().for_automatic_run().1, 1, "held back for a day");
+        }
+
+        /// A pause, a game or another check stopped it: that says nothing
+        /// about the archive. What was noted before stays as it was.
+        #[test]
+        fn a_long_read_that_was_stopped_for_a_pause_is_no_try() {
+            let c = c64_with_rar();
+            c.f.add(51, "slow.rar", Some(b"never read"), Some(C64));
+            stopped_in_the_middle(&c);
+            assert!(note_of(&c, 51).is_none());
+            assert_eq!(c.plan().for_automatic_run().1, 0, "read again at once");
+
+            {
+                let _slow = SlowArchives::begin();
+                let mut plan = c.plan();
+                only(&mut plan, &[51]);
+                c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            }
+            let once = note_of(&c, 51).unwrap();
+            assert!(once.reason.ends_with("took too long"));
+            let meanwhile = stopped_in_the_middle(&c);
+            assert!(meanwhile.reason.ends_with("(tried 2 times)"));
+            let still = note_of(&c, 51).unwrap();
+            assert_eq!(
+                (still.reason, still.attempted_at),
+                (once.reason, once.attempted_at)
+            );
+        }
+
+        /// What failed before may fail again, and slowly: everything else goes
+        /// first, also the games of other lists.
+        #[test]
+        fn games_tried_before_come_last_in_a_run() {
+            let c = c64();
+            let mut plan = c.plan();
+            let before = plan.plan.games();
+            let tried = plan.plan.groups[0].items[0].archive_id;
+            plan.retry.insert(tried);
+            plan.for_automatic_run();
+            assert_eq!(plan.plan.games(), before);
+            let last = plan.plan.groups.last().unwrap();
+            assert_eq!(ids(last), vec![tried]);
+        }
+
+        /// A file EmuWiz may not read waits; allowing it is a change of the
+        /// file, so it is read at once.
+        #[test]
+        fn a_file_that_may_be_read_now_is_tried_at_once() {
+            use std::os::unix::fs::PermissionsExt;
+            let c = c64();
+            let path = c.f.root.join("only.tap");
+            let allow = |mode| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            allow(0o000);
+            if std::fs::File::open(&path).is_ok() {
+                allow(0o644);
+                return; // Run as root: nothing is forbidden.
+            }
+            let mut plan = c.plan();
+            only(&mut plan, &[1]);
+            c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            assert!(rows_of(&c, 1).is_empty());
+            assert!(note_of(&c, 1).is_some());
+            assert!(c.plan().retry_later.contains(&1));
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            allow(0o644);
+            let mut plan = c.plan();
+            assert!(!plan.retry_later.contains(&1));
+            only(&mut plan, &[1]);
+            let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(report.verified, 1);
+        }
+
+        /// The damaged zip was read through for the first list; then a sound
+        /// one takes its place. Nothing is settled from the old answer.
+        #[test]
+        fn a_damaged_archive_replaced_between_two_lists_is_not_settled_by_the_old_answer() {
+            use crate::dat::sources::archive_reads::let_files_settle;
+            let c = c64();
+            let sound =
+                crate::synthetic_media::stored_zip(&[("game.tap", tape("Arcade Only").as_slice())]);
+            let mut damaged = sound.clone();
+            let body = tape("Arcade Only");
+            let at = damaged
+                .windows(body.len())
+                .position(|part| part == body)
+                .unwrap();
+            damaged[at] ^= 1;
+            c.f.add(51, "swapped.zip", Some(&damaged), Some(C64));
+            let_files_settle();
+            let mut plan = c.plan();
+            only(&mut plan, &[51]);
+            let swapped = Cell::new(false);
+            c.run(&plan.plan, &AtomicBool::new(false), &|p| {
+                if let ReauditProgress::CatalogueOfSet { index: 2, .. } = p
+                    && !swapped.replace(true)
+                {
+                    std::fs::write(c.f.root.join("swapped.zip"), &sound).unwrap();
+                }
+            });
+            assert!(swapped.get(), "a second list was asked");
+            let settled = note_of(&c, 51)
+                .is_some_and(|note| crate::dat::reaudit::reason_is_definitive(&note.reason));
+            assert!(!settled, "{:?}", note_of(&c, 51));
+            assert!(c.not_listed_rows().iter().all(|row| row.0 != 51));
+        }
+
+        /// A zip replaced after the first list was asked, by another of the
+        /// same size and with its modified time put back: nothing is saved for
+        /// what it held before.
+        #[test]
+        fn an_archive_replaced_between_two_catalogues_saves_nothing_for_the_old_content() {
+            use crate::dat::sources::archive_reads::let_files_settle;
+            let mut c = c64();
+            // As long as "Only Here", which only the first list has.
+            c.dats[1].2.push(("Else Here".into(), tape("Else Here")));
+            c.write();
+            let zip = |name: &str| {
+                crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
+            };
+            c.f.add(51, "swapped.zip", Some(&zip("Only Here")), Some(C64));
+            let path = c.f.root.join("swapped.zip");
+            let_files_settle();
+            let plan = c.plan();
+            let swapped = Cell::new(false);
+            c.run(&plan.plan, &AtomicBool::new(false), &|p| {
+                if let ReauditProgress::CatalogueOfSet { index: 2, .. } = p
+                    && !swapped.replace(true)
+                {
+                    let old = std::fs::metadata(&path).unwrap();
+                    let new = zip("Else Here");
+                    assert_eq!(old.len(), new.len() as u64);
+                    std::fs::write(&path, new).unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_modified(old.modified().unwrap())
+                        .unwrap();
+                }
+            });
+            assert!(swapped.get(), "a second list was asked");
+            // Checking the set again may save what it holds now, never more.
+            let rows = rows_of(&c, 51);
+            let now = vec![(
+                "c64-arcade".to_string(),
+                "verified_single_match".to_string(),
+            )];
+            assert!(rows.is_empty() || rows == now, "{rows:?}");
+            assert!(c.not_listed_rows().iter().all(|row| row.0 != 51));
+        }
+
+        /// Lists that name a file by CRC only, by SHA-1 only or by both are
+        /// answered from one unpacking exactly as from an unpacking each.
+        #[test]
+        fn every_kind_of_list_answers_the_same_from_kept_hashes() {
+            use crate::dat::sources::archive_reads::{KEEP_NOTHING, UNPACKED, let_files_settle};
+            let answers = |keep_nothing: bool| {
+                let mut c = c64();
+                c.dats[1].2.push(("By SHA1".into(), tape("By SHA1")));
+                c.dats[1].2.push(("By Both".into(), tape("By Both")));
+                c.write();
+                for name in ["By CRC", "By Both"] {
+                    let body = tape(name);
+                    let mut crc = crate::identity_source::hashing::Crc32::new();
+                    crc.update(&body);
+                    append_game(
+                        &c,
+                        0,
+                        &format!(
+                            "<game name=\"{name}\"><rom name=\"{name}.tap\" size=\"{}\" crc=\"{:08x}\"/></game>",
+                            body.len(),
+                            crc.finish()
+                        ),
+                    );
+                }
+                for (id, name) in [
+                    (51, "By CRC"),
+                    (52, "By SHA1"),
+                    (53, "By Both"),
+                    (54, "In no list"),
+                ] {
+                    let file = format!("{id}.zip");
+                    c.f.zip(&file, &format!("{name}.tap"), &tape(name));
+                    c.f.add(id, &file, None, Some(C64));
+                }
+                let_files_settle();
+                let plan = c.plan();
+                let before = UNPACKED.with(std::cell::Cell::get);
+                KEEP_NOTHING.with(|switch| switch.set(keep_nothing));
+                let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                KEEP_NOTHING.with(|switch| switch.set(false));
+                // Each library has a folder of its own.
+                let folder = c.f.dir.path().display().to_string();
+                let mut notes: Vec<(i64, String)> =
+                    c.f.notes()
+                        .into_iter()
+                        .map(|note| (note.archive_id, note.reason.replace(&folder, "")))
+                        .collect();
+                notes.sort();
+                (
+                    UNPACKED.with(std::cell::Cell::get) - before,
+                    (
+                        (report.verified, report.no_match),
+                        c.identity_rows(),
+                        c.not_listed_rows(),
+                        notes,
+                    ),
+                )
+            };
+            let (each, unpacked_for_each) = answers(true);
+            let (once, kept) = answers(false);
+            assert_eq!(kept, unpacked_for_each);
+            assert!(once < each, "{once} unpackings instead of {each}");
+            assert!(
+                kept.1
+                    .iter()
+                    .any(|row| (row.0, row.1.as_str(), row.2.as_str())
+                        == (52, "c64-arcade", "verified_single_match")),
+                "{:#?}",
+                kept.1
+            );
+            let in_none: Vec<i64> = kept.2.iter().map(|row| row.0).collect();
+            assert!(in_none.contains(&54), "{in_none:?}");
+            assert!(!in_none.contains(&51), "a list has its CRC: {in_none:?}");
+        }
+
         /// A record whose file a scan found gone from its place waits as
         /// 'file not reachable', not as 'no catalogue available', even when its
         /// kind is one no installed list covers: it is an old location, not a
@@ -2501,9 +3460,21 @@ mod first_matching {
             };
             let dim = make("game.zip", "game.dim");
             let tap = make("tape.zip", "only.tap");
-            assert!(no_catalogue_lists_kind(&dim, &["tap".to_string()].into()));
-            assert!(!no_catalogue_lists_kind(&tap, &["tap".to_string()].into()));
-            assert!(!no_catalogue_lists_kind(&dim, &["dim".to_string()].into()));
+            assert!(no_catalogue_lists_kind(
+                &dim,
+                &["tap".to_string()].into(),
+                None
+            ));
+            assert!(!no_catalogue_lists_kind(
+                &tap,
+                &["tap".to_string()].into(),
+                None
+            ));
+            assert!(!no_catalogue_lists_kind(
+                &dim,
+                &["dim".to_string()].into(),
+                None
+            ));
         }
 
         /// Judging a large zip reads its directory, not the disks in it.
@@ -2526,7 +3497,7 @@ mod first_matching {
             let zip = crate::synthetic_media::stored_zip(&[("a.dim", &disk), ("b.dim", b"b")]);
             std::fs::write(&path, zip).unwrap();
             let before = read_so_far();
-            let refused = no_catalogue_lists_kind(&path, &["tap".to_string()].into());
+            let refused = no_catalogue_lists_kind(&path, &["tap".to_string()].into(), None);
             let read = read_so_far() - before;
             assert!(refused);
             assert!(read < 300 * 1024, "{read} bytes");
@@ -2548,48 +3519,14 @@ mod first_matching {
                 std::fs::write(&path, bytes).unwrap();
                 zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
                 assert!(
-                    no_catalogue_lists_kind(&path, &["tap".to_string()].into()),
+                    no_catalogue_lists_kind(&path, &["tap".to_string()].into(), None),
                     "{name}"
                 );
                 assert!(
-                    !no_catalogue_lists_kind(&path, &["dim".to_string()].into()),
+                    !no_catalogue_lists_kind(&path, &["dim".to_string()].into(), None),
                     "{name}"
                 );
             }
-        }
-
-        /// Planning asks the same question of every zip each time it runs, so
-        /// the answer is kept while the file (recorded size and time) and the
-        /// lists' extensions stay the same: an unchanged zip is not opened
-        /// again, a changed file or a different list set is judged afresh, and
-        /// a zip that could not be opened is never remembered as "no list".
-        #[test]
-        fn the_no_list_covers_this_kind_answer_is_kept_for_an_unchanged_zip() {
-            use crate::dat::reaudit::no_catalogue_lists_kind_remembered as remembered;
-            use std::io::Write;
-            let c = c64();
-            let path = c.f.dir.path().join("remembered-kind.zip");
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-            zip.start_file("disk.hdm", zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(b"disk").unwrap();
-            zip.finish().unwrap();
-            let flux: std::collections::BTreeSet<String> =
-                ["hfe", "scp"].iter().map(|k| k.to_string()).collect();
-            let with_hdm: std::collections::BTreeSet<String> =
-                ["hdm"].iter().map(|k| k.to_string()).collect();
-            assert!(remembered(&path, Some(4), Some(7), &flux));
-            // The file is gone, yet the unchanged zip's answer is remembered.
-            std::fs::remove_file(&path).unwrap();
-            assert!(remembered(&path, Some(4), Some(7), &flux));
-            // A changed file (size or time) is judged afresh: unreadable here,
-            // so it is not refused, and that is not remembered either.
-            assert!(!remembered(&path, Some(5), Some(7), &flux));
-            assert!(!remembered(&path, Some(4), Some(8), &flux));
-            // A list set that now holds the kind is judged afresh as well.
-            assert!(!remembered(&path, Some(4), Some(7), &with_hdm));
-            // No recorded size and time: never remembered.
-            assert!(!remembered(&path, None, None, &flux));
         }
 
         /// The same exact file under names that mean different releases to a
@@ -2618,6 +3555,81 @@ mod first_matching {
                 .map(|(id, source, ..)| (id, source))
                 .collect();
             assert_eq!(rows, vec![(31, "c64-arcade".into())], "{rows:?}");
+        }
+
+        /// Two lists that name a game alike but for the release number: both
+        /// results are saved and the plain name is the one to rename to, in
+        /// either order and whichever list names games first.
+        #[test]
+        fn a_release_number_leaves_a_verified_game_its_plain_name() {
+            use crate::database::VerifiedDatName;
+            const PLAIN: &str = "Racer (USA)";
+            for number in ["2921", "z002"] {
+                for plain_first in [true, false] {
+                    // Which list, if any, is of the provider that names first.
+                    for primary in [None, Some("c64-adventure"), Some("c64-arcade")] {
+                        let mut c = c64();
+                        let one = |name: String, body: &str| (name, tape(body));
+                        let plain = vec![
+                            one(PLAIN.into(), "same"),
+                            one("Other (USA)".into(), "other"),
+                        ];
+                        let numbered = vec![
+                            one(format!("{number} - {PLAIN}"), "same"),
+                            one(format!("{number} - Other (Europe)"), "other"),
+                        ];
+                        let (first, second) = match plain_first {
+                            true => (plain, numbered),
+                            false => (numbered, plain),
+                        };
+                        c.dats[0].2 = first;
+                        c.dats[1].2 = second;
+                        c.dats[2].2 = vec![one("Unrelated Misc".into(), "misc")];
+                        c.dats[3].2 = vec![one("Unrelated Sports".into(), "sports")];
+                        c.write();
+                        if let Some(id) = primary {
+                            let path = c.f.dir.path().join(format!("{id}.dat"));
+                            let text = std::fs::read_to_string(&path).unwrap();
+                            std::fs::write(&path, text.replace("TOSEC", "No-Intro")).unwrap();
+                        }
+                        c.f.add(31, "racer.tap", Some(&tape("same")), Some(C64));
+                        c.f.add(32, "other.tap", Some(&tape("other")), Some(C64));
+                        c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                        let case = format!("{number}, plain first {plain_first}, {primary:?}");
+                        let rows = |id: i64| -> Vec<String> {
+                            c.identity_rows()
+                                .into_iter()
+                                .filter(|(row, ..)| *row == id)
+                                .map(|(_, source, ..)| source)
+                                .collect()
+                        };
+                        assert_eq!(rows(31), ["c64-adventure", "c64-arcade"], "{case}");
+                        let registry = c.registry();
+                        let configured = crate::dat::configured_catalogues::configured_catalogues(
+                            inputs_for(&registry, &c.f),
+                        );
+                        let names = Database::open_read_only(&c.f.db)
+                            .unwrap()
+                            .verified_dat_names_for_archives(&[31], &configured)
+                            .unwrap();
+                        let VerifiedDatName::Usable {
+                            rom_name,
+                            game_name,
+                            ..
+                        } = &names[&31].name
+                        else {
+                            panic!("{case}: {:?}", names[&31].name);
+                        };
+                        assert_eq!(rom_name, "Racer (USA).tap", "{case}");
+                        assert_eq!(game_name, PLAIN, "{case}");
+                        // Another region stays a disagreement: the provider
+                        // that names first decides, else nobody does.
+                        let decided: Vec<String> =
+                            primary.iter().map(|id| id.to_string()).collect();
+                        assert_eq!(rows(32), decided, "{case}");
+                    }
+                }
+            }
         }
 
         /// One file listed by two catalogues under different names: verified
@@ -2736,7 +3748,7 @@ mod first_matching {
                 .verified_dat_names_for_archives(&[11], &configured)
                 .unwrap();
             assert!(
-                matches!(&names[&11].name, crate::database::VerifiedDatName::NotUsable(why) if why.contains("disagree on the name")),
+                matches!(&names[&11].name, crate::database::VerifiedDatName::NotUsable(why) if why.contains("neither goes first")),
                 "{:?}",
                 names[&11].name
             );
@@ -2874,6 +3886,47 @@ mod first_matching {
             c.write();
         }
 
+        /// (ready to check, checked and not listed, checked and not settled)
+        fn ready_not_listed_unsettled(c: &C64Library) -> (usize, usize, usize) {
+            c.f.sized();
+            let registry = c.registry();
+            let counts = crate::dat::collection_counts::collection_counts(
+                &c.f.db,
+                inputs_for(&registry, &c.f),
+            )
+            .unwrap();
+            assert!(counts.is_consistent(), "{counts:?}");
+            (
+                counts.ready_to_check,
+                counts.checked_no_match,
+                counts.checked_unsettled,
+            )
+        }
+
+        /// A "not found" game shows as ready while a list added since has
+        /// not been asked, and as not found again once it has answered. So does
+        /// the disk image that the first list could not settle.
+        #[test]
+        fn a_not_found_game_counts_as_ready_while_another_list_waits() {
+            let mut c = c64_checked_against_one_list();
+            let before = ready_not_listed_unsettled(&c);
+            let (ready, not_listed, unsettled) = before;
+            assert!(not_listed >= 1, "{before:?}");
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            assert_eq!(
+                ready_not_listed_unsettled(&c),
+                (ready + not_listed + unsettled, 0, 0),
+                "before: {before:?}"
+            );
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(ready_not_listed_unsettled(&c), before);
+        }
+
         /// The common set-up: one catalogue first, a second added later. The
         /// first list's "not found" must not stop the game being tried
         /// against the second, and the answer must then settle.
@@ -2986,7 +4039,7 @@ mod first_matching {
                     &[(
                         5,
                         c.f.root.join("unlisted.tap"),
-                        "Not settled by c64-arcade: no usable content evidence".into(),
+                        "Not settled by c64-arcade: it gave nothing to compare with".into(),
                     )],
                 )
                 .unwrap();
@@ -3457,3 +4510,46 @@ mod bulk;
 mod counts;
 #[path = "reaudit/remote.rs"]
 mod remote;
+
+/// A person chose a title for bytes that fit two entries. A later re-check that
+/// finds the same bytes under the same entries again is not a contradiction of
+/// the saved match, and the game does not "need a choice": the choice stands.
+#[test]
+fn a_kept_title_choice_is_neither_a_contradiction_nor_a_game_needing_a_choice() {
+    let f = Fixture::legacy_library(2);
+    // The same bytes as game 0 are now also listed under a second title.
+    let dat = std::fs::read_to_string(&f.dat).unwrap();
+    let sha1: String = Sha1::digest(body(0))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let second = format!(
+        "<game name=\"Game 0000 (Rev 1)\"><rom name=\"Game 0000 (Rev 1).tap\" size=\"{}\" sha1=\"{sha1}\"/></game></datafile>",
+        body(0).len()
+    );
+    std::fs::write(&f.dat, dat.replace("</datafile>", &second)).unwrap();
+    // The saved match for game 0 is the person's choice of the first title.
+    let choice = r#"{"title":"Game 0000","offered":["Game 0000","Game 0000 (Rev 1)"],"chosen_at":"2026-12-23"}"#;
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE library_dat_identities \
+             SET facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB) \
+             WHERE archive_id = 1",
+            [choice],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    let report = f.reaudit(2);
+    assert_eq!(
+        report.contradictions.len(),
+        0,
+        "{:?}",
+        report.contradictions
+    );
+    assert_eq!(report.ambiguous, 0);
+    // And the choice is still what is saved for that game.
+    assert_eq!(f.facts(1)["person_choice"]["title"], "Game 0000");
+}

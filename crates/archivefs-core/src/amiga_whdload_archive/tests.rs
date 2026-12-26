@@ -290,8 +290,9 @@ fn excessive_member_count_is_refused_before_listing_succeeds() {
     let result = provider.open(&archive, &trusted, tight_limits, Duration::from_secs(10));
     assert_eq!(
         result.err(),
-        Some(crate::dat::archive::lha::LhaError::RefusedLimits {
-            reason: "member count"
+        Some(crate::dat::archive::lha::LhaError::TooManyMembers {
+            found: 2,
+            allowed: 1
         })
     );
 }

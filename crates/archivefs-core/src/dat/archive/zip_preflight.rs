@@ -112,10 +112,10 @@ pub fn preflight_zip<R: Read + Seek>(
         )
     };
 
-    let entry_count =
-        usize::try_from(entry_count_u64).map_err(|_| ZipPreflightError::Refused("member count"))?;
+    let entry_count = usize::try_from(entry_count_u64)
+        .map_err(|_| ZipPreflightError::Refused(super::limits::MEMBER_COUNT))?;
     if entry_count > limits.max_members {
-        return Err(ZipPreflightError::Refused("member count"));
+        return Err(ZipPreflightError::Refused(super::limits::MEMBER_COUNT));
     }
     if central_size > limits.max_zip_central_directory_bytes as u64 {
         return Err(ZipPreflightError::Refused("central directory size"));
@@ -432,6 +432,14 @@ fn read_exact_at<R: Read + Seek>(
         .seek(SeekFrom::Start(offset))
         .and_then(|_| reader.read_exact(buffer))
         .map_err(|error| corrupt(&format!("truncated ZIP metadata: {error}")))
+}
+
+/// Whether all `len` bytes can be read now. A `Corrupt` answer also covers a
+/// failed read, so this is asked before calling a file damaged: a drive that
+/// went away is not a damaged ZIP. Reads the whole file; call on a worker.
+pub fn reads_to_its_end<R: Read + Seek>(reader: &mut R, len: u64) -> bool {
+    reader.seek(SeekFrom::Start(0)).is_ok()
+        && std::io::copy(reader, &mut std::io::sink()).is_ok_and(|read| read == len)
 }
 
 fn corrupt(detail: &str) -> ZipPreflightError {

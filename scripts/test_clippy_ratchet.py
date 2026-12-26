@@ -156,6 +156,44 @@ class RatchetTests(unittest.TestCase):
                 result = self.run_tool("check", self.clippy(warning(COLLAPSE[0], file, 3, COLLAPSE[2])), self.baseline)
                 self.assertEqual(result.returncode, 1, result.stdout)
 
+    def test_a_failed_build_names_its_compiler_errors(self) -> None:
+        def error(code: str, file: str, line: int, message: str) -> str:
+            return json.dumps({"reason": "compiler-message", "message": {
+                "level": "error", "message": message, "code": {"code": code} if code else None,
+                "spans": [{"is_primary": True, "file_name": file, "line_start": line, "column_start": 9}]}})
+        summary = json.dumps({"reason": "compiler-message", "message": {
+            "level": "error", "message": "aborting due to 1 previous error", "code": None, "spans": []}})
+        many = [error("E0425", f"src/m{n}.rs", n, "cannot find value `x` in this scope") for n in range(45)]
+        result = self.run_tool("errors", self.clippy(
+            warning(*DEAD[:2], 3, DEAD[2]),
+            error("E0308", "crates/a/src/lib.rs", 12, "mismatched types"),
+            error("E0308", "crates/a/src/lib.rs", 12, "mismatched types"),  # same error, other target
+            error("", "crates/b/src/x.rs", 4, "expected one of `;` or `}`"),
+            summary, *many))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stderr.splitlines()
+        self.assertEqual(lines[:4], [
+            "error[E0308]: mismatched types", "  --> crates/a/src/lib.rs:12:9",
+            "error: expected one of `;` or `}`", "  --> crates/b/src/x.rs:4:9"])
+        self.assertEqual(sum(line.startswith("error") for line in lines), 40)
+        self.assertEqual(lines[-1], "... and 7 more compiler error(s)")
+        self.assertNotIn("never used", result.stderr)  # warnings are not errors
+        self.assertNotIn("aborting", result.stderr)  # a summary without a place
+
+    def test_the_shell_script_prints_errors_and_keeps_clippys_exit_code(self) -> None:
+        fake = self.root / "fake-cargo"
+        failing = json.dumps({"reason": "compiler-message", "message": {
+            "level": "error", "message": "cannot find value `nope` in this scope", "code": {"code": "E0425"},
+            "spans": [{"is_primary": True, "file_name": "crates/x/src/lib.rs", "line_start": 7, "column_start": 5}]}})
+        fake.write_text(f"#!/bin/sh\necho '{failing}'\nexit 101\n")
+        fake.chmod(0o755)
+        result = subprocess.run(["bash", str(ROOT / "scripts" / "clippy-ratchet.sh")],
+                                env={"CARGO": str(fake), "PATH": "/usr/bin:/bin"},
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 101, result.stderr)
+        self.assertIn("error[E0425]: cannot find value `nope` in this scope\n  --> crates/x/src/lib.rs:7:5",
+                      result.stderr)
+
     def test_the_committed_baseline_is_well_formed(self) -> None:
         result = self.run_tool("check", self.clippy(), ROOT / ".github" / "clippy-warning-baseline")
         self.assertEqual(result.returncode, 0, result.stderr)

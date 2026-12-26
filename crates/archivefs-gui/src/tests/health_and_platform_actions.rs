@@ -1010,9 +1010,9 @@ fn poll_bulk_platform_action_failure_preserves_the_cached_row_and_selection() {
     // A busy library is said in plain words; the database's own text is
     // kept as the details only.
     assert!(
-        feedback.message.starts_with(
-            "EmuWiz could not save this because the library is busy with another task."
-        )
+        feedback
+            .message
+            .starts_with("EmuWiz is saving something else in your library right now.")
     );
     assert!(
         feedback
@@ -3472,6 +3472,7 @@ fn collection_discovery_panel_speaks_plain_language_not_internal_type_names() {
     ingestion_platform_counts.insert("Game Boy Advance".to_string(), 2_i64);
 
     let summary = ScanPersistSummary {
+        arcade_check_note: None,
         scummvm: Default::default(),
         scan_run_id: 1,
         counts: archivefs_core::ScanRunCounts::default(),

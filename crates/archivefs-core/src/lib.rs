@@ -75,6 +75,8 @@ pub mod bbc_tape;
 /// Fail-closed typed bezel apply planning. Mutation remains adapter-gated.
 pub mod bezel_apply;
 /// Read-only master BIOS inventory and emulator projection planning.
+pub mod bios_folder;
+pub mod bios_last_check;
 pub mod bios_projection;
 pub mod bounded_paths;
 pub mod catalogue_health;
@@ -83,6 +85,7 @@ pub mod catalogue_supersession;
 pub mod cheat_finder;
 pub mod cheat_placement;
 pub mod collection_intelligence;
+pub mod custom_emulator;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
 mod database;
@@ -98,6 +101,7 @@ pub mod emulator_coverage;
 pub mod emulator_download;
 pub mod emulator_install_choice;
 pub mod emulator_inventory;
+pub mod emulator_last_started;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
 pub mod emulator_maintenance;
@@ -134,6 +138,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub(crate) mod only_owner_writes;
 pub mod research_launch;
 pub mod research_launch_mame;
 pub mod retroarch_game_options;
@@ -227,7 +232,11 @@ pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::library_titles;
+pub use database::list_new_folder_at;
 pub use database::remove_unfinished_library_backups;
+pub use database::says_library_is_busy;
+pub use database::says_scan_was_not_saved;
+pub use database::unlist_removed_folder_at;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
@@ -239,32 +248,34 @@ pub use database::{
     DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
     DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
-    DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
-    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryAbsence,
-    LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
-    MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
-    PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
-    PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
-    PlatformCorrectionRecordSummary, PlatformCorrectionRefusal, PlatformCorrectionReview,
-    PlatformCorrections, PlatformCorrectionsApplied, PlatformCorrectionsUndone,
-    PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
-    PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
-    PlatformRefusalCounts, PlatformReviewItem, PreservedFile, ROMM_PLATFORM_SOURCE,
-    RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
-    SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
-    ScanPersistSummary, ScanRunCounts, ScummVmScanReport, SourceFolderRecord, SourceRole,
-    SourceScanStatus, TopologyPersistOutcome, UNDO_REFUSED_CHANGED_SINCE_REPAIR,
-    UpgradeBackupInspection, UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence,
+    DiscoveryRunId, DiscoveryRunStatus, FOLDER_NAME_AUTO_SOURCE, GameScanDisposition,
+    InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
+    JournalRecoveryUndo, LibraryAbsence, LibraryDatState, MANUAL_PLATFORM_SOURCE,
+    MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice, MissingArchiveRemovalResult,
+    PersistedArchive, PersistedSetAuditDependency, PersistedSetAuditResult, PlacedFile,
+    PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate, PlatformCorrectionGroup,
+    PlatformCorrectionPreview, PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary,
+    PlatformCorrectionRefusal, PlatformCorrectionReview, PlatformCorrections,
+    PlatformCorrectionsApplied, PlatformCorrectionsUndone, PlatformIdentityApplyOutcome,
+    PlatformIdentityConflictDetail, PlatformIdentityEnrichmentSummary, PlatformProvenanceClass,
+    PlatformProvenanceDetails, PlatformRefusalCounts, PlatformReviewItem, PreservedFile,
+    RECOVERY_NEEDS_ROOM, ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder,
+    RommPlatformSuggestion, SOFTWARE_LIST_NAMES_NO_FILE, SOURCE_PLATFORM_ASSIGNMENT_SOURCE,
+    SavedDatEvidenceRow, SavedDatEvidenceStatus, ScanPersistSummary, ScanRunCounts,
+    ScummVmScanReport, SourceFolderRecord, SourceRole, SourceScanStatus, TopologyPersistOutcome,
+    UNDO_COPY_DAMAGED, UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, UpgradeBackupInspection,
+    UpgradeBackupSpace, UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence,
     VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged,
     apply_journal_recovery, changed_since_journal_recovery, check_database_health,
-    default_database_path, diagnose_database, format_unix_timestamp_utc,
-    inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
-    journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
-    pending_index_only_upgrade, pending_schema_migration_versions,
+    check_journal_recovery, cut_off_journal_recovery, default_database_path, diagnose_database,
+    format_unix_timestamp_utc, inspect_upgrade_backup_evidence, inspect_upgrade_backups,
+    interrupted_write, is_folder_confirmation, journal_recoveries, latest_schema_version,
+    library_absence, library_database_open_by, names_games_by_short_code,
+    own_processes_not_inspectable, pending_index_only_upgrade, pending_schema_migration_versions,
     persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
     platform_source_words, prepare_database_restore, prepare_journal_recovery,
     read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    undo_journal_recovery, upgrade_library_database,
+    undo_journal_recovery, upgrade_backup_space, upgrade_library_database,
 };
 pub use database::{
     ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
@@ -279,10 +290,10 @@ pub use database::{
     PreservationFreshness, validate_collection_name,
 };
 pub use database::{
-    FileIdentity, InterruptedRestoreAssessment, InterruptedRestoreOutcome,
-    assess_interrupted_restore, database_restore_receipt_path, finalise_interrupted_restore,
-    interrupted_restore_receipts, preview_interrupted_restore, read_database_restore_receipt,
-    review_database_rollback,
+    FileIdentity, InterruptedRestoreAssessment, InterruptedRestoreOutcome, LibraryFile,
+    LibraryFilesystem, LibraryReplacement, assess_interrupted_restore,
+    database_restore_receipt_path, finalise_interrupted_restore, interrupted_restore_receipts,
+    preview_interrupted_restore, read_database_restore_receipt, review_database_rollback,
 };
 pub use database::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
@@ -340,6 +351,7 @@ pub mod scan_links;
 pub mod scummvm_detection;
 pub mod text_damage;
 pub mod zip_cartridge_stage;
+pub mod zip_disc_set;
 pub mod zip_floppy_set;
 
 pub mod pico_storyware;
@@ -629,6 +641,8 @@ pub mod saturn_patch_readiness;
 /// Read-only comparison proof for a future deterministic Saturn data-track
 /// rebuild. This module contains no builder or apply operation.
 pub mod saturn_rebuild_proof;
+/// One Saturn disc inside a ZIP, unpacked privately for the patch workflow.
+pub mod saturn_zip_disc;
 
 /// Pure, read-only Sega CD/Mega-CD boot-signature evidence
 /// (`SEGADISCSYSTEM` only - see the module documentation for scope limits).
@@ -857,6 +871,8 @@ pub mod confirmed_folders;
 pub mod es_de_gamelist_relink;
 /// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
 pub mod es_de_media_follow;
+pub mod es_de_media_tags;
+pub mod folder_redetect;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).
@@ -1538,16 +1554,11 @@ fn complete_doctor_report(
         }
     }
 
-    if command_available(&config.ratarmount_bin) {
-        report.pass(
-            "ratarmount",
-            format!("{} is available", config.ratarmount_bin),
-        );
+    let ratarmount = emulator_download::ratarmount::resolved_ratarmount(&config.ratarmount_bin);
+    if command_available(&ratarmount) {
+        report.pass("ratarmount", format!("{ratarmount} is available"));
     } else {
-        report.fail(
-            "ratarmount",
-            format!("{} was not found", config.ratarmount_bin),
-        );
+        report.fail("ratarmount", ratarmount_not_found(&config.ratarmount_bin));
     }
 
     if command_available("fusermount3") || command_available("umount") {
@@ -1740,7 +1751,51 @@ impl PathInspection {
     }
 }
 
+/// `op` (a look at `path`) through the caller's storage gate, or a gate of its
+/// own: `None` when the drive does not answer (a mount already known not to
+/// answer is not waited on again).
+pub fn look_through_a_gate<T: Send + 'static>(
+    path: &Path,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    use crate::bounded_paths::{Looked, PathGate, current_gate, look, with_gate};
+    let gate = current_gate().unwrap_or_else(|| std::sync::Arc::new(PathGate::new()));
+    match with_gate(&gate, || look(path, op)) {
+        Looked::Answered(found) => Some(found),
+        Looked::NotAnswering => None,
+    }
+}
+
+fn resolve_answering(path: &Path) -> io::Result<PathBuf> {
+    let asked = path.to_path_buf();
+    look_through_a_gate(path, move || {
+        resolve_through_nearest_existing_ancestor(&asked)
+    })
+    .unwrap_or_else(|| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the drive with {} did not answer", path.display()),
+        ))
+    })
+}
+
+/// Looks at a configured folder through the storage gate: a folder on a
+/// drive that does not answer is reported as not checked (never as missing),
+/// instead of holding the setup check (and the Home summary waiting on it)
+/// for as long as the drive is silent. A gate of its own when the caller has
+/// none; a mount already known not to answer is not waited on again.
 fn inspect_path(path: &Path) -> PathInspection {
+    let asked = path.to_path_buf();
+    match look_through_a_gate(path, move || inspect_path_directly(&asked)) {
+        Some(found) => found,
+        None => PathInspection::MetadataError(
+            "its drive did not answer, so it was not checked; it is checked again on the next refresh"
+                .to_string(),
+        ),
+    }
+}
+
+fn inspect_path_directly(path: &Path) -> PathInspection {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => PathInspection::Directory,
         Ok(_) => PathInspection::Other,
@@ -1891,7 +1946,8 @@ fn run_setup_diagnostics_with_checks(
         .as_ref()
         .and_then(|fields| fields.ratarmount_bin.as_deref())
         .unwrap_or("ratarmount");
-    let ratarmount_ready = command_check(ratarmount_name);
+    let ratarmount_resolved = emulator_download::ratarmount::resolved_ratarmount(ratarmount_name);
+    let ratarmount_ready = command_check(&ratarmount_resolved);
     let unmount_ready = command_check("fusermount3") || command_check("umount");
     let ready_for_scanning = config_valid && sources_ready;
     // An unprobed mount root can never make actions "ready": EmuWiz has
@@ -2022,9 +2078,9 @@ fn run_setup_diagnostics_with_checks(
         "ratarmount is available",
         ratarmount_ready,
         if ratarmount_ready {
-            format!("{ratarmount_name} is available.")
+            format!("{ratarmount_resolved} is available.")
         } else {
-            format!("{ratarmount_name} was not found.")
+            format!("{}.", ratarmount_not_found(ratarmount_name))
         },
         "EmuWiz uses ratarmount to expose archive contents as read-only folders.",
         "Install ratarmount and ensure it is available on PATH, then refresh diagnostics.",
@@ -2490,16 +2546,11 @@ fn run_config_check_with_mount_root_creation(
     }
 
     let ratarmount_bin = fields.ratarmount_bin.as_deref().unwrap_or("ratarmount");
-    if command_available(ratarmount_bin) {
-        report.pass(
-            "ratarmount binary",
-            format!("{ratarmount_bin} is available"),
-        );
+    let ratarmount = emulator_download::ratarmount::resolved_ratarmount(ratarmount_bin);
+    if command_available(&ratarmount) {
+        report.pass("ratarmount binary", format!("{ratarmount} is available"));
     } else {
-        report.error(
-            "ratarmount binary",
-            format!("{ratarmount_bin} was not found"),
-        );
+        report.error("ratarmount binary", ratarmount_not_found(ratarmount_bin));
     }
 
     if command_available("fusermount3") || command_available("umount") {
@@ -2729,8 +2780,14 @@ pub fn load_source_folder_configs_default() -> Result<Vec<SourceFolderConfig>> {
 
 pub fn load_source_folder_configs_from(path: impl AsRef<Path>) -> Result<Vec<SourceFolderConfig>> {
     let path = path.as_ref();
-    let contents = fs::read_to_string(path)
-        .map_err(|source| ArchiveFsError::io(path.to_path_buf(), source))?;
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        // A settings folder without config.toml is what a fresh installation
+        // looks like: nothing is set yet, not a failure. Only a file that is
+        // there and cannot be read or understood is an error.
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(ArchiveFsError::io(path.to_path_buf(), source)),
+    };
     parse_source_folder_configs(&contents)
 }
 
@@ -3421,8 +3478,10 @@ pub fn mount_root_source_overlap(
     if let Some(overlap) = classify_mount_root_overlap(&lexical_mount, &lexical_source) {
         return Ok(Some(overlap));
     }
-    let resolved_mount = resolve_through_nearest_existing_ancestor(mount_root)?;
-    let resolved_source = resolve_through_nearest_existing_ancestor(source)?;
+    // Through the storage gate: a source on a drive that does not answer
+    // fails the comparison (closed), never holds the caller.
+    let resolved_mount = resolve_answering(mount_root)?;
+    let resolved_source = resolve_answering(source)?;
     Ok(classify_mount_root_overlap(
         &resolved_mount,
         &resolved_source,
@@ -3856,17 +3915,57 @@ pub fn review_source_rebind_default(target: &Path) -> Result<catalogue_health::S
 }
 
 /// Commits a rebind the user reviewed and confirmed. Never scans, never marks
-/// anything Missing, and refuses if anything changed since the review.
+/// anything Missing, and refuses if anything the user was shown has changed.
+///
+/// Any write to the library since the review makes it out of date, also
+/// EmuWiz's own work in the background on other games. The folder is then
+/// reviewed once more, and only a review that says exactly the same (folder,
+/// drive, former drive, games known and found) counts as the one confirmed.
+///
+/// When the folder is proven to be on the same drive under another device
+/// number, the saved checks of its games are first carried over to it, in small
+/// steps that let others write; the answer says so. Should the folder then not
+/// be confirmed, the error says how many games' checks were carried over.
 pub fn rebind_source_after_review_at(
     database_path: &Path,
     review: &catalogue_health::SourceRebindReview,
-) -> Result<()> {
-    Database::open_or_create(database_path)?.confirm_source_rebind(review)
+) -> Result<catalogue_health::SavedChecks> {
+    let mut database = Database::open_or_create(database_path)?;
+    let mut carried = database.carry_saved_checks(review);
+    let confirmed = if let Some(error) = carried.not_now.take() {
+        Err(error)
+    } else {
+        match database.confirm_source_rebind(review) {
+            Err(error)
+                if error
+                    .to_string()
+                    .contains(catalogue_health::REBIND_REVIEW_AGAIN) =>
+            {
+                match database.review_source_rebind(review.source_id) {
+                    Ok(now) if now.says_the_same_as(review) => database.confirm_source_rebind(&now),
+                    _ => Err(error),
+                }
+            }
+            done => done,
+        }
+    };
+    match confirmed {
+        Ok(()) => {
+            database.finish_saved_checks(review.source_id, &carried);
+            Ok(carried.checks)
+        }
+        Err(error) if carried.games > 0 => Err(ArchiveFsError::Database(format!(
+            "{error}. {}{}",
+            catalogue_health::CHECKS_CARRIED_OVER,
+            carried.games
+        ))),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn rebind_source_after_review_default(
     review: &catalogue_health::SourceRebindReview,
-) -> Result<()> {
+) -> Result<catalogue_health::SavedChecks> {
     rebind_source_after_review_at(&default_database_path()?, review)
 }
 
@@ -4269,13 +4368,13 @@ pub fn scan_source_folder_at(
             ))
         })?;
 
-    let summary = database::scan_and_persist_folders_excluding_mount_root(
+    let mut summary = database::scan_and_persist_folders_excluding_mount_root(
         &mut database,
         std::slice::from_ref(&folder),
         triggered_by,
         &configured_mount_root_at(config_path)?,
     )?;
-    ScanControl::run_unwatched(|control| {
+    summary.arcade_check_note = ScanControl::run_unwatched(|control| {
         refresh_configured_mame_arcade_identity(&mut database, &[target.to_path_buf()], control)
     })?;
     Ok(summary)
@@ -4428,6 +4527,8 @@ pub fn resume_scan_controlled(
                 .map(|source| source.path)
                 .collect();
             let mut database = Database::open_or_create(&database_path)?;
+            // A resumed check has no summary to carry the sentence; the
+            // reason is in the log.
             refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
             Ok(None)
         }
@@ -4485,7 +4586,7 @@ pub fn scan_all_enabled_sources_at_controlled(
         .filter(|folder| only.is_none_or(|only| only.contains(&folder.path)))
         .cloned()
         .collect();
-    let summary = database::scan_and_persist_folders_controlled(
+    let mut summary = database::scan_and_persist_folders_controlled(
         &mut database,
         &scanned,
         triggered_by,
@@ -4501,7 +4602,8 @@ pub fn scan_all_enabled_sources_at_controlled(
         .iter()
         .map(|folder| folder.path.clone())
         .collect::<Vec<_>>();
-    refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
+    summary.arcade_check_note =
+        refresh_configured_mame_arcade_identity(&mut database, &paths, control)?;
     Ok(summary)
 }
 
@@ -4510,42 +4612,95 @@ pub fn scan_all_enabled_sources_at_controlled(
 /// non-MAME sources are simply not launch-authorizing and never produce
 /// guessed identity. Raw members are only used by the bounded join to build
 /// one logical set record.
+///
+/// This is a follow-up to a scan that already finished, so it never fails it:
+/// a missing, unreadable or wrong catalogue, unreadable DAT settings or a
+/// join that cannot run for one arcade folder leave the earlier saved results
+/// exactly as they are and come back as ONE plain sentence for the scan's
+/// result. A scan without any arcade folder never looks at the catalogue and
+/// says nothing.
 fn refresh_configured_mame_arcade_identity(
     database: &mut Database,
     roots: &[PathBuf],
     control: &mut ScanControl<'_>,
-) -> Result<()> {
-    let config_path = dat::sources::default_dat_sources_config_path()?;
-    let config = dat::sources::load_dat_sources_config_from(config_path)?;
+) -> Result<Option<String>> {
+    refresh_mame_arcade_identity_with(
+        dat::sources::default_dat_sources_config_path(),
+        database,
+        roots,
+        control,
+    )
+}
+
+const ARCADE_NOT_CHECKED: &str = "Arcade games were not checked";
+
+fn refresh_mame_arcade_identity_with(
+    config_path: Result<PathBuf>,
+    database: &mut Database,
+    roots: &[PathBuf],
+    control: &mut ScanControl<'_>,
+) -> Result<Option<String>> {
+    // Arcade folders first: no arcade folder, no look at the catalogue.
+    let arcade_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| {
+            if root
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("arcade"))
+            {
+                root.clone()
+            } else {
+                root.join("arcade")
+            }
+        })
+        .filter(|arcade_root| arcade_root.is_dir())
+        .collect();
+    if arcade_roots.is_empty() {
+        return Ok(None);
+    }
+    let config = match config_path.and_then(dat::sources::load_dat_sources_config_from) {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!("arcade check skipped: the DAT settings could not be read: {error}");
+            return Ok(Some(format!(
+                "{ARCADE_NOT_CHECKED}: the catalogue settings could not be read. Open DAT Catalogues to look at them."
+            )));
+        }
+    };
     let Some(source) = config
         .sources
         .unwrap_or_default()
         .into_iter()
         .find(|source| source.id == "mame-0-174-arcade-xml" && source.enabled.unwrap_or(true))
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let dat = dat::mame_arcade_join::load_verified_mame_0174(Path::new(&source.path))
-        .map_err(ArchiveFsError::Config)?;
+    let dat = match dat::mame_arcade_join::load_verified_mame_0174(Path::new(&source.path)) {
+        Ok(dat) => dat,
+        Err(error) => {
+            log::warn!(
+                "arcade check skipped: the MAME catalogue {} cannot be used: {error}",
+                source.path
+            );
+            let why = if Path::new(&source.path).exists() {
+                "the MAME catalogue file could not be read or is not the expected one"
+            } else {
+                "the MAME catalogue file could not be found"
+            };
+            return Ok(Some(format!(
+                "{ARCADE_NOT_CHECKED}: {why}. Open DAT Catalogues to fix it."
+            )));
+        }
+    };
     let audited_at = format!("{:?}", std::time::SystemTime::now());
-    for root in roots {
+    let mut note = None;
+    for arcade_root in &arcade_roots {
         if control.stopped() {
             control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
-            return Ok(());
-        }
-        let arcade_root = if root
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("arcade"))
-        {
-            root.clone()
-        } else {
-            root.join("arcade")
-        };
-        if !arcade_root.is_dir() {
-            continue;
+            return Ok(note);
         }
         // Member hashes are reused only where a replaced file shows.
-        let mut reader = if identity_source::hashing::storage_is_weak(&arcade_root) {
+        let mut reader = if identity_source::hashing::storage_is_weak(arcade_root) {
             dat::mame_arcade_join::PhysicalReader::default()
         } else {
             dat::mame_arcade_join::PhysicalReader::with_cache(
@@ -4555,7 +4710,7 @@ fn refresh_configured_mame_arcade_identity(
         let join_started = std::time::Instant::now();
         let report = dat::mame_arcade_join::join_extracted_arcade_root_controlled(
             &dat,
-            &arcade_root,
+            arcade_root,
             &audited_at,
             &mut reader,
             control,
@@ -4564,13 +4719,31 @@ fn refresh_configured_mame_arcade_identity(
         if let Some(cache) = reader.cache.as_mut() {
             cache.save();
         }
-        let Some(report) = report.map_err(ArchiveFsError::Config)? else {
-            control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
-            log::info!(
-                "MAME Arcade check stopped at {}; earlier results kept",
-                arcade_root.display()
-            );
-            return Ok(());
+        let report = match report {
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                control.stopped_at = Some(ScanStoppedAt::ArcadeCheck);
+                log::info!(
+                    "MAME Arcade check stopped at {}; earlier results kept",
+                    arcade_root.display()
+                );
+                return Ok(note);
+            }
+            Err(error) => {
+                // One arcade folder that cannot be checked takes nothing else
+                // with it: its earlier results stay, the rest carries on.
+                log::warn!(
+                    "arcade check skipped for {}: {error}",
+                    arcade_root.display()
+                );
+                note.get_or_insert_with(|| {
+                    format!(
+                        "{ARCADE_NOT_CHECKED} in {}: it could not be read this time. Scan it again later.",
+                        arcade_root.display()
+                    )
+                });
+                continue;
+            }
         };
         log::info!(
             "MAME Arcade join prepared {} logical sets from {} in {:?} ({} members reused, {} read)",
@@ -4599,7 +4772,7 @@ fn refresh_configured_mame_arcade_identity(
             persist_started.elapsed()
         );
     }
-    Ok(())
+    Ok(note)
 }
 
 /// Whether the saved join for this DAT already says exactly what `report`
@@ -6619,7 +6792,11 @@ pub struct RatarmountBackend {
 impl RatarmountBackend {
     pub fn new(ratarmount_bin: impl Into<String>) -> Self {
         Self {
-            ratarmount_bin: ratarmount_bin.into(),
+            // A Ratarmount the person chose always wins; EmuWiz's own is used
+            // only when the plain default command is not found.
+            ratarmount_bin: emulator_download::ratarmount::resolved_ratarmount(
+                &ratarmount_bin.into(),
+            ),
         }
     }
 
@@ -6804,6 +6981,40 @@ enum Followed {
     Folder(scan_links::FolderWalk),
     /// Not followed (a diagnostic says why).
     No,
+}
+
+/// Tells whoever watches a scan a number the scan counts anyway (files looked
+/// at, games saved), at most once every [`ScanWatch::INTERVAL`]. Only the
+/// clock is read for it, so being watched adds no file system call.
+struct ScanWatch<'w> {
+    tell: &'w mut dyn FnMut(u64),
+    last: Instant,
+}
+
+impl<'w> ScanWatch<'w> {
+    /// At most twice a second.
+    const INTERVAL: Duration = Duration::from_millis(500);
+
+    fn new(tell: &'w mut dyn FnMut(u64)) -> Self {
+        Self {
+            tell,
+            last: Instant::now(),
+        }
+    }
+
+    /// Whether a report is due, this long after the last one.
+    fn due(since_last: Duration) -> bool {
+        since_last >= Self::INTERVAL
+    }
+
+    /// Called for every file or game with the count so far: cheap enough for
+    /// the scan's inner loops.
+    fn count(&mut self, so_far: u64) {
+        if Self::due(self.last.elapsed()) {
+            self.last = Instant::now();
+            (self.tell)(so_far);
+        }
+    }
 }
 
 pub struct ArchiveScanner<'a> {
@@ -7336,6 +7547,22 @@ impl<'a> ArchiveScanner<'a> {
         fingerprints: &[(i64, ScanFingerprint)],
         additional_excluded_roots: &[PathBuf],
     ) -> Result<ArchiveScanDiscovery> {
+        self.scan_archives_watched(fingerprints, additional_excluded_roots, &mut |_: u64| {})
+    }
+
+    /// [`Self::scan_archives_with_cache_excluding`] that also tells
+    /// `looked_at`, at most twice a second, how many files the walk has
+    /// looked at so far. The number is the one the walk counts anyway
+    /// ([`ScanPhaseTimings::candidates`]) and only the clock is read for it,
+    /// so watching a walk adds no file system call. A walk shorter than half
+    /// a second may tell nothing: the discovery it returns has the final
+    /// count.
+    pub fn scan_archives_watched(
+        &self,
+        fingerprints: &[(i64, ScanFingerprint)],
+        additional_excluded_roots: &[PathBuf],
+        looked_at: &mut dyn FnMut(u64),
+    ) -> Result<ArchiveScanDiscovery> {
         info!(
             "starting archive scan across {} source folder(s)",
             self.config.source_folders.len()
@@ -7354,6 +7581,7 @@ impl<'a> ArchiveScanner<'a> {
                 links.trust_mount_of(source);
             }
         }
+        let mut watch = ScanWatch::new(looked_at);
         for (source_index, source) in self.config.source_folders.iter().enumerate() {
             if discovery.stopped {
                 break;
@@ -7370,13 +7598,14 @@ impl<'a> ArchiveScanner<'a> {
             excluded_roots.extend(mount_root_scan_exclusions(source, &self.config.mount_root));
             excluded_roots.sort();
             excluded_roots.dedup();
-            self.scan_source(
+            self.scan_source_watched(
                 source,
                 source,
                 &mut discovery,
                 source_id,
                 &fingerprint_map,
                 &excluded_roots,
+                &mut watch,
             )?;
         }
         self.fold_linked_rows(&mut discovery);
@@ -7573,6 +7802,29 @@ impl<'a> ArchiveScanner<'a> {
         fingerprints: &HashMap<(i64, PathBuf), &ScanFingerprint>,
         excluded_roots: &[PathBuf],
     ) -> Result<()> {
+        self.scan_source_watched(
+            source_root,
+            source,
+            discovery,
+            source_id,
+            fingerprints,
+            excluded_roots,
+            &mut ScanWatch::new(&mut |_: u64| {}),
+        )
+    }
+
+    /// [`Self::scan_source`] that tells `watch` how far the walk has got.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_source_watched(
+        &self,
+        source_root: &Path,
+        source: &Path,
+        discovery: &mut ArchiveScanDiscovery,
+        source_id: Option<i64>,
+        fingerprints: &HashMap<(i64, PathBuf), &ScanFingerprint>,
+        excluded_roots: &[PathBuf],
+        watch: &mut ScanWatch<'_>,
+    ) -> Result<()> {
         const MAX_SCAN_DEPTH: usize = 128;
 
         let source_identity = validate_source_root(source_root)?;
@@ -7720,6 +7972,7 @@ impl<'a> ArchiveScanner<'a> {
                     return Ok(());
                 }
                 discovery.entries_seen = discovery.entries_seen.saturating_add(1);
+                watch.count(discovery.timings.candidates);
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
@@ -7750,10 +8003,12 @@ impl<'a> ArchiveScanner<'a> {
                     }
                 };
                 // A link set aside by Remove link or a retarget (kept only so
-                // Undo can put it back) is never a game.
+                // Undo can put it back) is never a game, and neither is a
+                // patched copy that Undo took out or that is being built.
                 if path.file_name().is_some_and(|name| {
                     repair::link_repair::is_held_link_name(&name.to_string_lossy())
-                }) {
+                }) || patch_output_recovery::tree::is_kept_copy(&real_path)
+                {
                     continue;
                 }
                 let mut linked = None;
@@ -8838,11 +9093,11 @@ pub(crate) fn revalidate_archive_for_catalogue(archive: &Archive) -> Result<()> 
 
 /// Revalidates an archive before it is saved, resolving the archive from the
 /// pinned root of the nested mount that owns it (`area`: its path,
-/// device/inode and unique mount ID) when it lies inside one. The source
-/// root is still checked.
+/// device/inode, unique mount ID and whether it is an archive mount) when it
+/// lies inside one. The source root is still checked.
 pub(crate) fn revalidate_archive_within(
     archive: &Archive,
-    area: Option<(&Path, (u64, u64), u64)>,
+    area: Option<(&Path, (u64, u64), u64, bool)>,
 ) -> Result<()> {
     let source_identity = validate_source_root(&archive.identity.source_root)?;
     if archive.identity.source_filesystem_device != Some(source_identity.device)
@@ -8862,7 +9117,7 @@ pub(crate) fn revalidate_archive_within(
     // One descriptor-relative resolution (no symlinks, beneath, no xdev): a
     // component swapped after the scan cannot redirect to outside content.
     let (owner, owner_identity, owner_mount) = match area {
-        Some((path, identity, mount_id)) if archive.path.starts_with(path) => {
+        Some((path, identity, mount_id, _)) if archive.path.starts_with(path) => {
             (path, identity, Some(mount_id))
         }
         _ => (
@@ -8917,9 +9172,18 @@ pub(crate) fn revalidate_archive_within(
     } else {
         metadata.is_file()
     };
+    // An archive mount hands out file numbers as it goes and gives a file a new
+    // one once the kernel has forgotten it, which on a long search is ordinary.
+    // There (pinned above by its unique mount ID) the number says nothing about
+    // whether the file changed, so it is not asked; device, size, time and
+    // shape still must match. Any other mount, a writable one above all, keeps
+    // the whole check: a file replaced by one of the same size and time shows
+    // only by its number.
+    let number_can_change = area
+        .is_some_and(|(path, _, _, archive_mount)| archive_mount && archive.path.starts_with(path));
     if !expected_shape
         || archive.identity.filesystem_device != Some(identity.device)
-        || archive.identity.filesystem_inode != Some(identity.inode)
+        || (!number_can_change && archive.identity.filesystem_inode != Some(identity.inode))
         || archive.identity.size_bytes != Some(metadata.len())
         || archive.identity.modified_time != metadata.modified().ok()
     {
@@ -11622,6 +11886,20 @@ fn lazy_unmount_path(path: &Path) -> Result<LazyUnmountTool> {
     )
 }
 
+/// What is said when Ratarmount is not found. A path or name the person
+/// chose that does not exist is named as a wrong setting: EmuWiz does not
+/// quietly use another one instead.
+#[must_use]
+pub fn ratarmount_not_found(configured: &str) -> String {
+    if configured == "ratarmount" {
+        "ratarmount was not found".to_string()
+    } else {
+        format!(
+            "ratarmount_bin is set to {configured}, which was not found. Fix that setting; EmuWiz does not use another Ratarmount in its place"
+        )
+    }
+}
+
 pub fn command_available(command: &str) -> bool {
     let path = Path::new(command);
     if path.is_absolute() || path.components().count() > 1 {
@@ -11721,6 +11999,63 @@ fn read_bounded_output(mut reader: impl Read) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mount_root_comparison_with_a_silent_source_fails_closed_without_waiting() {
+        use crate::bounded_paths::{PathGate, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        let mounted = "/overlap-check-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let source = PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&source, move || held.recv().is_ok()), None);
+        let here = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let compared = with_gate(&gate, || {
+            mount_root_source_overlap(&here.path().join("mnt"), &source)
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let error = compared.expect_err("cannot be compared: fails closed");
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn the_setup_check_names_a_folder_on_a_silent_drive_and_does_not_wait_for_it() {
+        use crate::bounded_paths::{PathGate, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        let mounted = "/setup-check-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let folder = PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&folder, move || held.recv().is_ok()), None);
+        let started = std::time::Instant::now();
+        let found = with_gate(&gate, || inspect_path(&folder));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(!found.is_confirmed_missing(), "never reported as missing");
+        assert!(
+            found
+                .error_detail()
+                .is_some_and(|detail| detail.contains("did not answer")),
+            "{found:?}"
+        );
+        // A healthy folder is still seen as it is.
+        let here = tempfile::tempdir().unwrap();
+        assert!(inspect_path(here.path()).is_directory());
+        release.send(()).unwrap();
+    }
 
     #[test]
     fn central_error_display_preserves_selection_messages() {
@@ -16159,6 +16494,20 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_tells_its_watcher_at_most_twice_a_second() {
+        assert!(!ScanWatch::due(Duration::from_millis(499)));
+        assert!(ScanWatch::due(Duration::from_millis(500)));
+
+        let mut told = Vec::new();
+        let mut tell = |count: u64| told.push(count);
+        let mut watch = ScanWatch::new(&mut tell);
+        // Half a second after the last report the count is passed on as it is.
+        watch.last = Instant::now() - ScanWatch::INTERVAL;
+        watch.count(7);
+        assert_eq!(told, [7]);
+    }
+
+    #[test]
     fn nested_zips_beneath_dot_ngage_are_skipped() {
         let root = test_root("ngage_container_boundary");
         let game_dir = root
@@ -16274,6 +16623,35 @@ mod tests {
             archives.is_empty(),
             "tombstones must not be playable: {archives:?}"
         );
+    }
+
+    /// Only the exact folder name EmuWiz generates is left out; folders the
+    /// player named, however similar, are scanned like any other.
+    #[test]
+    fn scanner_leaves_out_only_emuwiz_own_set_aside_copies() {
+        let root = test_root("scanner_leaves_out_set_aside_copies");
+        let source = root.join("library");
+        let players = [
+            ".emuwiz-patch-tree-my games",
+            ".emuwiz-patch-tree-abc",
+            ".emuwiz-patch-tree-abc123-old",
+            "emuwiz-patch-tree-abc123",
+            ".hidden",
+        ];
+        for name in players.iter().chain(&[".emuwiz-patch-tree-aB3xYz"]) {
+            fs::create_dir_all(source.join(name)).unwrap();
+            fs::write(source.join(name).join("Game.zip"), b"rom").unwrap();
+        }
+        let mut found: Vec<_> = ArchiveScanner::new(&scanner_config(&source))
+            .scan_archives()
+            .unwrap()
+            .into_iter()
+            .map(|archive| archive.path)
+            .collect();
+        found.sort();
+        let mut expected = players.map(|name| source.join(name).join("Game.zip"));
+        expected.sort();
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -19292,3 +19670,31 @@ mod tests {
 
 /// Read-only optical/floppy/tape release and media topology planning.
 pub mod media_set;
+
+#[cfg(test)]
+mod missing_config_tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_folder_without_config_toml_means_nothing_is_set_yet() {
+        let folder = tempfile::tempdir().unwrap();
+        let found = load_source_folder_configs_from(folder.path().join("config.toml")).unwrap();
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_config_toml_that_cannot_be_understood_is_still_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::write(&path, "[[source]\nbroken").unwrap();
+        assert!(load_source_folder_configs_from(&path).is_err());
+    }
+
+    #[test]
+    fn a_config_toml_that_is_a_folder_is_still_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::create_dir(&path).unwrap();
+        assert!(load_source_folder_configs_from(&path).is_err());
+    }
+}

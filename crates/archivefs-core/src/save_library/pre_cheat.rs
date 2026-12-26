@@ -509,6 +509,10 @@ fn protect_as(
     guard: &Guard,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Protection, String> {
+    // One fresh look with a time limit at the save's drive and at the drive
+    // the backup goes to: one that does not answer is refused at once.
+    crate::bounded_paths::refuse_unless_answering(&location.path)?;
+    crate::bounded_paths::refuse_unless_answering(root)?;
     // Decided from the mount table before the save itself is touched.
     let place = guard.place(&location.path);
     if place.absent && !place.through_link && place.storage != Storage::Remote {
@@ -531,7 +535,10 @@ fn protect_as(
             EmulatorUseStatus::Running => return Err(explain(&SaveSnapshotError::EmulatorRunning)),
             EmulatorUseStatus::CardInUse => return Err(explain(&SaveSnapshotError::CardInUse)),
             EmulatorUseStatus::Unknown => {
-                return Err(explain(&SaveSnapshotError::EmulatorUseUnknown));
+                return Err(explain_at(
+                    &SaveSnapshotError::EmulatorUseUnknown,
+                    &location.path,
+                ));
             }
         }
         return Ok(Protection::Reused(newest.snapshot));
@@ -562,7 +569,7 @@ fn protect_as(
             }
             Err(SaveSnapshotError::InvalidPath { detail, .. })
                 if detail == "snapshot id already exists" => {}
-            Err(error) => return Err(explain(&error)),
+            Err(error) => return Err(explain_at(&error, &location.path)),
         }
     }
     Err("too many snapshots were made for this save in one second".into())
@@ -698,6 +705,18 @@ pub(crate) fn explain(error: &SaveSnapshotError) -> String {
             "EmuWiz cannot prove the emulator is closed, so the save cannot be kept first".into()
         }
         other => other.to_string(),
+    }
+}
+
+/// [`explain`], except that "cannot prove the emulator is closed" on a
+/// network or special drive says why, and names the copy to this computer.
+/// The refusal itself is unchanged.
+fn explain_at(error: &SaveSnapshotError, save: &Path) -> String {
+    match error {
+        SaveSnapshotError::EmulatorUseUnknown => {
+            crate::save_storage_guard::closure_unknown_words(save, explain(error))
+        }
+        other => explain(other),
     }
 }
 

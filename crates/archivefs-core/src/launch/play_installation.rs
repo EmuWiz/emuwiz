@@ -147,6 +147,11 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
             Ok(roots) => xemu(profile_id, &roots),
             Err(error) => gone("xemu", error),
         },
+        LaunchTarget::Standalone {
+            adapter_id: "duckstation",
+            profile_id,
+            ..
+        } => duckstation::for_candidate(profile_id),
         LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
             emulator: (*adapter_id).to_string(),
         },
@@ -254,6 +259,7 @@ fn answer_for_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
             Ok(roots) => xemu(profile_id, &roots),
             Err(error) => gone("xemu", error),
         },
+        "duckstation" => duckstation::by_profile(profile_id),
         other => PlayInstallation::NotYetShared {
             emulator: other.to_string(),
         },
@@ -287,6 +293,7 @@ pub fn installations_of(emulator: &str) -> Vec<(String, PlayInstallation)> {
                     .collect()
             })
             .unwrap_or_default(),
+        "duckstation" => duckstation::profile_ids(),
         _ => Vec::new(),
     };
     let mut answers: Vec<(String, PlayInstallation)> = profile_ids
@@ -345,6 +352,10 @@ pub fn installation_play_uses(emulator: &str) -> PlayInstallation {
             Ok(roots) => pcsx2_play_uses(&roots),
             Err(error) => gone("pcsx2", error),
         },
+        "duckstation" => match duckstation::DuckStationPlayInputs::from_environment() {
+            Ok(inputs) => duckstation::duckstation_play_uses(&inputs),
+            Err(error) => gone("duckstation", error),
+        },
         other => PlayInstallation::NotYetShared {
             emulator: other.to_string(),
         },
@@ -364,7 +375,23 @@ pub fn xemu_play_uses(
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
 ) -> PlayInstallation {
-    match crate::launch::xemu_choice(roots, remembered) {
+    xemu_play_uses_with(
+        roots,
+        crate::launch::XemuDecisionInputs {
+            choice_profile: None,
+            remembered,
+        },
+    )
+}
+
+/// [`xemu_play_uses`] with the player's choice for the system.
+#[must_use]
+pub fn xemu_play_uses_with(
+    roots: &XemuProfileDiscoveryRoots,
+    inputs: crate::launch::XemuDecisionInputs<'_>,
+) -> PlayInstallation {
+    let remembered = inputs.remembered;
+    match crate::launch::xemu_choice_with(roots, inputs) {
         Ok(choice) => xemu(&choice.profile_id, roots),
         Err(reason) => {
             let startable = discover_xemu_profiles(roots)
@@ -394,19 +421,31 @@ pub fn xemu_play_uses(
 pub fn xemu_chosen_copy(
     roots: &XemuProfileDiscoveryRoots,
 ) -> Option<Result<crate::patch_manager::XemuProfile, String>> {
-    if emulator_install_choice::get("xemu").is_none()
-        && emulator_install_choice::choices_unreadable().is_none()
-    {
+    let saved = emulator_install_choice::get("xemu").is_some()
+        || emulator_install_choice::choices_unreadable().is_some();
+    // The programs Play was told to use (the older program setting, or an
+    // EmuWiz-managed copy): a choice too when none is saved, so every route
+    // gives the same answer as Play. A saved choice always wins over them.
+    let pinned: &[PathBuf] = if saved {
+        &[]
+    } else {
+        &roots.explicit_executables
+    };
+    if !saved && pinned.is_empty() {
         return None;
     }
     let mut bound: Vec<_> = discover_xemu_profiles(roots)
         .profiles
         .into_iter()
-        .filter(|profile| resolve_xemu_native_launch_binding(profile).is_ok())
+        .filter(|profile| {
+            resolve_xemu_native_launch_binding(profile)
+                .is_ok_and(|binding| pinned.is_empty() || pinned.contains(&binding.executable))
+        })
         .collect();
     Some(match (bound.pop(), bound.is_empty()) {
         (Some(one), true) => Ok(one),
         (Some(_), false) => Err("more than one xemu matches the copy you chose".into()),
+        (None, _) if !saved => Err("the xemu set for EmuWiz can't be started".into()),
         (None, _) => Err(why_nothing_starts("xemu")),
     })
 }
@@ -672,6 +711,9 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
 
 #[path = "play_installation_retroarch.rs"]
 mod retroarch;
+
+#[path = "play_installation_duckstation.rs"]
+pub mod duckstation;
 
 #[cfg(test)]
 #[path = "play_installation_tests.rs"]

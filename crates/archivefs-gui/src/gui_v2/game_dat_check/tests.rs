@@ -1,7 +1,8 @@
 //! One-game DAT check and the Game Details verification panel, on the real
 //! verified-game fixture (production scan, audit and save; disposable profile).
 use super::super::game_verification_guidance::{
-    Action, Guidance, dat_verified_now, explain, file_state, freshness, saved_evidence,
+    Action, Guidance, Outcome, checked_already, dat_verified_now, explain, file_state, freshness,
+    saved_evidence,
 };
 use super::super::library::Game;
 use super::super::routes::Route;
@@ -10,14 +11,16 @@ use super::*;
 use archivefs_core::Database;
 use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
 use archivefs_core::dat::sources::{DatSourceRegistry, load_dat_sources_config_from};
+use eframe::egui;
 use std::time::{Duration, Instant};
 
 /// The profile's catalogues, with the fixture DAT assigned to the game's
 /// system as a person does when registering it.
 fn inputs(f: &VerifiedGame) -> Inputs {
     let mut config = load_dat_sources_config_from(f.profile.join("dat_sources.toml")).unwrap();
-    let platform = f
-        .game()
+    // In a ZIP it is not at the fixture's own path.
+    let game = f.game().or_else(|| f.library().games.first().cloned());
+    let platform = game
         .and_then(|game| archivefs_core::canonical_platform_for_alias(&game.platform))
         .expect("fixture game has a known system")
         .to_string();
@@ -49,6 +52,60 @@ fn inputs(f: &VerifiedGame) -> Inputs {
             managed_root: f.profile.join("managed-dats"),
         },
         trusted: TrustedRoots::none(),
+    }
+}
+
+/// A file a catalogue lists exactly, that was checked as an arcade set as well:
+/// no page may look at the arcade answer first.
+#[test]
+fn a_verified_file_that_is_also_an_arcade_set_is_verified_on_every_page() {
+    let f = VerifiedGame::new();
+    let id = game(&f).archive.id;
+    let catalogues = archivefs_core::dat::configured_catalogues::load_configured_catalogues(
+        &f.profile.join("dat_sources.toml"),
+    );
+    let name = || {
+        let database = Database::open_read_only(&f.database).unwrap();
+        database.dat_name_decision(id, &catalogues).unwrap()
+    };
+    let alone = name();
+    for state in ["complete", "incomplete"] {
+        let database = rusqlite::Connection::open(&f.database).unwrap();
+        database
+            .execute(
+                "INSERT OR REPLACE INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,ecosystem,set_state_json,dependency_state_json,audited_at) \
+                 VALUES(?1,x'01','arcade','A','\"m_a_m_e_arcade\"',?2,'\"not_applicable\"','now')",
+                rusqlite::params![id, format!("\"{state}\"")],
+            )
+            .unwrap();
+        drop(database);
+        let library = f.library();
+        assert!(library.identity_context.matched.contains(&id), "both");
+        let game = library.game(id).unwrap();
+        // Game Details and the library's lists.
+        assert_eq!(game.dat_identity_summary(), "Verified");
+        assert_eq!(Outcome::of(panel(&f, game).reason), Outcome::Verified);
+        // Identify Games.
+        let cards =
+            super::super::identity_review_page::summarize_platform(&library, &game.platform);
+        assert_eq!((cards.verified, cards.matched), (1, 0));
+        // Home, the catalogue page and Mr Wizzy.
+        assert_eq!(library.verification.verified, 1);
+        let facts = super::super::ask_wizzy_state::collection_summary(&library);
+        assert_eq!(facts.verified_games, Some(1));
+        let loaded = inputs(&f);
+        let counts = archivefs_core::dat::collection_counts::collection_counts(
+            &f.database,
+            loaded.inventory.inputs(),
+        )
+        .unwrap();
+        assert_eq!((counts.verified, counts.arcade_sets_checked), (1, 0));
+        assert_eq!(counts.by_game.get(&id), None, "nothing to explain");
+        // Problems & Repair.
+        let problems = super::super::problems::ProblemSummary::from_library(&library, None);
+        assert_eq!(problems.attention_count(), 0);
+        // Rename Games.
+        assert_eq!(name(), alone, "{state}");
     }
 }
 
@@ -629,9 +686,13 @@ mod one_action_in_game_details {
         assert!(
             strings
                 .iter()
-                .any(|line| line == "Verification: Not checked yet")
+                .any(|line| line == "Catalogue check: Not checked yet")
         );
-        assert!(!strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            !strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         // Bound already, so painting the check page reads no real inventory.
         app.game_dat_check.target = Some(Target::of(&game));
         click(&context, &mut app, "Verify this game");
@@ -649,7 +710,11 @@ mod one_action_in_game_details {
         let strings = shown(&context, &mut app);
         assert_eq!(count(&strings, "Re-check this game"), 1, "{strings:?}");
         assert_eq!(count(&strings, "Verify this game"), 0);
-        assert!(strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         // The card's own action is the saved result, not another check.
         assert!(
             strings
@@ -666,12 +731,69 @@ mod one_action_in_game_details {
         let mut app = details(&context, f.library(), legacy.archive.id, card);
         let strings = shown(&context, &mut app);
         assert_eq!(count(&strings, "Re-check this game"), 1, "{strings:?}");
-        assert!(!strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            !strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         assert!(strings.iter().any(|line| line
             == "To check it, use Re-check this game under More for this game."));
         app.game_dat_check.target = Some(Target::of(&legacy));
         click(&context, &mut app, "Re-check this game");
         assert_eq!(app.router.current, Route::GameCheck(legacy.archive.id));
+    }
+
+    /// The owner's words: "recommends repeating the unsuccessful check".
+    #[test]
+    fn a_game_in_no_catalogue_offers_a_catalogue_until_one_changes() {
+        let f = VerifiedGame::built(RomState::Mismatched);
+        let (_, finding) = super::check(&f, &super::game(&f));
+        assert_eq!(finding, Finding::NoMatch);
+        let game = super::game(&f);
+        let now = || {
+            let database = Database::open_read_only(&f.database).unwrap();
+            let loaded = super::inputs(&f);
+            let answered = archivefs_core::dat::reaudit::answered_before(
+                &database,
+                loaded.inventory.inputs(),
+                &game.archive,
+            )
+            .unwrap();
+            super::super::super::game_verification_guidance::unless_answered(
+                panel(&f, &game),
+                answered.as_ref(),
+            )
+        };
+        let card = now();
+        assert_eq!(card.action, Action::AddCatalogue, "{card:?}");
+        let context = egui::Context::default();
+        let mut app = details(&context, f.library(), game.archive.id, card);
+        let strings = shown(&context, &mut app);
+        assert_eq!(count(&strings, "Add a catalogue"), 1, "{strings:?}");
+        assert!(strings.iter().any(|line| line.starts_with("Checked on 2")));
+        assert!(!strings.iter().any(|line| line.starts_with("To check it")));
+        // Still there for whoever wants it, under "More for this game".
+        assert_eq!(count(&strings, "Re-check this game"), 1, "{strings:?}");
+        click(&context, &mut app, "Add a catalogue");
+        assert_eq!(app.router.current, Route::Section(Section::Dat));
+
+        // The catalogue is updated: now another check can find something.
+        let list = std::fs::read_to_string(&f.dat).unwrap();
+        std::fs::write(
+            &f.dat,
+            list.replace("</datafile>", "<!-- newer --></datafile>"),
+        )
+        .unwrap();
+        let card = now();
+        assert_eq!(card.action, Action::Recheck, "{card:?}");
+        let mut app = details(&context, f.library(), game.archive.id, card);
+        let strings = shown(&context, &mut app);
+        assert_eq!(count(&strings, "Add a catalogue"), 0, "{strings:?}");
+        assert!(
+            strings
+                .iter()
+                .any(|line| line.contains("Re-check this game under More"))
+        );
     }
 
     #[test]
@@ -698,7 +820,10 @@ mod one_action_in_game_details {
         let mut app = open(&context);
         let strings = shown(&context, &mut app);
         let summary = crate::gui_v2::pages::system_check_summary_label("SNES");
-        assert_eq!(summary, "View SNES check summary");
+        assert_eq!(
+            summary,
+            "View Super Nintendo Entertainment System check summary"
+        );
         assert_eq!(
             count(&strings, "View verification result"),
             1,
@@ -748,9 +873,13 @@ mod one_action_in_game_details {
         assert!(
             strings
                 .iter()
-                .any(|line| line == "Verification: Needs setup")
+                .any(|line| line == "Catalogue check: No game list for this system yet")
         );
-        assert!(!strings.iter().any(|line| line == "Verification: Verified"));
+        assert!(
+            !strings
+                .iter()
+                .any(|line| line == "Catalogue check: Verified")
+        );
         click(&context, &mut app, "Set up verification");
         assert_eq!(app.router.current, Route::PlatformCheck("SNES".into()));
     }
@@ -1082,8 +1211,14 @@ fn two_catalogue_inputs(f: &VerifiedGame) -> Inputs {
     let platform = f
         .game()
         .and_then(|game| archivefs_core::canonical_platform_for_alias(&game.platform))
-        .expect("fixture game has a known system")
-        .to_string();
+        .expect("fixture game has a known system");
+    catalogues_with_another_first(f, platform, "Another Game.sfc")
+}
+
+/// Two catalogues of `platform`: first one that lists only `other`, then the
+/// fixture's own.
+fn catalogues_with_another_first(f: &VerifiedGame, platform: &str, other: &str) -> Inputs {
+    let platform = platform.to_string();
     let decoy_dat = f.dat.with_file_name("decoy.dat");
     std::fs::write(
         &decoy_dat,
@@ -1093,7 +1228,7 @@ fn two_catalogue_inputs(f: &VerifiedGame) -> Inputs {
              <description>Nintendo - Super Nintendo Entertainment System</description>\
              <version>2</version><author>No-Intro</author><homepage>No-Intro</homepage>\
              </header><game name=\"Another Game\"><description>Another Game</description>\
-             <rom name=\"Another Game.sfc\" size=\"1\" crc=\"00000000\" sha1=\"{}\"/></game></datafile>",
+             <rom name=\"{other}\" size=\"1\" crc=\"00000000\" sha1=\"{}\"/></game></datafile>",
             "0".repeat(40)
         ),
     )
@@ -1218,4 +1353,253 @@ fn a_fallback_catalogue_that_cannot_be_read_never_turns_no_match_into_an_error()
         "{:?}",
         finished.skipped
     );
+}
+
+/// One press checks the game from start to finish and ends once.
+#[test]
+fn a_check_by_itself_needs_no_further_press() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let loaded = inputs(&f);
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+    assert!(state.checks_by_itself(game.archive.id));
+    assert_eq!(state.take_ended_by_itself(), None);
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("the check failed");
+    };
+    assert_eq!(finished.finding, Finding::Verified);
+    assert_eq!(state.take_ended_by_itself(), Some(game.archive.id));
+    assert_eq!(state.take_ended_by_itself(), None);
+}
+
+/// A just-downloaded catalogue has no saved system yet: its own header names
+/// it, and the engine proves that again.
+#[test]
+fn a_check_by_itself_uses_a_catalogue_whose_header_names_the_system() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let mut loaded = inputs(&f);
+    for entry in loaded.inventory.local_registry.entries().to_vec() {
+        loaded
+            .inventory
+            .local_registry
+            .get_mut(&entry.id)
+            .unwrap()
+            .set_platform_by_person(None);
+    }
+    let mut state = State::default();
+    state.check_by_itself(Target::of(&game), move || Ok(loaded));
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("the check failed");
+    };
+    assert_eq!(finished.finding, Finding::Verified);
+    assert!(state.assignable.is_some());
+}
+
+/// The fixture's game in a ZIP, in a folder that names its system.
+fn zipped() -> (VerifiedGame, Game) {
+    use std::io::Write;
+    let f = VerifiedGame::unregistered(super::super::verified_game_fixture::RomState::Normal);
+    let bytes = std::fs::read(&f.rom).unwrap();
+    std::fs::remove_file(&f.rom).unwrap();
+    let folder = f.roms.join("snes");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("Synthetic Hero (World).zip");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file(
+            super::super::verified_game_fixture::ROM_FILE,
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+    writer.write_all(&bytes).unwrap();
+    writer.finish().unwrap();
+    f.register_source();
+    f.scan();
+    let game = f
+        .library()
+        .games
+        .first()
+        .cloned()
+        .expect("the ZIP is listed");
+    assert_eq!(game.archive.absolute_path, path);
+    (f, game)
+}
+
+/// As "C64 - Games - [D64]" before "[TAP]": the first catalogue lists another
+/// kind of file, so it cannot answer for this one, loose or in a ZIP.
+#[test]
+fn a_check_by_itself_goes_past_a_catalogue_of_another_format() {
+    for in_zip in [false, true] {
+        let (f, game) = if in_zip {
+            zipped()
+        } else {
+            let f = VerifiedGame::new();
+            strip_proof(&f);
+            let game = game(&f);
+            (f, game)
+        };
+        let loaded = catalogues_with_another_first(&f, "SNES", "Another Game.fig");
+        let mut state = State::default();
+        assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+        wait(&mut state, |stage| {
+            matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+        });
+        assert_eq!(state.catalogues.len(), 2);
+        let Stage::Finished(finished) = &state.stage else {
+            panic!("in a ZIP: {in_zip}: the first catalogue ended the check");
+        };
+        assert_eq!(finished.finding, Finding::Verified, "in a ZIP: {in_zip}");
+        assert_eq!(
+            state.choice,
+            Some(CatalogueRef::local(
+                super::super::verified_game_fixture::DAT_SOURCE_ID.to_owned()
+            )),
+            "the first one was tried before"
+        );
+    }
+}
+
+/// When no catalogue can answer, the check ends with why.
+#[test]
+fn a_check_by_itself_that_no_catalogue_answers_says_why() {
+    for in_zip in [false, true] {
+        let (f, game) = if in_zip {
+            zipped()
+        } else {
+            let f = VerifiedGame::new();
+            let game = game(&f);
+            (f, game)
+        };
+        let mut loaded = catalogues_with_another_first(&f, "SNES", "Another Game.fig");
+        let own = super::super::verified_game_fixture::DAT_SOURCE_ID;
+        let registry = &mut loaded.inventory.local_registry;
+        registry.get_mut(own).unwrap().enabled = false;
+        let mut state = State::default();
+        state.check_by_itself(Target::of(&game), move || Ok(loaded));
+        wait(&mut state, |stage| {
+            matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+        });
+        match &state.stage {
+            Stage::Failed(why) => {
+                assert!(!in_zip);
+                assert!(why.contains("Format not represented"), "{why}");
+            }
+            Stage::Finished(finished) => {
+                assert!(in_zip);
+                assert!(
+                    matches!(&finished.finding, Finding::NotChecked(why) if !why.is_empty()),
+                    "{:?}",
+                    finished.finding
+                );
+                // The game's own page knows about this check afterwards.
+                let database = Database::open_read_only(&f.database).unwrap();
+                let said = checked_already(&game, &database, &[]).expect("it was checked");
+                let checked = said.checked.as_deref().unwrap_or_default();
+                assert!(checked.starts_with("Checked on 2"), "{checked}");
+                assert_eq!(
+                    Outcome::of(said.reason) == Outcome::CheckedWithoutMatch,
+                    finished.finding.not_in_this_catalogue(),
+                    "{:?}",
+                    finished.finding
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(state.take_ended_by_itself(), Some(game.archive.id));
+    }
+}
+
+/// "Cancel check" also works before the game is read.
+#[test]
+fn a_check_by_itself_can_be_cancelled_while_it_is_prepared() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let (go, wait_for) = mpsc::channel::<()>();
+    let mut state = State::default();
+    state.check_by_itself(Target::of(&game), move || {
+        let _ = wait_for.recv();
+        Err("too late".into())
+    });
+    state.cancel();
+    assert!(!state.busy());
+    assert!(!state.checks_by_itself(game.archive.id));
+    drop(go);
+    state.poll();
+    assert!(matches!(state.stage, Stage::Loading), "nothing failed");
+    assert_eq!(state.take_ended_by_itself(), None);
+
+    // It can be started again, and be cancelled while the preview is made.
+    let mut state = opened(&f, &game);
+    state.by_itself = true;
+    state.preview();
+    assert!(matches!(state.stage, Stage::Previewing));
+    state.cancel();
+    state.poll();
+    assert!(!state.busy());
+    assert!(matches!(state.stage, Stage::Choose));
+    assert_eq!(state.take_ended_by_itself(), None);
+    assert!(!state.take_saved());
+}
+
+/// Checked again with a catalogue that does not list it: what another
+/// catalogue confirmed for the unchanged file stays, on both pages.
+#[test]
+fn a_check_that_settles_nothing_leaves_an_earlier_confirmed_result_standing() {
+    let (f, game) = zipped();
+    let mut loaded = catalogues_with_another_first(&f, "SNES", "Another Game.fig");
+    let first = loaded.clone();
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(first)));
+    let ended = |stage: &Stage| matches!(stage, Stage::Finished(_) | Stage::Failed(_));
+    wait(&mut state, ended);
+    assert!(
+        matches!(&state.stage, Stage::Finished(done) if done.finding == Finding::Verified),
+        "confirmed first"
+    );
+    let saved = dat_rows(&f);
+    let listed = || {
+        f.library()
+            .games
+            .first()
+            .cloned()
+            .expect("the ZIP is listed")
+    };
+    let game = listed();
+    assert!(game.dat_exact.is_some());
+
+    let own = super::super::verified_game_fixture::DAT_SOURCE_ID;
+    let registry = &mut loaded.inventory.local_registry;
+    registry.get_mut(own).unwrap().enabled = false;
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+    wait(&mut state, ended);
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("it was checked");
+    };
+    assert!(finished.finding.not_in_this_catalogue());
+    assert!(finished.still_confirmed);
+    assert_eq!(dat_rows(&f), saved, "the confirmed result is untouched");
+
+    state.confirmed = game.dat_exact.is_some();
+    // Drawn as in the program, whose card titles have a style of their own.
+    let context = egui::Context::default();
+    crate::ui::theme::apply(&context);
+    let output = context.run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            let _ = show(ui, &mut state, game.archive.id);
+        });
+    });
+    let painted = crate::transaction_outcome::test_support::rendered_text(&output);
+    assert!(painted.contains(STILL_CONFIRMED), "{painted}");
+    let game = listed();
+    assert!(game.dat_exact.is_some());
+    assert_eq!(panel(&f, &game).reason, "Verified");
 }

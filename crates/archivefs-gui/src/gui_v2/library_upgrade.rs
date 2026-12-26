@@ -1,12 +1,13 @@
 //! A library that can be shown as it is, but lacks an index the current
 //! version adds, is upgraded only when the person agrees. Declined or failed,
 //! the games stay listed; only saving changes waits for the upgrade.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui;
 
+use super::error_summary::plain_bytes;
 use super::{App, Notice, pages::primary};
 use crate::ui::theme;
 
@@ -22,6 +23,13 @@ pub(super) const FAILED: &str = "The library upgrade did not finish. Your games 
 
 #[derive(Default)]
 pub(super) struct LibraryUpgrade {
+    /// What the safety copy needs and what is free, measured off the window
+    /// thread once per question (`Err` when it could not be measured: the
+    /// question is then asked as before and the core still checks).
+    space: Option<Result<archivefs_core::UpgradeBackupSpace, String>>,
+    measuring: Option<Receiver<Result<archivefs_core::UpgradeBackupSpace, String>>>,
+    /// The folder the last started upgrade's copy goes in, for the notice.
+    backup_folder: Option<PathBuf>,
     declined: bool,
     running: Option<Receiver<Result<(), String>>>,
     failed: Option<String>,
@@ -37,6 +45,7 @@ impl LibraryUpgrade {
 enum Choice {
     Upgrade,
     NotNow,
+    Remeasure,
 }
 
 impl App {
@@ -45,6 +54,7 @@ impl App {
     pub(super) fn start_library_upgrade(&mut self, path: PathBuf) {
         let (answer, running) = std::sync::mpsc::channel();
         self.library_upgrade.failed = None;
+        self.library_upgrade.backup_folder = path.parent().map(Path::to_path_buf);
         let spawned = std::thread::Builder::new()
             .name("library-upgrade".into())
             .spawn(move || {
@@ -105,8 +115,15 @@ impl App {
         match result {
             Ok(()) => {
                 self.notice = Some(Notice {
-                    message: "Your library database was upgraded. A verified backup was kept."
-                        .into(),
+                    message: match &self.library_upgrade.backup_folder {
+                        Some(folder) => format!(
+                            "Your library database was upgraded. A verified backup was kept next to it, in {}.",
+                            folder.display()
+                        ),
+                        None => {
+                            "Your library database was upgraded. A verified backup was kept.".into()
+                        }
+                    },
                     done: true,
                     technical: String::new(),
                 });
@@ -115,9 +132,51 @@ impl App {
                 self.folder_systems.error = None;
                 self.folder_systems.loaded = false;
             }
-            Err(error) => self.library_upgrade.failed = Some(error),
+            Err(error) => {
+                self.library_upgrade.failed = Some(error);
+                // Measured again for the next question: the room may have changed.
+                self.library_upgrade.space = None;
+            }
         }
         context.request_repaint();
+    }
+
+    /// Measures the room for the safety copy once, off the window thread.
+    fn measure_upgrade_space(&mut self, context: &egui::Context, path: &Path) {
+        if let Some(measuring) = &self.library_upgrade.measuring {
+            match measuring.try_recv() {
+                Ok(answer) => {
+                    self.library_upgrade.space = Some(answer);
+                    self.library_upgrade.measuring = None;
+                }
+                Err(TryRecvError::Empty) => {
+                    context.request_repaint_after(Duration::from_millis(200));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.library_upgrade.space = Some(Err("not measured".into()));
+                    self.library_upgrade.measuring = None;
+                }
+            }
+            return;
+        }
+        if self.library_upgrade.space.is_some() || self.library_upgrade.running() {
+            return;
+        }
+        let (answer, measuring) = std::sync::mpsc::channel();
+        let path = path.to_path_buf();
+        let context = context.clone();
+        let started = std::thread::Builder::new()
+            .name("library-upgrade-space".into())
+            .spawn(move || {
+                let _ = answer.send(
+                    archivefs_core::upgrade_backup_space(&path).map_err(|error| error.to_string()),
+                );
+                context.request_repaint();
+            });
+        match started {
+            Ok(_) => self.library_upgrade.measuring = Some(measuring),
+            Err(error) => self.library_upgrade.space = Some(Err(error.to_string())),
+        }
     }
 
     /// Asks, above whatever page is open, while the loaded library waits.
@@ -125,6 +184,12 @@ impl App {
         let Some((path, from)) = self.library.upgrade.clone() else {
             return;
         };
+        self.measure_upgrade_space(ui.ctx(), &path);
+        let space = match &self.library_upgrade.space {
+            Some(Ok(space)) => Some(space.clone()),
+            _ => None,
+        };
+        let short = space.as_ref().is_some_and(|space| space.is_short());
         let ready = self.load_job.is_none()
             && !self.tools.database.upgrading()
             && !self.library_repair.working()
@@ -187,7 +252,7 @@ impl App {
                                 .strong(),
                         );
                         ui.label(SHORT_REASON);
-                        ui.add_enabled_ui(ready, |ui| {
+                        ui.add_enabled_ui(ready && !short, |ui| {
                             if primary(ui, "Upgrade library") {
                                 choice = Some(Choice::Upgrade);
                             }
@@ -196,6 +261,41 @@ impl App {
                             choice = Some(Choice::NotNow);
                         }
                     });
+                    if let Some(space) = &space {
+                        let colour = ui.visuals().text_color();
+                        // The folder's long path wraps inside the banner (it
+                        // once ran past the window's edge and cut the buttons).
+                        if space.is_short() {
+                            crate::ui::page_kit::wrapping_text(
+                                ui,
+                                &format!(
+                                    "Not enough free space for the safety copy: it needs about {}, and {} is free on the drive holding {}. Free some space there, then check again.",
+                                    plain_bytes(space.needed),
+                                    plain_bytes(space.free),
+                                    space.folder.display()
+                                ),
+                                theme::BODY_SIZE,
+                                colour,
+                                true,
+                            );
+                            if ui.button("Check again").clicked() {
+                                choice = Some(Choice::Remeasure);
+                            }
+                        } else {
+                            crate::ui::page_kit::wrapping_text(
+                                ui,
+                                &format!(
+                                    "The safety copy needs about {} free next to your library, in {} ({} is free there).",
+                                    plain_bytes(space.needed),
+                                    space.folder.display(),
+                                    plain_bytes(space.free)
+                                ),
+                                theme::BODY_SIZE,
+                                colour,
+                                false,
+                            );
+                        }
+                    }
                     ui.collapsing("Details", |ui| {
                         ui.label(egui::RichText::new(REASON).size(theme::BODY_SIZE));
                         ui.label(WHAT_HAPPENS);
@@ -209,6 +309,7 @@ impl App {
         match choice {
             Some(Choice::Upgrade) => self.start_library_upgrade(path),
             Some(Choice::NotNow) => self.library_upgrade.declined = true,
+            Some(Choice::Remeasure) => self.library_upgrade.space = None,
             None => {}
         }
     }
@@ -230,7 +331,7 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "DROP INDEX archives_absolute_path; \
-                 DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
+                 DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
             )
             .unwrap();
         path
@@ -283,6 +384,29 @@ mod tests {
         }
     }
 
+    /// A load asked for while the upgrade rewrites the library waits, and
+    /// the library is read exactly once when it has finished.
+    #[test]
+    fn a_load_waits_for_the_upgrade_and_happens_once_after_it() {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        // Connected, so the load is really held back rather than unable to start.
+        let (requests, _seen) = std::sync::mpsc::channel();
+        let (_answers, events) = std::sync::mpsc::channel();
+        app.backend = super::super::backend::Backend::with_channels(requests, events);
+        app.load_job = None;
+        let (done, running) = std::sync::mpsc::channel();
+        app.library_upgrade.running = Some(running);
+        app.load(false);
+        assert!(app.load_job.is_none(), "nothing is read during the upgrade");
+        assert!(app.library_reload_wanted, "the request is kept");
+        assert!(!app.library_reload_due(false));
+        done.send(Ok(())).unwrap();
+        app.poll_library_upgrade(&context);
+        assert!(app.library_reload_due(false));
+        assert!(!app.library_reload_due(false), "and only once");
+    }
+
     fn version(path: &std::path::Path) -> Option<i64> {
         archivefs_core::check_database_health(path).schema_version
     }
@@ -310,7 +434,7 @@ mod tests {
 
         click(&context, &mut app, "Upgrade now");
         finish(&context, &mut app);
-        assert_eq!(version(&path), Some(32));
+        assert_eq!(version(&path), Some(33));
         assert!(app.library_reload_wanted);
     }
 
@@ -380,7 +504,7 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "DROP INDEX archives_absolute_path; \
-                 DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
+                 DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;",
             )
             .unwrap();
 

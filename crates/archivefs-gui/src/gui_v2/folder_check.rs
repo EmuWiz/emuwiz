@@ -224,17 +224,47 @@ enum Judged {
     Checked(String),
 }
 
-fn judged(game: &Game, cartridge: &[&'static str]) -> Judged {
-    if game.archive.platform_source.as_deref() == Some("manual") {
-        return Judged::ChosenByHand;
+/// Judges games one after another, looking each system name up once per
+/// pass: the lookup compares the name with every alias of every system, so
+/// doing it for each of a large library's games held the window for most of
+/// a second when Organise Library opened.
+pub(super) struct Judge<'a> {
+    cartridge: Vec<&'static str>,
+    systems: std::collections::HashMap<&'a str, Option<&'static str>>,
+}
+
+impl<'a> Judge<'a> {
+    pub(super) fn new() -> Self {
+        Self {
+            cartridge: fpc::cartridge_platforms(),
+            systems: std::collections::HashMap::new(),
+        }
     }
-    if game.is_installed_game() {
-        return Judged::Installed;
+
+    fn judged(&mut self, game: &'a Game) -> Judged {
+        if game.archive.platform_source.as_deref() == Some("manual") {
+            return Judged::ChosenByHand;
+        }
+        if game.is_installed_game() {
+            return Judged::Installed;
+        }
+        let system = *self
+            .systems
+            .entry(game.platform.as_str())
+            .or_insert_with(|| archivefs_core::canonical_platform_for_alias(&game.platform));
+        match system {
+            Some(platform) if self.cartridge.contains(&platform) => {
+                Judged::Checked(platform.to_string())
+            }
+            Some(_) => Judged::OtherSystem,
+            None => Judged::Checked(String::new()),
+        }
     }
-    match archivefs_core::canonical_platform_for_alias(&game.platform) {
-        Some(platform) if cartridge.contains(&platform) => Judged::Checked(platform.to_string()),
-        Some(_) => Judged::OtherSystem,
-        None => Judged::Checked(String::new()),
+
+    /// How many system names were looked up (tests).
+    #[cfg(test)]
+    pub(super) fn lookups(&self) -> usize {
+        self.systems.len()
     }
 }
 
@@ -242,11 +272,11 @@ fn judged(game: &Game, cartridge: &[&'static str]) -> Judged {
 /// at all (so they can be identified, or offered as Unknown). A system the
 /// person chose is never second-guessed here.
 pub(super) fn candidates_of(games: &[Game]) -> Vec<Candidate> {
-    let cartridge = fpc::cartridge_platforms();
+    let mut judge = Judge::new();
     let mut out: Vec<Candidate> = games
         .iter()
         .filter_map(|g| {
-            let Judged::Checked(assigned) = judged(g, &cartridge) else {
+            let Judged::Checked(assigned) = judge.judged(g) else {
                 return None;
             };
             Some(Candidate {
@@ -340,14 +370,22 @@ impl Scope {
 }
 
 pub(super) fn scope_of(games: &[Game], older_versions: usize, removed_locations: usize) -> Scope {
-    let cartridge = fpc::cartridge_platforms();
+    scope_judged(games, older_versions, removed_locations, &mut Judge::new())
+}
+
+pub(super) fn scope_judged<'a>(
+    games: &'a [Game],
+    older_versions: usize,
+    removed_locations: usize,
+    judge: &mut Judge<'a>,
+) -> Scope {
     let mut scope = Scope {
         older_versions,
         removed_locations,
         ..Default::default()
     };
     for game in games {
-        match judged(game, &cartridge) {
+        match judge.judged(game) {
             Judged::ChosenByHand => scope.chosen_by_hand += 1,
             Judged::Installed => scope.installed += 1,
             Judged::OtherSystem => scope.other_systems += 1,
@@ -813,7 +851,12 @@ impl App {
         if let Some(error) = &self.folder_check.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
-        self.organise_panel(ui, busy);
+        // Moving or undoing games never starts beside a scan, a rename or an
+        // Undo in History: each changes the same catalogue and files.
+        let other_change = self.load_job.is_some()
+            || self.rename_rule.busy()
+            || self.canonical_organisation_job.is_some();
+        self.organise_panel(ui, busy || other_change);
         let left_here = self.folder_check.left_here.clone();
         let mut open: Option<i64> = None;
         let mut move_one: Option<i64> = None;
@@ -944,6 +987,8 @@ impl App {
     /// the result and Undo.
     fn organise_panel(&mut self, ui: &mut egui::Ui, checking: bool) {
         use super::organise::Phase;
+        // The moves are planned from the library: not while it is read.
+        let loading = self.load_job.is_some();
         let left_here = &self.folder_check.left_here;
         let movable: Vec<Finding> = self
             .folder_check
@@ -973,6 +1018,13 @@ impl App {
         let organise = &mut self.folder_check.organise;
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            // One visible reason above every button that is waiting.
+            if let Some(why) = organise.other_change {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!("Waiting: {why} is running. Moving games and Undo wait until it has finished."),
+                );
+            }
 
             match &organise.phase {
                 Phase::Idle | Phase::Failed(_) | Phase::Done(_) => {
@@ -1009,7 +1061,12 @@ impl App {
                     } else {
                         ui.add(egui::ProgressBar::new(0.0).animate(true));
                     }
-                    for line in super::organise::progress_lines(organise.moving, done, total, stopping) {
+                    let lines = if organise.undoing {
+                        super::organise::undo_progress_lines(done, total, stopping)
+                    } else {
+                        super::organise::progress_lines(organise.moving, done, total, stopping)
+                    };
+                    for line in lines {
                         ui.small(line);
                     }
                     let label = if organise.moving { "Stop after this move" } else { "Not now" };
@@ -1032,6 +1089,15 @@ impl App {
                     summary.collisions,
                     summary.left_alone + summary.blocked
                 ));
+                if summary.retroarch_unsure {
+                    ui.label(super::organise::RETROARCH_UNSURE);
+                }
+                if summary.saves_along > 0 {
+                    ui.label(format!(
+                        "{} save(s) beside these games move with them, keeping their names, so RetroArch still finds them. Undo puts them back too.",
+                        summary.saves_along
+                    ));
+                }
                 for line in super::organise::excluded_lines(excluded) {
                     ui.label(line);
                 }
@@ -1080,7 +1146,7 @@ impl App {
                             }
                         }
                         for (folder, n) in &by_folder {
-                            let new = if folder.exists() { "" } else { " (new folder, created on approval)" };
+                            let new = if organise.existing_folders.contains(folder) { "" } else if organise.unchecked_folders.contains(folder) { " (could not be checked)" } else { " (new folder, created on approval)" };
                             ui.label(format!("{n} game(s) -> {}{new}", folder.display()));
                         }
                         for e in plan.plan.entries.iter().filter(|e| e.status != archivefs_core::dat::rom_organisation::OrganisationStatus::Suggested && e.status != archivefs_core::dat::rom_organisation::OrganisationStatus::AlreadyOrganised).take(50) {
@@ -1098,8 +1164,15 @@ impl App {
                 ui.horizontal(|ui| {
                     let total = summary.to_move + summary.to_unknown + folder_moves;
                     let label = format!("Move {total} game(s)");
-                    if ui.add_enabled(total > 0, egui::Button::new(label)).clicked() {
+                    if ui
+                        .add_enabled(total > 0 && !loading && organise.other_change.is_none(), egui::Button::new(label))
+                        .on_disabled_hover_text("Moving waits until what is running (a scan, a rename or an Undo) has finished.")
+                        .clicked()
+                    {
                         approve = true;
+                    }
+                    if loading {
+                        ui.label(super::library::APPLY_AFTER_LOADING);
                     }
                     if ui.button("Not now").clicked() {
                         discard = true;
@@ -1147,11 +1220,93 @@ impl App {
                     format!("{unreadable} folder-move record(s) cannot be read by this EmuWiz and were left untouched. This EmuWiz never settles them: they need a recovery-capable EmuWiz that reads them, or an explicit administrator decision (see \"Records EmuWiz cannot settle\" in docs/RELEASE_ENGINEERING.md)."),
                 );
             }
+            // Read the journal's completed folder moves on a worker; they stay
+            // listed after a restart, so a folder move is never beyond Undo.
+            if !organise.busy() {
+                organise.list_committed();
+            }
             if (!organise.applied.is_empty() || !organise.applied_folders.is_empty())
-                && !organise.busy()
-                && ui.button("Undo this organisation").clicked()
+                && ui
+                    .add_enabled(!checking && !organise.busy(), egui::Button::new(format!(
+                        "Undo this organisation ({} games and folders)",
+                        organise.last_run_count()
+                    )))
+                    .on_hover_text("Puts back only the last organisation: every game and game folder it moved. Earlier folder moves are listed below, each on its own.")
+                    .on_disabled_hover_text("Wait for what is running (a scan, a rename or an Undo in History) to finish, then Undo.")
+                    .clicked()
             {
                 organise.undo();
+            }
+            let listed = organise.committed.clone().unwrap_or_default();
+            if listed.is_empty() && !organise.stopped_runs.is_empty() && ui.small_button("Look again").clicked() {
+                organise.look_again();
+            }
+            if !listed.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Folder moves you can put back ({}), newest first:", listed.len()));
+                    if ui.small_button("Look again").clicked() {
+                        organise.look_again();
+                    }
+                });
+                ui.small("Games from earlier organisations are undone in History. Organisations that were stopped, and game folders, are put back here.");
+                let shown = if organise.show_all_folder_moves {
+                    listed.len()
+                } else {
+                    super::organise::FOLDER_MOVES_SHOWN.min(listed.len())
+                };
+                for entry in listed.iter().take(shown) {
+                    let record = &entry.record;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(super::organise::folder_move_line(record));
+                        match entry.place {
+                            super::organise::Place::Found => {}
+                            super::organise::Place::NotThere => {
+                                ui.small("Its folder is not where the move left it: Undo will say why.");
+                            }
+                            super::organise::Place::CannotCheckNow => {
+                                ui.small("Its drive did not answer: it cannot be checked now.");
+                            }
+                            super::organise::Place::NotChecked => {
+                                ui.small("Not checked: another folder on the same drive did not answer.");
+                            }
+                            super::organise::Place::NoAccess => {
+                                ui.small("EmuWiz may not look at this place (permission).");
+                            }
+                        }
+                        if ui
+                            .add_enabled(!checking && !organise.busy(), egui::Button::new("Put this folder back"))
+                            .clicked()
+                        {
+                            organise.undo_folder_move(&record.id);
+                        }
+                    });
+                }
+                if listed.len() > shown && ui.small_button(format!("More ({})", listed.len() - shown)).clicked() {
+                    organise.show_all_folder_moves = true;
+                }
+            }
+            let stopped = organise.stopped_runs.clone();
+            if !stopped.is_empty() {
+                ui.label(format!("Stopped organisations with games still moved ({}), newest first:", stopped.len()));
+                let shown = if organise.show_all_folder_moves {
+                    stopped.len()
+                } else {
+                    super::organise::FOLDER_MOVES_SHOWN.min(stopped.len())
+                };
+                for run in stopped.iter().take(shown) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(super::organise::stopped_run_line(run));
+                        if ui
+                            .add_enabled(!checking && !organise.busy(), egui::Button::new("Put these games back"))
+                            .clicked()
+                        {
+                            organise.undo_stopped_run(&run.transaction.transaction_id);
+                        }
+                    });
+                }
+                if stopped.len() > shown && ui.small_button(format!("More ({})", stopped.len() - shown)).clicked() {
+                    organise.show_all_folder_moves = true;
+                }
             }
             if let Some(message) = &organise.undo_message {
                 ui.label(message);
@@ -1166,6 +1321,7 @@ impl App {
             let pick_clicked = ui
                 .add_enabled(!checking && !state.organise.busy(), egui::Button::new("Add a game folder..."))
                 .on_hover_text("For a game stored as a folder (for example a PS3 disc folder): choose its system and EmuWiz moves the whole folder into that system's folder after the preview.")
+                .on_disabled_hover_text("Wait for what is running to finish, then add a game folder.")
                 .clicked();
 if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose one game's folder").pick_folder_if(ui.ctx(), pick_clicked)
             {
@@ -1174,6 +1330,7 @@ if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose one game'
             let pick_clicked = ui
                 .add_enabled(!checking && !state.organise.busy(), egui::Button::new("Add a disc set or file..."))
                 .on_hover_text("For a .cue, .gdi or .m3u (its tracks and discs move with it) or any single game file the library has not identified: choose its system and it joins the preview.")
+                .on_disabled_hover_text("Wait for what is running to finish, then add a disc set or file.")
                 .clicked();
 if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose a disc set (.cue, .gdi, .m3u) or a game file").pick_file_if(ui.ctx(), pick_clicked)
             {

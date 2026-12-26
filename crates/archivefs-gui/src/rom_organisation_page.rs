@@ -54,6 +54,9 @@ pub(crate) struct RomOrganisationPageState {
     /// Candidate source files collected from the configured source folders.
     sources: Vec<PathBuf>,
     unavailable_source_roots: Vec<PathBuf>,
+    /// Of those, the ones whose drive did not answer: not read, and the walk
+    /// counts as incomplete, so nothing on them is planned or changed.
+    silent_source_roots: Vec<PathBuf>,
     /// The configured source folders the candidate walk reads.
     source_roots: Vec<PathBuf>,
     /// Why the last candidate walk did not see everything (file limit, depth
@@ -86,6 +89,14 @@ pub(crate) struct RomOrganisationPageState {
     /// False when the last apply/rollback was not fully resolved (failed, pending
     /// or in-flight entries): the banner must not look like success.
     result_complete: bool,
+    /// Games the last Undo left as they are, with why, and how many games are
+    /// back of how many (History shows them; empty otherwise).
+    last_held: Option<(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )>,
     /// The journal receipt of the last Undo proven complete, for History.
     last_rollback: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
     /// An Undo handle whose journal no longer matched this session's record.
@@ -123,6 +134,10 @@ pub(crate) struct RomOrganisationPageState {
     /// "preferences keep disappearing" footgun never recurs. Cleared on every
     /// successful save / load.
     approval_persistence_warning: Option<String>,
+    /// One sentence for the run when a History record is damaged: an
+    /// unfinished Undo in it is not protected (shown in the preview and the
+    /// result, once).
+    history_notice: Option<String>,
     /// Injected location of the approval sidecar. `None` means the normal
     /// EmuWiz data directory in a production build; a test build with no
     /// injected path performs no approval I/O at all, so a test can never read
@@ -273,6 +288,7 @@ impl RomOrganisationPageState {
             mode: OrganisationMode::MoveRealFile,
             sources: Vec::new(),
             unavailable_source_roots: Vec::new(),
+            silent_source_roots: Vec::new(),
             source_roots: Vec::new(),
             source_scan_incomplete: Vec::new(),
             sources_scanned: true,
@@ -289,6 +305,7 @@ impl RomOrganisationPageState {
             applied_journal_unavailable: applied_journal_unavailable.clone(),
             result_message: None,
             result_complete: true,
+            last_held: None,
             last_rollback: None,
             quarantined_undo: None,
             error_after_changes: false,
@@ -302,6 +319,7 @@ impl RomOrganisationPageState {
             reveal: false,
             pending_preview: false,
             approval_persistence_warning: None,
+            history_notice: None,
             approvals_file: None,
             #[cfg(test)]
             approval_writes: 0,
@@ -377,6 +395,19 @@ impl RomOrganisationPageState {
     /// [`Self::error`].
     pub(crate) fn result_complete(&self) -> bool {
         self.result_complete
+    }
+
+    /// What the last Undo held back: (transaction, games back, games, each
+    /// held game with why).
+    pub(crate) fn last_held(
+        &self,
+    ) -> Option<&(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )> {
+        self.last_held.as_ref()
     }
 
     pub(crate) fn result_message(&self) -> Option<&str> {
@@ -467,6 +498,7 @@ impl RomOrganisationPageState {
         self.undo_not_ready = None;
         self.result_message = None;
         self.result_complete = false;
+        self.last_held = None;
         self.last_rollback = None;
         self.stopped = false;
         self.pending_undo = false;
@@ -489,13 +521,19 @@ impl RomOrganisationPageState {
     /// walk runs on the first Preview (`generate_plan_reporting`) or on
     /// `rescan_sources`, both of which Blue runs on its worker.
     pub(crate) fn load_deferred() -> Self {
+        Self::load_deferred_with(Config::load_default().ok().as_ref())
+    }
+
+    /// [`Self::load_deferred`] from an already-read configuration (`None`:
+    /// none could be read).
+    pub(crate) fn load_deferred_with(config: Option<&Config>) -> Self {
         let mut state = Self {
             sources_scanned: false,
             #[cfg(test)]
             own_source_roots: false,
             ..Self::default()
         };
-        if let Ok(config) = Config::load_default() {
+        if let Some(config) = config {
             state.saved_master_root = config.master_rom_root.clone();
             state.master_root_draft = config
                 .master_rom_root
@@ -503,7 +541,11 @@ impl RomOrganisationPageState {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default();
             state.source_roots = config.source_folders.clone();
-            state.unavailable_source_roots = unavailable_roots(&config.source_folders);
+            // No look at the folders here: this runs on the GUI thread while
+            // the window is being made, and one source on a drive that does
+            // not answer held the whole window black until it answered. The
+            // walk on the worker (`scan_sources_bounded`) finds the
+            // unavailable sources before anything is shown or planned.
         }
         match load_persisted_approved_set(None) {
             Ok(Some(set)) => state.approved = set,
@@ -662,10 +704,22 @@ impl RomOrganisationPageState {
     }
 
     fn scan_sources_bounded(&mut self, max_files: usize, max_depth: usize) {
-        let scan = collect_source_files_reported(&self.source_roots, max_files, max_depth);
+        // Each source is looked at through the storage gate first, so one on
+        // a drive that does not answer is named and left out instead of
+        // holding this walk (and the worker) until that drive answers.
+        let gate = walk_gate();
+        let (judged, scan) = archivefs_core::bounded_paths::with_gate(&gate, || {
+            let judged = judge_roots(&self.source_roots);
+            let scan = collect_source_files_reported(&judged.answered, max_files, max_depth);
+            (judged, scan)
+        });
         self.sources = scan.files;
         self.source_scan_incomplete = scan.incomplete;
-        self.unavailable_source_roots = unavailable_roots(&self.source_roots);
+        for root in &judged.silent {
+            self.source_scan_incomplete.push(did_not_answer(root));
+        }
+        self.unavailable_source_roots = judged.unavailable;
+        self.silent_source_roots = judged.silent;
         self.sources_scanned = true;
     }
 
@@ -697,6 +751,13 @@ impl RomOrganisationPageState {
 
     pub(crate) fn source_scan_incomplete(&self) -> &[String] {
         &self.source_scan_incomplete
+    }
+
+    /// Marks the candidates as not read yet, so the next Preview walks the
+    /// sources again on its worker. For the GUI thread: it reads nothing (a
+    /// walk here held the window while a drive did not answer).
+    pub(crate) fn mark_sources_not_scanned(&mut self) {
+        self.sources_scanned = false;
     }
 
     /// Re-reads the configured source folders and re-scans them for
@@ -777,6 +838,13 @@ impl RomOrganisationPageState {
             self.plan = None;
             return true;
         };
+        // Moving and linking read the library (or link) folder for each
+        // platform folder: asked first, never read on a silent drive.
+        if let Some(refusal) = library_folder_not_answering(&master_root) {
+            self.error = Some(refusal);
+            self.plan = None;
+            return true;
+        }
         progress.phase("Reading your game list", "steps", None);
         let names = NameResolver::load();
         let Some((mut candidates, name_choices)) =
@@ -860,16 +928,31 @@ impl RomOrganisationPageState {
             self.plan = None;
             return true;
         };
+        // Planning a rename in place never reads the library folder (no
+        // platform folder, no disc sets, collisions from the plan alone), so a
+        // silent library folder does not stop it. Only the listing of other
+        // programs' lists reads it, as one bounded step (`finish_plan`).
         let Some(master_root) = self.effective_root() else {
             self.error = Some("configure a master ROM root first".to_string());
             self.plan = None;
             return true;
         };
         // Always listed again: a preview describes the files as they are now.
-        let Some(found) = scope::enumerate_scope(&chosen, &self.source_roots, cancel, progress)
-        else {
+        // Every look of the walk goes through the storage gate: a drive that
+        // stops answering is named and left out, never waited on for ever.
+        let gate = walk_gate();
+        let Some(mut found) = archivefs_core::bounded_paths::with_gate(&gate, || {
+            let judged = judge_roots(&self.source_roots);
+            let mut found = scope::enumerate_scope(&chosen, &judged.answered, cancel, progress)?;
+            found
+                .incomplete
+                .extend(judged.silent.iter().map(|root| did_not_answer(root)));
+            Some(found)
+        }) else {
             return false;
         };
+        found.incomplete.sort();
+        found.incomplete.dedup();
         let database = match default_database_path().and_then(Database::open_read_only) {
             Ok(database) => database,
             Err(_) => {
@@ -921,6 +1004,7 @@ impl RomOrganisationPageState {
         self.not_on_disk = found.not_on_disk;
         self.other_filesystems = found.other_filesystems;
         self.unavailable_source_roots.clear();
+        self.silent_source_roots.clear();
         self.sources_scanned = true;
         self.saved_checks = evidence.checks;
         self.plan_page = 0;
@@ -962,6 +1046,15 @@ impl RomOrganisationPageState {
         // In every mode: files of a disc set an earlier operation left in two
         // places stay blocked until that set is whole again (Undo).
         bulk_guard::block_split_disc_sets(&mut plan, &self.applied_journal);
+        // A new name an Undo that did not finish still needs is blocked.
+        match bulk_guard::block_reserved_names(&mut plan, &self.applied_journal) {
+            Ok(notice) => self.history_notice = notice,
+            Err(reason) => {
+                self.error = Some(reason);
+                self.plan = None;
+                return true;
+            }
+        }
         if stop() {
             return false;
         }
@@ -989,6 +1082,10 @@ impl RomOrganisationPageState {
             .collect();
         // Which other libraries list these games, read only. A test build
         // never reads the user's own playlists, gamelists or RomM records.
+        // ES-DE's ROM folder and the library folder are read here (in every
+        // mode, renaming in place too), so the whole step is one bounded job:
+        // a drive that does not answer gives it up, and the preview then says
+        // these lists were not checked.
         self.external_listing = Default::default();
         if !cfg!(test)
             && external_references_note(plan.mode).is_some()
@@ -1000,26 +1097,30 @@ impl RomOrganisationPageState {
                 None,
             );
             progress.flush();
-            let games = plan
+            let games: std::collections::BTreeSet<PathBuf> = plan
                 .suggested()
                 .map(|entry| entry.source_path.clone())
                 .collect();
-            self.external_listing = external::ExternalListing::read(
-                &games,
-                &home,
-                self.effective_root().as_deref(),
-                &RommTitles::new(load_romm_cache().as_ref()),
-                &stop,
-            );
             let moves: BTreeMap<PathBuf, PathBuf> = plan
                 .suggested()
                 .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
                 .collect();
-            self.external_listing
-                .add_es_de_folder_alternatives(&moves, &home);
-            if let Some(cache) = load_romm_cache() {
-                self.external_listing.add_romm_predictions(&moves, &cache);
-            }
+            let library_root = self.effective_root();
+            self.external_listing = external_listing_bounded(None, move || {
+                let cache = load_romm_cache();
+                let mut listing = external::ExternalListing::read(
+                    &games,
+                    &home,
+                    library_root.as_deref(),
+                    &RommTitles::new(cache.as_ref()),
+                    &|| false,
+                );
+                listing.add_es_de_folder_alternatives(&moves, &home);
+                if let Some(cache) = &cache {
+                    listing.add_romm_predictions(&moves, cache);
+                }
+                listing
+            });
             if stop() {
                 return false;
             }
@@ -1225,6 +1326,9 @@ impl RomOrganisationPageState {
             return;
         }
         let mut approved = self.approved.clone();
+        // 7z and RAR archives keep their file names: named here, never counted
+        // as renamed, and nothing that follows a rename (saves) moves for them.
+        let kept = archivefs_core::dat::rom_organisation::kept_file_names(plan, &approved);
         // Each game's RetroArch saves are renamed with it, in this same
         // journalled transaction, so one Undo puts everything back.
         let saves = match bulk_guard::bulk_save_entries(&database, plan, &approved, &save_locations)
@@ -1252,7 +1356,7 @@ impl RomOrganisationPageState {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     self.stopped = error == archivefs_core::dat::rom_organisation::BUILD_CANCELLED;
-                    self.error = Some(error);
+                    self.error = Some(bulk_build_error(error, &kept, self.stopped));
                     return;
                 }
             };
@@ -1270,6 +1374,45 @@ impl RomOrganisationPageState {
             return;
         }
         transaction.entries.extend(saves.entries);
+        // Each save right after its game: a Stop finishes only the saves of
+        // the game already renamed, and nothing new starts.
+        bulk_guard::saves_after_their_games(&mut transaction.entries);
+        // Read fresh, directly before the writes: a game (with its saves)
+        // that would take a name an unfinished Undo still needs is held back
+        // with the reason; the rest go on.
+        let opened = archivefs_core::dat::rom_organisation::game_rename::ReservedWatch::open(
+            &self.applied_journal,
+            &transaction.transaction_id,
+            false,
+        )
+        .and_then(|mut watch| {
+            let notice = watch.current()?.damaged_notice();
+            Ok((watch, notice))
+        });
+        let watch = match opened {
+            Ok((watch, notice)) => {
+                self.history_notice = notice;
+                watch
+            }
+            Err(reason) => {
+                self.error = Some(reason);
+                return;
+            }
+        };
+        // O8: a game RetroArch loads during a long run, with no save yet, is
+        // held back with the reason; the rest carry on.
+        let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+            bulk_guard::reserved_names_gate(
+                watch,
+                &transaction.entries,
+                bulk_guard::mode_changes_real_files(self.mode).then(|| {
+                    bulk_guard::first_save_gate(
+                        save_locations.clone(),
+                        saves.approved.iter().cloned().collect(),
+                    )
+                }),
+            ),
+        );
         approved.extend(saves.approved);
         let journal = self.applied_journal.clone();
         std::fs::create_dir_all(&journal).ok();
@@ -1294,6 +1437,19 @@ impl RomOrganisationPageState {
             &database,
         );
         self.record_apply_result(result, transaction);
+        if let Some(notice) = &self.history_notice {
+            self.result_message = Some(match self.result_message.take() {
+                Some(message) => format!("{message} {notice}"),
+                None => notice.clone(),
+            });
+        }
+        if !kept.is_empty() {
+            let line = kept_names_line(&kept);
+            self.result_message = Some(match self.result_message.take() {
+                Some(message) => format!("{message} {line}"),
+                None => line,
+            });
+        }
     }
 
     /// Records one Apply outcome: complete only for a fully resolved batch,
@@ -1330,10 +1486,16 @@ impl RomOrganisationPageState {
                     self.applied = Some(outcome.transaction.clone());
                 }
                 let (message, complete) = apply_result_report(self.mode, &outcome.summary);
-                self.result_message = Some(match &playlists {
-                    Some(line) => format!("{message} {line}"),
-                    None => message,
-                });
+                let held = archivefs_core::dat::rom_organisation::rename_guard::held_back_line(
+                    &outcome.transaction,
+                );
+                self.result_message = Some(
+                    std::iter::once(message)
+                        .chain(held)
+                        .chain(playlists.clone())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
                 self.result_complete = complete;
                 // Files or links changed on disk: list them again, so the
                 // next preview starts from where they are now.
@@ -1562,6 +1724,18 @@ impl RomOrganisationPageState {
                     archivefs_core::dat::rename_apply::RollbackResult::FullyRolledBack
                 ) && transaction.is_fully_rolled_back();
                 self.result_complete = fully;
+                self.last_held = (!outcome.kept_for_retroarch.is_empty()).then(|| {
+                    let (back, total) =
+                        archivefs_core::dat::rom_organisation::game_rename::games_back(
+                            &transaction,
+                        );
+                    (
+                        transaction.transaction_id.clone(),
+                        back,
+                        total,
+                        outcome.kept_for_retroarch.clone(),
+                    )
+                });
                 // Undo moved things back (fully or in part): list them again.
                 self.scan_sources();
                 let kept = &outcome.tombstones.kept;
@@ -1602,7 +1776,20 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
-                if !fully && self.mode == OrganisationMode::RenameInPlace {
+                if !fully && !outcome.kept_for_retroarch.is_empty() {
+                    // Games held back (a save in the way, RetroArch): each
+                    // named with why; the rest are back. Never "complete".
+                    self.result_message = Some(
+                        archivefs_core::dat::rom_organisation::game_rename::held_message(
+                            &transaction,
+                            &outcome.kept_for_retroarch,
+                            &outcome
+                                .retroarch_notice
+                                .map(|notice| format!(" {notice}"))
+                                .unwrap_or_default(),
+                        ),
+                    );
+                } else if !fully && self.mode == OrganisationMode::RenameInPlace {
                     self.result_message = Some(format!(
                         "Undo is NOT complete. {}",
                         archivefs_core::dat::rom_organisation::game_rename::files_left_renamed_message(
@@ -1644,7 +1831,13 @@ impl RomOrganisationPageState {
                 .filter(|recorded| recorded.transaction_id == transaction.transaction_id);
                 let refused_untouched = transaction == before && recorded.as_ref() == Some(&before);
                 self.applied = Some(recorded.unwrap_or(transaction));
-                self.error = Some(error);
+                // A busy library in plain words (ORACLE 19.4): "Nothing was
+                // changed" only when the journal shows nothing started.
+                self.error = Some(if archivefs_core::library_titles::is_library_busy(&error) {
+                    archivefs_core::library_titles::library_busy_words(&error, refused_untouched)
+                } else {
+                    error
+                });
                 // A refusal that left the journal exactly as it was started
                 // nothing, so it must not read as a half-finished Undo.
                 self.error_after_changes = !refused_untouched;
@@ -1661,7 +1854,7 @@ impl RomOrganisationPageState {
     ) {
         use archivefs_core::dat::rename_apply::journal::list_journals;
         use archivefs_core::dat::rom_organisation::game_rename::{
-            never_changed, rename_group_of, undo_rename_group,
+            games_back, never_changed, rename_group_of, undo_rename_group_with_held,
         };
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         let journal = self.applied_journal.clone();
@@ -1672,12 +1865,17 @@ impl RomOrganisationPageState {
             steps
         };
         let before = steps();
-        let result = undo_rename_group(
+        let (result, held) = undo_rename_group_with_held(
             &journal,
             &transaction.transaction_id,
             &std::sync::atomic::AtomicBool::new(false),
         );
         let after = steps();
+        // Games across every step: how many are back, of how many.
+        let (back_games, all_games) = after
+            .iter()
+            .map(games_back)
+            .fold((0, 0), |(b, t), (back, total)| (b + back, t + total));
         let mut back = std::collections::BTreeMap::new();
         for was in &before {
             if let Some(now) = after
@@ -1726,6 +1924,14 @@ impl RomOrganisationPageState {
                         )
                     })
                     .or(Some(transaction));
+                // The games held back, each with why, for History's row
+                // (opened on the same step as Undo here).
+                if !held.is_empty()
+                    && let Some(step) = &self.applied
+                {
+                    self.last_held =
+                        Some((step.transaction_id.clone(), back_games, all_games, held));
+                }
                 self.error = Some(format!("{why}{playlists}"));
                 self.error_after_changes = true;
             }
@@ -2093,12 +2299,239 @@ impl RomOrganisationPageState {
 /// paths: regular files and symlink *objects*. Symlinked directories are
 /// collected as link objects but never traversed, so a symlink loop cannot
 /// recurse. Read-only.
-fn unavailable_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots
-        .iter()
-        .filter(|path| !path.is_dir())
-        .cloned()
-        .collect()
+struct JudgedRoots {
+    /// There: the walk reads these.
+    answered: Vec<PathBuf>,
+    /// Not there, not a folder, not readable or not answering.
+    unavailable: Vec<PathBuf>,
+    /// Of `unavailable`, the ones whose drive did not answer.
+    silent: Vec<PathBuf>,
+}
+
+/// One folder listing, as [`gated_listing`] gives it.
+pub(crate) enum Listed {
+    /// Each entry with its own (link-level) metadata; `None`: an entry that
+    /// could not be read.
+    Entries(ListedEntries),
+    /// Stopped at the caller's entry limit: more entries were not read.
+    Cut(ListedEntries),
+    /// Cancelled between two portions.
+    Cancelled,
+    Failed(std::io::Error),
+    /// The folder's drive did not answer (through the current storage gate).
+    NotAnswering,
+}
+
+/// One folder's entries, each with its own (link-level) metadata.
+pub(crate) type ListedEntries = Vec<ListedEntry>;
+
+/// How many entries one look of a listing reads before Cancel and the
+/// caller's limit are checked again.
+const LISTING_PORTION: usize = 256;
+
+/// One listed entry: its path and its own (link-level) metadata, or `None`
+/// for an entry that could not be read.
+pub(crate) type ListedEntry = Option<(PathBuf, std::io::Result<std::fs::Metadata>)>;
+
+/// A limit on a listing: stop once more than `games` entries for which
+/// `counts` holds were read (folders, covers and unreadable entries never
+/// count, so they never cut a folder short).
+#[derive(Clone, Copy)]
+pub(crate) struct ListingLimit {
+    pub games: usize,
+    pub counts: fn(&ListedEntry) -> bool,
+}
+
+/// Lists `dir` and looks at each entry (links not followed) through this
+/// thread's storage gate, in portions: each portion is one long look that
+/// says it is getting on after every entry, so a very large folder on a slow
+/// but healthy drive is read to the end, while a drive that stops answering,
+/// even in the middle of the folder, gives up that folder instead of holding
+/// the walk. Between portions Cancel is checked; with a limit, the listing
+/// stops just after the first counted entry past it ([`Listed::Cut`]).
+pub(crate) fn gated_listing(
+    dir: &Path,
+    limit: Option<ListingLimit>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Listed {
+    listing_through_gate(dir, limit, cancel, |asked| {
+        std::fs::read_dir(asked).map(|entries| {
+            Box::new(entries.map(|entry| {
+                entry.ok().map(|entry| {
+                    let path = entry.path();
+                    let metadata = std::fs::symlink_metadata(&path);
+                    (path, metadata)
+                })
+            })) as ListingEntries
+        })
+    })
+}
+
+/// A listing being read, one entry at a time.
+pub(crate) type ListingEntries = Box<dyn Iterator<Item = ListedEntry> + Send>;
+
+/// [`gated_listing`] with the listing itself given (tests give a slow one).
+fn listing_through_gate(
+    dir: &Path,
+    limit: Option<ListingLimit>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    open: impl FnOnce(&Path) -> std::io::Result<ListingEntries> + Send + 'static,
+) -> Listed {
+    use archivefs_core::bounded_paths::{Looked, look, look_while_progressing, still_going};
+    let asked = dir.to_path_buf();
+    let mut listing = match look(dir, move || open(&asked)) {
+        Looked::Answered(Ok(listing)) => listing,
+        Looked::Answered(Err(error)) => return Listed::Failed(error),
+        Looked::NotAnswering => return Listed::NotAnswering,
+    };
+    let mut entries = ListedEntries::new();
+    let mut counted = 0_usize;
+    loop {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Listed::Cancelled;
+        }
+        let answer = look_while_progressing(dir, move || {
+            let mut portion = ListedEntries::new();
+            let mut over = false;
+            let mut ended = true;
+            for entry in listing.by_ref() {
+                if let Some(limit) = limit
+                    && (limit.counts)(&entry)
+                {
+                    counted += 1;
+                    over = counted > limit.games;
+                }
+                portion.push(entry);
+                still_going();
+                if over || portion.len() >= LISTING_PORTION {
+                    ended = false;
+                    break;
+                }
+            }
+            (portion, listing, counted, over, ended)
+        });
+        let (portion, rest, now_counted, over, ended) = match answer {
+            Looked::Answered(answer) => answer,
+            Looked::NotAnswering => return Listed::NotAnswering,
+        };
+        entries.extend(portion);
+        if over {
+            return Listed::Cut(entries);
+        }
+        if ended {
+            return Listed::Entries(entries);
+        }
+        listing = rest;
+        counted = now_counted;
+    }
+}
+
+/// What the source walk keeps as a candidate (and so counts towards its
+/// file limit): a file or a link, never a folder or supporting media.
+fn is_source_candidate(entry: &ListedEntry) -> bool {
+    entry.as_ref().is_some_and(|(path, metadata)| {
+        metadata.as_ref().is_ok_and(|metadata| {
+            (metadata.is_file() || metadata.file_type().is_symlink()) && !is_supporting_file(path)
+        })
+    })
+}
+
+/// One link-level look at `path` through this thread's storage gate
+/// (`None`: its drive did not answer).
+pub(crate) fn gated_symlink_metadata(path: &Path) -> Option<std::io::Result<std::fs::Metadata>> {
+    use archivefs_core::bounded_paths::{Looked, look};
+    let asked = path.to_path_buf();
+    match look(path, move || std::fs::symlink_metadata(&asked)) {
+        Looked::Answered(found) => Some(found),
+        Looked::NotAnswering => None,
+    }
+}
+
+pub(crate) fn did_not_answer(path: &Path) -> String {
+    format!(
+        "the drive with {} did not answer, so it was not read",
+        path.display()
+    )
+}
+
+/// Planning reads the library folder (or the linked-library folder) directly:
+/// asked through the storage gate first, so a library folder on a drive that
+/// does not answer, or one that was pulled out, stops the preview with a
+/// sentence instead of holding the worker. `None`: go on.
+fn library_folder_not_answering(folder: &Path) -> Option<String> {
+    use archivefs_core::bounded_paths::{Storage, storage_of, with_gate};
+    match with_gate(&walk_gate(), || storage_of(folder)) {
+        Storage::NotAnswering => Some(format!(
+            "The drive with your library folder {} did not answer, so nothing was planned or changed. Try again once it answers.",
+            folder.display()
+        )),
+        Storage::Disconnected => Some(format!(
+            "The drive with your library folder {} is disconnected, so nothing was planned or changed. Connect it and try again.",
+            folder.display()
+        )),
+        Storage::Present | Storage::Missing | Storage::NoPermission | Storage::Unreadable => None,
+    }
+}
+
+/// The step that reads other programs' lists (RetroArch playlists, ES-DE,
+/// RomM) as ONE bounded job under a storage gate: given up (a drive one of
+/// them uses does not answer), the listing says it was not checked, never
+/// that nothing lists these games. `limit`: tests use a short one.
+fn external_listing_bounded(
+    limit: Option<std::time::Duration>,
+    read: impl FnOnce() -> external::ExternalListing + Send + 'static,
+) -> external::ExternalListing {
+    use archivefs_core::bounded_paths::{Looked, bounded_job, bounded_job_within, with_gate};
+    const NAME: &str = "RetroArch playlists, ES-DE and RomM";
+    let looked = with_gate(&walk_gate(), || match limit {
+        Some(limit) => bounded_job_within(NAME, limit, read),
+        None => bounded_job(NAME, read),
+    });
+    match looked {
+        Looked::Answered(listing) => listing,
+        Looked::NotAnswering => external::ExternalListing::not_checked(),
+    }
+}
+
+/// The gate a walk runs under: the caller's, or one of its own.
+pub(crate) fn walk_gate() -> std::sync::Arc<archivefs_core::bounded_paths::PathGate> {
+    archivefs_core::bounded_paths::current_gate()
+        .unwrap_or_else(|| std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new()))
+}
+
+/// One look per source through the current storage gate.
+fn judge_roots(roots: &[PathBuf]) -> JudgedRoots {
+    use archivefs_core::bounded_paths::{Looked, Storage, look, storage_of};
+    let mut judged = JudgedRoots {
+        answered: Vec::new(),
+        unavailable: Vec::new(),
+        silent: Vec::new(),
+    };
+    for root in roots {
+        let present_folder = match storage_of(root) {
+            Storage::Present => {
+                let asked = root.clone();
+                match look(root, move || asked.is_dir()) {
+                    Looked::Answered(is_dir) => Some(is_dir),
+                    Looked::NotAnswering => None,
+                }
+            }
+            Storage::NotAnswering => None,
+            Storage::Missing
+            | Storage::Disconnected
+            | Storage::NoPermission
+            | Storage::Unreadable => Some(false),
+        };
+        match present_folder {
+            Some(true) => judged.answered.push(root.clone()),
+            Some(false) => judged.unavailable.push(root.clone()),
+            None => {
+                judged.unavailable.push(root.clone());
+                judged.silent.push(root.clone());
+            }
+        }
+    }
+    judged
 }
 
 /// Cover art, manuals, metadata and preservation-only recordings (RZX): never
@@ -2136,10 +2569,21 @@ pub(crate) fn collect_source_files_reported(
                 incomplete.push(format!("scan reached the {max_files}-file limit"));
                 break;
             }
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) => {
+            let limit = ListingLimit {
+                games: max_files - out.len(),
+                counts: is_source_candidate,
+            };
+            let entries = match gated_listing(&dir, Some(limit), None) {
+                // Cut: one game past the limit was read, and the loop below
+                // names the limit when it reaches it.
+                Listed::Entries(entries) | Listed::Cut(entries) => entries,
+                Listed::Cancelled => break,
+                Listed::Failed(error) => {
                     incomplete.push(format!("could not read {}: {error}", dir.display()));
+                    continue;
+                }
+                Listed::NotAnswering => {
+                    incomplete.push(did_not_answer(&dir));
                     continue;
                 }
             };
@@ -2148,12 +2592,11 @@ pub(crate) fn collect_source_files_reported(
                     incomplete.push(format!("scan reached the {max_files}-file limit"));
                     break;
                 }
-                let Ok(entry) = entry else {
+                let Some((path, metadata)) = entry else {
                     incomplete.push(format!("could not read an entry in {}", dir.display()));
                     continue;
                 };
-                let path = entry.path();
-                let metadata = match std::fs::symlink_metadata(&path) {
+                let metadata = match metadata {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         incomplete.push(format!("could not inspect {}: {error}", path.display()));
@@ -2523,7 +2966,8 @@ thread_local! {
 ///   after resolving the folders that exist now (no symlink escape);
 /// * every file the transaction moved is still the very same file (device
 ///   and inode as journalled), so a different drive mounted at the same
-///   place, or a replaced folder, is refused.
+///   place, or a replaced folder, is refused. A drive that is proven to be
+///   the same one may have another number since a restart.
 pub(crate) fn recorded_organisation_root(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
 ) -> Result<PathBuf, &'static str> {
@@ -2561,6 +3005,7 @@ pub(crate) fn recorded_organisation_root(
         return Err("the recorded folder is missing or is now reached through a link");
     }
     let mut proven = 0;
+    let transaction = &*archivefs_core::dat::rename_apply::with_numbers_now(transaction);
     for entry in &transaction.entries {
         for path in [&entry.source_path, &entry.destination_path] {
             if !plain(path) || !path.starts_with(&root) || path == &root {
@@ -2576,6 +3021,11 @@ pub(crate) fn recorded_organisation_root(
                     && now.ino() == entry.identity.ino
                     && now.dev() == entry.identity.dev
             });
+            if !same_file
+                && let Some(reason) = archivefs_core::dat::rename_apply::unproven_drive(entry)
+            {
+                return Err(reason);
+            }
             if !same_file {
                 return Err(
                     "a moved file is no longer the same file (the drive or folder has changed)",
@@ -2600,6 +3050,87 @@ pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
         | OrganisationStatus::Blocked
         | OrganisationStatus::Unsupported => "Undo: not needed, this file will not be changed",
     }
+}
+
+/// What the person reads when building the batch failed: the real error first;
+/// the kept-files line only replaces "nothing approved left" (a batch of only
+/// files that keep their name), and is appended to any other error.
+fn bulk_build_error(error: String, kept: &[std::path::PathBuf], stopped: bool) -> String {
+    if stopped || kept.is_empty() {
+        return error;
+    }
+    let line = kept_names_line(kept);
+    if error == archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES {
+        format!("{line} Nothing was renamed.")
+    } else {
+        format!("{error}. {line}")
+    }
+}
+
+#[cfg(test)]
+mod bulk_build_error_tests {
+    use super::bulk_build_error;
+
+    fn kept() -> Vec<std::path::PathBuf> {
+        vec![std::path::PathBuf::from("/nonexistent/Game.7z")]
+    }
+
+    /// Only files that keep their name: the kept reason, not "nothing approved".
+    #[test]
+    fn only_kept_files_say_why_nothing_was_renamed() {
+        let said = bulk_build_error(
+            archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES.to_string(),
+            &kept(),
+            false,
+        );
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert!(said.contains("Nothing was renamed."), "{said}");
+        assert!(!said.contains("no approved"), "{said}");
+    }
+
+    /// Any other build error stays first: a changed ZIP is named, the kept
+    /// line only follows it.
+    #[test]
+    fn a_changed_zip_in_a_mixed_batch_is_still_named() {
+        let error = "source identity changed since preview: /roms/Changed.zip; regenerate the plan";
+        let said = bulk_build_error(error.to_string(), &kept(), false);
+        assert!(said.starts_with(error), "{said}");
+        assert!(said.contains("regenerate the plan"), "{said}");
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert_eq!(bulk_build_error(error.to_string(), &[], false), error);
+    }
+}
+
+/// "2 kept their file name" for the 7z and RAR archives of a batch, which are
+/// never renamed (only their library titles can change).
+fn kept_names_line(kept: &[std::path::PathBuf]) -> String {
+    let names: Vec<String> = kept
+        .iter()
+        .take(3)
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let more = kept.len().saturating_sub(names.len());
+    let mut reasons: Vec<&'static str> = kept
+        .iter()
+        .filter_map(|path| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(" ({one})"),
+        _ => String::new(),
+    };
+    format!(
+        "{} kept their file name{why}: {}{}.",
+        kept.len(),
+        names.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
 }
 
 /// A file name that is itself an archive (a nested container).
@@ -2636,6 +3167,24 @@ pub(crate) fn choose_name(
     source: &Path,
 ) -> NameChoice {
     use archivefs_core::VerifiedDatName as V;
+    // Owner decision (26 Nov 2026, restored 23 Dec 2026): a 7z or RAR archive
+    // keeps the file name it has, whatever the catalogue or RomM say; only its
+    // library title can change (as a title only, from a verified name).
+    // Decided by name alone: no file is opened while previewing.
+    if archivefs_core::dat::rename_policy::name_policy_by_name(source)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+    {
+        return NameChoice {
+            name: None,
+            source: NameSource::Original,
+            note: Some(format!(
+                "{}: {}",
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME,
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY
+            )),
+            skipped_archive: true,
+        };
+    }
     let extension = |p: &Path| {
         p.extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -3535,6 +4084,15 @@ fn show_rom_organisation_page_with_options(
                 }
             });
         }
+        if !state.silent_source_roots.is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} source folder(s) are on a drive that did not answer, so they were not read. Nothing on them will be planned or changed until it answers.",
+                    state.silent_source_roots.len()
+                ))
+                .color(theme::warning(ui)),
+            );
+        }
         if !state.unavailable_source_roots.is_empty() {
             ui.label(
                 egui::RichText::new(
@@ -3723,6 +4281,17 @@ fn show_rom_organisation_page_with_options(
         }
     }
 
+    if let Some(notice) = &state.history_notice
+        && state.plan.is_some()
+    {
+        ui.add_space(6.0);
+        widgets::banner(
+            ui,
+            "A History record could not be read",
+            notice,
+            widgets::StatusTone::Pending,
+        );
+    }
     if let Some(warning) = &state.approval_persistence_warning {
         ui.add_space(6.0);
         widgets::banner(
@@ -4539,6 +5108,12 @@ fn show_plan(
         && let Some(note) = external_references_note(state.mode)
     {
         ui.label(egui::RichText::new(note).color(theme::muted(ui)));
+        if state.external_listing.not_checked {
+            ui.label(
+                egui::RichText::new(external::EXTERNAL_LISTING_NOT_CHECKED)
+                    .color(theme::warning(ui)),
+            );
+        }
         let lines = state.external_listing.lines(&state.approved);
         if !lines.is_empty() {
             ui.label(
@@ -4770,7 +5345,7 @@ fn show_scope_result_summary(
             .unwrap_or(0)
             > 0
         {
-            ui.label("Needs verification is not a failure: these games have no current catalogue check. Check them in DAT Management, then preview again.");
+            ui.label("Needs verification is not a failure: these games have no current catalogue check. Check them in DAT Catalogues, then preview again.");
         }
         if !state.not_on_disk.is_empty() {
             ui.label(format!(
@@ -4874,6 +5449,324 @@ mod tests {
                 .collect(),
             ..TransactionSummary::default()
         }
+    }
+
+    #[test]
+    fn building_the_page_never_looks_at_the_source_folders() {
+        // Built on the GUI thread while the window is made: a source on a
+        // drive that does not answer must not be looked at here, or the
+        // whole window waits for that drive. The walk on the worker finds it.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("a source that is not there");
+        let config = archivefs_core::parse_config(&format!(
+            "source_folders = [\"{}\"]\nmount_root = \"{}\"\n",
+            missing.display(),
+            dir.path().join("mnt").display()
+        ))
+        .unwrap();
+        let mut state = RomOrganisationPageState::load_deferred_with(Some(&config));
+        assert_eq!(state.source_roots, vec![missing.clone()]);
+        assert!(state.unavailable_source_roots.is_empty());
+        assert!(!state.sources_scanned);
+        state.scan_sources();
+        assert_eq!(state.unavailable_source_roots, vec![missing]);
+    }
+
+    fn slow_drive_gate(mounted: &str) -> std::sync::Arc<archivefs_core::bounded_paths::PathGate> {
+        use archivefs_core::bounded_paths::PathGate;
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ))
+    }
+
+    fn slow_entries(dir: &Path, count: usize, stop_after: Option<usize>) -> ListingEntries {
+        let dir = dir.to_path_buf();
+        Box::new((0..count).map(move |n| {
+            if Some(n) == stop_after {
+                // Never answers again (the sender is held by this iterator).
+                let (keep, wait_forever) = std::sync::mpsc::channel::<()>();
+                let _keep = keep;
+                let _ = wait_forever.recv();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            Some((
+                dir.join(format!("{n}.zip")),
+                Err(std::io::Error::other("not looked at in this test")),
+            ))
+        }))
+    }
+
+    #[test]
+    fn a_large_folder_that_keeps_delivering_is_read_to_the_end() {
+        // 20 entries at 40 ms: 800 ms in all, far over the 150 ms the gate
+        // waits for silence. It keeps delivering, so it is read completely.
+        let mounted = "/organise-slow-but-healthy-test";
+        let gate = slow_drive_gate(mounted);
+        let dir = PathBuf::from(format!("{mounted}/big"));
+        let listed = archivefs_core::bounded_paths::with_gate(&gate, || {
+            listing_through_gate(&dir, None, None, |dir| Ok(slow_entries(dir, 20, None)))
+        });
+        let Listed::Entries(entries) = listed else {
+            panic!("a folder that keeps delivering must be read to the end");
+        };
+        assert_eq!(entries.len(), 20);
+    }
+
+    #[test]
+    fn a_listing_stops_at_the_limit_and_on_cancel_without_reading_the_whole_folder() {
+        let dir = PathBuf::from("/a-large-local-folder-test");
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&read);
+        let every_entry = ListingLimit {
+            games: 300,
+            counts: |_| true,
+        };
+        let listed = listing_through_gate(&dir, Some(every_entry), None, move |dir| {
+            let dir = dir.to_path_buf();
+            Ok(Box::new((0..100_000).map(move |n| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some((
+                    dir.join(format!("{n}.zip")),
+                    Err(std::io::Error::other("test")),
+                ))
+            })) as ListingEntries)
+        });
+        let Listed::Cut(entries) = listed else {
+            panic!("a listing past the limit is cut and says so");
+        };
+        // Stops just after the first entry past the limit.
+        assert_eq!(entries.len(), 301);
+        assert!(read.load(std::sync::atomic::Ordering::Relaxed) <= 301);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let listed = listing_through_gate(&dir, None, Some(&cancel), |dir| {
+            let dir = dir.to_path_buf();
+            Ok(Box::new((0..100_000).map(move |n| {
+                Some((
+                    dir.join(format!("{n}.zip")),
+                    Err(std::io::Error::other("test")),
+                ))
+            })) as ListingEntries)
+        });
+        assert!(matches!(listed, Listed::Cancelled));
+    }
+
+    #[test]
+    fn a_folder_whose_drive_stops_in_the_middle_gives_up_and_is_named() {
+        let mounted = "/organise-stops-mid-folder-test";
+        let gate = slow_drive_gate(mounted);
+        let dir = PathBuf::from(format!("{mounted}/big"));
+        let started = std::time::Instant::now();
+        let listed = archivefs_core::bounded_paths::with_gate(&gate, || {
+            listing_through_gate(&dir, None, None, |dir| Ok(slow_entries(dir, 20, Some(5))))
+        });
+        assert!(matches!(listed, Listed::NotAnswering));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(did_not_answer(&dir).contains("did not answer"));
+    }
+
+    #[test]
+    fn folders_and_covers_never_count_towards_the_file_limit() {
+        // More subfolders and covers than the limit, and a few games: read
+        // completely, every game listed, nothing incomplete.
+        let here = tempfile::tempdir().unwrap();
+        let source = here.path().join("snes");
+        std::fs::create_dir_all(&source).unwrap();
+        for n in 0..60 {
+            std::fs::create_dir(source.join(format!("folder {n:03}"))).unwrap();
+            std::fs::write(source.join(format!("cover {n:03}.png")), b"x").unwrap();
+        }
+        for n in 0..3 {
+            std::fs::write(source.join(format!("game {n}.sfc")), b"x").unwrap();
+        }
+        let scan = collect_source_files_reported(std::slice::from_ref(&source), 50, 4);
+        assert_eq!(scan.files.len(), 3, "{:?}", scan.files);
+        assert!(scan.incomplete.is_empty(), "{:?}", scan.incomplete);
+        // More games than the limit is still cut and named.
+        for n in 3..60 {
+            std::fs::write(source.join(format!("game {n}.sfc")), b"x").unwrap();
+        }
+        let scan = collect_source_files_reported(std::slice::from_ref(&source), 50, 4);
+        assert_eq!(scan.files.len(), 50);
+        assert!(
+            scan.incomplete
+                .iter()
+                .any(|reason| reason.contains("50-file limit"))
+        );
+    }
+
+    #[test]
+    fn other_programs_lists_on_a_silent_drive_are_given_up_and_said_not_checked() {
+        // The listing step reads ES-DE's ROM folder and the library folder
+        // directly: one that never answers gives the step up, and the
+        // preview says the lists were not checked (never "none lists them").
+        let gate = slow_drive_gate("/external-listing-silent-test");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let listing = archivefs_core::bounded_paths::with_gate(&gate, || {
+            external_listing_bounded(Some(std::time::Duration::from_millis(300)), move || {
+                let _ = held.recv();
+                external::ExternalListing::default()
+            })
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(listing.not_checked);
+        assert!(listing.lines(&BTreeSet::new()).is_empty());
+        // The drive answers again. The check that gave the step up never
+        // starts it again, and no check starts it while it still hangs: the
+        // next check (a new gate, as in the app) once it has returned uses a
+        // step that answers as it is.
+        drop(release);
+        let still = archivefs_core::bounded_paths::with_gate(&gate, || {
+            external_listing_bounded(
+                Some(std::time::Duration::from_secs(5)),
+                external::ExternalListing::default,
+            )
+        });
+        assert!(still.not_checked, "the check that gave it up keeps it so");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let listing = loop {
+            let next = slow_drive_gate("/external-listing-silent-test");
+            let listing = archivefs_core::bounded_paths::with_gate(&next, || {
+                external_listing_bounded(
+                    Some(std::time::Duration::from_secs(5)),
+                    external::ExternalListing::default,
+                )
+            });
+            if !listing.not_checked || std::time::Instant::now() >= until {
+                break listing;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!listing.not_checked);
+    }
+
+    #[test]
+    fn renaming_in_place_is_not_stopped_by_a_silent_library_folder() {
+        // The games are on a healthy drive; only the library folder's drive
+        // is silent. Renaming in place never reads that folder, so the
+        // preview goes on (here to the test library's own answer).
+        archivefs_core::test_environment::isolate_test_data();
+        let mounted = "/rename-in-place-silent-library-test";
+        let gate = slow_drive_gate(mounted);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let library = PathBuf::from(format!("{mounted}/library"));
+        assert_eq!(gate.ask(&library, move || held.recv().is_ok()), None);
+        let here = tempfile::tempdir().unwrap();
+        let games = here.path().join("snes");
+        std::fs::create_dir_all(&games).unwrap();
+        std::fs::write(games.join("game.sfc"), b"x").unwrap();
+        let mut state = RomOrganisationPageState {
+            mode: OrganisationMode::RenameInPlace,
+            saved_master_root: Some(library),
+            ..RomOrganisationPageState::default()
+        }
+        .with_deferred_source_roots(vec![games.clone()]);
+        state.set_scope(Some(scope::OrganisationScope::Folders(vec![games])));
+        let mut ignore = |_: archivefs_core::job_progress::JobProgress| {};
+        let mut progress = archivefs_core::job_progress::ProgressReporter::new(&mut ignore);
+        let started = std::time::Instant::now();
+        archivefs_core::bounded_paths::with_gate(&gate, || {
+            state.generate_plan_reporting(None, &mut progress)
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let error = state.error.clone().unwrap_or_default();
+        assert!(!error.contains("did not answer"), "{error}");
+        assert!(!error.contains("library folder"), "{error}");
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_library_folder_on_a_drive_that_does_not_answer_stops_the_preview_with_a_sentence() {
+        // A healthy source, but the library folder's drive is silent:
+        // planning would read it directly, so the preview stops first.
+        let mounted = "/organise-silent-library-folder-test";
+        let gate = slow_drive_gate(mounted);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let library = PathBuf::from(format!("{mounted}/library"));
+        assert_eq!(gate.ask(&library, move || held.recv().is_ok()), None);
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(here.path().join("game.zip"), b"x").unwrap();
+        let mut state = RomOrganisationPageState {
+            mode: OrganisationMode::MoveRealFile,
+            saved_master_root: Some(library.clone()),
+            ..RomOrganisationPageState::default()
+        }
+        .with_deferred_source_roots(vec![here.path().to_path_buf()]);
+        let mut ignore = |_: archivefs_core::job_progress::JobProgress| {};
+        let mut progress = archivefs_core::job_progress::ProgressReporter::new(&mut ignore);
+        let started = std::time::Instant::now();
+        let finished = archivefs_core::bounded_paths::with_gate(&gate, || {
+            state.generate_plan_reporting(None, &mut progress)
+        });
+        assert!(finished);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(state.plan.is_none());
+        let error = state.error.clone().unwrap_or_default();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(error.contains("nothing was planned or changed"), "{error}");
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn an_advanced_protection_change_reads_nothing_on_the_gui_thread() {
+        // After an Advanced Protection change the page only forgets its
+        // candidates; the next Preview walks the sources on its worker.
+        let mut state = RomOrganisationPageState {
+            source_roots: vec![PathBuf::from("/a-drive-that-would-not-answer/games")],
+            sources: vec![PathBuf::from("/a-drive-that-would-not-answer/games/a.zip")],
+            sources_scanned: true,
+            ..RomOrganisationPageState::default()
+        };
+        let started = std::time::Instant::now();
+        state.mark_sources_not_scanned();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(!state.sources_scanned);
+        assert!(!state.sources_complete());
+    }
+
+    #[test]
+    fn a_source_on_a_drive_that_does_not_answer_is_named_and_not_read() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let mounted = "/organise-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        ));
+        // A look that never returns marks that drive as not answering.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let silent = PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&silent, move || held.recv().is_ok()), None);
+
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(here.path().join("game.zip"), b"x").unwrap();
+        let mut state = RomOrganisationPageState {
+            source_roots: vec![silent.clone(), here.path().to_path_buf()],
+            ..RomOrganisationPageState::default()
+        };
+        let started = std::time::Instant::now();
+        with_gate(&gate, || state.scan_sources());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(state.silent_source_roots, vec![silent.clone()]);
+        assert_eq!(state.unavailable_source_roots, vec![silent]);
+        assert_eq!(state.sources, vec![here.path().join("game.zip")]);
+        // Incomplete: Apply stays refused while that drive is silent.
+        assert!(
+            state
+                .source_scan_incomplete
+                .iter()
+                .any(|reason| reason.contains("did not answer"))
+        );
+        assert!(!state.sources_complete());
+        release.send(()).unwrap();
     }
 
     #[test]
@@ -5777,7 +6670,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("RomM suggests"))
         );
-        // A 7z keeps its name; RomM is its fallback as before.
+        // A 7z keeps its name, whatever the catalogue or RomM say.
         let seven = Path::new("/roms/amiga/lemmings.7z");
         let choice = choose_name(member(), None, seven);
         assert_eq!((choice.name, choice.source), (None, NameSource::Original));
@@ -5785,13 +6678,13 @@ mod tests {
             choice
                 .note
                 .as_deref()
-                .is_some_and(|n| n.contains("file inside this archive"))
+                .is_some_and(|n| n.contains("the file keeps its name"))
         );
         assert!(choice.skipped_archive);
         let with_romm = choose_name(member(), Some("Lemmings.7z".into()), seven);
         assert_eq!(
-            (with_romm.name.as_deref(), with_romm.source),
-            (Some("Lemmings.7z"), NameSource::Romm)
+            (with_romm.name, with_romm.source),
+            (None, NameSource::Original)
         );
         // Even an inner .zip never renames the outer .zip.
         let inner_zip = V::Usable {

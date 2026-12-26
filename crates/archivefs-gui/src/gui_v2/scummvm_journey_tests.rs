@@ -230,7 +230,7 @@ fn child_entry() {
             blue.click(PLAY);
             blue.wait_for_exit(&argv);
             assert!(
-                blue.shown("ScummVM failed: exit status: 3"),
+                blue.shown("ScummVM started, then stopped with an error."),
                 "{:?}",
                 blue.last
             );

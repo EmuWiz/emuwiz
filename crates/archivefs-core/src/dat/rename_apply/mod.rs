@@ -39,8 +39,11 @@
 
 pub mod copy;
 pub(crate) mod dirsync;
+#[cfg(unix)]
+pub(crate) mod drive_number;
 pub mod exact_resume;
 pub mod executor;
+pub mod gate_pause;
 pub mod history;
 pub mod identity;
 pub mod journal;
@@ -55,6 +58,8 @@ pub mod seal;
 pub mod sheet_text;
 pub mod writer_gate;
 
+#[cfg(unix)]
+pub use drive_number::{unproven_drive, with_numbers_now};
 pub use exact_resume::{
     ExactResumeError, ExactResumeExecution, ExactResumeInspection, ExactResumeOutcome,
     ExactResumeRefusal, ExactResumeResult, build_envelope, compute_plan_digest, exact_resume_state,
@@ -63,7 +68,7 @@ pub use exact_resume::{
 pub use executor::{
     ApplyError, ApplyExecution, ApplyOutcome, BuiltEntries, ChangedSource, HardConflictMode,
     SourceChangeReason, apply_transaction, build_transaction, build_transaction_entries,
-    is_approved,
+    build_transaction_reporting_kept, is_approved,
 };
 pub use history::{
     RECOVERY_HISTORY_STATE_FILE, RecoveryCleanupClassification, RecoveryHistoryState,
@@ -89,7 +94,9 @@ pub use preflight::{
     DirectoryPolicy, PreflightFailure, PreflightOptions, batch_destinations,
     destination_is_confined, run_preflight,
 };
-pub use reconcile::{RecoveryIssue, RecoveryIssueKind, reconcile_recovery};
+pub use reconcile::{
+    RecoveryIssue, RecoveryIssueKind, reconcile_recovery, settled_anywhere, settled_generation,
+};
 pub use rollback::{
     JOURNAL_INTEGRITY_LOST, RollbackOutcome, abandon_unavailable_links, is_journal_integrity_loss,
     link_unavailable_now, reenter_recovery_reconciliation, rollback_disc_sets,

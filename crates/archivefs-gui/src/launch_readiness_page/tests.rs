@@ -2919,6 +2919,8 @@ fn dolphin_starting_stage_shows_a_starting_label_and_no_active_launch_button() {
     let key = DolphinLaunchKey::from_request(&request);
     let (_sender, receiver) = mpsc::channel();
     let mut state = DolphinLaunchState {
+        claim: None,
+        offer: None,
         tracked: Some((key, DolphinLaunchStage::Starting { receiver })),
     };
 
@@ -2940,6 +2942,8 @@ fn dolphin_running_stage_shows_running_status_and_pid() {
         spawn_test_dolphin_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
     let pid = process.pid;
     let mut state = DolphinLaunchState {
+        claim: None,
+        offer: None,
         tracked: Some((
             key,
             DolphinLaunchStage::Running {
@@ -2970,6 +2974,8 @@ fn dolphin_clean_process_exit_enters_exited_and_shows_a_clean_exit_message() {
         spawn_test_dolphin_process("/bin/true", &[], &ready.content_path, &ready.profile_id);
     wait_until_dolphin_exited(&mut process);
     let mut state = DolphinLaunchState {
+        claim: None,
+        offer: None,
         tracked: Some((
             key,
             DolphinLaunchStage::Exited {
@@ -3003,6 +3009,8 @@ fn dolphin_non_zero_exit_shows_bounded_stderr_behind_technical_details() {
     );
     wait_until_dolphin_exited(&mut process);
     let mut state = DolphinLaunchState {
+        claim: None,
+        offer: None,
         tracked: Some((
             key,
             DolphinLaunchStage::Exited {
@@ -3081,6 +3089,8 @@ fn dolphin_switching_selection_never_shows_stale_state_and_still_reaps_the_old_w
     let process =
         spawn_test_dolphin_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
     let mut state = DolphinLaunchState {
+        claim: None,
+        offer: None,
         tracked: Some((
             other_key,
             DolphinLaunchStage::Running {
@@ -3264,6 +3274,7 @@ fn build_ready_pcsx2_fixture(label: &str) -> ReadyPcsx2Fixture {
         roots,
         firmware_evidence: vec![matching_ps2_firmware_record()],
         verified_ps2_serial: Some(PS2_SERIAL.to_string()),
+        choice_notes: Default::default(),
     };
     ReadyPcsx2Fixture {
         fixture,
@@ -3294,6 +3305,7 @@ fn empty_pcsx2_context() -> Pcsx2LaunchContext {
         },
         firmware_evidence: Vec::new(),
         verified_ps2_serial: Some(PS2_SERIAL.to_string()),
+        choice_notes: Default::default(),
     }
 }
 
@@ -3438,6 +3450,38 @@ fn pcsx2_wrong_platform_wrong_adapter_mount_or_non_iso_never_yield_request() {
 }
 
 #[test]
+fn pcsx2_choosing_a_bios_itself_offers_play_only_with_exactly_that_note() {
+    let ready = build_ready_pcsx2_fixture("chooses-bios");
+    let mut candidate = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    candidate.firmware = FirmwareReadiness::EmulatorChooses;
+    candidate.readiness = LaunchReadiness::ReadyWithWarnings;
+    candidate.warnings = vec![LaunchWarning::new(
+        LaunchWarningKind::Pcsx2ChoosesBios,
+        "PCSX2 will choose a BIOS itself",
+    )];
+    let plan = pcsx2_plan_with(vec![candidate.clone()]);
+    assert!(pcsx2_launch_request(&plan, &candidate, &ready.context).is_some());
+    // Another note beside it, or a blocker, withdraws Play as before.
+    let mut more = candidate.clone();
+    more.warnings.push(LaunchWarning::new(
+        LaunchWarningKind::MultipleEligibleProfiles,
+        "profile choice is not strict",
+    ));
+    assert!(pcsx2_launch_request(&plan, &more, &ready.context).is_none());
+    let mut blocked = candidate.clone();
+    blocked.blockers.push(LaunchBlocker::new(
+        LaunchBlockerKind::RequiredFirmwareMissing,
+        "x",
+    ));
+    assert!(pcsx2_launch_request(&plan, &blocked, &ready.context).is_none());
+    // The note without that firmware state is not enough, and a Ready
+    // candidate that is not verified is still refused.
+    let mut wrong = candidate.clone();
+    wrong.firmware = FirmwareReadiness::PresentUnverified;
+    assert!(pcsx2_launch_request(&plan, &wrong, &ready.context).is_none());
+}
+
+#[test]
 fn missing_firmware_or_verified_serial_prevents_pcsx2_request() {
     let ready = build_ready_pcsx2_fixture("missing-firmware");
     let mut candidate = pcsx2_candidate(&ready.profile_id, &ready.content_path);
@@ -3510,6 +3554,7 @@ fn clicking_pcsx2_uses_a_facts_only_request_never_argv_or_shell() {
         expected_executable: _,
         expected_user_directory_mode: _,
         expected_installation: _,
+        expected_firmware: _,
     } = request;
 }
 
@@ -3610,6 +3655,7 @@ fn pcsx2_preflight_failure_and_stale_selection_are_isolated_honestly() {
         profile_id: ready.profile_id.clone(),
         expected_executable: ready.executable.clone(),
         expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::Verified,
         expected_installation: archivefs_core::launch::installation::LaunchInstallation::Native,
     };
     let key = Pcsx2LaunchKey::from_request(&request);
@@ -4925,4 +4971,740 @@ fn an_emulator_that_cannot_start_the_game_says_why_on_its_launch_card() {
         &format!("Can't start this game: {REASON}")
     ));
     assert!(choice_action.is_none());
+}
+
+#[test]
+fn a_verified_bios_the_card_showed_stays_verified_in_a_request_built_after_the_press() {
+    use archivefs_core::launch::Pcsx2ExpectedFirmware as Expected;
+    let ready = build_ready_pcsx2_fixture("shown-firmware");
+    let make = |expected_firmware| Pcsx2LaunchRequest {
+        selected_content_path: PathBuf::from("/nonexistent/shown.iso"),
+        expected_platform_id: PCSX2_SUPPORTED_PLATFORM_ID.to_string(),
+        expected_game_key: PS2_SERIAL.to_string(),
+        expected_ps2_serial: PS2_SERIAL.to_string(),
+        profile_id: ready.profile_id.clone(),
+        expected_executable: ready.executable.clone(),
+        expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware,
+        expected_installation: archivefs_core::launch::installation::LaunchInstallation::Native,
+    };
+    // The fresh plan after the press says "PCSX2 chooses"; the card said verified.
+    let mut fresh = TypedLaunchRequest::Pcsx2(make(Expected::EmulatorChooses), Vec::new());
+    keep_shown_firmware(&mut fresh, Some(Expected::Verified));
+    let TypedLaunchRequest::Pcsx2(request, _) = &fresh else {
+        panic!("not a PCSX2 request");
+    };
+    assert_eq!(request.expected_firmware, Expected::Verified);
+    // A card that showed "chooses", or nothing, changes nothing.
+    let mut same = TypedLaunchRequest::Pcsx2(make(Expected::EmulatorChooses), Vec::new());
+    keep_shown_firmware(&mut same, Some(Expected::EmulatorChooses));
+    keep_shown_firmware(&mut same, None);
+    let TypedLaunchRequest::Pcsx2(request, _) = &same else {
+        panic!("not a PCSX2 request");
+    };
+    assert_eq!(request.expected_firmware, Expected::EmulatorChooses);
+}
+
+/// The card as a PS2 game shows it with a verified BIOS, and the same card
+/// after the BIOS is gone and PCSX2 would choose one itself.
+pub(crate) fn verified_and_choosing_inputs(
+    label: &str,
+) -> (
+    LaunchReadinessInput,
+    LaunchReadinessInput,
+    Box<dyn std::any::Any>,
+) {
+    let ready = build_ready_pcsx2_fixture(label);
+    let verified = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    let mut chooses = verified.clone();
+    chooses.firmware = FirmwareReadiness::EmulatorChooses;
+    chooses.readiness = LaunchReadiness::ReadyWithWarnings;
+    chooses.warnings = vec![LaunchWarning::new(
+        LaunchWarningKind::Pcsx2ChoosesBios,
+        "PCSX2 will choose a BIOS itself",
+    )];
+    // The folder with the program, the profile and the game must outlive the
+    // cards: a card built from a deleted folder offers no Play.
+    (
+        pcsx2_plan_input(pcsx2_plan_with(vec![verified]), ready.context.clone()),
+        pcsx2_plan_input(pcsx2_plan_with(vec![chooses]), ready.context.clone()),
+        Box::new(ready),
+    )
+}
+
+/// A PlayStation 2 game played from its ZIP carries the very BIOS answer a
+/// normal Play of the same game does, and a BIOS nobody checked starts nothing.
+#[test]
+fn a_zip_start_asks_the_same_bios_question_as_a_normal_play() {
+    let (verified, chooses, _kept) = verified_and_choosing_inputs("zip-same-bios");
+    for input in [&verified, &chooses] {
+        assert_eq!(
+            zip_pcsx2_firmware(input).ok(),
+            pcsx2_firmware_shown(input),
+            "the ZIP start and the normal Play must read the same card"
+        );
+    }
+    assert_eq!(
+        zip_pcsx2_firmware(&verified),
+        Ok(Pcsx2ExpectedFirmware::Verified)
+    );
+    assert_eq!(
+        zip_pcsx2_firmware(&chooses),
+        Ok(Pcsx2ExpectedFirmware::EmulatorChooses)
+    );
+    // A BIOS that is missing: refused in words, and Emulator Setup is named.
+    let ready = build_ready_pcsx2_fixture("zip-no-bios");
+    let mut missing = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    missing.firmware = FirmwareReadiness::Missing;
+    let input = pcsx2_plan_input(pcsx2_plan_with(vec![missing]), ready.context.clone());
+    let refused = zip_pcsx2_firmware(&input).unwrap_err();
+    assert!(refused.contains("Emulator Setup"), "{refused}");
+    assert!(refused.contains("Nothing was unpacked"), "{refused}");
+}
+
+/// The plan the real planner builds for a PS2 game kept in a ZIP carries its
+/// PCSX2 candidate with the BIOS state, so a ZIP start can read it; the ordinary
+/// Play is not offered from the same plan.
+#[test]
+fn the_plan_for_a_ps2_zip_carries_the_pcsx2_candidate_with_its_bios_state() {
+    use archivefs_core::launch::{
+        CanonicalIdentityStatus, ResolvedIdentity, StandaloneProfileInput, build_launch_plan,
+    };
+    let ready = build_ready_pcsx2_fixture("zip-plan");
+    let content = LaunchContentRef {
+        kind: None,
+        container: Some(LaunchContainerKind::Archive),
+        resolved_path: Some(PathBuf::from("/made-up/Made Up.zip")),
+        requires_mount: true,
+        provenance: "a ZIP".into(),
+    };
+    let identity = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+        platform_id: PCSX2_SUPPORTED_PLATFORM_ID.to_string(),
+        game_key: PS2_SERIAL.to_string(),
+    });
+    let environment = RetroArchEnvironmentReport {
+        format_version: 1,
+        profiles: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    for (bios, expected) in [
+        (FirmwareReadiness::Verified, Pcsx2ExpectedFirmware::Verified),
+        (
+            FirmwareReadiness::EmulatorChooses,
+            Pcsx2ExpectedFirmware::EmulatorChooses,
+        ),
+    ] {
+        let plan = build_launch_plan(
+            &identity,
+            &content,
+            &[StandaloneProfileInput {
+                adapter_id: "pcsx2",
+                profile_id: ready.profile_id.clone(),
+                profile_path: None,
+                eligible: true,
+                firmware: bios,
+            }],
+            &environment,
+            &[],
+        );
+        let input = pcsx2_plan_input(plan, ready.context.clone());
+        assert_eq!(zip_pcsx2_firmware(&input), Ok(expected));
+        assert_eq!(
+            pcsx2_firmware_shown(&input),
+            None,
+            "an ordinary Play is not offered for a ZIP"
+        );
+    }
+}
+
+/// The claim of a Play comes only from the plan the start is built from:
+/// the same game and a candidate of the chosen program. A plan for another
+/// game, another program, or no plan at all takes no claim, so such a start
+/// never uses the one-time choice up.
+#[test]
+fn a_play_takes_the_one_time_choice_only_from_its_own_plan() {
+    use archivefs_core::launch::launch_choice::{LaunchOnceChoice, launch_option_id};
+    let candidate = ready_candidate();
+    let option = launch_option_id(&candidate.target);
+    let input = plan_input(plan_with(vec![candidate]));
+    let once = |game: &str, option: &str| LaunchOnceChoice {
+        platform_id: "PSX".into(),
+        game_key: game.into(),
+        option_id: option.into(),
+    };
+    assert_eq!(
+        use_claim(&input, Some(&once("SLUS-00001", &option))),
+        Some(launch_choice::UseClaim {
+            game_key: "SLUS-00001".into(),
+            option_id: option.clone(),
+        })
+    );
+    assert_eq!(use_claim(&input, Some(&once("OTHER", &option))), None);
+    assert_eq!(
+        use_claim(&input, Some(&once("SLUS-00001", "standalone/other/1"))),
+        None
+    );
+    assert_eq!(use_claim(&input, None), None);
+    assert_eq!(
+        use_claim(
+            &LaunchReadinessInput::EvidenceNotLoaded,
+            Some(&once("SLUS-00001", &option))
+        ),
+        None,
+        "a route without a plan"
+    );
+}
+
+fn dolphin_request_for_claims(label: &str) -> (DolphinLaunchRequest, ReadyDolphinFixture) {
+    let ready = build_ready_dolphin_fixture(label);
+    let missing = PathBuf::from("/nonexistent/dolphin-claim-fixture-9f31.iso");
+    let request = DolphinLaunchRequest {
+        selected_content_path: missing,
+        expected_game_id: "GALE01".to_string(),
+        profile_id: ready.profile_id.clone(),
+        expected_executable: ready.executable.clone(),
+        expected_user_directory_mode: DolphinUserDirectoryMode::ExplicitRoot(
+            ready.profile_root.clone(),
+        ),
+    };
+    (request, ready)
+}
+
+/// Dolphin replaces a start in preparation: the second start, made by a
+/// button with nothing on offer, is never credited with the first's claim.
+/// A start that has started hands its claim over exactly once; a failed one
+/// (here: the real worker refusing a missing file) drops it.
+#[test]
+fn a_direct_dolphin_start_neither_inherits_nor_keeps_an_older_claim() {
+    use launch_choice::ClaimedStart;
+    let claim = |game: &str| launch_choice::UseClaim {
+        game_key: game.into(),
+        option_id: "standalone/dolphin/p".into(),
+    };
+    let (request, _ready) = dolphin_request_for_claims("claim-direct");
+    let mut state = DolphinLaunchState::default();
+    state.offer_claim(Some(claim("A")));
+    state.start(request.clone());
+    state.offer_claim(None);
+    assert_eq!(state.claim, Some(claim("A")));
+    // A direct start: nothing on offer, so the first start's claim is gone.
+    state.start(request);
+    assert_eq!(state.claim, None);
+    wait_until_dolphin_not_starting(&mut state);
+    assert!(
+        state.take_success().is_none(),
+        "a refused start uses nothing up"
+    );
+}
+
+#[test]
+fn a_dolphin_that_started_and_closed_hands_its_claim_over_once() {
+    use launch_choice::ClaimedStart;
+    let ready = build_ready_dolphin_fixture("claim-exited");
+    let candidate = dolphin_candidate(&ready.profile_id, &ready.content_path);
+    let plan = dolphin_plan_with(vec![candidate.clone()], "GALE01");
+    let request = dolphin_launch_request(&plan, &candidate, &ready.context).unwrap();
+    let key = DolphinLaunchKey::from_request(&request);
+    let mut process = spawn_test_dolphin_process(
+        "/bin/sh",
+        &["-c", "exit 0"],
+        &ready.content_path,
+        &ready.profile_id,
+    );
+    wait_until_dolphin_exited(&mut process);
+    let claim = launch_choice::UseClaim {
+        game_key: "A".into(),
+        option_id: "standalone/dolphin/p".into(),
+    };
+    let mut state = DolphinLaunchState {
+        claim: Some(claim.clone()),
+        offer: None,
+        tracked: Some((
+            key,
+            DolphinLaunchStage::Exited {
+                process,
+                stop: Default::default(),
+            },
+        )),
+    };
+    assert_eq!(state.take_success(), Some(claim));
+    assert_eq!(state.take_success(), None);
+}
+
+/// The claim comes from the candidate the Play really starts, not from some
+/// candidate of the plan: with A and B and the one-time choice naming B, a
+/// Play that starts A takes no claim (the choice stays); a Play that starts
+/// B does.
+#[test]
+fn a_play_claims_the_choice_only_for_the_candidate_it_starts() {
+    use archivefs_core::launch::launch_choice::{LaunchOnceChoice, launch_option_id};
+    let mut a = ready_candidate();
+    let mut b = ready_candidate();
+    b.target = LaunchTarget::Standalone {
+        adapter_id: "dolphin",
+        profile_id: "b".into(),
+        profile_path: Some("/profiles/b".into()),
+    };
+    a.preference = CandidatePreference::Undetermined;
+    b.preference = CandidatePreference::Undetermined;
+    let option_b = launch_option_id(&b.target);
+    let once_b = LaunchOnceChoice {
+        platform_id: "PSX".into(),
+        game_key: "SLUS-00001".into(),
+        option_id: option_b.clone(),
+    };
+    let plan = plan_with(vec![a.clone(), b.clone()]);
+    let mut starts_a = std::collections::BTreeSet::new();
+    starts_a.insert(launch_option_id(&a.target));
+    // Only A gives a request: that Play starts A, B's choice is not claimed.
+    let started = the_started_candidate(&plan, |c| starts_a.contains(&launch_option_id(&c.target)))
+        .expect("one candidate starts");
+    assert_eq!(
+        launch_option_id(&started.target),
+        launch_option_id(&a.target)
+    );
+    assert_eq!(card_claim(&plan, started, Some(&once_b)), None);
+    // Both give a request: no single candidate, so no claim at all.
+    assert!(the_started_candidate(&plan, |_| true).is_none());
+    // Only B: claimed.
+    let started = the_started_candidate(&plan, |c| launch_option_id(&c.target) == option_b)
+        .expect("one candidate starts");
+    assert_eq!(
+        card_claim(&plan, started, Some(&once_b)),
+        Some(launch_choice::UseClaim {
+            game_key: "SLUS-00001".into(),
+            option_id: option_b,
+        })
+    );
+    // The same for a card: the claim is the card's own candidate or nothing.
+    assert_eq!(card_claim(&plan, &a, Some(&once_b)), None);
+}
+
+fn claim_a() -> launch_choice::UseClaim {
+    launch_choice::UseClaim {
+        game_key: "A".into(),
+        option_id: "standalone/x/a".into(),
+    }
+}
+
+/// Slow starts (owner point, ORACLE 2026-12-24): while the worker is still
+/// preparing, polls keep the claim of the start; when it succeeds the claim is
+/// handed over once. RetroArch: the worker is held back through a channel.
+#[test]
+fn a_slow_retroarch_start_keeps_its_claim_until_it_succeeds() {
+    use launch_choice::ClaimedStart;
+    let plan = plan_with(vec![ready_candidate()]);
+    let request = retroarch_launch_request(&plan, &plan.candidates[0], None).unwrap();
+    let key = RetroArchLaunchKey::from_request(&request);
+    let (sender, receiver) = mpsc::channel();
+    let mut state = RetroArchLaunchState {
+        tracked: Some((key, RetroArchLaunchStage::Starting { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+        assert_eq!(state.claim, Some(claim_a()), "still preparing");
+        assert!(state.take_success().is_none());
+    }
+    sender
+        .send(Ok(spawn_test_process("/bin/sleep", &["1"])))
+        .unwrap();
+    state.poll();
+    assert_eq!(state.take_success(), Some(claim_a()));
+    assert_eq!(state.take_success(), None);
+}
+
+#[test]
+fn a_slow_retroarch_cheat_start_keeps_its_claim_while_preparing() {
+    use launch_choice::ClaimedStart;
+    let plan = plan_with(vec![ready_candidate()]);
+    let request = retroarch_launch_request(&plan, &plan.candidates[0], None).unwrap();
+    let key = RetroArchLaunchKey::from_request(&request);
+    let (_sender, receiver) = mpsc::channel();
+    let mut state = RetroArchLaunchState {
+        tracked: Some((key, RetroArchLaunchStage::StartingCheats { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+    }
+    assert_eq!(state.claim, Some(claim_a()));
+    assert!(state.take_success().is_none());
+}
+
+#[test]
+fn a_slow_dolphin_start_keeps_its_claim_until_it_succeeds() {
+    use launch_choice::ClaimedStart;
+    let ready = build_ready_dolphin_fixture("claim-slow");
+    let candidate = dolphin_candidate(&ready.profile_id, &ready.content_path);
+    let plan = dolphin_plan_with(vec![candidate.clone()], "GALE01");
+    let request = dolphin_launch_request(&plan, &candidate, &ready.context).unwrap();
+    let key = DolphinLaunchKey::from_request(&request);
+    let (sender, receiver) = mpsc::channel();
+    let mut state = DolphinLaunchState {
+        tracked: Some((key, DolphinLaunchStage::Starting { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+        assert_eq!(state.claim, Some(claim_a()), "still preparing");
+        assert!(state.take_success().is_none());
+    }
+    let process =
+        spawn_test_dolphin_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
+    sender.send(Ok(process)).unwrap();
+    state.poll();
+    assert_eq!(state.take_success(), Some(claim_a()));
+    assert_eq!(state.take_success(), None);
+}
+
+#[test]
+fn a_slow_pcsx2_start_keeps_its_claim_until_it_succeeds() {
+    use launch_choice::ClaimedStart;
+    let ready = build_ready_pcsx2_fixture("claim-slow");
+    let candidate = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    let plan = pcsx2_plan_with(vec![candidate.clone()]);
+    let request = pcsx2_launch_request(&plan, &candidate, &ready.context).unwrap();
+    let key = Pcsx2LaunchKey::from_request(&request);
+    let (sender, receiver) = mpsc::channel();
+    let mut state = Pcsx2LaunchState {
+        tracked: Some((key, Pcsx2LaunchStage::Starting { receiver })),
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        state.poll();
+        assert_eq!(state.claim, Some(claim_a()), "still preparing");
+        assert!(state.take_success().is_none());
+    }
+    let process =
+        spawn_test_pcsx2_process("/bin/sleep", &["1"], &ready.content_path, &ready.profile_id);
+    sender.send(Ok(process)).unwrap();
+    state.poll();
+    assert_eq!(state.take_success(), Some(claim_a()));
+    assert_eq!(state.take_success(), None);
+}
+
+/// RetroArch's Play waits while a kept disk is being moved, for a game that is
+/// played from one, and the refusal from any other page is said in words.
+#[test]
+fn retroarch_play_waits_while_a_kept_disk_is_being_moved() {
+    let ctx = egui::Context::default();
+    let texts = |state: &mut RetroArchLaunchState, request: &RetroArchLaunchRequest| {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_launch_action(ui, state, request.clone(), None);
+            });
+        });
+        format!("{:?}", output.shapes)
+    };
+    let mut disk = request_for("/made-up/Game.d64");
+    disk.expected_platform_id = "Commodore 64".into();
+    let other = request_for("/made-up/Game.bin");
+    let mut state = RetroArchLaunchState {
+        kept_disk_moving: true,
+        ..Default::default()
+    };
+    let shown = texts(&mut state, &disk);
+    assert!(shown.contains(kept_disk::PLAY_WAITS), "{shown}");
+    assert!(!shown.contains("Launch RetroArch"), "{shown}");
+    assert!(texts(&mut state, &other).contains("Launch RetroArch"));
+    state.kept_disk_moving = false;
+    assert!(texts(&mut state, &disk).contains("Launch RetroArch"));
+
+    let refused = archivefs_core::launch::kept_disk_turns::START_WAITS;
+    let error =
+        LaunchExecutionError::Spawn(LaunchSpawnError::Spawn(std::io::Error::other(refused)));
+    assert_eq!(launch_error_message(&error).0, refused);
+}
+
+/// The page that shows both tells each about the other, every frame.
+#[test]
+fn the_page_tells_retroarch_and_the_kept_disk_about_each_other() {
+    let key = RetroArchLaunchKey::from_request(&request_for("/made-up/Game.bin"));
+    let (_starting, receiver) = std::sync::mpsc::channel();
+    let mut retroarch = RetroArchLaunchState {
+        tracked: Some((key, RetroArchLaunchStage::Starting { receiver })),
+        ..Default::default()
+    };
+    let mut standalone = StandaloneLaunchState::default();
+    let input = LaunchReadinessInput::DosBoxReview;
+    let frame = |retroarch: &mut RetroArchLaunchState, standalone: &mut StandaloneLaunchState| {
+        render_with_states(
+            &input,
+            retroarch,
+            &mut DolphinLaunchState::default(),
+            &mut Pcsx2LaunchState::default(),
+            standalone,
+        );
+    };
+    frame(&mut retroarch, &mut standalone);
+    assert!(standalone.retroarch_busy && !retroarch.kept_disk_moving);
+
+    retroarch.tracked = None;
+    let (_moving, wait) = std::sync::mpsc::channel::<()>();
+    standalone.kept_disk.begin(
+        &egui::Context::default(),
+        PathBuf::from("/made-up/Game.adf"),
+        "Moving…",
+        move || {
+            let _ = wait.recv();
+            (None, kept_disk::Shown::unavailable("made up"))
+        },
+    );
+    frame(&mut retroarch, &mut standalone);
+    assert!(!standalone.retroarch_busy && retroarch.kept_disk_moving);
+}
+
+/// Every route that turns a Play into a claim, against every way a start
+/// can end: the choice is used up only by a start that really started with
+/// this game and this program; a refused or failed start, another game and
+/// another program leave it standing.
+///
+/// Routes that share one claim rule are listed once: the Play of the Library
+/// card, Game Details, Big Picture and Gamer View all go through `use_claim`
+/// on the plan they were built from; the Launch page's own buttons go through
+/// `card_claim` on their candidate. Not reachable here (named, not left out):
+/// a disc ZIP (its process names its own game and program, tested with the
+/// xemu start) and a prepared copy / "RetroArch is still open" (a refused
+/// start of the real state, tested by the kept-disk tests).
+#[test]
+fn the_choice_is_used_up_only_by_a_started_play_on_every_route() {
+    use archivefs_core::launch::launch_choice::{LaunchOnceChoice, launch_option_id};
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Started,
+        Refused,
+        Failed,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Which {
+        SameGameSameProgram,
+        OtherGame,
+        OtherProgram,
+    }
+    let candidate = ready_candidate();
+    let option = launch_option_id(&candidate.target);
+    let other_option = "standalone/other/1".to_owned();
+    let plan = plan_with(vec![candidate.clone()]);
+    let input = plan_input(plan.clone());
+    let by_play = |once: Option<&LaunchOnceChoice>| use_claim(&input, once);
+    let by_button = |once: Option<&LaunchOnceChoice>| card_claim(&plan, &candidate, once);
+    type ClaimOf<'a> = &'a dyn Fn(Option<&LaunchOnceChoice>) -> Option<launch_choice::UseClaim>;
+    // The cheat starts offer the same claim to their real launch state,
+    // which adopts it at the start entry; what it then holds is the claim.
+    let by_retroarch_cheats = |once: Option<&LaunchOnceChoice>| {
+        use launch_choice::ClaimedStart;
+        let mut state = RetroArchLaunchState::default();
+        state.offer_claim(use_claim(&input, once));
+        state.adopt_offer();
+        state.claim.take()
+    };
+    let by_pcsx2_cheats = |once: Option<&LaunchOnceChoice>| {
+        use launch_choice::ClaimedStart;
+        let mut state = Pcsx2LaunchState::default();
+        state.offer_claim(use_claim(&input, once));
+        state.adopt_offer();
+        state.claim.take()
+    };
+    let routes: [(&str, ClaimOf); 4] = [
+        (
+            "Play (Library, Game Details, Big Picture, Gamer View)",
+            &by_play,
+        ),
+        ("Launch page button", &by_button),
+        ("RetroArch start with cheats", &by_retroarch_cheats),
+        ("PCSX2 start with cheats", &by_pcsx2_cheats),
+    ];
+    for (route, claim_of) in routes {
+        for which in [
+            Which::SameGameSameProgram,
+            Which::OtherGame,
+            Which::OtherProgram,
+        ] {
+            for ends in [Ends::Started, Ends::Refused, Ends::Failed] {
+                let once = LaunchOnceChoice {
+                    platform_id: "PSX".into(),
+                    game_key: match which {
+                        Which::OtherGame => "OTHER".into(),
+                        _ => "SLUS-00001".into(),
+                    },
+                    option_id: match which {
+                        Which::OtherProgram => other_option.clone(),
+                        _ => option.clone(),
+                    },
+                };
+                let mut choices = launch_choice::LaunchChoiceState::default();
+                choices.handle(launch_choice::LaunchChoiceAction::UseOnce(once));
+                let claim = claim_of(choices.once.as_ref());
+                if let Some(claim) = claim
+                    && matches!(ends, Ends::Started)
+                {
+                    choices.used_by_success(&claim);
+                }
+                let used_up = choices.once.is_none();
+                let expected =
+                    matches!(which, Which::SameGameSameProgram) && matches!(ends, Ends::Started);
+                assert_eq!(
+                    used_up, expected,
+                    "{route}: {which:?}, start {ends:?}: used up {used_up}"
+                );
+            }
+        }
+    }
+}
+
+/// A card names the emulator the way a person knows it, and two copies of
+/// one emulator say which is which (never an internal id as the name).
+#[test]
+fn a_card_names_the_emulator_and_tells_two_copies_apart() {
+    let standalone =
+        |adapter: &'static str, id: &str, path: Option<&str>| LaunchTarget::Standalone {
+            adapter_id: adapter,
+            profile_id: id.into(),
+            profile_path: path.map(PathBuf::from),
+        };
+    let name = |target: &LaunchTarget| target_labels(target).0;
+    assert_eq!(
+        name(&standalone("duckstation", "duckstation-native", None)),
+        "DuckStation"
+    );
+    assert_eq!(
+        name(&standalone(
+            "pcsx2",
+            "pcsx2-flatpak-1",
+            Some("/home/user/.var/app/x")
+        )),
+        "PCSX2 (Flatpak, settings in /home/user/.var/app/x)"
+    );
+    assert_eq!(
+        name(&standalone("vice", "vice:native:/opt/vice/x64sc", None)),
+        "VICE (program at /opt/vice/x64sc)"
+    );
+    // Two AppImages are two different names.
+    assert_ne!(
+        name(&standalone(
+            "dolphin",
+            "dolphin-appimage:/a/Dolphin.AppImage",
+            None
+        )),
+        name(&standalone(
+            "dolphin",
+            "dolphin-appimage:/b/Dolphin.AppImage",
+            None
+        ))
+    );
+    // An unknown adapter is shown as it is, never hidden.
+    assert_eq!(name(&standalone("brandnew", "x", None)), "brandnew");
+}
+
+/// A PCSX2 start with cheats runs through its own state: it reports its phase
+/// (preparing, then refused) and its claim goes with it; a refused one never
+/// uses the one-time choice up, and the plain start's old stage does not count.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pcsx2_cheat_start_takes_the_offered_claim_and_a_refusal_drops_it() {
+    use launch_choice::{ClaimedStart, StartPhase};
+    let ready = build_ready_pcsx2_fixture("cheat-claim");
+    let request = Pcsx2LaunchRequest {
+        selected_content_path: PathBuf::from("/nonexistent/cheat.iso"),
+        expected_platform_id: PCSX2_SUPPORTED_PLATFORM_ID.to_string(),
+        expected_game_key: PS2_SERIAL.to_string(),
+        expected_ps2_serial: PS2_SERIAL.to_string(),
+        profile_id: ready.profile_id.clone(),
+        expected_executable: ready.executable.clone(),
+        expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::EmulatorChooses,
+        expected_installation: archivefs_core::launch::installation::LaunchInstallation::Native,
+    };
+    let mut state = Pcsx2LaunchState::default();
+    assert_eq!(state.start_phase(), StartPhase::Idle);
+    // The offer is taken at the start of the cheat start, as a plain start does.
+    state.offer_claim(Some(claim_a()));
+    state.adopt_offer();
+    state.offer_claim(None);
+    let (_keep, receiver) = mpsc::channel();
+    state.cheats.set_for_test(request.clone(), Some(receiver));
+    assert_eq!(state.start_phase(), StartPhase::Starting);
+    assert!(state.take_success().is_none(), "still preparing");
+    assert_eq!(state.claim, Some(claim_a()), "kept while preparing");
+    // Refused: no success, and the claim goes; the choice stays.
+    state.cheats.set_for_test(request, None);
+    assert_eq!(state.start_phase(), StartPhase::Failed);
+    assert!(state.take_success().is_none());
+    assert!(state.claim.is_none());
+}
+
+/// The Playing Library's MAME start takes the claim its page offered (and a
+/// start with nothing on offer clears an older one); a refusal drops it and
+/// the choice stands.
+#[test]
+fn a_mame_library_start_takes_the_offered_claim_and_a_refusal_drops_it() {
+    use launch_choice::{ClaimedStart, StartPhase};
+    let mut state = StandaloneLaunchState::default();
+    state.offer_claim(Some(claim_a()));
+    state.start_mame_revalidated(PathBuf::from("/nonexistent/mame-claim.zip"), || {
+        Err("refused".into())
+    });
+    assert_eq!(state.claim, Some(claim_a()), "adopted at the start");
+    let mut frames = 0;
+    while state.start_phase() == StartPhase::Starting && frames < 600 {
+        state.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        frames += 1;
+    }
+    assert_eq!(state.start_phase(), StartPhase::Failed);
+    assert!(state.take_success().is_none());
+    assert!(state.claim.is_none(), "a refused start drops its claim");
+    // Nothing on offer: the next start inherits nothing.
+    let mut second = StandaloneLaunchState {
+        claim: Some(claim_a()),
+        ..Default::default()
+    };
+    second.start_mame_revalidated(PathBuf::from("/nonexistent/mame-claim2.zip"), || {
+        Err("refused".into())
+    });
+    assert!(second.claim.is_none());
+}
+
+/// A start refused because one is already running drops what was offered for
+/// it: a later start can never use up another game's one-time choice.
+#[test]
+fn a_refused_start_drops_its_offered_claim() {
+    use launch_choice::{ClaimedStart, StartPhase};
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let mut state = StandaloneLaunchState::default();
+    state.offer_claim(Some(claim_a()));
+    state.start_mame_revalidated(PathBuf::from("/nonexistent/mame-first.zip"), move || {
+        let _ = wait.recv();
+        Err("refused".into())
+    });
+    assert!(state.is_active());
+    let other = launch_choice::UseClaim {
+        game_key: "another".into(),
+        option_id: "standalone/mame/mame:/x/mame".into(),
+    };
+    state.offer_claim(Some(other));
+    state.start_mame_revalidated(PathBuf::from("/nonexistent/mame-second.zip"), || {
+        Err("refused".into())
+    });
+    assert_eq!(
+        state.claim,
+        Some(claim_a()),
+        "the running start keeps its own"
+    );
+    assert!(
+        state.offer_slot().is_none(),
+        "the refused start left its offer behind"
+    );
+    drop(release);
+    let mut frames = 0;
+    while state.start_phase() == StartPhase::Starting && frames < 600 {
+        state.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        frames += 1;
+    }
 }

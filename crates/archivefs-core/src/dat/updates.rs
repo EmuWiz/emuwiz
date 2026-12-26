@@ -2143,15 +2143,41 @@ struct ResolvedRevisionMeta {
     not_modified: bool,
 }
 
+/// What the revision question asks GitHub for: the commit id alone, forty
+/// characters. GitHub's JSON description of a commit carries the text of every
+/// file the commit changed, so for a large commit it is far over the limit of
+/// this question, the answer was refused, and a list that was not installed
+/// yet could not be fetched for as long as that commit was the newest.
+const GITHUB_COMMIT_ID_ONLY: &str = "application/vnd.github.sha";
+
+/// The commit id in GitHub's answer: the bare id, or the `sha` of a JSON
+/// description (what a server that does not know the id-only form sends).
+/// Anything else is not a commit id.
+fn commit_id_in(answer: &[u8]) -> Option<String> {
+    if let Some(bare) = std::str::from_utf8(answer)
+        .ok()
+        .map(str::trim)
+        .filter(|text| is_git_commit_sha(text))
+    {
+        return Some(bare.to_owned());
+    }
+    serde_json::from_slice::<serde_json::Value>(answer)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("sha")
+                .and_then(|sha| sha.as_str())
+                .map(str::to_owned)
+        })
+        .filter(|sha| is_git_commit_sha(sha))
+}
+
 fn resolve_mame_revision(
     descriptor: &ManagedDatSourceDescriptor,
     existing: Option<&ManagedDatState>,
     transport: &dyn ManagedDatTransport,
 ) -> std::result::Result<ResolvedRevisionMeta, ManagedDatUpdateOutcome> {
-    let mut headers = vec![(
-        "Accept".to_string(),
-        "application/vnd.github+json".to_string(),
-    )];
+    let mut headers = vec![("Accept".to_string(), GITHUB_COMMIT_ID_ONLY.to_string())];
     if let Some(state) = existing {
         if let Some(etag) = &state.etag {
             headers.push(("If-None-Match".to_string(), etag.clone()));
@@ -2191,19 +2217,10 @@ fn resolve_mame_revision(
                     detail: "revision response was truncated".to_string(),
                 });
             }
-            let commit = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("sha")
-                        .and_then(|sha| sha.as_str())
-                        .map(str::to_owned)
-                })
-                .filter(|sha| is_git_commit_sha(sha))
-                .ok_or_else(|| ManagedDatUpdateOutcome::Failed {
-                    kind: ManagedDatUpdateFailureKind::InvalidResponse,
-                    detail: "GitHub revision response did not contain a commit SHA".to_string(),
-                })?;
+            let commit = commit_id_in(&bytes).ok_or_else(|| ManagedDatUpdateOutcome::Failed {
+                kind: ManagedDatUpdateFailureKind::InvalidResponse,
+                detail: "GitHub revision response did not contain a commit SHA".to_string(),
+            })?;
             Ok(ResolvedRevisionMeta {
                 label: commit,
                 etag: response.etag,
@@ -5291,6 +5308,126 @@ kind = "file"
         assert!(!transport.calls.borrow()[1].url.contains("/master/"));
     }
 
+    /// GitHub as it answers the revision question: asked for a commit's JSON
+    /// description it sends the text of every file the commit changed, asked
+    /// for the commit id alone it sends forty characters. The list itself
+    /// comes from the address pinned to that commit. An answer over the
+    /// caller's limit is refused, as the real transport refuses it.
+    struct GitHubLike {
+        newest: &'static str,
+        changed_text_bytes: usize,
+        list: Vec<u8>,
+        asked: RefCell<Vec<ManagedDatHttpRequest>>,
+    }
+
+    impl ManagedDatTransport for GitHubLike {
+        fn get(
+            &self,
+            request: &ManagedDatHttpRequest,
+            maximum_bytes: u64,
+            destination: &mut dyn Write,
+        ) -> std::result::Result<ManagedDatHttpResponse, ManagedDatTransportError> {
+            self.asked.borrow_mut().push(request.clone());
+            let body = if request.url.ends_with("/commits/master") {
+                let id_only = request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "Accept" && value == "application/vnd.github.sha");
+                if id_only {
+                    self.newest.as_bytes().to_vec()
+                } else {
+                    format!(
+                        r#"{{"sha":"{}","files":[{{"patch":"{}"}}]}}"#,
+                        self.newest,
+                        "+".repeat(self.changed_text_bytes)
+                    )
+                    .into_bytes()
+                }
+            } else {
+                self.list.clone()
+            };
+            if body.len() as u64 > maximum_bytes {
+                return Err(ManagedDatTransportError::new(
+                    ManagedDatTransportFailureKind::InvalidResponse,
+                    "response Content-Length exceeds the managed DAT limit",
+                ));
+            }
+            destination.write_all(&body).map_err(|error| {
+                ManagedDatTransportError::new(
+                    ManagedDatTransportFailureKind::Destination,
+                    error.to_string(),
+                )
+            })?;
+            Ok(ManagedDatHttpResponse {
+                status: 200,
+                content_length: Some(body.len() as u64),
+                etag: None,
+                last_modified: None,
+                retry_after_seconds: None,
+                downloaded_bytes: body.len() as u64,
+            })
+        }
+    }
+
+    /// The newest MAME commit can be a large one, and its JSON description is
+    /// then far over what the revision question allows (115,000 bytes here,
+    /// against a limit of 65,536). The question asks for the commit id alone,
+    /// so a list that is not installed yet is still fetched, from that exact
+    /// commit.
+    #[test]
+    fn a_large_newest_commit_does_not_stop_a_first_download() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(MANAGED_DAT_DIRECTORY);
+        let github = GitHubLike {
+            newest: REV_A,
+            changed_text_bytes: 115_000,
+            list: mame_xml("gamecom", "first"),
+            asked: RefCell::new(Vec::new()),
+        };
+        let result =
+            update_managed_dat(&descriptor(), &update_options(root.clone()), &github).unwrap();
+        assert!(
+            matches!(
+                &result,
+                ManagedDatUpdateOutcome::Updated { upstream_revision, .. }
+                    if upstream_revision == REV_A
+            ),
+            "{result:?}"
+        );
+        let state = load_managed_dat_state(&root, &descriptor()).unwrap();
+        assert_eq!(state.upstream_revision.as_deref(), Some(REV_A));
+        let asked = github.asked.borrow();
+        assert_eq!(asked.len(), 2, "one question and one download");
+        assert!(asked[0].url.ends_with("/commits/master"));
+        assert!(asked[1].url.contains(REV_A));
+        assert!(!asked[1].url.contains("/master/"));
+    }
+
+    /// The answer to the revision question is a commit id or it is refused:
+    /// the bare id, the `sha` of a JSON description, and nothing else.
+    #[test]
+    fn only_a_commit_id_is_taken_from_the_revision_answer() {
+        assert_eq!(commit_id_in(REV_A.as_bytes()).as_deref(), Some(REV_A));
+        assert_eq!(
+            commit_id_in(format!("{REV_B}\n").as_bytes()).as_deref(),
+            Some(REV_B)
+        );
+        assert_eq!(
+            commit_id_in(format!(r#"{{"sha":"{REV_C}"}}"#).as_bytes()).as_deref(),
+            Some(REV_C)
+        );
+        for refused in [
+            "",
+            "master",
+            "<html>rate limit</html>",
+            r#"{"sha":"master"}"#,
+            r#"{"message":"Not Found"}"#,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and more",
+        ] {
+            assert_eq!(commit_id_in(refused.as_bytes()), None, "{refused}");
+        }
+    }
+
     #[test]
     fn wrong_name_malformed_and_truncated_downloads_never_install() {
         let cases = vec![
@@ -5792,6 +5929,31 @@ kind = "file"
         let mut sources = crate::dat::managed_sources::ManagedDatSources::new();
         sources.add_redump_bios(system, policy).unwrap();
         sources
+    }
+
+    /// The list added for the person's library is fetched in the same run:
+    /// the top-up adds it as automatic and the update that follows installs
+    /// it (a local stand-in for the download), after which it is current.
+    #[test]
+    fn a_list_added_for_the_library_is_downloaded_in_the_same_run() {
+        use crate::dat::managed_sources::{ManagedDatSources, add_lists_for_owned_systems};
+        let mut sources = ManagedDatSources::new();
+        let owned = std::collections::BTreeSet::from(["Amstrad GX4000".to_string()]);
+        let mut offered = std::collections::BTreeSet::new();
+        let added = add_lists_for_owned_systems(&mut sources, &owned, &mut offered).unwrap();
+        assert_eq!(added, vec!["gx4000".to_string()]);
+        let root = tempfile::tempdir().unwrap();
+        let transport = FakeTransport::new(vec![
+            Ok(revision("0123456789abcdef0123456789abcdef01234567")),
+            Ok(FakeReply::ok(mame_xml("gx4000", "invented"))),
+        ]);
+        let options = update_options(root.path().to_path_buf());
+        let outcomes = run_due_automatic_updates(&sources, &options, &transport).unwrap();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(
+            matches!(outcomes[0].1, Ok(ManagedDatUpdateOutcome::Updated { .. })),
+            "{outcomes:?}"
+        );
     }
 
     /// An automatic source that was never installed is downloaded through

@@ -504,6 +504,11 @@ impl ManagedSourceStore {
         Ok(snapshots)
     }
 
+    /// The record of one download, checked with its file.
+    pub(crate) fn snapshot(&self, hash: &str) -> Result<ManagedSourceSnapshot> {
+        self.load_snapshot(hash)
+    }
+
     /// Returns snapshots that are eligible for rollback, in the same order as
     /// the store's persisted history.  Provider adapters use this instead of
     /// maintaining a second active-snapshot history of their own.
@@ -1169,7 +1174,7 @@ fn unique_temp_path(directory: &Path, stem: &str) -> Result<PathBuf> {
     ))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         File::open(path).map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
     let mut hasher = Sha256::new();

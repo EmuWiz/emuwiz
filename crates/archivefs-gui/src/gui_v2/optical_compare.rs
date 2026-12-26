@@ -78,9 +78,9 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.label(e);
         }
         Some(Ok(r)) => {
-            ui.label(format!("Observed layout classification: {:?}", r.kind));
+            ui.label(super::plain_words::disc_layout(r.kind));
             for issue in &r.issues {
-                ui.label(format!("{issue:?}"));
+                ui.label(super::plain_words::disc_issue(issue));
             }
             ui.label("No content-equivalence or preservation approval is provided.");
         }

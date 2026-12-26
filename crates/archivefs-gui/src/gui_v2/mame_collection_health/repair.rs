@@ -542,6 +542,17 @@ impl State {
         if self.busy() {
             return;
         }
+        // Settled before anything starts or is cleared, so a refusal leaves
+        // nothing half done: with two different MAME programs named (or the
+        // comparison still running) the repair says so in words and stops.
+        let program = crate::emulator_setup_overrides::EmulatorPathOverrides::load()
+            .program(crate::emulator_setup_overrides::OverridableEmulator::Mame);
+        if let Some(words) = program.hold_words("MAME") {
+            self.notice = Some(format!(
+                "Repair not started: {words} Choose in the Playing Library or Emulator Setup, then try again."
+            ));
+            return;
+        }
         self.confirmation.clear();
         self.verifications.clear();
         let (sender, receiver) = mpsc::channel();
@@ -554,8 +565,10 @@ impl State {
             ..options
         };
         let check = MameCheck {
-            executable: crate::emulator_setup_overrides::EmulatorPathOverrides::load()
-                .mame_executable,
+            executable: match program {
+                crate::emulator_setup_overrides::ProgramState::Use(path) => path,
+                _ => None,
+            },
             timeout: MAME_VERIFY_TIMEOUT,
         };
         #[cfg(test)]

@@ -303,6 +303,9 @@ fn bios_label(status: Pcsx2BiosVerification) -> (&'static str, widgets::StatusTo
         }
         Pcsx2BiosVerification::Missing => ("Missing", widgets::StatusTone::Warning),
         Pcsx2BiosVerification::Unreadable => ("Unreadable", widgets::StatusTone::Warning),
+        Pcsx2BiosVerification::EmulatorChooses => {
+            ("PCSX2 chooses one itself", widgets::StatusTone::Pending)
+        }
     }
 }
 
@@ -1009,7 +1012,7 @@ fn show_psu_export_dialog(ui: &mut egui::Ui, advanced_mode: bool) {
         return;
     };
     let mut close = false;
-    egui::Window::new("Export PS2 save as PSU")
+    crate::ui::components::centered_window("Export PS2 save as PSU")
         .enabled(!background::busy(ui.ctx()))
         .id(id)
         .collapsible(false)
@@ -1110,7 +1113,7 @@ fn show_export_dialog(ui: &mut egui::Ui) {
         return;
     };
     let mut close = false;
-    egui::Window::new("Export one PS2 file")
+    crate::ui::components::centered_window("Export one PS2 file")
         .enabled(!background::busy(ui.ctx()))
         .id(id)
         .collapsible(false)
@@ -1278,7 +1281,7 @@ fn show_psu_restore_dialog(ui: &mut egui::Ui, advanced_mode: bool) {
     };
     let mut close = false;
     let mut next_state = None;
-    egui::Window::new("Restore PS2 save")
+    crate::ui::components::centered_window("Restore PS2 save")
         .enabled(!background::busy(ui.ctx()))
         .id(id)
         .collapsible(false)
@@ -1333,7 +1336,10 @@ fn show_psu_restore_dialog(ui: &mut egui::Ui, advanced_mode: bool) {
                         close = background::start(ui.ctx(), "Creating verified backup and restoring save", move || background::Outcome::Restore(
                             match play_copy_unchanged(planned.as_ref()) {
                                 Err(sentence) => PsuRestoreDialogState::Refused(sentence),
-                                Ok(()) => match restore_recovery::process_gate(&plan.source_card_path, &plan.save_display_name).and_then(|()| default_ps2_restore_guard_options()).and_then(|options| apply_ps2_psu_restore_guarded(&plan, &ProcScanQuiescence::new(), &options)) {
+                                Ok(()) => match restore_recovery::process_gate(&plan.source_card_path, &plan.save_display_name).and_then(|()| default_ps2_restore_guard_options()).and_then(|options| {
+                                    let _writing = crate::save_writes::writing();
+                                    apply_ps2_psu_restore_guarded(&plan, &ProcScanQuiescence::new(), &options)
+                                }) {
                                     Ok(done) => PsuRestoreDialogState::Success(Box::new(done)),
                                     Err(error) => PsuRestoreDialogState::Refused(psu_restore_error_message(&error)),
                                 },

@@ -65,6 +65,8 @@ fn candidate(
 }
 fn summary() -> LibraryDatIdentitySummary {
     LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
+        person_choice: None,
         verification_state: DatVerificationState::Conflicting {
             detail: "synthetic contradiction".into(),
         },

@@ -70,6 +70,8 @@ pub mod amiberry_cd_execution;
 pub mod amiberry_cd_profile;
 pub mod amiberry_command;
 pub mod amiberry_execution;
+mod amiberry_kickstarts;
+pub mod amiberry_whdload_helpers;
 pub mod amiga_caps_plugin;
 pub mod amiga_display;
 pub mod amiga_hdf_working_copy;
@@ -144,6 +146,7 @@ pub mod hatari_session;
 pub mod hatari_tos_evidence;
 pub mod input_projection;
 pub mod integration;
+pub mod kept_disk_turns;
 pub mod mame_command;
 pub mod mame_execution;
 pub mod mame_software;
@@ -197,6 +200,7 @@ pub mod cheat_runtime_melonds;
 #[cfg(target_os = "linux")]
 pub mod cheat_runtime_pcsx2;
 pub mod cheat_runtime_retroarch;
+pub mod custom_start;
 pub mod installation;
 #[cfg(test)]
 mod installation_kinds_tests;
@@ -391,7 +395,8 @@ pub use duckstation_command::{
 pub use duckstation_execution::{
     DuckStationLaunchCommandFacts, DuckStationLaunchExecutionError, DuckStationLaunchExitReport,
     DuckStationLaunchPreflightError, DuckStationLaunchPreflightErrorKind, DuckStationLaunchRequest,
-    DuckStationLaunchSpawnError, LaunchedDuckStationProcess, preflight_and_launch_duckstation,
+    DuckStationLaunchSpawnError, LaunchedDuckStationProcess, duckstation_zip_request,
+    launch_duckstation_from_zip, preflight_and_launch_duckstation,
     preflight_and_launch_duckstation_with_playlist, preflight_duckstation_launch,
     preflight_duckstation_launch_with_playlist, spawn_duckstation,
 };
@@ -411,11 +416,12 @@ pub use evidence_freshness::{
 pub use execution::{
     LAUNCH_STDERR_CAPTURE_LIMIT, LaunchCommandFacts, LaunchContentIdentity, LaunchExecutionError,
     LaunchExitReport, LaunchPreflightError, LaunchPreflightErrorKind, LaunchSpawnError,
-    LaunchedRetroArchProcess, PreparedRetroArchLaunch, RetroArchLaunchRequest,
+    LaunchedRetroArchProcess, PreparedRetroArchLaunch, RetroArchLaunchRequest, ZippedSaveCheck,
     apply_zipped_cartridge_save_safety, preflight_and_launch_retroarch,
     preflight_and_launch_retroarch_with_playlist, preflight_retroarch_cheat_launch,
     preflight_retroarch_launch, preflight_retroarch_launch_with_playlist,
     prepare_retroarch_launch_with_playlist, spawn_retroarch, zipped_cartridge_save_findings,
+    zipped_member_name,
 };
 pub use fbneo_command::{
     FBNEO_SUPPORTED_PLATFORM_ID, FbneoCommand, FbneoCommandPlan, FbneoIdentityEvidence,
@@ -526,16 +532,17 @@ pub use pcsx2_command::{
     build_pcsx2_command_plan,
 };
 pub use pcsx2_execution::{
-    LaunchedPcsx2Process, Pcsx2LaunchCommandFacts, Pcsx2LaunchExecutionError,
-    Pcsx2LaunchExitReport, Pcsx2LaunchPreflightError, Pcsx2LaunchPreflightErrorKind,
-    Pcsx2LaunchRequest, Pcsx2LaunchSpawnError, preflight_and_launch_pcsx2, preflight_pcsx2_launch,
+    LaunchedPcsx2Process, Pcsx2ExpectedFirmware, Pcsx2LaunchCommandFacts,
+    Pcsx2LaunchExecutionError, Pcsx2LaunchExitReport, Pcsx2LaunchPreflightError,
+    Pcsx2LaunchPreflightErrorKind, Pcsx2LaunchRequest, Pcsx2LaunchSpawnError,
+    launch_pcsx2_from_zip, pcsx2_zip_request, preflight_and_launch_pcsx2, preflight_pcsx2_launch,
     spawn_pcsx2,
 };
 pub use planning::{
-    CandidatePreference, CanonicalIdentityStatus, LaunchCandidate, LaunchContainerKind,
-    LaunchContentKind, LaunchContentRef, LaunchPlan, LaunchPlanSummary, LaunchTarget,
-    RETROARCH_RECHECK_HINT, RememberedPreference, ResolvedIdentity, StandaloneProfileInput,
-    VerifiedWHDLoadContent, build_launch_plan,
+    CUSTOM_STANDALONE_ADAPTER, CandidatePreference, CanonicalIdentityStatus, LaunchCandidate,
+    LaunchContainerKind, LaunchContentKind, LaunchContentRef, LaunchPlan, LaunchPlanSummary,
+    LaunchTarget, RETROARCH_RECHECK_HINT, RememberedPreference, ResolvedIdentity,
+    StandaloneProfileInput, VerifiedWHDLoadContent, build_launch_plan,
 };
 pub use platform_map::{
     LAUNCH_COMPATIBILITY, LaunchCompatibility, MappingConfidence, extension_narrows_candidate,
@@ -549,8 +556,8 @@ pub use ppsspp_command::{
 pub use ppsspp_execution::{
     LaunchedPpssppProcess, PpssppLaunchCommandFacts, PpssppLaunchExecutionError,
     PpssppLaunchExitReport, PpssppLaunchPreflightError, PpssppLaunchPreflightErrorKind,
-    PpssppLaunchRequest, PpssppLaunchSpawnError, preflight_and_launch_ppsspp,
-    preflight_ppsspp_launch, spawn_ppsspp,
+    PpssppLaunchRequest, PpssppLaunchSpawnError, launch_ppsspp_from_zip, ppsspp_zip_request,
+    preflight_and_launch_ppsspp, preflight_ppsspp_launch, spawn_ppsspp,
 };
 pub use readiness::{
     FirmwareReadiness, LaunchBlocker, LaunchBlockerKind, LaunchReadiness, LaunchWarning,
@@ -684,10 +691,14 @@ pub use xemu_command::{
     build_xemu_command_plan,
 };
 pub use xemu_execution::{
-    LaunchedXemuProcess, XemuChoice, XemuInstall, XemuLaunchCommandFacts, XemuLaunchExecutionError,
-    XemuLaunchExitReport, XemuLaunchPreflightError, XemuLaunchPreflightErrorKind,
-    XemuLaunchRequest, XemuLaunchSpawnError, launch_xemu_from_zip, preflight_and_launch_xemu,
-    preflight_xemu_launch, spawn_xemu, xemu_choice, xemu_for_disc, xemu_installs,
+    LaunchedXemuProcess, XemuChoice, XemuDecision, XemuDecisionInputs, XemuFacts, XemuInstall,
+    XemuLaunchCommandFacts, XemuLaunchExecutionError, XemuLaunchExitReport,
+    XemuLaunchPreflightError, XemuLaunchPreflightErrorKind, XemuLaunchRequest,
+    XemuLaunchSpawnError, XemuSetupFact, decide_xemu, decide_xemu_from, launch_xemu_from_zip,
+    preflight_and_launch_xemu, preflight_xemu_launch, roots_for_decided, roots_for_start,
+    spawn_xemu, which_xemu_question_for, xemu_choice, xemu_choice_with, xemu_everything_found,
+    xemu_facts, xemu_for_disc, xemu_for_disc_with, xemu_for_unpacked_disc, xemu_installs,
+    xemu_other_startables, xemu_zip_request,
 };
 pub use xenia_command::{
     XENIA_SUPPORTED_PLATFORM_ID, XeniaCommand, XeniaCommandPlan, XeniaCommandSelection,

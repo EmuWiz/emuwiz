@@ -72,10 +72,16 @@ impl Request {
     pub(crate) fn execute(self) -> Result<WatchedProcess, String> {
         let mut roots = StellaProfileDiscoveryRoots::from_environment();
         // The installation the player confirmed with "Use this installation".
-        if let Some(executable) = crate::emulator_setup_overrides::EmulatorPathOverrides::load()
-            .executable(crate::emulator_setup_overrides::OverridableEmulator::Stella)
+        // A hand-set path is the player's choice; two different programs named
+        // (by hand and in Emulator Setup) start neither.
+        match crate::emulator_setup_overrides::EmulatorPathOverrides::load()
+            .program_blocking(crate::emulator_setup_overrides::OverridableEmulator::Stella)
         {
-            roots.explicit_executables.push(executable.to_path_buf());
+            crate::emulator_setup_overrides::ProgramState::Use(Some(executable)) => {
+                roots.explicit_executables.push(executable);
+            }
+            crate::emulator_setup_overrides::ProgramState::Use(None) => {}
+            held => return Err(held.hold_words("Stella").unwrap_or_default()),
         }
         self.execute_with_roots(roots)
     }
@@ -255,7 +261,7 @@ pub(super) fn exit_failure(
 ) -> Option<String> {
     match &report.status {
         Ok(status) if status.success() => None,
-        _ => Some(super::exit_line("Stella", report)),
+        _ => super::exit_failure_text("Stella", report),
     }
 }
 
@@ -330,6 +336,37 @@ mod tests {
             media_topology: None,
         };
         (dir, roots, plan, candidate)
+    }
+
+    /// The card says the builder's own reason (not a guess) for Hatari, RMG,
+    /// Stella, Snes9x and Mesen alike: all five go through `builder_verdict`.
+    #[test]
+    fn the_play_card_gives_the_builders_own_reason_for_a_declined_stella_game() {
+        let _worker = crate::storage_gate::as_worker();
+        let (dir, _roots, plan, mut candidate) = fixture(0);
+        let odd = dir.path().join("homebrew.zzz");
+        std::fs::write(&odd, vec![0x5a_u8; 4096]).unwrap();
+        candidate.content.resolved_path = Some(odd);
+        let reason = offer_for(&plan, &candidate)
+            .expect("a Stella candidate")
+            .err()
+            .expect("an unsupported file is declined");
+        assert_eq!(
+            super::super::builder_verdict(&plan, &candidate),
+            Some(Err(reason))
+        );
+    }
+
+    /// A game the builder accepts is "accepted": the card then builds the
+    /// request once more instead of reading "no safe emulator".
+    #[test]
+    fn a_game_the_builder_accepts_is_reported_as_accepted() {
+        let _worker = crate::storage_gate::as_worker();
+        let (_dir, _roots, plan, candidate) = fixture(0);
+        assert_eq!(
+            super::super::builder_verdict(&plan, &candidate),
+            Some(Ok(()))
+        );
     }
 
     #[test]

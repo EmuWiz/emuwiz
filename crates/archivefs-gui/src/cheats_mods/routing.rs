@@ -299,12 +299,21 @@ impl ArchiveFsApp {
             return false;
         }
         let archive = workflow.archive_path.clone();
+        // Without a core nothing could be previewed: filling it in is not a
+        // change to warn about.
+        let core_was_missing = workflow
+            .routing
+            .decision
+            .route()
+            .is_some_and(|route| route.target == CheatRouteTarget::retroarch(None));
         if let Some(cancellation) = workflow.gamecube_gamehacking_cancellation.as_ref() {
             cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.cheat_workflow = None;
         self.open_cheats_mods_workspace(context, archive);
-        if let Some(workflow) = self.cheat_workflow.as_mut() {
+        if let Some(workflow) = self.cheat_workflow.as_mut()
+            && !(core_was_missing && workflow.adapter == CheatEmulatorAdapter::RetroArch)
+        {
             workflow.transaction_notice = Some(CHEAT_TARGET_REFRESHED.to_string());
         }
         true

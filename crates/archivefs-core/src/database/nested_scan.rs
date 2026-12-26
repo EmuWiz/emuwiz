@@ -124,6 +124,10 @@ pub(super) struct AreaOwner {
     pub(super) root: PathBuf,
     pub(super) identity: (u64, u64),
     pub(super) mount_id: u64,
+    /// An archive mount: it gives a file a new number once the kernel has
+    /// forgotten it, so there the number says nothing about a change. Every
+    /// other mount keeps the check.
+    pub(super) archive_mount: bool,
 }
 
 impl AreaOwner {
@@ -271,6 +275,7 @@ pub(super) fn settle_areas(
                 root: area.path.clone(),
                 identity: (live.binding().device, live.binding().inode),
                 mount_id: live.mount_id,
+                archive_mount: live.is_archive_mount(),
             });
         }
         if !state.indexed() {

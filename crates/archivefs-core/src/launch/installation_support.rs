@@ -8,7 +8,7 @@
 //! binding resolves to is reported as detected-but-not-launchable with the
 //! first blocker, never as "Ready" and never as "not installed".
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::emulator_lifecycle::ExactBinding;
 use crate::launch::installation::{InstallationKind, LaunchInstallation};
@@ -107,6 +107,20 @@ impl LaunchAssessment {
     /// Support for one detected installation of `emulator_id`.
     #[must_use]
     pub fn support_for(&self, emulator_id: &str, binding: &ExactBinding) -> LaunchSupport {
+        let chosen = crate::emulator_install_choice::chosen_program(emulator_id);
+        self.support_for_chosen(emulator_id, binding, chosen.as_deref())
+    }
+
+    /// [`Self::support_for`] with the program the player chose given, so the
+    /// answer does not depend on the saved choices (tests, and callers that
+    /// already read them).
+    #[must_use]
+    pub fn support_for_chosen(
+        &self,
+        emulator_id: &str,
+        binding: &ExactBinding,
+        chosen: Option<&std::path::Path>,
+    ) -> LaunchSupport {
         if !self
             .assessed
             .iter()
@@ -147,6 +161,9 @@ impl LaunchAssessment {
             && self.appimages.iter().any(|known| {
                 known.emulator_id.eq_ignore_ascii_case(emulator_id) && &known.path == path
             })
+            // A program the player already chose is never told to "choose it":
+            // when it still does not launch, the real blocker is said instead.
+            && !chosen.is_some_and(|c| crate::emulator_install_choice::same_program(c, path))
         {
             return LaunchSupport::AwaitingConfirmation { path: path.clone() };
         }
@@ -235,7 +252,19 @@ pub fn assess_from_environment_with_confirmed(confirmed_ppsspp: &[PathBuf]) -> L
                 .ppsspp
                 .explicit_executables
                 .extend(confirmed_ppsspp.iter().cloned());
-            let mut assessment = assess(&roots);
+            // A chosen PPSSPP with its own settings has its own folders; every
+            // other copy is judged by the ordinary ones, or the way back to a
+            // Flatpak or system PPSSPP would be closed.
+            let chosen = crate::emulator_install_choice::chosen_program(PPSSPP.id);
+            let own = crate::managed_emulator_install::beside::separate_profile_roots("ppsspp")
+                .and(chosen)
+                .zip(PpssppProfileDiscoveryRoots::ordinary_from_environment().ok());
+            let mut assessment = match own {
+                Some((program, ordinary)) => {
+                    assess_with_own_settings_chosen(&mut roots, ordinary, &program)
+                }
+                None => assess(&roots),
+            };
             add_chosen_programs(
                 &mut assessment.appimages,
                 crate::emulator_install_choice::chosen_program,
@@ -243,6 +272,28 @@ pub fn assess_from_environment_with_confirmed(confirmed_ppsspp: &[PathBuf]) -> L
             assessment
         })
         .unwrap_or_default()
+}
+
+/// [`assess`] while the chosen PPSSPP (`program`) has its own settings, so
+/// `roots.ppsspp` names its folders: it is judged by those alone, and every
+/// other copy by the `ordinary` ones.
+fn assess_with_own_settings_chosen(
+    roots: &mut AssessmentRoots,
+    ordinary: PpssppProfileDiscoveryRoots,
+    program: &Path,
+) -> LaunchAssessment {
+    let mut own = std::mem::replace(&mut roots.ppsspp, ordinary);
+    roots.ppsspp.explicit_executables = std::mem::take(&mut own.explicit_executables);
+    roots
+        .ppsspp
+        .explicit_executables
+        .retain(|path| !crate::emulator_install_choice::same_program(path, program));
+    let mut out = assess(roots);
+    own.explicit_executables = vec![program.to_path_buf()];
+    // Only this one program: nothing else found belongs to these settings.
+    own.path_override = Some(Vec::new());
+    crate::emulator_install_choice::without_choice(|| assess_ppsspp(&mut out, &own));
+    out
 }
 
 /// The emulators a program can be chosen for in Emulator Setup, by the id
@@ -369,6 +420,19 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
     crate::emulator_install_choice::without_choice(|| assess_every_copy(roots))
 }
 
+fn assess_ppsspp(out: &mut LaunchAssessment, roots: &PpssppProfileDiscoveryRoots) {
+    for profile in discover_ppsspp_profiles(roots)
+        .profiles
+        .iter()
+        .filter(|p| p.eligible)
+    {
+        match resolve_ppsspp_native_launch_binding(profile) {
+            Ok(binding) => out.add_resolved(PPSSPP.id, binding.executable, binding.installation),
+            Err(e) => out.add_blocker(PPSSPP.id, format!("{}: {}", e.detail, profile.provenance)),
+        }
+    }
+}
+
 fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
     let mut out = LaunchAssessment {
         appimages: discover_known_programs(&roots.known),
@@ -402,16 +466,7 @@ fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
         }
     }
     out.assessed.push(PPSSPP.id);
-    for profile in discover_ppsspp_profiles(&roots.ppsspp)
-        .profiles
-        .iter()
-        .filter(|p| p.eligible)
-    {
-        match resolve_ppsspp_native_launch_binding(profile) {
-            Ok(binding) => out.add_resolved(PPSSPP.id, binding.executable, binding.installation),
-            Err(e) => out.add_blocker(PPSSPP.id, format!("{}: {}", e.detail, profile.provenance)),
-        }
-    }
+    assess_ppsspp(&mut out, &roots.ppsspp);
     out.assessed.push(MELONDS.id);
     for profile in discover_melonds_profiles(&roots.melonds)
         .profiles
@@ -574,6 +629,78 @@ mod tests {
         }
     }
 
+    /// While a second PPSSPP with its own settings is chosen, the Flatpak one
+    /// keeps its settings in the ordinary folders and can be chosen again.
+    #[cfg(unix)]
+    #[test]
+    fn a_flatpak_ppsspp_can_be_chosen_again_while_a_copy_with_its_own_settings_is_chosen() {
+        use crate::emulator_install_choice::{set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = test_guard();
+        set_in_memory_for_test("PPSSPP", None);
+        let Some(mut roots) = AssessmentRoots::from_environment() else {
+            panic!("no roots");
+        };
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path();
+        let home = root.join("home");
+        let own_home = root.join("own");
+        for settings in [
+            home.join(".var/app/org.ppsspp.PPSSPP/config/ppsspp"),
+            own_home.join(".config/ppsspp"),
+        ] {
+            std::fs::create_dir_all(settings.join("PSP/SYSTEM")).unwrap();
+            std::fs::write(settings.join("PSP/SYSTEM/ppsspp.ini"), b"[General]\n").unwrap();
+        }
+        let user_data = home.join(".local/share");
+        let metadata = user_data.join("flatpak/app/org.ppsspp.PPSSPP/current/active/metadata");
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, b"[Application]\nname=org.ppsspp.PPSSPP\n").unwrap();
+        let second = root.join("installs/second/PPSSPP.AppImage");
+        for program in [second.clone(), root.join("bin/flatpak")] {
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(&program, b"not executed").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let in_home = |home: &Path| PpssppProfileDiscoveryRoots {
+            home: home.to_path_buf(),
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: vec![second.clone()],
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(vec![root.join("bin")]),
+        };
+        roots.known = KnownInstallRoots {
+            home: home.clone(),
+            user_data,
+            system_data: root.join("system"),
+            path_dirs: vec![root.join("bin")],
+        };
+        roots.ppsspp = in_home(&own_home);
+        let flatpak = ExactBinding::FlatpakApp {
+            app_id: "org.ppsspp.PPSSPP".into(),
+        };
+        let second_binding = ExactBinding::NativeExecutable {
+            path: second.clone(),
+        };
+        let launchable = |assessment: &LaunchAssessment, binding: &ExactBinding| {
+            matches!(
+                assessment.support_for_chosen("PPSSPP", binding, Some(&second)),
+                LaunchSupport::Launchable { .. }
+            )
+        };
+        // Judged by the second copy's folders alone, the way back is closed.
+        assert!(!launchable(&assess(&roots), &flatpak));
+
+        let both = assess_with_own_settings_chosen(&mut roots, in_home(&home), &second);
+        assert!(launchable(&both, &flatpak), "the way back is open");
+        assert!(launchable(&both, &second_binding), "the chosen one starts");
+    }
+
     fn binding(path: &str) -> ExactBinding {
         ExactBinding::PortableExecutable {
             path: Path::new(path).to_path_buf(),
@@ -651,6 +778,34 @@ mod tests {
                 .label()
                 .starts_with("Installed, but this installation type is not launchable yet")
         );
+    }
+
+    #[test]
+    fn a_chosen_appimage_that_still_cannot_launch_gets_the_real_reason_not_choose_it() {
+        let mut a = LaunchAssessment::default();
+        a.assessed.push("PPSSPP");
+        a.add_blocker(
+            "PPSSPP",
+            "no usable settings folder was found for it".into(),
+        );
+        a.appimages.push(KnownAppImage {
+            emulator_id: "PPSSPP",
+            path: "/a/PPSSPP.AppImage".into(),
+            portable_marker: None,
+        });
+        let b = binding("/a/PPSSPP.AppImage");
+        // Not chosen: still asked to choose it.
+        assert!(matches!(
+            a.support_for_chosen("PPSSPP", &b, None),
+            LaunchSupport::AwaitingConfirmation { .. }
+        ));
+        // Chosen: the real reason, never "choose it" again.
+        match a.support_for_chosen("PPSSPP", &b, Some(Path::new("/a/PPSSPP.AppImage"))) {
+            LaunchSupport::NotLaunchableYet { reason } => {
+                assert!(reason.contains("settings folder"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

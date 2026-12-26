@@ -83,6 +83,8 @@ fn dat(
     name: &str,
 ) -> LibraryDatIdentitySummary {
     LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
+        person_choice: None,
         verification_state: state,
         source: DatSourceProvenance {
             source_id: "redump-ps2".into(),
@@ -375,10 +377,13 @@ fn row(
             member_index: 0,
             archive_format: "zip".into(),
             algorithm: "SHA-256".into(),
+            cue_sheet_differs: false,
         }),
         disc_members: Vec::new(),
         disc_member_hashes: Vec::new(),
         audit_file: None,
+        raw_disks_as_dim: false,
+        person_choice: None,
     }
 }
 

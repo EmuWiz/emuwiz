@@ -9,6 +9,7 @@
 //! `docs/GUI_V2_LAUNCH_DIAGNOSIS.md`.
 
 use super::ReadinessAction;
+use archivefs_core::emulator_install_choice as choice;
 use archivefs_core::launch::{
     FirmwareReadiness, LaunchBlocker, LaunchBlockerKind, LaunchCandidate, LaunchReadiness,
     LaunchTarget,
@@ -23,6 +24,8 @@ pub(crate) enum Cause {
     /// nothing against the game, and Play may ask again.
     ArcadeCheckDidNotFinish,
     GameFileUnavailable,
+    /// The game file is there, but nothing here can start it as it is stored.
+    GameFileNotOpened,
     /// An arcade set that MAME cannot use because files of it are missing.
     ArcadeSetIncomplete,
     DiscSetProblem,
@@ -118,7 +121,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
     match cause {
         Cause::InspectionIncomplete => (
             "Rescan to finish checking this game",
-            "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
+            archivefs_core::launch::INSPECTION_INCOMPLETE_REASON,
             Some(ReadinessAction::CheckGamesFolder),
         ),
         Cause::ArcadeCheckDidNotFinish => (
@@ -135,6 +138,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "The game file can't be found",
             "The library remembers this game, but its file or drive can't be reached right now. It may have moved, or its drive may be disconnected.",
             Some(ReadinessAction::CheckGamesFolder),
+        ),
+        Cause::GameFileNotOpened => (
+            "EmuWiz can't start this game file as it is stored",
+            "The file was found. None of the emulators set up here can start it in this form.",
+            Some(ReadinessAction::SetUpEmulator),
         ),
         Cause::DiscSetProblem => (
             "There is a problem with this game's disc set",
@@ -153,7 +161,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
         ),
         Cause::EmulatorMissing => (
             NO_EMULATOR,
-            "EmuWiz found no usable emulator for this game. If you already installed one, choose its program in Emulator Setup; EmuWiz can't tell an uninstalled emulator from one it simply didn't detect.",
+            "EmuWiz found no usable emulator for this game. If you already installed one, choose its program in Emulator Setup; EmuWiz can't tell an uninstalled emulator from one it simply didn't detect. Once an emulator is set up, EmuWiz checks what it needs next, such as BIOS files, and lists it here.",
             Some(ReadinessAction::SetUpEmulator),
         ),
         Cause::EmulatorSetupIncomplete => (
@@ -344,6 +352,125 @@ const AMIGA_IPF_PLUGIN: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const PROGRAM_NOT_FOUND: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "The emulator's program is missing or not chosen",
+    why: "EmuWiz found no program of this emulator that it can start. In Emulator Setup, choose the program, or install the emulator. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+const PROGRAM_NOT_CHOSEN: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "More than one program could start this game",
+    why: "EmuWiz found more than one program of this emulator and will not pick one for you. In Emulator Setup, choose the one you want. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+const HATARI_TOS: Wording = Wording {
+    cause: Cause::FirmwareMissing,
+    title: "Hatari needs an Atari ST TOS image",
+    why: "Hatari starts from a TOS image, the Atari ST's own startup software, and EmuWiz found none it can read. Add your own legally obtained file in BIOS Setup, then check again. Your game file is unchanged.",
+    fix: Some(ReadinessAction::CheckFirmware),
+};
+
+const GAME_FILE_NOT_THERE: Wording = Wording {
+    cause: Cause::GameFileUnavailable,
+    title: "The game file can't be found",
+    why: "The library remembers this game, but its file or drive can't be reached right now. It may have moved, or its drive may be disconnected.",
+    fix: Some(ReadinessAction::CheckGamesFolder),
+};
+
+const IDENTITY_NOT_CONFIRMED: Wording = Wording {
+    cause: Cause::IdentityNotConfirmed,
+    title: "This exact game isn't confirmed yet",
+    why: "This emulator needs to know exactly which game the file is, and EmuWiz does not have that confirmed. Review identity shows what EmuWiz knows. Your game file is unchanged.",
+    fix: Some(ReadinessAction::ReviewIdentity),
+};
+
+const FILE_FORM_NOT_STARTABLE: Wording = Wording {
+    cause: Cause::FormatUnsupported,
+    title: "EmuWiz can't start this game as it is stored",
+    why: "The file or folder was found, but not in a form this emulator is started with here. Nothing is wrong with your files, and nothing was changed. The technical details say what was expected.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
+const ARCADE_NEEDS_ARCHIVE: Wording = Wording {
+    cause: Cause::FormatUnsupported,
+    title: "RetroArch needs this arcade game as an archive",
+    why: "The game is stored as a folder, which RetroArch's arcade cores cannot load; they need the set as one archive. The file has not moved and nothing is missing. To play it in RetroArch, keep the set as one .zip file; MAME itself can start the folder.",
+    fix: None,
+};
+
+const CHANGED_WHILE_PREPARING: Wording = Wording {
+    cause: Cause::InspectionIncomplete,
+    title: "The game or the emulator changed while EmuWiz prepared it",
+    why: "Something EmuWiz had checked was different when it was about to start, so it stopped. Nothing was started and nothing was changed. Check again.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
+const DOSBOX_SETTINGS: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "This DOS game has no DOSBox settings EmuWiz can use",
+    why: "EmuWiz starts a DOS game with the dosbox.conf in the game's own folder, and that file needs an [autoexec] section that says what to run. It found none it can use. Add such a dosbox.conf to the game's folder, then check again. Your files are unchanged.",
+    fix: None,
+};
+
+const DOSBOX_VARIANT: Wording = Wording {
+    cause: Cause::PlatformUnsupported,
+    title: "This DOSBox is not one EmuWiz can start",
+    why: "EmuWiz starts only DOSBox and DOSBox Staging, not other versions such as DOSBox-X. Use one of those two for this game. Your files are unchanged.",
+    fix: None,
+};
+
+const AMIGA_MACHINE_UNCLEAR: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz can't tell which Amiga model this needs",
+    why: "The Amiberry settings do not say clearly which Amiga model to use for this game, and EmuWiz will not guess. In Amiberry, choose the Amiga model for this game and save the configuration, then check again. Your files are unchanged.",
+    fix: None,
+};
+
+const HATARI_MACHINE: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Hatari's Atari ST model does not match this game",
+    why: "The machine Hatari is set to is not the one EmuWiz expected for this game, so it stopped. In Hatari, set the machine to the Atari ST model this game is for and save, then check again. Your files are unchanged.",
+    fix: None,
+};
+
+const MAME_SEARCH_PATH: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "MAME's folder for arcade sets is not set",
+    why: "EmuWiz needs MAME's ROM folder to be set clearly before it starts an arcade game. In MAME, set the ROM folder (rompath in mame.ini) to the folder that holds your arcade sets, then check again. Your files are unchanged.",
+    fix: None,
+};
+
+const FBNEO_COMPATIBILITY: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz has no trustworthy compatibility information for this game",
+    why: "EmuWiz has no information it can trust about whether this FBNeo can run this game, so it will not start it. Your files are unchanged.",
+    fix: None,
+};
+
+const VITA_TITLE_NOT_INSTALLED: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "This Vita game is not installed in Vita3K",
+    why: "Vita3K starts installed titles, and this one is not installed there. Open Vita3K and install this game there, then check again. Your files are unchanged.",
+    fix: None,
+};
+
+const VITA_LICENSE: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "This Vita game's licence is missing",
+    why: "This game needs a licence, and none was found for it. Your files are unchanged.",
+    fix: None,
+};
+
+const CEMU_MLC: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Cemu's data folder is not set",
+    why: "Cemu's own data folder (its MLC folder) is not set, missing, or not a folder, so EmuWiz cannot start a game with it. In Cemu, set its MLC folder to an existing folder, then check again. Your files are unchanged.",
+    fix: None,
+};
+
 const SATELLAVIEW_BIOS: Wording = Wording {
     cause: Cause::FirmwareMissing,
     title: "Your Satellaview BIOS is missing",
@@ -354,7 +481,7 @@ const SATELLAVIEW_BIOS: Wording = Wording {
 const ZIPPED_SAVES: Wording = Wording {
     cause: Cause::SafetyRefusal,
     title: "RetroArch would lose this zipped game's saves",
-    why: "The game is inside a ZIP, and RetroArch's current save settings would keep its saves where they are thrown away when you quit. EmuWiz will not start it like that. Change RetroArch's save settings (the reason is shown above), or play an unzipped copy, then check again.",
+    why: "The game is inside an archive, and with RetroArch's current save settings its saves could be thrown away when you quit. EmuWiz will not start it like that. The technical details name the setting, and the file it is in when it is one RetroArch keeps for a core or a game. Change it, or play an unpacked copy, then check again.",
     fix: Some(ReadinessAction::RecheckReadiness),
 };
 
@@ -407,6 +534,42 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         // preparation, which saving emulator settings cannot fix.
         FsUaeProfileRequired | AmiberryProfileRequired => AMIGA_SETTINGS,
         RetroArchZippedSaveLocationUnsafe => ZIPPED_SAVES,
+        // The emulators that had no words of their own (each by its full name,
+        // never by a part of it: a part is how they were lost before).
+        MameEmulatorUnavailable | FbneoEmulatorUnavailable | HatariEmulatorUnavailable => {
+            PROGRAM_NOT_FOUND
+        }
+        HatariBindingAmbiguous => PROGRAM_NOT_CHOSEN,
+        HatariTosMissing | HatariTosUnavailable => HATARI_TOS,
+        HatariIpfBackendUnavailable => AMIGA_IPF_PLUGIN,
+        FbneoIdentityUnavailable => ARCADE_NEEDS_REVIEW,
+        FbneoIdentityAmbiguous => ARCADE_NOT_VERIFIED,
+        FbneoSetIncomplete => ARCADE_SET_INCOMPLETE,
+        FbneoContentUnavailable => GAME_FILE_NOT_THERE,
+        FlycastProductCodeMissing | MelonDsGameKeyMissing | SameBoyIdentityConflict => {
+            IDENTITY_NOT_CONFIRMED
+        }
+        AmiberryMediaNotConfigured => AMIBERRY_OWN_REASON,
+        ScummVmContentUnsupported
+        | Vita3kContentUnsupported
+        | DosBoxContentUnsupported
+        | CemuLayoutInvalid
+        | CemuNotABaseTitle
+        | SameBoyRomHeaderInvalid
+        | MameLaunchArrangementUnsupported => FILE_FORM_NOT_STARTABLE,
+        RetroArchArcadeSetNeedsArchive => ARCADE_NEEDS_ARCHIVE,
+        CemuDriftBeforeSpawn | SameBoyDriftBeforeSpawn => CHANGED_WHILE_PREPARING,
+        // No place in EmuWiz puts these right, so no button is offered: the
+        // sentence says what is missing.
+        DosBoxConfigMissing | DosBoxConfigMalformed | DosBoxConfigNoAutoexec => DOSBOX_SETTINGS,
+        DosBoxVariantUnsupported => DOSBOX_VARIANT,
+        AmiberryMachineAmbiguous => AMIGA_MACHINE_UNCLEAR,
+        HatariMachineMismatch => HATARI_MACHINE,
+        MameSearchPathUnconfigured => MAME_SEARCH_PATH,
+        FbneoCompatibilityUnavailable => FBNEO_COMPATIBILITY,
+        Vita3kInstalledTitleMissing => VITA_TITLE_NOT_INSTALLED,
+        Vita3kLicenseUnavailable => VITA_LICENSE,
+        CemuMlcUnavailable => CEMU_MLC,
         _ => return None,
     })
 }
@@ -435,23 +598,55 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+/// A WHDLoad refusal that has its own plain sentence (no start-up file, an
+/// unpacked folder, two sets of settings, ...): that sentence is the reason, not
+/// "a safety check declined".
+const WHDLOAD_OWN_REASON: Wording = Wording {
+    cause: Cause::SafetyRefusal,
+    title: "EmuWiz will not start this Amiga game as it is",
+    why: "That is the exact reason from EmuWiz's check of this game and your Amiga emulator's settings. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::ReviewProblem),
+};
+
+const WHDLOAD_HELPER_MISSING: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "An Amiga file this game needs is missing",
+    why: "WHDLoad games need a small Amiga program called WHDLoad and a Kickstart, the system software that was built into the Amiga. The emulator has to have both. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
+const WHDLOAD_PROGRAM_MISSING: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "The Amiga emulator's program is missing or not chosen",
+    why: "EmuWiz found the emulator's settings, but not one program it can start. In Emulator Setup, choose the program, or install the emulator. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const CHOSEN_COPY_GONE: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
-    title: "The emulator copy you chose can't be found",
-    why: "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
+    title: choice::CHOSEN_COPY_GONE_TITLE,
+    why: choice::CHOSEN_COPY_WHY,
     fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+/// More than one xemu and none chosen: a question, not a lost copy.
+const CHOOSE_WHICH_XEMU: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "Choose which xemu to use",
+    why: "Each xemu keeps its own virtual hard drive and saves, so EmuWiz will not pick one for you. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::ChooseEmulator),
 };
 
 const CHOSEN_COPY_NOT_READY: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
-    title: "The emulator copy you chose isn't ready to play yet",
-    why: "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
+    title: choice::CHOSEN_COPY_NOT_READY_TITLE,
+    why: choice::CHOSEN_COPY_WHY,
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
 const CHOSEN_COPY_AWAY: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
-    title: "The drive or folder with the emulator copy you chose isn't available",
+    title: choice::CHOSEN_COPY_AWAY_TITLE,
     why: "Your choice is kept for when it is back. EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
     fix: Some(ReadinessAction::SetUpEmulator),
 };
@@ -462,6 +657,7 @@ impl Finding {
     fn is_chosen_copy_refusal(&self) -> bool {
         [
             CHOSEN_COPY_GONE,
+            CHOOSE_WHICH_XEMU,
             CHOSEN_COPY_AWAY,
             CHOSEN_COPY_NOT_READY,
             CHOSEN_FLATPAK_NOT_STARTABLE,
@@ -472,29 +668,42 @@ impl Finding {
 
     /// The fixes offered for this finding, in order, with their button
     /// labels. A chosen copy that can't be found, or whose drive isn't
-    /// available, offers "Choose another" (Emulator Setup) and "Look again"
-    /// (check again: the drive may only need connecting).
+    /// available, offers "Fix <emulator>" (Emulator Setup, at its card) and
+    /// "Look again" (the drive may only need connecting). What is put right
+    /// in the emulator itself ("…, then check again") offers "Check again".
     #[must_use]
     pub(crate) fn fixes(&self) -> Vec<(ReadinessAction, String)> {
         let Some(fix) = self.fix else {
             return Vec::new();
         };
+        let reason = self.missing.as_deref().unwrap_or_default();
+        if reason.ends_with("then check again")
+            && [AMIBERRY_OWN_REASON.title, CHOSEN_COPY_NOT_READY.title].contains(&self.title)
+        {
+            let check = ReadinessAction::RecheckReadiness;
+            return vec![(check, super::action_label(check).to_owned())];
+        }
         if !self.is_chosen_copy_refusal() {
             return vec![(fix, super::action_label(fix).to_owned())];
         }
         // A chosen Flatpak that can't be started yet: one button, to the
         // one other installed copy, saved only when it is pressed.
-        let choose_another = (ReadinessAction::SetUpEmulator, "Choose another".to_owned());
+        let set_up = ReadinessAction::SetUpEmulator;
+        let label = crate::emulator_setup::chosen_copy::refused_name(reason).map_or_else(
+            || super::action_label(set_up).to_owned(),
+            |name| format!("Fix {name}"),
+        );
+        let fix_it = (set_up, label);
         if self.title == CHOSEN_FLATPAK_NOT_STARTABLE.title {
             return match self.use_other_copy() {
                 Some((action, label)) => vec![(action, label)],
-                None => vec![choose_another],
+                None => vec![fix_it],
             };
         }
         // A chosen copy that has gone, with one other copy installed (an
         // AppImage an update renamed, say): the same button first.
         let mut fixes: Vec<(ReadinessAction, String)> = self.use_other_copy().into_iter().collect();
-        fixes.push(choose_another);
+        fixes.push(fix_it);
         if self.title != CHOSEN_COPY_NOT_READY.title {
             fixes.push((ReadinessAction::RecheckReadiness, "Look again".to_owned()));
         }
@@ -536,6 +745,13 @@ const AMIBERRY_REFUSES_FILE: Wording = Wording {
 fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wording, String)> {
     let wording = match blocker.kind {
         LaunchBlockerKind::MesenContentFormatUnsupported => MESEN_NEEDS_DIRECT_FILE,
+        LaunchBlockerKind::WhdloadExecutableMissing => WHDLOAD_PROGRAM_MISSING,
+        LaunchBlockerKind::WhdloadHelperMissing => WHDLOAD_HELPER_MISSING,
+        LaunchBlockerKind::WhdloadTargetMissing
+        | LaunchBlockerKind::WhdloadSlaveMissing
+        | LaunchBlockerKind::WhdloadProfileAmbiguous
+        | LaunchBlockerKind::WhdloadTargetUnsupported
+        | LaunchBlockerKind::WhdloadSlaveNotBound => WHDLOAD_OWN_REASON,
         LaunchBlockerKind::AmiberryContentFormatUnsupported if adapter == Some("amiberry") => {
             AMIBERRY_REFUSES_FILE
         }
@@ -549,7 +765,13 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
         LaunchBlockerKind::ProfileIneligible
             if crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
-            if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail).is_some()
+            if blocker
+                .detail
+                .starts_with(crate::emulator_setup::chosen_copy::XEMU_ASK_START)
+            {
+                CHOOSE_WHICH_XEMU
+            } else if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail)
+                .is_some()
             {
                 CHOSEN_FLATPAK_NOT_STARTABLE
             } else if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {
@@ -596,7 +818,19 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
     // its cause; the others stay listed under it as technical lines.
     let mut by_cause: Vec<(Cause, Option<Wording>, Vec<String>)> = Vec::new();
     let mut push = |cause: Cause, wording: Option<Wording>, line: String| {
-        if let Some((_, known, lines)) = by_cause.iter_mut().find(|(c, _, _)| *c == cause) {
+        // One point per cause, but two blockers of one cause with different
+        // sentences are two points: the person must learn both.
+        let same_point = |c: &Cause, known: &Option<Wording>| {
+            *c == cause
+                && match (known, &wording) {
+                    (Some(known), Some(wording)) => known.title == wording.title,
+                    _ => true,
+                }
+        };
+        if let Some((_, known, lines)) = by_cause
+            .iter_mut()
+            .find(|(c, known, _)| same_point(c, known))
+        {
             if known.is_none() {
                 *known = wording;
             }
@@ -605,11 +839,22 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
             by_cause.push((cause, wording, vec![line]));
         }
     };
-    let refusal = candidate
-        .blockers
+    // Without a program, what else the emulator lacks can wait.
+    let mut blockers: Vec<&LaunchBlocker> = candidate.blockers.iter().collect();
+    // The program first: the settings of an emulator that is not there can wait.
+    blockers.sort_by_key(|blocker| {
+        !matches!(
+            blocker.kind,
+            LaunchBlockerKind::WhdloadExecutableMissing
+                | LaunchBlockerKind::MameEmulatorUnavailable
+                | LaunchBlockerKind::FbneoEmulatorUnavailable
+                | LaunchBlockerKind::HatariEmulatorUnavailable
+        )
+    });
+    let refusal = blockers
         .iter()
         .find_map(|blocker| own_refusal(blocker, adapter));
-    for blocker in &candidate.blockers {
+    for blocker in blockers {
         if let Some((refused, _)) = &refusal
             && blocker.kind == LaunchBlockerKind::ProfileIneligible
             && blocker.detail == PROFILE_NOT_ELIGIBLE
@@ -751,6 +996,8 @@ const NOT_STARTED: &str = " was not started";
 
 /// How every cheat launch's refusal begins (retroarch_cheats, library_cheats).
 pub(crate) const CHEAT_LAUNCH_REFUSED: &str = "RetroArch was not started: ";
+/// The refusal when the chosen cheat file is not the one the player reviewed.
+pub(crate) const CHEAT_FILE_CHANGED: &str = "the cheat file has changed since you chose it";
 
 /// What happened the last time the person pressed Play.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -812,6 +1059,7 @@ fn emulator_stopped_text(technical: &str) -> bool {
     let lower = technical.to_ascii_lowercase();
     [
         "after it started",
+        "stopped with an error",
         "exited with",
         "terminated by signal",
         "stop code",
@@ -835,7 +1083,11 @@ impl LaunchFailure {
     /// `technical` is what the launch state keeps: a sentence, or a rendered
     /// error with the sentence in it. `message` says it in general.
     pub(crate) fn new(message: Option<&str>, technical: String) -> Self {
-        let said = said_in(&technical);
+        // What the program printed comes after the plain sentence and is never
+        // read as words (see `ended_words`).
+        let said = said_in(crate::launch_readiness_page::ended_words::sentence_of(
+            &technical,
+        ));
         let reason = match (message, said) {
             (Some(message), Some(said)) if !message.contains(said.as_str()) => {
                 format!("{message} {said}")
@@ -1004,13 +1256,20 @@ impl Attempt {
                 ..
             } => "The emulator started, then stopped with an error.",
             Self::CouldNotStart { .. } => "The emulator could not be started.",
-            Self::EndedQuickly { .. } => "The emulator closed shortly after it was started.",
+            Self::EndedQuickly { .. } => QUICK_CLOSE_EMULATOR,
         }
     }
 
     /// What EmuWiz actually knows, with no cause implied.
     pub(crate) fn why(&self) -> &str {
         match self {
+            Self::CouldNotStart {
+                cause: StartFailure::CheatsRefused,
+                technical,
+                ..
+            } if technical.contains(CHEAT_FILE_CHANGED) => {
+                "The cheat file has changed since you chose it, so EmuWiz did not start the game. RetroArch itself saves that file when a game closes. Under \"Cheats for this launch\", tick the cheats you want again, then press Play. You can also play without cheats."
+            }
             Self::CouldNotStart {
                 cause: StartFailure::CheatsRefused,
                 ..
@@ -1021,9 +1280,7 @@ impl Attempt {
             Self::CouldNotStart { .. } => {
                 "EmuWiz tried to start the emulator and it did not start."
             }
-            Self::EndedQuickly { .. } => {
-                "EmuWiz cannot yet tell why it closed. The emulator's own messages or settings may say more."
-            }
+            Self::EndedQuickly { .. } => QUICK_CLOSE_NOTHING_TO_DO,
         }
     }
 
@@ -1106,6 +1363,19 @@ impl Attempt {
 /// starting is shown as "closed shortly after it was started". It is an
 /// EmuWiz display rule, not a backend success/failure boundary.
 const QUICK_EXIT: Duration = Duration::from_secs(5);
+
+/// What every place says when an emulator closed within seconds without
+/// reporting an error (it must not sound like a fault: the player may simply
+/// have closed it). One wording for Game Details, Game Doctor and the Big
+/// Picture browser.
+pub(crate) const QUICK_CLOSE_EMULATOR: &str =
+    "The emulator closed after a few seconds without reporting an error.";
+pub(crate) const QUICK_CLOSE_NOTHING_TO_DO: &str = "If you closed it yourself, there's nothing to do. Otherwise the emulator's own messages or settings may say more.";
+
+/// [`QUICK_CLOSE_EMULATOR`] for a named subject, such as a game's title.
+pub(crate) fn quick_close_headline(subject: &str) -> String {
+    format!("{subject} closed after a few seconds without reporting an error.")
+}
 
 /// Remembers the last launch attempt for the game it belongs to.
 #[derive(Debug, Default)]

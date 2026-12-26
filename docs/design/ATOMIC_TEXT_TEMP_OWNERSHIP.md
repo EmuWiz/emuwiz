@@ -8,7 +8,7 @@ filesystem safety certification, or wider journal redesign is implied.
 
 Remote main was checked with `git ls-remote origin refs/heads/main` before work
 and before production edits. It matched the expected baseline. A fresh worktree,
-`/home/davedap/emuwiz-brick1a-atomic-text`, was created on
+`/home/user/emuwiz-brick1a-atomic-text`, was created on
 `fix/brick1a-atomic-text-owned-staging` with a clean scope baseline.
 
 Git worktree metadata was inspected for 93 registered worktrees; scoped dirty

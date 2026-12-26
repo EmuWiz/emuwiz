@@ -14,8 +14,9 @@ use eframe::egui;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
-    DismissWelcome,
     DismissAndGoHome,
+    /// The one first step: dismiss this page and open the folder picker.
+    DismissAndAddFolder,
     Refresh,
     Open(Section),
     OpenPlatform(String),
@@ -440,12 +441,19 @@ pub(super) fn show(
             ui.label("Why can’t this game or system launch? Select a system for the checks EmuWiz already knows about.");
 
             for (platform, count) in &library.platforms {
+                let missing = library.known_missing.get(platform).copied().unwrap_or(0);
                 let selected = selected_platform == Some(platform.as_str());
                 ui.horizontal(|ui| {
                     // A small hardware cue only; the label still names the system.
                     imagery.platform_icon(ui, platform, 28.0);
                     if ui
-                        .selectable_label(selected, format!("{platform} · {count} game(s)"))
+                        .selectable_label(
+                            selected,
+                            format!(
+                                "{platform} · {count} game(s){}",
+                                super::library::including_missing(missing)
+                            ),
+                        )
                         .clicked()
                     {
                         action = Some(Action::OpenPlatform(platform.clone()));
@@ -507,6 +515,7 @@ fn lifecycle_emulator_card(
                         | archivefs_core::emulator_lifecycle::LifecycleState::Broken
                 ) && button(ui, "Open Emulator Setup")
                 {
+                    super::setup_target::request(ui.ctx(), &emulator.emulator_id);
                     *action = Some(Action::Open(Section::Emulators));
                 }
                 ui.collapsing("Advanced details", |ui| {
@@ -749,70 +758,21 @@ fn update_status_label(status: archivefs_core::emulator_update::UpdateStatus) ->
 fn welcome(ui: &mut egui::Ui) -> Option<Action> {
     let mut action = None;
     ui.vertical(|ui| {
-            ui.heading("Welcome to EmuWiz");
-            ui.label("EmuWiz helps you understand, preserve, and play a game collection without changing original files unexpectedly.");
-            // "›", not "→": egui's default fonts have no arrow glyph and drew a box.
-            ui.label("The usual path is: add your game folder › scan it › let EmuWiz identify the games › look at anything it is unsure about › set up an emulator so you can play.");
-            ui.label("Metadata, artwork, cheats, and mods are optional. Preservation keeps what you own; a playing library is a reviewed view arranged for a frontend.");
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading("Get started");
-                ui.label("Set up the basics so EmuWiz can find and check your games. You can dismiss this immediately; nothing is locked or hidden.");
-                if button(ui, "Get started") {
-                    action = Some(Action::DismissWelcome);
-                }
-            });
-            ui.add_space(10.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading("What EmuWiz can do");
-                for (title, explanation) in [
-                    ("Scan / inspect", "Read configured folders and inspect archives, media, and structure. Browsing does not rename or delete files."),
-                    ("Identify", "Compare local evidence with trusted catalogues and show why a release is or is not verified."),
-                    ("Repair / organise", "Preview safe repairs or a reviewed organisation plan before anything changes."),
-                    ("Metadata / artwork", "Optionally add descriptions, covers, screenshots, and provider context without replacing stronger identity evidence."),
-                    ("Emulators", "Check installed emulators, firmware, and launch readiness; EmuWiz does not silently install software."),
-                    ("Cheats / mods", "Find optional improvements for a selected game and preview changes separately from identity."),
-                ] {
-                    ui.collapsing(title, |ui| { ui.label(explanation); });
-                }
-            });
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading("Suggested first steps");
-                ui.label("You can take these in any order, skip optional steps, or use the sidebar directly.");
-                if ui.button("1 · Add a library / source").clicked() { action = Some(Action::Open(Section::Sources)); }
-                if ui.button("2 · Inspect my collection").clicked() { action = Some(Action::Open(Section::Games)); }
-                if ui.button("3 · Review problems").clicked() { action = Some(Action::Open(Section::Problems)); }
-                if ui.button("4 · Configure an emulator").clicked() { action = Some(Action::Open(Section::Emulators)); }
-                if ui.button("Optional · Metadata and providers").clicked() { action = Some(Action::Open(Section::Artwork)); }
-            });
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading("What is this?");
-                for (term, explanation) in [
-                    ("DAT", "A versioned catalogue of known releases and their identity details; it is evidence, not a copy of your game."),
-                    ("BIOS / firmware", "System software an emulator may require before a game can start. EmuWiz reports requirements and evidence; it does not provide copyrighted firmware."),
-                    ("Parent / clone", "A MAME preservation relationship: a clone may depend on shared parent data. It is not automatically the same release."),
-                    ("CHD", "A compressed-disk container used by some systems. Inspecting it explains its contents; conversion is a separate, reviewed action."),
-                    ("Provenance", "Where a fact came from and when it was observed, so local evidence and provider metadata stay distinguishable."),
-                    ("Verified vs external evidence", "Verified means EmuWiz found matching local evidence. External means a provider reported a match; it never silently overrides stronger local identity."),
-                    ("MAME preservation vs playing library", "Preservation keeps the original set and relationships. A playing library is a reviewed projection that selects or links usable games for a frontend."),
-                ] {
-                    ui.collapsing(term, |ui| { ui.label(explanation); });
-                }
-            });
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading("I already know what I’m doing");
-                ui.label("Go straight to the normal interface. You can always return to Setup & Doctor.");
-                if ui.button("Open normal interface").clicked() {
-                    action = Some(Action::DismissAndGoHome);
-                }
-            });
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading("Recover an existing install");
-                ui.label("Check for an older EmuWiz or ArchiveFS setup before changing anything.");
-                if ui.button("Check existing setup").clicked() {
-                    action = Some(Action::DismissWelcome);
-                }
-            });
+        ui.heading("Welcome to EmuWiz");
+        ui.label("EmuWiz finds the games you already have, works out which system each one is for, and starts them in the right emulator. It never renames, moves or deletes your game files unless you ask.");
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.heading("First step");
+            ui.label("Choose the folder your games are in. EmuWiz adds it and looks through it. Then it shows you what to do next.");
+            if button(ui, "Choose my games folder") {
+                action = Some(Action::DismissAndAddFolder);
+            }
         });
+        ui.add_space(10.0);
+        ui.label("Already know your way around?");
+        if ui.button("Open normal interface").clicked() {
+            action = Some(Action::DismissAndGoHome);
+        }
+    });
     action
 }
 
@@ -844,7 +804,7 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
             title: "1. Games folder",
             state: if snapshot.source_count == 0 {
                 StepState::NotStarted
-            } else if snapshot.source_needs_attention() {
+            } else if snapshot.source_needs_attention() || !library.storage_findings.is_empty() {
                 StepState::Attention
             } else {
                 StepState::Ready
@@ -853,13 +813,27 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
                 "Not started"
             } else if snapshot.source_needs_attention() {
                 "Game drive unavailable"
+            } else if !library.storage_findings.is_empty() {
+                "A game folder needs a look"
             } else {
                 "Folder available"
             },
-            detail: format!(
-                "{} configured · {} available",
-                snapshot.source_count, snapshot.available_sources
-            ),
+            // What the folders are NOW (the background storage check), not what
+            // they were when EmuWiz started.
+            detail: if library.checks_pending() {
+                format!("{} configured · checking…", snapshot.source_count)
+            } else {
+                let states: Vec<_> = library
+                    .storage_findings
+                    .iter()
+                    .map(|(finding, _)| finding.state)
+                    .collect();
+                format!(
+                    "{} configured · {}",
+                    snapshot.source_count,
+                    super::home_blue::front::folder_states_line(snapshot.source_count, &states)
+                )
+            },
             action: (snapshot.source_count == 0)
                 .then_some(("Add a Games folder", Section::Sources)),
         },
@@ -911,7 +885,15 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
                 "Checked when you prepare to play"
             },
             detail: "Some systems need original system software before games can start.".into(),
-            action: None,
+            // The emulator comes first; then the page that lists the system
+            // software each system asks for.
+            action: if library.games.is_empty() {
+                None
+            } else if emulators == 0 {
+                Some(("Open Emulator Setup", Section::Emulators))
+            } else {
+                Some(("Open BIOS / Firmware", Section::Firmware))
+            },
         },
         SetupStep {
             title: "5. Ready to play",
@@ -926,7 +908,14 @@ pub(super) fn setup_steps(snapshot: &EnvironmentSnapshot, library: &Library) -> 
                 "Choose a Games folder first"
             },
             detail: "Setup is resumable; it does not need to be completed all at once.".into(),
-            action: None,
+            // Whatever is still missing, with the button for it.
+            action: if library.games.is_empty() {
+                Some(("Add a Games folder", Section::Sources))
+            } else if emulators == 0 {
+                Some(("Open Emulator Setup", Section::Emulators))
+            } else {
+                None
+            },
         },
     ]
 }
@@ -1173,7 +1162,12 @@ fn detected_systems(
                             ui.set_width(150.0);
                             ui.vertical_centered(|ui| {
                                 imagery.platform_icon(ui, platform, 96.0);
-                                ui.label(egui::RichText::new(platform).strong());
+                                ui.label(
+                                    egui::RichText::new(
+                                        archivefs_core::platform::display_name_for(platform),
+                                    )
+                                    .strong(),
+                                );
                                 ui.label(
                                     egui::RichText::new(format!("{count} games"))
                                         .size(13.0)
@@ -1208,7 +1202,7 @@ fn platform_details(
         ui.horizontal(|ui| {
             imagery.platform_icon(ui, platform, 64.0);
             ui.vertical(|ui| {
-                ui.heading(platform);
+                ui.heading(archivefs_core::platform::display_name_for(platform));
                 ui.label(format!("{} game(s) in this system", games.len()));
             });
         });
@@ -1246,7 +1240,11 @@ fn platform_details(
         }
         let unresolved = games.iter().filter(|game| !game.identified).count();
         let attention_games = games.iter().filter(|game| game.attention).count();
-        if unresolved > 0 {
+        if games.iter().any(|game| game.checks_pending) {
+            // Which games are identified is not known until the catalogue
+            // results are in: no count that would shrink a moment later.
+            ui.label(super::library::CHECKING_MATCHES);
+        } else if unresolved > 0 {
             attention(ui, &format!("{unresolved} game(s) need identification review"));
             if ui.button("Open game checks").clicked() {
                 *action = Some(Action::Open(Section::Check));

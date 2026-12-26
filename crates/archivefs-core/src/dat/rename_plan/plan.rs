@@ -19,6 +19,7 @@ use crate::dat::audit::{AuditEntry, AuditVerdict};
 use crate::dat::classification::{
     ContentEligibility, DatContentClassification, DatOriginalMetadata,
 };
+use crate::dat::model::DatEcosystem;
 use crate::dat::rename_plan::collisions::{
     DirSiblings, detect_duplicate_sources, detect_proposal_collisions, detect_target_collision,
 };
@@ -202,6 +203,63 @@ pub fn build_rename_plan(
         &outcome.archives,
         &proposal_context,
     ));
+
+    // A MAME software list verifies a file, but its entries are short codes
+    // ("barb2"), never file names: it proposes no rename. In a run of several
+    // catalogues each file is judged by the catalogues that matched it: when
+    // only software lists gave the proposed name, nothing is proposed; when
+    // another catalogue gave it, that one names the file.
+    let mut matched_by: HashMap<std::path::PathBuf, Vec<(&str, Option<DatEcosystem>)>> =
+        HashMap::new();
+    for evidence in &outcome.evidence_sources {
+        matched_by
+            .entry(std::path::PathBuf::from(&evidence.local_path))
+            .or_default()
+            .push((evidence.game_name.as_str(), evidence.catalogue_ecosystem));
+    }
+    for archive in &outcome.archives {
+        if let Some(identity) = &archive.combined_identity {
+            for evidence in &identity.evidence_sources {
+                matched_by
+                    .entry(archive.archive_path.clone())
+                    .or_default()
+                    .push((evidence.game_name.as_str(), evidence.catalogue_ecosystem));
+            }
+        }
+    }
+    for proposal in &mut proposals {
+        if !matches!(
+            proposal.state,
+            ProposalState::Suggested | ProposalState::AlreadyCanonical
+        ) {
+            continue;
+        }
+        let list_only = match matched_by.get(&proposal.source_path) {
+            Some(sources) if !sources.is_empty() => {
+                let own: Vec<_> = sources
+                    .iter()
+                    .filter(|(game, _)| Some(*game) == proposal.game_name.as_deref())
+                    .collect();
+                let judged = if own.is_empty() {
+                    sources.iter().collect()
+                } else {
+                    own
+                };
+                judged
+                    .iter()
+                    .all(|(_, ecosystem)| crate::database::names_games_by_short_code(*ecosystem))
+            }
+            _ => crate::database::names_games_by_short_code(outcome.catalogue_ecosystem),
+        };
+        if list_only {
+            proposal.state = ProposalState::Blocked;
+            proposal.proposed_basename = None;
+            proposal.actionable = false;
+            proposal
+                .blockers
+                .push(crate::database::SOFTWARE_LIST_NAMES_NO_FILE.to_string());
+        }
+    }
 
     detect_target_collisions(&mut proposals, &siblings_by_parent);
     detect_proposal_collisions(&mut proposals);
@@ -430,6 +488,18 @@ fn derive_proposal(
         }
     }
 
+    // A 7z or RAR keeps its file name (owner decision 26 Nov 2026). Only a
+    // row that would really change the name is refused: one already named
+    // right stays "correct".
+    if proposed_basename.is_some()
+        && let Some(why) =
+            crate::dat::rename_policy::keeps_its_name_by_name(Path::new(&entry.local_path))
+    {
+        state = ProposalState::Unsupported;
+        proposed_basename = None;
+        blockers.push(why.to_string());
+    }
+
     RenameProposal {
         source_path: entry.local_path.clone().into(),
         current_basename,
@@ -645,6 +715,17 @@ fn derive_outer_archive_proposals(
             }
         }
 
+        // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
+        // stays visible and counted. One already named right stays "correct".
+        if proposed_basename.is_some()
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            state = ProposalState::Unsupported;
+            proposed_basename = None;
+            blockers.push(why.to_string());
+        }
+
         proposals.push(RenameProposal {
             source_path: archive.archive_path.clone(),
             current_basename: current_basename.to_string(),
@@ -784,6 +865,17 @@ fn derive_combined_archive_proposals(
             .collect::<Vec<_>>();
         source_labels.sort();
         source_labels.dedup();
+        // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
+        // stays visible and counted. One already named right stays "correct".
+        if proposed_basename.is_some()
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            state = ProposalState::Unsupported;
+            proposed_basename = None;
+            blockers.push(why.to_string());
+        }
+
         proposals.push(RenameProposal {
             source_path: archive.archive_path.clone(),
             current_basename: current_basename.to_string(),
@@ -950,6 +1042,10 @@ fn combined_identity_refusal_reason(archive: &DatArchiveAudit) -> String {
         }
         if member.evidence_sources.is_empty() {
             return "the matched member carries no recorded evidence source".to_string();
+        }
+        if archive.format != "lha" {
+            return "the file matches exactly, but no catalogue confirms that it is the whole game"
+                .to_string();
         }
     }
     "this archive's evidence could not be resolved to a single outer-rename identity".to_string()
@@ -1154,6 +1250,7 @@ mod tests {
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: None,
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -1354,6 +1451,86 @@ mod tests {
         assert_eq!(plan.counts.suggested, 0);
         assert_eq!(plan.proposals[0].state, ProposalState::AlreadyCanonical);
         assert!(!plan.proposals[0].actionable);
+    }
+
+    /// A MAME software list verifies the file but proposes no name: not
+    /// ticked, not counted as ready. An arcade catalogue still proposes.
+    #[test]
+    fn a_mame_software_list_proposes_no_file_name_and_an_arcade_one_does() {
+        use crate::dat::model::DatEcosystem;
+        for (ecosystem, suggested) in [
+            (DatEcosystem::MAMESoftwareList, 0),
+            (DatEcosystem::MAMEArcade, 1),
+        ] {
+            let dir = temp();
+            let file = write(dir.path(), "Barbarian II (1990)(Ocean).bin");
+            let entries = vec![entry_for(
+                &file,
+                "Barbarian II (1990)(Ocean).bin",
+                exact("barb2.bin"),
+            )];
+            let mut verified = outcome(dir.path(), entries, Vec::new(), None, false);
+            verified.catalogue_ecosystem = Some(ecosystem);
+            let plan = build_rename_plan(
+                &verified,
+                &RenamePlanContext { generation: 1 },
+                &no_cancel(),
+            )
+            .unwrap();
+            assert_eq!(plan.counts.suggested, suggested, "{ecosystem:?}");
+            if suggested == 0 {
+                assert_eq!(plan.proposals[0].proposed_basename, None);
+                assert!(!plan.proposals[0].actionable);
+            }
+        }
+    }
+
+    /// A check with all catalogues (no single catalogue kind on the outcome):
+    /// each file is judged by the catalogues that matched it. Software lists
+    /// alone name nothing; another catalogue that matched it names it.
+    #[test]
+    fn in_a_combined_run_only_software_lists_never_name_a_file() {
+        let evidence = |path: &Path, game: &str, ecosystem| DatAuditEvidenceSource {
+            local_path: path.to_string_lossy().into_owned(),
+            game_name: game.to_string(),
+            catalogue_ecosystem: Some(ecosystem),
+            ..combined_evidence_source()
+        };
+        for (other_catalogue, suggested) in [(false, 0), (true, 1)] {
+            let dir = temp();
+            let file = write(dir.path(), "Barbarian II (1990)(Ocean).bin");
+            let entries = vec![entry_for(
+                &file,
+                "Barbarian II (1990)(Ocean).bin",
+                AuditVerdict::Exact {
+                    game_name: if other_catalogue {
+                        "Barbarian II"
+                    } else {
+                        "barb2"
+                    }
+                    .to_string(),
+                    rom_name: "Barbarian II.bin".to_string(),
+                    algorithm: "SHA-1",
+                },
+            )];
+            let mut combined = outcome(dir.path(), entries, Vec::new(), None, false);
+            combined.evidence_sources =
+                vec![evidence(&file, "barb2", DatEcosystem::MAMESoftwareList)];
+            if other_catalogue {
+                combined.evidence_sources.push(evidence(
+                    &file,
+                    "Barbarian II",
+                    DatEcosystem::Tosec,
+                ));
+            }
+            let plan = build_rename_plan(
+                &combined,
+                &RenamePlanContext { generation: 1 },
+                &no_cancel(),
+            )
+            .unwrap();
+            assert_eq!(plan.counts.suggested, suggested, "other={other_catalogue}");
+        }
     }
 
     #[test]
@@ -2423,7 +2600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_one_set_7z_produces_a_correct_outer_rename_proposal() {
+    fn a_complete_one_set_7z_is_shown_but_never_renamed() {
         let dir = temp();
         let archive = write(dir.path(), "old.7z");
         let mut out = outcome(dir.path(), Vec::new(), Vec::new(), None, false);
@@ -2446,10 +2623,15 @@ mod tests {
         assert_eq!(plan.proposals.len(), 1);
         let proposal = &plan.proposals[0];
         assert!(proposal.is_outer_archive);
-        assert_eq!(proposal.state, ProposalState::Suggested);
-        assert_eq!(
-            proposal.proposed_basename.as_deref(),
-            Some("Golden Axe (Europe).7z")
+        // Owner decision (26 Nov 2026): a 7z keeps its file name.
+        assert_eq!(proposal.state, ProposalState::Unsupported);
+        assert!(!proposal.actionable);
+        assert_eq!(proposal.proposed_basename, None);
+        assert!(
+            proposal
+                .blockers
+                .iter()
+                .any(|b| b.contains("keep the file name"))
         );
     }
 

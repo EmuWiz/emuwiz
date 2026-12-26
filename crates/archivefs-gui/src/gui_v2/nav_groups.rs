@@ -76,6 +76,7 @@ pub(super) enum NavIcon {
     Book,
     Box,
     Swap,
+    Refresh,
     Wrench,
     Undo,
     Gear,
@@ -472,6 +473,18 @@ pub(super) fn sidebar_edge(context: &egui::Context) -> Option<f32> {
     edge.is_finite().then_some(edge)
 }
 
+/// The sidebar row of `entry` as drawn now: under PINNED when it is pinned,
+/// in its own group otherwise. A row that moves between the two keeps the
+/// controller's focus by being focused under this id.
+pub(super) fn drawn_row_id(state: &NavState, entry: &NavEntry) -> egui::Id {
+    let group = if state.is_pinned(entry.id) {
+        NavGroup::Pinned
+    } else {
+        entry.group
+    };
+    row_id(group, entry.id)
+}
+
 fn row_id(group: NavGroup, id: &str) -> egui::Id {
     egui::Id::new(("v2_nav_entry", group.key(), id))
 }
@@ -523,14 +536,28 @@ pub(super) fn show_grouped_sidebar(
     let height = (ui.available_height() - footer).max(NAV_TARGET_HEIGHT);
     let controls: Vec<egui::Id> = ENTRIES
         .iter()
-        .map(|entry| row_id(entry.group, entry.id))
+        .map(|entry| {
+            let group = if state.is_pinned(entry.id) {
+                NavGroup::Pinned
+            } else {
+                entry.group
+            };
+            row_id(group, entry.id)
+        })
         .collect();
     show_reveal_scroll(
         ui,
         std::any::TypeId::of::<NavScroll>(),
         height,
         &controls,
-        selected.map(|entry| row_id(entry.group, entry.id)),
+        selected.map(|entry| {
+            let group = if state.is_pinned(entry.id) {
+                NavGroup::Pinned
+            } else {
+                entry.group
+            };
+            row_id(group, entry.id)
+        }),
         |ui| {
             #[cfg(test)]
             {
@@ -553,10 +580,12 @@ pub(super) fn show_grouped_sidebar(
                 );
             }
             for group in GROUPS {
-                let entries: Vec<&'static NavEntry> = ENTRIES
-                    .iter()
-                    .filter(|entry| entry.group == group)
-                    .collect();
+                // A pinned page is shown once, under PINNED, not again in its
+                // own group; unpinning puts it back where it was.
+                let entries = group_entries(group, state);
+                if entries.is_empty() {
+                    continue;
+                }
                 nav_group(ui, group, &entries, selected, rail, state, &mut chosen);
             }
         },
@@ -571,6 +600,15 @@ pub(super) fn show_grouped_sidebar(
         .on_hover_text(concat!("EmuWiz v", env!("CARGO_PKG_VERSION")));
     }
     chosen
+}
+
+/// What a group draws: its pages, except the ones pinned (they are drawn
+/// once, under PINNED).
+fn group_entries(group: NavGroup, state: &NavState) -> Vec<&'static NavEntry> {
+    ENTRIES
+        .iter()
+        .filter(|entry| entry.group == group && !state.is_pinned(entry.id))
+        .collect()
 }
 
 fn nav_group(
@@ -993,6 +1031,28 @@ pub(super) fn paint_icon(
                 stroke,
             ));
         }
+        NavIcon::Refresh => {
+            // Nearly a full circle with an arrow head: "look again".
+            let points: Vec<_> = (0..=22)
+                .map(|step| {
+                    let angle = (35.0_f32 + step as f32 * 13.0).to_radians();
+                    at(6.5 * angle.cos(), -6.5 * angle.sin())
+                })
+                .collect();
+            painter.add(Shape::line(points, stroke));
+            let tip = {
+                let angle = 35.0_f32.to_radians();
+                (6.5 * angle.cos(), -6.5 * angle.sin())
+            };
+            painter.add(Shape::line(
+                vec![
+                    at(tip.0 - 1.0, tip.1 - 5.0),
+                    at(tip.0, tip.1),
+                    at(tip.0 + 5.0, tip.1 - 1.5),
+                ],
+                stroke,
+            ));
+        }
         NavIcon::Wrench => {
             painter.line_segment(
                 [at(-7.5, 7.5), at(2.0, -2.0)],
@@ -1063,6 +1123,37 @@ mod tests {
         for group in GROUPS {
             assert!(ENTRIES.iter().any(|entry| entry.group == group));
         }
+    }
+
+    /// A pinned page is drawn once, under PINNED; unpinning puts it back in
+    /// its own group (owner: the double entry counted as duplicated function).
+    #[test]
+    fn a_pinned_page_is_shown_once_and_comes_back_when_unpinned() {
+        let mut state = NavState::default();
+        let page = &ENTRIES[0];
+        let shown = |state: &NavState| {
+            let in_groups = GROUPS
+                .iter()
+                .flat_map(|group| group_entries(*group, state))
+                .filter(|entry| entry.id == page.id)
+                .count();
+            in_groups
+                + state
+                    .pinned_entries()
+                    .iter()
+                    .filter(|e| e.id == page.id)
+                    .count()
+        };
+        assert_eq!(shown(&state), 1, "unpinned: in its group only");
+        state.toggle_pin(page.id);
+        assert_eq!(shown(&state), 1, "pinned: under PINNED only");
+        assert!(
+            !group_entries(page.group, &state)
+                .iter()
+                .any(|e| e.id == page.id)
+        );
+        state.toggle_pin(page.id);
+        assert_eq!(shown(&state), 1, "unpinned again: back in its group");
     }
 
     #[test]

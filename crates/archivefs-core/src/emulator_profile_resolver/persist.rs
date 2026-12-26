@@ -71,7 +71,19 @@ pub fn remember_selection_to(
     mode: &EmulatorSelectionMode,
 ) -> Result<()> {
     let path = path.as_ref();
-    let mut all = read_all(path)?;
+    let mut all = match read_all(path) {
+        Ok(all) => all,
+        // A file whose content cannot be understood must not keep the player
+        // from choosing again: it is kept beside, untouched, and a new file is
+        // started. A read that fails (permissions, a drive that does not
+        // answer for a moment) is refused with its reason instead, so a
+        // passing hiccup never sets good choices aside.
+        Err(ArchiveFsError::Config(_)) if path.is_file() => {
+            set_aside(path)?;
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
     all.retain(|entry| entry.emulator != emulator.label());
     let (kind, identity) = match mode {
         EmulatorSelectionMode::Auto => ("auto", None),
@@ -98,6 +110,30 @@ pub fn remember_selection_to(
         profile_root: identity.map(|identity| identity.profile_root.clone()),
     });
     crate::atomic_write_text(path, &render(&all))
+}
+
+/// Moves an unreadable selection file to a new name beside it (never over
+/// another file), so nothing in it is lost.
+fn set_aside(path: &Path) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for attempt in 0..100u32 {
+        let kept = path.with_file_name(format!("{name}.unreadable-{stamp}-{attempt}"));
+        if fs::symlink_metadata(&kept).is_err() {
+            fs::rename(path, &kept)
+                .map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
+            return Ok(kept);
+        }
+    }
+    Err(ArchiveFsError::Config(format!(
+        "{} cannot be read and could not be kept aside",
+        path.display()
+    )))
 }
 
 /// Forgets the remembered choice (back to AUTO). Other emulators are untouched.
@@ -179,4 +215,61 @@ fn render(entries: &[StoredSelection]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod set_aside_tests {
+    use super::*;
+
+    /// A selection file that cannot be read does not stop a new choice: it
+    /// is kept beside, unchanged, and the new choice is written and read.
+    #[test]
+    fn a_new_choice_is_saved_over_an_unreadable_file_which_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("selection.toml");
+        let damaged = "[[emulator_selection]]\nthis is not a selection\n";
+        fs::write(&path, damaged).unwrap();
+        assert!(load_selection_from(&path, InventoryEmulator::DuckStation).is_err());
+        let identity = CandidateIdentity {
+            emulator: InventoryEmulator::DuckStation,
+            executable: Some(temp.path().join("DuckStation.AppImage")),
+            profile_root: temp.path().to_path_buf(),
+        };
+        let mode = EmulatorSelectionMode::Forced(identity);
+        remember_selection_to(&path, InventoryEmulator::DuckStation, &mode).unwrap();
+        assert_eq!(
+            load_selection_from(&path, InventoryEmulator::DuckStation).unwrap(),
+            mode
+        );
+        let kept: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|kept| kept.to_string_lossy().contains(".unreadable-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), damaged);
+    }
+
+    /// Only content that cannot be understood is set aside: a selection
+    /// file that cannot be read at all is refused with its reason and left
+    /// exactly where it is.
+    #[test]
+    fn a_file_that_cannot_be_read_is_refused_and_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("selection.toml");
+        fs::create_dir(&path).unwrap();
+        let identity = CandidateIdentity {
+            emulator: InventoryEmulator::DuckStation,
+            executable: None,
+            profile_root: temp.path().to_path_buf(),
+        };
+        let mode = EmulatorSelectionMode::Preferred(identity);
+        assert!(remember_selection_to(&path, InventoryEmulator::DuckStation, &mode).is_err());
+        assert!(path.is_dir());
+        assert_eq!(
+            fs::read_dir(temp.path()).unwrap().count(),
+            1,
+            "nothing set aside"
+        );
+    }
 }

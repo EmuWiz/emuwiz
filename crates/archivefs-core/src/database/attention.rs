@@ -18,7 +18,12 @@ impl Database {
         let mut snapshot = AttentionSnapshot::default();
         // A negative DAT verdict for an item with no platform, or from another
         // platform's catalogue, is not evidence about it: leave it out.
-        let inapplicable: Vec<String> = super::negative_dat_applicability(&transaction)?
+        let mut unsettled = super::unsettled_dat_rows(&transaction)?;
+        // The same rows are what the DAT summary below groups. Naming them
+        // spares it a second pass over the whole table.
+        let unsettled_ids = serde_json::to_string(&std::mem::take(&mut unsettled.ids))
+            .map_err(|e| crate::ArchiveFsError::Database(format!("list attention rows: {e}")))?;
+        let inapplicable: Vec<String> = super::negatives_that_apply(&transaction, unsettled)?
             .into_iter()
             .filter(|(_, applies)| !applies)
             .map(|((source, platform), _)| {
@@ -37,7 +42,7 @@ impl Database {
             )
         };
         let dat_sql = format!(
-            "SELECT d.verification_state || ':' || d.revision_marked_stale, COALESCE(p.platform, ''), COUNT(*), CAST(strftime('%s', MAX(d.audited_at)) AS INTEGER), '', '' FROM library_dat_identities d JOIN archives a ON a.id=d.archive_id JOIN source_folders s ON s.id=a.source_folder_id LEFT JOIN platform_assignments p ON p.archive_id=a.id AND p.is_current=1 WHERE a.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL AND (d.verification_state IN ('no_match', 'conflicting', 'ambiguous_multiple_candidates', 'no_usable_evidence', 'filename_only_not_verified') OR d.revision_marked_stale=1){dat_exclusion} GROUP BY d.verification_state, d.revision_marked_stale, p.platform LIMIT ?1"
+            "SELECT d.verification_state || ':' || d.revision_marked_stale, COALESCE(p.platform, ''), COUNT(*), CAST(strftime('%s', MAX(d.audited_at)) AS INTEGER), '', '' FROM library_dat_identities d JOIN archives a ON a.id=d.archive_id JOIN source_folders s ON s.id=a.source_folder_id LEFT JOIN platform_assignments p ON p.archive_id=a.id AND p.is_current=1 WHERE a.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL AND d.id IN (SELECT value FROM json_each(?2)) AND (d.verification_state IN ('no_match', 'conflicting', 'ambiguous_multiple_candidates', 'no_usable_evidence', 'filename_only_not_verified') OR d.revision_marked_stale=1){dat_exclusion} GROUP BY d.verification_state, d.revision_marked_stale, p.platform LIMIT ?1"
         );
         let queries = [
             // Never label unconfigured/offline sources using guessed error text.
@@ -95,8 +100,14 @@ impl Database {
             let mut statement = transaction
                 .prepare(sql)
                 .map_err(|e| db_error("prepare attention summary", e))?;
+            let mut values = vec![rusqlite::types::Value::from(
+                ATTENTION_GROUP_LIMIT as i64 + 1,
+            )];
+            if source == "dat" {
+                values.push(unsettled_ids.clone().into());
+            }
             let rows = statement
-                .query_map([ATTENTION_GROUP_LIMIT as i64 + 1], |row| {
+                .query_map(rusqlite::params_from_iter(values), |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,

@@ -95,6 +95,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         library: Arc::new(Library::default()),
         moved_game: None,
         library_reload_wanted: false,
+        storage_return: Default::default(),
         active_game: None,
         review: Default::default(),
         game_dat_check: Default::default(),
@@ -117,11 +118,19 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
+        filter_sent: None,
+        catalogue_verdicts_seen: 0,
+        environment_shown: 0,
+        quiet_reload: false,
+        first_rows_of: None,
+        duplicates_after_checks: false,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,
         detail: None,
         detail_pending: None,
+        detail_job: None,
+        library_number: 0,
         detail_generation: 0,
         detail_failed: None,
         activity: Activity::default(),
@@ -143,6 +152,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         batch_selecting: false,
         batch_message: None,
         preferences_dirty: None,
+        preferences_saves: Default::default(),
         preferences_restored: true,
         interacted: false,
         loaded: true,
@@ -158,6 +168,9 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        folder_names_running: false,
+        folder_names_reload: false,
+        folder_names_notice: None,
         library_folders: Default::default(),
         identify_games: Default::default(),
         verification: None,
@@ -175,6 +188,11 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         repair_confirm: false,
         repair_job: None,
         repair_history: Vec::new(),
+        // Tests start with the rename history read, as after the first answer.
+        repair_history_read: true,
+        history_looked_again: None,
+        history_asked_again: false,
+        repair_history_failed: None,
         undo_confirm: None,
         undo_job: None,
         undo_generation: 0,
@@ -194,8 +212,11 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState::default(),
         canonical_organisation_job: None,
         history_view: Default::default(),
+        undo_checks: Default::default(),
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
+        kept_cheat_files: Default::default(),
+        waiting_settings: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         title_history: Default::default(),
@@ -204,6 +225,11 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         play_history: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
+        history_settled_seen: (0, 0),
+        interrupted_renames: Vec::new(),
+        interrupted_rename_told: false,
+        interrupted_rename_undoing: false,
+        interrupted_rename_shown: 0,
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,
@@ -227,11 +253,15 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         bezel: super::bezel::BezelPanelState::default(),
         picture_style: super::picture_style::PictureStyleState::default(),
         ps2_style: super::ps2_style::Ps2StyleState::default(),
+        duckstation_style: super::duckstation_style::DuckStationStyleState::default(),
         enhancements: super::enhancements_panel::EnhancementsState::default(),
+        pcsx2_controller: super::controller_panel::ControllerState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
         reset_page_scroll: false,
+        came_back: false,
+        parked_museum_game: None,
         reset_all_tools_scroll: false,
         last_screen_size: None,
         scrolled_organisation_view: organisation::OrganisationView::default(),
@@ -387,7 +417,7 @@ fn gui_v2_browse_play_reuses_filter_selection_and_canonical_destinations() {
 }
 
 #[test]
-fn gui_v2_browse_play_empty_state_is_safe_and_points_to_sources() {
+fn gui_v2_browse_play_empty_state_is_safe_and_offers_the_folder_picker() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.loaded = true;
@@ -398,7 +428,9 @@ fn gui_v2_browse_play_empty_state_is_safe_and_points_to_sources() {
             .iter()
             .any(|value| value.contains("No games have been added yet"))
     );
-    assert!(strings.iter().any(|value| value.contains("Open Sources")));
+    // The one-step picker, not the technical Sources page.
+    assert!(strings.iter().any(|value| value == "Add a game folder"));
+    assert!(strings.iter().all(|value| !value.contains("Open Sources")));
     assert_eq!(app.router.current, Route::BrowsePlay);
 }
 
@@ -524,7 +556,8 @@ fn gui_v2_dat_page_offers_the_same_quick_rename_route() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Dat);
-    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    // At the end of Details.
+    let strings = text(&frame(&context, &mut app, [1280.0, 16000.0]));
     assert!(strings.iter().any(|value| value == "Quick Rename"));
     assert_eq!(
         routes::breadcrumb_labels(&Route::QuickRename, None),
@@ -649,7 +682,11 @@ fn museum_route_is_native_and_does_not_use_the_legacy_handoff() {
             .iter()
             .any(|value| value.contains("1 catalogued games"))
     );
-    assert!(strings.iter().any(|value| value.contains("SNES (1)")));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Super Nintendo Entertainment System (1)"))
+    );
 }
 
 #[test]
@@ -1079,9 +1116,9 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
         // Redesign: the page is titled "Save Centre" (page kit header).
         "Save Centre",
         "No saves found yet",
-        "game saves, memory cards and savestates",
+        "game saves, memory cards and save states",
         "Inspection never changes them",
-        "Refresh save locations",
+        "Find my saves",
     ] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
@@ -1118,12 +1155,12 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
-        "Savestate",
+        "Save state",
         "Memory card",
         // Redesign: the verified serial and "Game identity" line live under
         // each save's Advanced section (collapsed); the cover/name is shown.
         "Read-only inspection",
-        "Open Emulator Setup",
+        "Emulator Setup",
         // Owner 2026-12-06: no Restore here, and the page says why and where.
         super::saves_states::RESTORE_FROM_GAME,
     ] {
@@ -1241,7 +1278,7 @@ fn gui_v2_saves_remains_readable_at_narrow_width() {
     let strings = text(&saves_frame(&context, &mut app, [620.0, 480.0]));
     assert!(strings.iter().any(|value| value == "Save Centre"));
     assert!(!strings.iter().any(|value| value == "Saves & States"));
-    assert!(strings.iter().any(|value| value.contains("Savestate")));
+    assert!(strings.iter().any(|value| value.contains("Save state")));
     assert!(
         strings
             .iter()
@@ -2500,6 +2537,26 @@ fn gui_v2_mods_page_is_native_and_keeps_cheats_separate() {
     assert!(!strings.iter().any(|value| value.contains("legacy handoff")));
 }
 
+/// A Saturn game kept as a ZIP can be patched from Mods & Patches itself.
+#[test]
+fn gui_v2_a_zipped_saturn_game_offers_patching_in_mods_and_patches() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut game = archive(9, "Panzer Dragoon", Some("Saturn"));
+    game.absolute_path = "/nowhere/saturn/Panzer Dragoon.zip".into();
+    app.library = Arc::new(Library::new(vec![game]));
+    app.router.current = Route::Task {
+        section: Section::Mods,
+        game: 9,
+    };
+    own_library_database();
+    let _ = click_label(&context, &mut app, [1280.0, 2600.0], "Available packages");
+    let strings = text(&frame(&context, &mut app, [1280.0, 2600.0]));
+    for expected in ["Patch this game", "Check this patch"] {
+        assert!(strings.iter().any(|value| value == expected), "{expected}");
+    }
+}
+
 #[test]
 fn gui_v2_cheats_tab_is_native_and_has_a_safe_empty_state() {
     let context = egui::Context::default();
@@ -2825,7 +2882,7 @@ fn gui_v2_family_children_preserve_canonical_workflows() {
     assert!(dat.iter().any(|action| action.label == "Identify Games"));
     assert!(dat.iter().any(|action| action.label == "Quick Rename"));
     assert!(dat.iter().any(|action| action.label == "Advanced Rename"));
-    assert!(dat.iter().any(|action| action.label == "DAT Management"));
+    assert!(dat.iter().any(|action| action.label == "DAT Catalogues"));
 
     let cheats = routes::family_children(FeatureFamily::CheatsMods);
     assert!(cheats.iter().any(|action| action.label == "Cheats"));
@@ -2952,14 +3009,16 @@ fn gui_v2_fresh_profile_opens_plain_language_welcome() {
     app.router.current = Route::Section(Section::Setup);
     let strings = text(&frame(&context, &mut app, [1280.0, 1200.0]));
     assert!(strings.iter().any(|value| value == "Welcome to EmuWiz"));
-    assert!(strings.iter().any(|value| value == "Get started"));
-    assert!(strings.iter().any(|value| value == "Suggested first steps"));
-    assert!(strings.iter().any(|value| value == "Scan / inspect"));
+    assert!(strings.iter().any(|value| value == "First step"));
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("Set up the basics"))
+            .any(|value| value == "Choose my games folder")
     );
+    // No catalogue or preservation terms on a first-ever screen.
+    assert!(strings.iter().all(|value| !value.contains("Parent / clone")
+        && !value.contains("Provenance")
+        && !value.contains("CHD")));
     assert!(strings.iter().all(|value| value != "DAT registry"));
 }
 
@@ -3322,7 +3381,11 @@ fn gui_v2_play_route_is_native_and_starts_readiness_without_legacy_handoff() {
             .iter()
             .any(|text| text.contains("Shadow of the Colossus"))
     );
-    assert!(strings.iter().any(|text| text.contains("Platform: PS2")));
+    assert!(
+        strings
+            .iter()
+            .any(|text| text.contains("Platform: Sony PlayStation 2"))
+    );
     assert!(
         strings
             .iter()
@@ -3725,6 +3788,7 @@ fn gui_v2_database_load_is_real_and_read_only() {
                         ..Default::default()
                     },
                     &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                        undo: None,
                         provider: "ScreenScraper".into(),
                         provider_record_id: "fixture-record".into(),
                         retrieved_at_unix_seconds: 1,
@@ -3977,6 +4041,39 @@ fn job37_playing_library_preferences_survive_settings_restart() {
     assert_eq!(reopened["route"], saved["route"]);
 }
 
+/// "Off" stays off, however soon EmuWiz is closed after the click.
+#[test]
+fn a_switch_turned_off_just_before_closing_is_off_at_the_next_start() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = Backend::disconnected();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gui-v2.json");
+    app.preferences_saves = Arc::new(super::preferences_saves::PreferencesSaves::at(path.clone()));
+    let on_disk = || -> Preferences { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+    let close = |app: &mut App| eframe::App::on_exit(app, None);
+
+    // Nothing was changed: nothing is written.
+    close(&mut app);
+    assert!(!path.exists());
+
+    // Closed before the wait after the click was over.
+    app.auto_identify.enabled = false;
+    app.beginner_hints_enabled = false;
+    app.preferences_dirty = Some(Instant::now());
+    close(&mut app);
+    assert!(!on_disk().auto_identify && !on_disk().beginner_hints_enabled);
+
+    // Closed while the save was still waiting behind other work, which gets
+    // to it only afterwards.
+    app.auto_identify.enabled = true;
+    let waiting = app.preferences_saves.ask(app.saved_preferences());
+    app.auto_identify.enabled = false;
+    close(&mut app);
+    waiting.write().unwrap();
+    assert!(!on_disk().auto_identify, "an older save came last");
+}
+
 #[test]
 fn job37_early_navigation_waits_for_restore_before_saving_rules() {
     let context = egui::Context::default();
@@ -4198,7 +4295,7 @@ fn gui_v2_activity_view_and_footer_use_the_authoritative_job_registry() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("2 active jobs · 1 running · 1 waiting"))
+            .any(|value| value.contains("1 job running, 1 waiting"))
     );
     assert!(
         strings
@@ -4519,7 +4616,16 @@ fn gui_v2_all_major_pages_have_purpose_location_back_and_handle_at_small_and_des
             for (what, found) in [
                 ("Home", texts.iter().any(|text| text == "Home")),
                 ("Back", texts.iter().any(|text| text == "Back")),
-                ("purpose", texts.iter().any(|text| text.contains(purpose))),
+                (
+                    "purpose",
+                    texts.iter().any(|text| match section {
+                        // How many games the catalogues verify says it there.
+                        Section::Dat => {
+                            text.contains("your games") || text.contains("No games are scanned yet")
+                        }
+                        _ => text.contains(purpose),
+                    }),
+                ),
                 ("sidebar", texts.iter().any(|text| text == "Games")),
             ] {
                 if !found {
@@ -5165,11 +5271,7 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
 
     assert!(strings.iter().any(|value| value == "DAT Catalogues"));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("trusted game identification data"))
-    );
+    assert!(strings.iter().any(|value| value == "Your catalogues"));
     assert!(
         !strings
             .iter()
@@ -5182,42 +5284,29 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
 }
 
 #[test]
-fn gui_v2_dat_page_explains_bounded_no_intro_import_without_legacy_handoff() {
+fn the_catalogue_page_has_one_way_to_add_and_one_to_update() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Dat);
 
     let strings = text(&frame(&context, &mut app, [1280.0, 16000.0]));
 
-    assert!(strings.iter().any(|value| value == "Import a catalogue"));
-    assert!(strings.iter().any(|value| value == "No-Intro pack import"));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("Download the pack from No-Intro"))
-    );
-    // No plain-text label may impersonate the chooser, and the pointer names
-    // the real button and keeps storage jargon out of normal mode.
-    assert!(!strings.iter().any(|value| value == "Choose No-Intro ZIP"));
-    assert!(
-        !strings
-            .iter()
-            .any(|value| value.contains("content-addressed"))
-    );
-    assert!(strings.iter().any(|value| value.contains(&format!(
-        "\u{201c}{}\u{201d}",
-        crate::dat_sources_page::NO_INTRO_CHOOSER
-    ))));
-    let tall = text(&frame(&context, &mut app, [1280.0, 16000.0]));
-    assert!(
-        tall.iter()
-            .any(|value| value == crate::dat_sources_page::NO_INTRO_CHOOSER),
-        "the real chooser button is on the same page"
-    );
+    let times = |wanted: &str| strings.iter().filter(|value| *value == wanted).count();
+    assert_eq!(times(crate::dat_sources_page::front::ADD), 1);
+    assert_eq!(times("Check for updates"), 1);
+    assert_eq!(times("Your catalogues"), 1);
+    // What does something else says what it does.
+    assert_eq!(times("Only look, install nothing"), 1);
+    assert_eq!(times("Read my pack folders again"), 1);
+    assert_eq!(times("Check All") + times("Refresh catalogues"), 0);
+    // Checking games: the usual way, and the one-catalogue way folded below it.
+    let place = |wanted: &str| strings.iter().position(|value| value == wanted);
+    let usual = place("Verify library games…").unwrap();
+    assert!(usual < place("Verify with one catalogue").unwrap());
     assert!(
         !strings
             .iter()
-            .any(|value| value.contains("separate window"))
+            .any(|value| value.contains("separate window") || value.contains("content-addressed"))
     );
 }
 
@@ -5240,7 +5329,7 @@ fn gui_v2_advanced_is_a_specialist_escape_not_a_duplicate_dat_route() {
             .iter()
             .any(|value| value == "Open specialist interface")
     );
-    assert!(strings.iter().any(|value| value == "Open DAT Management"));
+    assert!(strings.iter().any(|value| value == "Open DAT Catalogues"));
     assert!(!strings.iter().any(|value| value == "DATs & Verification"));
 }
 
@@ -5510,6 +5599,7 @@ fn gui_v2_artwork_metadata_displays_local_romm_and_screenscraper_provenance() {
                 ..Default::default()
             },
             receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "ss-42".into(),
                 retrieved_at_unix_seconds: 1,
@@ -5607,7 +5697,11 @@ fn gui_v2_platforms_page_shows_hardware_art_with_glyph_fallback() {
     let mut app = visual_fixture(&context);
     app.router.current = Route::Section(Section::Platforms);
     let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
-    for platform in ["PSX", "SNES", "Unknown system"] {
+    for platform in [
+        "Sony PlayStation",
+        "Super Nintendo Entertainment System",
+        "Unknown system",
+    ] {
         assert!(
             strings.iter().any(|value| value == platform),
             "{platform}: {strings:?}"
@@ -5666,7 +5760,7 @@ fn gui_v2_game_details_keep_artwork_actions_and_metadata_together() {
     // content; they must remain reachable with ordinary page scrolling.
     let expected = [
         "Play",
-        "PSX · Game image",
+        "Sony PlayStation · Game image",
         "Verify this game",
         "Open Folder",
         "No screenshots found for this game.",
@@ -6114,7 +6208,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
     };
     // Tall enough that the whole page is painted.
     let render = |entries: Vec<SourceHealth>| text(&render_at([1280.0, 2600.0], entries));
-    // Status badges carry a tone glyph ("× Review needed"), so match the label.
+    // Status badges carry a tone glyph ("× Check needed"), so match the label.
     let has = |texts: &[String], needle: &str| {
         texts
             .iter()
@@ -6125,7 +6219,7 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::RebindRequired,
         Some(RebindReason::NeverBound),
     )]);
-    assert!(has(&legacy, "Review and rebind source"), "{legacy:?}");
+    assert!(has(&legacy, "Check this folder"), "{legacy:?}");
     // The review is reachable at the ordinary viewport without scrolling, even
     // with the full provider setup block on the same page.
     let ordinary = render_at(
@@ -6135,22 +6229,22 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
             Some(RebindReason::NeverBound),
         )],
     );
-    assert!(clip_visible(&ordinary, "Review and rebind source"));
+    assert!(clip_visible(&ordinary, "Check this folder"));
     assert!(clip_visible(&ordinary, "Artwork and metadata providers"));
-    assert!(has(&legacy, "Review needed"));
+    assert!(has(&legacy, "Check needed"));
     assert!(!has(&legacy, "Up to date"));
 
     let swapped = render(vec![health(
         SourceHealthState::RebindRequired,
         Some(RebindReason::BackingChanged),
     )]);
-    assert!(has(&swapped, "Review and rebind source"));
-    assert!(has(&swapped, "Review needed: different storage"));
+    assert!(has(&swapped, "Check this folder"));
+    assert!(has(&swapped, "Check needed: different drive"));
 
     // No backend answer for the source: unknown, no review button, never healthy.
     let unknown = render(Vec::new());
     assert!(has(&unknown, "Not checked yet"), "{unknown:?}");
-    assert!(!has(&unknown, "Review and rebind source"));
+    assert!(!has(&unknown, "Check this folder"));
     assert!(!has(&unknown, "Up to date"));
 
     // A stale-looking or incomplete state never offers review and never reads healthy.
@@ -6161,13 +6255,13 @@ fn sources_page_projects_backend_health_and_offers_reviewed_rebind_only_when_req
         SourceHealthState::SourceUnavailable,
     ] {
         let rendered = render(vec![health(state, None)]);
-        assert!(!has(&rendered, "Review and rebind source"), "{state:?}");
+        assert!(!has(&rendered, "Check this folder"), "{state:?}");
         assert!(!has(&rendered, "Up to date"), "{state:?}");
     }
 
     let healthy = render(vec![health(SourceHealthState::Healthy, None)]);
     assert!(has(&healthy, "Up to date"));
-    assert!(!has(&healthy, "Review and rebind source"));
+    assert!(!has(&healthy, "Check this folder"));
 }
 
 /// The Sources & Providers overview must not call the game folders "Ready" while
@@ -6318,7 +6412,10 @@ fn no_route_repeats_its_introductory_sentence() {
         let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
         let mut seen = std::collections::BTreeMap::<&str, usize>::new();
         for value in &strings {
-            if value.len() >= 30 && value.ends_with('.') {
+            // One line for each kind of catalogue, as in a table.
+            let in_a_table = section == Section::Dat
+                && crate::dat_sources_page::front::NOT_THERE.contains(&value.as_str());
+            if value.len() >= 30 && value.ends_with('.') && !in_a_table {
                 *seen.entry(value.as_str()).or_default() += 1;
             }
         }
@@ -6941,6 +7038,7 @@ fn batch_enrichment_refreshes_built_and_inflight_metadata_indexes() {
                 ..Default::default()
             },
             receipt: ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "fixture".into(),
                 retrieved_at_unix_seconds: 1,
@@ -7216,6 +7314,157 @@ fn gui_v2_browse_play_draws_only_visible_rows_of_a_huge_library_and_counts_it() 
         "the active search is shown and clearable"
     );
     assert!(!app.browse_play.reset_scroll_pending());
+}
+
+/// While a game is being checked, Play and what is happening are in
+/// view without scrolling, at the two window sizes people use most.
+#[test]
+fn gui_v2_library_play_cancel_and_the_reason_are_in_view_at_common_sizes() {
+    fn visible(shape: &egui::Shape, clip: egui::Rect, needle: &str, floor: f32) -> bool {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                text.galley.text() == needle && clip.contains_rect(rect) && rect.max.y <= floor
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .any(|shape| visible(shape, clip, needle, floor)),
+            _ => false,
+        }
+    }
+    for size in [[1280.0, 720.0], [1920.0, 1080.0]] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(
+            (1..=40)
+                .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+                .collect(),
+        ));
+        app.indices = (0..app.library.games.len()).collect();
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::BrowsePlayGame(5);
+        let output = frame(&context, &mut app, size);
+        // The bar at the bottom of the window is not part of the page.
+        let floor = size[1] - 56.0;
+        // Before the check starts there is nothing to cancel yet; Cancel is
+        // the same button row as Play, covered by the layout tests of
+        // `show_compact`.
+        for needle in [
+            "Play",
+            "Game details",
+            "! Checking",
+            "EmuWiz is checking that this game can start. Play is available once the checks pass.",
+        ] {
+            assert!(
+                output.shapes.iter().any(|shape| visible(
+                    &shape.shape,
+                    shape.clip_rect,
+                    needle,
+                    floor
+                )),
+                "{needle} is not in view without scrolling at {size:?}"
+            );
+        }
+    }
+}
+
+/// The Library's rarely used controls sit behind one More button, marked
+/// with what is chosen inside, and the first games start high in the window.
+/// (Three tests, so a failure names the step that broke.)
+mod library_more_row {
+    use super::*;
+
+    const HAND_PICKED: &str = "Collections are hand-picked sets of games.";
+    const SIZE: [f32; 2] = [1920.0, 1080.0];
+
+    fn drawn(shape: &egui::Shape, needle: &str, found: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                found.push(egui::Rect::from_min_size(text.pos, text.galley.size()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| drawn(shape, needle, found)),
+            _ => {}
+        }
+    }
+
+    fn find(output: &egui::FullOutput, needle: &str) -> Vec<egui::Rect> {
+        let mut found = Vec::new();
+        for shape in &output.shapes {
+            drawn(&shape.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn library_app(context: &egui::Context) -> App {
+        let mut app = fixture(context);
+        app.simple.enabled = true;
+        app.loaded = true;
+        app.library = Arc::new(Library::new(
+            (1..=40)
+                .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+                .collect(),
+        ));
+        app.indices = (0..app.library.games.len()).collect();
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::BrowsePlay;
+        app
+    }
+
+    #[test]
+    fn closed_row_draws_more_and_hides_the_collections_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&closed, "More").is_empty(),
+            "the More button is drawn"
+        );
+        assert!(
+            find(&closed, HAND_PICKED).is_empty(),
+            "the explanation is behind More"
+        );
+    }
+
+    #[test]
+    fn the_first_games_start_high_in_the_window() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        frame(&context, &mut app, SIZE);
+        let closed = frame(&context, &mut app, SIZE);
+        let game = find(&closed, "Game 1");
+        assert!(!game.is_empty(), "the first games are drawn");
+        assert!(
+            game.iter().any(|rect| rect.min.y < SIZE[1] * 0.62),
+            "the first game's caption starts in the top 62% of the window: {game:?}"
+        );
+    }
+
+    #[test]
+    fn a_chosen_view_is_marked_on_the_closed_row_and_open_shows_the_text() {
+        let context = egui::Context::default();
+        let mut app = library_app(&context);
+        app.one_per_game.view.enabled = true;
+        frame(&context, &mut app, SIZE);
+        let marked = frame(&context, &mut app, SIZE);
+        assert!(
+            !find(&marked, "More · One per Game").is_empty(),
+            "an active view is marked on the closed More row"
+        );
+        app.browse_play.filters_open = true;
+        frame(&context, &mut app, SIZE);
+        let open = frame(&context, &mut app, SIZE);
+        // The saved collections are not loaded in this fixture, so the open
+        // row shows the View choice (the collections text needs them).
+        assert!(
+            !find(&open, "View:").is_empty(),
+            "opened More shows the View choices"
+        );
+        assert!(
+            find(&open, "Fewer · One per Game").is_empty() && !find(&open, "Fewer").is_empty(),
+            "the open button says only Fewer: the row shows the choices"
+        );
+    }
 }
 
 #[test]
@@ -7952,6 +8201,78 @@ fn failed_load_app(context: &egui::Context, error: &str) -> App {
     app
 }
 
+#[test]
+fn history_lists_other_emulator_versions_and_says_undo_is_on_the_emulators_page() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Section(Section::History);
+    app.review.history_emulator_versions.rows_for_tests(vec![
+        super::history_emulator_versions::Row {
+            at_unix: 1_798_194_660,
+            emulator_id: "ppsspp".into(),
+            sentence: "Version 1.18 was installed beside yours.".into(),
+        },
+    ]);
+    let strings = text(&scroll_to_text(
+        &context,
+        &mut app,
+        [1280.0, 820.0],
+        "Version 1.18 was installed beside yours.",
+    ));
+    assert!(has(&strings, "Emulator versions"), "{strings:?}");
+    assert!(
+        has(&strings, "Version 1.18 was installed beside yours."),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "Open Emulators"), "{strings:?}");
+    assert!(has(&strings, "undone on the Emulators page"), "{strings:?}");
+}
+
+#[test]
+fn the_emulators_page_prepares_the_install_records_as_soon_as_it_is_shown() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    assert!(app.native_workflows.is_none());
+    let _ = page_text(&context, &mut app, Route::Section(Section::EmulatorsFamily));
+    assert!(
+        app.native_workflows.is_some(),
+        "the Emulators page must create the workflows that clean up an interrupted install"
+    );
+}
+
+#[test]
+fn history_says_no_history_only_when_no_section_has_an_entry() {
+    use super::history_view::NO_OPERATIONS_BUT_OTHERS;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // The page says nothing about "no history" until its background reads
+    // have answered, so one frame is too early wherever those reads start:
+    // draw until the page has settled and gather the whole page, as the
+    // other History tests do.
+    let history = |app: &mut App| {
+        app.router.current = Route::Section(Section::History);
+        let strings = scrolled_text(&context, app, [1280.0, 900.0]);
+        assert!(
+            has(&strings, "It is history, not the current state"),
+            "{strings:?}"
+        );
+        strings
+    };
+    let none = history(&mut app);
+    assert!(has(&none, "No history yet"), "{none:?}");
+    assert!(!has(&none, NO_OPERATIONS_BUT_OTHERS), "{none:?}");
+    app.review.history_emulator_versions.rows_for_tests(vec![
+        super::history_emulator_versions::Row {
+            at_unix: 1_798_194_660,
+            emulator_id: "ppsspp".into(),
+            sentence: "Version 1.18 was installed beside yours.".into(),
+        },
+    ]);
+    let some = history(&mut app);
+    assert!(!has(&some, "No history yet"), "{some:?}");
+    assert!(has(&some, NO_OPERATIONS_BUT_OTHERS), "{some:?}");
+}
+
 fn page_text(context: &egui::Context, app: &mut App, route: Route) -> Vec<String> {
     app.router.current = route;
     text(&frame(context, app, [1280.0, 720.0]))
@@ -8007,10 +8328,105 @@ fn failed_initial_load_shows_no_spinner_and_no_authoritative_zero_games() {
         assert!(!has(&strings, "No games have been added yet"), "{route:?}");
         assert!(!has(&strings, "Your games can go here"), "{route:?}");
         assert!(!has(&strings, "0 games"), "{route:?}");
+        // The reason stands there, never a count that goes on for ever.
+        assert!(
+            !has(&strings, super::browse_play::COUNTING_GAMES),
+            "{route:?}"
+        );
         assert!(!has(&strings, "no games in the catalogue"), "{route:?}");
         assert!(has(&strings, "Retry"), "{route:?}");
         assert!(has(&strings, "Technical details"), "{route:?}");
         assert!(!has(&strings, "Open upgrade tools"), "{route:?}");
+    }
+
+    // Home keeps its page; no part of it still says that it is loading.
+    let context = egui::Context::default();
+    let mut app = failed_load_app(&context, "disk I/O error");
+    app.simple.enabled = true;
+    app.router.current = Route::Home;
+    let home = |app: &mut App| {
+        frame(&context, app, [1672.0, 2600.0]);
+        text(&frame(&context, app, [1672.0, 2600.0]))
+    };
+    let strings = home(&mut app);
+    assert!(has(&strings, "Your game library could not be loaded"));
+    assert!(has(&strings, "Retry"));
+    assert!(has(&strings, "I couldn't read your library."));
+    assert!(!has(&strings, "Loading your game"), "{strings:?}");
+    let values: Vec<_> = app
+        .home_figures()
+        .into_iter()
+        .filter(|figure| figure.label != "Emulators")
+        .map(|figure| figure.value)
+        .collect();
+    assert_eq!(values, ["Not read"; 4], "neither loading nor 0");
+    // A new try is loading again.
+    app.load_job = Some(1);
+    assert!(app.home_figures().iter().all(|f| f.value != "Not read"));
+    let strings = home(&mut app);
+    assert!(has(&strings, "Loading your game list"));
+    assert!(has(&strings, "Loading your games"));
+}
+
+/// An empty library file: Home and the Library pages give the same useful
+/// advice as Detect Systems, and the button that follows it.
+#[test]
+fn an_empty_library_file_offers_search_for_games_on_home_and_in_the_library() {
+    use super::backend::{Backend, Event};
+    const EMPTY: &str =
+        "database error: the library database at /home/user/x is empty: it was never set up";
+    for route in [Route::Home, Route::BrowsePlay] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        let (requests, _seen) = std::sync::mpsc::channel();
+        let (answers, events) = std::sync::mpsc::channel();
+        app.backend = Backend::with_channels(requests, events);
+        app.loaded = false;
+        let id = app
+            .activity
+            .queue("Loading your library", Route::BrowsePlay, false);
+        app.activity.start(id);
+        app.load_job = Some(id);
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        let strings = page_text(&context, &mut app, route.clone());
+        for words in [
+            "Your library file is empty.",
+            "restore a backup of it first",
+        ] {
+            assert!(has(&strings, words), "{route:?}: {words}: {strings:?}");
+        }
+        let button = |label: &str| strings.iter().any(|value| value == label);
+        assert!(button("Search for Games"), "{route:?}: {strings:?}");
+        assert!(!button("Retry"), "{route:?}");
+        assert!(!has(&strings, "Upgrade library"), "{route:?}");
+        assert!(!has(&strings, "does not mean you have no games"));
+
+        // Detect Systems says it in the page as well, so nothing of it is left
+        // on other pages once a scan has filled the file.
+        let id = app
+            .activity
+            .queue("Reading folder systems", Route::FolderSystems, false);
+        app.activity.start(id);
+        app.folder_systems.job = Some(id);
+        app.folder_systems.last_was_load = true;
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Err(EMPTY.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert!(app.notice.is_none(), "said once, on the page itself");
+        assert_eq!(app.activity.failed(), 2, "Activity keeps both");
+        let strings = page_text(&context, &mut app, Route::FolderSystems);
+        assert!(has(&strings, "Your library file is empty."), "{strings:?}");
     }
 }
 
@@ -8346,6 +8762,56 @@ fn applied_rename_history_links_a_renamed_file_to_its_new_name() {
 }
 
 #[test]
+fn a_rename_held_back_at_the_check_lists_its_row_again_exactly_once() {
+    // Row 1 is on a folder no longer configured (an old location), present:
+    // never "missing", so the number and the list count the same games.
+    let rows = || {
+        let mut old = moved_row(1, "atari2600/A-Team, The (USA) (Proto).zip", 100, false);
+        old.source_folder_id = 2;
+        vec![
+            old,
+            moved_row(2, "atari2600/A-Team, The (1984)(Atari).zip", 100, false),
+            moved_row(3, "atari2600/Other (USA).zip", 50, false),
+        ]
+    };
+    let configured: std::collections::HashSet<i64> = [1].into_iter().collect();
+    let recorded = [(
+        "/fixture/atari2600/A-Team, The (USA) (Proto).zip".into(),
+        "/fixture/atari2600/A-Team, The (1984)(Atari).zip".into(),
+    )];
+    // The first rows, split by what the journals record: row 1 is an older
+    // location of row 2.
+    let mut library =
+        Library::with_history_retiring(rows(), &recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    assert_eq!(library.resolve(1), 2);
+    // The check holds that journal back (its folder redirected, or its drive
+    // silent): the split is made again without it.
+    library.split_again(&[], Some(&configured), |_| false);
+    let mut listed: Vec<i64> = library.games.iter().map(|g| g.archive.id).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, vec![1, 2, 3], "row 1 listed again, exactly once");
+    assert_eq!(
+        library.total(),
+        library.games.len(),
+        "the number matches the list"
+    );
+    assert!(library.historical.is_empty() && library.retired.is_empty());
+    assert_eq!(library.by_id.len(), 3);
+    // Agreeing again hides it again: no game is lost either way.
+    library.split_again(&recorded, Some(&configured), |_| false);
+    assert_eq!(library.games.len(), 2);
+    let mut every: Vec<i64> = (library.games.iter())
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|g| g.archive.id)
+        .collect();
+    every.sort_unstable();
+    assert_eq!(every, vec![1, 2, 3], "none lost, none twice");
+    assert_eq!(library.total(), library.games.len());
+}
+
+#[test]
 fn building_the_library_touches_no_file() {
     let dir = tempfile::tempdir().unwrap();
     let write = |rel: &str| {
@@ -8537,6 +9003,11 @@ fn absent_rows_of_a_removed_source_are_retired_not_listed_and_not_organised() {
     assert_eq!(library.retired.len(), 2, "kept, not deleted");
     let (note, detail) = super::browse_play::retired_note(&library).expect("a note");
     assert!(note.starts_with("2 older records not listed"), "{note}");
+    assert_eq!(note, "2 older records not listed", "short on the page");
+    assert!(
+        detail.contains("library location was removed"),
+        "the reason is in the tip: {detail}"
+    );
     assert!(
         detail.contains("not deleted")
             && detail.contains("1 have a file with the same name")
@@ -8841,7 +9312,10 @@ pub(super) fn drain(
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
         {
-            super::backend::Event::Started(_) => {}
+            super::backend::Event::Started(_)
+            | super::backend::Event::StartPage { .. }
+            | super::backend::Event::FirstRows { .. }
+            | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
                 id: seen,
                 progress: p,
@@ -8999,9 +9473,7 @@ fn gui_v2_duplicate_scan_survives_navigation_and_revisiting_never_enqueues_a_sec
     app.router.current = Route::Home;
     let strings = text(&frame(&context, &mut app, [1280.0, 720.0]));
     assert!(
-        strings
-            .iter()
-            .any(|s| s.contains("active jobs · 1 running")),
+        strings.iter().any(|s| s.contains("1 job running")),
         "{strings:?}"
     );
 }
@@ -9360,6 +9832,53 @@ fn informational_findings_are_not_attention_and_have_no_fix_button() {
     assert!(!strings.iter().any(|s| s == "Show games without a system"));
 }
 
+/// With the full name of a system the row it heads may need a second line, as
+/// high as the button in it. Nothing else is added to the page.
+#[test]
+fn a_full_system_name_only_wraps_the_row_it_heads() {
+    use super::problems::{ProblemKind, ProblemSummary};
+    const NAME: &str = "Nintendo Entertainment System";
+    let drawn = |short: bool| {
+        let context = egui::Context::default();
+        let mut app = problem_app_with_library(&context);
+        let problems: Vec<_> = [
+            ProblemKind::FileMissing,
+            ProblemKind::NoSystem,
+            ProblemKind::DatMatchAvailable,
+        ]
+        .into_iter()
+        .map(super::problems::tests::sample_problem)
+        .map(|mut problem| {
+            if short {
+                problem.title = problem.title.replace(NAME, "NES");
+            }
+            problem
+        })
+        .collect();
+        app.problem_summary = Some(Arc::new(ProblemSummary::from_problems(problems)));
+        app.router.current = Route::Section(Section::Problems);
+        let layout = frame(&context, &mut app, [1280.0, 2400.0]);
+        let details = text_bounds(&layout, "View details");
+        let details = *details.last().expect("its row");
+        let button = text_pos(&layout, "Review matches").expect("the button").y;
+        let words: Vec<_> = text(&layout)
+            .iter()
+            // Each page has a temporary folder of its own.
+            .filter(|line| !line.starts_with("Last recorded path:"))
+            .map(|line| line.replace(NAME, "NES"))
+            .collect();
+        (words, details, button)
+    };
+    let (words, details, button) = drawn(true);
+    let (full_words, full_details, full_button) = drawn(false);
+    println!("Review matches: {button} with NES, {full_button} with the full name");
+    println!("View details beside the title: {details:?}, {full_details:?}");
+    assert_eq!(words, full_words, "no other block");
+    let lower = full_button - button;
+    assert!((0.0..=50.0).contains(&lower), "{lower}");
+    assert!((full_details.min.y - details.min.y - lower).abs() < 1.0);
+}
+
 #[test]
 fn actionable_findings_show_their_primary_and_secondary_buttons() {
     use super::problems::{ProblemKind, ProblemSummary};
@@ -9375,7 +9894,7 @@ fn actionable_findings_show_their_primary_and_secondary_buttons() {
     .collect();
     app.problem_summary = Some(Arc::new(ProblemSummary::from_problems(problems)));
     app.router.current = Route::Section(Section::Problems);
-    let strings = text(&frame(&context, &mut app, [1280.0, 1600.0]));
+    let strings = text(&frame(&context, &mut app, [1280.0, 2400.0]));
     for label in [
         "Review missing games",
         "Show game",
@@ -9426,6 +9945,7 @@ fn panel_answered(app: &mut App, game: i64, reason: &'static str) {
             reason,
             explanation: String::new(),
             action: super::game_verification_guidance::Action::Review,
+            checked: None,
         }),
     );
 }
@@ -9452,6 +9972,8 @@ fn knowledge(
         candidates: vec!["Amidar (USA)".into(), "Amidar (Europe)".into()],
         technical: "SHA-1 abc".into(),
         header: Default::default(),
+        chosen_by_person: false,
+        saved: None,
     }
 }
 
@@ -9932,23 +10454,242 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
         ],
     );
     Arc::make_mut(&mut app.library).games[0].mark_dat_exact(Some("No-Intro"));
+    app.auto_identify.counts = Some({
+        use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+        use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+        CollectionCounts {
+            by_system: [(
+                "SNES".to_string(),
+                Buckets {
+                    current_games: 2,
+                    verified: 1,
+                    ready_to_check: 1,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            by_game: [(
+                2,
+                GameCheck {
+                    why: CheckWhy::Ready,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+    });
     app.check_platform = Some("SNES".into());
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, "1 game identified"), "{strings:?}");
+    assert!(
+        shows(&strings, "1 game identified, 1 not checked yet"),
+        "{strings:?}"
+    );
     assert!(
         shows(&strings, "Identify these games"),
         "one real next action, in plain words"
     );
-    // The counts and the verification rule are one click away, not in the way.
-    assert!(!shows(&strings, "1 ready to verify (not checked yet)"));
     assert!(!shows(&strings, "Can be matched"));
-    assert!(shows(&strings, "Review 1 game"));
+    assert!(shows(&strings, "Not identified (1)"));
     assert!(
         shows(&strings, "Needs help") && !shows(&strings, "Good"),
         "only failures are listed"
     );
     assert!(!shows(&strings, "Manage DAT sources") && !shows(&strings, "Unknown:"));
+}
+
+/// The list a number opens holds exactly the games it counted, and a game in
+/// no catalogue is never called a decision.
+#[test]
+fn identify_games_opens_exactly_the_titles_it_counts() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    use archivefs_core::dat::open_decisions::{OpenDecisions, OpenTitle};
+    let context = egui::Context::default();
+    let mut app = review_app(
+        &context,
+        vec![(1, "Two titles", "SNES"), (2, "In no list", "SNES")],
+    );
+    let part = Buckets {
+        current_games: 2,
+        needs_choice: 1,
+        checked_no_match: 1,
+        ..Default::default()
+    };
+    app.auto_identify.counts = Some(CollectionCounts {
+        all: part.clone(),
+        by_system: [("SNES".to_string(), part)].into(),
+        decisions: OpenDecisions {
+            titles: vec![OpenTitle {
+                archive_id: 1,
+                source_id: "list".into(),
+                suggested: Some("Two Titles (Japan)".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    app.router.current = Route::Section(Section::Check);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(
+        &strings,
+        "1 game needs you to say which title is yours"
+    ));
+    assert!(shows(
+        &strings,
+        "1 game checked, in none of your catalogues"
+    ));
+    assert!(!shows(&strings, "need your decision"), "{strings:?}");
+    app.identify_games.listed = Some(super::identify_games_page::Listed::Titles);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(&strings, "Two titles") && !shows(&strings, "In no list"));
+    assert!(shows(&strings, "This is mine"), "{strings:?}");
+}
+
+/// Two games without a system, one of them gone from its place: Home, the page
+/// and its list say one, from the real count of the collection.
+#[test]
+fn home_the_page_and_its_list_say_the_same_number_without_gone_games() {
+    use super::dat_exact_tests::{counts, fixture as dat_fixture, load_library, names};
+    let temp = dat_fixture(&names(2));
+    let database = rusqlite::Connection::open(&temp.db).unwrap();
+    // `unlisted.gbc` of the made-up library has no system already.
+    database
+        .execute(
+            "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    database
+        .execute(
+            "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    // Its storage is there, so the mark is known to be true.
+    let folder: Vec<u8> = database
+        .query_row("SELECT path FROM source_folders WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let folder = std::path::PathBuf::from(String::from_utf8(folder).unwrap());
+    let storage = archivefs_core::catalogue_health::SourceRootBinding::inspect(&folder).unwrap();
+    database
+        .execute(
+            "INSERT INTO source_scan_bindings(source_folder_id, root_identity_json, generation) VALUES(1, ?1, 1)",
+            [serde_json::to_string(&storage).unwrap()],
+        )
+        .unwrap();
+    drop(database);
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(load_library(&temp.db).unwrap());
+    app.loaded = true;
+    // The library itself also holds the record whose file is gone.
+    assert_eq!(app.library.platforms["Unknown system"], 2);
+    app.auto_identify.counts = Some(counts(&temp.db).unwrap());
+    let home = app.home_wizzy_line().unwrap().words;
+    assert!(home.starts_with("One game has no system yet."), "{home}");
+    app.router.current = Route::Section(Section::Check);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(
+        shows(&strings, "1 folder has no system yet (1 game)"),
+        "{strings:?}"
+    );
+    assert!(
+        shows(&strings, "1 old record whose file is no longer there"),
+        "{strings:?}"
+    );
+    app.identify_games.listed = Some(super::identify_games_page::Listed::Folders);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(&strings, "1 game."), "{strings:?}");
+}
+
+/// The list of games that are not confirmed is made once for each count.
+#[test]
+fn the_not_confirmed_list_is_made_once_for_each_count() {
+    use archivefs_core::dat::collection_counts::CollectionCounts;
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    use archivefs_core::dat::open_decisions::{NothingToChoose, OpenDecisions};
+    let context = egui::Context::default();
+    let mut app = review_app(&context, vec![(1, "One", "SNES"), (2, "Two", "SNES")]);
+    let why = || GameCheck {
+        why: CheckWhy::Unsettled("its own reason".into()),
+    };
+    app.auto_identify.counts = Some(CollectionCounts {
+        by_game: [(2, why()), (1, why())].into(),
+        decisions: OpenDecisions {
+            nothing_to_choose: vec![NothingToChoose {
+                archive_id: 1,
+                sentence: Some("A bad dump.".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let first = app.not_confirmed_rows();
+    assert_eq!(first[0], (1, "A bad dump.".to_string()));
+    assert_eq!(first[1].0, 2);
+    assert!(first[1].1.contains("its own reason"), "{first:?}");
+    assert!(Arc::ptr_eq(&first, &app.not_confirmed_rows()));
+    app.auto_identify.counts = Some(CollectionCounts::default());
+    app.auto_identify.counts_made += 1;
+    assert!(app.not_confirmed_rows().is_empty());
+}
+
+/// No list on Identify Games holds a game whose file is gone, and none offers
+/// to rename a file (a 7z or RAR keeps its name).
+#[test]
+fn identify_games_lists_no_missing_file_and_offers_no_rename() {
+    use super::identify_games_page::Listed;
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    use archivefs_core::dat::open_decisions::{OpenDecisions, OpenTitle};
+    let context = egui::Context::default();
+    let mut app = review_app(
+        &context,
+        vec![(1, "Packed", "SNES"), (2, "Gone away", "SNES")],
+    );
+    let part = Buckets {
+        current_games: 2,
+        needs_choice: 1,
+        file_moved: 1,
+        ..Default::default()
+    };
+    let why = |why| GameCheck { why };
+    app.auto_identify.counts = Some(CollectionCounts {
+        all: part.clone(),
+        by_system: [("SNES".to_string(), part)].into(),
+        by_game: [
+            (1, why(CheckWhy::NeedsChoice)),
+            (2, why(CheckWhy::FileMoved)),
+        ]
+        .into(),
+        decisions: OpenDecisions {
+            titles: vec![OpenTitle {
+                archive_id: 1,
+                source_id: "list".into(),
+                suggested: Some("Packed (Japan)".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(app.system_rows("SNES").len(), 1);
+    assert_eq!(app.system_tally("SNES").games, 1);
+    for listed in [
+        Listed::Titles,
+        Listed::Folders,
+        Listed::InNoCatalogue,
+        Listed::NotConfirmed,
+        Listed::SpecialListsOnly,
+    ] {
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.identify_list(ui, listed));
+        });
+        let strings = text(&output);
+        assert!(!shows(&strings, "Gone away"), "{listed:?}: {strings:?}");
+        assert!(!shows(&strings, "Rename"), "{listed:?}: {strings:?}");
+    }
 }
 
 /// An older library flag cannot outvote the current per-game lookup: stale or
@@ -10225,6 +10966,7 @@ fn a_panel_answer_never_crosses_games_or_outlives_its_check() {
         reason: "Verified",
         explanation: String::new(),
         action: super::game_verification_guidance::Action::Review,
+        checked: None,
     };
     assert!(
         late.send(answer.clone()).is_err(),
@@ -10377,10 +11119,13 @@ fn setting_up_identification_data_carries_the_game_and_system_and_offers_the_way
     assert_eq!(app.review.dat_context, Some((1, "SNES".into())));
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(
-        shows(&strings, "Setting up identification data for SNES"),
+        shows(
+            &strings,
+            "Catalogues for Super Nintendo Entertainment System"
+        ),
         "{strings:?}"
     );
-    assert!(shows(&strings, "Back to Review identity"));
+    assert!(shows(&strings, "Back to the game"));
     // returning re-reads what is recorded
     app.review.knowledge_for = Some(1);
     app.go(Route::ReviewIdentity(1));
@@ -10449,8 +11194,13 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     // Review Identity: verified, nothing to confirm
     app.router.current = Route::ReviewIdentity(vid);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    let source = "Confirmed by an exact match in No-Intro.";
     assert!(
-        shows(&strings, "Verified") && !shows(&strings, "Confirm"),
+        shows(&strings, "Verified")
+            && shows(&strings, source)
+            && !strings
+                .iter()
+                .any(|line| line.contains("Confirm") && line != source),
         "{strings:?}"
     );
     // Problems: the selected game says verified; no identity finding for it
@@ -10479,11 +11229,15 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
         !shows(&strings, "We need to identify this game"),
         "{strings:?}"
     );
-    // Check Games counts it
+    // Identify Games counts it, from the one count of the collection
+    app.auto_identify.counts = Some(super::dat_exact_tests::counts(&temp.db).unwrap());
     app.check_platform = Some(platform);
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, &format!("{count} verified")), "{strings:?}");
+    assert!(
+        shows(&strings, &format!("{count} games identified")),
+        "{strings:?}"
+    );
     // Launch: unchanged policy, but never a contradictory "not confirmed"
     use super::launch_readiness_summary::{ReadinessFreshness, note_catalogue_verified, project};
     let input = crate::launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
@@ -12016,6 +12770,7 @@ mod history_page {
                     organisations: vec![replacement],
                     mame_reconstructions: vec![],
                     evidence: vec![],
+                    interrupted_renames: vec![],
                 }),
             })
             .unwrap();
@@ -12186,9 +12941,12 @@ mod history_page {
         );
         let shown = page_text(&mut app);
         assert!(shown.contains("Undo preview - nothing has been changed"));
-        assert!(shown.contains("Original operation: Renamed 1 file"));
         assert!(shown.contains("Undo would: Put 1 file back at the original name or location."));
-        assert!(shown.contains("Journal receipt t"));
+        // The original operation and the journal receipt are under Details
+        // (ORACLE 2026-12-22), closed until the person opens it.
+        assert!(shown.contains("Details"));
+        assert!(!shown.contains("Original operation: Renamed 1 file"));
+        assert!(!shown.contains("Journal receipt t"));
         assert!(shown.contains("looked unchanged"));
         // The output changes; the next preview refuses and says so.
         std::fs::write(&destination, b"edited later, longer").unwrap();
@@ -12205,6 +12963,47 @@ mod history_page {
                 .lines()
                 .any(|line| line == "Undo" || line == "Undo this repair")
         );
+    }
+
+    /// Reviewer C B2: a batch Undo that held a game back says in History how
+    /// many games are back and why each held one stays, with Open folder and
+    /// Try Undo again, never "nothing else needs doing".
+    #[test]
+    fn history_says_why_an_undo_held_games_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("New.gba");
+        std::fs::write(&destination, b"original").unwrap();
+        let mut app = app_with(vec![tx(
+            "t",
+            TransactionState::Applied,
+            vec![item(
+                &dir.path().join("old.gba").to_string_lossy(),
+                &destination.to_string_lossy(),
+                EntryState::Applied,
+            )],
+        )]);
+        let _ = page_text(&mut app);
+        app.history_view.held.insert(
+            "t".into(),
+            crate::gui_v2::history_view::HeldAfterUndo {
+                back: 4,
+                total: 5,
+                games: vec![archivefs_core::dat::rom_organisation::game_rename::HeldGame {
+                    game: dir.path().join("Quest (USA).nes"),
+                    reason: "Not undone yet: an older save is in the way. The older save (Quest.srm, saved 2026-05-03 10:00 UTC) is in the way.".into(),
+                    in_the_way: Some(dir.path().join("Quest.srm")),
+                }],
+            },
+        );
+        let shown = page_text(&mut app);
+        assert!(
+            shown.contains("Partly undone: 4 of 5 games are back."),
+            "{shown}"
+        );
+        assert!(shown.contains("The older save (Quest.srm, saved 2026-05-03 10:00 UTC)"));
+        assert!(shown.contains("Open folder"));
+        assert!(shown.contains("Try Undo again"));
+        assert!(!shown.contains("nothing else needs doing"));
     }
 
     #[test]
@@ -12340,10 +13139,13 @@ mod hasheous_check;
 mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
+mod progressive_load;
 mod ready_filter_consistency;
+mod remembered_start_page;
 mod simple_shell_ui;
 mod slice2b_layout;
 mod spectrum_preservation;
+mod undo_close_guard;
 mod verify_games_entry;
 
 mod duckstation_profile_resolution {
@@ -12357,6 +13159,7 @@ mod duckstation_profile_resolution {
         DuckStationResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome,
         }
     }
@@ -12470,7 +13273,7 @@ mod duckstation_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|text| text.contains("shared resolver selection"))
+                .any(|text| text.contains("copies EmuWiz looked at"))
         );
         assert!(
             strings
@@ -12481,8 +13284,7 @@ mod duckstation_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|text| text.contains("not connected to it yet")
-                    && text.contains("Changing saved preferences is not supported"))
+                .any(|text| text.contains("Use the card above to change which copy starts"))
         );
         // Rendering does not restart the scan for a current answer.
         assert_eq!(readiness(&mut app).duckstation_resolution_generation, 7);
@@ -12505,6 +13307,7 @@ mod ppsspp_profile_resolution {
         ResolutionView {
             mode: EmulatorSelectionMode::Auto,
             selection_note: None,
+            choice_unreadable: false,
             outcome: ResolutionOutcome::NoInstallation {
                 assessments: Vec::new(),
             },
@@ -12613,7 +13416,7 @@ mod ppsspp_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|t| t == "PPSSPP: shared resolver recommendation (preview)")
+                .any(|t| t == "PPSSPP: copies EmuWiz looked at")
         );
         assert!(
             strings
@@ -12624,13 +13427,13 @@ mod ppsspp_profile_resolution {
         assert!(
             strings
                 .iter()
-                .any(|t| t.contains("not connected to it yet"))
+                .any(|t| t.contains("Use the card above to change which copy starts"))
         );
         // The DuckStation card is still present (Launch now consumes its result, so it is no longer labelled a preview).
         assert!(
             strings
                 .iter()
-                .any(|t| t == "DuckStation: shared resolver selection")
+                .any(|t| t == "DuckStation: copies EmuWiz looked at")
         );
         assert!(
             strings
@@ -12662,8 +13465,8 @@ mod ppsspp_profile_resolution {
             .any(|shape| is_visible(&shape.shape, shape.clip_rect, needle))
     }
 
-    const DUCK_TITLE: &str = "DuckStation: shared resolver selection";
-    const PPSSPP_TITLE: &str = "PPSSPP: shared resolver recommendation (preview)";
+    const DUCK_TITLE: &str = "DuckStation: copies EmuWiz looked at";
+    const PPSSPP_TITLE: &str = "PPSSPP: copies EmuWiz looked at";
 
     /// Real frame rendering with real mouse-wheel input: scrolls the actual
     /// Emulators route until `needle` is fully visible inside its clip.
@@ -13259,7 +14062,11 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     let strings = text(&frame(&context, &mut app, SIZE));
     assert!(has(&strings, "Converted Game.iso to RVZ"), "{strings:?}");
     assert!(!has(&strings, "Open Organisation"), "{strings:?}");
-    let strings = text(&click_label(&context, &mut app, SIZE, "Preview undo"));
+    click_label(&context, &mut app, SIZE, "Preview undo");
+    // The safety check runs off the window thread (reviewer C M3).
+    let strings = text(&pump_until(&context, &mut app, SIZE, |app| {
+        app.history_view.previews.contains_key(&id)
+    }));
     assert!(
         has(&strings, "Only then remove the RVZ copy"),
         "{strings:?}"
@@ -13387,6 +14194,104 @@ fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
     }
 }
 
+/// An emulator that isn't installed opens at the card where its program is
+/// chosen, opened, not at a card that only says "Not installed".
+#[test]
+fn set_up_for_a_missing_emulator_opens_where_its_program_is_chosen() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::Missing;
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.environment = Some(super::environment::EnvironmentSnapshot {
+        lifecycle: vec![lifecycle_fixture("Cemu", Missing, 0)],
+        ..Default::default()
+    });
+    app.router.current = Route::Section(Section::Museum);
+    let window = [1280.0, 720.0];
+    frame(&context, &mut app, window);
+    super::setup_target::request(&context, "cemu");
+    app.go(Route::Section(Section::Emulators));
+    let mut output = frame(&context, &mut app, window);
+    for _ in 0..60 {
+        output = frame(&context, &mut app, window);
+    }
+    let seen = |text: &str| {
+        text_bounds(&output, text)
+            .iter()
+            .any(|rect| rect.min.y > 60.0 && rect.max.y < 700.0)
+    };
+    assert!(seen("Cemu"), "its card is not in view");
+    // The system is shown by its written name (the stored id is "WiiU").
+    assert!(
+        seen("Nintendo Wii U"),
+        "the card in view is not the one to set up"
+    );
+    // And what to do next is on the card itself.
+    assert!(seen("Look for it now"), "no way to look for the emulator");
+    assert!(seen("Official page"), "no way to get the emulator");
+}
+
+/// "Set up" on an emulator's tile opens Emulator Setup at that emulator's
+/// card, not at the top of the long page, and later draws leave the page alone.
+#[test]
+fn set_up_on_a_tile_opens_emulator_setup_at_that_emulator() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::MultipleInstallations;
+    for wanted in ["Testemu02", "Testemu09", "Testemu14"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        app.environment = Some(super::environment::EnvironmentSnapshot {
+            lifecycle: (1..=16)
+                .map(|n| lifecycle_fixture(&format!("Testemu{n:02}"), MultipleInstallations, 2))
+                .collect(),
+            ..Default::default()
+        });
+        app.router.current = Route::Section(Section::EmulatorsFamily);
+        let tall = [1280.0, 6000.0];
+        frame(&context, &mut app, tall);
+        let output = frame(&context, &mut app, tall);
+        let name = text_bounds(&output, wanted)[0];
+        let button = text_bounds(&output, "Set up")
+            .into_iter()
+            .filter(|rect| rect.min.y > name.max.y && rect.min.x > name.min.x - 10.0)
+            .min_by(|a, b| {
+                let far = |rect: &egui::Rect| rect.center().distance(name.center());
+                far(a).total_cmp(&far(b))
+            })
+            .expect("the tile's own button")
+            .center();
+        for pressed in [true, false] {
+            frame_with_events(
+                &context,
+                &mut app,
+                tall,
+                vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.router.current, Route::Section(Section::Emulators));
+        let window = [1280.0, 720.0];
+        let mut output = frame(&context, &mut app, window);
+        for _ in 0..60 {
+            output = frame(&context, &mut app, window);
+        }
+        let names = text_bounds(&output, wanted);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 400.0),
+            "{wanted}'s card is not at the top of the view: {names:?}"
+        );
+    }
+}
+
 /// At 1280x720 a Museum title's Details and Play buttons are on screen
 /// without scrolling (CI run 47481600700: "Details" was not drawn at all).
 #[test]
@@ -13436,4 +14341,393 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
             frame(&context, &mut app, size);
         }
     }
+}
+
+/// The Save Centre follows the window's library number: a replacement
+/// (a scan, a rename: the same games) is checked again and its member names
+/// read again; the same load completing its first rows is not, so the save
+/// folders are read once per load (PANTHEON A, 2026-12-23).
+#[test]
+fn the_save_centre_checks_a_new_library_again_but_not_the_completed_first_rows() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.replace_library(Arc::new(Library::default()));
+    let first = app.library_number;
+    app.saves_states.matched_library = Some(first);
+    // First rows completed in place: same number.
+    app.first_rows_completed(Arc::new(Library::default()));
+    assert_eq!(app.library_number, first);
+    assert_eq!(app.saves_states.matched_library, Some(app.library_number));
+    // A partial first page (games still arriving) does not start a check.
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.first_rows_completed(Arc::new(Library {
+        arriving: true,
+        ..Library::default()
+    }));
+    assert!(
+        !app.library_ready_for_saves(),
+        "not before every row is known"
+    );
+    // A rescan or rename brings another library: another number.
+    app.replace_library(Arc::new(Library::default()));
+    assert_ne!(app.saves_states.matched_library, Some(app.library_number));
+}
+
+/// At 1280x720 the readiness choices and Big Picture are two separate
+/// buttons with a real gap between the FRAMES (not just between the texts).
+#[test]
+fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.loaded = true;
+    app.library = Arc::new(Library::new(
+        (1..=10)
+            .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+            .collect(),
+    ));
+    app.indices = (0..app.library.games.len()).collect();
+    app.artwork.index = Some(Arc::new(MediaIndex::default()));
+    app.router.current = Route::BrowsePlay;
+    let size = [1280.0, 720.0];
+    frame(&context, &mut app, size);
+    let output = frame(&context, &mut app, size);
+    // The smallest drawn rectangle around a text: its button frame.
+    let frame_of = |label: &str| {
+        let text = text_bounds(&output, label)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(text.center())
+                        && shape.rect.height() >= 20.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or_else(|| text.expand2(egui::vec2(6.0, 4.0)))
+    };
+    let left = frame_of("Not checked");
+    let right = frame_of("Big Picture");
+    assert!(
+        right.min.x - left.max.x >= 10.0,
+        "Not checked {left:?} is too close to Big Picture {right:?}"
+    );
+    // The search keeps a usable width: its hint is whole.
+    assert!(
+        !text_bounds(&output, "Search games").is_empty(),
+        "the search hint is shown whole"
+    );
+}
+
+/// EmuWiz ended mid-run; at the next start recovery review settled the
+/// journal after History had read it. History must read again once (or its
+/// Undo is refused as "no longer matches" until a second restart), and only
+/// for a settle in EmuWiz's own journal folder.
+#[test]
+fn history_reads_again_once_a_journal_it_holds_was_settled() {
+    let mut seen = (0, 0);
+    assert!(!super::history_reload_due(&mut seen, 0, || unreachable!(
+        "cheap check first"
+    )));
+    assert!(
+        !super::history_reload_due(&mut seen, 1, || 0),
+        "a settle in another folder (a test, another library) is not ours"
+    );
+    assert!(
+        super::history_reload_due(&mut seen, 2, || 1),
+        "ours: read again"
+    );
+    assert!(!super::history_reload_due(&mut seen, 2, || 1), "once");
+    assert!(
+        super::history_reload_due(&mut seen, 3, || 2),
+        "and after the next"
+    );
+}
+
+/// The owner's 1280 px window (2026-12-23 pictures): the small Refresh
+/// button lay on "Emulator Setup", and a past list being checked again
+/// showed two spinner lines saying the same thing.
+#[test]
+fn the_save_centre_button_row_and_check_note_fit_a_1280_window() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.kept_from = Some(0);
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    for size in [[1280.0, 820.0], [1100.0, 820.0], [1920.0, 1080.0]] {
+        saves_frame(&context, &mut app, size);
+        let output = saves_frame(&context, &mut app, size);
+        let strings = text(&output);
+        assert!(
+            !strings
+                .iter()
+                .any(|value| value.contains("Checking save locations in the background")),
+            "a past list being checked again has one note, not two ({size:?})"
+        );
+        assert!(
+            strings
+                .iter()
+                .any(|value| value.contains("checking them again")),
+            "the past list says it is checked again ({size:?})"
+        );
+        let setup = text_bounds(&output, "Emulator Setup")
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("Emulator Setup is drawn at {size:?}"));
+        // Its button frame: the smallest drawn rectangle around its text.
+        let setup_frame = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.rect.contains(setup.center())
+                        && shape.rect.height() >= 30.0
+                        && shape.rect.height() <= 60.0
+                        && shape.rect.width() < 400.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap_or(setup);
+        // The refresh button: the 40 x 40 square, the only one in the row.
+        let squares: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if (shape.rect.width() - 40.0).abs() < 0.5
+                        && (shape.rect.height() - 40.0).abs() < 0.5 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !squares.is_empty(),
+            "the refresh button is drawn at {size:?}"
+        );
+        for square in squares {
+            assert!(
+                !square.intersects(setup_frame.shrink(0.5)),
+                "refresh {square:?} lies on Emulator Setup {setup_frame:?} at {size:?}"
+            );
+            assert!(
+                square.right() <= size[0],
+                "refresh is inside the window at {size:?}"
+            );
+        }
+    }
+}
+
+/// ORACLE 2026-12-23: a library that keeps loading (a drive that hangs)
+/// must not leave "Waiting for your library…" standing for ever. After 15 s
+/// "Look for saves now" lists the saves at once; they are checked again
+/// when the library is there.
+#[test]
+fn the_save_centre_offers_to_look_now_when_the_library_takes_long() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = false;
+    app.router.current = Route::Section(Section::Saves);
+    assert!(!app.library_ready_for_saves());
+    let now = std::time::Instant::now();
+    app.saves_states.library_load_started = Some(now);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Waiting for your library"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "not offered at once"
+    );
+    app.saves_states.library_load_started = now.checked_sub(std::time::Duration::from_secs(20));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Look for saves now")),
+        "offered after 15 s"
+    );
+    // Pressed: a check starts without the library and is marked so.
+    app.look_for_saves_before_library();
+    assert!(app.saves_states.loading);
+    assert!(app.saves_states.before_library);
+    // The library arrives: the list is checked again with it.
+    app.saves_states.loading = false;
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    app.start_saves_inventory();
+    assert!(app.saves_states.loading);
+    assert!(!app.saves_states.before_library);
+}
+
+/// ORACLE 2026-12-24: a save location that did not answer is named and
+/// said to be not checked; the page never says there are no saves.
+#[test]
+fn a_save_location_that_did_not_answer_is_named_never_shown_as_no_saves() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut inventory = saves_inventory(Vec::new());
+    inventory.warnings.push(format!(
+        "RetroArch: /net-share/retroarch/saves {}",
+        super::saves_states::DID_NOT_ANSWER
+    ));
+    app.saves_states.inventory = Some(inventory);
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value
+                .contains("1 save location was not read now: it did not answer in time.")),
+        "the note above the list"
+    );
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains("Some save locations were not checked"))
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("No saves found yet")),
+        "never 'no saves' for a location that was not read"
+    );
+}
+
+/// ORACLE 2026-12-24: when saves from the last check are kept for a
+/// location that did not answer, the note says they stay listed and marked,
+/// never that they are not listed.
+#[test]
+fn a_location_that_did_not_answer_with_kept_saves_says_they_stay_listed() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record
+        .warnings
+        .push(super::saves_states::KEPT_FROM_LAST_CHECK.into());
+    let mut inventory = saves_inventory(vec![record]);
+    inventory.warnings.push(format!(
+        "RetroArch: /net-share/retroarch/saves {}",
+        super::saves_states::DID_NOT_ANSWER
+    ));
+    app.saves_states.inventory = Some(inventory);
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings.iter().any(|value| value.contains(
+            "The 1 save, save state or memory card EmuWiz last found there stays listed, marked"
+        )),
+        "{strings:?}"
+    );
+    assert!(
+        !strings.iter().any(|value| value.contains("not listed")),
+        "never 'not listed' while they are"
+    );
+}
+
+/// ORACLE 2026-12-24: a save kept from the last check because its location
+/// did not answer is shown, but nothing is offered on its old entry.
+#[test]
+fn a_save_not_checked_this_time_offers_no_restore_or_change() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record
+        .warnings
+        .push(super::saves_states::KEPT_FROM_LAST_CHECK.into());
+    app.saves_states.inventory = Some(saves_inventory(vec![record]));
+    app.router.current = Route::Section(Section::Saves);
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS)),
+        "says why nothing is offered"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::RESTORE_FROM_GAME)),
+        "no restore route from the old entry"
+    );
+    // The same save checked now gets its usual row.
+    let checked = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    app.saves_states.inventory = Some(saves_inventory(vec![checked]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::NOT_CHECKED_NO_ACTIONS))
+    );
+}
+
+/// ORACLE 2026-12-24: a save check that runs long says so in plain words,
+/// from the window's clock only; a short one does not.
+#[test]
+fn a_save_check_that_runs_long_says_a_drive_may_not_be_answering() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.saves_states.inventory = Some(saves_inventory(vec![state_record(
+        PersistentStateType::NativeSave,
+        StateEmulator::RetroArch,
+    )]));
+    app.saves_states.loading = true;
+    app.router.current = Route::Section(Section::Saves);
+    app.saves_states.check_started = Some(std::time::Instant::now());
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK))
+    );
+    app.saves_states.check_started = std::time::Instant::now()
+        .checked_sub(super::saves_states::LONG_CHECK_AFTER + std::time::Duration::from_secs(1));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.contains(super::saves_states::LONG_CHECK)),
+        "after the time, the page says why it may take long"
+    );
+}
+
+#[test]
+fn gui_v2_catalogue_for_a_system_opens_that_system_with_the_way_back() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.open_catalogue_for_system("Game Boy", (Route::RenameGames, "Back to Rename Games"));
+    assert_eq!(app.router.current, Route::Section(Section::Dat));
+    assert_eq!(app.review.dat_context, Some((0, "Game Boy".to_string())));
+    assert_eq!(
+        app.review.dat_back.as_ref().map(|back| back.1),
+        Some("Back to Rename Games")
+    );
+    // From one game, the old way back stays: no stale rename route.
+    app.open_identification_data(7, "NES");
+    assert_eq!(app.review.dat_context, Some((7, "NES".to_string())));
+    assert!(app.review.dat_back.is_none());
 }

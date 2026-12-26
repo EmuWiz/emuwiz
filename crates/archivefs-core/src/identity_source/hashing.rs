@@ -261,16 +261,67 @@ pub fn is_remote(path: &Path) -> bool {
     std::fs::metadata(path).is_ok() && (storage_is_weak(path) || on_network_filesystem(path))
 }
 
+/// Whether any change to the file at `path` has to show in its times, so that
+/// an unchanged change time (with size and modified time) proves unchanged
+/// content. Only for filesystems known to keep a real change time. FAT and
+/// exFAT (USB sticks, SD cards) store none, NTFS depends on the driver, and
+/// FUSE and network storage show what they like: there, and on anything
+/// unknown, the answer is no.
+pub(crate) fn storage_shows_every_change(path: &Path) -> bool {
+    !storage_is_weak(path) && filesystem_type(path).is_some_and(keeps_change_times)
+}
+
+/// Whether a filesystem type `statfs` reports keeps a change time that no
+/// program can set back.
+fn keeps_change_times(kind: u32) -> bool {
+    // ext2/3/4, Btrfs, XFS, F2FS, ZFS, bcachefs, tmpfs, overlay.
+    const KEEP: &[u32] = &[
+        0xef53,
+        0x9123_683e,
+        0x5846_5342,
+        0xf2f5_2010,
+        0x2fc1_2fc1,
+        0xca45_1a4e,
+        0x0102_1994,
+        0x794c_7630,
+    ];
+    KEEP.contains(&kind)
+}
+
 fn on_network_filesystem(path: &Path) -> bool {
+    filesystem_type(path).is_some_and(is_network_type)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the filesystem type every path is on (no test can plug in a
+    /// USB stick).
+    pub(crate) static FILESYSTEM_TYPE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The types `statfs` reports for storage without a trustworthy change time:
+/// FAT (msdos and vfat), exFAT, the kernel's NTFS driver, and one unknown.
+#[cfg(test)]
+pub(crate) const WITHOUT_CHANGE_TIMES: [(&str, u32); 4] = [
+    ("vfat/msdos", 0x4d44),
+    ("exfat", 0x2011_bab0),
+    ("ntfs3", 0x7366_746e),
+    ("unknown", 0x1234_5678),
+];
+
+fn filesystem_type(path: &Path) -> Option<u32> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    #[cfg(test)]
+    if let Some(pretended) = FILESYSTEM_TYPE.with(std::cell::Cell::get) {
+        return Some(pretended);
+    }
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: zeroed is a valid initial value for this plain C struct.
     let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `name` is NUL-terminated and `stats` is writable and sized.
     let read = unsafe { libc::statfs(name.as_ptr(), &mut stats) };
-    read == 0 && is_network_type(stats.f_type as u32)
+    (read == 0).then_some(stats.f_type as u32)
 }
 
 /// Whether a filesystem type `statfs` reports is a network one.

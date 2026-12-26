@@ -297,7 +297,10 @@ fn a_blue_request_runs_reports_exit_relaunches_and_never_writes_the_game() {
             assert_eq!(exit_failure(&launched).is_some(), code != 0);
             if code != 0 {
                 let detail = exit_failure(&launched).unwrap();
-                assert!(detail.contains("Atari800 failed"), "{detail}");
+                assert!(
+                    detail.contains("Atari800 started, then stopped with an error"),
+                    "{detail}"
+                );
             }
         }
         assert_eq!(std::fs::read(&fixture.game).unwrap(), before);
@@ -746,4 +749,52 @@ fn a_program_used_anyway_says_why_its_version_was_not_confirmed() {
     assert!(note.contains("Used anyway, as you chose"), "{note}");
     assert!(!note.contains("without a version check"), "{note}");
     assert!(!note.contains(".)"), "{note}");
+}
+
+/// Play waits while a Reset, a disk brought back or a removal is carried
+/// out, on this page and from every other page's button.
+#[test]
+fn play_waits_while_the_saved_disk_is_being_moved() {
+    let fixture = Fixture::new(0);
+    let request = StandaloneLaunchRequest::Atari800(blue_request(&fixture.plan));
+    let ctx = eframe::egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    state.kept_disk.begin(
+        &ctx,
+        fixture.game.with_file_name("Another game.atr"),
+        "Moving the saved disk aside…",
+        move || {
+            let _ = wait.recv();
+            (None, super::super::kept_disk::Shown::unavailable("made up"))
+        },
+    );
+    let button = |state: &mut StandaloneLaunchState| {
+        let output = ctx.run(Default::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                super::super::show_standalone_launch_action(ui, state, request.clone());
+            });
+        });
+        format!("{:?}", output.shapes)
+    };
+    let shown = button(&mut state);
+    assert!(shown.contains("Play is offered again when"), "{shown}");
+    assert!(!shown.contains("Launch atari800"), "{shown}");
+
+    state.start(request.clone());
+    assert!(!state.is_active());
+    assert_eq!(
+        state.failure_detail().as_deref(),
+        Some(super::super::kept_disk::PLAY_REFUSED)
+    );
+
+    release.send(()).unwrap();
+    for _ in 0..2000 {
+        if !state.kept_disk.is_acting() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!state.kept_disk.is_acting(), "the work did not end");
+    assert!(!button(&mut state).contains("Play is offered again when"));
 }

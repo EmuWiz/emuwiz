@@ -364,6 +364,13 @@ fn firmware_condition(
                 "required firmware is present but its contents were not verified",
             )),
         ),
+        FirmwareReadiness::EmulatorChooses => (
+            None,
+            Some(LaunchWarning::new(
+                LaunchWarningKind::Pcsx2ChoosesBios,
+                crate::patch_manager::PCSX2_CHOOSES_WORDS,
+            )),
+        ),
         FirmwareReadiness::Missing => (
             Some(LaunchBlocker::new(
                 LaunchBlockerKind::RequiredFirmwareMissing,
@@ -444,12 +451,15 @@ fn build_standalone_candidates(
     content: &LaunchContentRef,
     profiles: &[StandaloneProfileInput],
 ) -> Vec<LaunchCandidate> {
-    let Some(compat) = launch_compatibility_for_platform(platform_id) else {
-        return Vec::new();
-    };
+    let compat = launch_compatibility_for_platform(platform_id);
     profiles
         .iter()
-        .filter(|profile| compat.standalone_adapters.contains(&profile.adapter_id))
+        // A registered emulator names its own systems; every other adapter
+        // must be in the platform's row.
+        .filter(|profile| {
+            profile.adapter_id == CUSTOM_STANDALONE_ADAPTER
+                || compat.is_some_and(|row| row.standalone_adapters.contains(&profile.adapter_id))
+        })
         // Native Atari800 is given `.atr` disks only; for any other Atari
         // 8-bit format it is not a route at all, ready or blocked.
         .filter(|profile| {
@@ -933,7 +943,15 @@ fn build_retroarch_candidates(
 /// Native Mesen 2 and Caprice32 join Atari800 here: a game RetroArch already
 /// plays keeps that route, and the native emulator is used only when chosen
 /// or the sole route.
-const OPT_IN_STANDALONE_ADAPTERS: &[&str] = &["atari800", "mesen", "caprice32"];
+const OPT_IN_STANDALONE_ADAPTERS: &[&str] =
+    &["atari800", "mesen", "caprice32", CUSTOM_STANDALONE_ADAPTER];
+
+/// The adapter id of every emulator the player registered themselves
+/// ([`crate::custom_emulator`]): the profile id says which one
+/// (`custom:<id>`). It is a candidate like any other, but never the
+/// automatic route, not even the only one: it starts when the player chose
+/// it.
+pub const CUSTOM_STANDALONE_ADAPTER: &str = "custom";
 
 /// The reverse case: standalone adapters that were already the only Play
 /// route for their games before a catalogue identity let RetroArch cores
@@ -1014,6 +1032,22 @@ fn apply_preference(candidates: &mut [LaunchCandidate], remembered: &[Remembered
         candidates[index].preference = CandidatePreference::Remembered;
         return;
     }
+
+    // A registered emulator is never picked by itself, not even when it is the
+    // only route: it is there to be chosen.
+    let eligible_indices: Vec<usize> = eligible_indices
+        .into_iter()
+        .filter(|&index| {
+            let custom = matches!(
+                &candidates[index].target,
+                LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == CUSTOM_STANDALONE_ADAPTER
+            );
+            if custom {
+                candidates[index].preference = CandidatePreference::Undetermined;
+            }
+            !custom
+        })
+        .collect();
 
     // Opt-in native routes never compete for the automatic choice. A game
     // that already has another ready route keeps it for Play; the native
@@ -1400,6 +1434,22 @@ mod identity_unverified_eligibility_tests {
 
     fn warn(kind: LaunchWarningKind) -> LaunchWarning {
         LaunchWarning::new(kind, "fixture")
+    }
+
+    #[test]
+    fn pcsx2_choosing_a_bios_is_a_note_never_a_blocker_or_a_verified_state() {
+        let (blocker, warning) = firmware_condition(FirmwareReadiness::EmulatorChooses);
+        assert!(blocker.is_none());
+        let warning = warning.expect("a visible note");
+        assert_eq!(warning.kind, LaunchWarningKind::Pcsx2ChoosesBios);
+        assert!(warning.detail.contains("PCSX2 will choose a BIOS itself"));
+        // It never makes RetroArch Play available.
+        let c = candidate(
+            FirmwareReadiness::EmulatorChooses,
+            LaunchReadiness::ReadyWithWarnings,
+            vec![warn(LaunchWarningKind::Pcsx2ChoosesBios)],
+        );
+        assert!(!c.retroarch_play_eligible());
     }
 
     #[test]

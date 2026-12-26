@@ -236,6 +236,8 @@ pub struct ProcessObserver {
     proc_root: PathBuf,
     /// Tests only: also answer for emulators in [`SAFE_POINT_NOT_VERIFIED`].
     include_not_verified: bool,
+    /// One observer serves one command, which may ask about many saves.
+    patience: crate::memory_card_inventory::restore_guard::LeasePatience,
 }
 
 impl ProcessObserver {
@@ -243,6 +245,7 @@ impl ProcessObserver {
         Self {
             proc_root: PathBuf::from("/proc"),
             include_not_verified: false,
+            patience: crate::memory_card_inventory::restore_guard::LeasePatience::whole_job(),
         }
     }
 
@@ -251,6 +254,7 @@ impl ProcessObserver {
         Self {
             proc_root,
             include_not_verified: false,
+            patience: crate::memory_card_inventory::restore_guard::LeasePatience::whole_job(),
         }
     }
 
@@ -260,6 +264,7 @@ impl ProcessObserver {
         Self {
             proc_root,
             include_not_verified: true,
+            patience: crate::memory_card_inventory::restore_guard::LeasePatience::whole_job(),
         }
     }
 
@@ -315,14 +320,15 @@ fn from_quiescence(
 
 impl InUseObserver for ProcessObserver {
     fn observe(&self, emulator: &str, path: &Path) -> InUse {
-        use crate::memory_card_inventory::restore_guard::observe_card_now;
+        use crate::memory_card_inventory::restore_guard::observe_card_now_within;
         if !self.answers_for(emulator) {
             return InUse::Unknown;
         }
-        from_quiescence(observe_card_now(
+        from_quiescence(observe_card_now_within(
             &self.scan(),
             &binding_for(emulator, path),
             path,
+            &self.patience,
         ))
     }
 
@@ -333,7 +339,7 @@ impl InUseObserver for ProcessObserver {
     ) -> Box<dyn super::store::CopyGuard + 'a> {
         use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
         let (lease, writers) = if self.answers_for(emulator) {
-            match CardWriteLease::acquire(path, None) {
+            match CardWriteLease::acquire_within(path, None, &self.patience) {
                 CardLeaseAttempt::Held(lease) => (Some(lease), false),
                 CardLeaseAttempt::Writers => (None, true),
                 CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => (None, false),

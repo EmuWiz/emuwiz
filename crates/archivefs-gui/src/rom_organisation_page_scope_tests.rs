@@ -503,8 +503,15 @@ fn the_scope_banner_names_the_platform_folder_or_games() {
     };
     assert_eq!(
         OrganisationScope::banner(Some(&platforms)),
-        "Renaming platform Game Boy Color (2 games). Files stay in their folders; only their names change."
+        "Renaming platform Nintendo Game Boy Color (2 games). Files stay in their folders; only their names change."
     );
+    let by_id = OrganisationScope::Platforms {
+        names: BTreeSet::from(["AmstradGX4000".to_string()]),
+        games: vec![game(1)],
+    };
+    assert_eq!(by_id.label(), "Amstrad GX4000 (1 game)");
+    let banner = OrganisationScope::banner(Some(&by_id));
+    assert!(banner.starts_with("Renaming platform Amstrad GX4000 (1 game)."));
     let folder = OrganisationScope::Folders(vec![PathBuf::from("/roms/gbc")]);
     assert!(OrganisationScope::banner(Some(&folder)).starts_with("Renaming the folder /roms/gbc."));
     let folders =
@@ -561,4 +568,120 @@ fn a_romm_hint_does_not_change_a_rows_group() {
         rename_group(&hinted, None, SavedCheck::Other),
         RenameGroup::NoCatalogueMatch
     );
+}
+
+/// A gate on which `mounted` has stopped answering (one look left hanging).
+fn gate_with_silent(
+    mounted: &str,
+) -> (
+    std::sync::Arc<archivefs_core::bounded_paths::PathGate>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use archivefs_core::bounded_paths::PathGate;
+    use archivefs_core::repair::duplicate_storage::StorageMap;
+    let gate = std::sync::Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(&format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+        )),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(5),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let probe = PathBuf::from(format!("{mounted}/probe"));
+    assert_eq!(gate.ask(&probe, move || held.recv().is_ok()), None);
+    (gate, release)
+}
+
+#[test]
+fn a_platform_preview_with_a_silent_source_names_it_and_reads_the_others() {
+    // Bulk Rename's whole-platform preview: a game on a drive that does not
+    // answer is named, never waited on; the working drive's games are read.
+    let mounted = "/scoped-preview-silent-drive-test";
+    let (gate, release) = gate_with_silent(mounted);
+    let here = tempfile::tempdir().unwrap();
+    let working = write(&here.path().join("gbc/game.gbc"));
+    let silent_source = PathBuf::from(format!("{mounted}/snes"));
+    let silent_game = silent_source.join("game.sfc");
+    let scope = OrganisationScope::Platforms {
+        names: BTreeSet::from(["Game Boy Color".to_string()]),
+        games: vec![game(1, &silent_game), game(2, &working)],
+    };
+    let sources = vec![silent_source, here.path().join("gbc")];
+    let started = std::time::Instant::now();
+    let found = archivefs_core::bounded_paths::with_gate(&gate, || enumerate(&scope, &sources))
+        .expect("not cancelled");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(
+        found
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>(),
+        vec![working.canonicalize().unwrap()]
+    );
+    assert!(
+        found
+            .incomplete
+            .iter()
+            .any(|reason| reason.contains("did not answer")),
+        "{:?}",
+        found.incomplete
+    );
+    release.send(()).unwrap();
+}
+
+#[test]
+fn a_failed_device_look_is_incomplete_never_another_filesystem() {
+    // The entries answered, then a separate look at a device failed: that
+    // must block Apply (incomplete) or use what is in hand, never be filed
+    // as "another filesystem" (which does not block Apply).
+    let here = tempfile::tempdir().unwrap();
+    let source = here.path().join("snes");
+    let listed = write(&source.join("game.sfc"));
+    let nested = write(&source.join("more/inner.sfc"));
+    let fail_under =
+        |path: Option<PathBuf>| DEVICE_LOOK_FAILS.with(|fails| *fails.borrow_mut() = path);
+
+    // Chosen games: the source folder's device look fails.
+    fail_under(Some(source.clone()));
+    let games = OrganisationScope::Games {
+        games: vec![game(1, &listed)],
+        hidden_by_filter: 0,
+    };
+    let by_game = enumerate(&games, std::slice::from_ref(&source)).expect("not cancelled");
+    // A folder walk: only the subfolder's device look fails.
+    fail_under(Some(source.join("more")));
+    let by_folder = enumerate(
+        &OrganisationScope::Folders(vec![source.clone()]),
+        std::slice::from_ref(&source),
+    )
+    .expect("not cancelled");
+    fail_under(None);
+
+    assert!(
+        by_game.other_filesystems.is_empty(),
+        "{:?}",
+        by_game.other_filesystems
+    );
+    assert!(by_game.files.is_empty());
+    assert!(
+        by_game
+            .incomplete
+            .iter()
+            .any(|reason| reason.contains("source folder")),
+        "{:?}",
+        by_game.incomplete
+    );
+    // The subfolder's device comes from the metadata in hand: walked.
+    assert!(
+        by_folder.other_filesystems.is_empty(),
+        "{:?}",
+        by_folder.other_filesystems
+    );
+    let walked: Vec<_> = by_folder
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    assert!(walked.contains(&nested), "{walked:?}");
 }

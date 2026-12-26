@@ -883,15 +883,29 @@ pub(crate) fn workflow_header(ui: &mut egui::Ui, title: &str, purpose: &str) {
 }
 
 /// Picking changes only the draft text. Inspection, persistence and apply
-/// remain separate, explicit actions in the caller.
-pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) {
+/// remain separate, explicit actions in the caller. Returns whether a folder
+/// was chosen with the button just now; typing is not a choice.
+pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
+    let mut picked = false;
     ui.push_id(label, |ui| {
         ui.label(label);
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 96.0 - ui.spacing().item_spacing.x).max(1.0);
+            // The button takes what its words need (more with a larger font), so
+            // it is measured, not guessed, and never runs off the page.
+            let words = egui::WidgetText::from("Browse…").into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            let button = (words.size().x + 2.0 * ui.spacing().button_padding.x).max(96.0);
+            // A field draws its margin around the width it is given.
+            let margin = 8.0;
+            let width =
+                (ui.available_width() - button - margin - ui.spacing().item_spacing.x).max(1.0);
             ui.add_sized(egui::vec2(width, 30.0), egui::TextEdit::singleline(value));
             let pick_clicked = ui
-                .add_sized(egui::vec2(96.0, 30.0), egui::Button::new("Browse…"))
+                .add_sized(egui::vec2(button, 30.0), egui::Button::new("Browse…"))
                 .clicked();
             if let Some(path) = crate::ui::picker::Dialog::new()
                 .of((ui.id(), label))
@@ -899,9 +913,11 @@ pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) 
                 .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 *value = path.display().to_string();
+                picked = true;
             }
         });
     });
+    picked
 }
 
 /// The selected-content surface used by Gamer View. It provides elevation and
@@ -1275,13 +1291,16 @@ pub(crate) fn copyable_value(ui: &mut egui::Ui, label: &str, full: &str) -> bool
     let mut copy = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(label).strong());
-        let available = (ui.available_width() - 54.0).max(120.0);
-        ui.add_sized(
-            [available, ui.spacing().interact_size.y],
-            egui::Label::new(egui::RichText::new(full).monospace()).truncate(),
-        )
-        .on_hover_text(full);
-        copy = action_button(ui, "Copy", ActionStyle::Quiet, true).clicked();
+        // The button first, from the right: the value gets exactly what is
+        // left. A guessed button width made the line a little wider than its
+        // window, and a resizable window then grew with every frame.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            copy = action_button(ui, "Copy", ActionStyle::Quiet, true).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(full).monospace()).truncate())
+                    .on_hover_text(full);
+            });
+        });
     });
     copy
 }
@@ -1424,6 +1443,60 @@ pub(crate) fn summary_value(ui: &mut egui::Ui, label: &str, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the size of text and the padding EmuWiz uses, the button was wider
+    /// than the room kept for it and ran off the page.
+    #[test]
+    fn the_folder_pickers_button_stays_on_the_page() {
+        let context = egui::Context::default();
+        context.style_mut(|style| {
+            style.spacing.button_padding = egui::vec2(16.0, 10.0);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(20.0));
+        });
+        let mut ends = (0.0, f32::MAX);
+        for _ in 0..3 {
+            let _ = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    ui.set_max_width(600.0);
+                    let page = ui.max_rect().right();
+                    let mut folder = String::new();
+                    let shown = ui.scope(|ui| folder_picker(ui, "Folder", &mut folder));
+                    ends = (page, shown.response.rect.right());
+                });
+            });
+        }
+        assert!(ends.1 <= ends.0 + 0.5, "{ends:?}");
+    }
+
+    /// The path line asked for a few points more than its window had, so a
+    /// resizable window grew with every frame until it left the screen.
+    #[test]
+    fn a_window_with_a_path_line_keeps_its_width() {
+        let context = egui::Context::default();
+        let path = Path::new("/mnt/drive/a/rather/long/path/to/a/folder/that/holds/many/games");
+        let mut widths = Vec::new();
+        for _ in 0..60 {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |context| {
+                    let window = egui::Window::new("Path")
+                        .resizable(true)
+                        .default_width(520.0)
+                        .show(context, |ui| path_value(ui, "Path", path));
+                    widths.push(window.unwrap().response.rect.width());
+                },
+            );
+        }
+        assert_eq!(widths[5], widths[59], "{widths:?}");
+    }
 
     fn rendered_text_contains(output: &egui::FullOutput, needle: &str) -> bool {
         fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
@@ -1949,4 +2022,82 @@ mod tests {
 pub(crate) enum ArrowDirection {
     Up,
     Down,
+}
+
+#[cfg(test)]
+mod modal_position_tests {
+    /// Every question ("...?") or "Confirm ..." window with a fixed title
+    /// opens in the middle of the window, through `centered_window` or an
+    /// explicit anchor. An unanchored one opens in the top left corner.
+    #[test]
+    fn question_windows_are_never_left_at_the_default_position() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("source folder").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let mut loose = Vec::new();
+        for file in files {
+            let name = file.to_string_lossy().to_string();
+            if name.contains("tests") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("source file");
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let Some(rest) = line.trim().strip_prefix("egui::Window::new(\"") else {
+                    continue;
+                };
+                let title = rest.split('"').next().unwrap_or_default();
+                if !(title.ends_with('?') || title.starts_with("Confirm")) {
+                    continue;
+                }
+                let chunk: String = lines[i..(i + 12).min(lines.len())].join("\n");
+                let before_show = chunk.split(".show(").next().unwrap_or_default();
+                if !before_show.contains("anchor(") {
+                    loose.push(format!("{name}:{} {title}", i + 1));
+                }
+            }
+        }
+        assert!(
+            loose.is_empty(),
+            "use ui::components::centered_window for: {loose:?}"
+        );
+    }
+
+    /// The question asked when the window is closed during an Undo, a move or
+    /// a package change is centred like the other questions (it once opened
+    /// in the top left corner).
+    #[test]
+    fn the_close_question_while_work_runs_is_centred() {
+        let source = include_str!("../gui_v2/mod.rs");
+        for title in [
+            "EmuWiz is changing your library",
+            "EmuWiz is finishing a package change",
+        ] {
+            let at = source
+                .find(&format!("\"{title}\""))
+                .unwrap_or_else(|| panic!("no window titled {title}"));
+            let before = &source[..at];
+            let call = before.rsplit("::").next().unwrap_or("");
+            assert!(
+                call.trim_end().ends_with("centered_window("),
+                "{title} is not built with centered_window: {call:?}"
+            );
+            assert!(
+                !before.trim_end().ends_with("egui::Window::new("),
+                "{title} is a plain egui window"
+            );
+        }
+    }
 }

@@ -569,7 +569,24 @@ fn the_artwork_picker_is_labelled_for_artwork_and_says_it_is_separate() {
     use crate::gui_v2::browse_play::SELECT_FOR_ARTWORK;
     let context = egui::Context::default();
     let mut app = games_page(&context);
-    let text = crate::gui_v2::tests::text(&page_idle(&context, &mut app));
+    // At 1280 wide the search keeps its width and the toggle says "Artwork".
+    let narrow = crate::gui_v2::tests::text(&page_idle(&context, &mut app));
+    assert!(
+        narrow
+            .iter()
+            .any(|s| s == crate::gui_v2::browse_play::SELECT_FOR_ARTWORK_SHORT),
+        "{narrow:?}"
+    );
+    // Where there is room the full name is shown.
+    let wide = [1920.0, 1080.0];
+    page_frame_at(&context, &mut app, wide, Vec::new(), egui::Modifiers::NONE);
+    let text = crate::gui_v2::tests::text(&page_frame_at(
+        &context,
+        &mut app,
+        wide,
+        Vec::new(),
+        egui::Modifiers::NONE,
+    ));
     assert!(text.iter().any(|s| s == SELECT_FOR_ARTWORK), "{text:?}");
     assert!(
         !text.iter().any(|s| s == "Select games"),

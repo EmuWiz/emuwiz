@@ -100,7 +100,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                     if projection.readiness == AlternativeLaunchReadiness::Ready {
                         ui.label("Supplied fields agree (unverified)");
                     } else {
-                        ui.label(format!("Reported assessment: {:?}", projection.readiness));
+                        ui.label(format!(
+                            "Reported assessment: {}",
+                            super::plain_words::provider_readiness(projection.readiness)
+                        ));
                         ui.label(&projection.reason);
                     }
                     ui.label("This assessment describes supplied claims only; it does not establish actual compatibility or permission to use assets.");

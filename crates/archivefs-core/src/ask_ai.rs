@@ -440,14 +440,21 @@ mod tests {
 
     #[test]
     fn the_quiet_look_follows_the_ai_off_and_back_on() {
+        // A real listener answers "up". "Off" and "back on" are the same
+        // address refusing and then accepting, answered by the connect step
+        // itself: closing a real port and expecting silence is not safe, since
+        // a test running alongside can take that port in between.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let url = format!("http://127.0.0.1:{port}/v1");
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}/v1", address.port());
         assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Up);
-        drop(listener);
-        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Off);
-        let _back = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Up);
+        let wait = Duration::from_secs(1);
+        let refused = |_: &std::net::SocketAddr, _: Duration| -> std::io::Result<()> {
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        };
+        assert_eq!(probe_with(&[address], wait, refused), Reach::Off);
+        let accepted = |_: &std::net::SocketAddr, _: Duration| -> std::io::Result<()> { Ok(()) };
+        assert_eq!(probe_with(&[address], wait, accepted), Reach::Up);
     }
 
     #[test]

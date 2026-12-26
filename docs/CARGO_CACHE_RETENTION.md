@@ -477,7 +477,7 @@ only drives the advisory admission note and must exceed the soft one:
 
 ```
 EMUWIZ_MAINTENANCE_INSTANCE=nvme2 EMUWIZ_TARGET_ROOT=/mnt/nvme2/emuwiz-cargo-targets \
-  emuwiz-cargo-maintain policy approve --owners davedap --soft-gb 193.274 --hard-gb 214.748 \
+  emuwiz-cargo-maintain policy approve --owners user --soft-gb 193.274 --hard-gb 214.748 \
   --reserve-free-gib 260 --reserve-trigger-free-gib 240 --max-targets 3 --max-gb 20
 ```
 

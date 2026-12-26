@@ -107,10 +107,13 @@ pub enum CandidateSource {
 /// have changed or gone never does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateName {
-    /// The catalogue entry's own game name.
+    /// The new name without its extension, as
+    /// [`crate::database::DatName::stem`].
     pub name: String,
     /// The catalogue that said so, as the person knows it.
     pub source_label: String,
+    /// Who publishes that catalogue, when known (No-Intro, TOSEC, ...).
+    pub provider: Option<super::model::DatEcosystem>,
     pub status: CandidateNameStatus,
     pub source: CandidateSource,
     /// The hashes the audit compared: what a recheck must find again.
@@ -136,6 +139,7 @@ impl CandidateName {
         Self {
             name: name.into(),
             source_label: "Hasheous".to_string(),
+            provider: None,
             status: CandidateNameStatus::SuggestionOnly,
             source: CandidateSource::Hasheous,
             audited: LibraryItemHashes {
@@ -170,6 +174,11 @@ pub fn current_dat_names_for_items(
             if !identity.source_configured || !summary.is_verified() {
                 continue;
             }
+            // A MAME software list verifies the file, but its entries are
+            // short codes, not file names: it offers no name to rename to.
+            if crate::database::names_games_by_short_code(summary.source.ecosystem) {
+                continue;
+            }
             let freshness = match (&identity.file_state, summary.provenance_freshness) {
                 (DiscFileState::Unchanged, DatProvenanceFreshness::Current) => {
                     CandidateNameStatus::Applicable
@@ -188,6 +197,9 @@ pub fn current_dat_names_for_items(
             // must read each of them, so a disc saved without per-file
             // hashes cannot be rechecked and is withheld on weak storage.
             let persisted = &identity.persisted;
+            let whole = persisted.archive_member.is_some() || !persisted.disc_members.is_empty();
+            let rom = persisted.canonical.canonical_rom_name.as_deref();
+            let name = super::release_names::file_stem_for(name.trim(), rom.filter(|_| !whole));
             let disc_tracks: Vec<DiscTrack> = persisted
                 .disc_members
                 .iter()
@@ -205,6 +217,7 @@ pub fn current_dat_names_for_items(
             let candidate = CandidateName {
                 name,
                 source_label: summary.source.source_name.clone(),
+                provider: summary.source.ecosystem,
                 status: freshness,
                 source: CandidateSource::Catalogue,
                 audited: persisted.audited_hashes.clone(),
@@ -399,6 +412,15 @@ mod candidate_name_tests {
     /// `loose_disc`: the saved row also records the disc's track files (a
     /// loose CUE/GDI), as the audit of such a disc does.
     fn verified_item_with(source_name: &str, weak_storage: bool, loose_disc: Disc) -> Fixture {
+        verified_item_of_kind(source_name, weak_storage, loose_disc, DatEcosystem::NoIntro)
+    }
+
+    fn verified_item_of_kind(
+        source_name: &str,
+        weak_storage: bool,
+        loose_disc: Disc,
+        ecosystem: DatEcosystem,
+    ) -> Fixture {
         let disk = OrdinaryDisk::pretend(weak_storage);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -424,7 +446,7 @@ mod candidate_name_tests {
             source: DatSourceProvenance {
                 source_id: "src".into(),
                 source_name: source_name.into(),
-                ecosystem: Some(DatEcosystem::NoIntro),
+                ecosystem: Some(ecosystem),
                 variant: None,
                 source_revision: Some("v1".into()),
                 catalogue_sha256: Some("aa11".into()),
@@ -486,6 +508,8 @@ mod candidate_name_tests {
                 Vec::new()
             },
             audit_file: Some(FileFingerprint::observe(&path).expect("fingerprint")),
+            raw_disks_as_dim: false,
+            person_choice: None,
         };
         database
             .persist_library_dat_identity(archive_id, &persisted)
@@ -514,6 +538,7 @@ mod candidate_name_tests {
                 kind: DatSourceKind::File,
                 sha256: Some(sha256.into()),
                 revision: Some(revision.into()),
+                needs_system: false,
             },
         )])
     }
@@ -523,6 +548,23 @@ mod candidate_name_tests {
             .unwrap()
             .remove(&fx.archive_id)
             .unwrap_or_default()
+    }
+
+    /// A MAME software list verifies the game but offers no name to rename
+    /// to (Rename by rule and Bulk Rename read these candidates); an arcade
+    /// catalogue still does, and the saved match's title is not a short code.
+    #[test]
+    fn a_software_list_match_offers_no_candidate_name_and_an_arcade_one_does() {
+        let list = verified_item_of_kind(
+            "MAME gx4000",
+            false,
+            Disc::None,
+            DatEcosystem::MAMESoftwareList,
+        );
+        assert!(names(&list, &configured("v1")).is_empty());
+        let arcade =
+            verified_item_of_kind("MAME arcade", false, Disc::None, DatEcosystem::MAMEArcade);
+        assert_eq!(names(&arcade, &configured("v1")).len(), 1);
     }
 
     #[test]
@@ -563,6 +605,7 @@ mod candidate_name_tests {
             vec![CandidateName {
                 name: "Super Game (USA)".into(),
                 source_label: "Sony - PlayStation".into(),
+                provider: names(&fx, &configured("v1"))[0].provider,
                 status: CandidateNameStatus::Applicable,
                 source: CandidateSource::Catalogue,
                 audited: names(&fx, &configured("v1"))

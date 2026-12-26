@@ -461,7 +461,7 @@ impl PlatformRefusal {
     pub fn reason(self) -> &'static str {
         match self {
             Self::NoSystem => {
-                "the game has no system and this result did not give it one (that needs a single exact SHA-256 or SHA-1 match from a complete check with no conflicting evidence, saved from DAT Management)"
+                "the game has no system and this result did not give it one (that needs a single exact SHA-256 or SHA-1 match from a complete check with no conflicting evidence, saved from DAT Catalogues)"
             }
             Self::NoSystemSeveralSystems => {
                 "the game has no system and the catalogue names several, so it cannot say which"
@@ -492,6 +492,33 @@ pub const ARCADE_MACHINE_SYSTEMS: &[&str] = &["Arcade", "NeoGeo", "NeoGeo64"];
 pub fn identifies_system(
     persisted: &super::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> bool {
+    one_game_matched_by(persisted, identifies_by_strong_hash)
+}
+
+/// Whether a saved result confirms that a game filed under Sharp X68000 is
+/// one: a raw disk whose contents are exactly those of the DIM image a Sharp
+/// X68000 catalogue lists ([`super::dim_contents`]). It confirms the recorded
+/// system and never gives a game another one, so it is no part of
+/// [`identifies_system`]; the other conditions are the same.
+pub fn confirms_x68000_by_dim_contents(
+    persisted: &super::library_identity_summary::PersistedLibraryDatIdentity,
+    recorded: Option<&str>,
+) -> bool {
+    use super::dim_contents::{ALGORITHM, PLATFORM, is_x68000};
+    is_x68000(recorded)
+        && matches!(
+            catalogue_systems(&persisted.source),
+            CatalogueSystems::One(system) if system == PLATFORM
+        )
+        && one_game_matched_by(persisted, |algorithm| algorithm == ALGORITHM)
+}
+
+/// One verified catalogue game, matched in a way `strong_enough` accepts,
+/// with no other candidate, from a complete run.
+fn one_game_matched_by(
+    persisted: &super::library_identity_summary::PersistedLibraryDatIdentity,
+    strong_enough: impl Fn(&str) -> bool,
+) -> bool {
     use super::library_identity_summary::{DatAuditCompleteness, DatVerificationState as State};
     let State::VerifiedSingleMatch { algorithm } = &persisted.verification_state else {
         return false;
@@ -503,7 +530,7 @@ pub fn identifies_system(
     let one_game = games
         .next()
         .is_some_and(|first| games.all(|other| other == first));
-    identifies_by_strong_hash(algorithm)
+    strong_enough(algorithm)
         && one_game
         && persisted.ambiguous_candidates.is_empty()
         && persisted.completeness == DatAuditCompleteness::Exhaustive
@@ -656,7 +683,12 @@ fn evidence_from_text(
 ) -> Vec<DatPlatformEvidence> {
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
     let mut evidence = Vec::new();
-    for segment in header_segments(text) {
+    // A reviewed TOSEC system may hold a separator itself ("Nintendo Super
+    // Famicom & Super Entertainment System"), so it is also tried unsplit.
+    let system = text.split(" - ").next().unwrap_or(text).trim();
+    let reviewed = crate::dat::catalogue_recognition::reviewed_tosec_system(system)
+        .map(|_| system.to_string());
+    for segment in reviewed.into_iter().chain(header_segments(text)) {
         let Some(platform) = resolve_segment(&segment) else {
             continue;
         };
@@ -726,6 +758,9 @@ fn resolve_segment(segment: &str) -> Option<&'static str> {
     if let Some(platform) = crate::dat::catalogue_recognition::reviewed_tosec_system(segment.trim())
     {
         return Some(platform);
+    }
+    if crate::dat::catalogue_recognition::is_extended_msx(segment.trim()) {
+        return None;
     }
     if let Some(platform) = platform_for_alias(segment) {
         return Some(platform.id);

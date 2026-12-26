@@ -127,6 +127,14 @@ pub enum DatVerificationState {
 }
 
 impl DatVerificationState {
+    /// One entry, matched by SHA-1 or SHA-256: the file is that exact dump.
+    pub fn exact_match(&self) -> bool {
+        matches!(self, Self::VerifiedSingleMatch { algorithm }
+            if ["SHA-1", "SHA-256"].contains(&algorithm.as_str()))
+    }
+}
+
+impl DatVerificationState {
     fn from_verdict(verdict: &AuditVerdict) -> Self {
         match verdict {
             AuditVerdict::Exact { algorithm, .. } => Self::VerifiedSingleMatch {
@@ -405,9 +413,36 @@ pub struct LibraryDatIdentitySummary {
     /// Empty only when the audit itself retained no candidate attribution.
     pub candidate_provenance: Vec<DatCandidateProvenance>,
     pub set_dependency: DatSetDependencySummary,
+    /// The title a person chose among entries that fit the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_choice: Option<crate::dat::title_choice::PersonTitleChoice>,
+    /// Every track matched exactly; only the cue sheet is not the catalogue's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cue_sheet_differs: bool,
 }
 
 impl LibraryDatIdentitySummary {
+    /// The catalogue's game name as a TITLE for the game: `None` when the
+    /// catalogue is a MAME software list, whose entry is a short code
+    /// ("panzakb"), not a title. Use [`Self::short_code`] to show that code,
+    /// labelled as such, on the verification page.
+    #[must_use]
+    pub fn title_name(&self) -> Option<&str> {
+        if crate::database::names_games_by_short_code(self.source.ecosystem) {
+            return None;
+        }
+        self.canonical.canonical_dat_name.as_deref()
+    }
+
+    /// The MAME short name when the catalogue is a software list.
+    #[must_use]
+    pub fn short_code(&self) -> Option<&str> {
+        if crate::database::names_games_by_short_code(self.source.ecosystem) {
+            return self.canonical.canonical_dat_name.as_deref();
+        }
+        None
+    }
+
     /// `true` only for a single cryptographic-hash match. A CRC32 probable
     /// match, a filename-only match, and every ambiguous / conflicting /
     /// no-match state are all `false`.
@@ -467,7 +502,7 @@ fn verdict_names(verdict: &AuditVerdict) -> (Option<String>, Option<String>, Vec
 /// Conservative, post-hash-match only region/revision extraction from a DAT
 /// entry name. Reads only the entry the DAT already identified; never a
 /// filename on disk. `None` whenever a token is not unambiguous.
-fn region_revision_from_name(name: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn region_revision_from_name(name: &str) -> (Option<String>, Option<String>) {
     const REGIONS: &[&str] = &[
         "usa",
         "europe",
@@ -605,6 +640,8 @@ pub fn summarize_library_dat_identity(
     let candidate_provenance = candidate_provenance(query.outcome, &ambiguous_candidates);
 
     LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
+        person_choice: None,
         verification_state,
         source,
         canonical,
@@ -738,6 +775,16 @@ pub struct PersistedLibraryDatIdentity {
     /// Native hash-bound outer-file proof. Absent on historical snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_file: Option<crate::identity_source::hashing::FileFingerprint>,
+    /// Raw X68000 disks were compared with the catalogue's DIM images too
+    /// (see [`crate::dat::dim_contents`]). Absent on rows saved before that:
+    /// a "not in this catalogue" among those is read once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_disks_as_dim: bool,
+    /// Set when a person chose the title of a file whose exact bytes match
+    /// several entries (see [`crate::dat::title_choice`]). The contents are
+    /// verified by the hash; only the title is the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_choice: Option<crate::dat::title_choice::PersonTitleChoice>,
 }
 
 /// How one disc file recorded at audit time compares with the file now.
@@ -883,7 +930,16 @@ pub struct ArchiveMemberProvenance {
     pub archive_format: String,
     /// Algorithm the member's exact match was made on, e.g. `SHA-1`.
     pub algorithm: String,
+    /// Every track of the disc matched the catalogue exactly; only the cue
+    /// sheet (text written by whatever tool made the copy) is not the
+    /// catalogue's. Older rows say nothing and read as `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cue_sheet_differs: bool,
 }
+
+/// The words for a disc whose tracks match exactly and whose cue sheet differs.
+pub const CUE_SHEET_DIFFERS_WORDS: &str =
+    "Disc content matches the catalogue exactly; only the cue sheet differs";
 
 /// A durable pointer to one catalogue entry a library item matched. Carries
 /// only what identifies the entry to a person; the original DAT is never
@@ -972,6 +1028,8 @@ impl PersistedLibraryDatIdentity {
             disc_members: Vec::new(),
             disc_member_hashes: Vec::new(),
             audit_file: None,
+            raw_disks_as_dim: false,
+            person_choice: None,
         }
     }
 
@@ -1034,6 +1092,11 @@ impl PersistedLibraryDatIdentity {
         };
 
         LibraryDatIdentitySummary {
+            cue_sheet_differs: self
+                .archive_member
+                .as_ref()
+                .is_some_and(|member| member.cue_sheet_differs),
+            person_choice: None,
             verification_state: self.verification_state.clone(),
             source: self.source.clone(),
             canonical: self.canonical.clone(),

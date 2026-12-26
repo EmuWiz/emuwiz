@@ -15,6 +15,103 @@ use archivefs_core::launch::launch_choice::{
 use archivefs_core::launch::{LaunchCandidate, LaunchPlan, LaunchTarget};
 use eframe::egui;
 
+/// The one-time choice a start was made with, taken from the plan the start
+/// was built from. It belongs to ONE start and travels in that start's own
+/// launch state; only a successful start uses the choice up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UseClaim {
+    pub(crate) game_key: String,
+    pub(crate) option_id: String,
+}
+
+impl UseClaim {
+    pub(crate) fn xemu(game: &str, program_id: &str) -> Self {
+        Self {
+            game_key: game.to_owned(),
+            option_id: format!("standalone/xemu/{program_id}"),
+        }
+    }
+}
+
+/// How far a start has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartPhase {
+    /// Nothing tracked.
+    Idle,
+    /// Being prepared; not started yet.
+    Starting,
+    /// The program started (it may have closed again at once: still started).
+    Started,
+    /// Refused or failed, or its worker vanished.
+    Failed,
+}
+
+/// Successes reported by launch states that the application does not own
+/// (a page with a launch state of its own, such as the Playing Library). The
+/// application takes them every frame and ends the one-time choice in the
+/// same place as for its own launch states, so no start route can end it
+/// anywhere else or forget to.
+static REPORTED: std::sync::Mutex<Vec<UseClaim>> = std::sync::Mutex::new(Vec::new());
+
+/// Reports the claim of a start that has started (from a page's own state).
+pub(crate) fn report_success(claim: UseClaim) {
+    REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(claim);
+}
+
+/// The successes reported since the last call.
+pub(crate) fn take_reported() -> Vec<UseClaim> {
+    std::mem::take(
+        &mut *REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// A launch state that holds the claim of its own start.
+///
+/// The claim is OFFERED just before a button's start and adopted by the
+/// start itself, at the one place it goes into preparation; a start with
+/// nothing on offer therefore clears any older claim (no start ever inherits
+/// the claim of another). The offer is withdrawn right after the start.
+pub(crate) trait ClaimedStart {
+    fn claim_slot(&mut self) -> &mut Option<UseClaim>;
+    fn offer_slot(&mut self) -> &mut Option<UseClaim>;
+    fn start_phase(&self) -> StartPhase;
+
+    fn offer_claim(&mut self, claim: Option<UseClaim>) {
+        *self.offer_slot() = claim;
+    }
+
+    /// The start was refused (something is already running): what was
+    /// offered for it is dropped, so a later start can never take it.
+    fn drop_offer(&mut self) {
+        *self.offer_slot() = None;
+    }
+
+    /// The start has gone into preparation: it takes what was offered (also
+    /// nothing, which clears the previous start's claim).
+    fn adopt_offer(&mut self) {
+        let offered = self.offer_slot().take();
+        *self.claim_slot() = offered;
+    }
+
+    /// Once per frame: the claim of a start that has started is handed over
+    /// (once); that of a failed one is dropped, the choice staying.
+    fn take_success(&mut self) -> Option<UseClaim> {
+        match self.start_phase() {
+            StartPhase::Started => self.claim_slot().take(),
+            StartPhase::Failed | StartPhase::Idle => {
+                *self.claim_slot() = None;
+                None
+            }
+            StartPhase::Starting => None,
+        }
+    }
+}
+
 /// Saved preferences (or why they could not be read) plus the unsaved
 /// one-time choice. `Default` reads nothing from disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +121,6 @@ pub(crate) struct LaunchChoiceState {
     /// The last save failure, shown until the next successful change.
     pub(crate) save_error: Option<String>,
     path: Option<PathBuf>,
-    /// Whether a RetroArch or Dolphin launch was active when last observed.
-    launch_was_active: bool,
 }
 
 impl Default for LaunchChoiceState {
@@ -35,7 +130,6 @@ impl Default for LaunchChoiceState {
             once: None,
             save_error: None,
             path: None,
-            launch_was_active: false,
         }
     }
 }
@@ -69,7 +163,6 @@ impl LaunchChoiceState {
             once: None,
             save_error: None,
             path: Some(path),
-            launch_was_active: false,
         }
     }
 
@@ -80,15 +173,22 @@ impl LaunchChoiceState {
         }
     }
 
-    /// Call once per frame, before the launch states are polled, with whether
-    /// any launch that a choice can apply to (RetroArch or Dolphin) is
-    /// starting or running. A one-time choice is used up by the launch that
-    /// starts after it was made, from any Play or Launch button.
-    pub(crate) fn observe_launches(&mut self, launch_active: bool) {
-        if launch_active && !self.launch_was_active {
+    /// A start succeeded: it uses up the one-time choice only if the choice
+    /// in force is the very one that start was made with (game AND program).
+    /// Refused or failed starts, other games, other programs and a choice
+    /// made after the start began leave it in place.
+    pub(crate) fn used_by_success(&mut self, claim: &UseClaim) {
+        if self.once.as_ref().is_some_and(|once| {
+            once.game_key == claim.game_key && once.option_id == claim.option_id
+        }) {
             self.once = None;
         }
-        self.launch_was_active = launch_active;
+    }
+
+    /// [`Self::used_by_success`] for an xemu start named by its game and
+    /// program (profile) id.
+    pub(crate) fn xemu_started(&mut self, game: &str, program_id: &str) {
+        self.used_by_success(&UseClaim::xemu(game, program_id));
     }
 
     /// Applies one explicit user action. Saved changes are written atomically
@@ -335,5 +435,7 @@ pub(super) fn plan_if_chosen(plan: &LaunchPlan, candidate: &LaunchCandidate) -> 
     .then_some(simulated)
 }
 
+#[cfg(test)]
+mod claim_tests;
 #[cfg(test)]
 mod tests;

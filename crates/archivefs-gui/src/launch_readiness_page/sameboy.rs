@@ -236,7 +236,7 @@ pub(super) fn show_exited(ui: &mut egui::Ui, process: &mut LaunchedSameBoyProces
 pub(super) fn exit_failure(report: &ProcessExitReport) -> Option<String> {
     match &report.status {
         Ok(status) if status.success() => None,
-        _ => Some(super::exit_line("SameBoy", report)),
+        _ => super::exit_failure_text("SameBoy", report),
     }
 }
 

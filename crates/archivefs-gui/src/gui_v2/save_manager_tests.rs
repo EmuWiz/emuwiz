@@ -1802,3 +1802,37 @@ fn a_failed_look_after_a_good_one_gives_no_answer() {
     wait(&mut scene.state, &ctx);
     assert!(scene.state.where_are_saves(5, &[]).is_none());
 }
+
+/// Review L2: where to look is worked out inside the page's gate, so a
+/// look it makes at a drive that hangs (a launcher in ~/.local/bin linked
+/// onto it) is given up in a few seconds instead of holding the page.
+#[test]
+fn where_to_look_is_worked_out_inside_the_gate() {
+    use archivefs_core::bounded_paths::{Looked, PathGate, current_gate, look};
+    use archivefs_core::repair::duplicate_storage::StorageMap;
+    let gate = std::sync::Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:54 / /net-l2-test rw - nfs4 a:/x rw\n",
+        ),
+        Duration::from_millis(200),
+        Duration::MAX,
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let _ = gate.ask(std::path::Path::new("/net-l2-test/x"), move || {
+        held.recv().is_ok()
+    });
+    let started = std::time::Instant::now();
+    let mut inside = false;
+    let library = search_through_gate(&gate, || {
+        inside = current_gate().is_some();
+        assert!(matches!(
+            look(std::path::Path::new("/net-l2-test/bin/pcsx2"), || true),
+            Looked::NotAnswering
+        ));
+        SearchRoots::default()
+    });
+    assert!(inside, "the roots were worked out outside the gate");
+    assert!(started.elapsed() < Duration::from_secs(2), "held up");
+    assert!(library.entries.is_empty());
+    let _ = release.send(());
+}

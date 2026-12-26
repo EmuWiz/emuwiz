@@ -87,7 +87,7 @@ fn chip(status: TileStatus) -> Chip {
 }
 
 /// "Dolphin, GameCube, Wii" style summary; long lists are cut with a count.
-fn systems_text(systems: &[String]) -> Option<String> {
+pub(super) fn systems_text(systems: &[String]) -> Option<String> {
     if systems.is_empty() {
         return None;
     }
@@ -154,9 +154,11 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
             )
             .clicked()
         {
+            super::setup_target::request(ui.ctx(), &tile.id);
             route = Some(DETAIL);
         }
         if tile.status.is_installed() && page_kit::secondary_button(ui, "Settings").clicked() {
+            super::setup_target::request(ui.ctx(), &tile.id);
             route = Some(DETAIL);
         }
         if tile.has_presets
@@ -175,12 +177,36 @@ impl App {
     /// version and game systems, and one clear action each. The full
     /// per-emulator setup stays on the existing emulator page.
     pub(super) fn emulator_centre(&mut self, ui: &mut egui::Ui) {
+        // The page that holds the installed versions is open: the engine's
+        // clean-up of an interrupted install runs now (not minutes later), and
+        // what it did is said here, at the very top, until it is closed.
+        let context = ui.ctx().clone();
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        workflows.app.emulator_download_page.poll(&context);
+        super::native_workflows::lifecycle_beside_recovery_notice(ui, &mut workflows.app);
         let all = match &self.environment {
-            Some(environment) => tiles(&environment.lifecycle),
+            Some(environment) => tiles(&environment.lifecycle, &environment.play_states),
             None => Vec::new(),
         };
-        let (installed, rest): (Vec<&EmulatorTile>, Vec<&EmulatorTile>) =
+        let (installed, mut rest): (Vec<&EmulatorTile>, Vec<&EmulatorTile>) =
             all.iter().partition(|t| t.status.is_installed());
+        // Emulators EmuWiz downloaded have no tile of their own yet: they are
+        // named in the first line, and never called "not installed".
+        let downloaded: Vec<String> = super::emulator_coverage_panel::fetched_copies()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|copy| copy.emulator)
+            .filter(|name| !installed.iter().any(|t| t.id.eq_ignore_ascii_case(name)))
+            .collect();
+        rest.retain(|t| {
+            !downloaded
+                .iter()
+                .any(|name| t.id.eq_ignore_ascii_case(name))
+        });
         let attention = installed
             .iter()
             .filter(|t| !matches!(t.status, TileStatus::Ready | TileStatus::ChooseInstall))
@@ -194,13 +220,18 @@ impl App {
         let subtitle = if self.environment.is_none() {
             "Checking which emulators are installed…".to_string()
         } else if attention == 0 {
-            format!("{} installed and ready to play games.", installed.len())
+            ready_line(installed.len(), &downloaded)
         } else {
-            format!(
+            let mut line = format!(
                 "{} installed; {}.",
                 installed.len(),
                 attention_sentence(&names)
-            )
+            );
+            if !downloaded.is_empty() {
+                line.push(' ');
+                line.push_str(&downloaded_line(&downloaded));
+            }
+            line
         };
         ui.label(egui::RichText::new(subtitle).size(page_kit::BODY));
         if attention > 0 && self.environment.is_some() {
@@ -227,7 +258,8 @@ impl App {
             workflows.app.emulator_readiness.show_xemu_drive(ui);
             ui.add_space(page_kit::GAP);
         }
-        let mut go = None;
+        // A downloaded emulator that was never opened has no tile yet.
+        let mut go = self.fetched_first_start_section(ui);
         page_kit::card_grid(
             ui,
             "emulator_centre_installed",
@@ -295,7 +327,25 @@ impl App {
             self.activity.start(job);
             self.activity.finish(job, summary, None);
             let context = ui.ctx().clone();
+            super::emulator_coverage_panel::refresh_fetched_copies();
             self.refresh_environment(&context);
+        }
+        if self.environment.is_some() {
+            let known: Vec<String> = all.iter().map(|t| t.id.clone()).collect();
+            let flatpaks: Vec<String> = self
+                .environment
+                .iter()
+                .flat_map(|environment| environment.lifecycle.iter())
+                .flat_map(|projection| projection.installations.iter())
+                .filter_map(|installation| match &installation.exact_binding {
+                    archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } => {
+                        Some(app_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            ui.add_space(page_kit::GAP);
+            super::custom_emulators::show(ui, &known, &flatpaks);
         }
         // Every shortcut the old overview offered stays reachable.
         ui.add_space(page_kit::GAP);
@@ -468,30 +518,96 @@ fn install_count(
     installations.len()
 }
 
+/// The one state word for an emulator, used by its card in the Emulators list
+/// and by its card on the setup page so the two can never disagree.
+///
+/// `play` is what Play itself would do (worked out on the worker); where it
+/// knows the emulator it decides, otherwise the lifecycle's own answer stands.
+pub(super) fn projection_status(
+    p: &EmulatorLifecycleProjection,
+    play: Option<&super::environment::PlayState>,
+) -> TileStatus {
+    let installs = install_count(&p.emulator_id, &p.installations);
+    let mut status = tile_status(p.state, installs, p.selected.is_some(), p.stale_selected);
+    // Found, but not yet confirmed by the user: never "Ready".
+    if status == TileStatus::Ready
+        && !p.installations.is_empty()
+        && p.installations.iter().all(|i| {
+            matches!(
+                i.launch_support,
+                archivefs_core::launch::installation_support::LaunchSupport::AwaitingConfirmation { .. }
+            )
+        })
+    {
+        status = TileStatus::NeedsSetup;
+    }
+    use super::environment::PlayStateKind as K;
+    let answer = match (play.map(|play| play.kind), installs) {
+        (_, 0) | (None, _) => status,
+        // Ready keeps an update notice, but never hides a problem.
+        (Some(K::Ready), _) => match status {
+            TileStatus::UpdateAvailable => status,
+            _ => TileStatus::Ready,
+        },
+        (Some(K::ChooseOne), _) => TileStatus::ChooseInstall,
+        (Some(K::NeedsAttention), _) => TileStatus::NeedsSetup,
+        (Some(K::NotInstalled), _) => TileStatus::NotInstalled,
+    };
+    // A card never says "Not installed" when something was found: a copy that
+    // Play cannot start is "needs setup", with Play's reason beside it.
+    if answer == TileStatus::NotInstalled && !p.installations.is_empty() {
+        TileStatus::NeedsSetup
+    } else {
+        answer
+    }
+}
+
+/// Which copy Play uses, when there are several. "Using the AppImage" said
+/// nothing when both are AppImages.
+///
+/// `separate`: the choice in force is a version EmuWiz installed beside. Its
+/// program is an AppImage like any other, so the binding alone cannot say so.
+fn using_text(
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+    separate: bool,
+) -> String {
+    match binding {
+        archivefs_core::emulator_lifecycle::ExactBinding::ManagedInstall { .. } => {
+            "Using the version EmuWiz installed".to_owned()
+        }
+        _ if separate => "Using the version EmuWiz installed".to_owned(),
+        _ => "Using your own copy".to_owned(),
+    }
+}
+
+/// The first line when nothing needs attention. With only downloaded emulators
+/// it does not say "0 installed": the count below would contradict it.
+fn ready_line(installed: usize, downloaded: &[String]) -> String {
+    match (installed, downloaded.is_empty()) {
+        (_, true) => format!("{installed} installed and ready to play games."),
+        (0, false) => downloaded_line(downloaded),
+        (_, false) => format!(
+            "{installed} installed and ready to play games. {}",
+            downloaded_line(downloaded)
+        ),
+    }
+}
+
+/// Whether each of them can play is said by its own step and by the count.
+fn downloaded_line(downloaded: &[String]) -> String {
+    format!("Downloaded by EmuWiz: {}.", downloaded.join(", "))
+}
+
 /// Tiles for every emulator, installed ones first, then by name.
-pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<EmulatorTile> {
+pub(super) fn tiles(
+    projections: &[EmulatorLifecycleProjection],
+    play_states: &std::collections::BTreeMap<String, super::environment::PlayState>,
+) -> Vec<EmulatorTile> {
     let mut out: Vec<EmulatorTile> = projections
         .iter()
         .map(|p| {
             let installs = install_count(&p.emulator_id, &p.installations);
-            let mut status = tile_status(
-                p.state,
-                installs,
-                p.selected.is_some(),
-                p.stale_selected,
-            );
-            // Found, but not yet confirmed by the user: never "Ready".
-            if status == TileStatus::Ready
-                && !p.installations.is_empty()
-                && p.installations.iter().all(|i| {
-                    matches!(
-                        i.launch_support,
-                        archivefs_core::launch::installation_support::LaunchSupport::AwaitingConfirmation { .. }
-                    )
-                })
-            {
-                status = TileStatus::NeedsSetup;
-            }
+            let status = projection_status(p, play_states.get(&p.emulator_id.to_lowercase()));
             let chosen = p
                 .installations
                 .iter()
@@ -500,12 +616,20 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
             EmulatorTile {
                 id: p.emulator_id.clone(),
                 name: display_name(&p.emulator_id),
-                version: chosen.and_then(|i| i.version.version.clone()),
+                // With several copies, only the chosen one's own version is
+                // shown; another copy's version never stands in for it.
+                version: chosen
+                    .filter(|i| i.selected || installs <= 1)
+                    .and_then(|i| i.version.version.clone()),
                 status,
                 systems: systems_for(&p.emulator_id),
                 installs,
                 active: chosen.filter(|i| i.selected && installs > 1).map(|i| {
-                    format!("Using the {}", install_kind_label(i.installation_type))
+                    // Laid over every other choice, so it is the one in force.
+                    let separate =
+                        archivefs_core::emulator_install_choice::separate_choice(&p.emulator_id)
+                            .is_some();
+                    using_text(&i.exact_binding, separate)
                 }),
                 primary: if matches!(status, TileStatus::Ready | TileStatus::UpdateAvailable) {
                     TileAction::Check
@@ -528,6 +652,17 @@ pub(super) fn tiles(projections: &[EmulatorLifecycleProjection]) -> Vec<Emulator
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_line_never_says_none_when_emuwiz_downloaded_one() {
+        let one = ["PPSSPP".to_owned()];
+        assert_eq!(ready_line(0, &one), "Downloaded by EmuWiz: PPSSPP.");
+        assert_eq!(ready_line(0, &[]), "0 installed and ready to play games.");
+        assert_eq!(
+            ready_line(2, &one),
+            "2 installed and ready to play games. Downloaded by EmuWiz: PPSSPP."
+        );
+    }
 
     fn s(state: LifecycleState, n: usize, sel: bool, stale: bool) -> TileStatus {
         tile_status(state, n, sel, stale)
@@ -630,6 +765,21 @@ mod tests {
         assert_eq!(display_name("flycast"), "Flycast");
     }
 
+    /// Seen in the window: the chosen second version is an AppImage, and its
+    /// card said "Using your own copy".
+    #[test]
+    fn a_chosen_second_version_is_never_called_your_own_copy() {
+        use archivefs_core::emulator_lifecycle::ExactBinding;
+        let binding = ExactBinding::PortableExecutable {
+            path: "/games/emulators/second.AppImage".into(),
+        };
+        assert_eq!(
+            super::using_text(&binding, true),
+            "Using the version EmuWiz installed"
+        );
+        assert_eq!(super::using_text(&binding, false), "Using your own copy");
+    }
+
     #[test]
     fn installed_emulators_lead_and_only_installed_restylable_ones_offer_presets() {
         use archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection;
@@ -641,10 +791,13 @@ mod tests {
             stale_selected: false,
             installations: Vec::new(),
         };
-        let all = tiles(&[
-            mk("zzz", LifecycleState::Missing),
-            mk("pcsx2", LifecycleState::Missing),
-        ]);
+        let all = tiles(
+            &[
+                mk("zzz", LifecycleState::Missing),
+                mk("pcsx2", LifecycleState::Missing),
+            ],
+            &Default::default(),
+        );
         assert!(
             all.iter()
                 .all(|t| !t.has_presets && t.primary == TileAction::SetUp)

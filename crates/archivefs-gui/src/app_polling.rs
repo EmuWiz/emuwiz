@@ -15,12 +15,48 @@ use crate::{
 };
 
 pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context) {
-    // First in every frame of both GUIs and before any launch state is
-    // polled, so a launch started from any page (Details, Gamer View, Big
-    // Picture, cheats) is seen as starting and uses up a one-time choice.
-    app.emulator_readiness
-        .launch_choices
-        .observe_launches(app.launch_retroarch.is_active() || app.launch_dolphin.is_active());
+    // First in every frame of both GUIs: a start that has started uses up
+    // the one-time choice it was made with, and only that one. Each launch
+    // state hands over the claim of its own start; failed or refused starts
+    // drop theirs and leave the choice.
+    {
+        use crate::launch_readiness_page::launch_choice::ClaimedStart;
+        let successes = [
+            app.launch_retroarch.take_success(),
+            app.launch_dolphin.take_success(),
+            app.launch_pcsx2.take_success(),
+            app.launch_amiga_whdload.take_success(),
+            app.launch_standalone.take_success(),
+        ];
+        let reported = crate::launch_readiness_page::launch_choice::take_reported();
+        for claim in successes.into_iter().flatten().chain(reported) {
+            let had_once = app.emulator_readiness.launch_choices.once.is_some();
+            app.emulator_readiness
+                .launch_choices
+                .used_by_success(&claim);
+            // A one-time xemu program set up for this start goes with it.
+            if had_once
+                && app.emulator_readiness.launch_choices.once.is_none()
+                && claim.option_id.starts_with("standalone/xemu/")
+            {
+                app.emulator_readiness.xemu_once = None;
+            }
+        }
+    }
+    // Only for what a refused standalone start says about the choice.
+    app.launch_standalone
+        .set_once_for(
+            app.emulator_readiness
+                .launch_choices
+                .once
+                .as_ref()
+                .map(|once| {
+                    (
+                        once.game_key.clone(),
+                        once.option_id.starts_with("standalone/xemu/"),
+                    )
+                }),
+        );
     crate::emulator_setup::zx_snapshot::poll(context);
     crate::emulator_setup::archive_member::poll(context);
     crate::emulator_setup::dosbox_folder::poll(context);

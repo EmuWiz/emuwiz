@@ -301,8 +301,7 @@ fn launch_runs_fresh_detection_then_starts_with_exact_argv_and_reports_clean_exi
 fn nonzero_exit_is_reported_as_failure() {
     let lab = Lab::new(KEY, 3);
     let line = wait_line(started(lab.request().unwrap()).unwrap());
-    assert!(line.starts_with("ScummVM failed:"), "{line}");
-    assert!(line.contains("oops"), "{line}");
+    assert_eq!(line, "ScummVM started, then stopped with an error.");
     assert!(!line.contains("exited normally"), "{line}");
 }
 
@@ -593,7 +592,7 @@ fn ticked_launch_failure_exit_is_reported_as_failure() {
     state.start(lab.request().unwrap());
     finish(&mut state);
     let (line, _) = exited_trainer_line(&mut state);
-    assert!(line.starts_with("ScummVM failed:"), "{line}");
+    assert_eq!(line, "ScummVM started, then stopped with an error.");
 }
 
 #[test]

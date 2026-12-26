@@ -16,6 +16,7 @@ fn game(id: i64, dat_exact: bool) -> Game {
 
 fn answer(reason: &'static str) -> Guidance {
     Guidance {
+        checked: None,
         reason,
         explanation: String::new(),
         action: Action::Review,
@@ -275,6 +276,7 @@ fn identity_wording_table_never_overstates_or_mixes_in_requirements() {
             dump: DumpQuality::Clean,
             source: None,
             by_file_evidence,
+            as_dim_image: false,
         })
     };
     // (identified by the file's own evidence, saved catalogue state) and

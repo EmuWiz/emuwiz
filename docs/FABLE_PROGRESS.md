@@ -16,7 +16,7 @@ and Git history alone, without depending on prior conversation context.
 - Campaign base commit: `fd0b4b143d64d9f8d681054eb60e8b4b8a41edd6`
   ("Add trusted RetroArch cheat catalogue retrieval")
 - Branch: `fable-archivefs-integration`
-- Worktree: `/home/davedap/archivefs-fable`
+- Worktree: `/home/user/archivefs-fable`
 - `origin/main` at initializer time: `fd0b4b143d64d9f8d681054eb60e8b4b8a41edd6`
   (identical to campaign base — branch had not diverged from main)
 
@@ -520,7 +520,7 @@ Full validation run 2026-07-22 after the eight redesign commits
   ledger is stale).
 - Stop before writing to `design-reference/` — it must remain untouched and
   git-ignored.
-- Stop before touching `/home/davedap/archivefs` or
-  `/home/davedap/archivefs-codex` (separate worktrees/campaigns).
+- Stop before touching `/home/user/archivefs` or
+  `/home/user/archivefs-codex` (separate worktrees/campaigns).
 - Stop before running the full workspace test suite unless production Rust
   files have actually changed in that session.

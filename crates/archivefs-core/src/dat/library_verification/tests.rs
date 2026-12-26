@@ -5,6 +5,12 @@ use crate::dat::sources::{DatSourceEntry, DatSourceRegistry};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
+thread_local! {
+    /// While set, an archive that could not be read is on a drive that does
+    /// not answer.
+    pub(super) static STORAGE_AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     db: PathBuf,
@@ -31,8 +37,21 @@ impl Fixture {
     }
     /// Marks the record as one a scan found gone from its place, the way an
     /// old location looks. Test-only: production marks it through the guarded
-    /// scan path.
+    /// scan path. The folder is on the storage that scan saw.
     fn mark_missing(&self, id: i64) {
+        let binding = crate::catalogue_health::SourceRootBinding::inspect(&self.root).unwrap();
+        rusqlite::Connection::open(&self.db)
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO source_scan_bindings(source_folder_id, root_identity_json, generation) VALUES(1, ?1, 1)",
+                [serde_json::to_string(&binding).unwrap()],
+            )
+            .unwrap();
+        self.mark_missing_on_unknown_storage(id);
+    }
+
+    /// The same mark, but nothing shows that the folder is on that storage now.
+    fn mark_missing_on_unknown_storage(&self, id: i64) {
         rusqlite::Connection::open(&self.db)
             .unwrap()
             .execute(
@@ -83,6 +102,14 @@ impl Fixture {
         self.preview()
             .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
             .unwrap()
+    }
+    fn zip_stored(&self, name: &str, member: &str, body: &[u8]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(self.root.join(name)).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(member, stored).unwrap();
+        zip.write_all(body).unwrap();
+        zip.finish().unwrap();
     }
     fn zip(&self, name: &str, member: &str, body: &[u8]) {
         let file = std::fs::File::create(self.root.join(name)).unwrap();
@@ -347,6 +374,20 @@ fn corrupt_archive_preserves_prior_verified_member_evidence() {
         .library_dat_identities_for_item(1)
         .unwrap();
     assert_eq!(before, after);
+}
+#[test]
+fn an_archive_with_too_many_files_says_so_with_the_number() {
+    let f = Fixture::new();
+    f.add(1, "a.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    let names: Vec<String> = (0..4_097).map(|n| format!("{n}.tap")).collect();
+    let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+    f.zip_members("a.zip", &members);
+    let t = f.run();
+    assert_eq!((t.verified, t.no_match, t.not_checked), (0, 0, 1));
+    assert_eq!(
+        t.unchecked[0].reason,
+        "The archive holds more files than EmuWiz can check. The most it can check is 4,096."
+    );
 }
 #[test]
 fn incomplete_nested_archive_is_not_a_definitive_negative() {
@@ -652,6 +693,77 @@ fn scoped_persistence_refuses_an_outcome_from_different_catalogue_bytes() {
         database
             .persist_scoped_library_dat_verification(&outcome, &preview.scope)
             .is_err()
+    );
+    assert!(
+        database
+            .library_dat_identities_for_item(1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(database.expected_dat_entry_count("synthetic").unwrap(), 0);
+}
+
+/// While it holds the library's write lock the save asks only which games
+/// the library has, where they are and which system each belongs to. It
+/// reads no saved identity report for that: with one in place that the
+/// whole-library reader cannot take, a library that changed since the
+/// preview is still refused, in the same words.
+#[test]
+fn a_changed_library_is_refused_by_the_save_without_reading_saved_reports() {
+    let f = Fixture::new();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    let preview = f.preview();
+    let mut request = preview.request.clone();
+    request.scan_root = f.root.clone();
+    let targets = AuditTargets::Catalogue(CatalogueAuditTargets {
+        files: preview.scope.eligible.keys().cloned().collect(),
+        catalogue_rows: preview.eligible_games,
+        ..Default::default()
+    });
+    let outcome = run_dat_audit_with_targets(
+        &request,
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+        AuditCacheConfig::Disabled,
+        &targets,
+    )
+    .unwrap();
+    {
+        // The short list answers the membership question as the whole one does.
+        let database = Database::open_or_create(&f.db).unwrap();
+        assert_eq!(
+            membership(&database.load_archives_without_reports().unwrap()),
+            membership(&database.load_archives().unwrap())
+        );
+    }
+
+    // Text where a report's bytes belong: the whole-library reader fails on it.
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE archives SET identity_report_json = 'not a saved report' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    f.add(2, "b.tap", Some(b"extra"), Some("ZX Spectrum"));
+    let mut database = Database::open_or_create(&f.db).unwrap();
+    assert!(database.load_archives().is_err());
+
+    let refusal = database
+        .persist_scoped_library_dat_verification(&outcome, &preview.scope)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains(
+            "Library membership changed. Preview again; no verification results were saved."
+        ),
+        "{refusal}"
     );
     assert!(
         database
@@ -1105,6 +1217,74 @@ fn a_verified_game_in_an_archive_has_its_own_checksum_not_the_archives() {
     assert_ne!(e.exact_hashes[&2].sha1.as_deref(), Some(game));
     // Nothing verified it, so nothing says what is inside.
     assert!(!e.content_sha1.contains_key(&3));
+}
+
+/// A state recorded during Play carries the SHA-256 of the ROM inside a zip;
+/// the projection gives that, never the zip's (#1240 review, 2026-12-22).
+#[test]
+fn a_verified_game_in_an_archive_has_its_own_sha256_when_the_catalogue_lists_it() {
+    let mut f = Fixture::new();
+    f.write_dat("Sinclair ZX Spectrum - Games - [TAP]");
+    let game = "d755ca91351a15339526436ef242c1c74cbf6ebce9aa63113474c6efd3e9072e";
+    let text = std::fs::read_to_string(&f.dat).unwrap().replace(
+        "size=\"23\" sha1=",
+        &format!("size=\"23\" sha256=\"{game}\" sha1="),
+    );
+    std::fs::write(&f.dat, text).unwrap();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    f.add(2, "b.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip("b.zip", "b.tap", b"matching synthetic tape");
+    f.run();
+    let e = f.evidence();
+    // The member's comes from its catalogue entry; the loose file matched on
+    // SHA-1 has none (the audit computed no SHA-256 and keeps no entry
+    // checksums for a loose file): a known limit, never guessed.
+    assert_eq!(
+        e.content_sha256.get(&2).map(String::as_str),
+        Some(game),
+        "{e:?}"
+    );
+    assert_eq!(e.content_sha256.get(&1), None, "{e:?}");
+    assert_ne!(e.exact_hashes[&2].sha256.as_deref(), Some(game));
+}
+
+/// A loose file's SHA-256 is only its own audited one, whatever the match
+/// was on: never taken from elsewhere (ORACLE, #1240).
+#[test]
+fn a_loose_file_has_only_its_own_audited_sha256() {
+    let f = Fixture::new();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    f.run();
+    let mut saved = Database::open_read_only(&f.db)
+        .unwrap()
+        .library_dat_identity_for_item(1, "synthetic")
+        .unwrap()
+        .expect("a saved result");
+    for algorithm in ["SHA-1", "MD5", "CRC32"] {
+        saved.hash_evidence.matched_algorithm = Some(algorithm.into());
+        saved.audited_hashes.sha256 = None;
+        assert_eq!(
+            crate::database::verified_content_sha256(&saved),
+            None,
+            "{algorithm}"
+        );
+        saved.audited_hashes.sha256 = Some("AB".repeat(32));
+        assert_eq!(
+            crate::database::verified_content_sha256(&saved).as_deref(),
+            Some("ab".repeat(32).as_str()),
+            "{algorithm}"
+        );
+    }
 }
 
 #[test]
@@ -1925,3 +2105,943 @@ fn a_pc_engine_catalogue_checks_turbografx_16_games() {
 
 // The member identity a game carries, read from saved evidence alone.
 mod member_keys;
+
+// ---- Raw X68000 disks against a TOSEC list of DIM images.
+
+fn raw_disk(seed: u8) -> Vec<u8> {
+    body(77 * 2 * 8 * 1024, seed)
+}
+fn crc_of(bytes: &[u8]) -> u32 {
+    let mut crc = crate::identity_source::hashing::Crc32::new();
+    crc.update(bytes);
+    u32::from_str_radix(&crc.finish_hex(), 16).unwrap()
+}
+/// A catalogue entry: name, listed size, CRC32 and SHA-1.
+type Listed = (&'static str, &'static str, usize, u32, String);
+fn as_dim(name: &'static str, disk: &[u8]) -> Listed {
+    let dim = [&crate::dat::dim_contents::header()[..], disk].concat();
+    (name, "dim", dim.len(), crc_of(&dim), sha1_hex(&dim))
+}
+impl Fixture {
+    fn x68000(games: &[Listed]) -> Self {
+        let f = Self::new();
+        let header = "Sharp X68000 - Games - [DIM]";
+        let games: String = games
+            .iter()
+            .map(|(name, ext, size, crc, sha1)| {
+                format!("<game name=\"{name}\"><rom name=\"{name}.{ext}\" size=\"{size}\" crc=\"{crc:08x}\" sha1=\"{sha1}\"/></game>")
+            })
+            .collect();
+        std::fs::write(&f.dat, format!("<datafile><header><name>{header}</name><description>{header}</description><version>synthetic-1</version><author>TOSEC</author></header>{games}</datafile>")).unwrap();
+        f
+    }
+    /// Adds a zip of disks as the only game and checks it.
+    fn check_disks(&self, disks: &[(&str, &[u8])]) -> VerificationTotals {
+        self.add(1, "game.zip", Some(b"placeholder"), Some("Sharp X68000"));
+        self.zip_members("game.zip", disks);
+        let before = std::fs::read(self.root.join("game.zip")).unwrap();
+        let totals = self.run_for("Sharp X68000");
+        assert_eq!(std::fs::read(self.root.join("game.zip")).unwrap(), before);
+        let files: Vec<_> = std::fs::read_dir(&self.root).unwrap().collect();
+        assert_eq!(files.len(), 1, "nothing is written beside the game");
+        totals
+    }
+}
+
+const ONE_DISK: &str = "Game (1990)(Maker)";
+const DISK_1: &str = "Game (1990)(Maker)(Disk 1 of 2)(Disk A)";
+const DISK_2: &str = "Game (1990)(Maker)(Disk 2 of 2)(Disk B)[a]";
+
+#[test]
+fn a_raw_x68000_disk_is_verified_as_the_disk_inside_a_dim_image() {
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    let t = f.check_disks(&[("Game.hdm", &disk), ("read me.txt", b"hello")]);
+    assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+    let (state, facts) = f.saved_state(1).unwrap();
+    assert_eq!(state, "verified_single_match");
+    assert!(
+        facts.contains(crate::dat::dim_contents::ALGORITHM),
+        "{facts}"
+    );
+
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.add(1, "Game.hdm", Some(&disk), Some("Sharp X68000"));
+    let t = f.run_for("Sharp X68000");
+    assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(
+        facts.contains(crate::dat::dim_contents::ALGORITHM),
+        "{facts}"
+    );
+    assert_eq!(std::fs::read(f.root.join("Game.hdm")).unwrap(), disk);
+}
+
+#[test]
+fn an_x68000_disk_that_is_not_exactly_the_listed_one_is_never_verified() {
+    let disk = raw_disk(3);
+    let mut changed = disk.clone();
+    changed[500_000] ^= 1;
+    let listed = [as_dim(ONE_DISK, &disk)];
+    assert_eq!(
+        Fixture::x68000(&listed)
+            .check_disks(&[("Game.hdm", &changed)])
+            .verified,
+        0
+    );
+
+    // The CRC32 agrees, the SHA-1 does not.
+    let mut other = as_dim(ONE_DISK, &disk);
+    other.4 = sha1_hex(b"something else");
+    assert_eq!(
+        Fixture::x68000(&[other])
+            .check_disks(&[("Game.hdm", &disk)])
+            .verified,
+        0
+    );
+
+    // Another size never gets the header.
+    let long = [disk.as_slice(), &[0; 1024]].concat();
+    assert_eq!(
+        Fixture::x68000(&[as_dim(ONE_DISK, &long)])
+            .check_disks(&[("Game.hdm", &long)])
+            .verified,
+        0
+    );
+}
+
+#[test]
+fn an_x68000_game_counts_only_with_every_disk() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let listed = [as_dim(DISK_1, &one), as_dim(DISK_2, &two)];
+    let t = Fixture::x68000(&listed).check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+
+    let f = Fixture::x68000(&listed);
+    let t = f.check_disks(&[("a.hdm", &one)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(
+        facts.contains("disk 1 of 2 match, disk 2 not found"),
+        "{facts}"
+    );
+
+    let f = Fixture::x68000(&listed);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &raw_disk(9))]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("not in this catalogue: b.hdm"), "{facts}");
+}
+
+// ---- The same disks against libretro's copy of the TOSEC list: ClrMamePro
+// text whose game names leave out what tells disks and dumps apart.
+
+/// `(game, file, disk)` rows as that list writes them.
+fn libretro_list(rows: &[(&str, &str, &[u8])]) -> String {
+    let header = crate::dat::dim_contents::header();
+    let games: String = rows
+        .iter()
+        .map(|(game, file, disk)| {
+            let dim = [&header[..], disk].concat();
+            format!(
+                "game (\n\tname \"{game}\"\n\tpublisher \"Maker\"\n\treleaseyear 1990\n\trom ( name \"{file}\" size {} crc {:08X} sha1 {} )\n)\n",
+                dim.len(),
+                crc_of(&dim),
+                sha1_hex(&dim).to_uppercase()
+            )
+        })
+        .collect();
+    format!(
+        "clrmamepro (\n\tname \"Sharp - X68000\"\n\tdescription \"Sharp - X68000\"\n\tversion \"2026.11.14\"\n)\n\n{games}"
+    )
+}
+
+struct Download(String);
+impl crate::identity_source::managed_snapshot::ManagedSourceTransport for Download {
+    fn metadata(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+    ) -> Result<crate::identity_source::managed_snapshot::SourceResponseMetadata, String> {
+        Ok(
+            crate::identity_source::managed_snapshot::SourceResponseMetadata {
+                status: 200,
+                ..Default::default()
+            },
+        )
+    }
+    fn fetch(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _maximum_size: u64,
+        destination: &mut dyn Write,
+    ) -> Result<crate::identity_source::managed_snapshot::SourceResponseMetadata, String> {
+        destination
+            .write_all(self.0.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(
+            crate::identity_source::managed_snapshot::SourceResponseMetadata {
+                status: 200,
+                content_length: Some(self.0.len() as u64),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+impl Fixture {
+    /// `list` as a file of the person's own.
+    fn own_list(list: &str) -> Self {
+        let f = Self::new();
+        std::fs::write(&f.dat, list).unwrap();
+        f
+    }
+    /// `list` the way EmuWiz downloads and records libretro's X68000 list.
+    fn downloaded_list(list: &str) -> Self {
+        use crate::dat::libretro_source::{ALLOWED_HOST, download_with, source_for, systems};
+        let mut f = Self::new();
+        let system = systems()
+            .iter()
+            .find(|system| system.file == "Sharp - X68000.dat")
+            .unwrap();
+        let source = source_for(system).unwrap();
+        let root = f.dir.path().join("custom");
+        let resolver = crate::identity_source::net_policy::StaticResolver::new()
+            .with(ALLOWED_HOST, &["185.199.108.133".parse().unwrap()]);
+        let candidate = download_with(&source, &root, &resolver, &Download(list.into())).unwrap();
+        let store = crate::dat::custom_sources::CustomDatLifecycle::new(&source, &root).unwrap();
+        store.activate(&candidate).unwrap();
+        f.dat = store.active_dat_path().unwrap().unwrap();
+        f
+    }
+}
+
+const SHORT: &str = "Game (Disk 1) (Disk A)";
+const FILE_1: &str = "Game (1990)(Maker)(Disk 1 of 2)(Disk A).dim";
+const FILE_1_AGAIN: &str = "Game (1990)(Maker)(Disk 1 of 2)(Disk A)[a].dim";
+const FILE_2: &str = "Game (1990)(Maker)(Disk 2 of 2)(Disk B).dim";
+
+#[test]
+fn a_one_disk_x68000_game_is_verified_by_libretros_list() {
+    let disk = raw_disk(3);
+    let list = libretro_list(&[("Game", "Game (1990)(Maker).dim", &disk)]);
+    for f in [Fixture::own_list(&list), Fixture::downloaded_list(&list)] {
+        let t = f.check_disks(&[("Game.hdm", &disk)]);
+        assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+        assert_eq!(f.saved_state(1).unwrap().0, "verified_single_match");
+    }
+    for f in [Fixture::own_list(&list), Fixture::downloaded_list(&list)] {
+        let t = f.check_disks(&[("Game.hdm", &raw_disk(4))]);
+        assert_eq!(t.verified, 0);
+    }
+}
+
+#[test]
+fn an_x68000_game_counts_only_with_every_disk_of_the_downloaded_list() {
+    let (one, again, two) = (raw_disk(3), raw_disk(5), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        (SHORT, FILE_1_AGAIN, &again),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    // Either dump of the first disk, named alike in the list, goes with it.
+    for first in [&one, &again] {
+        let f = Fixture::downloaded_list(&list);
+        let t = f.check_disks(&[("a.hdm", first), ("b.hdm", &two)]);
+        assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+    }
+
+    let f = Fixture::downloaded_list(&list);
+    let t = f.check_disks(&[("a.hdm", &one)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(
+        facts.contains("disk 1 of 2 match, disk 2 not found"),
+        "{facts}"
+    );
+
+    let f = Fixture::downloaded_list(&list);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &raw_disk(9))]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("not in this catalogue: b.hdm"), "{facts}");
+}
+
+#[test]
+fn a_list_emuwiz_did_not_download_is_not_judged_as_tosecs() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let f = Fixture::own_list(&list);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.saved), (0, 0));
+
+    // Nor one put where the download was, with other contents, or without
+    // the record of the download.
+    let f = Fixture::downloaded_list(&list);
+    let digest = f.dat.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(f.resolved().tosec_download, Some(digest.clone()));
+    let record = f.dat.parent().unwrap().with_file_name("snapshots");
+    let record = record.join(format!("{digest}.json"));
+    let saved = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    assert_eq!(f.resolved().tosec_download, None);
+    std::fs::write(&record, saved).unwrap();
+    assert_eq!(f.resolved().tosec_download, Some(digest));
+    let mut other = Fixture::downloaded_list(&list);
+    let copy = other.dir.path().join("copy.dat");
+    std::fs::copy(&other.dat, &copy).unwrap();
+    other.dat = copy;
+    assert_eq!(other.resolved().tosec_download, None);
+}
+
+#[test]
+fn an_entry_of_the_downloaded_list_with_more_than_its_disk_is_not_whole() {
+    let disk = raw_disk(3);
+    let list = libretro_list(&[("Game", "Game (1990)(Maker).dim", &disk)]);
+    for more in [
+        "\trom ( name \"other.dim\" size 4 crc 00000001 )\n)\n",
+        "\tdisk ( name \"other\" sha1 00 )\n)\n",
+    ] {
+        let list = format!("{}{more}", list.strip_suffix(")\n").unwrap());
+        let t = Fixture::downloaded_list(&list).check_disks(&[("Game.hdm", &disk)]);
+        assert_eq!((t.verified, t.unchecked.len()), (0, 1), "{more}");
+        assert_eq!(t.unchecked[0].reason, EXACT_NOT_WHOLE, "{more}");
+    }
+}
+
+#[test]
+fn an_x68000_disk_behind_an_unknown_header_is_only_likely() {
+    let disk = raw_disk(3);
+    for change in crate::dat::dim_contents::OTHER_CRC_CHANGES {
+        let (name, ext, size, ..) = as_dim(ONE_DISK, &disk);
+        let listed = (
+            name,
+            ext,
+            size,
+            crc_of(&disk) ^ change,
+            sha1_hex(b"unknown"),
+        );
+        let f = Fixture::x68000(&[listed]);
+        let t = f.check_disks(&[("Game.hdm", &disk)]);
+        assert_eq!(t.verified, 0);
+        assert_eq!(f.saved_state(1).unwrap().0, "probable");
+    }
+}
+
+#[test]
+fn a_raw_disk_the_catalogue_lists_itself_keeps_its_ordinary_match() {
+    let disk = raw_disk(3);
+    let raw = (
+        "Raw (1990)(Maker)",
+        "hdm",
+        disk.len(),
+        crc_of(&disk),
+        sha1_hex(&disk),
+    );
+    let f = Fixture::x68000(&[raw, as_dim(ONE_DISK, &disk)]);
+    let t = f.check_disks(&[("Game.hdm", &disk)]);
+    assert_eq!(t.verified, 1, "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("Raw (1990)(Maker)"), "{facts}");
+    assert!(
+        !facts.contains(crate::dat::dim_contents::ALGORITHM),
+        "{facts}"
+    );
+}
+
+#[test]
+fn an_x68000_disk_listed_for_two_games_is_ambiguous() {
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[
+        as_dim(ONE_DISK, &disk),
+        as_dim("Other (1991)(Maker)", &disk),
+    ]);
+    let t = f.check_disks(&[("Game.hdm", &disk)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+}
+
+#[test]
+fn an_exact_raw_x68000_disk_states_its_system_only_while_unchanged() {
+    use crate::dat::dim_contents::PLATFORM;
+    let disk = raw_disk(3);
+    let system = |f: &Fixture| f.evidence().verified_systems.get(&1).cloned();
+
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.check_disks(&[("Game.hdm", &disk)]);
+    let path = f.root.join("game.zip");
+    let held = system(&f).expect("the match states the system");
+    assert_eq!(held.current_for(&path), Some(PLATFORM));
+    // One byte of the disk changes.
+    let mut changed = disk.clone();
+    changed[500_000] ^= 1;
+    f.zip_members("game.zip", &[("Game.hdm", &changed)]);
+    assert_eq!(held.current_for(&path), None);
+    assert_eq!(held.changed_since_verified(&path), Some(PLATFORM));
+    assert!(system(&f).is_none());
+
+    // Likely only: the CRC32 agrees, the SHA-1 does not.
+    let mut likely = as_dim(ONE_DISK, &disk);
+    likely.4 = sha1_hex(b"something else");
+    let f = Fixture::x68000(&[likely]);
+    f.check_disks(&[("Game.hdm", &disk)]);
+    assert!(system(&f).is_none());
+
+    // One disk of two, and one disk listed for two games.
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let f = Fixture::x68000(&[as_dim(DISK_1, &one), as_dim(DISK_2, &two)]);
+    f.check_disks(&[("a.hdm", &one)]);
+    assert!(system(&f).is_none());
+    let f = Fixture::x68000(&[
+        as_dim(ONE_DISK, &disk),
+        as_dim("Other Game (1991)(Maker)", &disk),
+    ]);
+    f.check_disks(&[("a.hdm", &disk)]);
+    assert!(system(&f).is_none());
+}
+
+#[test]
+fn a_match_by_disk_contents_confirms_only_an_x68000_game_from_an_x68000_list() {
+    use crate::dat::dim_contents::PLATFORM;
+    use crate::dat::identity::{confirms_x68000_by_dim_contents, identifies_system};
+    use crate::dat::library_identity_summary::{DatVerificationState, PersistedLibraryDatIdentity};
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.check_disks(&[("Game.hdm", &disk)]);
+    let saved: PersistedLibraryDatIdentity = serde_json::from_value(f.facts(1)).unwrap();
+    assert!(confirms_x68000_by_dim_contents(&saved, Some(PLATFORM)));
+    assert!(!identifies_system(&saved), "it never gives a game a system");
+    for recorded in [None, Some("NEC PC-9801"), Some("Unknown")] {
+        assert!(!confirms_x68000_by_dim_contents(&saved, recorded));
+    }
+
+    let refused = |change: &dyn Fn(&mut PersistedLibraryDatIdentity)| {
+        let mut other = saved.clone();
+        change(&mut other);
+        !confirms_x68000_by_dim_contents(&other, Some(PLATFORM))
+    };
+    assert!(refused(&|other| {
+        other.source.configured_platform = Some("NEC PC-9801".into());
+        other.source.catalogue_names = vec!["NEC PC-9801 - Games".into()];
+    }));
+    assert!(refused(&|other| {
+        other.verification_state = DatVerificationState::VerifiedSingleMatch {
+            algorithm: "MD5".into(),
+        };
+    }));
+    assert!(refused(&|other| {
+        other.completeness = crate::dat::library_identity_summary::DatAuditCompleteness::Partial;
+    }));
+    assert!(refused(&|other| {
+        other.ambiguous_candidates = vec!["Another Game".into()];
+    }));
+    assert!(refused(&|other| {
+        let mut second = other.matched_entries[0].clone();
+        second.game_name = "Another Game".into();
+        other.matched_entries.push(second);
+    }));
+}
+
+/// Adds a second file to the first game a catalogue lists.
+fn list_another_file(f: &Fixture, (name, ext, size, crc, sha1): Listed) {
+    let dat = std::fs::read_to_string(&f.dat).unwrap();
+    let rom = format!(
+        "<rom name=\"{name}.{ext}\" size=\"{size}\" crc=\"{crc:08x}\" sha1=\"{sha1}\"/></game>"
+    );
+    std::fs::write(&f.dat, dat.replacen("</game>", &rom, 1)).unwrap();
+}
+
+#[test]
+fn an_x68000_entry_with_two_files_is_never_verified_by_one_of_them() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let dim = [&crate::dat::dim_contents::header()[..], &one].concat();
+    // The raw disk behind the added header, and the DIM image itself, which
+    // matches directly.
+    for (name, body) in [("Game.hdm", &one), ("Game.dim", &dim)] {
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &one)]);
+        list_another_file(&f, as_dim("Second file", &two));
+        let t = f.check_disks(&[(name, body)]);
+        assert_eq!(
+            (t.verified, t.ambiguous),
+            (0, 1),
+            "{name}: {:?}",
+            t.unchecked
+        );
+        let (_, facts) = f.saved_state(1).unwrap();
+        assert!(facts.contains(crate::dat::dim_contents::PARTLY), "{facts}");
+        assert!(facts.contains("also lists Second file.dim"), "{facts}");
+    }
+
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &one)]);
+    list_another_file(&f, as_dim("Second file", &two));
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.ambiguous), (1, 0), "{:?}", t.unchecked);
+}
+
+#[test]
+fn two_whole_x68000_games_in_one_zip_are_not_one_game() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &one), as_dim("Other (1991)(Maker)", &two)]);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.no_match, t.saved), (0, 0, 0));
+    assert!(f.saved_state(1).is_none());
+}
+
+#[test]
+fn the_same_x68000_disk_twice_is_one_disk() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let f = Fixture::x68000(&[as_dim(DISK_1, &one), as_dim(DISK_2, &two)]);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &one)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("disk 2 not found"), "{facts}");
+}
+
+/// The disk keeps its own extension: the catalogue's `.dim` name is not one
+/// a raw image may get.
+#[test]
+fn a_loose_x68000_disk_matched_as_dim_is_not_offered_the_dim_name() {
+    use crate::dat::rename_plan::{ProposalState, RenamePlanContext, build_rename_plan};
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.add(1, "my disk.hdm", Some(&disk), Some("Sharp X68000"));
+    let read =
+        preview_library_verification(f.resolved(), f.db.clone(), "Sharp X68000".into(), None)
+            .unwrap()
+            .evaluate(
+                &TrustedRoots::none(),
+                &AtomicBool::new(false),
+                &|_| {},
+                AuditCacheConfig::Disabled,
+                true,
+            )
+            .unwrap();
+    assert_eq!(read.totals.verified, 1);
+    let plan = build_rename_plan(
+        &read.outcome,
+        &RenamePlanContext { generation: 1 },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let states: Vec<_> = plan.proposals.iter().map(|p| p.state).collect();
+    assert_eq!(states, [ProposalState::Unsupported]);
+}
+
+/// Two members with one exact name: the check hashes both, but neither can
+/// be read again by name.
+fn zip_with_a_disk_that_cannot_be_read_again(f: &Fixture, disk: &[u8]) {
+    f.add(1, "game.zip", Some(b"placeholder"), Some("Sharp X68000"));
+    f.zip_members("game.zip", &[("Game1.hdm", disk), ("Game2.hdm", disk)]);
+    let path = f.root.join("game.zip");
+    let mut zip = std::fs::read(&path).unwrap();
+    let mut renamed = 0;
+    for at in 0..zip.len() - 9 {
+        if &zip[at..at + 9] == b"Game2.hdm" {
+            zip[at + 4] = b'1';
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 2, "the local and the central name");
+    std::fs::write(&path, zip).unwrap();
+}
+
+#[test]
+fn an_x68000_disk_that_cannot_be_read_again_is_not_called_unlisted() {
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    zip_with_a_disk_that_cannot_be_read_again(&f, &disk);
+    let t = f.run_for("Sharp X68000");
+    assert_eq!((t.verified, t.no_match, t.ambiguous, t.saved), (0, 0, 0, 0));
+    assert_eq!(t.unchecked.len(), 1);
+    assert!(
+        t.unchecked[0]
+            .reason
+            .starts_with("Could not read content: "),
+        "{}",
+        t.unchecked[0].reason
+    );
+}
+
+/// What each reader reports, and whether it says something about the archive or
+/// only about this read.
+#[test]
+fn a_read_that_failed_is_told_apart_from_an_answer_about_the_archive() {
+    use crate::dat::archive::{
+        ArchiveMemberSourceError as Open, ArchivePassCompletion, ArchivePassStopReason,
+        lha::LhaError, rar::RarError,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game");
+    std::fs::write(&path, b"whole").unwrap();
+    let why = |path: &Path, reason| {
+        let archive = crate::dat::sources::audit_run::DatArchiveAudit {
+            archive_path: path.to_path_buf(),
+            outer_identity: None,
+            format: String::new(),
+            total_members: 0,
+            completion: ArchivePassCompletion::Incomplete { reason },
+            members: Vec::new(),
+            combined_identity: None,
+        };
+        read_failed(&archive, &AtomicBool::new(false))
+    };
+    let failed = |detail: String| ArchivePassStopReason::SourceError { detail };
+    let opening = |error: Open| failed(format!("{error:?}"));
+    let open = |detail: String| opening(Open::Open { detail });
+    let damaged = |detail: String| {
+        let status = crate::dat::archive::ArchiveMemberStatus::Corrupt { detail };
+        ArchivePassStopReason::MemberRefused { index: 0, status }
+    };
+
+    // RAR and LHA: listing the archive, and unpacking one file of it.
+    for reason in [
+        open(RarError::Timeout.to_string()),
+        failed(RarError::Timeout.to_string()),
+        open(LhaError::Timeout.to_string()),
+        damaged(LhaError::Timeout.to_string()),
+    ] {
+        assert_eq!(
+            why(&path, reason.clone()),
+            Some(TOOK_TOO_LONG),
+            "{reason:?}"
+        );
+    }
+    let gone = |code| std::io::Error::from_raw_os_error(code);
+    for reason in [
+        // ZIP.
+        open(format!("could not identify ZIP: {}", gone(5))),
+        // 7z keeps the error in its debug form.
+        opening(Open::Corrupt {
+            detail: format!("{:?}", gone(5)),
+        }),
+        // RAR and LHA.
+        open(
+            RarError::Io {
+                detail: gone(5).to_string(),
+            }
+            .to_string(),
+        ),
+        open(
+            LhaError::Open {
+                detail: gone(5).to_string(),
+            }
+            .to_string(),
+        ),
+    ] {
+        assert_eq!(
+            why(&path, reason.clone()),
+            Some(STORAGE_FAILED),
+            "{reason:?}"
+        );
+    }
+    assert_eq!(why(&path, open(gone(13).to_string())), Some(NOT_ALLOWED));
+    assert_eq!(
+        why(&path, ArchivePassStopReason::OuterFileChanged),
+        Some(CHANGED_OR_GONE)
+    );
+
+    // Answers about the archive, on a file that cannot be read at all: it is
+    // not even tried.
+    let missing = dir.path().join("missing");
+    for reason in [
+        opening(Open::Encrypted),
+        opening(Open::Unsupported {
+            detail: "no RAR program".into(),
+        }),
+        opening(Open::RefusedLimits {
+            reason: "listing output",
+        }),
+        failed(crate::dat::archive::limits::too_many_files()),
+    ] {
+        assert_eq!(why(&missing, reason.clone()), None, "{reason:?}");
+    }
+    // Damaged without a cause: the file itself decides.
+    let unclear = || damaged("decoded 1 bytes of the 5 declared".into());
+    assert_eq!(why(&missing, unclear()), Some(STORAGE_FAILED));
+    assert_eq!(why(&path, unclear()), None);
+}
+
+// ---- An entry that lists one file is not yet a whole game.
+
+/// The first game's saved state, by the check of the library and by checking
+/// the folder from the DATs page, which saves what the audit found.
+fn both_ways(make: impl Fn() -> Fixture, platform: &str, files: &[(&str, &[u8])]) -> [String; 2] {
+    let prepare = || {
+        let f = make();
+        f.add(1, "game.zip", Some(b"placeholder"), Some(platform));
+        f.zip_members("game.zip", files);
+        f
+    };
+    let state = |f: &Fixture| f.saved_state(1).map_or("none".into(), |(state, _)| state);
+    let checked = prepare();
+    checked.run_for(platform);
+    let page = prepare();
+    crate::dat::dim_contents::TEST_MANAGED_ROOT.set(Some(page.dir.path().to_path_buf()));
+    let outcome = run_dat_audit_with_targets(
+        &DatAuditRequest {
+            source_id: "synthetic".into(),
+            source_display_name: "Synthetic".into(),
+            dat_path: page.dat.clone(),
+            dat_kind: DatSourceKind::File,
+            scan_root: page.root.clone(),
+            limits: DatLimits::default(),
+            policy: None,
+            platform: Some(platform.into()),
+        },
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+        AuditCacheConfig::Disabled,
+        &AuditTargets::FolderWalk,
+    );
+    crate::dat::dim_contents::TEST_MANAGED_ROOT.set(None);
+    Database::open_or_create(&page.db)
+        .unwrap()
+        .persist_library_dat_identities_and_platforms_from_audit(&outcome.unwrap(), 1)
+        .unwrap();
+    [state(&checked), state(&page)]
+}
+
+/// `(game, file, contents)` rows as libretro's list for `system` writes them.
+fn list_for(system: &str, rows: &[(&str, &str, &[u8])]) -> String {
+    let games: String = rows
+        .iter()
+        .map(|(game, file, body)| {
+            format!(
+                "game (\n\tname \"{game}\"\n\trom ( name \"{file}\" size {} crc {:08X} sha1 {} )\n)\n",
+                body.len(),
+                crc_of(body),
+                sha1_hex(body).to_uppercase()
+            )
+        })
+        .collect();
+    format!("clrmamepro (\n\tname \"{system}\"\n\tdescription \"{system}\"\n)\n\n{games}")
+}
+
+const VERIFIED: &str = "verified_single_match";
+
+#[test]
+fn one_disk_of_several_is_never_verified_by_a_list_of_the_persons_own() {
+    let disk = raw_disk(3);
+    // The list knows the first disk only, and says so in either name.
+    for (game, file) in [
+        ("Game (Disk 1 of 2)", "Game (1990)(Maker)(Disk 1 of 2).dim"),
+        ("Game", "Game (1990)(Maker)(Disk 1 of 2).dim"),
+        ("GAME (DISK A)", "GAME.dim"),
+        ("Game", "Game (1990)(Maker)[Side B].dim"),
+    ] {
+        let list = libretro_list(&[(game, file, &disk)]);
+        for state in both_ways(|| Fixture::own_list(&list), X68000, &[("a.hdm", &disk)]) {
+            assert_ne!(state, VERIFIED, "{game} / {file}");
+        }
+    }
+}
+
+const X68000: &str = "Sharp X68000";
+
+#[test]
+fn one_disk_of_several_is_never_verified_by_the_downloaded_list() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let make = || Fixture::downloaded_list(&list);
+    assert_eq!(
+        both_ways(make, X68000, &[("a.hdm", &one)]),
+        ["conflicting"; 2]
+    );
+    let both: [(&str, &[u8]); 2] = [("a.hdm", &one), ("b.hdm", &two)];
+    assert_eq!(both_ways(make, X68000, &both), [VERIFIED; 2]);
+}
+
+#[test]
+fn exact_files_that_may_not_be_the_whole_game_are_said_to_be_that() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let both: [(&str, &[u8]); 3] = [("a.hdm", &one), ("b.hdm", &two), ("read me.txt", b"hello")];
+    for disks in [&both[..1], &both[..]] {
+        let t = Fixture::own_list(&list).check_disks(disks);
+        assert_eq!((t.verified, t.unchecked.len()), (0, 1));
+        assert_eq!(t.unchecked[0].reason, EXACT_NOT_WHOLE);
+    }
+    // Not when something in it is not in the list.
+    let t = Fixture::own_list(&list).check_disks(&[("a.hdm", &one), ("b.hdm", &raw_disk(9))]);
+    assert_ne!(t.unchecked[0].reason, EXACT_NOT_WHOLE);
+}
+
+#[test]
+fn a_file_the_downloaded_list_does_not_name_as_whole_is_never_verified() {
+    let dim = [&crate::dat::dim_contents::header()[..], &raw_disk(3)].concat();
+    let state = |rows: &[(&str, &str, &[u8])]| {
+        let list = libretro_list(rows);
+        let member = [(rows[0].1, dim.as_slice())];
+        both_ways(|| Fixture::downloaded_list(&list), X68000, &member)
+    };
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    // Checked the same way, an ordinary game of one disk is verified.
+    let whole = ("Game", "Game (1990)(Maker).dim", &one[..]);
+    assert_eq!(state(&[whole]), [VERIFIED; 2]);
+    for file in [
+        "Game (1990)(Maker)(JP)(Disk A).hfe",
+        "Game[X68000](1of2)83.1.raw",
+        "Game (1990)(Maker)[city data 2].dim",
+        "Game (1990)(Maker)[map data].dim",
+        "Game (1990)(Maker)(Something nobody foresaw).dim",
+        "Game Part 2 (1990)(Maker).dim",
+        "ZZZ-UNK-A.dim",
+    ] {
+        for state in state(&[("Game", file, &one)]) {
+            assert_ne!(state, VERIFIED, "{file}");
+        }
+    }
+    // Nor the game such a file belongs to.
+    let states = state(&[whole, ("Game", "Game (1990)(Maker)[map data].dim", &two)]);
+    assert!(states.iter().all(|state| state != VERIFIED), "{states:?}");
+}
+
+#[test]
+fn parts_that_only_show_beside_each_other_are_never_verified() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        ("Game", "Game (1990)(Maker)[city data 1].dim", &one),
+        ("Game", "Game (1990)(Maker)[city data 2].dim", &two),
+    ]);
+    for state in both_ways(|| Fixture::own_list(&list), X68000, &[("a.hdm", &one)]) {
+        assert_ne!(state, VERIFIED);
+    }
+}
+
+#[test]
+fn one_track_is_never_verified_as_the_whole_disc() {
+    let track = body(2352 * 20, 7);
+    for file in ["Disc Game (USA) (Track 02).bin", "Disc Game (USA).bin"] {
+        // The same list does verify a game it has whole.
+        let (image, disc) = ("Other Game (USA).cdi", body(4096, 9));
+        let list = list_for(
+            "Sega - Dreamcast",
+            &[
+                ("Disc Game (USA)", file, &track),
+                ("Other Game (USA)", image, &disc),
+            ],
+        );
+        let make = || Fixture::own_list(&list);
+        for state in both_ways(make, "Dreamcast", &[(file, &track)]) {
+            assert_ne!(state, VERIFIED, "{file}");
+        }
+        assert_eq!(
+            both_ways(make, "Dreamcast", &[(image, &disc)]),
+            [VERIFIED; 2]
+        );
+    }
+}
+
+#[test]
+fn a_whole_game_in_one_file_is_verified_either_way() {
+    let disk = raw_disk(3);
+    for file in [
+        "Game (1990)(Maker).dim",
+        "Game (1990)(Maker)(Disk 1 of 1)[a].dim",
+    ] {
+        let list = libretro_list(&[("Game", file, &disk)]);
+        for make in [Fixture::own_list, Fixture::downloaded_list] {
+            let states = both_ways(|| make(&list), X68000, &[("a.hdm", &disk)]);
+            assert_eq!(states, [VERIFIED; 2], "{file}");
+        }
+    }
+    let rom = body(32 * 1024, 5);
+    let name = "Cart Game (USA).md";
+    let list = list_for(
+        "Sega - Mega Drive - Genesis",
+        &[("Cart Game (USA)", name, &rom)],
+    );
+    let states = both_ways(|| Fixture::own_list(&list), "MegaDrive", &[(name, &rom)]);
+    assert_eq!(states, [VERIFIED; 2]);
+}
+
+#[test]
+fn several_disks_are_saved_under_the_games_name() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let listed = [as_dim(DISK_1, &one), as_dim(DISK_2, &two)];
+    for f in [Fixture::downloaded_list(&list), Fixture::x68000(&listed)] {
+        f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+        let facts: serde_json::Value = serde_json::from_str(&f.saved_state(1).unwrap().1).unwrap();
+        assert_eq!(
+            facts["canonical"]["canonical_dat_name"],
+            "Game (1990)(Maker)"
+        );
+        // The entry that matched is still the one the list has.
+        let entry = facts["matched_entries"][0]["game_name"].as_str().unwrap();
+        assert!(entry.contains("(Disk 1"), "{entry}");
+    }
+}
+
+/// An IIGS list belongs to Apple IIGS: the same made-up disk image, matched
+/// by a small list, is verified under the right system before the move to
+/// Apple IIGS (an Apple II game is not in its population), after it, and
+/// the stored result is untouched by the move and by its Undo.
+#[test]
+fn an_iigs_list_verifies_only_apple_iigs_and_survives_the_move_and_its_undo() {
+    let mut f = Fixture::new();
+    f.write_dat("Apple IIGS - Games - [2MG]");
+    std::fs::create_dir(f.root.join("apple-iigs")).unwrap();
+    f.add(
+        1,
+        "apple-iigs/a.tap",
+        Some(b"matching synthetic tape"),
+        Some("Apple II"),
+    );
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE platform_assignments SET source = 'folder_alias' WHERE archive_id = 1",
+            [],
+        )
+        .unwrap();
+    let totals = |platform: &str| {
+        preview_library_verification(f.resolved(), f.db.clone(), platform.into(), None).map(
+            |preview| {
+                preview
+                    .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+                    .unwrap()
+            },
+        )
+    };
+    // An IIGS list is never used for an Apple II game.
+    assert!(totals("Apple II").is_err());
+    // The folder name moves the game to Apple IIGS; the check verifies it there.
+    let store = f.dir.path().join("store");
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    let looked = crate::folder_redetect::look_again_if_due(&mut db, &f.db, &store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.set, 1);
+    assert_eq!(totals("Apple IIGS").unwrap().verified, 1);
+    // Undo puts it back as Apple II; the saved result is still there and an
+    // Apple II check still refuses the IIGS list instead of changing it.
+    assert_eq!(
+        crate::folder_redetect::undo(&mut db, &f.db, &store).unwrap(),
+        1
+    );
+    assert!(totals("Apple II").is_err());
+    let kept: i64 = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM library_dat_identities WHERE archive_id = 1 \
+             AND verification_state = 'verified_single_match'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+}

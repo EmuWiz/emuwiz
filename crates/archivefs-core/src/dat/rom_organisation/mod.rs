@@ -33,6 +33,7 @@
 
 pub mod disc_set_rename;
 pub mod disc_sets;
+mod game_groups;
 pub mod game_rename;
 pub mod link_target;
 pub mod model;
@@ -40,6 +41,7 @@ pub mod name_sources;
 pub mod permission_preflight;
 pub mod plan;
 pub mod playlist_follow;
+mod playlist_follow_tags;
 pub mod protected_catalogue;
 pub mod rename_guard;
 pub(crate) mod run_cache;
@@ -56,10 +58,13 @@ mod game_rename_tests;
 #[cfg(test)]
 mod linked_library_tests;
 #[cfg(test)]
-mod rename_guard_tests;
+pub(crate) mod rename_guard_tests;
 #[cfg(test)]
 mod tests;
 
+/// The journal markers of an organisation entry that is a set member or a
+/// save, not a game of its own (the Organise page counts games without them).
+pub use crate::database::organisation_paths::{COMPANION_KEY, SAVE_KEY};
 pub use disc_sets::{disc_set_of, hold_disc_sets_together, refuse_partial_disc_sets};
 pub use model::{
     DeferredCapture, OrganisationMode, OrganisationPlan, OrganisationPlanEntry, OrganisationStatus,
@@ -70,11 +75,11 @@ pub use plan::{
     layout_folder_in, layout_folder_with,
 };
 pub use transaction::{
-    BUILD_CANCELLED, OrganisationRollbackOutcome, PlatformCorrection,
+    BUILD_CANCELLED, NO_APPROVED_ENTRIES, OrganisationRollbackOutcome, PlatformCorrection,
     apply_organisation_transaction, bind_organisation_transaction, build_organisation_transaction,
     build_organisation_transaction_cancellable, disc_sets_not_ready_to_undo,
-    is_organisation_transaction, open_history_transaction_for_undo, prepare_organisation_catalogue,
-    prepare_organisation_catalogue_with_platforms, revalidate_organisation_plan,
-    rollback_organisation_transaction, undo_blocker, undo_can_wait_in_history,
-    undo_overlap_refusal,
+    is_organisation_transaction, kept_file_names, open_history_transaction_for_undo,
+    prepare_organisation_catalogue, prepare_organisation_catalogue_with_platforms,
+    revalidate_organisation_plan, rollback_organisation_transaction, undo_blocker,
+    undo_can_wait_in_history, undo_overlap_refusal,
 };

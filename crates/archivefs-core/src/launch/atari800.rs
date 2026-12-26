@@ -221,7 +221,12 @@ pub fn isolated_config_seed(_machine: Atari800Machine, basic: bool) -> String {
 /// returned without choosing a winner or machine model. A `PATH` symlink is
 /// reported with its eligible target, not followed (see `native_support`).
 pub fn discover_executables(explicit: &[PathBuf], path_env: Option<&OsStr>) -> ExecutableDiscovery {
-    super::native_support::discover_executables(explicit, path_env, &[ADAPTER_ID])
+    super::native_support::discover_executables_choosing(
+        "Atari800",
+        explicit,
+        path_env,
+        &[ADAPTER_ID],
+    )
 }
 
 /// Upstream's read-only version option is `-v` (it prints the version and

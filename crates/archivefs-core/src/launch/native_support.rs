@@ -168,6 +168,39 @@ pub fn discover_executables(
     found
 }
 
+/// [`discover_executables`] for an emulator whose copy the player can choose
+/// in Emulator Setup (`emulator_id` is the id the choice is saved under).
+/// With a choice in force the chosen program is also looked at, wherever it
+/// is, and only it is offered; a chosen program that is gone, or choices
+/// that cannot be read, offer nothing, so the caller refuses instead of
+/// starting another copy. With no choice nothing changes.
+pub fn discover_executables_choosing(
+    emulator_id: &str,
+    explicit: &[PathBuf],
+    path_env: Option<&OsStr>,
+    names: &[&str],
+) -> ExecutableDiscovery {
+    let chosen = crate::emulator_install_choice::get_in_force(emulator_id)
+        .and_then(|choice| choice.path().map(Path::to_path_buf));
+    let mut listed = explicit.to_vec();
+    if let Some(chosen) = chosen
+        && !listed.contains(&chosen)
+    {
+        listed.push(chosen);
+    }
+    let mut found = discover_executables(&listed, path_env, names);
+    found.executables = crate::emulator_install_choice::prefer_chosen(
+        emulator_id,
+        found.executables,
+        PathBuf::as_path,
+    );
+    if crate::emulator_install_choice::get_in_force(emulator_id).is_some() {
+        // A symlink refused beside a chosen program is not that program.
+        found.symlink_refusals.clear();
+    }
+    found
+}
+
 /// The first `count` bytes of a planned source, read through a no-follow
 /// descriptor and only if it is still the file that was captured.
 pub fn read_prefix(source: &SourceProvenance, count: usize) -> io::Result<Vec<u8>> {

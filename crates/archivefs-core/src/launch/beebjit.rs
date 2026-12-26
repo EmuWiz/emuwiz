@@ -369,6 +369,10 @@ pub enum InstallationError {
     RomsNotFound {
         executable: PathBuf,
     },
+    /// More than one beebjit is installed and none is chosen.
+    Several {
+        executables: Vec<PathBuf>,
+    },
 }
 
 impl InstallationError {
@@ -376,6 +380,14 @@ impl InstallationError {
         match self {
             Self::NotInstalled => format!(
                 "beebjit, the BBC Micro emulator EmuWiz uses, is not installed. Its official home is {OFFICIAL_SOURCE}, where its author explains how to build it. Put the finished `beebjit` program, with its `roms` folder beside it, in {INSTALL_FOLDER} in your home folder, then re-check. EmuWiz does not supply the BBC's ROMs."
+            ),
+            Self::Several { executables } => format!(
+                "More than one beebjit is installed ({}). Choose the one to use in Emulator Setup (\"Use this installation\"); EmuWiz will not pick one by name.",
+                executables
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Self::RomsNotFound { executable } => format!(
                 "beebjit was found at {}, but the BBC's ROMs were not ({}). They belong in beebjit's own `roms` folder: put that folder beside the program, or in {INSTALL_FOLDER} in your home folder, then re-check. beebjit's official home is {OFFICIAL_SOURCE}. EmuWiz does not supply these ROMs.",
@@ -446,7 +458,60 @@ pub fn discover() -> Result<Installation, InstallationError> {
         rom_roots.insert(1, home.join(".local/share/beebjit"));
     }
     search.extend(rom_roots.iter().cloned());
-    discover_in(&search, &rom_roots)
+    discover_choosing(search, &rom_roots)
+}
+
+/// [`discover_in`] after the player's choice in Emulator Setup: the chosen
+/// copy is the only one used; one that has gone uses none (another copy never
+/// stands in for it); several copies and none chosen are refused as
+/// [`InstallationError::Several`] (never the first by name); a single copy is
+/// used as before.
+pub fn discover_choosing(
+    search: Vec<PathBuf>,
+    rom_roots: &[PathBuf],
+) -> Result<Installation, InstallationError> {
+    let mut programs: Vec<PathBuf> = Vec::new();
+    for directory in search.iter().filter(|directory| directory.is_absolute()) {
+        let program = directory.join(EXECUTABLE);
+        if !is_executable(&program) {
+            continue;
+        }
+        let same = |other: &PathBuf| match (
+            std::fs::canonicalize(other),
+            std::fs::canonicalize(&program),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => *other == program,
+        };
+        if !programs.iter().any(same) {
+            programs.push(program);
+        }
+    }
+    let chosen = crate::emulator_install_choice::get_in_force("beebjit");
+    if let Some(chosen) = chosen
+        .as_ref()
+        .and_then(|choice| choice.path().map(Path::to_path_buf))
+        && chosen.file_name().is_some_and(|name| name == EXECUTABLE)
+        && is_executable(&chosen)
+        && !programs.contains(&chosen)
+    {
+        programs.push(chosen);
+    }
+    let programs =
+        crate::emulator_install_choice::prefer_chosen("beebjit", programs, PathBuf::as_path);
+    if chosen.is_none() && programs.len() > 1 {
+        return Err(InstallationError::Several {
+            executables: programs,
+        });
+    }
+    let search: Vec<PathBuf> = programs
+        .iter()
+        .filter_map(|program| program.parent().map(Path::to_path_buf))
+        .collect();
+    if search.is_empty() {
+        return Err(InstallationError::NotInstalled);
+    }
+    discover_in(&search, rom_roots)
 }
 
 /// beebjit places its code at fixed addresses and, about once in two hundred
@@ -672,7 +737,7 @@ fn keep_disc(
             kept.disk.display()
         ));
     }
-    let use_now = match CardWriteLease::acquire(&kept.disk, None) {
+    let use_now = match disc_lease(&kept.disk) {
         CardLeaseAttempt::Held(_) => EmulatorQuiescence::Closed,
         CardLeaseAttempt::Writers => EmulatorQuiescence::CardInUse,
         CardLeaseAttempt::Changed => EmulatorQuiescence::Unknown,
@@ -699,6 +764,27 @@ fn keep_disc(
             "EmuWiz cannot check whether another program has this game's saved disc open, so it was not started: two at once could overwrite each other's saves. The disc is {}",
             kept.disk.display()
         )),
+    }
+}
+
+/// How long a disc that looks open is asked about again before the start is
+/// refused.
+const LEASE_PATIENCE: Duration = Duration::from_millis(500);
+
+/// The lease on the kept disc, waited for a little longer than
+/// [`CardWriteLease::acquire`] does by itself. On a busy computer a process
+/// started just now (by any thread) can keep a copy of a handle that was
+/// already closed for longer than that, until it executes. Only "open
+/// elsewhere" is asked again; a disc that stays open is still refused.
+fn disc_lease(disc: &Path) -> CardLeaseAttempt {
+    let deadline = std::time::Instant::now() + LEASE_PATIENCE;
+    loop {
+        match CardWriteLease::acquire(disc, None) {
+            CardLeaseAttempt::Writers if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            answer => return answer,
+        }
     }
 }
 

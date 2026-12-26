@@ -18,6 +18,7 @@ fn guidance(action: VerificationAction) -> Guidance {
         reason: "Saved fixture state",
         explanation: "Review the existing preview before confirming a check.".into(),
         action,
+        checked: None,
     }
 }
 
@@ -145,6 +146,11 @@ fn verification_actions_reuse_existing_routes_and_preserve_saved_state() {
             VerificationAction::Recheck,
             "Re-check this game",
             Route::GameCheck(game.archive.id),
+        ),
+        (
+            VerificationAction::AddCatalogue,
+            "Add a catalogue",
+            Route::Section(Section::Dat),
         ),
         (
             VerificationAction::Review,

@@ -234,8 +234,8 @@ impl App {
         let gap = if compact { 10.0 } else { 16.0 };
         self.home_front_hero(ui, first_run);
         ui.add_space(gap);
+        self.folder_names_notice_row(ui);
         self.home_figure_row(ui);
-        self.home_storage(ui);
         self.folder_check_cards(ui);
         ui.add_space(gap - 8.0);
         let width = ui.available_width();
@@ -264,6 +264,8 @@ impl App {
             ui.add_space(gap);
             self.home_quick_actions(ui);
         }
+        // One line below the games and actions, not above them.
+        self.home_storage(ui);
         ui.add_space(gap);
         if compact {
             self.home_setup_strip(ui);

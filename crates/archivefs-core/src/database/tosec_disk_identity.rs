@@ -116,11 +116,13 @@ impl Database {
                 continue;
             }
             ambiguous |= summary.is_ambiguous();
-            named.extend(summary.canonical.canonical_dat_name.clone());
+            named.extend(summary.title_name().map(str::to_string));
             let strong = matches!(&summary.verification_state,
                 DatVerificationState::VerifiedSingleMatch { algorithm }
                     if STRONG_HASHES.contains(&algorithm.as_str()));
-            if !strong || persisted.archive_member.is_some() {
+            // A title a person chose among entries for the same bytes is theirs,
+            // not the catalogue's: it is never launch identity.
+            if !strong || persisted.archive_member.is_some() || persisted.person_choice.is_some() {
                 continue;
             }
             if persisted.file_state_for_path(path) != DiscFileState::Unchanged {
@@ -128,7 +130,7 @@ impl Database {
                 continue;
             }
             if let (Some(name), Some(revision), Some(digest), Some(algorithm), Some(value)) = (
-                summary.canonical.canonical_dat_name.clone(),
+                summary.title_name().map(str::to_string),
                 summary.source.source_revision.clone(),
                 summary.source.catalogue_sha256.clone(),
                 summary.hash_evidence.matched_algorithm.clone(),

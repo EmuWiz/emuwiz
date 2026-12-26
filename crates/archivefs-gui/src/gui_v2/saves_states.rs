@@ -4,6 +4,10 @@
 //! neutral records into a compact, beginner-friendly view. Restore/export
 //! actions use the established PS2 Save Vault embedded in this Blue page.
 
+/// EmuWiz's own picture for the Save Centre: an original handheld under blossom
+/// (scripts/art/hero_save_centre.py OUT.jpg handheld).
+const HERO: &[u8] = include_bytes!("../../assets/hero_save_centre_handheld.jpg");
+
 use super::{
     App,
     imagery::{EmptyArt, empty_state},
@@ -19,6 +23,8 @@ use archivefs_core::persistent_state_inventory::{
 use archivefs_core::sram_provenance::{CheatTrackingFailure, CheatTrackingNotice};
 use eframe::egui;
 
+use super::nav_groups::NavIcon;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Filter {
     #[default]
@@ -30,12 +36,19 @@ pub(super) enum Filter {
     NeedsAttention,
 }
 
+/// The entry in `changing` for a save write outside the worker's commands
+/// (never an activity id: those count up from 1).
+const OUTSIDE_WRITE: u64 = u64::MAX;
+
 #[derive(Default)]
 pub(super) struct SavesStatesState {
     pub(super) inventory: Option<PersistentStateInventory>,
     pub(super) vault_open: bool,
     pub(super) vault_advanced: bool,
     pub(super) loading: bool,
+    /// When the running check started (the window's clock only): a check
+    /// that runs long says so ([`LONG_CHECK`]).
+    pub(super) check_started: Option<std::time::Instant>,
     pub(super) job: Option<u64>,
     pub(super) generation: u64,
     pub(super) observed_completion: u64,
@@ -57,17 +70,72 @@ pub(super) struct SavesStatesState {
     pub(super) state_names: archivefs_core::save_library::state_names::Associations,
     /// Each listed state's file-name match, as the inventory worker found it.
     pub(super) name_matches: NameMatches,
+    /// [`ps1_unique_serials`] for (game, library number); see
+    /// [`SavesStatesState::ps1_unique`].
+    pub(super) ps1_unique: Option<((i64, u64), Ps1Unique)>,
+    /// Outside save writes finished when the page last looked
+    /// ([`SavesStatesState::follow_outside_writes`]).
+    pub(super) outside_finished: u64,
+    /// When the library load the page may be waiting for began.
+    pub(super) library_load_started: Option<std::time::Instant>,
+    /// The list was checked before the library was there ("Look for saves
+    /// now"): checked again as soon as it is.
+    pub(super) before_library: bool,
     /// The games each listed save could belong to by name (likely matches
     /// and same-file-name games), worked out once by the inventory worker.
     pub(super) suggestions: NameSuggestions,
-    /// The library the last inventory was matched against. A different one
-    /// (a rescan, an upgrade, a repair) means the matches and suggestions
-    /// above are re-worked by a fresh inventory, never per frame.
-    pub(super) matched_library: Option<usize>,
+    /// The library number (`App::library_number`) the last inventory was
+    /// matched against. A different library (a rescan, a rename, an upgrade,
+    /// a repair) means a fresh inventory, never per frame. The same load's
+    /// catalogue results completing its first rows keep the number: nothing
+    /// the check reads changes then (names, paths, ids, identity reports are
+    /// in the first rows), so the save folders are not read a second time.
+    pub(super) matched_library: Option<u64>,
+    /// When the list shown is the kept last check (not this run's own):
+    /// when that check finished. None once a fresh check has arrived.
+    pub(super) kept_from: Option<i64>,
+    /// The kept last check, read once by a short worker thread.
+    pub(super) kept_read:
+        Option<std::sync::mpsc::Receiver<Option<super::save_centre_kept::KeptCheck>>>,
+    pub(super) kept_tried: bool,
+    /// Commands changing saves that have not finished (restore, Undo, a
+    /// copy, a remembered choice): no check starts while one runs.
+    pub(super) changing: std::collections::BTreeSet<u64>,
+    /// Commands that change what is listed only once they finish (a local
+    /// copy, a remembered choice): checks go on while they run; when one
+    /// ends, a running check is dropped and the list is checked again
+    /// quietly, buttons kept (review C R3, R5).
+    pub(super) quiet_changes: std::collections::BTreeSet<u64>,
+    pub(super) recheck_quietly: bool,
+    /// Remembered-choice jobs still writing the choices file: a check that
+    /// read the file before is never taken over meanwhile, or the next
+    /// choice would write the file without this one (review C N1).
+    pub(super) choices_writing: std::collections::BTreeSet<u64>,
+    /// "EmuWiz is finishing another save step": said on its own, never as a
+    /// failed check (review C L4).
+    pub(super) step_busy: Option<String>,
+    /// The library number the kept list's game names were worked out for.
+    pub(super) kept_rows_for: Option<u64>,
+    /// Goes up when such a command starts and again when it ends, and when
+    /// a running check is stopped: a result asked for under another number
+    /// is never shown or kept.
+    pub(super) change_epoch: u64,
+    /// The list shown is from before a save changed; it is checked again,
+    /// and nothing on it can be acted on until that check is in.
+    pub(super) recheck_after_change: bool,
+    /// The change number the last check started under (one try per change,
+    /// so a failing check is not started again every frame).
+    pub(super) started_epoch: Option<u64>,
+    /// Stops the running check early (see `Command::PersistentStateInventory`).
+    pub(super) cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What an unmatched save's own contents suggest, read by the worker.
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
     pub(super) modified: super::save_centre_rows::Modified,
+    /// The console of each RetroArch memory card, read by the inventory worker.
+    pub(super) card_looks: super::save_centre_rows::CardLooks,
+    /// "Forget this drive" for disconnected drives (records only).
+    pub(super) forget: super::forget_drive::State,
     /// The library game each listed save is verifiably tied to (the same
     /// identity rule as the per-game page), for its name and cover.
     pub(super) row_games: super::save_centre_rows::RowGames,
@@ -80,6 +148,179 @@ pub(super) struct SavesStatesState {
     pub(super) tracking: super::save_tracking::State,
 }
 
+impl SavesStatesState {
+    /// A command that changes saves is starting: a running check is stopped
+    /// and its result will not be used; the list is checked again after.
+    pub(super) fn change_started(&mut self, id: u64) {
+        self.changing.insert(id);
+        self.supersede_running_check();
+        self.recheck_after_change = true;
+    }
+
+    /// A command that changes the list only once it finishes is starting.
+    pub(super) fn quiet_change_started(&mut self, id: u64) {
+        self.quiet_changes.insert(id);
+    }
+
+    /// A job writing the remembered choices is starting: checks may run,
+    /// but none is taken over until it has finished.
+    pub(super) fn choices_write_started(&mut self, id: u64) {
+        self.choices_writing.insert(id);
+        self.quiet_changes.insert(id);
+    }
+
+    /// Follows the save writes made outside the worker's commands (PS2 Save
+    /// Vault, Save Editor; see [`crate::save_writes`]): while one runs it
+    /// counts as a change like the page's own, and one that finished since
+    /// the last look makes the list from before.
+    pub(super) fn follow_outside_writes(&mut self, (running, finished): (u64, u64)) {
+        if running > 0 {
+            if self.changing.insert(OUTSIDE_WRITE) {
+                self.supersede_running_check();
+                self.recheck_after_change = true;
+            }
+        } else if self.changing.remove(&OUTSIDE_WRITE) || finished != self.outside_finished {
+            self.supersede_running_check();
+            self.recheck_after_change = true;
+        }
+        self.outside_finished = finished;
+    }
+
+    /// A command that changed saves has ended (whatever its outcome).
+    pub(super) fn change_finished(&mut self, id: u64) {
+        if self.changing.remove(&id) {
+            self.supersede_running_check();
+            self.recheck_after_change = true;
+        } else if self.quiet_changes.remove(&id) {
+            self.choices_writing.remove(&id);
+            self.supersede_running_check();
+            self.recheck_quietly = true;
+            self.step_busy = None;
+        }
+    }
+
+    /// The selected game's uniquely claimed PS1 serials, when worked out for
+    /// this game and library; `None` means work them out afresh.
+    pub(super) fn ps1_unique(&self, game_id: i64, library_number: u64) -> Option<&Ps1Unique> {
+        self.ps1_unique
+            .as_ref()
+            .filter(|(key, _)| *key == (game_id, library_number))
+            .map(|(_, unique)| unique)
+    }
+
+    /// The list on screen is from before (the kept last check, or before a
+    /// save changed): nothing that decides from it (backups, restore points)
+    /// is read for it, and no action is offered on it.
+    pub(super) fn showing_past_list(&self) -> bool {
+        self.kept_from.is_some() || (self.recheck_after_change && self.changing.is_empty())
+    }
+
+    /// A fresh check was shown: what was read for the list before it (backup
+    /// history, restore points, untied saves) is read again for this one.
+    pub(super) fn fresh_list_shown(&mut self) {
+        self.kept_from = None;
+        self.kept_read = None;
+        self.recheck_after_change = false;
+        self.recheck_quietly = false;
+        self.snapshots.loaded_for = None;
+        self.snapshots.untied.for_key = None;
+        self.card_restore.loaded_for = None;
+    }
+
+    /// Whatever check runs now is from before: it stops at its next step
+    /// and its result is dropped by the change number.
+    pub(super) fn supersede_running_check(&mut self) {
+        self.change_epoch = self.change_epoch.wrapping_add(1);
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A finished check may be shown: asked for under the current change
+    /// number, with nothing changing saves now.
+    pub(super) fn accepts_check(&self, generation: u64, change_epoch: u64) -> bool {
+        self.accepts_check_given(generation, change_epoch, crate::save_writes::status())
+    }
+
+    /// [`Self::accepts_check`], with the outside writes as they are now: one
+    /// running, or one finished that the page has not followed yet, means
+    /// the check may have read a save half written or from before.
+    pub(super) fn accepts_check_given(
+        &self,
+        generation: u64,
+        change_epoch: u64,
+        (running, finished): (u64, u64),
+    ) -> bool {
+        generation == self.generation
+            && change_epoch == self.change_epoch
+            && self.changing.is_empty()
+            && self.choices_writing.is_empty()
+            && running == 0
+            && finished == self.outside_finished
+    }
+
+    /// A save changed since the list was checked, and no check has been
+    /// started for that yet.
+    pub(super) fn wants_recheck(&self) -> bool {
+        (self.recheck_after_change || self.recheck_quietly)
+            && self.changing.is_empty()
+            && self.started_epoch != Some(self.change_epoch)
+    }
+
+    /// Shows the kept last check while there is nothing newer: read once,
+    /// off the page's thread, and only used if no fresh check arrived first.
+    pub(super) fn take_kept_check(&mut self, library: &[Game]) {
+        if !self.kept_tried {
+            self.kept_tried = true;
+            if self.inventory.is_none() && !cfg!(test) {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let started = std::thread::Builder::new()
+                    .name("save-centre-kept-check".into())
+                    .spawn(move || {
+                        let kept = super::save_centre_kept::default_path()
+                            .and_then(|path| super::save_centre_kept::read(&path));
+                        let _ = sender.send(kept);
+                    });
+                if started.is_ok() {
+                    self.kept_read = Some(receiver);
+                }
+            }
+        }
+        let Some(receiver) = &self.kept_read else {
+            return;
+        };
+        match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) | Ok(None) => self.kept_read = None,
+            Ok(Some(kept)) => {
+                self.kept_read = None;
+                if self.inventory.is_none() {
+                    self.row_games =
+                        super::save_centre_rows::confirmed_games(&kept.inventory.records, library);
+                    self.modified = kept.modified;
+                    self.name_matches = kept.name_matches;
+                    self.inventory = Some(kept.inventory);
+                    self.kept_rows_for = None;
+                    self.kept_from = Some(kept.taken_unix);
+                }
+            }
+        }
+    }
+}
+
+/// The card line for a save the player confirmed: their statement, not
+/// something EmuWiz observed. It names the game file they confirmed, since
+/// Save Centre shows the card without a game.
+pub(super) fn adopted_card_line(cartridge: &std::path::Path) -> String {
+    let game = cartridge.file_stem().map_or_else(
+        || cartridge.display().to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    format!(
+        "You confirmed this save belongs to {game}. That is your confirmation, not something EmuWiz observed."
+    )
+}
+
 /// What an empty tab says: the kind of record it lists, in plain words.
 fn none_found_title(filter: Filter) -> &'static str {
     match filter {
@@ -90,6 +331,39 @@ fn none_found_title(filter: Filter) -> &'static str {
         Filter::SystemStorage => "No system storage found",
         Filter::NeedsAttention => "Nothing needs attention",
     }
+}
+
+/// An empty tab's title and text on a game's page. `total` counts every
+/// record of this tab's kind EmuWiz found, whatever game it belongs to: it
+/// must not say it found none (real run 2026-12-22), nor claim they are this
+/// game's. Counted once, never matched per game per frame.
+/// `sha1_only`: the game is known only by a SHA-1 of its own bytes (see
+/// [`known_only_by_sha1`]), so its earlier states appear after one Play.
+fn tab_empty_text(filter: Filter, total: usize, sha1_only: bool) -> (&'static str, String) {
+    if total == 0 {
+        return (
+            none_found_title(filter),
+            "EmuWiz did not find any in the emulator folders it looked in. The other tabs show what it did find; inspection never changes anything.".into(),
+        );
+    }
+    let (one, many) = match filter {
+        Filter::All => ("save", "saves"),
+        Filter::GameSaves => ("game save", "game saves"),
+        Filter::MemoryCards => ("memory card", "memory cards"),
+        Filter::SaveStates => ("save state", "save states"),
+        Filter::SystemStorage => ("system storage item", "system storage items"),
+        Filter::NeedsAttention => ("item that needs attention", "items that need attention"),
+    };
+    let noun = if total == 1 { one } else { many };
+    let mut text = format!(
+        "EmuWiz found {total} {noun} in total, but none is tied to this game. Some may belong to other games."
+    );
+    if sha1_only && matches!(filter, Filter::All | Filter::SaveStates) {
+        text.push_str(
+            " Playing this game once with this version of EmuWiz may list its earlier save states here.",
+        );
+    }
+    ("None tied to this game", text)
 }
 
 impl SavesStatesState {
@@ -112,15 +386,23 @@ pub(super) fn poll_completed_sessions(app: &mut App) {
     }
 }
 
-pub(super) fn configured_roots() -> Vec<PersistentStateRoot> {
+/// Worker only. Every look at storage goes through `gate` (the check's one
+/// gate, shared with [`roots_that_answer`]): a save folder that does not
+/// answer holds up nothing, and is then named by it.
+pub(super) fn configured_roots(
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> Vec<PersistentStateRoot> {
     // GUI rendering tests must never inherit the developer's remembered
     // emulator roots. Production still uses the exact remembered/configured
     // roots below; tests supply inventory fixtures directly at the core seam.
     #[cfg(test)]
-    return Vec::new();
+    {
+        let _ = gate;
+        Vec::new()
+    }
 
     #[cfg(not(test))]
-    configured_roots_from_environment()
+    configured_roots_from_environment(gate)
 }
 
 /// The memory cards the Memory cards page finds, as roots for this page's
@@ -145,9 +427,414 @@ pub(super) fn memory_card_roots(
     }
 }
 
+/// Adds RetroArch's save folder `folder` (its real path where it answered)
+/// unless a RetroArch root already names it.
+#[cfg_attr(test, allow(dead_code))]
+fn add_save_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
+    if !roots
+        .iter()
+        .any(|root| root.emulator == StateEmulator::RetroArch && root.path == folder)
+    {
+        roots.push(PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            folder,
+            Some(PersistentStateType::NativeSave),
+        ));
+    }
+}
+
+/// The real path of a save folder, asked through `gate`. A folder whose
+/// storage does not answer (or that cannot be resolved) is compared as
+/// written: its mount is then set aside, so [`roots_that_answer`] names it
+/// at once as not answering (never as missing) and nothing of it is read.
+/// The next check, once it answers, resolves it again, so it is never
+/// listed as a second folder.
+pub(super) fn real_path_through(
+    gate: &archivefs_core::bounded_paths::PathGate,
+    path: &std::path::Path,
+    resolve: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf> + Send + 'static,
+) -> std::path::PathBuf {
+    let asked = path.to_path_buf();
+    gate.ask(path, move || resolve(&asked))
+        .flatten()
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The end of a warning for a save folder whose storage did not answer.
+pub(super) const DID_NOT_ANSWER: &str =
+    "did not answer in time, so it was not read now; nothing was changed.";
+
+/// The end of a warning naming a save folder whose storage is disconnected
+/// (a share or FUSE mount whose connection ended): kept apart from one that
+/// does not answer, and from one that is missing.
+pub(super) const DISCONNECTED: &str =
+    "is on storage that is disconnected, so it was not read now; nothing was changed.";
+
+/// Whether `warning` names a save place that was not read because its
+/// storage was not there to answer (not answering, or disconnected).
+pub(super) fn unreachable_note(warning: &str) -> bool {
+    warning.ends_with(DID_NOT_ANSWER) || warning.ends_with(DISCONNECTED)
+}
+
+/// The save folders whose storage answers, and a warning naming each that
+/// did not: a network share or other mount that hangs holds up neither the
+/// check nor the other folders, and is never shown as empty. `look` is the
+/// first look at a folder (its entry and first item), made through `gate`
+/// (the shared stuck-reader management: given up after a few seconds, and
+/// that mount not asked again).
+pub(super) fn roots_that_answer(
+    roots: Vec<PersistentStateRoot>,
+    gate: &archivefs_core::bounded_paths::PathGate,
+    look: impl Fn(std::path::PathBuf) -> archivefs_core::bounded_paths::Storage + Clone + Send + 'static,
+) -> (Vec<PersistentStateRoot>, Silent) {
+    // Judged with the mount each folder was on when it last answered
+    // (`gate.remember_mounts`): one gone with its whole drive (a USB drive
+    // pulled out, the folder missing or the empty folder it was mounted on)
+    // is disconnected, its saves kept, marked and named; with the drive
+    // there and the folder not, it is missing, as before.
+    let mut silent = Silent::default();
+    let answering = roots
+        .into_iter()
+        .filter(|root| {
+            let path = root.path.clone();
+            let look = look.clone();
+            let said = match gate
+                .ask(&root.path, move || look(path))
+                .map(|found| gate.judged(&root.path, found))
+            {
+                None => DID_NOT_ANSWER,
+                Some(archivefs_core::bounded_paths::Storage::Disconnected) => {
+                    if let Some(drive) = gate.drive_of(&root.path) {
+                        silent.disconnected.push((root.path.clone(), drive));
+                    }
+                    DISCONNECTED
+                }
+                Some(_) => return true,
+            };
+            silent.warnings.push(format!(
+                "{}: {} {said}",
+                root.emulator.as_str(),
+                root.path.display()
+            ));
+            silent.folders.push(root.path.clone());
+            false
+        })
+        .collect();
+    (answering, silent)
+}
+
+/// Which mount each save folder was on when it last answered, kept in
+/// EmuWiz's own small file between checks (see `PathGate::remember_mounts`).
+pub(super) mod folder_mounts {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(in super::super) fn default_path() -> Option<PathBuf> {
+        archivefs_core::app_dirs::data_path("save-folder-mounts.json").ok()
+    }
+
+    /// The file's folders, or none (missing, unreadable or too large).
+    pub(in super::super) fn read(path: &Path) -> BTreeMap<PathBuf, PathBuf> {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() < 4 * 1024 * 1024)
+            .and_then(|_| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Gives `gate` what was remembered in `file` (none when it is unset or
+    /// unreadable). Every page that reads save or card folders does this
+    /// (review L1): a pulled-out drive is then disconnected there too.
+    pub(in super::super) fn remember_into(
+        gate: &archivefs_core::bounded_paths::PathGate,
+        file: Option<&Path>,
+    ) {
+        if let Some(file) = file {
+            gate.remember_mounts(read(file));
+        }
+    }
+
+    /// [`remember_into`] with EmuWiz's own file (none in tests).
+    pub(in super::super) fn remember_saved(gate: &archivefs_core::bounded_paths::PathGate) {
+        #[cfg(not(test))]
+        remember_into(gate, default_path().as_deref());
+        #[cfg(test)]
+        let _ = gate;
+    }
+
+    pub(in super::super) fn write(
+        path: &Path,
+        known: &BTreeMap<PathBuf, PathBuf>,
+    ) -> Result<(), String> {
+        archivefs_core::save_library::state_origin::save_json(path, known)
+    }
+
+    /// Drives the person chose to forget while EmuWiz runs, until they are
+    /// mounted again: a check that was already running when they were
+    /// forgotten does not write them back.
+    static FORGOTTEN: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    /// One writer of the file at a time (a check, or Forget).
+    static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Forgets `drive`: every folder remembered on it is taken out of `file`
+    /// (none: only this run remembers it). Only this record changes; no save
+    /// folder or file is opened. Returns how many folders were taken out.
+    /// Worker thread only.
+    pub(in super::super) fn forget(file: Option<&Path>, drive: &Path) -> Result<usize, String> {
+        let _one_writer = FILE.lock().unwrap_or_else(|held| held.into_inner());
+        FORGOTTEN
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .insert(drive.to_path_buf());
+        let Some(file) = file else {
+            return Ok(0);
+        };
+        let mut known = read(file);
+        let before = known.len();
+        known.retain(|_, mount| mount.as_path() != drive);
+        let removed = before - known.len();
+        if removed > 0 {
+            write(file, &known)?;
+        }
+        Ok(removed)
+    }
+
+    /// Writes what a check remembered, without the drives forgotten since
+    /// that are still away (`mounted`: whether a drive is in the mount table
+    /// now; one that is back is remembered again as usual).
+    pub(in super::super) fn keep_checked(
+        file: &Path,
+        mut known: BTreeMap<PathBuf, PathBuf>,
+        mounted: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
+        let _one_writer = FILE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|held| held.into_inner());
+        forgotten.retain(|drive| !mounted(drive));
+        known.retain(|_, mount| !forgotten.contains(mount));
+        write(file, &known)
+    }
+}
+
+/// The save folders a check left out because their storage did not answer.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Silent {
+    pub(super) folders: Vec<std::path::PathBuf>,
+    /// Emulators whose settings discovery was given up (a look inside it
+    /// waited on a drive that does not answer): named, their saves kept.
+    pub(super) emulators: Vec<String>,
+    /// One warning per folder, ending in [`DID_NOT_ANSWER`].
+    pub(super) warnings: Vec<String>,
+    /// Each disconnected folder with the drive it is on (offered to be
+    /// forgotten: [`super::forget_drive`]).
+    pub(super) disconnected: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl Silent {
+    pub(super) fn add_emulators(&mut self, names: Vec<String>) {
+        for name in names {
+            if !self.emulators.contains(&name) {
+                self.warnings
+                    .push(format!("{name}: {EMULATOR_DID_NOT_ANSWER}"));
+                self.emulators.push(name);
+            }
+        }
+    }
+
+    /// Adds the save folders the check's later reading gave up on (their
+    /// storage stopped answering after the first look), each once.
+    pub(super) fn add_noted(
+        &mut self,
+        noted: Vec<(std::path::PathBuf, archivefs_core::bounded_paths::Storage)>,
+        gate: &archivefs_core::bounded_paths::PathGate,
+    ) {
+        for (folder, why) in noted {
+            if !self.folders.contains(&folder) {
+                let said = match why {
+                    archivefs_core::bounded_paths::Storage::Disconnected => {
+                        if let Some(drive) = gate.drive_of(&folder) {
+                            self.disconnected.push((folder.clone(), drive));
+                        }
+                        DISCONNECTED
+                    }
+                    _ => DID_NOT_ANSWER,
+                };
+                self.warnings
+                    .push(format!("Save folder {} {said}", folder.display()));
+                self.folders.push(folder);
+            }
+        }
+    }
+}
+
+/// Said of an emulator whose settings could not be read in time.
+pub(super) const EMULATOR_DID_NOT_ANSWER: &str = "its settings name a drive that did not answer in time, so its saves were not read now. The ones found last time stay listed, marked, and cannot be changed until it answers; nothing was changed.";
+
+/// The note on a save kept from the last check because its folder did not
+/// answer this time.
+pub(super) const KEPT_FROM_LAST_CHECK: &str =
+    "Not checked this time: its save location did not answer. Shown as it was at the last check.";
+
+/// Said when a save check has run this long (time in the window only).
+pub(super) const LONG_CHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+/// What a long save check says.
+pub(super) const LONG_CHECK: &str = "Still checking. A drive with a save folder may not be answering. You can keep using EmuWiz; nothing is changed meanwhile.";
+
+/// Why a save kept from the last check offers nothing to do.
+pub(super) const NOT_CHECKED_NO_ACTIONS: &str = "Restore, backups and changes are off for this save until its save location answers again. Refresh to check it.";
+
+/// A save kept from the last check because its location did not answer
+/// ([`keep_unanswered_saves`]): shown, never acted on from this entry.
+pub(super) fn not_checked_now(record: &PersistentStateRecord) -> bool {
+    record
+        .warnings
+        .iter()
+        .any(|warning| warning == KEPT_FROM_LAST_CHECK)
+}
+
+/// A fresh check that left folders out (they did not answer) keeps the saves
+/// the list before it had there, marked as not checked this time, with
+/// their dates and name matches: a folder that hangs never makes its saves
+/// look gone, on the page or in the kept list for the next start. Saves of
+/// folders that did answer are exactly as the fresh check found them.
+pub(super) fn keep_unanswered_saves(
+    fresh: &mut archivefs_core::persistent_state_inventory::PersistentStateInventory,
+    modified: &mut super::save_centre_rows::Modified,
+    name_matches: &mut NameMatches,
+    before: Option<(
+        &archivefs_core::persistent_state_inventory::PersistentStateInventory,
+        &super::save_centre_rows::Modified,
+        &NameMatches,
+    )>,
+    silent: &[std::path::PathBuf],
+    silent_emulators: &[String],
+) {
+    let Some((before, before_modified, before_matches)) = before else {
+        return;
+    };
+    if silent.is_empty() && silent_emulators.is_empty() {
+        return;
+    }
+    let listed: std::collections::BTreeSet<std::path::PathBuf> = fresh
+        .records
+        .iter()
+        .map(|record| record.path.clone())
+        .collect();
+    let mut kept = false;
+    for record in &before.records {
+        if listed.contains(&record.path)
+            || !(silent.iter().any(|folder| record.path.starts_with(folder))
+                || silent_emulators
+                    .iter()
+                    .any(|name| name == record.emulator.as_str()))
+        {
+            continue;
+        }
+        let mut record = record.clone();
+        if !record
+            .warnings
+            .iter()
+            .any(|warning| warning == KEPT_FROM_LAST_CHECK)
+        {
+            record.warnings.push(KEPT_FROM_LAST_CHECK.into());
+        }
+        if let Some(when) = before_modified.get(&record.path) {
+            modified.insert(record.path.clone(), *when);
+        }
+        if let Some(found) = before_matches.get(&record.path) {
+            name_matches.insert(record.path.clone(), found.clone());
+        }
+        fresh.records.push(record);
+        kept = true;
+    }
+    if kept {
+        super::save_centre_rows::newest_first(&mut fresh.records, modified);
+    }
+}
+
+/// The first look at a save folder: its own entry and, for a folder, its
+/// first item. Nothing is opened for reading.
+/// What it found: a drive whose connection ended answers with an error,
+/// kept apart from a folder that is not there.
+pub(super) fn first_look(path: std::path::PathBuf) -> archivefs_core::bounded_paths::Storage {
+    use archivefs_core::bounded_paths::Storage;
+    let found = std::fs::metadata(&path).and_then(|meta| {
+        if meta.is_dir() {
+            std::fs::read_dir(&path).map(|mut items| {
+                if let Some(Err(error)) = items.next() {
+                    return Storage::from_error(&error);
+                }
+                Storage::Present
+            })
+        } else {
+            Ok(Storage::Present)
+        }
+    });
+    found.unwrap_or_else(|error| Storage::from_error(&error))
+}
+
 /// Says, above the list, that storage protections left places unread, so a
 /// shorter list is not mistaken for missing saves.
-fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
+/// `kept`: saves listed from the last check because their location was not
+/// read now. Only with none is a location's saves said to be not listed.
+/// "1 save location was" / "3 save locations were": counts said in plain
+/// English.
+fn locations(count: usize) -> String {
+    if count == 1 {
+        "1 save location was".to_string()
+    } else {
+        format!("{count} save locations were")
+    }
+}
+
+fn storage_note(ui: &mut egui::Ui, warnings: &[String], kept: usize) {
+    let listed = if kept == 1 {
+        format!(
+            "The {} EmuWiz last found there stays listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
+        )
+    } else if kept > 0 {
+        format!(
+            "The {} EmuWiz last found there stay listed, marked, and cannot be changed until the drive answers.",
+            super::forget_drive::kept_items(kept)
+        )
+    } else {
+        "So any saves there are not listed.".to_string()
+    };
+    let disconnected = warnings
+        .iter()
+        .filter(|line| line.ends_with(DISCONNECTED))
+        .count();
+    if disconnected > 0 {
+        ui.colored_label(
+            theme::warning(ui),
+            format!(
+                "{} on storage that is disconnected and not read now. {listed} Your files are unchanged; reconnect it and Refresh.",
+                locations(disconnected)
+            ),
+        );
+    }
+    let silent: Vec<&String> = warnings
+        .iter()
+        .filter(|line| line.ends_with(DID_NOT_ANSWER))
+        .collect();
+    if !silent.is_empty() {
+        ui.colored_label(
+            theme::warning(ui),
+            format!(
+                "{} not read now: {} did not answer in time. {listed} The other locations were read. Your files are unchanged; Refresh tries again.",
+                locations(silent.len()),
+                if silent.len() == 1 { "it" } else { "they" }
+            ),
+        );
+        ui.collapsing("Which locations did not answer", |ui| {
+            for line in &silent {
+                ui.label(line.as_str());
+            }
+        });
+    }
     use archivefs_core::memory_card_manager::discovery::LOCAL_STORAGE_ONLY;
     let unread: Vec<&String> = warnings
         .iter()
@@ -159,8 +846,8 @@ fn storage_note(ui: &mut egui::Ui, warnings: &[String]) {
     ui.colored_label(
         theme::warning(ui),
         format!(
-            "{} save location(s) were not read, because saves are only read from local storage. Any memory cards there are not listed. Your files are unchanged.",
-            unread.len()
+            "{} not read, because saves are only read from local storage. Any memory cards there are not listed. Your files are unchanged.",
+            locations(unread.len())
         ),
     );
     ui.collapsing("Which locations", |ui| {
@@ -288,7 +975,7 @@ pub(super) fn name_suggestions(
     out
 }
 
-fn matched_by_name(record: &PersistentStateRecord) -> bool {
+pub(super) fn matched_by_name(record: &PersistentStateRecord) -> bool {
     record.emulator == StateEmulator::RetroArch
         && record.game_identity.is_empty()
         && match record.state_type {
@@ -307,7 +994,7 @@ fn matched_by_name(record: &PersistentStateRecord) -> bool {
 pub(super) fn name_matches(
     records: &[PersistentStateRecord],
     names: &archivefs_core::save_library::state_names::Associations,
-    games: &[archivefs_core::save_library::state_names::Candidate],
+    games: &archivefs_core::save_library::state_names::CandidateIndex,
 ) -> NameMatches {
     records
         .iter()
@@ -315,14 +1002,16 @@ pub(super) fn name_matches(
         .map(|record| {
             (
                 record.path.clone(),
-                names.game_for_listed(&record.path, games),
+                names.game_for_listed_in(&record.path, games),
             )
         })
         .collect()
 }
 
 #[cfg(not(test))]
-fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
+fn configured_roots_from_environment(
+    gate: &archivefs_core::bounded_paths::PathGate,
+) -> Vec<PersistentStateRoot> {
     // The same roots Cheat Finder's pre-cheat protection looks in.
     let mut roots = archivefs_core::save_library::pre_cheat::remembered_state_roots();
     // RetroArch's own save-state folder, as its settings say: numbered slots,
@@ -331,8 +1020,56 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
         profile_kind: archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
         scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
     };
-    if let Ok(folder) = archivefs_core::save_library::state_origin::retroarch_state_folder(native) {
-        add_state_folder(&mut roots, folder);
+    // Its settings name folders that are looked at (each exists, is a
+    // folder): those looks go through the gate too (real window 2026-12-24:
+    // a look at the save-state folder held the check).
+    // RetroArch's settings are read inside the check's gate (the host
+    // filesystem looks through it), so a folder they name on storage that
+    // does not answer holds up nothing.
+    // RetroArch's settings, read as one bounded job (review backstop): a
+    // look inside that was missed holds up only RetroArch, which is named;
+    // its saves found last time stay listed.
+    let read =
+        archivefs_core::bounded_paths::bounded_job(StateEmulator::RetroArch.as_str(), move || {
+            let states = archivefs_core::save_library::state_origin::retroarch_state_folder_in(
+                native,
+                &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+            )
+            .ok();
+            let saves: Vec<std::path::PathBuf> = [
+                archivefs_core::emulator_environment::retroarch::ProfileKind::Native,
+                archivefs_core::emulator_environment::retroarch::ProfileKind::Flatpak,
+            ]
+            .into_iter()
+            .filter_map(|kind| {
+                archivefs_core::save_library::state_origin::retroarch_folder_in(
+                    archivefs_core::emulator_environment::retroarch::ProfileRef {
+                        profile_kind: kind,
+                        scope: archivefs_core::emulator_environment::retroarch::ProfileScope::User,
+                    },
+                    archivefs_core::emulator_environment::retroarch::PathPurpose::Saves,
+                    &archivefs_core::emulator_environment::HostReadOnlyFilesystem,
+                )
+                .ok()
+            })
+            .collect();
+            (states, saves)
+        });
+    if let archivefs_core::bounded_paths::Looked::Answered((states, saves)) = read {
+        if let Some(folder) = states {
+            add_state_folder_with(&mut roots, folder, &|path| {
+                real_path_through(gate, path, |path| std::fs::canonicalize(path).ok())
+            });
+        }
+        // RetroArch's save folders (its own and the Flatpak's), named here so
+        // that one on storage that does not answer is named and its saves kept
+        // (the inventory adds them too, but only once they answer).
+        for folder in saves {
+            add_save_folder(
+                &mut roots,
+                real_path_through(gate, &folder, |path| std::fs::canonicalize(path).ok()),
+            );
+        }
     }
     if let Some(card) = crate::pcsx2_page::load_saved_ps2_card_path() {
         roots.push(PersistentStateRoot::configured(
@@ -350,8 +1087,20 @@ fn configured_roots_from_environment() -> Vec<PersistentStateRoot> {
 /// folder inside the discovered one), it replaces them, so states directly in
 /// it and in sibling core folders are still inventoried. A contained root of
 /// any other emulator is left alone and the new folder is not added.
+#[cfg(test)]
 pub(super) fn add_state_folder(roots: &mut Vec<PersistentStateRoot>, folder: std::path::PathBuf) {
-    let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    add_state_folder_with(roots, folder, &|path| {
+        std::fs::canonicalize(path).unwrap_or(path.to_path_buf())
+    });
+}
+
+/// [`add_state_folder`] with the real-path step given: in the check it goes
+/// through the gate ([`real_path_through`]).
+fn add_state_folder_with(
+    roots: &mut Vec<PersistentStateRoot>,
+    folder: std::path::PathBuf,
+    real: &dyn Fn(&std::path::Path) -> std::path::PathBuf,
+) {
     let new = real(&folder);
     let mut inside_new = Vec::new();
     for (index, root) in roots.iter().enumerate() {
@@ -418,6 +1167,13 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 
 fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     let selected_game = game_id.and_then(|id| app.library.game(id)).cloned();
+    if let Some(game) = &selected_game {
+        let key = (game.archive.id, app.library_number);
+        if app.saves_states.ps1_unique(key.0, key.1).is_none() {
+            let unique = ps1_unique_serials(game, &app.library.games);
+            app.saves_states.ps1_unique = Some((key, unique));
+        }
+    }
     let state_target = selected_game.as_ref().and_then(|game| {
         app.native_workflows.as_ref().and_then(|workflows| {
             workflows.save_state_target(game.archive.id, &game.archive.absolute_path)
@@ -438,6 +1194,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                         .is_some()
                     })
@@ -455,6 +1213,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                         .is_some()
                     })
@@ -472,6 +1232,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                         .is_some()
                     })
@@ -480,9 +1242,13 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .count(),
         ]
     });
+    // Nothing listed (not looked yet, or looked and none found): the way to look
+    // is a button with words, not a small icon.
+    let nothing_listed = counts.is_none_or(|counts| counts.iter().sum::<usize>() == 0);
     let mut refresh = false;
     {
         use crate::ui::page_kit;
+        use crate::ui::theme::blue;
         let title = if app.saves_states.vault_open {
             "PS2 Save Vault"
         } else if selected_game.is_some() {
@@ -495,10 +1261,57 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if selected_game.is_some() {
             "Progress EmuWiz has tied to this game, with restore points and Undo."
         } else {
-            "Your game saves, memory cards and savestates in one place. Inspection never changes them."
+            "Your game saves, memory cards and save states in one place. Inspection never changes them."
         };
-        crate::ui::page_kit::hero_banner(ui, title, subtitle, None);
-        if !app.saves_states.vault_open {
+        let main_page = !app.saves_states.vault_open && selected_game.is_none();
+        if main_page {
+            // The tall hero: picture, title, subtitle and the counters.
+            super::hero_panel::hero_panel(
+                ui,
+                "save-centre-hero",
+                HERO,
+                super::nav_groups::NavIcon::Card,
+                title,
+                subtitle,
+                |ui| {
+                    if let Some([saves, cards, states]) = counts {
+                        let name = |count: usize, one: &'static str, many: &'static str| {
+                            if count == 1 { one } else { many }
+                        };
+                        for (count, what, accent) in [
+                            (saves, name(saves, "game save", "game saves"), blue::CYAN),
+                            (
+                                states,
+                                name(states, "save state", "save states"),
+                                blue::VIOLET,
+                            ),
+                            (
+                                cards,
+                                name(cards, "memory card", "memory cards"),
+                                blue::MAGENTA,
+                            ),
+                        ] {
+                            super::hero_panel::stat_pill(ui, &count.to_string(), what, accent);
+                        }
+                    } else if loading {
+                        ui.spinner();
+                        ui.label("Looking for your saves…");
+                    }
+                    page_kit::status_chip(
+                        ui,
+                        if loading {
+                            "Inspecting save locations"
+                        } else {
+                            "Read-only inspection"
+                        },
+                        page_kit::Chip::Good,
+                    );
+                },
+            );
+        } else {
+            crate::ui::page_kit::hero_banner_art(ui, title, subtitle, None, None);
+        }
+        if !app.saves_states.vault_open && !main_page {
             let label = if has_inventory {
                 "Refresh save locations"
             } else {
@@ -535,50 +1348,115 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ui.add_space(8.0);
         }
         if !app.saves_states.vault_open {
-            if let Some([saves, cards, states]) = counts {
+            if main_page {
+            } else if let Some([saves, cards, states]) = counts {
                 count_tiles(ui, saves, states, cards);
             } else if loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Looking for your saves…");
                 });
+            } else if !app.library_ready_for_saves() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for the library…");
+                });
+                offer_look_now(ui, app);
             }
             // What this page does to your files, at the top where it is
             // seen: it only looks until you confirm an action.
-            page_kit::status_chip(
-                ui,
-                if loading {
-                    "Inspecting save locations"
+            if !main_page {
+                page_kit::status_chip(
+                    ui,
+                    if loading {
+                        "Inspecting save locations"
+                    } else {
+                        "Read-only inspection"
+                    },
+                    page_kit::Chip::Good,
+                );
+                ui.add_space(8.0);
+            }
+            if main_page {
+                if nothing_listed && !app.library_ready_for_saves() {
+                    // Waiting for the library: the check starts by itself.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        centre_buttons(ui, app, false);
+                    });
+                } else if nothing_listed {
+                    // Nothing listed: a bright button with words comes first, so
+                    // there is something to press; the row wraps if it must.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        if icon_button(ui, NavIcon::Refresh, "Find my saves", true).clicked()
+                            && !loading
+                        {
+                            refresh = true;
+                        }
+                        centre_buttons(ui, app, false);
+                    });
                 } else {
-                    "Read-only inspection"
-                },
-                page_kit::Chip::Good,
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
-                if page_kit::primary_button(ui, "Save Editor").clicked() {
-                    app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+                    // The icon buttons, then the small refresh button after them;
+                    // the row wraps when the window is narrow, so the refresh
+                    // button never lies on another button (it did at 1280 px).
+                    if ui.available_width() < NARROW_TOOL_ROW {
+                        // A narrow window: the tools in one menu beside the
+                        // refresh button, so the row stays one line and the
+                        // saves below it stay in view (620 px: wrapped rows
+                        // pushed the first save off the page).
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                            ui.menu_button("Save tools", |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                centre_buttons(ui, app, true);
+                            });
+                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
+                                && !loading
+                            {
+                                refresh = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                            centre_buttons(ui, app, true);
+                            if icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
+                                && !loading
+                            {
+                                refresh = true;
+                            }
+                        });
+                    }
                 }
-                if page_kit::secondary_button(ui, "Memory Cards").clicked() {
-                    app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
-                }
-                if page_kit::secondary_button(ui, "Open PS2 Save Vault")
-                    .on_hover_text(SAVE_VAULT_PURPOSE)
-                    .clicked()
-                {
-                    app.saves_states.vault_open = true;
-                }
-                if page_kit::secondary_button(ui, "Save Manager")
-                    .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
-                    .clicked()
-                {
-                    app.go(Route::Tool(super::routes::ToolPage::SaveManager));
-                }
-                if page_kit::secondary_button(ui, "Open Emulator Setup").clicked() {
-                    app.go(Route::Section(Section::Emulators));
-                }
-            });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+                    if page_kit::primary_button(ui, "Save Editor").clicked() {
+                        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+                    }
+                    if page_kit::secondary_button(ui, "Memory Cards").clicked() {
+                        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+                    }
+                    if page_kit::secondary_button(ui, "Open PS2 Save Vault")
+                        .on_hover_text(SAVE_VAULT_PURPOSE)
+                        .clicked()
+                    {
+                        app.saves_states.vault_open = true;
+                    }
+                    if page_kit::secondary_button(ui, "Save Manager")
+                        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+                        .clicked()
+                    {
+                        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+                    }
+                    if page_kit::secondary_button(ui, "Open Emulator Setup").clicked() {
+                        app.go(Route::Section(Section::Emulators));
+                    }
+                });
+            }
             if !loading && !has_inventory && app.saves_states.error.is_none() {
                 // Read-only and off the page thread: looking costs nothing.
                 refresh = true;
@@ -587,7 +1465,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         }
     }
     if !app.saves_states.vault_open {
-        super::single_file_restore::show_carried(ui, app);
+        super::single_file_restore::show_carried(ui, app, game_id);
     }
     if app.saves_states.vault_open {
         ui.horizontal(|ui| {
@@ -595,7 +1473,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 app.saves_states.vault_open = false;
             }
         });
-        ui.label("PS2 memory-card operations use the existing restore records and verified-backup workflow. Other save types remain inspection-only; selecting a game does not manufacture save identity.");
+        ui.label("PS2 memory-card operations use the existing restore records and verified-backup workflow. This vault is for PS2 memory cards only. Other saves are restored, where EmuWiz can restore them, with Preview restore… on a snapshot in the game's Saves & States. Selecting a game does not manufacture save identity.");
         ui.checkbox(
             &mut app.saves_states.vault_advanced,
             "Show advanced restore history and Undo",
@@ -607,6 +1485,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ))
         });
         if workflows.show_save_vault(ui, advanced) {
+            super::setup_target::request(ui.ctx(), "PCSX2");
             app.go(Route::Section(Section::Emulators));
         }
         return;
@@ -615,9 +1494,26 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         app.start_saves_inventory();
     }
 
-    if loading {
-        ui.spinner();
-        ui.label("Checking save locations in the background. You can keep browsing; another check can start when this one finishes.");
+    // A check that runs long says why it may: a save folder's drive can stop
+    // answering, and some of the check's reads still wait for it.
+    if loading
+        && app
+            .saves_states
+            .check_started
+            .is_some_and(|started| started.elapsed() >= LONG_CHECK_AFTER)
+    {
+        ui.colored_label(theme::warning(ui), LONG_CHECK);
+    }
+    // A past list says itself that it is being checked again, with its own
+    // spinner: one line, not two saying the same.
+    if loading && !app.saves_states.showing_past_list() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label("Checking save locations in the background. You can keep browsing; another check can start when this one finishes.");
+        });
+    }
+    if let Some(busy) = &app.saves_states.step_busy {
+        ui.colored_label(theme::warning(ui), busy);
     }
     if let Some(error) = &app.saves_states.error {
         ui.colored_label(theme::warning(ui), "Save locations could not be checked. Reconnect the drive or review Emulator Setup, then refresh. Your saves were not changed.");
@@ -629,8 +1525,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     if let Some(game) = &selected_game {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong("Selected game");
-            ui.label(format!("{} · {}", game.title, game.platform));
-            ui.label("Only save evidence with an explicit identity match is shown here. Filename-only matches stay in the review view.");
+            ui.label(format!("{} · {}", game.title, game.system_name()));
+            ui.label("Shown here: saves with an explicit identity match for this game, and saves listed for it by save serial, by file name or as the same game contents. Those carry their own label and are not a confirmed identity.");
             ui.label("Snapshots are local copies kept by EmuWiz. Making one only reads your save. To put one back, use Preview restore… on that snapshot below the save: your current save is backed up first, and Undo returns it.");
             if ui.button("Back to Game Details").clicked() {
                 app.go(Route::Game(game.archive.id));
@@ -640,17 +1536,139 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         super::kept_copies::show(app, ui, game);
     }
 
+    // The last check, kept from before, is a picture of the past: it says
+    // when it is from and that it is checked again, and nothing on it can
+    // be acted on until the fresh check has listed it again.
+    if let Some(taken) = app.saves_states.kept_from {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
+        ui.horizontal_wrapped(|ui| {
+            if app.saves_states.loading {
+                ui.spinner();
+            }
+            let when = super::save_centre_kept::from_words(taken, now);
+            ui.label(past_list_words(
+                &format!("These are your saves {when}."),
+                app.saves_states.loading,
+                app.saves_states.error.as_deref(),
+                app.library_ready_for_saves(),
+            ));
+        });
+        if !app.library_ready_for_saves() {
+            offer_look_now(ui, app);
+        }
+        ui.add_enabled_ui(false, |ui| {
+            show_records(app, ui, &selected_game, &state_target);
+        });
+        return;
+    }
+    // A save changed after this list was checked (restore, Undo, a copy):
+    // it is from before, and is checked again before anything acts on it.
+    if app.saves_states.recheck_after_change && app.saves_states.changing.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if app.saves_states.loading {
+                ui.spinner();
+            }
+            ui.label(past_list_words(
+                "A save just changed since this list was made.",
+                app.saves_states.loading,
+                app.saves_states.error.as_deref(),
+                app.library_ready_for_saves(),
+            ));
+        });
+        ui.add_enabled_ui(false, |ui| {
+            show_records(app, ui, &selected_game, &state_target);
+        });
+        return;
+    }
+    show_records(app, ui, &selected_game, &state_target);
+}
+
+/// How long the library may load before the page offers to look for saves
+/// without it (ORACLE 2026-12-23: a drive that hangs is a real case).
+pub(super) const LOOK_NOW_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// After [`LOOK_NOW_AFTER`] of waiting for the library: "Look for saves
+/// now", which lists the saves at once; they are matched to games again
+/// when the library is there.
+fn offer_look_now(ui: &mut egui::Ui, app: &mut App) {
+    if app.saves_states.loading {
+        return;
+    }
+    let Some(started) = app.saves_states.library_load_started else {
+        return;
+    };
+    let waited = started.elapsed();
+    if waited < LOOK_NOW_AFTER {
+        ui.ctx().request_repaint_after(LOOK_NOW_AFTER - waited);
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if crate::ui::page_kit::primary_button(ui, "Look for saves now").clicked() {
+            app.look_for_saves_before_library();
+        }
+        ui.weak("Your library is still loading. Your saves can be listed now and are matched to your games once it is ready.");
+    });
+}
+
+/// What the note above a past list says: still checking, or why not.
+pub(super) fn past_list_words(
+    what: &str,
+    loading: bool,
+    error: Option<&str>,
+    library_ready: bool,
+) -> String {
+    if !library_ready {
+        format!("{what} They are checked again as soon as your library is ready.")
+    } else if loading {
+        format!("{what} EmuWiz is checking them again; buttons return when that is done.")
+    } else if let Some(error) = error {
+        format!(
+            "{what} The new check did not finish ({error}). Press Refresh save locations to try again."
+        )
+    } else {
+        format!("{what} Press Refresh save locations to check them again.")
+    }
+}
+
+/// The listed saves, and everything that acts on them.
+fn show_records(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    selected_game: &Option<Game>,
+    state_target: &Option<(
+        archivefs_core::save_state_compatibility::SaveStateCompatibilityTarget,
+        Vec<archivefs_core::launch::LaunchBlocker>,
+    )>,
+) {
+    super::forget_drive::apply(ui.ctx(), &mut app.saves_states);
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
-        if !app.saves_states.loading
-            && empty_state(
-                ui,
-                &mut app.imagery,
-                EmptyArt::Glyph("cartridge"),
-                "No saves checked yet",
-                "EmuWiz is ready to look for game saves, memory cards and savestates in your configured emulator locations. Inspection never changes them.",
-                Some("Refresh save locations"),
-            )
-        {
+        // The check starts by itself once the library is there: say so,
+        // with no buttons that suggest the person has to do something.
+        if !app.library_ready_for_saves() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Waiting for your library…");
+            });
+            offer_look_now(ui, app);
+            return;
+        }
+        if app.saves_states.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for your saves…");
+            });
+            return;
+        }
+        if empty_state(
+            ui,
+            &mut app.imagery,
+            EmptyArt::Glyph("cartridge"),
+            "No saves checked yet",
+            "EmuWiz is ready to look for game saves, memory cards and save states in your configured emulator locations. Inspection never changes them.",
+            Some("Refresh save locations"),
+        ) {
             app.start_saves_inventory();
         }
         return;
@@ -666,6 +1684,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    app.saves_states
+                        .ps1_unique(game.archive.id, app.library_number),
                 )
                 .is_some()
             })
@@ -675,14 +1695,40 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         summary(ui, &records);
     }
     if let Some(game) = &selected_game {
-        let targets = records
+        // A save kept from the last check (its location did not answer) is
+        // never a restore or backup target until it is checked again.
+        let checked: Vec<&PersistentStateRecord> = records
             .iter()
-            // Serial matches are display-only: never a snapshot target.
-            .filter(|record| record_belongs_to_game(record, game))
-            .filter_map(|record| super::save_snapshots::snapshot_target(record, game).ok())
+            .copied()
+            .filter(|record| !not_checked_now(record))
             .collect();
+        let targets = history_targets(
+            &checked,
+            game,
+            &app.library.games,
+            &app.saves_states.state_names,
+            &app.saves_states.name_matches,
+            app.saves_states
+                .ps1_unique(game.archive.id, app.library_number),
+        );
+        let untied = untied_battery_saves(
+            &checked,
+            game,
+            &app.library.games,
+            &app.saves_states.state_names,
+            &app.saves_states.name_matches,
+            app.saves_states
+                .ps1_unique(game.archive.id, app.library_number),
+        );
         let key = super::save_snapshots::pre_cheat_key(game);
-        super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
+        // Always: another game's list and confirmations go at once, also
+        // while a list from before is on screen; only the reading waits.
+        super::save_snapshots::page_drawn(app, ui.ctx().cumulative_pass_nr());
+        super::save_snapshots::page_shows(app, game.archive.id, &targets, key.as_ref());
+        if !app.saves_states.showing_past_list() {
+            super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
+            super::save_snapshots::ensure_untied(app, game.archive.id, untied);
+        }
         snapshot_overview(ui, &app.saves_states.snapshots);
         super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
@@ -709,19 +1755,38 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    app.saves_states
+                        .ps1_unique(game.archive.id, app.library_number),
                 )
                 .is_some()
             })
         })
         .collect();
     ui.separator();
-    storage_note(ui, &inventory.warnings);
+    let kept = inventory
+        .records
+        .iter()
+        .filter(|record| not_checked_now(record))
+        .count();
+    storage_note(ui, &inventory.warnings, kept);
+    let kept_paths: Vec<&std::path::Path> = inventory
+        .records
+        .iter()
+        .filter(|record| not_checked_now(record))
+        .map(|record| record.path.as_path())
+        .collect();
+    super::forget_drive::offer(
+        ui,
+        &app.saves_states.forget,
+        &kept_paths,
+        app.saves_states.loading,
+    );
     ui.horizontal_wrapped(|ui| {
         for (filter, label) in [
             (Filter::All, "All"),
             (Filter::GameSaves, "Game saves"),
             (Filter::MemoryCards, "Memory cards"),
-            (Filter::SaveStates, "Savestates"),
+            (Filter::SaveStates, "Save states"),
             (Filter::SystemStorage, "System storage"),
             (Filter::NeedsAttention, "Needs attention"),
         ] {
@@ -750,6 +1815,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     &app.library.games,
                     &app.saves_states.state_names,
                     &app.saves_states.name_matches,
+                    app.saves_states
+                        .ps1_unique(game.archive.id, app.library_number),
                 )
                 .is_some()
             }) && filter_matches(record, app.saves_states.filter)
@@ -758,21 +1825,44 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .collect();
     if records.is_empty() {
         let filtered = app.saves_states.filters_active();
+        // Found in this tab, though none tied to the game on screen: never
+        // say EmuWiz found none (real run 2026-12-22).
+        let total = selected_game.as_ref().map_or(0, |_| {
+            inventory
+                .records
+                .iter()
+                .filter(|record| filter_matches(record, app.saves_states.filter))
+                .count()
+        });
+        let untied_text;
         let (title, detail) = if filtered && app.saves_states.search.trim().is_empty() {
             // Only a tab is chosen: say what is not there, not that a filter hides it.
-            (
-                none_found_title(app.saves_states.filter),
-                "EmuWiz did not find any in the emulator folders it looked in. The other tabs show what it did find; inspection never changes anything.",
-            )
+            let sha1_only = selected_game.as_ref().is_some_and(known_only_by_sha1);
+            untied_text = tab_empty_text(app.saves_states.filter, total, sha1_only);
+            (untied_text.0, untied_text.1.as_str())
         } else if filtered {
             (
                 "No saves match these filters",
                 "This does not mean your saves are missing. Clear the search and filters to see all records in this view.",
             )
+        } else if selected_game.is_some() && app.saves_states.showing_past_list() {
+            (
+                "Checking this game's saves…",
+                "EmuWiz is checking your save locations again. Saves for this game appear here when that is done.",
+            )
         } else if selected_game.is_some() {
             (
                 "No saves found for this game",
                 "No save or state record has explicit identity evidence for the selected game. Review unassigned records from the full inventory if needed.",
+            )
+        } else if inventory
+            .warnings
+            .iter()
+            .any(|warning| unreachable_note(warning))
+        {
+            (
+                "Some save locations were not checked",
+                "A save location did not answer in time, so it was not read; it is named above. Any saves there are not listed here, which does not mean they are gone. Refresh tries again.",
             )
         } else if inventory.roots_inspected == 0 {
             (
@@ -782,7 +1872,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if split_cheat_tracking(&inventory.warnings).1.is_empty() {
             (
                 "No saves found yet",
-                "EmuWiz looks for game saves, memory cards and savestates in the configured emulator locations. None were found yet; inspection never changes them.",
+                "EmuWiz looks for game saves, memory cards and save states in the configured emulator locations. None were found yet; inspection never changes them.",
             )
         } else {
             (
@@ -819,7 +1909,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     let records: Vec<PersistentStateRecord> = records.into_iter().cloned().collect();
     // Cheat-tracking failures are shown per game below; the rest are
     // location warnings.
-    let (_, inventory_warnings) = split_cheat_tracking(&inventory.warnings);
+    let (_, mut inventory_warnings) = split_cheat_tracking(&inventory.warnings);
+    // Said above the list already (storage_note), with what it means.
+    inventory_warnings.retain(|warning| !unreachable_note(warning));
     if selected_game.is_none() {
         // Every eligible card in the inventory, not only the ones the current
         // search/filter shows: history is loaded once per inventory, so a
@@ -827,12 +1919,20 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         let locations = inventory
             .records
             .iter()
+            .filter(|record| !not_checked_now(record))
             .filter_map(|record| {
                 super::card_restore::card_location(record, &inventory.records).ok()
             })
             .collect();
-        super::card_restore::ensure_history(app, locations);
-        super::card_restore::panel::show(ui, app);
+        if !app.saves_states.showing_past_list() {
+            super::card_restore::ensure_history(app, locations);
+        }
+        // Restore records and storage come after the person's own saves
+        // (at 1280x720 they hid every save, 2026-12-23), unless a record
+        // needs attention: restores are paused then, and that is seen first.
+        if super::card_restore::panel::needing_attention(app) > 0 {
+            super::card_restore::panel::show(ui, app);
+        }
     }
     {
         {
@@ -841,19 +1941,6 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
-                    record_card(
-                        ui,
-                        record,
-                        RowContext {
-                            game: app.saves_states.row_games.get(&record.path),
-                            hint: app.saves_states.content_hints.get(&record.path),
-                            modified: &app.saves_states.modified,
-                            now,
-                            imagery: &mut app.imagery,
-                            artwork: &mut app.artwork,
-                        },
-                    );
-                    super::save_state_guidance::show(ui, record, state_target.as_ref());
                     let association = selected_game.as_ref().and_then(|game| {
                         game_association_listed(
                             record,
@@ -861,14 +1948,49 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.library.games,
                             &app.saves_states.state_names,
                             &app.saves_states.name_matches,
+                            app.saves_states
+                                .ps1_unique(game.archive.id, app.library_number),
                         )
                     });
-                    if association == Some(GameAssociation::MatchedBySaveSerial) {
+                    record_card(
+                        ui,
+                        record,
+                        RowContext {
+                            listed_as: association,
+                            game: app.saves_states.row_games.get(&record.path),
+                            hint: app.saves_states.content_hints.get(&record.path),
+                            modified: &app.saves_states.modified,
+                            card_look: app.saves_states.card_looks.get(&record.path).copied(),
+                            card_check_pending: app.saves_states.kept_from.is_some()
+                                || not_checked_now(record),
+                            now,
+                            imagery: &mut app.imagery,
+                            artwork: &mut app.artwork,
+                        },
+                    );
+                    super::save_state_guidance::show(ui, record, state_target.as_ref());
+                    if not_checked_now(record) {
+                        // Shown as it was; nothing may act on the old entry.
+                        ui.colored_label(theme::warning(ui), NOT_CHECKED_NO_ACTIONS);
+                    } else if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui);
-                    } else if let (Some(game), Some(GameAssociation::MatchedByFilename)) =
-                        (&selected_game, association)
+                    } else if let Some(
+                        kind @ (GameAssociation::MatchedByFilename
+                        | GameAssociation::SameGameContents),
+                    ) = association
+                        && record.state_type == PersistentStateType::NativeSave
                     {
-                        filename_match_note(ui, app, record);
+                        filename_match_note(ui, app, record, kind);
+                        super::save_snapshots::show_untied(ui, app, record);
+                    } else if let (
+                        Some(game),
+                        Some(
+                            kind @ (GameAssociation::MatchedByFilename
+                            | GameAssociation::SameGameContents),
+                        ),
+                    ) = (&selected_game, association)
+                    {
+                        filename_match_note(ui, app, record, kind);
                         let target = super::save_snapshots::filename_target(record, game);
                         super::save_snapshots::show(ui, app, record, Ok(&target));
                     } else if let Some(game) = &selected_game {
@@ -900,6 +2022,10 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             }
         }
     }
+    if selected_game.is_none() && super::card_restore::panel::needing_attention(app) == 0 {
+        ui.add_space(theme::SPACE_SM);
+        super::card_restore::panel::show(ui, app);
+    }
     if !inventory_warnings.is_empty() {
         ui.colored_label(theme::warning(ui), "Some save locations could not be fully checked. This list may be incomplete; review Emulator Setup and refresh after correcting the locations.");
         ui.collapsing("Advanced inventory details", |ui| {
@@ -910,11 +2036,46 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     }
 }
 
+/// Whether a card says "Not matched to a game yet": never for a save tied to
+/// a game, confirmed by the player, or listed on this game's page by its
+/// contents, file name or serial (the note below the card says how; real
+/// run 2026-12-22 showed both lines at once, contradicting each other).
+fn shows_not_matched(
+    tied: bool,
+    confirmed_by_player: bool,
+    listed_as: Option<GameAssociation>,
+) -> bool {
+    !tied && !confirmed_by_player && listed_as.is_none()
+}
+
 /// A state listed by its file name: says so, and lets the person correct it.
-fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
-    ui.colored_label(theme::warning(ui), MATCHED_BY_FILENAME).on_hover_text(
-        "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo.",
-    );
+fn filename_match_note(
+    ui: &mut egui::Ui,
+    app: &mut super::App,
+    record: &PersistentStateRecord,
+    kind: GameAssociation,
+) {
+    let state = record.state_type == PersistentStateType::SaveState;
+    let (label, hover) = match (kind == GameAssociation::SameGameContents, state) {
+        (true, true) => (
+            SAME_GAME_CONTENTS,
+            "Made while EmuWiz ran a game with exactly these contents: this file or a copy of it. Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+        ),
+        (true, false) => (
+            SAME_GAME_CONTENTS,
+            "Made while EmuWiz ran a game with exactly these contents: this file or a copy of it. Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
+        ),
+        (false, true) => (
+            MATCHED_BY_FILENAME,
+            "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+        ),
+        (false, false) => (
+            MATCHED_BY_FILENAME,
+            "From the save's file name only (or the game you chose for it). Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
+        ),
+    };
+    ui.colored_label(theme::warning(ui), label)
+        .on_hover_text(hover);
     choose_game_for_state(ui, app, record);
 }
 
@@ -948,7 +2109,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     let label = |app: &super::App, id: i64| {
         app.library
             .game(id)
-            .map(|g| format!("{} · {}", g.title, g.platform))
+            .map(|g| format!("{} · {}", g.title, g.system_name()))
     };
     let mut chosen = None;
     let mut undo = false;
@@ -1012,7 +2173,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
                         continue;
                     }
                     if ui
-                        .button(format!("Use {} · {}", game.title, game.platform))
+                        .button(format!("Use {} · {}", game.title, game.system_name()))
                         .clicked()
                     {
                         chosen = Some(game.archive.id);
@@ -1033,7 +2194,7 @@ fn suggest_game_for_save(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         return;
     }
     if app.saves_states.tracking.job.is_some() {
-        app.saves_states.error =
+        app.saves_states.step_busy =
             Some("EmuWiz is finishing another save step. Try again in a moment.".into());
         return;
     }
@@ -1079,7 +2240,7 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
     .filter_map(|id| {
         app.library
             .game(id)
-            .map(|g| (id, format!("{} · {}", g.title, g.platform)))
+            .map(|g| (id, format!("{} · {}", g.title, g.system_name())))
     })
     .collect();
     let remembered = app
@@ -1115,7 +2276,7 @@ fn choose_game_for_state(ui: &mut egui::Ui, app: &mut super::App, record: &Persi
         return;
     }
     if app.saves_states.tracking.job.is_some() {
-        app.saves_states.error =
+        app.saves_states.step_busy =
             Some("EmuWiz is finishing another save step. Choose again in a moment.".into());
         return;
     }
@@ -1170,17 +2331,15 @@ pub(super) fn failure_belongs_to_game(failure: &CheatTrackingFailure, game: &Gam
     content_belongs_to_game(&failure.game_sha256, &failure.cartridge_path, game)
 }
 
-/// A session's cartridge (its SHA-256 and the file it ran) is this game.
-pub(super) fn content_belongs_to_game(
-    digest: &str,
-    cartridge_path: &std::path::Path,
-    game: &Game,
-) -> bool {
+/// Every verified SHA-256 of the game's own bytes: what Play records and
+/// a save's origin seals. For a game inside an archive that is the ROM's,
+/// never the archive's, so the catalogue's archive hashes never count here,
+/// for or against (#1240 review, 2026-12-22).
+fn own_content_sha256(game: &Game) -> impl Iterator<Item = &str> {
     use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
-    let cached: Vec<&str> = game
-        .dat_exact_hashes
+    game.verified_content
         .as_ref()
-        .and_then(|h| h.sha256.as_deref())
+        .and_then(|content| content.sha256.as_deref())
         .into_iter()
         .chain(
             game.archive
@@ -1193,7 +2352,15 @@ pub(super) fn content_belongs_to_game(
                 })
                 .filter_map(|e| e.value.as_deref()),
         )
-        .collect();
+}
+
+/// A session's cartridge (its SHA-256 and the file it ran) is this game.
+pub(super) fn content_belongs_to_game(
+    digest: &str,
+    cartridge_path: &std::path::Path,
+    game: &Game,
+) -> bool {
+    let cached: Vec<&str> = own_content_sha256(game).collect();
     if cached.iter().any(|v| !v.eq_ignore_ascii_case(digest)) {
         return false;
     }
@@ -1309,6 +2476,115 @@ fn serial_match_note(ui: &mut egui::Ui) {
     );
 }
 
+/// A small button with its icon at the left (the page's one-line action row).
+/// The Save Centre's one row of tool buttons.
+fn centre_buttons(ui: &mut egui::Ui, app: &mut App, save_editor_primary: bool) {
+    if icon_button(ui, NavIcon::Pencil, "Save Editor", save_editor_primary).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
+    }
+    if icon_button(ui, NavIcon::Card, "Memory Cards", false).clicked() {
+        app.go(Route::Tool(super::routes::ToolPage::MemoryCards));
+    }
+    if icon_button(ui, NavIcon::Disk, "PS2 Save Vault", false)
+        .on_hover_text(SAVE_VAULT_PURPOSE)
+        .clicked()
+    {
+        app.saves_states.vault_open = true;
+    }
+    if icon_button(ui, NavIcon::Folder, "Save Manager", false)
+        .on_hover_text(super::routes::ToolPage::SaveManager.purpose())
+        .clicked()
+    {
+        app.go(Route::Tool(super::routes::ToolPage::SaveManager));
+    }
+    if icon_button(ui, NavIcon::Gear, "Emulator Setup", false).clicked() {
+        app.go(Route::Section(Section::Emulators));
+    }
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> egui::Response {
+    use crate::ui::{page_kit, theme::blue};
+    let fill = if primary {
+        blue::PRIMARY_ACTION
+    } else {
+        blue::RAISED_SURFACE
+    };
+    // A button that does not fit the rest of the line starts the next one:
+    // left to the layout it was squeezed into the few pixels left and was
+    // cut off by the page edge ("Emulator Setup" at 1280 px).
+    if ui.layout().main_wrap() {
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(page_kit::BODY),
+                blue::PRIMARY_TEXT,
+            )
+            .size()
+            .x;
+        if ui.available_size_before_wrap().x < text_width + 2.0 * ICON_BUTTON_PADDING {
+            ui.end_row();
+        }
+    }
+    // The text stays exactly the label (screen readers and tests read it);
+    // the side padding leaves room for the painted icon at the left: icon
+    // from 10 to 26 px, text from 34 px (it lay on the first letter).
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding.x = ICON_BUTTON_PADDING;
+            ui.add(
+                egui::Button::new(egui::RichText::new(label).size(page_kit::BODY))
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_STRONG))
+                    .corner_radius(10)
+                    .min_size(egui::vec2(0.0, 40.0)),
+            )
+        })
+        .inner;
+    super::nav_groups::paint_icon(
+        ui.painter(),
+        icon,
+        icon_slot(response.rect),
+        blue::PRIMARY_TEXT,
+    );
+    response
+}
+
+/// Below this page width the Save Centre's tool buttons go into one menu:
+/// laid out in full they would wrap onto several rows (about 900 px wide).
+const NARROW_TOOL_ROW: f32 = 700.0;
+
+/// Side padding of an icon button: the text starts this far in.
+const ICON_BUTTON_PADDING: f32 = 34.0;
+
+/// Where an icon button's icon is painted: 16 px, ending 8 px before the
+/// text.
+fn icon_slot(button: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(
+        egui::pos2(button.left() + 18.0, button.center().y),
+        egui::vec2(16.0, 16.0),
+    )
+}
+
+/// A small square icon button; the name is its hover text.
+fn icon_only_button(ui: &mut egui::Ui, icon: NavIcon, hover: &str) -> egui::Response {
+    use crate::ui::theme::blue;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+    let fill = if response.hovered() {
+        blue::BORDER_STRONG
+    } else {
+        blue::RAISED_SURFACE
+    };
+    ui.painter().rect_filled(rect, 10, fill);
+    super::nav_groups::paint_icon(
+        ui.painter(),
+        icon,
+        egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
+        blue::PRIMARY_TEXT,
+    );
+    response.on_hover_text(hover)
+}
+
 /// Game-page snapshot status: last result and unreadable snapshot entries.
 /// The three real counts, side by side where they fit.
 fn count_tiles(ui: &mut egui::Ui, saves: usize, states: usize, cards: usize) {
@@ -1408,8 +2684,13 @@ pub(super) enum GameAssociation {
     /// no other game's (or the person chose this game for it). A hint, never
     /// identity: backups and restores of it are always Try restore.
     MatchedByFilename,
+    /// A save state written while EmuWiz ran a game with this game's
+    /// verified contents (the same file or a copy). Treated exactly as
+    /// `MatchedByFilename` (Try restore only); only its label differs.
+    SameGameContents,
 }
 
+pub(super) const SAME_GAME_CONTENTS: &str = "Same game contents";
 pub(super) const MATCHED_BY_SAVE_SERIAL: &str = "Matched by save serial";
 pub(super) const MATCHED_BY_FILENAME: &str = "Matched by filename";
 
@@ -1447,7 +2728,9 @@ pub(super) fn fill_member_names(
 }
 
 /// For an existing RetroArch save state with no recorded identity: the game
-/// its file name (or the person's remembered choice) points to.
+/// its file name (or the person's remembered choice) points to. Tests only:
+/// it builds a candidate for every library game, so the page never calls it.
+#[cfg(test)]
 pub(super) fn state_name_match(
     record: &PersistentStateRecord,
     library: &[Game],
@@ -1458,18 +2741,20 @@ pub(super) fn state_name_match(
     matched_by_name(record).then(|| names.game_for_listed(&record.path, &name_candidates(library)))
 }
 
-/// As [`state_name_match`], from what the inventory worker already found;
-/// worked out here only for a record it did not see.
+/// A state's file-name match, as the inventory worker found it. A record it
+/// did not match has none here ("not known yet"): working it out on the
+/// window thread built a candidate for every library game, per save and per
+/// frame (the dev.10.3 hang; again with the kept last check, review C B1).
 pub(super) fn listed_name_match(
     record: &PersistentStateRecord,
-    library: &[Game],
-    names: &archivefs_core::save_library::state_names::Associations,
+    _library: &[Game],
+    _names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
 ) -> Option<archivefs_core::save_library::state_names::FilenameMatch> {
-    match found.get(&record.path) {
-        Some(found) if matched_by_name(record) => Some(found.clone()),
-        _ => state_name_match(record, library, names),
-    }
+    found
+        .get(&record.path)
+        .filter(|_| matched_by_name(record))
+        .cloned()
 }
 
 /// The association, if any, that lists `record` on `game`'s page.
@@ -1480,7 +2765,12 @@ pub(super) fn game_association(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
 ) -> Option<GameAssociation> {
-    game_association_listed(record, game, library, names, &NameMatches::new())
+    // What the worker would have found for this record.
+    let found: NameMatches = state_name_match(record, library, names)
+        .map(|found| (record.path.clone(), found))
+        .into_iter()
+        .collect();
+    game_association_listed(record, game, library, names, &found, None)
 }
 
 /// As [`game_association`], taking a state's file-name match from what the
@@ -1493,37 +2783,140 @@ pub(super) fn game_association_listed(
     library: &[Game],
     names: &archivefs_core::save_library::state_names::Associations,
     found: &NameMatches,
+    ps1_unique: Option<&Ps1Unique>,
 ) -> Option<GameAssociation> {
     use archivefs_core::save_library::state_names::FilenameMatch;
     if record_belongs_to_game(record, game) {
         Some(GameAssociation::Confirmed)
-    } else if ps1_card_save_serial_matches(record, game, library) {
+    } else if ps1_card_save_serial_matches(record, game, library, ps1_unique) {
         Some(GameAssociation::MatchedBySaveSerial)
     } else if listed_name_match(record, library, names, found)
         == Some(FilenameMatch::Unique(game.archive.id))
-        || written_while_emuwiz_ran(record, game)
     {
         Some(GameAssociation::MatchedByFilename)
+    } else if written_while_emuwiz_ran(record, game) {
+        Some(GameAssociation::SameGameContents)
     } else {
         None
     }
 }
 
+impl GameAssociation {
+    /// Named or written like this game's, never proven: listed, backed up
+    /// without identity, Try restore only; a battery save gets no backups.
+    pub(super) fn uncertain(self) -> bool {
+        matches!(self, Self::MatchedByFilename | Self::SameGameContents)
+    }
+}
+
+/// The saves whose snapshots the page loads for `game`: every save tied to
+/// it, plus each RetroArch save state listed by its file name (owner
+/// 2026-12-02: backed up without identity, always Try restore). Serial
+/// matches are display-only and never a target; a battery save matched only
+/// by name is not one either (its backups are an open owner question).
+pub(super) fn history_targets(
+    records: &[&PersistentStateRecord],
+    game: &Game,
+    library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
+    found: &NameMatches,
+    ps1_unique: Option<&Ps1Unique>,
+) -> Vec<super::save_snapshots::SnapshotTarget> {
+    records
+        .iter()
+        .filter_map(|record| {
+            match game_association_listed(record, game, library, names, found, ps1_unique)? {
+                GameAssociation::Confirmed => {
+                    super::save_snapshots::snapshot_target(record, game).ok()
+                }
+                kind if kind.uncertain() && record.state_type == PersistentStateType::SaveState => {
+                    Some(super::save_snapshots::filename_target(record, game))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The battery saves listed under `game` only by their file name: their
+/// drive is checked with the history job, and they get the copy to this
+/// computer on a network drive, never a snapshot (owner question open).
+pub(super) fn untied_battery_saves(
+    records: &[&PersistentStateRecord],
+    game: &Game,
+    library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
+    found: &NameMatches,
+    ps1_unique: Option<&Ps1Unique>,
+) -> Vec<(StateEmulator, std::path::PathBuf)> {
+    records
+        .iter()
+        .filter(|record| {
+            record.state_type == PersistentStateType::NativeSave
+                && game_association_listed(record, game, library, names, found, ps1_unique)
+                    .is_some_and(GameAssociation::uncertain)
+        })
+        .map(|record| (record.emulator, record.path.clone()))
+        .collect()
+}
+
 /// A state named like this game's and written while EmuWiz ran this game
 /// (its verified key is in the run record). Still a file-name match: listed
 /// here, backed up without identity, always Try restore.
+///
+/// The game's key is what Play recorded: the SHA-256 of the game's own
+/// bytes (the ROM's inside a zip), from its catalogue match or a verified
+/// identity report. A game verified only by its catalogue has no report
+/// (real run 2026-12-22: the state stayed off its game's page), so both
+/// count, and any disagreeing key refuses the match.
+///
+/// A game with no SHA-256 of its own bytes (a loose file its catalogue
+/// matched on SHA-1) is matched by the SHA-1 Play read with the key, in the
+/// same read, once this version has played it. Not listed (known limit): a
+/// zip whose catalogue lists no SHA-256 for its ROM, and such a loose game
+/// until it is played once with this version.
 fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool {
-    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
-    let Some(key) = archivefs_core::save_library::state_origin::run_candidate_key(record) else {
+    use archivefs_core::save_library::state_origin::{run_candidate_key, run_candidate_sha1};
+    let Some(key) = run_candidate_key(record) else {
         return false;
     };
-    game.archive.identity_report.as_ref().is_some_and(|report| {
-        report.evidence.iter().any(|e| {
-            e.kind == IdentityKind::LooseRomSha256
-                && e.status == IdentityStatus::Verified
-                && e.value.as_deref() == Some(key)
-        })
-    })
+    let known: Vec<&str> = own_content_sha256(game).collect();
+    if !known.is_empty() {
+        return known.iter().all(|v| v.eq_ignore_ascii_case(key));
+    }
+    let own_sha1 = game
+        .verified_content
+        .as_ref()
+        .and_then(|c| c.sha1.as_deref());
+    match (run_candidate_sha1(record), own_sha1) {
+        (Some(played), Some(own)) => played.eq_ignore_ascii_case(own),
+        _ => false,
+    }
+}
+
+/// The game is known only by a SHA-1 of its own bytes, and is a loose
+/// cartridge file small enough for Play to read that SHA-1 with the game's
+/// key afterwards (`archivefs_core::save_library::state_origin::game_sha1_of`): only then can one Play
+/// list its earlier states. A ZIP, a disc or a larger file never gets one.
+fn known_only_by_sha1(game: &Game) -> bool {
+    use archivefs_core::game_identity::{
+        IdentityPlatform, MAX_LOOSE_ROM_BYTES, supported_loose_rom_format,
+    };
+    use archivefs_core::zip_cartridge_select::is_loose_cartridge_platform;
+    let platform = IdentityPlatform::from_catalogue(Some(&game.platform));
+    let loose_cartridge = game.archive.archive_kind == "direct_game_image"
+        && is_loose_cartridge_platform(platform)
+        && supported_loose_rom_format(&game.archive.absolute_path, platform).is_some()
+        && game
+            .archive
+            .size_bytes
+            .is_some_and(|size| size <= MAX_LOOSE_ROM_BYTES);
+    loose_cartridge
+        && own_content_sha256(game).next().is_none()
+        && game
+            .verified_content
+            .as_ref()
+            .is_some_and(|content| content.sha1.is_some())
 }
 
 fn verified_ps1_serials(game: &Game) -> impl Iterator<Item = &str> {
@@ -1559,6 +2952,7 @@ fn ps1_card_save_serial_matches(
     record: &PersistentStateRecord,
     game: &Game,
     library: &[Game],
+    ps1_unique: Option<&Ps1Unique>,
 ) -> bool {
     let Some(serial) = ps1_card_save_serial(record) else {
         return false;
@@ -1566,8 +2960,17 @@ fn ps1_card_save_serial_matches(
     if !verified_ps1_serials(game).any(|value| value.eq_ignore_ascii_case(serial)) {
         return false;
     }
-    // Exactly one library game may claim the serial; two (duplicate rows,
-    // regional twins sharing a code) leave the save in the full list only.
+    match ps1_unique {
+        // Worked out once for this game and library (the page asks for
+        // every listed save several times a frame).
+        Some(unique) => unique.contains(&serial.to_ascii_uppercase()),
+        None => claimed_once(library, serial),
+    }
+}
+
+/// Exactly one library game may claim the serial; two (duplicate rows,
+/// regional twins sharing a code) leave the save in the full list only.
+fn claimed_once(library: &[Game], serial: &str) -> bool {
     library
         .iter()
         .filter(|candidate| {
@@ -1576,6 +2979,37 @@ fn ps1_card_save_serial_matches(
         .take(2)
         .count()
         == 1
+}
+
+/// The selected game's verified PS1 serials that no other library game
+/// claims, in capitals: what [`claimed_once`] says for each, worked out with
+/// one walk over the library instead of one per listed save and frame.
+pub(super) type Ps1Unique = std::collections::BTreeSet<String>;
+
+pub(super) fn ps1_unique_serials(game: &Game, library: &[Game]) -> Ps1Unique {
+    let own: std::collections::BTreeSet<String> = verified_ps1_serials(game)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if own.is_empty() {
+        return Ps1Unique::new();
+    }
+    let mut claims: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new();
+    for candidate in library {
+        // A game counts once per serial, however often it lists it.
+        let mut counted = std::collections::BTreeSet::new();
+        for value in verified_ps1_serials(candidate) {
+            let upper = value.to_ascii_uppercase();
+            if let Some(serial) = own.get(&upper)
+                && counted.insert(serial.as_str())
+            {
+                *claims.entry(serial.as_str()).or_default() += 1;
+            }
+        }
+    }
+    own.iter()
+        .filter(|serial| claims.get(serial.as_str()) == Some(&1))
+        .cloned()
+        .collect()
 }
 
 /// The label and hover text for a save written during an observed Play with
@@ -1614,23 +3048,7 @@ pub(super) fn record_belongs_to_game(record: &PersistentStateRecord, game: &Game
         // A DAT-only library row need not cache SHA256. The authority is
         // current, sealed Gold byte evidence from the inventory worker.
         // Any redundant strong cache evidence still refuses disagreement.
-        let mut cached = game
-            .dat_exact_hashes
-            .as_ref()
-            .and_then(|h| h.sha256.as_deref())
-            .into_iter()
-            .chain(
-                game.archive
-                    .identity_report
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|r| r.evidence.iter())
-                    .filter(|e| {
-                        e.kind == IdentityKind::LooseRomSha256
-                            && e.status == IdentityStatus::Verified
-                    })
-                    .filter_map(|e| e.value.as_deref()),
-            );
+        let mut cached = own_content_sha256(game);
         return origin.state == archivefs_core::sram_provenance::OriginState::Associated
             && gold.kind == IdentityKind::LooseRomSha256
             && gold.status == IdentityStatus::Verified
@@ -1664,6 +3082,11 @@ fn compatibility_label(record: &PersistentStateRecord) -> (&'static str, StatusT
     if record.state_type == PersistentStateType::SaveState {
         return ("Unknown", StatusTone::Warning);
     }
+    // The console's own storage is shown so nothing goes missing, but it is
+    // never restored from here: "compatibility" means nothing for it.
+    if record.state_type == PersistentStateType::NandOrVirtualDisk {
+        return ("Restore not offered", StatusTone::Info);
+    }
     if !record.warnings.is_empty() || record.portability_class == PortabilityClass::DoNotTouch {
         ("Restore unavailable", StatusTone::Warning)
     } else {
@@ -1676,6 +3099,25 @@ fn compatibility_label(record: &PersistentStateRecord) -> (&'static str, StatusT
             PortabilityClass::NeedsReview => ("Compatibility unknown", StatusTone::Warning),
             PortabilityClass::DoNotTouch => ("Restore unavailable", StatusTone::Warning),
         }
+    }
+}
+
+/// A plain name for a console's own file, so an ordinary person can tell what
+/// "SYSCONF" or "SRAM" is. The file name is still shown beside it.
+fn system_storage_name(path: &std::path::Path) -> &'static str {
+    let lower = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let parts: Vec<String> = path.components().map(lower).collect();
+    let name = parts.last().map(String::as_str).unwrap_or("");
+    let under = |folder: &str| parts.iter().any(|p| p == folder);
+    match name {
+        "sram.raw" => "GameCube clock and settings",
+        "sysconf" => "Wii system settings",
+        "fst.bin" => "Wii file list",
+        _ if under("shared2") => "Wii shared system data",
+        _ if under("wii") && under("title") => "Wii system software data",
+        _ if under("wii") => "Wii system files",
+        _ if under("gc") => "GameCube system files",
+        _ => "Console system storage",
     }
 }
 
@@ -1726,8 +3168,19 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
     use super::save_centre_rows::{SaveKind, date_label};
     let (restore_state, tone) = compatibility_label(record);
     let kind = SaveKind::of(record);
+    let system_file = (kind == SaveKind::SystemStorage && row.game.is_none())
+        .then(|| {
+            record
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .flatten();
     let title = row.game.map_or_else(
         || {
+            if system_file.is_some() {
+                return system_storage_name(&record.path).to_string();
+            }
             record
                 .path
                 .file_stem()
@@ -1741,6 +3194,9 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
         record.emulator.as_str().to_string(),
         kind.heading().to_string(),
     ];
+    if let Some(file) = system_file {
+        subtitle.push(file);
+    }
     if let Some(date) = date_label(row.modified, record, row.now) {
         subtitle.push(date);
     }
@@ -1753,7 +3209,39 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                     save_cover(ui, row.artwork, game.id, egui::vec2(side * 0.75, side));
                 }
                 None => {
-                    if let Some(platform) = emulator_platform_artwork(record.emulator) {
+                    // A memory card with no game to show is drawn as the card
+                    // it is (where the emulator has one kind only).
+                    // RetroArch keeps cards of several consoles: the worker read
+                    // the card's header; a card it could not tell gets the
+                    // neutral card picture, never a guess.
+                    let card_look = (kind == SaveKind::MemoryCard)
+                        .then(|| {
+                            super::card_picture::CardLook::for_emulator(record.emulator).or_else(
+                                || {
+                                    (record.emulator == StateEmulator::RetroArch).then(|| {
+                                        row.card_look
+                                            .unwrap_or(super::card_picture::CardLook::Other)
+                                    })
+                                },
+                            )
+                        })
+                        .flatten();
+                    if let Some(look) = card_look {
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+                        super::card_picture::paint(ui.painter(), rect, look);
+                        if look == super::card_picture::CardLook::Other {
+                            response.on_hover_text(if row.card_check_pending {
+                                "This list is from your last check. The card's console is \
+                                 shown when it has been looked at again."
+                            } else {
+                                "EmuWiz cannot tell which console this card is for from the \
+                                 card itself, so it shows a plain memory card."
+                            });
+                        } else {
+                            response.on_hover_text(look.label());
+                        }
+                    } else if let Some(platform) = emulator_platform_artwork(record.emulator) {
                         row.imagery.platform_icon(ui, platform, side);
                     }
                 }
@@ -1783,10 +3271,18 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                         .color(crate::ui::theme::blue::SECONDARY_TEXT),
                 );
                 ui.label(egui::RichText::new(kind.description()).size(page_kit::BODY));
-                if row.game.is_none() && matches!(kind, SaveKind::GameSave | SaveKind::SaveState) {
+                // A save the player confirmed is theirs to vouch for: its card
+                // says so (below) instead of "Not matched" (real run 2026-12-22).
+                let confirmed_by_player = record
+                    .sram_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.adopted.is_some());
+                if shows_not_matched(row.game.is_some(), confirmed_by_player, row.listed_as)
+                    && matches!(kind, SaveKind::GameSave | SaveKind::SaveState)
+                {
                     ui.colored_label(
                         theme::warning(ui),
-                        "Not matched to a game yet. EmuWiz never guesses from a file name.",
+                        "Not matched to a game yet. A file name alone is never proof: at most it lists a save on a game's page as \"Matched by filename\", not verified.",
                     );
                     if let Some(hint) = row.hint {
                         super::save_content_hints::show(ui, hint);
@@ -1795,14 +3291,15 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 if let Some(origin) = record.sram_origin.as_ref() {
                     let (label, good) = match origin.state {
                         _ if origin.adopted.is_some() => {
-                            ("You confirmed this save belongs to its game", true)
+                            (adopted_card_line(&origin.context.cartridge.path), true)
                         }
                         archivefs_core::sram_provenance::OriginState::Associated => {
-                            ("EmuWiz watched this game write it", true)
+                            ("EmuWiz watched this game write it".to_string(), true)
                         }
-                        archivefs_core::sram_provenance::OriginState::NeedsReview => {
-                            ("Needs a look: what tied it to its game has changed", false)
-                        }
+                        archivefs_core::sram_provenance::OriginState::NeedsReview => (
+                            "Needs a look: what tied it to its game has changed".to_string(),
+                            false,
+                        ),
                     };
                     let colour = if good {
                         theme::muted(ui)
@@ -1891,9 +3388,16 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
 /// What a row needs besides the record: the game it was matched to, when it
 /// last changed, "now", and the picture caches.
 pub(super) struct RowContext<'a> {
+    /// How the open game's page lists this save, when it is a game's page.
+    pub listed_as: Option<GameAssociation>,
     pub game: Option<&'a super::save_centre_rows::RowGame>,
     pub hint: Option<&'a super::save_content_hints::ContentHint>,
     pub modified: &'a super::save_centre_rows::Modified,
+    /// The card's console, when the worker could tell it from the header.
+    pub card_look: Option<super::card_picture::CardLook>,
+    /// The list shown is the kept last check: no card has been looked at yet
+    /// in this session, so a plain card there says nothing about the console.
+    pub card_check_pending: bool,
     pub now: i64,
     pub imagery: &'a mut super::imagery::Imagery,
     pub artwork: &'a mut super::artwork::Artwork,
@@ -1951,7 +3455,7 @@ fn state_type_label(value: PersistentStateType) -> &'static str {
     match value {
         PersistentStateType::NativeSave => "Game save",
         PersistentStateType::MemoryCard => "Memory card",
-        PersistentStateType::SaveState => "Savestate",
+        PersistentStateType::SaveState => "Save state",
         PersistentStateType::NandOrVirtualDisk => "System storage",
         PersistentStateType::ConfigBoundState => "Emulator settings/state",
         PersistentStateType::CloudManaged => "Managed externally",
@@ -1980,6 +3484,34 @@ mod tests {
     /// answer: here the worker's answer (Unique(7)) differs from what a fresh
     /// look at the library would give (no game is named like the save), so
     /// the old per-frame recomputation fails this.
+    /// dev.10.6: a battery save listed only by its file name is checked for
+    /// its drive and nothing more: never a snapshot target, never tied.
+    #[test]
+    fn a_battery_save_matched_by_name_is_only_checked_never_made_the_games() {
+        use archivefs_core::save_library::state_names::FilenameMatch;
+        let mut state = record_at("/saves/Some Game.state1");
+        state.emulator = StateEmulator::RetroArch;
+        state.state_type = PersistentStateType::SaveState;
+        let mut battery = record_at("/saves/Some Game.srm");
+        battery.emulator = StateEmulator::RetroArch;
+        battery.state_type = PersistentStateType::NativeSave;
+        let game = gb_game(7, "Some Game", "/roms/Some Game.gb", None);
+        let library = vec![game.clone()];
+        let mut found = NameMatches::new();
+        found.insert(state.path.clone(), FilenameMatch::Unique(7));
+        found.insert(battery.path.clone(), FilenameMatch::Unique(7));
+        let records = vec![&state, &battery];
+        let targets = history_targets(&records, &game, &library, &Default::default(), &found, None);
+        assert_eq!(targets.len(), 1, "only the state");
+        assert_eq!(targets[0].location.path, state.path);
+        assert!(targets[0].game_identity.is_empty() && targets[0].owner_unproven);
+        assert_eq!(
+            untied_battery_saves(&records, &game, &library, &Default::default(), &found, None),
+            vec![(StateEmulator::RetroArch, battery.path.clone())]
+        );
+        assert!(!record_belongs_to_game(&battery, &game));
+    }
+
     #[test]
     fn the_page_takes_a_saves_name_match_from_the_worker_not_the_whole_library() {
         use archivefs_core::save_library::state_names::FilenameMatch;
@@ -1991,12 +3523,409 @@ mod tests {
         let mut found = NameMatches::new();
         found.insert(record.path.clone(), FilenameMatch::Unique(7));
         assert_eq!(
-            game_association_listed(&record, &game, &library, &Default::default(), &found),
+            game_association_listed(&record, &game, &library, &Default::default(), &found, None),
             Some(GameAssociation::MatchedByFilename)
         );
         assert_eq!(
             game_association(&record, &game, &library, &Default::default()),
             None
+        );
+    }
+
+    /// Real run 2026-12-22: the game's Savestates tab said EmuWiz found none
+    /// while a state sat in the folder, untied to the game.
+    #[test]
+    fn an_empty_tab_says_what_was_found_but_not_tied_to_the_game() {
+        let (title, text) = tab_empty_text(Filter::SaveStates, 1, false);
+        assert_eq!(title, "None tied to this game");
+        assert!(text.contains("found 1 save state in total"), "{text}");
+        assert!(text.contains("Some may belong to other games"), "{text}");
+        assert!(!text.contains("did not find any") && !text.contains("until you confirm"));
+        assert!(!text.contains("Playing this game once"), "{text}");
+        let (_, text) = tab_empty_text(Filter::SaveStates, 37, false);
+        assert!(text.contains("found 37 save states in total"), "{text}");
+        let (title, text) = tab_empty_text(Filter::SaveStates, 0, false);
+        assert_eq!(title, "No save states found");
+        assert!(text.contains("did not find any"));
+    }
+
+    /// #1237 on #1240: a save tied only by "same game contents" is exactly
+    /// as uncertain as a file-name match. A save state is backed up without
+    /// identity (Try restore); a battery save gets no backups, only the
+    /// copy-to-this-computer offer of untied saves.
+    #[test]
+    fn same_game_contents_is_treated_as_a_file_name_match() {
+        use archivefs_core::game_identity::*;
+        let key = "ed42628d5cd8c73a6f8c6a8965f19674876a4fa04e616834e26b81b35963ad87";
+        let mut record = record_at("/states/Gambatte/Zelda.state");
+        record.emulator = StateEmulator::RetroArch;
+        record.state_type = PersistentStateType::SaveState;
+        record.game_identity.push(IdentityEvidence {
+            kind: IdentityKind::LooseRomSha256,
+            status: IdentityStatus::Candidate,
+            value: Some(key.into()),
+            confidence: IdentityConfidence::StructuredMetadata,
+            provenance: IdentityProvenance {
+                archive_path: record.path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "{}fixture",
+                    archivefs_core::save_library::state_origin::RECORDED_BY_RUN
+                ),
+            },
+            diagnostic: String::new(),
+        });
+        let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", None);
+        game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            sha256: Some(key.into()),
+            ..Default::default()
+        }));
+        let library = vec![game.clone()];
+        let found = NameMatches::default();
+        assert_eq!(
+            game_association_listed(&record, &game, &library, &Default::default(), &found, None),
+            Some(GameAssociation::SameGameContents)
+        );
+        let targets = history_targets(
+            &[&record],
+            &game,
+            &library,
+            &Default::default(),
+            &found,
+            None,
+        );
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].owner_unproven && targets[0].game_identity.is_empty());
+        assert!(
+            untied_battery_saves(
+                &[&record],
+                &game,
+                &library,
+                &Default::default(),
+                &found,
+                None
+            )
+            .is_empty()
+        );
+
+        record.state_type = PersistentStateType::NativeSave;
+        assert!(
+            history_targets(
+                &[&record],
+                &game,
+                &library,
+                &Default::default(),
+                &found,
+                None
+            )
+            .is_empty(),
+            "a battery save tied only this way gets no backups"
+        );
+        assert_eq!(
+            untied_battery_saves(
+                &[&record],
+                &game,
+                &library,
+                &Default::default(),
+                &found,
+                None
+            ),
+            vec![(record.emulator, record.path.clone())]
+        );
+    }
+
+    /// A game known only by its SHA-1 is told how its earlier states appear,
+    /// on the tabs that list states only, and never when nothing was found.
+    #[test]
+    fn an_empty_tab_tells_a_sha1_only_game_to_play_once() {
+        let hint = "Playing this game once with this version of EmuWiz may list its earlier save states here.";
+        let (_, text) = tab_empty_text(Filter::SaveStates, 2, true);
+        assert!(text.ends_with(hint), "{text}");
+        let (_, text) = tab_empty_text(Filter::All, 2, true);
+        assert!(text.ends_with(hint), "{text}");
+        let (_, text) = tab_empty_text(Filter::MemoryCards, 2, true);
+        assert!(!text.contains(hint), "{text}");
+        let (_, text) = tab_empty_text(Filter::SaveStates, 0, true);
+        assert!(!text.contains(hint), "{text}");
+    }
+
+    /// Real Zelda LA Rev 2 row, 2026-12-22: a loose file its catalogue
+    /// matched on SHA-1 has no SHA-256 anywhere. After one Play with this
+    /// version the run record carries the SHA-1 read with the key, and that
+    /// lists the state; a different or missing SHA-1, or a SHA-256 of the
+    /// game's own that disagrees with the key, lists nothing.
+    #[test]
+    fn a_state_is_listed_under_a_game_known_only_by_its_sha1_after_one_play() {
+        use archivefs_core::game_identity::*;
+        use archivefs_core::save_library::state_origin::{RECORDED_BY_RUN, RUN_GAME_SHA1};
+        let key = "ed42628d5cd8c73a6f8c6a8965f19674876a4fa04e616834e26b81b35963ad87";
+        let sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let state = |diagnostic: String| {
+            let mut record = record_at("/states/Gambatte/Zelda.state");
+            record.emulator = StateEmulator::RetroArch;
+            record.state_type = PersistentStateType::SaveState;
+            record.game_identity.push(IdentityEvidence {
+                kind: IdentityKind::LooseRomSha256,
+                status: IdentityStatus::Candidate,
+                value: Some(key.into()),
+                confidence: IdentityConfidence::StructuredMetadata,
+                provenance: IdentityProvenance {
+                    archive_path: record.path.clone(),
+                    member_path: None,
+                    member_index: None,
+                    method: format!("{RECORDED_BY_RUN}fixture"),
+                },
+                diagnostic,
+            });
+            record
+        };
+        let sha1_game = |own: &str, report_sha256: Option<&str>| {
+            let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", report_sha256);
+            game.archive.archive_kind = "direct_game_image".into();
+            game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+                sha1: Some(own.into()),
+                sha256: None,
+                ..Default::default()
+            }));
+            game
+        };
+        let associate = |record: &PersistentStateRecord, game: &Game| {
+            game_association(
+                record,
+                game,
+                std::slice::from_ref(game),
+                &Default::default(),
+            )
+        };
+        let played = state(format!("{RUN_GAME_SHA1}{sha1}"));
+        let game = sha1_game(&sha1.to_uppercase(), None);
+        assert!(known_only_by_sha1(&game));
+        assert_eq!(
+            associate(&played, &game),
+            Some(GameAssociation::SameGameContents)
+        );
+        assert_eq!(associate(&played, &sha1_game(&"9".repeat(40), None)), None);
+        assert_eq!(
+            associate(&state(String::new()), &game),
+            None,
+            "a record from before this version names no SHA-1"
+        );
+        assert_eq!(
+            associate(&state(format!("{RUN_GAME_SHA1}not-a-sha1")), &game),
+            None
+        );
+        // Two library games with this one SHA-1 are the same bytes: the
+        // state is listed under each as the same game's contents (never
+        // Confirmed), and under a game with another SHA-1 under none.
+        let copy = sha1_game(sha1, None);
+        let other = sha1_game(&"8".repeat(40), None);
+        let library = vec![game.clone(), copy.clone(), other.clone()];
+        for (each, expected) in [
+            (&game, Some(GameAssociation::SameGameContents)),
+            (&copy, Some(GameAssociation::SameGameContents)),
+            (&other, None),
+        ] {
+            assert_eq!(
+                game_association(&played, each, &library, &Default::default()),
+                expected
+            );
+        }
+        let contradicted = sha1_game(sha1, Some(&"1".repeat(64)));
+        assert!(!known_only_by_sha1(&contradicted));
+        assert_eq!(
+            associate(&played, &contradicted),
+            None,
+            "the game's own SHA-256 decides when it has one"
+        );
+    }
+
+    /// Real run 2026-12-22: a state listed on Zelda's page as "Same game
+    /// contents" also said "Not matched to a game yet". A card listed on a
+    /// game's page by contents, file name or serial, tied to a game or
+    /// confirmed by the player never says it; an untied card elsewhere does.
+    #[test]
+    fn a_card_listed_on_a_games_page_never_says_not_matched() {
+        for listed in [
+            GameAssociation::SameGameContents,
+            GameAssociation::MatchedByFilename,
+            GameAssociation::MatchedBySaveSerial,
+        ] {
+            assert!(!shows_not_matched(false, false, Some(listed)), "{listed:?}");
+        }
+        assert!(!shows_not_matched(true, false, None));
+        assert!(!shows_not_matched(false, true, None));
+        assert!(shows_not_matched(false, false, None));
+    }
+
+    /// Review of B (F2): the "play once" hint only where one Play can read
+    /// the SHA-1: a loose cartridge file of a loose-ROM system, up to 64 MiB.
+    /// A ZIP, a disc image or a larger file is never told to play once.
+    #[test]
+    fn the_play_once_hint_is_only_for_loose_cartridge_files_play_can_read() {
+        let sha1_only = |path: &str, kind: &str, platform: &str, size: u64| {
+            let mut archive = super::super::tests::archive(9, "Zelda", Some(platform));
+            archive.absolute_path = path.into();
+            archive.archive_kind = kind.into();
+            archive.size_bytes = Some(size);
+            let mut game = Game::from_archive(archive);
+            game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+                sha1: Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into()),
+                sha256: None,
+                ..Default::default()
+            }));
+            known_only_by_sha1(&game)
+        };
+        let max = archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES;
+        assert!(sha1_only(
+            "/roms/Zelda.gb",
+            "direct_game_image",
+            "GB",
+            1 << 20
+        ));
+        assert!(sha1_only("/roms/Zelda.gb", "direct_game_image", "GB", max));
+        assert!(!sha1_only("/roms/Zelda.zip", "zip", "GB", 1 << 20), "ZIP");
+        assert!(
+            !sha1_only(
+                "/roms/Game.iso",
+                "direct_game_image",
+                "PlayStation 2",
+                1 << 20
+            ),
+            "disc"
+        );
+        assert!(
+            !sha1_only(
+                "/roms/Game.cue",
+                "direct_game_image",
+                "PlayStation",
+                1 << 10
+            ),
+            "disc"
+        );
+        assert!(
+            !sha1_only("/roms/Big.z64", "direct_game_image", "N64", max + 1),
+            "over 64 MiB"
+        );
+    }
+
+    /// Real run 2026-12-22: a game verified only by its DAT has no identity
+    /// report, so a state Play recorded for it never reached its Saves page.
+    /// The DAT's exact SHA-256 is the key Play records; a different key, or
+    /// no key at all, still lists nothing.
+    #[test]
+    fn a_state_recorded_during_play_is_listed_under_a_dat_verified_game() {
+        use archivefs_core::game_identity::*;
+        let key = "ed42628d5cd8c73a6f8c6a8965f19674876a4fa04e616834e26b81b35963ad87";
+        let mut record = record_at("/states/Gambatte/Zelda.state");
+        record.emulator = StateEmulator::RetroArch;
+        record.state_type = PersistentStateType::SaveState;
+        record.game_identity.push(IdentityEvidence {
+            kind: IdentityKind::LooseRomSha256,
+            status: IdentityStatus::Candidate,
+            value: Some(key.into()),
+            confidence: IdentityConfidence::StructuredMetadata,
+            provenance: IdentityProvenance {
+                archive_path: record.path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "{}fixture",
+                    archivefs_core::save_library::state_origin::RECORDED_BY_RUN
+                ),
+            },
+            diagnostic: String::new(),
+        });
+        let with_dat = |sha: Option<&str>| {
+            let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", None);
+            game.verified_content = sha.map(|sha| {
+                Box::new(super::super::library::VerifiedContent {
+                    sha256: Some(sha.into()),
+                    ..Default::default()
+                })
+            });
+            game
+        };
+        let game = with_dat(Some(&key.to_uppercase()));
+        let library = vec![game.clone()];
+        assert_eq!(
+            game_association(&record, &game, &library, &Default::default()),
+            Some(GameAssociation::SameGameContents)
+        );
+        let other = with_dat(Some(&"0".repeat(64)));
+        assert_eq!(
+            game_association(
+                &record,
+                &other,
+                std::slice::from_ref(&other),
+                &Default::default()
+            ),
+            None
+        );
+        let unverified = with_dat(None);
+        assert_eq!(
+            game_association(
+                &record,
+                &unverified,
+                std::slice::from_ref(&unverified),
+                &Default::default()
+            ),
+            None
+        );
+        let mut disagreeing = gb_game(3, "Zelda", "/roms/Zelda.gb", Some(&"1".repeat(64)));
+        disagreeing.verified_content = with_dat(Some(key)).verified_content;
+        assert_eq!(
+            game_association(
+                &record,
+                &disagreeing,
+                std::slice::from_ref(&disagreeing),
+                &Default::default()
+            ),
+            None,
+            "a second, different verified key refuses the match"
+        );
+        // A zip: Play records the ROM's key; the catalogue's exact hashes are
+        // the archive's and must neither count nor refuse (#1240 review).
+        let mut zipped = gb_game(3, "Zelda", "/roms/Zelda.zip", Some(key));
+        zipped.dat_exact_hashes = Some(
+            archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+                sha256: Some("2".repeat(64)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            game_association(
+                &record,
+                &zipped,
+                std::slice::from_ref(&zipped),
+                &Default::default()
+            ),
+            Some(GameAssociation::SameGameContents),
+            "the ROM's key from the report matches; the archive's hash is ignored"
+        );
+        let mut catalogue_only_zip = gb_game(3, "Zelda", "/roms/Zelda.zip", None);
+        catalogue_only_zip.dat_exact_hashes = zipped.dat_exact_hashes.clone();
+        catalogue_only_zip.verified_content = with_dat(Some(key)).verified_content;
+        assert_eq!(
+            game_association(
+                &record,
+                &catalogue_only_zip,
+                std::slice::from_ref(&catalogue_only_zip),
+                &Default::default()
+            ),
+            Some(GameAssociation::SameGameContents),
+            "a catalogue-only zip matches by the ROM's SHA-256 the catalogue lists"
+        );
+        catalogue_only_zip.verified_content = None;
+        assert_eq!(
+            game_association(
+                &record,
+                &catalogue_only_zip,
+                std::slice::from_ref(&catalogue_only_zip),
+                &Default::default()
+            ),
+            None,
+            "only the archive's hash known: not listed"
         );
     }
 
@@ -2055,6 +3984,32 @@ mod tests {
             .collect();
         assert_eq!(old_same, vec![1, 2]);
         assert_eq!(found.same_stem.get(&state.path), Some(&old_same));
+    }
+
+    /// Owner 2026-12-25 point 2: the console's own files are shown as system
+    /// storage with a plain name, and never with a "compatibility" badge.
+    #[test]
+    fn system_storage_has_a_plain_name_and_no_compatibility_badge() {
+        let mut record = record_at("/saves/User/Wii/shared2/sys/SYSCONF");
+        record.state_type = PersistentStateType::NandOrVirtualDisk;
+        assert_eq!(compatibility_label(&record).0, "Restore not offered");
+        for (path, name) in [
+            ("/saves/User/GC/SRAM.raw", "GameCube clock and settings"),
+            ("/saves/User/Wii/shared2/sys/SYSCONF", "Wii system settings"),
+            ("/saves/User/Wii/fst.bin", "Wii file list"),
+            (
+                "/saves/User/Wii/shared2/wc24/nwc24fl.bin",
+                "Wii shared system data",
+            ),
+            ("/saves/User/Wii/sys/uid.sys", "Wii system files"),
+            ("/nand/other.img", "Console system storage"),
+        ] {
+            assert_eq!(
+                system_storage_name(std::path::Path::new(path)),
+                name,
+                "{path}"
+            );
+        }
     }
 
     fn record_at(path: &str) -> PersistentStateRecord {
@@ -2197,11 +4152,20 @@ mod tests {
         );
         game.dat_exact_hashes = Some(
             archivefs_core::dat::library_identity_summary::LibraryItemHashes {
-                sha256: Some("conflicting cached digest".into()),
+                sha256: Some("an archive's own digest".into()),
                 ..Default::default()
             },
         );
+        assert!(
+            record_belongs_to_game(&record, &game),
+            "the catalogue's exact hashes may be an archive's: never compared"
+        );
+        game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            sha256: Some("conflicting cached digest".into()),
+            ..Default::default()
+        }));
         assert!(!record_belongs_to_game(&record, &game));
+        game.verified_content = None;
         game.dat_exact_hashes = None;
         game.inspection_incomplete = true;
         assert!(!record_belongs_to_game(&record, &game));
@@ -2386,7 +4350,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
         assert_eq!(
             portability_label(PortabilityClass::SafeToCopy),
@@ -2522,7 +4486,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
     }
 
@@ -2793,6 +4757,571 @@ mod tests {
         );
     }
 
+    /// A save folder on storage that hangs (a network share that stopped
+    /// answering) holds up neither the check nor the other folders: it is
+    /// left out and named, never shown as empty.
+    #[test]
+    fn a_save_folder_that_hangs_is_named_and_the_others_are_read() {
+        use archivefs_core::bounded_paths::PathGate;
+        use archivefs_core::repair::StorageMap;
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-hang-saves rw - nfs4 server:/x rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        );
+        let local = std::path::PathBuf::from("/tmp/local-saves");
+        let hanging = std::path::PathBuf::from("/net-hang-saves/retroarch/saves");
+        let roots = vec![
+            PersistentStateRoot::configured(StateEmulator::RetroArch, hanging.clone(), None),
+            PersistentStateRoot::configured(StateEmulator::DuckStation, local.clone(), None),
+        ];
+        // The share never answers; the local look returns at once.
+        let look = |path: std::path::PathBuf| {
+            if path.starts_with("/net-hang-saves") {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            archivefs_core::bounded_paths::Storage::Present
+        };
+        let started = std::time::Instant::now();
+        let (answering, silent) = roots_that_answer(roots, &gate, look);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            answering
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            [local]
+        );
+        assert_eq!(silent.folders, [hanging.clone()]);
+        assert_eq!(silent.warnings.len(), 1);
+        assert!(silent.warnings[0].contains(&hanging.display().to_string()));
+        assert!(silent.warnings[0].ends_with(DID_NOT_ANSWER));
+    }
+
+    /// Real window 2026-12-24: a RetroArch save-state folder on storage that
+    /// stopped answering held the whole check (its real path was asked before
+    /// the gated look, 103 s until the drive came back). Asked through the
+    /// gate, the folder is compared as written, kept, and then named as not
+    /// answering at once; nothing waits.
+    #[test]
+    fn a_state_folder_that_hangs_is_kept_and_named_without_waiting() {
+        use archivefs_core::bounded_paths::PathGate;
+        use archivefs_core::repair::StorageMap;
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-hang-saves rw - nfs4 server:/x rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        );
+        let hanging = std::path::PathBuf::from("/net-hang-saves/states");
+        let started = std::time::Instant::now();
+        let mut roots = Vec::new();
+        add_state_folder_with(&mut roots, hanging.clone(), &|path| {
+            real_path_through(&gate, path, |_| {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                None
+            })
+        });
+        assert_eq!(
+            roots
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&hanging),
+            "kept as written, once"
+        );
+        let (answering, silent) = roots_that_answer(roots, &gate, |_| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            archivefs_core::bounded_paths::Storage::Present
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the second look at that storage is not waited for"
+        );
+        assert!(answering.is_empty());
+        assert_eq!(silent.folders, [hanging]);
+        assert!(
+            silent.warnings[0].ends_with(DID_NOT_ANSWER),
+            "not answering, never missing"
+        );
+        // Storage that answers: resolved as before.
+        let local = PathGate::with(
+            StorageMap::from_mountinfo("1 1 8:1 / / rw - ext4 /dev/a rw\n"),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(
+            real_path_through(&local, std::path::Path::new("/a/link"), |_| Some(
+                "/a/real".into()
+            )),
+            std::path::PathBuf::from("/a/real")
+        );
+    }
+
+    /// ORACLE: a folder that did not answer never makes its saves look gone.
+    /// The fresh check keeps what the list before had there, marked as not
+    /// checked this time (so the kept list for the next start keeps them
+    /// too); saves of folders that answered are as the fresh check found.
+    #[test]
+    fn saves_in_a_folder_that_did_not_answer_are_kept_marked_not_dropped() {
+        use archivefs_core::persistent_state_inventory::PersistentStateInventory;
+        let record = |path: &str| {
+            let mut record = record_at(path);
+            record.warnings.clear();
+            record
+        };
+        let share = std::path::PathBuf::from("/net/share/saves");
+        let before = PersistentStateInventory {
+            records: vec![
+                record("/net/share/saves/zelda.srm"),
+                record("/home/me/saves/mario.srm"),
+                record("/home/me/saves/deleted.srm"),
+            ],
+            warnings: vec![],
+            roots_inspected: 2,
+            read_only: true,
+        };
+        let before_modified: super::super::save_centre_rows::Modified = [
+            (std::path::PathBuf::from("/net/share/saves/zelda.srm"), 100),
+            (std::path::PathBuf::from("/home/me/saves/mario.srm"), 50),
+        ]
+        .into();
+        let mut fresh = PersistentStateInventory {
+            records: vec![record("/home/me/saves/mario.srm")],
+            warnings: vec![format!("RetroArch: {} {DID_NOT_ANSWER}", share.display())],
+            roots_inspected: 1,
+            read_only: true,
+        };
+        let mut modified: super::super::save_centre_rows::Modified =
+            [(std::path::PathBuf::from("/home/me/saves/mario.srm"), 60)].into();
+        let mut matches = NameMatches::default();
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut modified,
+            &mut matches,
+            Some((&before, &before_modified, &NameMatches::default())),
+            std::slice::from_ref(&share),
+            &[],
+        );
+        let paths: Vec<_> = fresh.records.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                std::path::PathBuf::from("/net/share/saves/zelda.srm"),
+                std::path::PathBuf::from("/home/me/saves/mario.srm"),
+            ],
+            "kept from the share (newest first); a save gone from a folder that answered is gone"
+        );
+        assert!(
+            fresh.records[0]
+                .warnings
+                .iter()
+                .any(|w| w == KEPT_FROM_LAST_CHECK)
+        );
+        assert!(
+            fresh.records[1].warnings.is_empty(),
+            "checked now: as found"
+        );
+        assert_eq!(modified.get(&paths[0]), Some(&100));
+        // Nothing left out: the fresh check stands as it is.
+        let mut alone = fresh.clone();
+        let count = alone.records.len();
+        keep_unanswered_saves(
+            &mut alone,
+            &mut modified,
+            &mut matches,
+            Some((&before, &before_modified, &NameMatches::default())),
+            &[],
+            &[],
+        );
+        assert_eq!(alone.records.len(), count);
+    }
+
+    /// ORACLE 2026-12-24, the check as a whole over made-up save folders:
+    /// three on a drive already set aside as not answering, one on a drive
+    /// that answers. The check ends at once; the answering saves are all
+    /// there; the others are kept from the last check, marked, named, none
+    /// missing or deleted, and offer no actions.
+    ///
+    /// It cannot catch a raw `std::fs` call made outside the gate (only a
+    /// genuinely hung drive shows that: the FUSE window test is that guard);
+    /// it does catch wrong conclusions drawn from a drive that does not
+    /// answer.
+    #[test]
+    fn a_check_with_three_folders_on_a_silent_drive_keeps_and_names_them() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::persistent_state_inventory::{
+            PersistentStateInventory, PersistentStateRoot, PersistentStateType, StateEmulator,
+            inventory_persistent_state,
+        };
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        use std::time::{Duration, Instant};
+        let base = tempfile::tempdir().unwrap();
+        let working = base.path().join("working/saves");
+        let silent = base.path().join("silent-drive");
+        let silent_folders: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|name| silent.join(name).join("saves"))
+            .collect();
+        std::fs::create_dir_all(&working).unwrap();
+        std::fs::write(working.join("mario.srm"), [1u8; 8192]).unwrap();
+        for folder in &silent_folders {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("zelda.srm"), [2u8; 8192]).unwrap();
+        }
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:77 / {} rw - nfs4 s:/x rw\n",
+            silent.display()
+        );
+        let gate = || {
+            std::sync::Arc::new(PathGate::with(
+                StorageMap::from_mountinfo(&table),
+                Duration::from_millis(100),
+                Duration::MAX,
+            ))
+        };
+        // The drive stops answering: one look is left hanging, and the drive
+        // is set aside for every later gate until that look comes back.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            gate().ask(&silent_folders[0], move || held.recv().is_ok()),
+            None
+        );
+        let roots: Vec<_> = std::iter::once(&working)
+            .chain(&silent_folders)
+            .map(|folder| {
+                PersistentStateRoot::configured(
+                    StateEmulator::RetroArch,
+                    folder.clone(),
+                    Some(PersistentStateType::NativeSave),
+                )
+            })
+            .collect();
+        let check = gate();
+        let started = Instant::now();
+        let mut fresh = with_gate(&check, || inventory_persistent_state(&roots));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let mut silent_found = Silent::default();
+        silent_found.add_noted(check.not_answering(), &check);
+        assert_eq!(silent_found.folders, silent_folders, "each named once");
+        fresh.warnings.extend(silent_found.warnings.iter().cloned());
+        // The list before: the same saves, all answering then.
+        let saves_then = |folder: &std::path::Path, name: &str| {
+            let mut record = record_at(&folder.join(name).display().to_string());
+            record.warnings.clear();
+            record
+        };
+        let before = PersistentStateInventory {
+            records: std::iter::once(saves_then(&working, "mario.srm"))
+                .chain(silent_folders.iter().map(|f| saves_then(f, "zelda.srm")))
+                .collect(),
+            warnings: vec![],
+            roots_inspected: 4,
+            read_only: true,
+        };
+        let mut modified = super::super::save_centre_rows::Modified::default();
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut modified,
+            &mut NameMatches::default(),
+            Some((
+                &before,
+                &super::super::save_centre_rows::Modified::default(),
+                &NameMatches::default(),
+            )),
+            &silent_found.folders,
+            &[],
+        );
+        let answered: Vec<_> = fresh
+            .records
+            .iter()
+            .filter(|r| !not_checked_now(r))
+            .collect();
+        assert_eq!(answered.len(), 1, "the working drive's save, as found now");
+        assert_eq!(answered[0].path, working.join("mario.srm"));
+        for folder in &silent_folders {
+            let kept: Vec<_> = fresh
+                .records
+                .iter()
+                .filter(|record| record.path.starts_with(folder))
+                .collect();
+            assert_eq!(kept.len(), 1, "kept, never missing: {}", folder.display());
+            assert!(not_checked_now(kept[0]), "marked: actions off");
+            assert!(
+                fresh
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(&folder.display().to_string()) && unreachable_note(w)),
+                "named"
+            );
+            assert!(folder.join("zelda.srm").exists(), "nothing deleted");
+        }
+        let _ = release.send(());
+    }
+
+    /// Review B2: a save folder on a drive whose connection ended answers
+    /// with an error: named as disconnected (not "did not answer", not
+    /// missing), left out of the reading, and its saves kept, marked.
+    #[test]
+    fn a_disconnected_save_folder_is_named_and_its_saves_kept() {
+        use archivefs_core::bounded_paths::{PathGate, Storage};
+        use archivefs_core::persistent_state_inventory::{
+            PersistentStateInventory, PersistentStateRoot, StateEmulator,
+        };
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let table =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:93 / /net-gone-test rw - fuse.sshfs s:/x rw\n";
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(table),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::MAX,
+        );
+        let gone = std::path::PathBuf::from("/net-gone-test/saves");
+        let here = std::path::PathBuf::from("/tmp/here-saves");
+        let roots = vec![
+            PersistentStateRoot::configured(StateEmulator::RetroArch, gone.clone(), None),
+            PersistentStateRoot::configured(StateEmulator::RetroArch, here.clone(), None),
+        ];
+        let (answering, silent) = roots_that_answer(roots, &gate, |path| {
+            if path.starts_with("/net-gone-test") {
+                Storage::from_error(&std::io::Error::from_raw_os_error(libc::ENOTCONN))
+            } else {
+                Storage::Present
+            }
+        });
+        assert_eq!(answering.len(), 1);
+        assert_eq!(silent.folders, std::slice::from_ref(&gone));
+        assert!(
+            silent.warnings[0].ends_with(DISCONNECTED),
+            "{:?}",
+            silent.warnings
+        );
+        assert!(unreachable_note(&silent.warnings[0]));
+        let record = |path: &str| {
+            let mut record = record_at(path);
+            record.warnings.clear();
+            record
+        };
+        let before = PersistentStateInventory {
+            records: vec![record("/net-gone-test/saves/zelda.srm")],
+            warnings: vec![],
+            roots_inspected: 1,
+            read_only: true,
+        };
+        let mut fresh = PersistentStateInventory {
+            records: vec![],
+            warnings: silent.warnings.clone(),
+            roots_inspected: 1,
+            read_only: true,
+        };
+        keep_unanswered_saves(
+            &mut fresh,
+            &mut Default::default(),
+            &mut NameMatches::default(),
+            Some((&before, &Default::default(), &NameMatches::default())),
+            &silent.folders,
+            &[],
+        );
+        assert_eq!(fresh.records.len(), 1, "kept");
+        assert!(not_checked_now(&fresh.records[0]), "marked: actions off");
+    }
+
+    /// ORACLE 2026-12-24, a drive pulled out: its mount is gone and the
+    /// folder is not there. Remembered on that mount: disconnected, named,
+    /// left out of the reading (its saves are then kept). The drive there but
+    /// the folder not: missing, as before. Never remembered: as before.
+    #[test]
+    fn a_folder_whose_whole_mount_has_gone_is_disconnected_not_missing() {
+        use archivefs_core::bounded_paths::{PathGate, Storage};
+        use archivefs_core::persistent_state_inventory::{PersistentStateRoot, StateEmulator};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let with_usb =
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:49 / /media-usb-test rw - vfat /dev/d rw\n";
+        let without_usb = "1 1 8:1 / / rw - ext4 /dev/a rw\n";
+        let gate = |table: &str| {
+            PathGate::with(
+                StorageMap::from_mountinfo(table),
+                std::time::Duration::from_millis(300),
+                std::time::Duration::MAX,
+            )
+        };
+        let folder = std::path::PathBuf::from("/media-usb-test/retroarch/saves");
+        let roots = || {
+            vec![PersistentStateRoot::configured(
+                StateEmulator::RetroArch,
+                folder.clone(),
+                None,
+            )]
+        };
+        // It answered once, on the USB drive's mount: remembered.
+        let first = gate(with_usb);
+        first.note_answered(&folder);
+        let known = first.remembered_mounts();
+        assert!(!known.is_empty());
+        let missing = |_: std::path::PathBuf| Storage::Missing;
+        // Pulled out: the mount has gone and the folder is not there.
+        let pulled = gate(without_usb);
+        pulled.remember_mounts(known.clone());
+        let (answering, silent) = roots_that_answer(roots(), &pulled, missing);
+        assert!(answering.is_empty());
+        assert_eq!(silent.folders, std::slice::from_ref(&folder));
+        assert!(
+            silent.warnings[0].ends_with(DISCONNECTED),
+            "{:?}",
+            silent.warnings
+        );
+        // The drive is there, the folder is not: missing, read as before.
+        let there = gate(with_usb);
+        there.remember_mounts(known);
+        let (answering, silent) = roots_that_answer(roots(), &there, missing);
+        assert_eq!(answering.len(), 1);
+        assert!(silent.folders.is_empty());
+        // Never remembered (an older kept list): as before.
+        let (answering, silent) = roots_that_answer(roots(), &gate(without_usb), missing);
+        assert_eq!(answering.len(), 1);
+        assert!(silent.folders.is_empty());
+    }
+
+    /// Review L1: a page other than the Save Centre (Memory cards, Save
+    /// manager) given the remembered mounts finds a card folder on a
+    /// pulled-out drive disconnected, never "no memory cards".
+    #[test]
+    fn the_memory_cards_page_knows_a_pulled_out_drive_from_the_saved_record() {
+        use archivefs_core::bounded_paths::{PathGate, Storage, with_gate};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save-folder-mounts.json");
+        let folder = std::path::PathBuf::from("/media-l1-test/pcsx2/memcards");
+        let mut known = std::collections::BTreeMap::new();
+        known.insert(folder.clone(), std::path::PathBuf::from("/media-l1-test"));
+        folder_mounts::write(&file, &known).unwrap();
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo("1 1 8:1 / / rw - ext4 /dev/a rw\n"),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::MAX,
+        ));
+        folder_mounts::remember_into(&gate, Some(&file));
+        let cards = with_gate(&gate, || {
+            archivefs_core::memory_card_manager::discovery::find_cards_in(&folder, None)
+        });
+        assert!(cards.is_empty());
+        assert_eq!(gate.not_answering(), [(folder, Storage::Disconnected)]);
+    }
+
+    /// The remembered mounts survive a restart (written and read back); a
+    /// missing file is none.
+    #[test]
+    fn remembered_folder_mounts_are_kept_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("save-folder-mounts.json");
+        assert!(folder_mounts::read(&file).is_empty());
+        let mut known = std::collections::BTreeMap::new();
+        known.insert("/media-usb/saves".into(), "/media-usb".into());
+        folder_mounts::write(&file, &known).unwrap();
+        assert_eq!(folder_mounts::read(&file), known);
+    }
+
+    /// R6 (review C): a PS2 Save Vault restore or a Save Editor Apply/Undo
+    /// runs on its own thread. A check that ran beside it is never shown as
+    /// the state after it, and the list is checked again once it is done.
+    #[test]
+    fn a_save_vault_or_save_editor_write_counts_as_a_save_change() {
+        let mut saves = SavesStatesState::default();
+        let (generation, epoch) = (saves.generation, saves.change_epoch);
+        let quiet = (0, 0);
+        assert!(saves.accepts_check_given(generation, epoch, quiet));
+        // A write starts while a check runs: the check stops and is dropped.
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        saves.cancel = Some(cancel.clone());
+        saves.follow_outside_writes((1, 0));
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!saves.accepts_check_given(generation, epoch, (1, 0)));
+        let during = saves.change_epoch;
+        assert!(
+            !saves.accepts_check_given(generation, during, (1, 0)),
+            "nothing is taken over while it writes"
+        );
+        assert!(!saves.wants_recheck(), "no check starts while it writes");
+        // Done: the list is from before and is checked again.
+        saves.follow_outside_writes((0, 1));
+        assert!(saves.changing.is_empty());
+        assert!(saves.showing_past_list());
+        assert!(saves.wants_recheck());
+        assert!(!saves.accepts_check_given(generation, during, (0, 1)));
+        let after = saves.change_epoch;
+        assert!(saves.accepts_check_given(generation, after, (0, 1)));
+        // A write that started and ended between two looks still counts,
+        // also for a check finishing before the page looked again.
+        saves.fresh_list_shown();
+        assert!(
+            !saves.accepts_check_given(generation, after, (0, 2)),
+            "a write finished since the last look"
+        );
+        saves.follow_outside_writes((0, 2));
+        assert!(saves.wants_recheck());
+        assert_ne!(saves.change_epoch, after);
+        // Looking again with nothing new changes nothing.
+        saves.fresh_list_shown();
+        let settled = saves.change_epoch;
+        saves.follow_outside_writes((0, 2));
+        assert_eq!(saves.change_epoch, settled);
+        assert!(!saves.wants_recheck());
+    }
+
+    /// L2 (review C): the page asks for every listed save several times a
+    /// frame; the serial claims are worked out once per game and library
+    /// and must give exactly what working them out afresh gives.
+    #[test]
+    fn worked_out_serial_claims_match_a_fresh_look() {
+        let game = ps1_game(1, &["SLUS-00067", "SLUS-00908"]);
+        // Shares SLUS-00908 with `game`; lists its own code twice.
+        let twin = ps1_game(2, &["slus-00908", "SCES-00344", "SCES-00344"]);
+        let library = vec![game.clone(), twin.clone()];
+        let unique = ps1_unique_serials(&game, &library);
+        assert_eq!(
+            unique.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["SLUS-00067"]
+        );
+        let twin_unique = ps1_unique_serials(&twin, &library);
+        assert_eq!(
+            twin_unique.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["SCES-00344"],
+            "a game listing its own code twice still claims it once"
+        );
+        let found = NameMatches::default();
+        for serial in [
+            "SLUS-00067",
+            "slus-00067",
+            "SLUS-00908",
+            "SCES-00344",
+            "SLUS-99999",
+        ] {
+            let record = ps1_card_save(serial);
+            for (each, worked_out) in [(&game, &unique), (&twin, &twin_unique)] {
+                assert_eq!(
+                    game_association_listed(
+                        &record,
+                        each,
+                        &library,
+                        &Default::default(),
+                        &found,
+                        Some(worked_out)
+                    ),
+                    game_association(&record, each, &library, &Default::default()),
+                    "{serial} for game {}",
+                    each.archive.id
+                );
+            }
+        }
+    }
+
     #[test]
     fn missing_ambiguous_or_shared_serials_stay_in_the_full_list_only() {
         use archivefs_core::game_identity::IdentityStatus;
@@ -2911,5 +5440,88 @@ mod tests {
         assert_eq!(games[0].members, ["Hero Quest (USA).sfc"]);
         assert!(games[1].members.is_empty());
         assert_eq!(match_state(state, &games), FilenameMatch::Unique(1));
+    }
+}
+
+#[cfg(test)]
+mod save_centre_note_tests {
+    use super::*;
+
+    /// ORACLE 2026-12-23: the note above a past list says what happens next
+    /// in each state; it never asks for Refresh while the check will start
+    /// by itself.
+    #[test]
+    fn the_past_list_note_says_what_happens_next() {
+        let what = "These are your saves from 2 minutes ago.";
+        assert_eq!(
+            past_list_words(what, false, None, false),
+            "These are your saves from 2 minutes ago. They are checked again as soon as your library is ready."
+        );
+        assert!(past_list_words(what, true, None, true).contains("checking them again"));
+        let failed = past_list_words(what, false, Some("drive gone"), true);
+        assert!(failed.contains("did not finish (drive gone)"));
+        assert!(past_list_words(what, false, None, true).contains("Press Refresh"));
+    }
+
+    /// The icon of an icon button ends before the text begins (it lay on
+    /// the first letter of every button in the row).
+    #[test]
+    fn an_icon_button_s_icon_never_covers_its_text() {
+        let button = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(200.0, 40.0));
+        let icon = icon_slot(button);
+        assert!(icon.right() + 4.0 <= button.left() + ICON_BUTTON_PADDING);
+        assert!(icon.left() >= button.left() + 4.0);
+    }
+
+    /// A row of icon buttons in a narrow room wraps whole buttons onto the
+    /// next line: none is cut by the edge or squeezed into what is left.
+    #[test]
+    fn icon_buttons_that_do_not_fit_the_line_wrap_whole() {
+        let ctx = egui::Context::default();
+        let room = 420.0_f32;
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            rects.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(room, 400.0), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for label in [
+                                    "Save Editor",
+                                    "Memory Cards",
+                                    "PS2 Save Vault",
+                                    "Save Manager",
+                                    "Emulator Setup",
+                                ] {
+                                    let response = icon_button(ui, NavIcon::Card, label, false);
+                                    rects.push((label, response.rect));
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+        }
+        let left = rects[0].1.left();
+        for (label, rect) in &rects {
+            assert!(
+                rect.right() <= left + room + 0.5,
+                "{label} ends at {} past the room's edge {}",
+                rect.right(),
+                left + room
+            );
+        }
+        assert!(
+            rects.last().unwrap().1.top() > rects[0].1.top(),
+            "the last button moved to a later line"
+        );
     }
 }

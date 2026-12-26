@@ -272,7 +272,7 @@ pub(super) fn exit_failure(
 ) -> Option<String> {
     match &report.status {
         Ok(status) if status.success() => None,
-        _ => Some(super::exit_line("DeSmuME", report)),
+        _ => super::exit_failure_text("DeSmuME", report),
     }
 }
 

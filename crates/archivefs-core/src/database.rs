@@ -86,10 +86,17 @@ mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
 mod library_platforms;
 pub mod library_titles;
+mod new_folder;
+#[cfg(test)]
+#[path = "database/new_folder_tests.rs"]
+mod new_folder_tests;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
 mod newer_schema_tests;
+#[cfg(test)]
+#[path = "database/page_cache_tests.rs"]
+mod page_cache_tests;
 mod skip_counts;
 #[cfg(test)]
 #[path = "database/skip_counts_tests.rs"]
@@ -104,12 +111,17 @@ pub use discovery_import::{
     DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
 };
 mod catalogue_health;
+mod checks_follow_drive;
+#[cfg(test)]
+#[path = "database/checks_follow_drive_tests.rs"]
+mod checks_follow_drive_tests;
 mod nested_scan;
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
 pub use nested_scan::{NestedMountOutcome, NestedMountState};
+pub use new_folder::{list_new_folder_at, unlist_removed_folder_at};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
 pub use cue_revalidation::{CueDiscCatalogue, CueDiscRevalidation};
@@ -141,13 +153,18 @@ mod tosec_disk_identity;
 pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
+#[cfg(test)]
+pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
-    CatalogueSet, CurrentLibraryDatEvidence, DatRecheckAttempt, SavedDatEvidenceRow,
-    SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch,
-    WeakStorageOutcome,
+    CatalogueSet, CurrentLibraryDatEvidence, DatNameDecision, DatRecheckAttempt,
+    SOFTWARE_LIST_NAMES_NO_FILE, SavedDatEvidenceRow, SavedDatEvidenceStatus, VerifiedDatEvidence,
+    VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
+    names_games_by_short_code,
 };
 #[cfg(test)]
-pub(crate) use dat_current::{SavedDatNameRow, decide_verified_dat_name};
+pub(crate) use dat_current::{
+    SavedDatNameRow, decide_dat_name, decide_verified_dat_name, proving_catalogues,
+};
 pub use disc_order::DatDiscOrderOutcome;
 #[cfg(test)]
 #[path = "database/catalogue_health_tests.rs"]
@@ -178,13 +195,18 @@ mod journal_recovery;
 #[path = "database/journal_recovery_tests.rs"]
 mod journal_recovery_tests;
 mod journal_state;
+mod library_file;
+#[cfg(test)]
+pub(crate) use journal_recovery::mark_half_undone;
 pub use journal_recovery::{
-    InterruptedWrite, JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo,
-    PreservedFile, UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery,
-    changed_since_journal_recovery, interrupted_write, journal_recoveries,
-    library_database_open_by, prepare_journal_recovery, read_journal_recovery_receipt,
-    undo_journal_recovery,
+    InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
+    JournalRecoveryUndo, PlacedFile, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_COPY_DAMAGED,
+    UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery,
+    changed_since_journal_recovery, check_journal_recovery, cut_off_journal_recovery,
+    interrupted_write, journal_recoveries, library_database_open_by, own_processes_not_inspectable,
+    prepare_journal_recovery, read_journal_recovery_receipt, undo_journal_recovery,
 };
+pub use library_file::{LibraryFile, LibraryFilesystem, LibraryReplacement};
 #[cfg(test)]
 #[path = "database/migration_protection_tests.rs"]
 mod migration_protection_tests;
@@ -582,6 +604,11 @@ const MIGRATIONS: &[Migration] = &[
         description: "index on the stored path of a game [min reader schema 31]",
         sql: include_str!("migrations/0032_archive_path_index.sql"),
     },
+    Migration {
+        version: 33,
+        description: "index in the Library's title order [min reader schema 32]",
+        sql: include_str!("migrations/0033_archive_title_order_index.sql"),
+    },
 ];
 
 /// From this version on, a migration's description is part of its identity
@@ -642,7 +669,7 @@ fn latest_known_version(migrations: &[Migration]) -> i64 {
 /// Migrations that only add an index. A library missing nothing else holds
 /// exactly the same data in the same tables, so it is read as it is. It is
 /// upgraded (with the usual verified backup) only when the person agrees.
-const INDEX_ONLY_MIGRATIONS: [i64; 1] = [32];
+const INDEX_ONLY_MIGRATIONS: [i64; 2] = [32, 33];
 
 fn only_indexes_pending(migrations: &[Migration], current_version: i64) -> bool {
     let pending = pending_migration_versions(migrations, current_version);
@@ -895,8 +922,9 @@ pub use backup_archive::{
 };
 pub use backup_ownership::{
     BACKUP_CAPACITY_HEADROOM_BYTES, BACKUP_RECEIPT_SUFFIX, MAX_RETAINED_UPGRADE_BACKUPS,
-    UpgradeBackupInspection, UpgradeBackupState, inspect_upgrade_backup_evidence,
-    inspect_upgrade_backups, receipt_path_for,
+    UpgradeBackupInspection, UpgradeBackupSpace, UpgradeBackupState,
+    inspect_upgrade_backup_evidence, inspect_upgrade_backups, receipt_path_for,
+    upgrade_backup_space,
 };
 
 /// The durable result of an explicitly requested library-database upgrade.
@@ -1675,16 +1703,48 @@ impl Database {
         }))
     }
 
+    /// Sets this connection's page cache (see [`LIBRARY_PAGE_CACHE`]). The
+    /// setting is memory of this connection only, so a refusal changes
+    /// nothing in the library: the work goes on with the cache it had.
+    fn set_page_cache(&self, size: i64) {
+        if let Err(error) = set_page_cache(&self.connection, size) {
+            log::warn!("library page cache not set to {size}: {error}");
+        }
+    }
+
     fn begin_catalogue_refresh(&mut self) -> Result<()> {
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|error| db_error("failed to acquire catalogue refresh transaction", error))
     }
 
+    /// Commits the scan. A "busy" answer (a read that began before the commit
+    /// is still running) leaves the transaction as it is, and the same COMMIT
+    /// is tried again until it succeeds or [`SCAN_COMMIT_WAIT`] has passed.
+    /// Every other error, and "busy" after that wait, is returned for the
+    /// caller to roll the scan back, exactly as before.
     fn commit_catalogue_refresh(&mut self) -> Result<()> {
-        self.connection
-            .execute_batch("COMMIT")
-            .map_err(|error| db_error("failed to commit catalogue refresh", error))
+        let started = Instant::now();
+        let wait = scan_commit_wait();
+        let mut refused = 0_u32;
+        loop {
+            match self.connection.execute_batch("COMMIT") {
+                Ok(()) => {
+                    if refused > 0 {
+                        info!(
+                            "scan commit waited {} ms for reads still running ({refused} tries refused)",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) if is_sqlite_busy(&error) && started.elapsed() < wait => {
+                    refused += 1;
+                    std::thread::sleep(SCAN_COMMIT_PAUSE);
+                }
+                Err(error) => return Err(db_error(SCAN_COMMIT_FAILED, error)),
+            }
+        }
     }
 
     fn rollback_catalogue_refresh(&mut self) {
@@ -1731,8 +1791,7 @@ impl Database {
         let path = path.as_ref();
         fs::symlink_metadata(path)
             .map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
-        let _lock =
-            backup_ownership::UpgradeLock::acquire_existing_waiting(path, Duration::from_secs(10))?;
+        let _lock = wait_for_upgrade_lock(path)?;
         if !matches!(
             classify_existing_database(path, MIGRATIONS)?,
             ExistingDatabase::Current
@@ -1770,9 +1829,12 @@ impl Database {
         }
 
         let connection = open_read_only_connection(path)?;
-        let current_version = connection
+        let mut current_version = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .map_err(|error| read_only_database_error(path, "read schema version", &error))?;
+        if current_version == 0 {
+            current_version = version_once_made(path, &connection)?;
+        }
         let expected_version = latest_known_version(MIGRATIONS);
         if current_version > expected_version {
             // Made by a newer EmuWiz: readable only if it says this build
@@ -2257,6 +2319,42 @@ enum ExistingDatabase {
     EmptyUnversioned,
 }
 
+/// Part of the answer for a library file without any content.
+const NEVER_SET_UP: &str = "is empty: it was never set up";
+
+/// The version of a library that was just read as version 0.
+///
+/// The first scan of a new profile makes the library while pages already read
+/// it. Until its one commit it looks like this, and it is not an older
+/// library: its creator is waited for, as every opener that may write does.
+/// With no creator at work nothing is waited for. A file that is still empty
+/// then is one whose creation was cut off; there is nothing to upgrade in it.
+fn version_once_made(path: &Path, connection: &Connection) -> Result<i64> {
+    drop(wait_for_upgrade_lock(path)?);
+    let version = schema_version(connection)?;
+    if version == 0 && is_empty_database(connection)? {
+        return Err(ArchiveFsError::Database(format!(
+            "the library database at {} {NEVER_SET_UP}",
+            path.display()
+        )));
+    }
+    Ok(version)
+}
+
+/// Holds no table or other object at all.
+fn is_empty_database(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|objects| objects == 0)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "could not inspect the unversioned library database: {error}"
+            ))
+        })
+}
+
 /// Read-only classification of an existing database file. Never writes.
 fn classify_existing_database(path: &Path, migrations: &[Migration]) -> Result<ExistingDatabase> {
     backup_ownership::SourceIdentity::capture(path)?;
@@ -2279,14 +2377,7 @@ fn classify_existing_database(path: &Path, migrations: &[Migration]) -> Result<E
         )));
     }
     if version == 0 {
-        let objects: i64 = connection
-            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
-            .map_err(|error| {
-                ArchiveFsError::Database(format!(
-                    "could not inspect the unversioned library database: {error}"
-                ))
-            })?;
-        if objects == 0 {
+        if is_empty_database(&connection)? {
             return Ok(ExistingDatabase::EmptyUnversioned);
         }
         return Err(ArchiveFsError::Database(format!(
@@ -2326,17 +2417,45 @@ fn open_existing_current(path: &Path, migrations: &[Migration]) -> Result<Databa
     })
 }
 
+/// Waits (at most ten seconds) for a creator or upgrader of an existing
+/// library. The check and repair of a library whose last change was cut off
+/// hold the same lock for as long as copying it takes, and the library cannot
+/// be opened until that repair anyway: a journal that lies there unchanged
+/// with no writer is refused at once instead of being waited for.
+fn wait_for_upgrade_lock(path: &Path) -> Result<Option<backup_ownership::UpgradeLock>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut journal_seen = None;
+    loop {
+        let refused = match backup_ownership::UpgradeLock::acquire_existing_waiting(
+            path,
+            Duration::from_millis(100),
+        ) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.to_string().contains(backup_ownership::STILL_RUNNING) => error,
+            Err(error) => return Err(error),
+        };
+        // A creator commits several times and between two commits its journal
+        // can look abandoned for a moment, so it must be the same one twice.
+        let journal = journal_state::abandoned_journal(path);
+        if journal.is_some() && journal == journal_seen {
+            journal_state::require_inert_rollback_journal(path)?;
+        }
+        journal_seen = journal;
+        if Instant::now() >= deadline {
+            return Err(refused);
+        }
+    }
+}
+
 fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Result<Database> {
     let mut existing_lock = None;
     match fs::symlink_metadata(path) {
         Ok(_) => {
-            // A creator publishes intermediate per-migration commits while
-            // holding this lock. Wait before classifying that visible file;
-            // otherwise a fresh library can look like an outdated one.
-            existing_lock = backup_ownership::UpgradeLock::acquire_existing_waiting(
-                path,
-                Duration::from_secs(10),
-            )?;
+            // A creator's file is visible, and empty, before its one commit
+            // (an older EmuWiz commits each migration). It holds this lock:
+            // wait before classifying that file, or a fresh library can look
+            // like an outdated one.
+            existing_lock = wait_for_upgrade_lock(path)?;
             if matches!(
                 classify_existing_database(path, migrations)?,
                 ExistingDatabase::Current
@@ -2383,7 +2502,7 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
             path.display()
         )));
     }
-    apply_migrations(&mut connection, migrations)?;
+    create_schema(&mut connection, migrations)?;
     Ok(Database {
         connection,
         path: path.to_path_buf(),
@@ -2483,6 +2602,15 @@ fn upgrade_library_database_with_migrations(
         return Err(ArchiveFsError::Database(format!(
             "Library database schema {from_version} is newer than this build supports \
              (schema {to_version}). Nothing was changed."
+        )));
+    }
+    if from_version == 0 {
+        // Every EmuWiz library has a version. A file without one is empty (a
+        // scan makes the library) or somebody else's: it is never migrated.
+        return Err(ArchiveFsError::Database(format!(
+            "The library database at {} is unversioned (schema 0), so it is not an older EmuWiz \
+             library. Refusing to upgrade it. Nothing was changed.",
+            path.display()
         )));
     }
     let applied_versions = pending_migration_versions(migrations, from_version);
@@ -3268,6 +3396,18 @@ pub fn diagnose_database(path: impl AsRef<Path>) -> DatabaseHealthReport {
         return report;
     }
 
+    // It would read as whole without its journal, which it is not.
+    if let Err(error) = journal_recovery::refuse_half_undone(path) {
+        report.open_outcome = DatabaseOpenOutcome::Failed;
+        report.diagnostics.push(diagnostic(
+            DatabaseDiagnosticCode::RollbackRecoveryRequired,
+            DatabaseDiagnosticSeverity::Error,
+            error.to_string(),
+            None,
+        ));
+        return report;
+    }
+
     let connection = match Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -3516,11 +3656,141 @@ fn sqlite_diagnostic(error: &rusqlite::Error) -> DatabaseDiagnostic {
     }
 }
 
+/// The page cache of every library connection, as `PRAGMA cache_size` takes
+/// it: a negative number is KiB, so this is 64 MiB. SQLite's own default,
+/// which every library connection had before, is about 2 MB.
+///
+/// Why it matters: a write transaction that changes more pages than its cache
+/// holds has to write changed pages into the library file before the commit
+/// (it "spills"). Spilling starts when the changed pages reach about nine
+/// tenths of the cache, and from the first spill SQLite holds the exclusive
+/// lock until COMMIT. That is what locked readers out, and it turns each
+/// further row into scattered disk writes.
+///
+/// Measured on 2026-12-25 on a copy of a large library (rollback journal,
+/// synchronous FULL): one write transaction doing a scan's three writes for
+/// 60,000 files, while a reader tried ten times a second.
+///
+/// | page cache | the writes took | readers were refused |
+/// |---|---|---|
+/// | about 2 MB (the default) | 52.2 s | from 0.7 s to the end, 51.6 s |
+/// | 64 MiB (this constant) | 15.1 s | from 8.3 s, when the cache was full, for 7.0 s |
+/// | 512 MiB ([`SCAN_PAGE_CACHE`]) | 15.0 s | only during the commit, 0.5 s |
+///
+/// This is memory of one connection only, used as it is needed and given back
+/// when the connection closes. Nothing about it is stored in the library
+/// file, and the journal, the sync setting, rollback and crash safety are
+/// exactly as before.
+const LIBRARY_PAGE_CACHE: i64 = -65_536;
+
+/// The page cache of the one connection that runs "Search for Games", for as
+/// long as its transaction lasts: 512 MiB, in the same `PRAGMA cache_size`
+/// form as [`LIBRARY_PAGE_CACHE`].
+///
+/// The scan saves all its folders in one transaction, so it changes far more
+/// pages than any other task. With the everyday 64 MiB its changed pages
+/// reached nine tenths of the cache part-way through, SQLite spilled, and
+/// from then until COMMIT it held the exclusive lock: in the measurement
+/// under [`LIBRARY_PAGE_CACHE`], readers were refused for 7.0 s, against
+/// 0.5 s (the commit itself) with 512 MiB. With room for its changed pages
+/// the scan keeps only the lock that lets other tasks go on reading the
+/// library while it works. [`ScanPageCache`] sets this and puts
+/// [`LIBRARY_PAGE_CACHE`] back.
+const SCAN_PAGE_CACHE: i64 = -524_288;
+
+/// How long in all "Search for Games" goes on trying to commit while SQLite
+/// answers "busy".
+///
+/// With [`SCAN_PAGE_CACHE`] other tasks go on reading the library while the
+/// scan works, so a read can still be running when the scan comes to its
+/// COMMIT: a page being filled, or identification reading in the background.
+/// SQLite then answers "busy" and leaves the transaction open, with all the
+/// scan found in it. One try waits only the connection's own busy timeout
+/// (five seconds), and giving up after it threw the whole scan away whenever
+/// a read took longer than that.
+///
+/// From the first try on SQLite lets no new read begin (each is refused after
+/// its own busy timeout), so the wait ends when the reads already running
+/// end, and the COMMIT tried again then succeeds. Two minutes, because with
+/// the earlier page cache a scan shut readers out for most of its length:
+/// keeping new reads out for at most two minutes at its end is the smaller
+/// evil. After that the scan is rolled back and the error returned, as a
+/// "busy" COMMIT always was. The last try may end one busy timeout later.
+const SCAN_COMMIT_WAIT: Duration = Duration::from_secs(120);
+
+/// The pause between two tries of the scan's COMMIT. Each try has already
+/// waited the connection's busy timeout; this only keeps a "busy" that is
+/// answered at once from turning the wait into a spin.
+const SCAN_COMMIT_PAUSE: Duration = Duration::from_millis(25);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`SCAN_COMMIT_WAIT`], for the scans it runs on its thread.
+    static SCAN_COMMIT_WAIT_IN_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`SCAN_COMMIT_WAIT`], or the one a test set for its own thread.
+#[cfg(test)]
+fn scan_commit_wait() -> Duration {
+    SCAN_COMMIT_WAIT_IN_TEST.get().unwrap_or(SCAN_COMMIT_WAIT)
+}
+
+/// [`SCAN_COMMIT_WAIT`].
+#[cfg(not(test))]
+fn scan_commit_wait() -> Duration {
+    SCAN_COMMIT_WAIT
+}
+
+/// Sets `connection`'s page cache to `size` (see [`LIBRARY_PAGE_CACHE`]).
+fn set_page_cache(connection: &Connection, size: i64) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "cache_size", size)
+}
+
+/// Gives a library connection that was just opened [`LIBRARY_PAGE_CACHE`].
+///
+/// SQLite reads the library's table list before it takes this setting, which
+/// needs a moment of shared access to the file. So it is asked without
+/// waiting and its answer is not a reason to refuse the connection: a library
+/// that is locked at this instant, or cannot be read at all, is reported by
+/// the caller's own first statement in the caller's own words and after the
+/// caller's own bounded wait, exactly as before this setting existed. Such a
+/// connection keeps SQLite's default cache; nothing else about it differs.
+fn give_page_cache_at_open(connection: &Connection) {
+    if connection.busy_timeout(Duration::ZERO).is_ok() {
+        let _ = set_page_cache(connection, LIBRARY_PAGE_CACHE);
+    }
+}
+
+/// Holds [`SCAN_PAGE_CACHE`] on a library connection for the length of a scan
+/// and puts [`LIBRARY_PAGE_CACHE`] back when dropped, so every way out of the
+/// scan restores it: saved, failed, refused before it began, or a panic.
+/// Raised before the scan's transaction begins and dropped after it has ended.
+struct ScanPageCache<'d>(&'d mut Database);
+
+impl<'d> ScanPageCache<'d> {
+    fn raise(database: &'d mut Database) -> Self {
+        database.set_page_cache(SCAN_PAGE_CACHE);
+        Self(database)
+    }
+
+    fn database(&mut self) -> &mut Database {
+        self.0
+    }
+}
+
+impl Drop for ScanPageCache<'_> {
+    fn drop(&mut self) {
+        self.0.set_page_cache(LIBRARY_PAGE_CACHE);
+    }
+}
+
 fn open_connection(path: &Path) -> Result<Connection> {
     open_connection_with(path, true)
 }
 
 fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
+    journal_recovery::refuse_half_undone(path)?;
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -3530,6 +3800,7 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
     let connection = Connection::open_with_flags(path, flags).map_err(|error| {
         ArchiveFsError::Database(format!("failed to open {}: {error}", path.display()))
     })?;
+    give_page_cache_at_open(&connection);
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|error| {
@@ -3545,7 +3816,10 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
     Ok(connection)
 }
 
-fn open_read_only_connection(path: &Path) -> Result<Connection> {
+/// Every read of the library outside [`Database`] opens it here: a library
+/// that an undo left without its journal is refused.
+pub(crate) fn open_read_only_connection(path: &Path) -> Result<Connection> {
+    journal_recovery::refuse_half_undone(path)?;
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -3553,6 +3827,7 @@ fn open_read_only_connection(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|error| read_only_database_error(path, "open database", &error))?;
+    give_page_cache_at_open(&connection);
     // Read-only callers share the writer's bounded wait policy. Without a
     // busy handler SQLite can report SQLITE_BUSY immediately while a normal
     // catalogue refresh briefly owns the database lock, making Sources and
@@ -3647,6 +3922,61 @@ fn apply_migrations(connection: &mut Connection, migrations: &[Migration]) -> Re
     apply_migrations_checked(connection, migrations, &mut |_| Ok(()))
 }
 
+/// Makes a new, empty library in ONE commit: everyone else sees no library
+/// yet or the finished one, never a step between that looks like an older
+/// library. An interrupted creation leaves the file empty, to be made again.
+fn create_schema(connection: &mut Connection, migrations: &[Migration]) -> Result<()> {
+    let whole = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!("failed to start creating the library: {error}"))
+        })?;
+    // Decided with the write lock held, not from an earlier look: nothing is
+    // ever made over content that is already there.
+    if schema_version(&whole)? != 0 || !is_empty_database(&whole)? {
+        return Err(ArchiveFsError::Database(
+            "the library database got content while it was being created; refusing to change it. \
+             Nothing was changed."
+                .into(),
+        ));
+    }
+    for migration in migrations {
+        run_migration(&whole, migration)?;
+    }
+    whole.commit().map_err(|error| {
+        ArchiveFsError::Database(format!("failed to finish creating the library: {error}"))
+    })
+}
+
+/// One migration and its record, inside the caller's transaction.
+fn run_migration(connection: &Connection, migration: &Migration) -> Result<()> {
+    connection.execute_batch(migration.sql).map_err(|error| {
+        ArchiveFsError::Database(format!(
+            "migration {} ({}) failed: {error}",
+            migration.version, migration.description
+        ))
+    })?;
+    connection
+        .execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![migration.version, migration.description, now_utc_string()],
+        )
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "failed to record migration {}: {error}",
+                migration.version
+            ))
+        })?;
+    connection
+        .pragma_update(None, "user_version", migration.version)
+        .map_err(|error| {
+            ArchiveFsError::Database(format!(
+                "failed to update schema version to {}: {error}",
+                migration.version
+            ))
+        })
+}
+
 /// [`apply_migrations`] with a caller-supplied check run immediately before
 /// each migration step begins (used by the protected upgrade to re-verify the
 /// database file identity at every step boundary).
@@ -3678,31 +4008,7 @@ fn apply_migrations_checked(
             ArchiveFsError::Database(format!("failed to start migration transaction: {error}"))
         })?;
 
-        tx.execute_batch(migration.sql).map_err(|error| {
-            ArchiveFsError::Database(format!(
-                "migration {} ({}) failed: {error}",
-                migration.version, migration.description
-            ))
-        })?;
-
-        tx.execute(
-            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![migration.version, migration.description, now_utc_string()],
-        )
-        .map_err(|error| {
-            ArchiveFsError::Database(format!(
-                "failed to record migration {}: {error}",
-                migration.version
-            ))
-        })?;
-
-        tx.pragma_update(None, "user_version", migration.version)
-            .map_err(|error| {
-                ArchiveFsError::Database(format!(
-                    "failed to update schema version to {}: {error}",
-                    migration.version
-                ))
-            })?;
+        run_migration(&tx, migration)?;
 
         tx.commit().map_err(|error| {
             ArchiveFsError::Database(format!(
@@ -3732,6 +4038,17 @@ pub struct DatabaseHealth {
     pub error: Option<String>,
 }
 
+impl DatabaseHealth {
+    /// The file is there but empty: its creation was cut off. The next scan
+    /// makes the library; there is nothing to upgrade or to back up.
+    #[must_use]
+    pub fn never_set_up(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|error| error.contains(NEVER_SET_UP))
+    }
+}
+
 /// Reports on the database at `path` without mutating it in any way.
 pub fn check_database_health(path: impl AsRef<Path>) -> DatabaseHealth {
     let path = path.as_ref().to_path_buf();
@@ -3759,7 +4076,12 @@ pub fn check_database_health(path: impl AsRef<Path>) -> DatabaseHealth {
             // pending migrations both leave `schema_version` as `None`/
             // stale, and a caller cannot tell them apart without this
             // error being carried through.
-            let schema_version_result = schema_version(&connection);
+            // A library that is being made, or was never made, is not one
+            // with pending migrations.
+            let schema_version_result = match schema_version(&connection) {
+                Ok(0) => version_once_made(&path, &connection),
+                read => read,
+            };
             let schema_version_value = schema_version_result.as_ref().ok().copied();
             let foreign_keys_value = foreign_keys_enabled(&connection).unwrap_or(false);
             let migrations_current = schema_version_value == Some(latest_known_version(MIGRATIONS));
@@ -4225,6 +4547,12 @@ pub struct ScanPersistSummary {
     /// this is in-memory detail for the caller of *this* scan only, exactly
     /// like `folder_errors`/`platform_assignment_warnings` above.
     pub skipped_files: Vec<crate::SkippedFile>,
+    /// One plain sentence when an arcade folder was scanned but its games
+    /// could not be checked against the MAME catalogue this time (catalogue
+    /// file missing or unusable, DAT settings unreadable). The scan itself
+    /// still succeeded and earlier arcade results are untouched. `None` for
+    /// every scan without arcade games.
+    pub arcade_check_note: Option<String>,
     /// The mixed-collection breakdown from
     /// [`crate::ingestion::discover_source`], run alongside (not instead
     /// of) the archive scanner above for every folder that scanned
@@ -4807,6 +5135,31 @@ fn busy_message(context: &str, error: &rusqlite::Error) -> Option<String> {
         })
 }
 
+/// Whether `message` is the sentence of [`busy_message`]: another task is
+/// saving, and the same read works again in a moment.
+pub fn says_library_is_busy(message: &str) -> bool {
+    message.contains("your library is busy right now") || message.contains("database is locked")
+}
+
+/// Whether SQLite answered "busy" (its primary code `SQLITE_BUSY`): another
+/// connection holds a lock this statement needs. "Locked" and every other
+/// failure are not this.
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    error
+        .sqlite_error()
+        .is_some_and(|sqlite| matches!(sqlite.code, rusqlite::ErrorCode::DatabaseBusy))
+}
+
+/// What a scan's COMMIT that failed is called in its error.
+const SCAN_COMMIT_FAILED: &str = "failed to commit catalogue refresh";
+
+/// Whether `message` is a scan that could not save what it had found because
+/// the library stayed busy to the end of its wait (see [`SCAN_COMMIT_WAIT`]).
+/// That scan was rolled back: nothing of it is in the library.
+pub fn says_scan_was_not_saved(message: &str) -> bool {
+    message.contains(SCAN_COMMIT_FAILED) && says_library_is_busy(message)
+}
+
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
     if let Some(message) = busy_message(context, &error) {
         return ArchiveFsError::Database(message);
@@ -4905,6 +5258,16 @@ pub const SOURCE_PLATFORM_ASSIGNMENT_SOURCE: &str = "source_assignment";
 /// A system the person confirmed for every game in one folder
 /// ([`crate::confirmed_folders`]): their choice, never identity.
 pub const CONFIRMED_FOLDER_SOURCE: &str = "confirmed_folder";
+/// A folder whose own name is the system's, confirmed by EmuWiz itself, not by
+/// the person. It lets shared-format files start like a confirmed folder, but
+/// it is a hint from a name: it never vouches for a disc's identity.
+pub const FOLDER_NAME_AUTO_SOURCE: &str = "folder_name_auto";
+
+/// Whether a system came from a confirmed folder, by the person or by name.
+#[must_use]
+pub fn is_folder_confirmation(source: &str) -> bool {
+    source == CONFIRMED_FOLDER_SOURCE || source == FOLDER_NAME_AUTO_SOURCE
+}
 /// Automatic platform identity established by a usable, canonically mapped
 /// RomM record.
 pub const ROMM_PLATFORM_SOURCE: &str = "romm";
@@ -4948,14 +5311,18 @@ pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
 fn provenance_priority(source: &str) -> u8 {
     match source {
         "folder_alias" => 0,
-        CUSTOM_FOLDER_ALIAS_SOURCE => 2,
-        ARCHIVE_MEMBER_PLATFORM_SOURCE => 2,
-        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 3,
-        CONFIRMED_FOLDER_SOURCE => 4,
-        "header_identity" => 5,
-        ROMM_PLATFORM_SOURCE => 6,
-        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 7,
-        MANUAL_PLATFORM_SOURCE => 8,
+        // The automatic folder-name confirmation sits above the generic
+        // guesses and below every setting a person made (their own folder
+        // name, a source's system, a confirmed folder, a choice per game).
+        FOLDER_NAME_AUTO_SOURCE => 2,
+        CUSTOM_FOLDER_ALIAS_SOURCE => 3,
+        ARCHIVE_MEMBER_PLATFORM_SOURCE => 3,
+        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 4,
+        CONFIRMED_FOLDER_SOURCE => 5,
+        "header_identity" => 6,
+        ROMM_PLATFORM_SOURCE => 7,
+        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 8,
+        MANUAL_PLATFORM_SOURCE => 9,
         _ => 1,
     }
 }
@@ -4975,6 +5342,26 @@ fn enrichment_source(
         (false, true) => Some(ROMM_PLATFORM_SOURCE),
         (false, false) => None,
     }
+}
+
+/// How a saved disagreement is named in the library: by what it really is.
+pub(crate) fn disagreement_state(detail: &str) -> LibraryDatState {
+    if crate::dat::title_choice::is_known_bad_dump(detail) {
+        LibraryDatState::KnownBadDump
+    } else if crate::dat::title_choice::is_part_of_disc(detail) {
+        LibraryDatState::PartOfDisc
+    } else {
+        LibraryDatState::Ambiguous
+    }
+}
+
+/// What a title choice was read from (see `Database::read_for_title_choice`).
+#[derive(Debug, Clone)]
+pub(crate) struct TitleChoiceRead {
+    catalogue_sha256: Option<String>,
+    matched_algorithm: Option<String>,
+    matched_value: Option<String>,
+    rom_name: Option<String>,
 }
 
 /// What [`Database::persist_library_dat_identity`] did with one per-item DAT
@@ -5094,10 +5481,93 @@ fn persist_library_dat_identity_row(
     persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     now: &str,
 ) -> Result<LibraryDatIdentityPersistOutcome> {
+    persist_library_dat_identity_row_as(conn, archive_id, persisted, now, false)
+}
+
+/// [`persist_library_dat_identity_row`], where `own_choice` is true only for the
+/// person's own choice of title or its Undo. Every automatic save leaves a
+/// person's choice of title in place when it finds the same bytes under the
+/// same entries again.
+fn persist_library_dat_identity_row_as(
+    conn: &Connection,
+    archive_id: i64,
+    persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    now: &str,
+    own_choice: bool,
+) -> Result<LibraryDatIdentityPersistOutcome> {
     use crate::dat::library_identity_summary::DatAuditCompleteness;
 
     let source_id = persisted.source.source_id.clone();
     let existing = library_dat_identity_for_item_conn(conn, archive_id, &source_id)?;
+
+    // The same bytes under the entries a person chose from: their title stays,
+    // but the row must also carry what this check proved (catalogue digest and
+    // revision, audited file, hashes), or it would be judged stale for good.
+    // The ambiguous result goes to history, which is what Undo restores.
+    let kept_choice;
+    let mut persisted = persisted;
+    if !own_choice
+        && let Some(prior) = existing.as_ref()
+        && let Some(choice) = prior.person_choice.as_ref()
+        && prior.keeps_choice_over(persisted)
+    {
+        let stale: bool = conn
+            .query_row(
+                "SELECT revision_marked_stale FROM library_dat_identities \
+                 WHERE archive_id = ?1 AND dat_source_id = ?2",
+                params![archive_id, source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read a chosen result's stale mark", error))?
+            .unwrap_or(false);
+        let nothing_new = !stale
+            && prior.source.catalogue_sha256 == persisted.source.catalogue_sha256
+            && prior.source.source_revision == persisted.source.source_revision
+            && prior.audit_file == persisted.audit_file
+            && prior.audited_hashes == persisted.audited_hashes;
+        if nothing_new {
+            return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+        }
+        let Ok(mut chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
+            return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+        };
+        // The file name found when the person chose stays with their choice,
+        // but only while the catalogue is the very one it was read from: a
+        // newer catalogue may spell it differently, and a wrong name would
+        // count as verified. Until it is read again the name is missing.
+        if chosen.canonical.canonical_rom_name.is_none()
+            && prior.source.catalogue_sha256 == persisted.source.catalogue_sha256
+        {
+            chosen.canonical.canonical_rom_name = prior.canonical.canonical_rom_name.clone();
+        }
+        let ambiguous_facts = serde_json::to_vec(persisted).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to serialize library DAT identity: {error}"))
+        })?;
+        conn.execute(
+            "INSERT INTO library_dat_identity_history \
+             (archive_id, archive_path, dat_source_id, verification_state, completeness, audited_at, \
+              revision_marked_stale, facts_json, row_created_at, row_updated_at, replaced_at, replaced_by_state) \
+             VALUES (?1, (SELECT absolute_path_cached FROM archives WHERE id = ?1), ?2, \
+                     'ambiguous_multiple_candidates', ?3, ?4, 0, ?5, ?6, ?6, ?6, 'verified_single_match')",
+            params![
+                archive_id,
+                source_id,
+                match persisted.completeness {
+                    crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive =>
+                        "exhaustive",
+                    crate::dat::library_identity_summary::DatAuditCompleteness::Partial =>
+                        "partial",
+                },
+                persisted.audited_at,
+                ambiguous_facts,
+                now,
+            ],
+        )
+        .map_err(|error| db_error("failed to keep the result a choice was made from", error))?;
+        kept_choice = chosen;
+        persisted = &kept_choice;
+    }
 
     if persisted.completeness == DatAuditCompleteness::Partial
         && !persisted.carries_identity()
@@ -5220,7 +5690,82 @@ pub enum LibraryDatState {
     Verified,
     Probable,
     Ambiguous,
+    /// The catalogue knows this exact file, but only as a bad dump (see
+    /// [`crate::dat::title_choice::KNOWN_BAD_DUMP`]). Never verified; counted
+    /// like an unsettled result wherever that matters.
+    KnownBadDump,
+    /// A disc where only part of what the catalogue lists matched (see
+    /// [`crate::dat::title_choice::PART_OF_DISC`]). Never verified.
+    PartOfDisc,
     NoMatch,
+}
+
+impl LibraryDatState {
+    /// The one short word for the state of a result that is not verified, for
+    /// the states with a name of their own.
+    #[must_use]
+    pub fn short_label(self) -> Option<&'static str> {
+        match self {
+            Self::KnownBadDump => Some(crate::dat::title_choice::KNOWN_BAD_DUMP),
+            Self::PartOfDisc => Some(crate::dat::title_choice::PART_OF_DISC),
+            _ => None,
+        }
+    }
+}
+
+/// The saved DAT rows a review looks at, from one pass over the table:
+/// negative verdicts, the other unsettled ones, and rows marked stale.
+pub(crate) struct UnsettledDatRows {
+    /// Row ids, in table order.
+    pub(crate) ids: Vec<i64>,
+    /// The newest negative row of every (DAT source, current platform) pair.
+    newest_negative: HashMap<(String, String), (String, i64)>,
+}
+
+/// Reads [`UnsettledDatRows`]. None of these columns is indexed, so finding
+/// them takes one pass over the whole table; `NOT INDEXED` keeps that pass in
+/// table order instead of visiting every row through another index.
+pub(crate) fn unsettled_dat_rows(conn: &Connection) -> Result<UnsettledDatRows> {
+    let mut statement = conn
+        .prepare(
+            "SELECT d.id, d.dat_source_id, COALESCE(p.platform, ''), d.updated_at, \
+                    d.verification_state IN ('no_match', 'no_usable_evidence') \
+             FROM library_dat_identities d NOT INDEXED \
+             LEFT JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
+             WHERE d.verification_state IN ('no_match', 'conflicting', \
+                   'ambiguous_multiple_candidates', 'no_usable_evidence', \
+                   'filename_only_not_verified') OR d.revision_marked_stale = 1",
+        )
+        .map_err(|error| db_error("failed to prepare unsettled DAT row query", error))?;
+    let mut rows = statement
+        .query([])
+        .map_err(|error| db_error("failed to query unsettled DAT rows", error))?;
+    let mut found = UnsettledDatRows {
+        ids: Vec::new(),
+        newest_negative: HashMap::new(),
+    };
+    let unreadable = |error| db_error("failed to read unsettled DAT row", error);
+    while let Some(row) = rows.next().map_err(unreadable)? {
+        let id: i64 = row.get(0).map_err(unreadable)?;
+        found.ids.push(id);
+        if !row.get::<_, bool>(4).map_err(unreadable)? {
+            continue;
+        }
+        let pair = (
+            row.get::<_, String>(1).map_err(unreadable)?,
+            row.get::<_, String>(2).map_err(unreadable)?,
+        );
+        let written = (row.get::<_, String>(3).map_err(unreadable)?, id);
+        let newest = found
+            .newest_negative
+            .entry(pair)
+            .or_insert_with(|| written.clone());
+        if written > *newest {
+            *newest = written;
+        }
+    }
+    found.ids.sort_unstable();
+    Ok(found)
 }
 
 /// For every (DAT source, current platform) pair that has a saved negative
@@ -5230,20 +5775,14 @@ pub enum LibraryDatState {
 pub(crate) fn negative_dat_applicability(
     conn: &Connection,
 ) -> Result<HashMap<(String, String), bool>> {
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT d.dat_source_id, COALESCE(p.platform, '') FROM library_dat_identities d \
-             LEFT JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
-             WHERE d.verification_state IN ('no_match', 'no_usable_evidence')",
-        )
-        .map_err(|error| db_error("failed to prepare negative DAT pair query", error))?;
-    let pairs = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| db_error("failed to query negative DAT pairs", error))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| db_error("failed to read negative DAT pair", error))?;
+    negatives_that_apply(conn, unsettled_dat_rows(conn)?)
+}
+
+/// [`negative_dat_applicability`] for rows that were already looked up.
+pub(crate) fn negatives_that_apply(
+    conn: &Connection,
+    rows: UnsettledDatRows,
+) -> Result<HashMap<(String, String), bool>> {
     /// Just the catalogue header of a saved record; the rest is not needed.
     #[derive(Default, serde::Deserialize)]
     struct Header {
@@ -5257,17 +5796,13 @@ pub(crate) fn negative_dat_applicability(
         source: Header,
     }
     let mut applicability = HashMap::new();
-    for (source, platform) in pairs {
+    for ((source, platform), (_, newest)) in rows.newest_negative {
         // The header of the newest negative row for this exact (source,
         // platform) pair: the record whose verdicts are being judged.
         let bytes: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT d.facts_json FROM library_dat_identities d \
-                 LEFT JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
-                 WHERE d.dat_source_id = ?1 AND COALESCE(p.platform, '') = ?2 \
-                   AND d.verification_state IN ('no_match', 'no_usable_evidence') \
-                 ORDER BY d.updated_at DESC, d.id DESC LIMIT 1",
-                params![source, platform],
+                "SELECT facts_json FROM library_dat_identities WHERE id = ?1",
+                params![newest],
                 |row| row.get(0),
             )
             .optional()
@@ -5479,6 +6014,7 @@ impl PlatformProvenanceClass {
     pub fn of(source: &str) -> Self {
         match source {
             "folder_alias"
+            | FOLDER_NAME_AUTO_SOURCE
             | "registry_detector"
             | "heuristic-path-detector"
             | ARCHIVE_MEMBER_PLATFORM_SOURCE
@@ -5581,6 +6117,7 @@ pub fn platform_source_words(source: &str) -> &'static str {
         VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => "a verified DAT match",
         "header_identity" => "from the game's header",
         "folder_alias" => "from its folder",
+        FOLDER_NAME_AUTO_SOURCE => "from the folder's name",
         _ => "found by EmuWiz",
     }
 }
@@ -8960,6 +9497,22 @@ impl Database {
             .map_err(|error| db_error("failed to read archives", error))
     }
 
+    /// [`Self::load_archives`] without the saved identity reports, which are
+    /// most of what a large library holds: for a question about places.
+    pub(crate) fn load_archives_without_reports(&self) -> Result<Vec<PersistedArchive>> {
+        let select = ARCHIVE_SELECT.replace("a.identity_report_json", "NULL");
+        let mut stmt = self
+            .connection
+            .prepare(&format!(
+                "{select} WHERE a.archive_kind <> '{}' ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
+            .map_err(|error| db_error("failed to prepare the list of places", error))?;
+        stmt.query_map([], persisted_archive_from_row)
+            .and_then(Iterator::collect)
+            .map_err(|error| db_error("failed to read the list of places", error))
+    }
+
     /// One archive, exactly as [`Self::load_archives`] would return it, or
     /// `None` when no row has this id.
     pub fn load_archive(&self, archive_id: i64) -> Result<Option<PersistedArchive>> {
@@ -9036,7 +9589,7 @@ impl Database {
         archive_id: i64,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         self.apply_screenscraper_enrichment_checked(archive_id, None, None, values, receipt)
     }
 
@@ -9065,7 +9618,7 @@ impl Database {
         prior_receipt: Option<&crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt>,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         self.apply_screenscraper_enrichment_checked(
             expected.id,
             Some(expected),
@@ -9085,7 +9638,7 @@ impl Database {
         )>,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         if receipt.provider != "ScreenScraper" {
             return Err(ArchiveFsError::Database(
                 "metadata enrichment receipt has an unexpected provider".to_string(),
@@ -9093,9 +9646,6 @@ impl Database {
         }
         let values_json = serde_json::to_vec(values).map_err(|error| {
             ArchiveFsError::Database(format!("failed to encode ScreenScraper metadata: {error}"))
-        })?;
-        let receipt_json = serde_json::to_vec(receipt).map_err(|error| {
-            ArchiveFsError::Database(format!("failed to encode ScreenScraper receipt: {error}"))
         })?;
         let now = now_utc_string();
         let transaction = self.connection.savepoint().map_err(|error| {
@@ -9141,15 +9691,15 @@ impl Database {
                 ));
             }
         }
+        let current: Option<(Vec<u8>, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to validate previous enrichment", error))?;
         if let Some((prior_values, prior_receipt)) = prior {
-            let current: Option<(Vec<u8>, Vec<u8>)> = transaction
-                .query_row(
-                    "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
-                    [archive_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|error| db_error("failed to validate previous enrichment", error))?;
             let expected = prior_values
                 .zip(prior_receipt)
                 .map(|(values, receipt)| {
@@ -9175,6 +9725,33 @@ impl Database {
                 ));
             }
         }
+        // The row this apply replaces, kept inside the new receipt so Undo can
+        // put it back exactly (one step: its own earlier undo is not nested).
+        let previous = current.as_ref().and_then(|(values, receipt)| {
+            let values = serde_json::from_slice::<
+                crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
+            >(values)
+            .ok()?;
+            let mut receipt = serde_json::from_slice::<
+                crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+            >(receipt)
+            .ok()?;
+            receipt.undo = None;
+            Some((values, Box::new(receipt)))
+        });
+        // An unreadable earlier row cannot be restored, so then this apply
+        // offers no Undo rather than a wrong one.
+        let mut stored = receipt.clone();
+        stored.undo = (current.is_none() || previous.is_some()).then(|| {
+            Box::new(crate::screenscraper_enrichment::EnrichmentUndo {
+                applied_values: values.clone(),
+                previous_values: previous.as_ref().map(|(values, _)| values.clone()),
+                previous_receipt: previous.map(|(_, receipt)| receipt),
+            })
+        });
+        let receipt_json = serde_json::to_vec(&stored).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to encode ScreenScraper receipt: {error}"))
+        })?;
         transaction
             .execute(
                 "INSERT INTO screenscraper_enrichments \
@@ -9187,6 +9764,119 @@ impl Database {
         transaction
             .commit()
             .map_err(|error| db_error("failed to commit ScreenScraper enrichment", error))?;
+        Ok(stored)
+    }
+
+    /// Undo for several games (one batch): each game is its own transaction, so
+    /// a game that cannot be undone is refused with its sentence and the rest
+    /// still are. Returns one result per id, in order.
+    ///
+    /// Each entry carries the receipt its Apply returned: a game whose stored
+    /// receipt is any other (a newer Apply, or an Undo, happened since) is left
+    /// exactly as it is.
+    pub fn undo_screenscraper_enrichments(
+        &mut self,
+        applied: &[(
+            i64,
+            crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        )],
+    ) -> Vec<(i64, std::result::Result<(), String>)> {
+        applied
+            .iter()
+            .map(|(id, receipt)| {
+                let result = self
+                    .undo_screenscraper_enrichment(*id, receipt)
+                    .map_err(|error| {
+                        let text = error.to_string();
+                        text.strip_prefix("database error: ")
+                            .unwrap_or(&text)
+                            .to_string()
+                    });
+                (*id, result)
+            })
+            .collect()
+    }
+
+    /// Puts back, exactly, what the Apply that produced `expected` replaced.
+    /// `expected` is the receipt that Apply returned (or the one on screen):
+    /// refused with a plain sentence, in the same transaction, when the stored
+    /// receipt is any other, when that Apply cannot be undone, or when the
+    /// stored metadata is no longer what it wrote. Works after a restart: it
+    /// reads only the stored row.
+    pub fn undo_screenscraper_enrichment(
+        &mut self,
+        archive_id: i64,
+        expected: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+    ) -> Result<()> {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let transaction = self
+            .connection
+            .savepoint()
+            .map_err(|error| db_error("failed to start ScreenScraper undo transaction", error))?;
+        let current: Option<(Vec<u8>, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read the stored metadata for undo", error))?;
+        let refuse = |text: &str| ArchiveFsError::Database(text.to_string());
+        let Some((values_json, receipt_json)) = current else {
+            return Err(refuse(
+                "There is no earlier step to go back to for this game.",
+            ));
+        };
+        let values: AcceptedScreenScraperMetadata = serde_json::from_slice(&values_json)
+            .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
+        let receipt: ScreenScraperEnrichmentReceipt = serde_json::from_slice(&receipt_json)
+            .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
+        // Compared decoded, not as bytes: a row written by an older version, or
+        // read and encoded again, is the same receipt when nothing changed.
+        if receipt != *expected {
+            return Err(refuse(
+                "This is no longer the change you are undoing (it was undone, or a newer change was made), so nothing was undone.",
+            ));
+        }
+        let Some(undo) = receipt.undo else {
+            return Err(refuse(
+                "This metadata was applied before Undo existed, so it cannot be undone here.",
+            ));
+        };
+        if undo.applied_values != values {
+            return Err(refuse(
+                "The metadata has changed since that Apply, so nothing was undone.",
+            ));
+        }
+        match (undo.previous_values, undo.previous_receipt) {
+            (Some(previous_values), Some(previous_receipt)) => {
+                let values_json = serde_json::to_vec(&previous_values).map_err(|error| {
+                    ArchiveFsError::Database(format!("failed to encode metadata: {error}"))
+                })?;
+                let receipt_json = serde_json::to_vec(&*previous_receipt).map_err(|error| {
+                    ArchiveFsError::Database(format!("failed to encode receipt: {error}"))
+                })?;
+                transaction
+                    .execute(
+                        "UPDATE screenscraper_enrichments SET values_json = ?2, receipt_json = ?3, updated_at = ?4 WHERE archive_id = ?1",
+                        params![archive_id, values_json, receipt_json, now_utc_string()],
+                    )
+                    .map_err(|error| db_error("failed to restore the earlier metadata", error))?;
+            }
+            _ => {
+                transaction
+                    .execute(
+                        "DELETE FROM screenscraper_enrichments WHERE archive_id = ?1",
+                        [archive_id],
+                    )
+                    .map_err(|error| db_error("failed to remove the applied metadata", error))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|error| db_error("failed to commit the undo", error))?;
         Ok(())
     }
 
@@ -9262,6 +9952,151 @@ impl Database {
         Ok(outcome)
     }
 
+    /// Saves the person's choice of title for a file whose exact bytes match
+    /// several catalogue entries (see [`crate::dat::title_choice`]). The result
+    /// it replaces is kept in history in the same transaction, so
+    /// [`Self::undo_library_dat_title_choice`] can put it back. Nothing but
+    /// this one saved result changes; no file is touched.
+    pub fn choose_library_dat_title(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+    ) -> Result<()> {
+        // The catalogue's own file name for this title is read before the
+        // write lock is taken (it parses the catalogue file).
+        let read = self.read_for_title_choice(archive_id, dat_source_id, title)?;
+        self.commit_title_choice(archive_id, dat_source_id, title, read)
+    }
+
+    /// What a choice is made from: the saved row as first read, and the
+    /// catalogue's own file name for the title found from that very row.
+    pub(crate) fn read_for_title_choice(
+        &self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+    ) -> Result<TitleChoiceRead> {
+        let saved =
+            library_dat_identity_for_item_conn(&self.connection, archive_id, dat_source_id)?
+                .ok_or_else(|| {
+                    ArchiveFsError::Database("This game has no saved check to choose from.".into())
+                })?;
+        let rom_name = crate::dat::title_choice::catalogue_rom_name_for(&saved, title);
+        Ok(TitleChoiceRead {
+            catalogue_sha256: saved.source.catalogue_sha256.clone(),
+            matched_algorithm: saved.hash_evidence.matched_algorithm.clone(),
+            matched_value: saved.hash_evidence.matched_value.clone(),
+            rom_name,
+        })
+    }
+
+    /// Writes the choice, only if the row is still the one the file name was
+    /// read for; otherwise the name could belong to another check.
+    pub(crate) fn commit_title_choice(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+        read: TitleChoiceRead,
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let rom_name = read.rom_name.clone();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start title choice transaction", error))?;
+        let existing = library_dat_identity_for_item_conn(&tx, archive_id, dat_source_id)?
+            .ok_or_else(|| {
+                ArchiveFsError::Database("This game has no saved check to choose from.".into())
+            })?;
+        if existing.source.catalogue_sha256 != read.catalogue_sha256
+            || existing.hash_evidence.matched_algorithm != read.matched_algorithm
+            || existing.hash_evidence.matched_value != read.matched_value
+        {
+            return Err(ArchiveFsError::Database(
+                "The check changed, look again.".into(),
+            ));
+        }
+        let mut chosen = existing
+            .with_title_chosen(title, &now)
+            .map_err(|refusal| ArchiveFsError::Database(refusal.message().to_string()))?;
+        if chosen.canonical.canonical_rom_name.is_none() {
+            chosen.canonical.canonical_rom_name = rom_name;
+        }
+        if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
+            persist_library_dat_identity_row_as(&tx, archive_id, &chosen, &now, true)?
+        {
+            return Err(ArchiveFsError::Database(format!(
+                "The choice was not saved: {}",
+                reason.reason()
+            )));
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to commit title choice", error))?;
+        Ok(())
+    }
+
+    /// Puts back the several-entries result a person's choice of title
+    /// replaced. The choice itself is kept in history.
+    pub fn undo_library_dat_title_choice(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start title choice undo", error))?;
+        let current = library_dat_identity_for_item_conn(&tx, archive_id, dat_source_id)?
+            .and_then(|row| row.person_choice.clone())
+            .ok_or_else(|| {
+                ArchiveFsError::Database("There is no choice of yours to undo here.".into())
+            })?;
+        let mut statement = tx
+            .prepare(
+                "SELECT facts_json FROM library_dat_identity_history \
+                 WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                 ORDER BY id DESC",
+            )
+            .map_err(|error| db_error("failed to prepare title choice undo", error))?;
+        let rows = statement
+            .query_map(params![archive_id, dat_source_id], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|error| db_error("failed to read replaced results", error))?;
+        let mut earlier = None;
+        for row in rows {
+            let bytes = row.map_err(|error| db_error("failed to read a replaced result", error))?;
+            if let Ok(identity) = serde_json::from_slice::<
+                crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+            >(&bytes)
+                && identity.is_what_choice_replaced(&current)
+            {
+                earlier = Some(identity);
+                break;
+            }
+        }
+        drop(statement);
+        let Some(earlier) = earlier else {
+            return Err(ArchiveFsError::Database(
+                "The result your choice replaced was not kept, so it cannot be undone here.".into(),
+            ));
+        };
+        if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
+            persist_library_dat_identity_row_as(&tx, archive_id, &earlier, &now, true)?
+        {
+            return Err(ArchiveFsError::Database(format!(
+                "The earlier result was not put back: {}",
+                reason.reason()
+            )));
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to commit title choice undo", error))?;
+        Ok(())
+    }
+
     /// The stored DAT identity for one library item and one DAT source, if
     /// any.
     pub fn library_dat_identity_for_item(
@@ -9310,13 +10145,25 @@ impl Database {
                 continue;
             }
             let negative_applies = applicable
-                .get(&(source, platform))
+                .get(&(source.clone(), platform))
                 .copied()
                 .unwrap_or(false);
             let state = match state.as_str() {
                 "verified_single_match" => LibraryDatState::Verified,
                 "probable" => LibraryDatState::Probable,
-                "ambiguous_multiple_candidates" | "conflicting" => LibraryDatState::Ambiguous,
+                "ambiguous_multiple_candidates" => LibraryDatState::Ambiguous,
+                "conflicting" => {
+                    match library_dat_identity_for_item_conn(&self.connection, archive_id, &source)?
+                        .map(|saved| saved.verification_state)
+                    {
+                        Some(
+                            crate::dat::library_identity_summary::DatVerificationState::Conflicting {
+                                detail,
+                            },
+                        ) => disagreement_state(&detail),
+                        _ => LibraryDatState::Ambiguous,
+                    }
+                }
                 // `no_usable_evidence` had no hash to compare: not a "no match".
                 "no_match" if negative_applies => LibraryDatState::NoMatch,
                 _ => continue,
@@ -9720,8 +10567,11 @@ impl Database {
         };
         let tx: &Connection = own.as_deref().unwrap_or(&self.connection);
         if let Some(scope) = scope {
+            // Membership is each game's id, place and system. The saved
+            // identity reports are no part of it and are not read here,
+            // where the library's write lock is already held.
             scope
-                .validate(&self.load_archives()?, outcome)
+                .validate(&self.load_archives_without_reports()?, outcome)
                 .map_err(ArchiveFsError::Database)?;
         }
         let now = now_utc_string();
@@ -10027,6 +10877,7 @@ impl Database {
             current_hashes
         };
         let mut summary = persisted.reconstruct_summary(effective_hashes, context);
+        summary.person_choice = persisted.person_choice.clone();
         if has_proof {
             if matches!(
                 proof_state,
@@ -10146,6 +10997,19 @@ impl Database {
             .map_err(|error| db_error("failed to run expected DAT identity query", error))?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(|error| db_error("failed to read expected DAT identity row", error))
+    }
+
+    /// The entry names of one catalogue's persisted expected inventory.
+    pub fn expected_dat_entry_names(&self, dat_source_id: &str) -> Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT display_name FROM dat_expected_entries WHERE dat_source_id = ?1")
+            .map_err(|error| db_error("failed to prepare expected DAT name query", error))?;
+        let rows = statement
+            .query_map(params![dat_source_id], |row| row.get::<_, String>(0))
+            .map_err(|error| db_error("failed to run expected DAT name query", error))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|error| db_error("failed to read expected DAT name row", error))
     }
 
     /// The metadata row for `dat_source_id`'s persisted expected inventory,
@@ -10370,6 +11234,9 @@ impl Database {
                     && let Some(name) = &persisted.canonical.canonical_dat_name
                 {
                     verified_current_names.insert(name.clone());
+                    // A game of several disks has a name no entry has.
+                    let entries = persisted.matched_entries.iter();
+                    verified_current_names.extend(entries.map(|entry| entry.game_name.clone()));
                     *verified_current_name_hits.entry(name.clone()).or_insert(0) += 1;
                 }
             }
@@ -10657,6 +11524,7 @@ impl Database {
                     ))
                 })?;
             if let Some(name) = persisted.canonical.canonical_dat_name {
+                names.extend(persisted.matched_entries.into_iter().map(|e| e.game_name));
                 names.insert(name);
             }
         }
@@ -11762,6 +12630,11 @@ pub(crate) fn scan_and_persist_folders_controlled(
         folders.iter().map(|folder| folder.path.as_path()),
     )
     .map_err(ArchiveFsError::Database)?;
+    // The scan's larger page cache, from before its transaction begins. The
+    // guard puts the everyday one back on every way out of this function,
+    // which is always after the commit or rollback below.
+    let mut scan_cache = ScanPageCache::raise(database);
+    let database = scan_cache.database();
     database.begin_catalogue_refresh()?;
     // From here until the commit or rollback below: a closing EmuWiz does
     // not end the process once this transaction has written into the
@@ -11867,6 +12740,8 @@ fn scan_and_persist_folders_transaction(
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
 
+    // Files looked at in the folders read so far, for the progress line.
+    let mut files_looked_at = 0_u64;
     let mut stopped = false;
     for (index, folder) in folders.iter().enumerate() {
         if control.stopped() {
@@ -11877,12 +12752,6 @@ fn scan_and_persist_folders_transaction(
             ));
             break;
         }
-        control.report(
-            crate::job_progress::JobProgress::new("Scanning game folders", "folders")
-                .with_total(folders.len() as u64)
-                .at(index as u64)
-                .with_message(folder.path.display().to_string()),
-        );
         let covered = coverage
             .iter_mut()
             .find(|c| c.source_id == folder.id)
@@ -11906,14 +12775,36 @@ fn scan_and_persist_folders_transaction(
             continue;
         }
 
+        // What the person watching is told while this folder is read: which
+        // folder it is and how many files the scan has looked at so far, a
+        // number that is measured. How many files there are is not known
+        // before the walk ends, so no total and no percentage is given.
+        let folder_name = folder
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| folder.path.display().to_string());
+        let reading = |files: u64| {
+            crate::job_progress::JobProgress::reading_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                files,
+            )
+        };
+        control.report(reading(files_looked_at));
+
         covered.root_identity = crate::catalogue_health::source_root_identity(&folder.path);
         if let Some(identity) = covered.root_identity
             && !database.bind_scan_source(folder.id, identity)?
         {
             covered.state = ScanCoverageState::Failed;
-            covered.diagnostic = Some(
-                "source differs from its accepted generation; reviewed rebind required".into(),
-            );
+            let reason = if database.source_binding(folder.id)?.is_some() {
+                crate::catalogue_health::RebindReason::BackingChanged
+            } else {
+                crate::catalogue_health::RebindReason::NeverBound
+            };
+            covered.diagnostic = Some(reason.scan_stopped_text().into());
             counts.errors_count += 1;
             folder_errors.push((folder.path.clone(), covered.diagnostic.clone().unwrap()));
             continue;
@@ -11992,8 +12883,13 @@ fn scan_and_persist_folders_transaction(
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
             .with_listed_discs(database.listed_disc_paths(folder)?)
             .with_stop(control.cancel)
-            .scan_archives_with_cache_excluding(&fingerprint_refs, &excluded_roots)
-        {
+            .scan_archives_watched(
+                &fingerprint_refs,
+                &excluded_roots,
+                &mut |in_this_folder: u64| {
+                    (control.progress)(reading(files_looked_at + in_this_folder))
+                },
+            ) {
             Ok(discovery) => discovery,
             Err(error) => {
                 counts.errors_count += 1;
@@ -12016,6 +12912,22 @@ fn scan_and_persist_folders_transaction(
                 continue;
             }
         };
+        // The walk of this folder has ended: its final count, told once.
+        files_looked_at += discovery.timings.candidates;
+        control.report(reading(files_looked_at));
+        // From here until the saving of this folder begins, what the walk
+        // found is recorded with no report of its own, and for a very large
+        // folder that takes minutes. The person watching is told that the
+        // reading is over, so the card does not go on saying "Reading". A
+        // walk that was stopped has not read the folder: it is not said then.
+        if !discovery.stopped {
+            control.report(crate::job_progress::JobProgress::recording_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                discovery.timings.candidates,
+            ));
+        }
         #[cfg(test)]
         nested_scan::test_hook::run();
         // Every nested mount is its own ownership boundary, settled against
@@ -12593,6 +13505,21 @@ fn scan_and_persist_folders_transaction(
         }
         database.record_scan_coverage(scan_run_id, covered)?;
         database.begin_folder_refresh()?;
+        // Saving this folder begins. When it is not wholly reused, every game
+        // found in it is looked at again and that can take minutes: the
+        // person watching is told how many of them are saved so far, at most
+        // twice a second.
+        let games_found = archives.len() as u64;
+        let mut tell_saved = |saved: u64| {
+            (control.progress)(crate::job_progress::JobProgress::saving_folder(
+                index + 1,
+                folders.len(),
+                &folder_name,
+                saved,
+                games_found,
+            ))
+        };
+        let mut saving = crate::ScanWatch::new(&mut tell_saved);
         let identities_recorded = match crate::catalogue_health::BoundRoot::open(&folder.path)
             .filter(|root| Some(root.identity) == covered.root_identity)
         {
@@ -12633,7 +13560,7 @@ fn scan_and_persist_folders_transaction(
                         &archives,
                         persist_complete,
                         withheld_missing_kinds,
-                        (&settled_areas, control.cancel),
+                        (&settled_areas, control.cancel, &mut saving),
                     )
                 }),
             Ok(()) => persist_one_folder(
@@ -12643,7 +13570,7 @@ fn scan_and_persist_folders_transaction(
                 &archives,
                 persist_complete,
                 withheld_missing_kinds,
-                (&settled_areas, control.cancel),
+                (&settled_areas, control.cancel, &mut saving),
             ),
         };
         let persisted = persisted.and_then(|result| {
@@ -12835,6 +13762,7 @@ fn scan_and_persist_folders_transaction(
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,
+        arcade_check_note: None,
         ingestion_stats,
         ingestion_skip_reasons,
         ingestion_platform_counts,
@@ -12994,8 +13922,13 @@ fn persist_one_folder(
     archives: &[Archive],
     complete: bool,
     withheld_missing_kinds: &[&str],
-    // The settled scan areas, and Cancel for the disc reads after the rows.
-    (areas, cancel): (&nested_scan::SettledAreas, &std::sync::atomic::AtomicBool),
+    // The settled scan areas, Cancel for the disc reads after the rows, and
+    // whoever is told how many games are saved so far.
+    (areas, cancel, saving): (
+        &nested_scan::SettledAreas,
+        &std::sync::atomic::AtomicBool,
+        &mut crate::ScanWatch<'_>,
+    ),
 ) -> Result<ScanRunCounts> {
     let mut counts = ScanRunCounts::default();
     let mut seen_archive_ids = Vec::with_capacity(archives.len());
@@ -13003,6 +13936,7 @@ fn persist_one_folder(
 
     let identity = crate::catalogue_health::source_root_identity(&folder.path);
     for archive in archives {
+        saving.count(seen_archive_ids.len() as u64);
         // Inside a nested mount, ownership is proven from that mount's own
         // pinned root (still no crossing of any further mount); elsewhere
         // from the source root. A game in an unsaved mount never gets here.
@@ -13044,7 +13978,14 @@ fn persist_one_folder(
         }
         crate::revalidate_archive_within(
             archive,
-            owner.map(|owner| (owner.root.as_path(), owner.identity, owner.mount_id)),
+            owner.map(|owner| {
+                (
+                    owner.root.as_path(),
+                    owner.identity,
+                    owner.mount_id,
+                    owner.archive_mount,
+                )
+            }),
         )?;
         let outcome = database.upsert_archive(folder.id, &folder.path, archive)?;
         let incomplete = !archive.identity.inspection_problems.is_empty();
@@ -14064,23 +15005,23 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 16);
-        assert_eq!(report.to_version, 32);
+        assert_eq!(report.to_version, 33);
         assert_eq!(
             report.applied_versions,
             vec![
-                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33
             ]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 32);
+        assert_eq!(upgraded.schema_version().unwrap(), 33);
         let source = upgraded.list_source_folders().unwrap();
         assert_eq!(source.len(), 1);
         assert_eq!(source[0].role, SourceRole::Games);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         assert_eq!(
             pending_schema_migration_versions(19).unwrap(),
-            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
         );
 
         let quick_check: String = upgraded
@@ -14100,14 +15041,14 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 20);
-        assert_eq!(report.to_version, 32);
+        assert_eq!(report.to_version, 33);
         assert_eq!(
             report.applied_versions,
-            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 32);
+        assert_eq!(upgraded.schema_version().unwrap(), 33);
         assert_eq!(upgraded.list_source_folders().unwrap().len(), 1);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         let table_count: i64 = upgraded
@@ -14122,7 +15063,7 @@ mod tests {
         upgraded.close().unwrap();
 
         let reopened = Database::open_read_only(&database_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 32);
+        assert_eq!(reopened.schema_version().unwrap(), 33);
         reopened.close().unwrap();
         let _ = fs::remove_dir_all(root);
     }
@@ -22178,6 +23119,21 @@ echo "$out"
             .0
     }
 
+    /// Undo with the receipt the stored row carries now (the "on screen" case).
+    fn undo_latest(database: &mut Database, archive_id: i64) -> Result<()> {
+        match database
+            .load_screenscraper_enrichments()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.archive_id == archive_id)
+        {
+            Some(row) => database.undo_screenscraper_enrichment(archive_id, &row.receipt),
+            None => Err(ArchiveFsError::Database(
+                "There is no earlier step to go back to for this game.".into(),
+            )),
+        }
+    }
+
     fn unknown_archive_database(name: &str) -> (PathBuf, Database, i64) {
         let root = temp_dir(name);
         let source = root.join("source");
@@ -22201,6 +23157,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "123".into(),
             retrieved_at_unix_seconds: 10,
@@ -22223,6 +23180,315 @@ echo "$out"
     }
 
     #[test]
+    fn screenscraper_undo_puts_the_earlier_row_back_exactly_and_refuses_when_changed() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-undo");
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let first = AcceptedScreenScraperMetadata {
+            developer: Some("First Studio".into()),
+            genre: Some("Puzzle".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
+            .unwrap();
+        // The first apply had no row before it: Undo removes the row again.
+        undo_latest(&mut database, archive_id).unwrap();
+        assert!(
+            database
+                .load_screenscraper_enrichments()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(undo_latest(&mut database, archive_id).is_err());
+
+        database
+            .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
+            .unwrap();
+        let second = AcceptedScreenScraperMetadata {
+            developer: Some("First Studio".into()),
+            genre: Some("Puzzle".into()),
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(archive_id, &second, &receipt_for("2", &second))
+            .unwrap();
+        assert_eq!(
+            database.load_screenscraper_enrichments().unwrap()[0].values,
+            second
+        );
+        // Undo restores the first row's values and its provider record.
+        undo_latest(&mut database, archive_id).unwrap();
+        let restored = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(restored[0].values, first);
+        assert_eq!(restored[0].receipt.provider_record_id, "1");
+
+        // After a later change of the stored values, Undo is refused and
+        // the row is left alone.
+        database
+            .apply_screenscraper_enrichment(archive_id, &second, &receipt_for("2", &second))
+            .unwrap();
+        let tampered = serde_json::to_vec(&AcceptedScreenScraperMetadata {
+            genre: Some("Changed elsewhere".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE screenscraper_enrichments SET values_json = ?2 WHERE archive_id = ?1",
+                params![archive_id, tampered],
+            )
+            .unwrap();
+        let refusal = undo_latest(&mut database, archive_id)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("changed since"), "{refusal}");
+        let after = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(after[0].values.genre.as_deref(), Some("Changed elsewhere"));
+
+        // A row written before Undo existed says so and stays as it is.
+        let mut old = receipt_for("3", &second);
+        old.undo = None;
+        let old_json = serde_json::to_vec(&old).unwrap();
+        let second_json = serde_json::to_vec(&second).unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE screenscraper_enrichments SET values_json = ?2, receipt_json = ?3 WHERE archive_id = ?1",
+                params![archive_id, second_json, old_json],
+            )
+            .unwrap();
+        let refusal = undo_latest(&mut database, archive_id)
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("before Undo existed"), "{refusal}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// What the core stores after a second Apply of one game: the earlier
+    /// fields are still there, read back from a real scratch database, and the
+    /// second write goes through the prior-row check with the stored receipt.
+    #[test]
+    fn screenscraper_second_apply_keeps_the_stored_fields_in_the_database() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-second");
+        let expected = database.load_archives().unwrap().remove(0);
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let first = AcceptedScreenScraperMetadata {
+            developer: Some("Earlier Dev".into()),
+            genre: Some("Puzzle".into()),
+            synopsis: Some("Earlier text".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment_if_current(
+                &expected,
+                None,
+                None,
+                &first,
+                &receipt_for("1", &first),
+            )
+            .unwrap();
+        let stored = database.load_screenscraper_enrichments().unwrap().remove(0);
+        // The second lookup adds players; the earlier three are merged in.
+        let added = AcceptedScreenScraperMetadata {
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        let mut merged = stored.values.clone();
+        merged.players = added.players.clone();
+        database
+            .apply_screenscraper_enrichment_if_current(
+                &expected,
+                Some(&stored.values),
+                Some(&stored.receipt),
+                &merged,
+                &receipt_for("2", &added),
+            )
+            .unwrap();
+        let after = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(after.values.developer.as_deref(), Some("Earlier Dev"));
+        assert_eq!(after.values.genre.as_deref(), Some("Puzzle"));
+        assert_eq!(after.values.synopsis.as_deref(), Some("Earlier text"));
+        assert_eq!(after.values.players.as_deref(), Some("2"));
+        // And Undo returns to exactly the first row's values.
+        undo_latest(&mut database, archive_id).unwrap();
+        let undone = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(undone.values, first);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A batch is undone with the receipts its own Applies returned: a game
+    /// that got a newer change on its own page afterwards keeps that change,
+    /// byte for byte, and is refused; the other game is restored.
+    #[test]
+    fn screenscraper_batch_undo_leaves_a_game_with_a_newer_change_alone() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let root = temp_dir("screenscraper-batch-undo");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "Alpha.zip", b"alpha bytes");
+        write_archive_file(&source, "Beta.zip", b"beta bytes");
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config_for(&source, &mount), "test").unwrap();
+        let archives = database.load_archives().unwrap();
+        let alpha = find_archive(&archives, "Alpha.zip").id;
+        let beta = find_archive(&archives, "Beta.zip").id;
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let batch = AcceptedScreenScraperMetadata {
+            genre: Some("Batch genre".into()),
+            ..Default::default()
+        };
+        let stored_alpha = database
+            .apply_screenscraper_enrichment(alpha, &batch, &receipt_for("1", &batch))
+            .unwrap();
+        let stored_beta = database
+            .apply_screenscraper_enrichment(beta, &batch, &receipt_for("2", &batch))
+            .unwrap();
+        // Later, on Alpha's own page, a normal Apply.
+        let newer = AcceptedScreenScraperMetadata {
+            genre: Some("Batch genre".into()),
+            players: Some("4".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(alpha, &newer, &receipt_for("3", &newer))
+            .unwrap();
+        let raw = |database: &Database, id: i64| -> (Vec<u8>, Vec<u8>) {
+            database
+                .connection
+                .query_row(
+                    "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let alpha_before = raw(&database, alpha);
+
+        let results =
+            database.undo_screenscraper_enrichments(&[(alpha, stored_alpha), (beta, stored_beta)]);
+        assert!(results[0].1.is_err(), "Alpha has a newer change");
+        assert!(
+            results[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("no longer the change")
+        );
+        assert!(results[1].1.is_ok(), "Beta is restored");
+        // Alpha is byte for byte as it was; Beta's row is gone (nothing before).
+        assert_eq!(raw(&database, alpha), alpha_before);
+        let rows = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].archive_id, alpha);
+        assert_eq!(rows[0].values.players.as_deref(), Some("4"));
+        // The one already undone says so, not "before Undo existed".
+        let again = database.undo_screenscraper_enrichments(&[(beta, receipt_for("2", &batch))]);
+        assert!(again[0].1.as_ref().unwrap_err().contains("no earlier step"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A row written in an older form (other spacing and key order, no `undo`
+    /// key) counts as unchanged: Undo compares the decoded receipt, and the
+    /// earlier row comes back exactly.
+    #[test]
+    fn screenscraper_undo_compares_decoded_receipts_not_bytes() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-decoded");
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let old_values = AcceptedScreenScraperMetadata {
+            genre: Some("Puzzle".into()),
+            ..Default::default()
+        };
+        let old_receipt = receipt_for("1", &old_values);
+        // The old form: pretty-printed (other spacing), no `undo` key.
+        let old_values_json = serde_json::to_vec_pretty(&old_values).unwrap();
+        let old_receipt_json = serde_json::to_vec_pretty(&old_receipt).unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO screenscraper_enrichments (archive_id, values_json, receipt_json, updated_at) VALUES (?1, ?2, ?3, 'then')",
+                params![archive_id, old_values_json, old_receipt_json],
+            )
+            .unwrap();
+        // The new version applies once over that row.
+        let loaded = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(loaded.receipt, old_receipt);
+        let new_values = AcceptedScreenScraperMetadata {
+            genre: Some("Puzzle".into()),
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        let stored = database
+            .apply_screenscraper_enrichment(archive_id, &new_values, &receipt_for("2", &new_values))
+            .unwrap();
+        // Undo with the receipt that Apply returned: not "changed", and the old
+        // row is back, as the same values and the same receipt.
+        database
+            .undo_screenscraper_enrichment(archive_id, &stored)
+            .unwrap();
+        let back = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(back.values, old_values);
+        assert_eq!(back.receipt, old_receipt);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn screenscraper_batch_write_rejects_stale_game_and_prior_metadata() {
         use crate::screenscraper_enrichment::{
             AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
@@ -22238,6 +23504,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22349,6 +23616,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22448,6 +23716,7 @@ echo "$out"
             ..Default::default()
         };
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 10,
@@ -22484,6 +23753,7 @@ echo "$out"
         );
 
         let changed_receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider_record_id: "new-provider-id".into(),
             ..receipt.clone()
         };
@@ -23306,6 +24576,7 @@ echo "$out"
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: None,
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -23388,6 +24659,7 @@ echo "$out"
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: Some(DatEcosystem::MAMEArcade),
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -23529,6 +24801,7 @@ echo "$out"
             catalogue_author: Some("No-Intro".to_string()),
             catalogue_homepage: None,
             catalogue_ecosystem: Some(crate::dat::model::DatEcosystem::NoIntro),
+            downloaded_disks: None,
             catalogue_variant: Some(crate::identity_source::no_intro::NoIntroVariant::Unknown),
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -25367,6 +26640,8 @@ echo "$out"
                 disc_members: Vec::new(),
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
+                raw_disks_as_dim: false,
+                person_choice: None,
             }
         }
 
@@ -25393,6 +26668,8 @@ echo "$out"
                 disc_members: Vec::new(),
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
+                raw_disks_as_dim: false,
+                person_choice: None,
             }
         }
 
@@ -25413,9 +26690,357 @@ echo "$out"
                 .expect("a stored summary")
         }
 
+        /// A person's choice of title for a file whose exact bytes match several
+        /// entries: saved as a verified result that says it is the person's,
+        /// kept when the same check runs again, and undone from history.
+        #[test]
+        fn a_persons_title_choice_is_kept_by_later_checks_and_can_be_undone() {
+            let (_root, mut database) = open("title-choice");
+            let id = seed_archive(&database, "Zelda.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            several.matched_entries.push(second);
+            database.persist_library_dat_identity(id, &several).unwrap();
+
+            // Nothing outside the offered entries can be chosen.
+            assert!(
+                database
+                    .choose_library_dat_title(id, "no-intro-nes", "Mario (USA)")
+                    .is_err()
+            );
+            database
+                .choose_library_dat_title(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            let stored = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                stored.verification_state,
+                DatVerificationState::VerifiedSingleMatch { .. }
+            ));
+            assert_eq!(
+                stored.canonical.canonical_dat_name.as_deref(),
+                Some("Zelda (USA) (Rev 1)")
+            );
+            assert_eq!(
+                stored.person_choice.as_ref().map(|c| c.title.as_str()),
+                Some("Zelda (USA) (Rev 1)")
+            );
+
+            // The same check finding the same bytes again leaves the choice.
+            assert_eq!(
+                database.persist_library_dat_identity(id, &several).unwrap(),
+                LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult
+            );
+            assert!(
+                database
+                    .library_dat_identity_for_item(id, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_some()
+            );
+
+            // Undo puts the several-entries result back, and a second Undo has
+            // nothing to undo.
+            database
+                .undo_library_dat_title_choice(id, "no-intro-nes")
+                .unwrap();
+            let back = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(back.person_choice.is_none());
+            assert!(matches!(
+                back.verification_state,
+                DatVerificationState::AmbiguousMultipleCandidates { .. }
+            ));
+            assert_eq!(back.ambiguous_candidates, several.ambiguous_candidates);
+            assert!(
+                database
+                    .undo_library_dat_title_choice(id, "no-intro-nes")
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn a_known_bad_dump_is_its_own_library_state_and_other_disagreements_are_not() {
+            let (_root, mut database) = open("known-bad-dump-state");
+            let bad = seed_archive(&database, "Bad.gba");
+            let other = seed_archive(&database, "Other.gba");
+            let disc = seed_archive(&database, "Disc.chd");
+            let track_disc = seed_archive(&database, "Track.chd");
+            // A saved result is only written for an item whose system the
+            // source covers; a disc needs its system and a Redump source.
+            set_system(&database, disc, Some("PlayStation"));
+            set_system(&database, track_disc, Some("PlayStation"));
+            for (id, detail) in [
+                (
+                    bad,
+                    format!(
+                        "matched only records {} (baddump)",
+                        crate::dat::audit::UNVERIFIABLE_MARK
+                    ),
+                ),
+                (other, "sizes differ".to_string()),
+                (
+                    disc,
+                    crate::dat::chd_track_audit::FIRST_TRACK_ONLY.to_string(),
+                ),
+                (
+                    track_disc,
+                    crate::dat::chd_track_audit::TRACK_BAD_DUMP.to_string(),
+                ),
+            ] {
+                let is_disc = id == disc || id == track_disc;
+                let (source_id, ecosystem) = if is_disc {
+                    ("redump-psx", DatEcosystem::Redump)
+                } else {
+                    ("no-intro-gba", DatEcosystem::NoIntro)
+                };
+                let mut row = verified(
+                    source_id,
+                    ecosystem,
+                    Some("20240501"),
+                    "Game (Europe)",
+                    DatAuditCompleteness::Exhaustive,
+                );
+                row.verification_state = DatVerificationState::Conflicting { detail };
+                row.canonical = DatCanonicalIdentity::default();
+                if is_disc {
+                    row.source.configured_platform = Some("PlayStation".into());
+                }
+                // A refused row must never pass silently: nothing would be stored.
+                let outcome = database.persist_library_dat_identity(id, &row).unwrap();
+                assert!(
+                    matches!(outcome, LibraryDatIdentityPersistOutcome::Inserted),
+                    "row {id} was not stored: {outcome:?}"
+                );
+            }
+            let states = database.library_dat_states().unwrap();
+            assert_eq!(states.get(&bad), Some(&LibraryDatState::KnownBadDump));
+            assert_eq!(states.get(&other), Some(&LibraryDatState::Ambiguous));
+            assert_eq!(states.get(&disc), Some(&LibraryDatState::PartOfDisc));
+            assert_eq!(
+                states.get(&track_disc),
+                Some(&LibraryDatState::KnownBadDump)
+            );
+            assert_eq!(
+                LibraryDatState::PartOfDisc.short_label(),
+                Some("Only part of the disc matched")
+            );
+            assert_eq!(
+                LibraryDatState::KnownBadDump.short_label(),
+                Some("Known bad dump")
+            );
+        }
+
+        #[test]
+        fn a_name_read_for_one_check_is_never_written_for_another_and_never_outlives_its_catalogue()
+        {
+            let (_root, mut database) = open("title-choice-name-tied");
+            let id = seed_archive(&database, "Zelda.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            several.matched_entries[0].rom_name = Some("Zelda (USA).nes".into());
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            second.rom_name = Some("Zelda (USA) (Rev 1).nes".into());
+            several.matched_entries.push(second);
+            database.persist_library_dat_identity(id, &several).unwrap();
+
+            // R1: the check changes between the read and the write.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            let mut other = several.clone();
+            other.source.catalogue_sha256 = Some("e".repeat(64));
+            database.persist_library_dat_identity(id, &other).unwrap();
+            let refused = database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("The check changed, look again.")
+            );
+            assert!(
+                database
+                    .library_dat_identity_for_item(id, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+
+            // R2: a choice with a file name, then a catalogue update that spells
+            // it differently: the old name is not carried over.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap();
+            let stored = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
+            // The same catalogue, seen again by a newer check: the name stays,
+            // so dropping it always would not pass.
+            let mut again = other.clone();
+            again.source.source_revision = Some("20250202".into());
+            for entry in &mut again.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &again).unwrap();
+            let kept = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                kept.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
+            let mut updated = other.clone();
+            updated.source.catalogue_sha256 = Some("d".repeat(64));
+            for entry in &mut updated.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &updated).unwrap();
+            let after = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(after.person_choice.is_some());
+            assert_eq!(
+                after.canonical.canonical_rom_name, None,
+                "a name from another catalogue must not count as current"
+            );
+        }
+
         /// Owner policy 2026-11-26 (Check Games Stage C): a result is saved
         /// only where it applies to the game's system. Every save route goes
         /// through the same row writer, so this covers them all.
+        /// A catalogue update (new digest, new audited file) that still lists the
+        /// chosen entry must leave the row current with the choice kept, and Undo
+        /// must still work; two copies of the same bytes choose independently.
+        #[test]
+        fn a_kept_choice_follows_a_catalogue_update_and_copies_choose_alone() {
+            let (_root, mut database) = open("title-choice-update");
+            let first = seed_archive(&database, "Zelda.nes");
+            let second_copy = seed_archive(&database, "Zelda copy.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            several.matched_entries.push(second);
+            for id in [first, second_copy] {
+                database.persist_library_dat_identity(id, &several).unwrap();
+            }
+            database
+                .choose_library_dat_title(first, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+
+            // The other copy is untouched by that choice.
+            assert!(
+                database
+                    .library_dat_identity_for_item(second_copy, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+
+            // The catalogue is updated (still lists both entries): the row takes
+            // the new digest and revision, keeps the choice, history keeps the
+            // ambiguous result.
+            let mut updated = several.clone();
+            updated.source.catalogue_sha256 = Some("f".repeat(64));
+            updated.source.source_revision = Some("20250101".into());
+            assert_eq!(
+                database
+                    .persist_library_dat_identity(first, &updated)
+                    .unwrap(),
+                LibraryDatIdentityPersistOutcome::Updated
+            );
+            let stored = database
+                .library_dat_identity_for_item(first, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.source.catalogue_sha256,
+                updated.source.catalogue_sha256
+            );
+            assert_eq!(
+                stored.source.source_revision,
+                updated.source.source_revision
+            );
+            assert!(stored.person_choice.is_some());
+            assert!(matches!(
+                stored.verification_state,
+                DatVerificationState::VerifiedSingleMatch { .. }
+            ));
+            // Seeing it again changes nothing.
+            assert_eq!(
+                database
+                    .persist_library_dat_identity(first, &updated)
+                    .unwrap(),
+                LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult
+            );
+            // Undo still finds what the choice replaced.
+            database
+                .undo_library_dat_title_choice(first, "no-intro-nes")
+                .unwrap();
+            assert!(
+                database
+                    .library_dat_identity_for_item(first, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+        }
+
         #[test]
         fn every_save_applies_the_platform_rules() {
             let (root, mut database) = open("persist-platform-rules");
@@ -26597,6 +28222,8 @@ echo "$out"
         #[test]
         fn the_from_summary_builder_keeps_a_durable_matched_entry_and_snapshot() {
             let summary = LibraryDatIdentitySummary {
+                cue_sheet_differs: false,
+                person_choice: None,
                 verification_state: DatVerificationState::VerifiedSingleMatch {
                     algorithm: "MD5".into(),
                 },
@@ -27646,7 +29273,7 @@ echo "$out"
 
         #[test]
         fn migrations_0011_and_0012_are_registered() {
-            assert_eq!(latest_known_version(MIGRATIONS), 32);
+            assert_eq!(latest_known_version(MIGRATIONS), 33);
             assert!(MIGRATIONS.iter().any(|migration| {
                 migration.version == 11
                     && migration.sql.contains("CREATE TABLE dat_expected_entries")

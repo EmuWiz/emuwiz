@@ -17,12 +17,12 @@ pub use nested_area::StableAreaIdentity;
 pub(crate) use nested_area::is_supported_area_filesystem;
 pub(crate) use nested_area::unescape_mount_field;
 pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_identity};
-#[cfg(test)]
-pub(crate) use path_probe::test_mounts;
 pub(crate) use path_probe::{
     BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,
-    mount_ids_are_unique,
+    filesystem, mount_ids_are_unique,
 };
+#[cfg(test)]
+pub(crate) use path_probe::{TEST_FILESYSTEM_ID, test_mounts};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,12 +42,51 @@ pub struct SourceRootBinding {
     pub filesystem_type: i64,
     pub filesystem_id: Vec<u8>,
 }
+/// What became of the saved checks of a folder's games when the folder was
+/// confirmed on a drive with another device number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedChecks {
+    /// None named the old number, or it is the same number.
+    None,
+    /// So many games keep theirs through this confirmation (not those an
+    /// interrupted one had done): it is proven to be the same drive.
+    Kept(usize),
+    /// The same, but some records could not be read and stay as they are.
+    KeptReadable { games: usize, unreadable: usize },
+    /// Nothing proves that it is the same drive.
+    DriveNotProven,
+    /// No space for the safety copy.
+    NoSpace,
+    /// The safety copy could not be made.
+    NotCopied,
+    /// The copy of an interrupted change cannot be read. It is left as it is.
+    DamagedCopy(PathBuf),
+}
+
+/// The filesystem id Linux gives a filesystem without an identity of its own
+/// (FAT, exFAT, older XFS): the kernel's encoding of the device number.
+pub(crate) fn device_number_as_filesystem_id(device: u64) -> u64 {
+    let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
+    let minor = (device & 0xff) | ((device >> 12) & !0xff);
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+/// Whether the filesystem id `id`, seen on `device`, is the filesystem's own.
+/// None at all, or only the device number again, tells no drive from another.
+pub(crate) fn own_filesystem_id(device: u64, id: &[u8]) -> bool {
+    let number = device_number_as_filesystem_id(device);
+    // Two 32-bit halves, the low one first.
+    let halves = [number as u32, (number >> 32) as u32].map(u32::to_ne_bytes);
+    id.iter().any(|byte| *byte != 0) && id != halves.concat()
+}
+
 impl SourceRootBinding {
     /// The same filesystem and folder. A disk's device number may change with a
     /// restart; its own identity does not.
-    pub(crate) fn same_storage(&self, other: &Self) -> bool {
+    pub fn same_storage(&self, other: &Self) -> bool {
         self == other
-            || (self.filesystem_id.iter().any(|byte| *byte != 0)
+            || (own_filesystem_id(self.device, &self.filesystem_id)
+                && own_filesystem_id(other.device, &other.filesystem_id)
                 && (self.inode, self.filesystem_type, &self.filesystem_id)
                     == (other.inode, other.filesystem_type, &other.filesystem_id))
     }
@@ -111,6 +150,28 @@ pub enum RebindReason {
     BackingChanged,
 }
 
+impl RebindReason {
+    /// Why a scan stopped at this folder, for the player. Every place that
+    /// shows it also offers the check itself.
+    pub fn scan_stopped_text(self) -> &'static str {
+        match self {
+            Self::NeverBound => {
+                "EmuWiz has not noted yet which drive this folder is on. Check it once and continue."
+            }
+            Self::BackingChanged => {
+                "This folder is now on a different drive, or it was replaced. Check it and continue."
+            }
+        }
+    }
+
+    /// The reason behind a saved scan message, if that is what it says.
+    pub fn from_scan_stopped_text(text: &str) -> Option<Self> {
+        [Self::NeverBound, Self::BackingChanged]
+            .into_iter()
+            .find(|reason| text == reason.scan_stopped_text())
+    }
+}
+
 /// Source-level catalogue state, from the backend only. A source can establish
 /// new Missing evidence only when it is [`SourceHealthState::Healthy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -163,6 +224,11 @@ pub struct SourceRebindReview {
     pub current: SourceRootBinding,
     pub reason: RebindReason,
     pub archive_count: i64,
+    /// How many of the games listed as present were looked for in the folder
+    /// as it is now (a spread sample of a large folder), and how many were
+    /// there. Tells an empty or wrong drive before it is accepted.
+    pub games_looked_for: usize,
+    pub games_found: usize,
     pub last_successful_scan_at: Option<String>,
     /// The catalogue epoch the review was made at. Confirming re-reads it: any
     /// authority-relevant write since (a source removed and re-added, a role
@@ -170,8 +236,31 @@ pub struct SourceRebindReview {
     pub epoch: i64,
 }
 
+impl SourceRebindReview {
+    /// Most of the known games are not in the folder as it is now: a search
+    /// would list them as missing, so the player is told before saying yes.
+    pub fn most_games_absent(&self) -> bool {
+        self.games_looked_for > 0 && self.games_found * 2 < self.games_looked_for
+    }
+
+    /// Everything the player was shown is as it was; only the library was
+    /// written to in between.
+    pub(crate) fn says_the_same_as(&self, other: &Self) -> bool {
+        *self
+            == Self {
+                epoch: self.epoch,
+                ..other.clone()
+            }
+    }
+}
+
 /// Prefix of every refusal caused by a source that changed after review.
 pub const REBIND_REVIEW_AGAIN: &str = "the source changed since it was reviewed; review it again";
+
+/// Ends an error of a confirmation that had already carried saved checks over
+/// to the drive's new number; the number of games follows.
+pub const CHECKS_CARRIED_OVER: &str =
+    "Games whose saved checks were already carried over to the drive's new number: ";
 
 /// A nested mount root exactly as the scan walker saw it. Recording it as the
 /// accepted boundary requires the same mount to still be there.
@@ -245,6 +334,8 @@ pub enum FolderState {
     /// Nothing is there, and nothing shows whether the storage is away or the
     /// files are gone.
     Uncertain,
+    /// The folder is there, but EmuWiz is not allowed to read it.
+    NoPermission,
 }
 
 impl FolderState {
@@ -263,6 +354,44 @@ impl FolderState {
 pub struct FolderFinding {
     pub folder: PathBuf,
     pub state: FolderState,
+}
+
+/// The finding that counts for `path`, by its place in `findings`: away wins
+/// over the others, and not confirmed over none.
+pub fn finding_at(path: &Path, findings: &[FolderFinding]) -> Option<(usize, FolderState)> {
+    let above = findings.iter().enumerate();
+    above
+        .filter(|(_, finding)| path.starts_with(&finding.folder))
+        .map(|(index, finding)| (index, finding.state))
+        .min_by_key(|(_, state)| match state {
+            FolderState::Away | FolderState::NotResponding => 0,
+            FolderState::Uncertain | FolderState::NoPermission => 1,
+            FolderState::FolderGone | FolderState::FolderEmpty => 2,
+            FolderState::NotConfirmed => 3,
+        })
+}
+
+/// Whether a scan's Missing mark on a game in storage of this state (`None`:
+/// nothing is wrong with it) says that the file is gone. While its storage is
+/// away, or not shown to be the recorded one, nobody can know.
+pub fn missing_is_known(state: Option<FolderState>) -> bool {
+    matches!(
+        state,
+        None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
+    )
+}
+
+/// [`storage_findings`]; when they cannot be read, no storage is confirmed.
+pub fn storage_findings_or_unconfirmed(
+    database: &Database,
+    gate: &crate::bounded_paths::PathGate,
+) -> Vec<FolderFinding> {
+    storage_findings(database, gate).unwrap_or_else(|_| {
+        vec![FolderFinding {
+            folder: "/".into(),
+            state: FolderState::NotConfirmed,
+        }]
+    })
 }
 
 fn is_empty_folder(path: &Path) -> bool {
@@ -336,7 +465,8 @@ fn folder_not_open(
     FolderState::Uncertain
 }
 
-/// A mount that lost its storage says so; any other refusal tells nothing.
+/// A mount that lost its storage says so, and a refusal of permission says
+/// that; any other refusal tells nothing.
 fn unreadable(error: &std::io::Error) -> FolderState {
     match error.raw_os_error() {
         Some(
@@ -349,6 +479,7 @@ fn unreadable(error: &std::io::Error) -> FolderState {
             | libc::EHOSTUNREACH
             | libc::ETIMEDOUT,
         ) => FolderState::Away,
+        Some(libc::EACCES | libc::EPERM) => FolderState::NoPermission,
         _ => FolderState::Uncertain,
     }
 }

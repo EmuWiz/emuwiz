@@ -48,11 +48,14 @@ mod discovery;
 mod exchange;
 mod ownership;
 mod proc_scan;
+#[cfg(test)]
+pub(crate) use proc_scan::scan_in_progress;
 mod recovery_evidence;
 #[cfg(test)]
 pub(crate) use card_lease::LEASES_DISABLED;
 pub use card_lease::{
-    CardLeaseAttempt, CardWriteLease, card_storage_unprotectable, observe_card_now,
+    CardLeaseAttempt, CardWriteLease, LeasePatience, card_storage_unprotectable, observe_card_now,
+    observe_card_now_within,
 };
 use card_lease::{PublicationLeaseAttempt, PublicationLeases};
 pub use discovery::{

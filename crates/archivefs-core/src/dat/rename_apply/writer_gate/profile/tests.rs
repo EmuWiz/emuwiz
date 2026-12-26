@@ -397,3 +397,53 @@ fn a_listed_bulky_folder_is_not_walked() {
     symlink(f.peer.path(), covers.join("link")).unwrap();
     assert!(f.isolated());
 }
+
+/// An anonymous memory file kept open by a software graphics driver (kernel
+/// name "/memfd:... (deleted)", link count 0) has no path to compare: it is not
+/// a shared file, so it does not make a separate profile look shared.
+#[test]
+fn an_open_deleted_memory_file_does_not_stop_a_separate_profile_being_proven() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let f = Fixture::new();
+    // SAFETY: a plain syscall; the result is a descriptor owned here.
+    let raw = unsafe { libc::memfd_create(c"allocation fd".as_ptr(), 0) };
+    assert!(raw >= 0, "memfd_create");
+    // SAFETY: `raw` is a fresh descriptor that nothing else owns.
+    let _memory = unsafe { OwnedFd::from_raw_fd(raw) };
+    symlink(format!("/proc/self/fd/{raw}"), f.process().join("fd/4")).unwrap();
+    assert!(std::fs::canonicalize(f.process().join("fd/4")).is_err());
+    assert!(f.isolated(), "a nameless memory file is not a shared file");
+    // If this process cannot prove what a memory file's device is, nothing
+    // is excused.
+    MEMFD_PROBE_FAILS.with(|fails| fails.set(true));
+    assert!(!f.isolated(), "without the probe the handle is unknown");
+    MEMFD_PROBE_FAILS.with(|fails| fails.set(false));
+}
+
+/// A file that was opened and then deleted keeps its inode: if it was one of
+/// ours before a rename replaced it, the peer can still write it. Only a
+/// memory file is excused, never a deleted file on a real filesystem.
+#[test]
+fn an_open_deleted_regular_file_is_never_excused_as_a_memory_file() {
+    let f = Fixture::new();
+    let folder = tempfile::tempdir().unwrap();
+    let doomed = folder.path().join("journal-old");
+    std::fs::write(&doomed, b"synthetic journal").unwrap();
+    let open = std::fs::File::open(&doomed).unwrap();
+    std::fs::remove_file(&doomed).unwrap();
+    symlink(
+        format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&open)),
+        f.process().join("fd/6"),
+    )
+    .unwrap();
+    assert!(std::fs::canonicalize(f.process().join("fd/6")).is_err());
+    assert!(!f.isolated(), "a deleted regular file stays unknown");
+}
+
+/// A dangling name with nothing open behind it is unknown too.
+#[test]
+fn an_unresolvable_name_with_no_open_file_is_unknown() {
+    let f = Fixture::new();
+    symlink("/definitely/not/here (deleted)", f.process().join("fd/5")).unwrap();
+    assert!(!f.isolated());
+}

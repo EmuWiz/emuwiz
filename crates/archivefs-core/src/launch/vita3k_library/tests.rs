@@ -326,3 +326,21 @@ fn a_title_in_two_installations_is_ambiguous_and_refused_at_click() {
         ))
     ));
 }
+
+#[test]
+fn a_package_that_declares_a_huge_directory_is_refused_before_it_is_opened() {
+    let f = fixture();
+    // Not a readable ZIP at all: if the library opened it first, the answer would
+    // be "not a readable ZIP". The bound comes from the end record alone.
+    for (entries, directory, why) in [
+        (5_000_000_000, 1000, "too many package members"),
+        (3, 7_000_000_000, "the package directory is too large"),
+        (3, 0x7FFF_FFFF, "the package directory is too large"),
+    ] {
+        let path = f.dir.path().join("Huge.vpk");
+        fs::write(&path, crate::zip_open::tests::declaring(entries, directory)).unwrap();
+        let refusal = inspect_vpk(&path).unwrap_err();
+        assert_eq!(refusal.kind, VpkRefusalKind::NotAPackage);
+        assert_eq!(refusal.detail, why, "{entries} {directory}");
+    }
+}

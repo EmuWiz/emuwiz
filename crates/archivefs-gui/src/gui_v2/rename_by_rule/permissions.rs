@@ -101,13 +101,7 @@ impl RuleState {
         if let Ok((_, journal, _)) = self.locations() {
             self.permissions.refresh_pending(&journal);
         }
-        Some(match result {
-            Some(line) => format!("Finished the waiting artwork and game list updates. {line}"),
-            None if self.permissions.pending == 0 => {
-                "Finished the waiting artwork and game list updates.".into()
-            }
-            None => "Some updates are still waiting. Close ES-DE and RetroArch, check the folder permissions, and try again.".into(),
-        })
+        Some(finish_words(result, self.permissions.pending))
     }
 
     /// "Finish pending artwork and game list updates": the same catch-up
@@ -122,6 +116,22 @@ impl RuleState {
             let _ = sender.send(follow::finish_follows(home.as_deref(), &journal, None));
         });
         self.permissions.finishing = Some(receiver);
+    }
+}
+
+/// What to say when "Finish pending artwork and game list updates" ended.
+/// The first sentence follows the result, read again from the journal: it says
+/// "Finished" only when nothing is left waiting (a drive that does not answer
+/// leaves the lists waiting), and what happened comes after it.
+pub(super) fn finish_words(line: Option<String>, still_waiting: usize) -> String {
+    match (line, still_waiting) {
+        (Some(line), 0) => format!("Finished the waiting artwork and game list updates. {line}"),
+        (None, 0) => "Finished the waiting artwork and game list updates.".into(),
+        (Some(line), n) => format!(
+            "Not finished: {n} update{} still waiting. {line}",
+            if n == 1 { " is" } else { "s are" }
+        ),
+        (None, _) => "Some updates are still waiting. Close ES-DE and RetroArch, check the folder permissions, and try again.".into(),
     }
 }
 
@@ -208,4 +218,31 @@ pub(super) fn show_pending(ui: &mut egui::Ui, state: &mut RuleState, busy: bool)
         }
     });
     pressed
+}
+
+#[cfg(test)]
+mod finish_words_tests {
+    use super::finish_words;
+
+    #[test]
+    fn finished_is_said_only_when_nothing_is_left_waiting() {
+        assert_eq!(
+            finish_words(None, 0),
+            "Finished the waiting artwork and game list updates."
+        );
+        assert_eq!(
+            finish_words(Some("3 lists were updated.".into()), 0),
+            "Finished the waiting artwork and game list updates. 3 lists were updated."
+        );
+    }
+
+    #[test]
+    fn lists_still_waiting_for_a_drive_are_not_called_finished() {
+        let said = finish_words(Some("The drive did not answer.".into()), 2);
+        assert!(!said.contains("Finished"), "{said}");
+        assert!(said.starts_with("Not finished: 2 updates are still waiting."));
+        assert!(said.ends_with("The drive did not answer."));
+        assert!(finish_words(Some("x".into()), 1).starts_with("Not finished: 1 update is still"));
+        assert!(!finish_words(None, 4).contains("Finished"));
+    }
 }

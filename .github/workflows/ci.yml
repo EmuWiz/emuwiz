@@ -203,7 +203,7 @@ jobs:
             echo "::error::INFRASTRUCTURE: this runner image has no Ubuntu package index; rerun this job"
             exit 1
           fi
-          sudo apt-get install -y --no-install-recommends xdelta3 mame-tools
+          sudo apt-get install -y --no-install-recommends xdelta3 mame-tools 7zip
       # Compiles nothing: some tests ask cargo about the workspace.
       - uses: dtolnay/rust-toolchain@master
         with:

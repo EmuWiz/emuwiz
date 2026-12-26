@@ -10,7 +10,7 @@ use archivefs_core::game_identity::{
     IdentityConfidence, IdentityEvidence, IdentityImageFormat, IdentityKind, IdentityPlatform,
     IdentityProvenance, IdentityStatus,
 };
-use archivefs_core::launch::{FirmwareReadiness, LaunchReadiness, LaunchTarget};
+use archivefs_core::launch::{LaunchReadiness, LaunchTarget};
 use std::fs;
 
 struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
@@ -445,106 +445,69 @@ fn forced_unavailable_shows_the_resolver_reason_and_keeps_the_setup_handoff() {
     );
 }
 
-fn fallback_case(long: bool) {
+/// The chosen DuckStation is gone and another copy is installed: nothing
+/// starts with the other copy. The game is held with the words Play says, the
+/// Emulator Setup handoff is there, and the saved choice is untouched.
+fn bypassed_case(long: bool) {
     let m = Machine::with_names(long);
     m.remember(false);
     let saved = fs::read(&m.selection).unwrap();
     let mut app = m.app();
-    let mut input = m.input(&app);
+    let input = m.input(&app);
     let launch_readiness_page::LaunchReadinessInput::Plan {
         plan,
         duckstation: Some(context),
         ..
-    } = &mut input
+    } = &input
     else {
         panic!("controller did not build a real plan")
     };
     assert!(
-        matches!(&context.authority, DuckStationLaunchAuthority::Authorised { executable, profile_root, fallback: true, .. } if executable == &m.executable && profile_root == &m.root),
+        matches!(&context.authority, DuckStationLaunchAuthority::Refused { reason } if reason.contains("you chose can't be found")),
         "{:?}",
         context.authority
     );
-    let c = plan
-        .candidates
-        .iter_mut()
-        .find(|c| {
-            matches!(
-                c.target,
-                LaunchTarget::Standalone {
-                    adapter_id: "duckstation",
-                    ..
-                }
-            )
-        })
-        .expect("real controller candidate");
-    // The synthetic profile has no BIOS: model a passed firmware preflight so
-    // the ready-plan branch renders, keeping the real resolver authority.
-    c.readiness = LaunchReadiness::Ready;
-    c.firmware = FirmwareReadiness::NotRequired;
-    c.blockers.clear();
-    c.warnings.clear();
-    c.preference = archivefs_core::launch::CandidatePreference::SoleEligible;
+    assert!(
+        context.discovery.profiles.is_empty(),
+        "the other copy is not offered to any start"
+    );
+    let duck = plan.candidates.iter().find(|c| {
+        matches!(
+            c.target,
+            LaunchTarget::Standalone {
+                adapter_id: "duckstation",
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        duck.map(|c| c.readiness),
+        Some(LaunchReadiness::Blocked),
+        "the DuckStation route is held"
+    );
     let play = launch_readiness_page::gamer_play_action(&input);
-    assert!(matches!(
-        &play,
-        launch_readiness_page::GamerPlayAction::Launch(_)
-    ));
+    assert!(
+        matches!(
+            &play,
+            launch_readiness_page::GamerPlayAction::BlockedTyped(_)
+        ),
+        "no start with the other copy"
+    );
     let notice = launch_readiness_page::gamer_resolver_notice(&input, &play)
-        .expect("a fallback is a notice");
+        .expect("a held choice is a notice");
     assert_eq!(
         notice.kind,
-        launch_readiness_page::GamerResolverNoticeKind::PreferredFallback
+        launch_readiness_page::GamerResolverNoticeKind::Blocked
     );
-    let (ctx, drawn) = settled(&mut app, &play, Some(&notice));
-    let exe = m.executable.display().to_string();
-    const REASON: &str = "It is the only installation with a usable configuration.";
+    let (_ctx, drawn) = settled(&mut app, &play, Some(&notice));
     assert!(
-        visible(&drawn, "preferred DuckStation is unavailable"),
-        "bypass stated: {drawn:#?}"
+        visible(&drawn, "you chose can't be found"),
+        "held words: {drawn:#?}"
     );
     assert!(
-        visible(&drawn, "DuckStation.AppImage"),
-        "chosen installation named compactly: {drawn:#?}"
+        !drawn.iter().any(|(s, ..)| s.starts_with("Play with")),
+        "launch stays held"
     );
-    assert!(
-        visible(&drawn, "Your saved preference was not changed."),
-        "{drawn:#?}"
-    );
-    // Full paths and the exact reason are behind one disclosure, not
-    // in the way of Play.
-    assert!(
-        !visible(&drawn, &exe),
-        "full path is not forced into the stage"
-    );
-    let header = drawn
-        .iter()
-        .find(|(s, r, clip)| s == "Full paths and reason" && clip.contains_rect(*r))
-        .expect("disclosure visible")
-        .1
-        .center();
-    let pos = drawn
-        .iter()
-        .find(|(s, r, clip)| s == "Play with DuckStation" && clip.contains_rect(*r))
-        .expect("Play visible at 1024x600 without scrolling")
-        .1
-        .center();
-    let action = click(&ctx, &mut app, &play, Some(&notice), pos);
-    let Some(GamerViewAction::Play(request)) = action else {
-        panic!("Play must return the launch request")
-    };
-    assert_eq!(request.adapter_name(), "DuckStation");
-    // Open the disclosure: the whole executable, profile and reason.
-    click(&ctx, &mut app, &play, Some(&notice), header);
-    let (_, opened) = {
-        let out = gamer_frame(&ctx, &mut app, &play, Some(&notice), vec![]).0;
-        (ctx.clone(), texts(&out))
-    };
-    assert!(visible(&opened, &exe), "full executable path: {opened:#?}");
-    assert!(
-        visible(&opened, &m.root.display().to_string()),
-        "full profile path: {opened:#?}"
-    );
-    assert!(visible(&opened, REASON), "exact reason: {opened:#?}");
     assert_eq!(
         fs::read(&m.selection).unwrap(),
         saved,
@@ -553,18 +516,18 @@ fn fallback_case(long: bool) {
 }
 
 #[test]
-fn preferred_fallback_shows_selection_reason_and_bypass_before_play() {
+fn a_gone_chosen_copy_holds_the_game_and_the_other_copy_starts_nothing() {
     in_isolated_process(
-        "preferred_fallback_shows_selection_reason_and_bypass_before_play",
-        || fallback_case(false),
+        "a_gone_chosen_copy_holds_the_game_and_the_other_copy_starts_nothing",
+        || bypassed_case(false),
     );
 }
 
 #[test]
-fn preferred_fallback_with_long_paths_keeps_play_visible_and_launchable_at_1024x600() {
+fn a_gone_chosen_copy_with_long_paths_holds_the_game_at_1024x600() {
     in_isolated_process(
-        "preferred_fallback_with_long_paths_keeps_play_visible_and_launchable_at_1024x600",
-        || fallback_case(true),
+        "a_gone_chosen_copy_with_long_paths_holds_the_game_at_1024x600",
+        || bypassed_case(true),
     );
 }
 
@@ -593,7 +556,7 @@ fn healthy_preferred_and_auto_add_no_resolver_notice() {
             !drawn
                 .iter()
                 .any(|(s, ..)| s.contains("preferred DuckStation is unavailable")
-                    || s.contains("blocked by the shared resolver"))
+                    || s.contains("will not use any other installation"))
         );
 
         // AUTO: no remembered selection at all.

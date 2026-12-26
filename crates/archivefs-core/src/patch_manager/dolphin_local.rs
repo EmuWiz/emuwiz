@@ -2408,6 +2408,56 @@ pub fn resolve_dolphin_native_launch_binding(
     }
 }
 
+/// The Dolphin AppImages EmuWiz has started so far when several fit one
+/// settings folder and none is chosen: before, the first by name of each such
+/// group was used without asking. Worked out from the discovered profiles
+/// alone (no disk is read), so a page may call it while it is drawn. A group
+/// of one is not listed: nothing was ever picked there.
+#[must_use]
+pub fn dolphin_appimages_started_so_far(profiles: &[DolphinLocalProfile]) -> Vec<PathBuf> {
+    let is_user_folder = |profile: &DolphinLocalProfile| {
+        matches!(
+            profile
+                .configuration_root
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("User" | "user")
+        )
+    };
+    let appimages = |profile: &DolphinLocalProfile| {
+        profile.installation_type == DolphinLocalInstallationType::AppImage
+    };
+    let user_homes: Vec<&Path> = profiles
+        .iter()
+        .filter(|p| appimages(p) && is_user_folder(p))
+        .filter_map(|p| p.configuration_root.parent())
+        .collect();
+    let mut started = Vec::new();
+    for profile in profiles.iter().filter(|p| appimages(p)) {
+        let group: Vec<&PathBuf> = profile
+            .executable_candidates
+            .iter()
+            .filter(|c| c.installation_type == DolphinLocalInstallationType::AppImage)
+            .map(|c| &c.path)
+            .filter(|path| {
+                let beside = path.parent();
+                if is_user_folder(profile) {
+                    beside == profile.configuration_root.parent()
+                } else {
+                    !beside.is_some_and(|dir| user_homes.contains(&dir))
+                }
+            })
+            .collect();
+        if group.len() >= 2
+            && let Some(first) = group.into_iter().min()
+            && !started.contains(first)
+        {
+            started.push(first.clone());
+        }
+    }
+    started
+}
+
 /// Every copy of Dolphin that could start `profile`, each judged on its own:
 /// two AppImages beside one `User/` folder, or two programs for one settings
 /// folder, are a question for Play, never a reason for Emulator Setup to
@@ -2785,10 +2835,8 @@ fn pick_native_executable(
     match valid.len() {
         0 => Err(last_error.expect("at least one candidate was inspected")),
         1 => Ok(valid.into_iter().next().expect("length checked above")),
-        _ if profile.installation_type == DolphinLocalInstallationType::AppImage => {
-            valid.sort();
-            Ok(valid.remove(0))
-        }
+        // Several copies fit and none is chosen: never the first by name.
+        // The player is asked (Emulator Setup lists each copy to choose).
         count => Err(launch_blocker(
             DolphinLaunchBlockerKind::AmbiguousExecutable,
             format!(
@@ -4554,8 +4602,14 @@ mod tests {
         );
         let b_binding = resolve_dolphin_native_launch_binding(&b, &roots).unwrap();
         assert_eq!(b_binding.executable, b_image);
-        let a_binding = resolve_dolphin_native_launch_binding(&a, &roots).unwrap();
-        assert!(a_binding.executable.starts_with(apps.join("Dolphin")));
+        // Two AppImages fit folder A and none is chosen: nobody is picked
+        // for the player (before, the first by name was started).
+        assert_eq!(
+            resolve_dolphin_native_launch_binding(&a, &roots)
+                .unwrap_err()
+                .kind,
+            DolphinLaunchBlockerKind::AmbiguousExecutable
+        );
         // The AppImage without a User folder uses the default folders, and
         // no AppImage that has its own User folder is started there.
         assert_eq!(
@@ -4748,6 +4802,48 @@ mod tests {
         );
         assert_eq!(resolve_native_executable(&profile).unwrap(), dolphin);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The AppImage EmuWiz started so far (first by name of a group that
+    /// shares one settings folder) is named; a group of one is not.
+    #[test]
+    fn the_appimage_started_so_far_is_named_for_a_group_of_several() {
+        let image = |path: &str| DolphinExecutable {
+            path: PathBuf::from(path),
+            installation_type: DolphinLocalInstallationType::AppImage,
+            version: None,
+        };
+        let profile = |root: &str, images: Vec<DolphinExecutable>| DolphinLocalProfile {
+            profile_id: root.into(),
+            installation_type: DolphinLocalInstallationType::AppImage,
+            configuration_root: PathBuf::from(root),
+            data_root: PathBuf::from(root),
+            eligible: true,
+            blocker: None,
+            executable_candidates: images,
+            dolphin_ini_path: PathBuf::new(),
+            graphics_ini_path: PathBuf::new(),
+            game_settings_path: PathBuf::new(),
+            textures_path: PathBuf::new(),
+            memory_cards_path: PathBuf::new(),
+            wii_data_path: PathBuf::new(),
+            save_states_path: PathBuf::new(),
+        };
+        let all = vec![
+            image("/apps/A/Dolphin-dev.AppImage"),
+            image("/apps/A/Dolphin.AppImage"),
+            image("/apps/B/Dolphin.AppImage"),
+        ];
+        let profiles = vec![
+            profile("/apps/A/User", all.clone()),
+            profile("/apps/B/User", all),
+        ];
+        assert_eq!(
+            dolphin_appimages_started_so_far(&profiles),
+            vec![PathBuf::from("/apps/A/Dolphin-dev.AppImage")],
+            "A has two and B one: only A's first by name is named"
+        );
+        assert!(dolphin_appimages_started_so_far(&[]).is_empty());
     }
 
     #[test]

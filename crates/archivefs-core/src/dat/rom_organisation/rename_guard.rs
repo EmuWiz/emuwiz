@@ -315,9 +315,19 @@ fn refusal_for(
         }
         Ok(None) => {}
     }
+    if !save_locations.unavailable.is_empty() && mode != OrganisationMode::RenameInPlace {
+        return Some(super::game_rename::save_drive_away_refusal(
+            &save_locations.unavailable,
+            super::game_rename::AwayFor::Move,
+        ));
+    }
     match find_retroarch_saves_with(source, save_locations, saves) {
         Err(reason) => Some(reason),
-        Ok(found) if found.is_empty() => None,
+        // O8: no save yet; only the game RetroArch has loaded is held back
+        // (from the one process scan of this run).
+        Ok(found) if found.is_empty() => {
+            super::game_rename::first_save_check(source, destination, save_locations).err()
+        }
         // Rename in place: the saves go with the game, as in the one-game
         // Rename. Only what that rename refuses is refused here.
         Ok(found) if mode == OrganisationMode::RenameInPlace => {
@@ -383,6 +393,14 @@ pub fn bulk_save_entries(
         {
             continue;
         }
+        // A 7z or RAR keeps its file name, so its saves keep theirs: saves
+        // follow only a game that is really renamed.
+        if entry.destination_path.file_name() != entry.source_path.file_name()
+            && crate::dat::rename_policy::name_policy(&entry.source_path)
+                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+        {
+            continue;
+        }
         let found = find_retroarch_saves_with(&entry.source_path, save_locations, &mut index)?;
         if found.is_empty() {
             continue;
@@ -418,6 +436,54 @@ pub fn bulk_save_entries(
         }
     }
     Ok(out)
+}
+
+/// Reorders `entries` (Organise, Bulk Rename) so each save entry (SAVE_KEY, naming its game) comes
+/// right after its game's last entry (the game, or the last file of its
+/// set); everything else keeps its order. A Stop then finishes at most one
+/// game's saves, and a crash leaves the shortest gap.
+pub fn saves_after_their_games(
+    entries: &mut Vec<crate::dat::rename_apply::model::TransactionEntry>,
+) {
+    let game_of = |entry: &crate::dat::rename_apply::model::TransactionEntry| {
+        entry
+            .unknown
+            .get(crate::database::organisation_paths::SAVE_KEY)
+            .and_then(|v| v.get("game"))
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from)
+    };
+    let lead_of = |entry: &crate::dat::rename_apply::model::TransactionEntry| {
+        entry
+            .unknown
+            .get(crate::database::organisation_paths::COMPANION_KEY)
+            .and_then(|v| v.get("lead"))
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| entry.source_path.clone())
+    };
+    let (saves, rest): (Vec<_>, Vec<_>) = std::mem::take(entries)
+        .into_iter()
+        .partition(|entry| game_of(entry).is_some());
+    // The last entry of each game (its lead, or its set's last member).
+    let mut last: std::collections::BTreeMap<std::path::PathBuf, usize> =
+        std::collections::BTreeMap::new();
+    for (index, entry) in rest.iter().enumerate() {
+        last.insert(lead_of(entry), index);
+    }
+    let mut after: std::collections::BTreeMap<usize, Vec<_>> = std::collections::BTreeMap::new();
+    let mut unplaced = Vec::new();
+    for save in saves {
+        match game_of(&save).and_then(|game| last.get(&game).copied()) {
+            Some(index) => after.entry(index).or_default().push(save),
+            None => unplaced.push(save),
+        }
+    }
+    for (index, entry) in rest.into_iter().enumerate() {
+        entries.push(entry);
+        entries.extend(after.remove(&index).unwrap_or_default());
+    }
+    entries.extend(unplaced);
 }
 
 /// Each folder's sidecars, read once per guard run.
@@ -582,4 +648,229 @@ pub fn refuse_split_disc_sets(
         }
     }
     Ok(())
+}
+
+/// How long one read of what RetroArch has open serves a Bulk Rename run.
+pub const RETROARCH_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// O8 during a long Bulk Rename: the gate for
+/// [`HoldBack`](crate::dat::rename_apply::executor::HoldBack). A game file
+/// that RetroArch has loaded and that has no RetroArch save is held back with
+/// the reason; the rest carry on. What RetroArch has open is read again at
+/// most every [`RETROARCH_RECHECK`] (one process scan, never one per game).
+/// Saves renamed in the same run (`save_sources`) and games with saves are
+/// never held back alone: a game and its saves move together.
+pub fn first_save_gate(
+    locations: RetroArchSaveLocations,
+    save_sources: BTreeSet<String>,
+) -> crate::dat::rename_apply::executor::HoldBackGate {
+    first_save_gate_with(
+        locations,
+        save_sources,
+        RETROARCH_RECHECK,
+        Box::new(|| {
+            let running = crate::retroarch_playlist_relink::retroarch_is_running();
+            let open = if running {
+                crate::retroarch_playlist_relink::retroarch_open_paths().1
+            } else {
+                Vec::new()
+            };
+            (running, open)
+        }),
+    )
+}
+
+/// One look at RetroArch: whether it runs, and the files it has open.
+pub type RetroArchScan = Box<dyn FnMut() -> (bool, Vec<PathBuf>)>;
+
+/// [`first_save_gate`] with its scan and interval given (tests).
+pub fn first_save_gate_with(
+    mut locations: RetroArchSaveLocations,
+    save_sources: BTreeSet<String>,
+    interval: std::time::Duration,
+    mut scan: RetroArchScan,
+) -> crate::dat::rename_apply::executor::HoldBackGate {
+    let mut read_at = std::time::Instant::now();
+    Box::new(move |entry| {
+        // A disc set is never held back for this.
+        if crate::database::organisation_paths::disc_set_of(entry).is_some() {
+            return None;
+        }
+        if read_at.elapsed() >= interval {
+            (locations.retroarch_running, locations.retroarch_open) = scan();
+            read_at = std::time::Instant::now();
+        }
+        if save_sources.contains(entry.source_path.to_string_lossy().as_ref()) {
+            return None;
+        }
+        let source = entry.source_path.as_path();
+        if locations.retroarch_has(&[source])
+            != crate::retroarch_playlist_relink::RetroArchHas::Loaded
+        {
+            return None;
+        }
+        // Loaded: only a game with no save yet is held back (its saves, if
+        // any, are in this run and move with it).
+        match super::game_rename::find_retroarch_saves(source, &locations) {
+            Ok(saves) if saves.is_empty() => {
+                super::game_rename::first_save_check(source, &entry.destination_path, &locations)
+                    .err()
+            }
+            Ok(_) => None,
+            Err(reason) => Some(reason),
+        }
+    })
+}
+
+/// In the preview: every row whose new name is one an unfinished Undo still
+/// needs is Blocked with the reason (the rest go on). Returns the run's one
+/// notice about damaged History records, if any. History that cannot be
+/// reached refuses.
+pub fn block_reserved_names(
+    plan: &mut OrganisationPlan,
+    journal_dir: &Path,
+) -> Result<Option<String>, String> {
+    let reserved = super::game_rename::ReservedNames::read(journal_dir)?;
+    for entry in &mut plan.entries {
+        if entry.status == OrganisationStatus::Blocked {
+            continue;
+        }
+        if let Some(why) = reserved.conflict(&entry.source_path, &entry.destination_path) {
+            entry.status = OrganisationStatus::Blocked;
+            entry.reason = Some(why);
+        }
+    }
+    // A disc set stays whole: its other files wait with it.
+    super::disc_sets::hold_disc_sets_together(&mut plan.entries);
+    Ok(reserved.damaged_notice())
+}
+
+/// As [`block_reserved_names`], for a plan of the older DAT rename page.
+/// History that cannot be reached blocks every row with that reason. Returns
+/// the one notice about damaged History records, if any.
+pub fn block_reserved_proposals(
+    plan: &mut crate::dat::rename_plan::RenamePlan,
+    journal_dir: &Path,
+) -> Option<String> {
+    use crate::dat::rename_plan::{ProposalState, RenamePlanCounts};
+    let reserved = super::game_rename::ReservedNames::read(journal_dir);
+    for proposal in &mut plan.proposals {
+        let Some(name) = proposal.proposed_basename.as_deref() else {
+            continue;
+        };
+        if !proposal.actionable {
+            continue;
+        }
+        let why = match &reserved {
+            Ok(names) => names.conflict(
+                &proposal.source_path,
+                &proposal.source_path.with_file_name(name),
+            ),
+            Err(why) => Some(why.clone()),
+        };
+        if let Some(why) = why {
+            proposal.state = ProposalState::Blocked;
+            proposal.actionable = false;
+            proposal.blockers.push(why);
+        }
+    }
+    plan.counts = RenamePlanCounts::from_proposals(&plan.proposals);
+    reserved.ok()?.damaged_notice()
+}
+
+/// The game each of `entries` belongs to; a file of a disc set, and a save of
+/// one, belongs to the whole set (its lead).
+fn game_or_set_of(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+) -> impl Fn(&crate::dat::rename_apply::model::TransactionEntry) -> PathBuf + use<> {
+    use crate::database::organisation_paths::disc_set_of;
+    let sets: HashMap<PathBuf, PathBuf> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.source_path.clone(), disc_set_of(entry)?.into())))
+        .collect();
+    move |entry| {
+        let key = super::game_rename::game_key_of(entry);
+        sets.get(&key).cloned().unwrap_or(key)
+    }
+}
+
+/// For the result: the first game (or disc set) this run held back, with
+/// why, and how many more there are.
+pub fn held_back_line(transaction: &crate::dat::rename_apply::RenameTransaction) -> Option<String> {
+    let key_of = game_or_set_of(&transaction.entries);
+    let mut first = None;
+    let mut games = BTreeSet::new();
+    for entry in &transaction.entries {
+        if entry.state == crate::dat::rename_apply::model::EntryState::Skipped
+            && let Some(why) = &entry.failure_reason
+        {
+            let key = key_of(entry);
+            first.get_or_insert_with(|| (key.clone(), why));
+            games.insert(key);
+        }
+    }
+    let (game, why) = first?;
+    let more = match games.len() - 1 {
+        0 => String::new(),
+        n => format!(" And {n} more."),
+    };
+    let name = game.file_name().unwrap_or_default().to_string_lossy();
+    Some(format!("Left as it was: {name}. {why}{more}"))
+}
+
+/// The [`HoldBack`](crate::dat::rename_apply::executor::HoldBack) gate of
+/// every rename and move of `entries`: a game (with its saves; a disc set
+/// whole) that would take a name an unfinished Undo needs is held back with
+/// the reason and the rest go on. History is asked when the game's turn
+/// comes, so an Undo that starts during a long run counts; the answer then
+/// stays for all of that game's files, so it is never split. `then` is
+/// another gate, asked after it.
+pub fn reserved_names_gate(
+    mut watch: super::game_rename::ReservedWatch,
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    mut then: Option<crate::dat::rename_apply::executor::HoldBackGate>,
+) -> crate::dat::rename_apply::executor::HoldBackGate {
+    use crate::database::organisation_paths::disc_set_of;
+    let key_of = game_or_set_of(entries);
+    let mut moves: HashMap<PathBuf, Vec<(PathBuf, PathBuf)>> = HashMap::new();
+    let mut leads = BTreeSet::new();
+    for entry in entries {
+        let key = key_of(entry);
+        if disc_set_of(entry).is_some() {
+            leads.insert(key.clone());
+        }
+        moves
+            .entry(key)
+            .or_default()
+            .push((entry.source_path.clone(), entry.destination_path.clone()));
+    }
+    let mut decided: HashMap<PathBuf, Option<String>> = HashMap::new();
+    Box::new(move |entry| {
+        let key = key_of(entry);
+        let why = match decided.get(&key) {
+            Some(why) => why.clone(),
+            None => {
+                let why = match watch.current() {
+                    Ok(reserved) => moves
+                        .get(&key)
+                        .and_then(|moves| {
+                            moves
+                                .iter()
+                                .find_map(|(from, to)| reserved.conflict(from, to))
+                        })
+                        .map(|why| match key.file_name() {
+                            Some(lead) if leads.contains(&key) => format!(
+                                "{why} It belongs to the disc set {}, which stays together, so none of it was changed.",
+                                lead.to_string_lossy()
+                            ),
+                            _ => why,
+                        }),
+                    Err(why) => Some(why),
+                };
+                decided.insert(key, why.clone());
+                why
+            }
+        };
+        why.or_else(|| then.as_mut().and_then(|gate| gate(entry)))
+    })
 }

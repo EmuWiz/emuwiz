@@ -676,6 +676,64 @@ fn one_guided_step_checks_assigns_arcade_and_keeps_the_result() {
     );
 }
 
+/// Identify Games and the Sources page ask without the catalogues page ever
+/// being drawn. Files of a list this long are looked at beside the window.
+#[test]
+fn a_long_list_tells_other_pages_the_same() {
+    use super::super::ArcadeSetupState;
+    let dir = tempfile::tempdir().unwrap();
+    let config = mame_setup(dir.path());
+    let mut state = page(dir.path());
+    state.apply(DatSourcesPageAction::SetUpArcadeVerification);
+    finish(&mut state);
+    let (mut registry, _) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config).unwrap());
+    for number in 0..200 {
+        let path = dir.path().join(format!("{number}.dat"));
+        std::fs::write(&path, dat("Nintendo - Game Boy")).unwrap();
+        let name = number.to_string();
+        registry
+            .add(DatSourceEntry::new(
+                name.clone(),
+                name,
+                path,
+                DatSourceKind::File,
+            ))
+            .unwrap();
+    }
+    assert_eq!(registry.entries().len(), 201);
+    save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+
+    let mut state = page(dir.path());
+    let arcade = |state: &DatSourcesPageState| super::super::arcade_setup_state(&state.view());
+    let settle = |state: &mut DatSourcesPageState| {
+        let begun = std::time::Instant::now();
+        loop {
+            state.poll();
+            if !state.file_looks.is_looking() && !state.is_busy() {
+                break;
+            }
+            assert!(begun.elapsed().as_secs() < 30, "never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(arcade(&state), ArcadeSetupState::Ready, "not looked at yet");
+    settle(&mut state);
+    assert_eq!(arcade(&state), ArcadeSetupState::Ready);
+
+    // The file is another one than was checked.
+    std::fs::write(dir.path().join("mame.dat"), "something else").unwrap();
+    let begun = std::time::Instant::now();
+    while arcade(&state) == ArcadeSetupState::Ready {
+        assert!(begun.elapsed().as_secs() < 30, "never noticed");
+        settle(&mut state);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let view = state.view();
+    let mame = view.rows.iter().find(|row| row.id == "mame-1").unwrap();
+    assert!(mame.health_stale, "the Sources page says stale validation");
+}
+
 #[test]
 fn without_any_mame_catalogue_the_state_says_so() {
     let dir = tempfile::tempdir().unwrap();
@@ -758,6 +816,15 @@ fn a_reconcile_sets_certain_systems_says_so_and_undo_is_remembered() {
         notice.contains("set the system for 1 catalogue"),
         "{notice}"
     );
+    // It names the real way to change or take off the system (Change\u{2026} or
+    // Clear on the row, then Save), not an Undo that belongs to something else.
+    assert!(
+        notice.contains(
+            "To change it or take it off, press Change\u{2026} or Clear beside that catalogue in the list below, then Save under \u{201c}Unsaved changes\u{201d} above the list."
+        ),
+        "{notice}"
+    );
+    assert!(!notice.contains("undo"), "{notice}");
 
     state.apply(DatSourcesPageAction::UndoRecognisedSystems);
     assert!(!state.is_dirty());
@@ -785,6 +852,333 @@ fn a_reconcile_leaves_systems_alone_when_automatic_catalogues_are_off() {
         Reconciled::default()
     );
     assert_eq!(saved_platforms(&config)[0].1, None);
+}
+
+/// A list left off for want of a system is switched on by itself only while
+/// automatic catalogues are on.
+#[test]
+fn a_left_off_catalogue_stays_off_while_automatic_catalogues_are_off() {
+    use crate::dat_sources_page::pack_autodetect::{Reconciled, reconcile_catalogues};
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path(), CATALOGUES);
+    let (mut registry, _) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config).unwrap());
+    let entry = registry.get_mut("src-165").unwrap();
+    entry.enabled = false;
+    // As the import of a pack leaves it.
+    entry.origin = Some("browser-assisted No-Intro pack import".into());
+    save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+    let automatic = dir.path().join("auto_catalogues.json");
+    let on = || {
+        let list = load_dat_sources_config_from(&config).unwrap();
+        let (registry, _) = DatSourceRegistry::from_config(&list);
+        registry.get("src-165").unwrap().enabled
+    };
+    let state = |enabled| format!(r#"{{"enabled": {enabled}, "inactive_pack_ids": ["src-165"]}}"#);
+    std::fs::write(&automatic, state(false)).unwrap();
+    assert_eq!(
+        reconcile_catalogues(&automatic, &config, None),
+        Reconciled::default()
+    );
+    assert!(!on());
+    std::fs::write(&automatic, state(true)).unwrap();
+    let done = reconcile_catalogues(&automatic, &config, None);
+    assert_eq!(done.switched_on, 1);
+    assert!(on());
+}
+
+/// Catalogues that have been read, while automatic catalogues are off.
+fn read_with_automatic_off(root: &Path) -> (PathBuf, PathBuf, DatSourcesPageState) {
+    let config = setup(root, CATALOGUES);
+    let automatic = root.join("auto_catalogues.json");
+    std::fs::write(&automatic, r#"{"enabled": false}"#).unwrap();
+    let mut state = page(root);
+    state.apply(DatSourcesPageAction::ValidateAll);
+    state.pack_checks_autosave = true;
+    finish(&mut state);
+    // The save above asks for a reconcile on its own thread, started while the
+    // switch is off. A test that turns the switch on next must not meet it
+    // half done (it would read the switch on, and file a system), so it
+    // finishes here, as the answer of a look that found nothing to do.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.pack_reconcile.is_some() {
+        state.poll();
+        assert!(Instant::now() < deadline, "the reconcile never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (config, automatic, state)
+}
+
+/// Polls until the look at the catalogues has begun and ended.
+fn look(state: &mut DatSourcesPageState) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        state.poll();
+        if state.pack_look_wanted.is_none()
+            && state.pack_detect.is_none()
+            && state.pack_reconcile.is_none()
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never looked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Until dev.10.5 the look belonged to the start alone: switched on later, the
+/// catalogues stayed without a system until EmuWiz was started again.
+#[test]
+fn turning_automatic_catalogues_on_sets_the_certain_systems_now_and_off_undoes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    let context = egui::Context::default();
+    look(&mut state);
+    assert_eq!(saved_platforms(&config)[0].1, None);
+
+    // It waits for what is not saved.
+    state.apply(DatSourcesPageAction::SetEnabled {
+        id: "src-901".into(),
+        enabled: false,
+    });
+    state.auto_card.turn(&automatic, true, &context);
+    state.poll();
+    let said = state.auto_card.message().unwrap().to_string();
+    assert!(said.contains("saved or reverted"), "{said}");
+    assert!(state.pack_look_wanted.is_some());
+    assert_eq!(saved_platforms(&config)[0].1, None);
+
+    state.apply(DatSourcesPageAction::SetEnabled {
+        id: "src-901".into(),
+        enabled: true,
+    });
+    look(&mut state);
+    let set = |config: &Path| saved_platforms(config)[0].1.clone();
+    assert_eq!(set(&config).as_deref(), Some("Game Boy Color"));
+    assert!(state.take_automatic_turned_on(), "for the window");
+    assert!(!state.take_automatic_turned_on(), "once");
+    assert_eq!(state.auto_card.message(), None);
+
+    let before = std::fs::read(&config).unwrap();
+    state.auto_card.turn(&automatic, false, &context);
+    look(&mut state);
+    assert!(!state.take_automatic_turned_on());
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+
+    // With nothing left to do it says so.
+    state.auto_card.turn(&automatic, true, &context);
+    look(&mut state);
+    let said = state.auto_card.message().unwrap().to_string();
+    assert!(said.contains("EmuWiz has looked"), "{said}");
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+/// A No-Intro pack in Downloads, as the look finds it.
+fn found_pack(root: &Path) -> archivefs_core::dat::pack_detect::DetectedPack {
+    archivefs_core::dat::pack_detect::DetectedPack {
+        path: root.join("Downloads/No-Intro Love Pack.zip"),
+        kind: archivefs_core::dat::pack_detect::DetectedPackKind::NoIntro,
+        dat_count: 200,
+        dat_names: Default::default(),
+        size_bytes: 5_000_000,
+        modified_unix_seconds: 1,
+    }
+}
+
+#[test]
+fn what_a_look_finds_after_the_switch_went_off_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    let context = egui::Context::default();
+    let before = std::fs::read(&config).unwrap();
+    state.auto_card.turn(&automatic, true, &context);
+    let turned = state.auto_card.take_turned().unwrap();
+    state.automatic_catalogues_turned(turned);
+    // The look runs, and its answer comes after the switch went off.
+    state.pack_look_wanted = None;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    state.pack_detect = Some(receiver);
+    state.poll();
+    state.auto_card.turn(&automatic, false, &context);
+    state.poll();
+    let found = vec![found_pack(dir.path())];
+    sender.send((None, found, Default::default())).unwrap();
+    look(&mut state);
+    assert!(state.no_intro_selected_pack.is_none());
+    assert!(!state.is_busy());
+    assert_eq!(state.auto_card.message(), None);
+    // The worker's own last step looks at the switch, too.
+    let set =
+        crate::dat_sources_page::pack_autodetect::reconcile_catalogues(&automatic, &config, None);
+    assert_eq!(set, Default::default());
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+#[test]
+fn turning_automatic_catalogues_on_never_changes_a_system_a_person_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    // Another one than its header names.
+    state.apply(DatSourcesPageAction::AssignPlatformNow {
+        id: "src-165".into(),
+        platform: "Virtual Boy".into(),
+    });
+    let chosen = std::fs::read(&config).unwrap();
+    state
+        .auto_card
+        .turn(&automatic, true, &egui::Context::default());
+    look(&mut state);
+    assert_eq!(
+        saved_platforms(&config)[0].1.as_deref(),
+        Some("Virtual Boy")
+    );
+    assert_eq!(std::fs::read(&config).unwrap(), chosen);
+}
+
+#[test]
+fn a_restart_keeps_the_switch_and_what_it_did_and_does_nothing_twice() {
+    use archivefs_core::dat::auto_catalogues::AutoState;
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    let context = egui::Context::default();
+    state.auto_card.turn(&automatic, true, &context);
+    look(&mut state);
+    assert!(state.act_on_detected_packs(vec![found_pack(dir.path())]));
+    assert!(state.no_intro_selected_pack.is_some());
+    let list = std::fs::read(&config).unwrap();
+    let switch = std::fs::read(&automatic).unwrap();
+    assert!(AutoState::load(&automatic).unwrap().enabled);
+    drop(state);
+
+    let mut state = page(dir.path());
+    assert_eq!(
+        state.draft.get("src-165").unwrap().platform.as_deref(),
+        Some("Game Boy Color")
+    );
+    // What a start does with the switch on: the same look, with the same pack
+    // still in Downloads.
+    state.pack_look_wanted = Some(context);
+    look(&mut state);
+    assert!(!state.act_on_detected_packs(vec![found_pack(dir.path())]));
+    assert!(state.no_intro_selected_pack.is_none());
+    assert_eq!(state.view().pack_notice, None);
+    assert_eq!(std::fs::read(&config).unwrap(), list);
+    assert_eq!(std::fs::read(&automatic).unwrap(), switch);
+}
+
+/// The page never says that everything is ready while games wait for a
+/// catalogue that only lacks its system.
+#[test]
+fn a_catalogue_without_its_certain_system_is_told_and_one_press_sets_it() {
+    use archivefs_core::dat::workflow_status::{Step, SystemWithoutCatalogue};
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _, mut state) = read_with_automatic_off(dir.path());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = |state: &DatSourcesPageState| {
+        state.workflow_status(crate::workflow_status_view::Identification {
+            games: Some(Default::default()),
+            systems_without_catalogue: vec![SystemWithoutCatalogue {
+                system: "Game Boy Color".into(),
+                games: 3,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    let step = Step::SetSystems {
+        ids: vec!["src-165".into()],
+    };
+    while !status(&state).needs.iter().any(|need| need.step == step) {
+        assert!(Instant::now() < deadline, "{:?}", status(&state));
+        state.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // An offer: everything else works without it.
+    assert_eq!(status(&state).next_step(), None);
+    assert_eq!(saved_platforms(&config)[0].1, None, "only told");
+
+    assert!(state.take_status_step(&step));
+    assert_eq!(
+        saved_platforms(&config)[0].1.as_deref(),
+        Some("Game Boy Color")
+    );
+    while status(&state).needs.iter().any(|need| need.step == step) {
+        assert!(Instant::now() < deadline, "{:?}", status(&state));
+        state.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_wrong_system_can_be_replaced_by_the_one_the_catalogue_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _, mut state) = read_with_automatic_off(dir.path());
+    let named = |state: &DatSourcesPageState, id: &str| {
+        let rows = state.view().rows;
+        rows.iter().find(|row| row.id == id).unwrap().named_system
+    };
+    for id in ["src-165", "src-170", "src-901"] {
+        state.apply(DatSourcesPageAction::AssignPlatformNow {
+            id: id.into(),
+            platform: "Virtual Boy".into(),
+        });
+    }
+    assert_eq!(named(&state, "src-165"), Some("Game Boy Color"));
+    // Part of a system's games, or no games: nothing to offer for certain.
+    assert_eq!(named(&state, "src-170"), None);
+    assert_eq!(named(&state, "src-901"), None);
+    let rows = state.view().rows;
+    let row = rows.iter().find(|row| row.id == "src-165").unwrap();
+    let mut ui_state = DatSourcesPageUi::default();
+    let context = egui::Context::default();
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut action = None;
+        let output = context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                action = crate::dat_sources_page::show_platform_control(ui, row, &mut ui_state);
+            });
+        });
+        (output, action)
+    };
+    frame(Vec::new());
+    let (output, _) = frame(Vec::new());
+    let label = format!(
+        "Use it for {}",
+        archivefs_core::platform::display_name_for("Game Boy Color")
+    );
+    let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == label => {
+            Some(text.pos + text.galley.size() * 0.5)
+        }
+        _ => None,
+    });
+    let pos = button.expect("beside the warning");
+    let press = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let (_, action) = frame(vec![
+        egui::Event::PointerMoved(pos),
+        press(true),
+        press(false),
+    ]);
+    assert_eq!(
+        saved_platforms(&config)[0].1.as_deref(),
+        Some("Virtual Boy"),
+        "a person chose it, so only a person changes it"
+    );
+    state.apply(action.expect("pressed"));
+    assert_eq!(
+        saved_platforms(&config)[0].1.as_deref(),
+        Some("Game Boy Color")
+    );
+    assert!(!state.is_dirty());
+    assert_eq!(named(&state, "src-165"), None);
 }
 
 #[test]

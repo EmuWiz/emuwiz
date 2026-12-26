@@ -243,15 +243,77 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
         roots_inspected: roots.len(),
         read_only: true,
     };
-    for root in roots {
+    // A drive mounted inside a save folder is read as a root of its own,
+    // through its own mount's look (review: the outer folder's walk never
+    // enters it, so a silent inner drive holds up nothing, and one pulled
+    // out is named and its saves kept).
+    let mut queue: std::collections::VecDeque<PersistentStateRoot> =
+        roots.iter().cloned().collect();
+    let mut seen: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+    while let Some(root) = queue.pop_front() {
+        let root = &root;
+        let (inner, gone) = crate::bounded_paths::current_gate()
+            .map(|gate| gate.mounts_inside(&root.path))
+            .unwrap_or_default();
+        for point in &gone {
+            crate::bounded_paths::note_unreachable(
+                point,
+                crate::bounded_paths::Storage::Disconnected,
+            );
+        }
+        for point in &inner {
+            if !seen.contains(point) {
+                seen.push(point.clone());
+                queue.push_back(PersistentStateRoot {
+                    path: point.clone(),
+                    ..root.clone()
+                });
+            }
+        }
+        let skip: Vec<PathBuf> = inner.into_iter().chain(gone).collect();
         if inventory.records.len() >= MAX_INVENTORY_ENTRIES {
             inventory.warnings.push(format!(
                 "inventory entry limit ({MAX_INVENTORY_ENTRIES}) reached; remaining state was not inspected"
             ));
             break;
         }
-        if let Err(error) = inspect_root(root, &mut inventory) {
-            inventory.warnings.push(error.to_string());
+        // Each folder is read through the reading check's gate (directly
+        // outside a check): a folder whose storage stops answering is given
+        // up and noted for the check, never reported as empty or missing.
+        let asked = root.clone();
+        let found = crate::bounded_paths::look_while_progressing(&root.path, move || {
+            let mut found = PersistentStateInventory {
+                records: Vec::new(),
+                warnings: Vec::new(),
+                roots_inspected: 0,
+                read_only: true,
+            };
+            if let Err(error) = inspect_root(&asked, &skip, &mut found) {
+                found.warnings.push(error.to_string());
+            }
+            found
+        });
+        match found {
+            // A read that met an error may have met a drive whose connection
+            // ended (during the walk too): looked at once more, and then the
+            // folder is noted and kept as it was, never read as emptier.
+            crate::bounded_paths::Looked::Answered(found)
+                if !found.warnings.is_empty()
+                    && crate::bounded_paths::storage_of(&root.path).keeps_last_known() =>
+            {
+                crate::bounded_paths::note_unreachable(
+                    &root.path,
+                    crate::bounded_paths::storage_of(&root.path),
+                );
+            }
+            crate::bounded_paths::Looked::Answered(found) => {
+                crate::bounded_paths::note_answered(&root.path);
+                inventory.records.extend(found.records);
+                inventory.warnings.extend(found.warnings);
+            }
+            crate::bounded_paths::Looked::NotAnswering => {
+                crate::bounded_paths::note_not_answering(&root.path);
+            }
         }
     }
     inventory.records.sort_by(|a, b| {
@@ -265,6 +327,7 @@ pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentSt
 
 fn inspect_root(
     root: &PersistentStateRoot,
+    skip: &[PathBuf],
     inventory: &mut PersistentStateInventory,
 ) -> Result<(), PersistentStateInventoryError> {
     let metadata = fs::symlink_metadata(&root.path)
@@ -299,13 +362,14 @@ fn inspect_root(
         )?;
         return Ok(());
     }
-    walk_directory(root, &root.path, 0, inventory)
+    walk_directory(root, &root.path, 0, skip, inventory)
 }
 
 fn walk_directory(
     root: &PersistentStateRoot,
     directory: &Path,
     depth: usize,
+    skip: &[PathBuf],
     inventory: &mut PersistentStateInventory,
 ) -> Result<(), PersistentStateInventoryError> {
     if depth > MAX_RECURSION_DEPTH {
@@ -319,6 +383,7 @@ fn walk_directory(
         PersistentStateInventoryError::Io(directory.to_path_buf(), error.to_string())
     })?;
     for item in entries.take(MAX_INVENTORY_ENTRIES) {
+        crate::bounded_paths::still_going();
         if inventory.records.len() >= MAX_INVENTORY_ENTRIES {
             inventory
                 .warnings
@@ -329,6 +394,11 @@ fn walk_directory(
             PersistentStateInventoryError::Io(directory.to_path_buf(), error.to_string())
         })?;
         let path = item.path();
+        // A drive mounted here is read as its own root (never stat'ed here:
+        // a silent one would hold this walk).
+        if skip.contains(&path) {
+            continue;
+        }
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| PersistentStateInventoryError::Io(path.clone(), error.to_string()))?;
         if metadata.file_type().is_symlink() {
@@ -339,7 +409,7 @@ fn walk_directory(
             if should_record_directory(root, &path) {
                 inspect_path(root, &path, root.container_path.clone(), inventory)?;
             }
-            walk_directory(root, &path, depth + 1, inventory)?;
+            walk_directory(root, &path, depth + 1, skip, inventory)?;
         } else if metadata.is_file() {
             inspect_path(root, &path, root.container_path.clone(), inventory)?;
         }
@@ -364,10 +434,29 @@ fn inspect_path(
         add_memory_card_records(root, path, card, inventory)?;
         return Ok(());
     }
-    let state_type = root
+    let mut state_type = root
         .state_type_hint
         .unwrap_or_else(|| classify_path(root.emulator, path));
-    if state_type == PersistentStateType::Unknown && !should_record_unknown(path) {
+    // RetroArch's save folder also holds cores' own folders (the Dolphin
+    // core's `User/Config/Dolphin.ini`, its caches, the console's own system
+    // files): the folder's hint never makes those a game save (owner
+    // 2026-12-25: settings files were listed as saves).
+    if root.emulator == StateEmulator::RetroArch {
+        match retroarch_core_data(&root.path, path) {
+            Some(CoreData::SettingsOrCache) => return Ok(()),
+            Some(CoreData::ConsoleSystem) => state_type = PersistentStateType::NandOrVirtualDisk,
+            Some(CoreData::Unrecognised) => state_type = PersistentStateType::Unknown,
+            None => {}
+        }
+    }
+    // An unrecognised file in RetroArch's save folder is listed as unknown
+    // (no restore), never left out: the player sees everything that is there.
+    let listed_as_unknown =
+        root.emulator == StateEmulator::RetroArch && root.state_type_hint.is_some();
+    if state_type == PersistentStateType::Unknown
+        && !listed_as_unknown
+        && !should_record_unknown(path)
+    {
         return Ok(());
     }
     let mut warnings = Vec::new();
@@ -542,6 +631,8 @@ fn hash_file(path: &Path) -> Result<String, String> {
     loop {
         let count =
             std::io::Read::read(&mut file, &mut buffer).map_err(|error| error.to_string())?;
+        // Each block read: a slow but healthy drive is still getting on.
+        crate::bounded_paths::still_going();
         if count == 0 {
             break;
         }
@@ -683,6 +774,160 @@ fn classify_path(emulator: StateEmulator, path: &Path) -> PersistentStateType {
     PersistentStateType::Unknown
 }
 
+/// What a file in RetroArch's save folder is when it is not a game's save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreData {
+    /// A core's settings, log or cache: not saved progress, never listed.
+    SettingsOrCache,
+    /// A console's own system files a core keeps (the GameCube's SRAM, the
+    /// Wii's system and network data): shown as system storage, not one
+    /// game's save.
+    ConsoleSystem,
+    /// A file of a kind EmuWiz does not know: listed as unknown, no restore.
+    Unrecognised,
+}
+
+/// `None` for a file of a kind games save in: it is listed as before.
+fn retroarch_core_data(root: &Path, path: &Path) -> Option<CoreData> {
+    // A root may be the file itself (a save confirmed by a witnessed session
+    // is read again on its own): then it is judged by its own name.
+    let relative = match path.strip_prefix(root) {
+        Ok(inside) if inside.as_os_str().is_empty() => path.file_name().map_or(path, Path::new),
+        Ok(inside) => inside,
+        Err(_) => path,
+    };
+    let inside: Vec<String> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let (folders, name) = inside.split_at(inside.len().saturating_sub(1));
+    let name = name.first().map_or("", String::as_str);
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    // Folders cores keep whole saves in, whatever the files are called: the
+    // PSP's memory stick SAVEDATA (data, PARAM.SFO and icons belong together),
+    // WHDLoad's per-game saves, the NVRAM folders of MAME-based cores and
+    // Citra's SD card. Checked first, so no other rule can hide them.
+    if folders
+        .iter()
+        .any(|folder| matches!(folder.as_str(), "savedata" | "whdsaves" | "nvram" | "sdmc"))
+    {
+        return None;
+    }
+    // The kinds of file RetroArch's cores keep a game's progress in (battery
+    // saves, N64 paks, Saturn and Dreamcast backup memory, GameCube saves,
+    // ScummVM's numbered saves) and save states; anything else is unknown.
+    let save_like = matches!(
+        extension,
+        "srm"
+            | "sav"
+            | "save"
+            | "rtc"
+            | "eep"
+            | "mpk"
+            | "sra"
+            | "fla"
+            | "ram"
+            | "bkr"
+            | "bcr"
+            | "smpc"
+            | "nv"
+            | "nvram"
+            | "dat"
+            | "gci"
+            | "bin"
+            | "vmu"
+            | "mcd"
+            | "mcr"
+            | "mc2"
+            | "psv"
+            | "ps2"
+            | "hi"
+            | "highs"
+            | "nvr"
+            | "ngf"
+            | "ldci"
+            | "flash"
+            | "dsv"
+            | "dsg"
+            | "eeprom"
+            | "sto"
+            | "state"
+            | "auto"
+    ) || extension
+        .strip_prefix("state")
+        .is_some_and(|slot| slot.bytes().all(|b| b.is_ascii_digit()))
+        || (extension.len() == 3
+            && extension.starts_with('s')
+            && extension[1..].bytes().all(|b| b.is_ascii_digit()))
+        // DOSBox Pure keeps a game's saved changes in `<game>.pure.zip`.
+        || name.ends_with(".pure.zip");
+    // Caches are never progress, wherever they are.
+    if matches!(
+        extension,
+        "uidcache" | "cache" | "vkshadercache" | "shadercache"
+    ) {
+        return Some(CoreData::SettingsOrCache);
+    }
+    // Settings are dropped only where cores keep them: a MAME-based core's
+    // own `cfg` folder (`<core>/cfg`) and the Dolphin core's `User` folders
+    // below. Never the first folder under the save folder, nor at any depth:
+    // with "sort saves by content folder" a game folder may be called
+    // anything (even "dump" or "cache"). A loose settings-type file elsewhere is listed as unknown
+    // (a PICO-8 core keeps cart data in `<game>.p8d.txt`), never hidden.
+    let settings_folder = |folder: &str| {
+        matches!(
+            folder,
+            "config" | "cfg" | "cache" | "shadercache" | "logs" | "dump" | "screenshots"
+        )
+    };
+    let user = folders.iter().position(|folder| folder == "user");
+    // Dolphin's own settings and cache folders hold no saves at all (its
+    // shader caches are `.bin`); elsewhere a file of a save kind is never
+    // dropped, even in a folder with a settings-like name.
+    if user.is_some_and(|at| folders.get(at + 1).is_some_and(|f| settings_folder(f)))
+        || (!save_like && folders.len() == 2 && folders[1] == "cfg")
+    {
+        return Some(CoreData::SettingsOrCache);
+    }
+    // The Dolphin core's own `User` folder: GameCube card saves (`.gci`, or a
+    // card folder) and a Wii game's `title/<kind>/<id>/data` are saves; the
+    // rest of `GC` and `Wii` belongs to the console.
+    if let Some(user) = user {
+        match folders.get(user + 1).map(String::as_str) {
+            Some("gc") => {
+                // Dolphin's whole-card files (`MemoryCardA.USA.raw`) are the
+                // GameCube's default save, like a PS1 card; `SRAM.raw` is the
+                // console's clock and settings.
+                let card = extension == "gci"
+                    || (extension == "raw" && name.starts_with("memorycard"))
+                    || folders[user + 2..].iter().any(|f| f.starts_with("card "));
+                return (!card).then_some(CoreData::ConsoleSystem);
+            }
+            Some("wii") => {
+                let rest = &folders[user + 2..];
+                let game_data = rest.len() >= 4
+                    && rest[0] == "title"
+                    && rest[1] != "00000001"
+                    && rest[3] == "data";
+                return (!game_data).then_some(CoreData::ConsoleSystem);
+            }
+            _ => {}
+        }
+    }
+    // A core's own support files beside the saves (the Amiga core's WHDLoad
+    // boot folder, the PSP's SYSTEM folder): the console's, not a game's.
+    if folders.first().is_some_and(|f| f == "whdload")
+        || (folders.first().is_some_and(|f| f == "psp")
+            && folders.get(1).is_some_and(|f| f == "system"))
+    {
+        return Some(CoreData::ConsoleSystem);
+    }
+    (!save_like).then_some(CoreData::Unrecognised)
+}
+
 fn portability_for(state_type: PersistentStateType, has_identity: bool) -> PortabilityClass {
     match state_type {
         PersistentStateType::NativeSave if has_identity => PortabilityClass::SafeToCopy,
@@ -775,6 +1020,118 @@ mod tests {
                 classify_path(StateEmulator::RetroArch, Path::new(name)),
                 PersistentStateType::SaveState,
                 "{name}"
+            );
+        }
+    }
+
+    /// Owner 2026-12-25: the Save Centre listed "DSUClient", "Dolphin" and
+    /// "FreeLook" as game saves: the RetroArch Dolphin core's settings files
+    /// in RetroArch's save folder. Settings and caches are no save; the
+    /// console's own files are system storage; an unknown kind is listed as
+    /// unknown with no restore; real saves stay saves.
+    #[test]
+    fn a_cores_settings_in_the_retroarch_save_folder_are_never_game_saves() {
+        let directory = tempdir().unwrap();
+        let saves = directory.path();
+        let file = |relative: &str| {
+            let path = saves.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"made-up").unwrap();
+            path
+        };
+        let settings = [
+            file("User/Config/DSUClient.ini"),
+            file("User/Config/Dolphin.ini"),
+            file("User/Config/FreeLook.ini"),
+        ];
+        let cache = file("User/Cache/GZLE01.uidcache");
+        let shader = file("User/Cache/Shaders/vulkan-pipeline.bin");
+        let sram = file("User/GC/SRAM.raw");
+        let wii_system = file("User/Wii/shared2/sys/SYSCONF");
+        let card_save = file("User/GC/USA/Card A/01-GZLE-gczelda2.gci");
+        let wii_save = file("User/Wii/title/00010000/534d4e45/data/banner.bin");
+        let battery = file("Gem Gem.srm");
+        let odd = file("Gem Gem.xyz");
+        // Shapes of a real RetroArch save folder: arcade NVRAM, a Neo Geo
+        // Pocket flash save, WHDLoad high scores, a PSP memory-stick save with
+        // its PARAM.SFO and icon, a CD-i NVRAM folder; and beside them the
+        // Amiga core's WHDLoad boot files, the PSP's system folder and caches.
+        let real_saves = [
+            file("Gem Gem.nvr"),
+            file("Gem Pocket.ngf"),
+            file("WHDSaves/GemGame/GemGame.highs"),
+            file("PSP/SAVEDATA/ULUS00000-0000-0000/PARAM.SFO"),
+            file("PSP/SAVEDATA/ULUS00000-0000-0000/ICON0.PNG"),
+            file("PSP/SAVEDATA/ULUS00000-0000-0000/DATA.BIN"),
+            file("same_cdi/nvram/Gem Gem (Europe)/cdimono1"),
+            // Independent review 2026-12-25: Dolphin's whole GameCube card, a
+            // save in a content folder that happens to be called "config",
+            // DeSmuME, PrBoom, DOSBox Pure and Citra's SD card.
+            file("User/GC/MemoryCardA.USA.raw"),
+            file("config/Gem Gem.srm"),
+            file("dump/Gem Gem.srm"),
+            file("Gem Gem.dsv"),
+            file("Gem Gem.dsg"),
+            file("Gem Gem.pure.zip"),
+            file("Citra/sdmc/Nintendo 3DS/0/0/title/00040000/0/data/00000001/save"),
+        ];
+        // A settings-type file outside the places cores keep settings is listed
+        // as unknown, never hidden (PICO-8 cart data is `<game>.p8d.txt`).
+        let loose = [
+            file("Gem Gem.p8d.txt"),
+            file("Gem Gem.cfg"),
+            file("cache/Gem Gem.xyz"),
+        ];
+        let core_support = [file("WHDLoad/C/WHDLoad"), file("PSP/SYSTEM/ppsspp.dat")];
+        let more_settings = [
+            file("PSP/SYSTEM/CACHE/ULUS00000.vkshadercache"),
+            file("same_cdi/cfg/cdimono1"),
+        ];
+        let root = PersistentStateRoot::configured(
+            StateEmulator::RetroArch,
+            saves,
+            Some(PersistentStateType::NativeSave),
+        );
+        let inventory = inventory_persistent_state(&[root]);
+        let of = |path: &Path| {
+            inventory
+                .records
+                .iter()
+                .find(|r| r.path == path)
+                .map(|r| (r.state_type, r.portability_class))
+        };
+        for path in settings
+            .iter()
+            .chain([&cache, &shader])
+            .chain(&more_settings)
+        {
+            assert_eq!(of(path), None, "not a save: {}", path.display());
+        }
+        for path in [&sram, &wii_system].into_iter().chain(&core_support) {
+            assert_eq!(
+                of(path).map(|(kind, _)| kind),
+                Some(PersistentStateType::NandOrVirtualDisk),
+                "{}",
+                path.display()
+            );
+        }
+        for path in [&card_save, &wii_save, &battery]
+            .into_iter()
+            .chain(&real_saves)
+        {
+            assert_eq!(
+                of(path).map(|(kind, _)| kind),
+                Some(PersistentStateType::NativeSave),
+                "{}",
+                path.display()
+            );
+        }
+        for path in [&odd].into_iter().chain(&loose) {
+            assert_eq!(
+                of(path),
+                Some((PersistentStateType::Unknown, PortabilityClass::DoNotTouch)),
+                "{}",
+                path.display()
             );
         }
     }
@@ -984,5 +1341,67 @@ mod tests {
                 .as_ref()
                 .is_some_and(|item| item.selected)
         }));
+    }
+
+    /// ORACLE: a drive mounted INSIDE a save folder is read as its own root.
+    /// Silent, it holds up nothing and the outer saves are listed; one that
+    /// was mounted there and has gone is named as disconnected (its saves
+    /// kept), never walked as an empty folder.
+    #[test]
+    fn a_drive_mounted_inside_a_save_folder_is_read_on_its_own() {
+        use crate::bounded_paths::{PathGate, Storage, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        use std::time::{Duration, Instant};
+        let home = tempfile::tempdir().unwrap();
+        let saves = home.path().join("saves");
+        let inner = saves.join("usb");
+        let gone = saves.join("usb2");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&gone).unwrap();
+        fs::write(saves.join("a.srm"), b"a").unwrap();
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:53 / {} rw - nfs4 a:/x rw\n",
+                inner.display()
+            )),
+            Duration::from_millis(200),
+            Duration::MAX,
+        ));
+        let mut known = std::collections::BTreeMap::new();
+        known.insert(gone.clone(), gone.clone());
+        gate.remember_mounts(known);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let _ = gate.ask(&inner.join("x"), move || held.recv().is_ok());
+        let started = Instant::now();
+        let found = with_gate(&gate, || {
+            inventory_persistent_state(&[PersistentStateRoot::configured(
+                StateEmulator::RetroArch,
+                saves.clone(),
+                Some(PersistentStateType::NativeSave),
+            )])
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "held up");
+        assert!(
+            found
+                .records
+                .iter()
+                .any(|record| record.path == saves.join("a.srm"))
+        );
+        assert!(
+            !found
+                .records
+                .iter()
+                .any(|record| record.path.starts_with(&inner))
+        );
+        let noted = gate.not_answering();
+        assert!(
+            noted.contains(&(inner.clone(), Storage::NotAnswering)),
+            "{noted:?}"
+        );
+        assert!(
+            noted.contains(&(gone.clone(), Storage::Disconnected)),
+            "{noted:?}"
+        );
+        let _ = release.send(());
     }
 }

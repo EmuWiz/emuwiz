@@ -172,11 +172,11 @@ fn games(database: &Path) -> Vec<super::super::library::Game> {
         .collect()
 }
 
-fn found(stem: &str) -> Option<super::Suggestion> {
-    Some(super::Suggestion {
+fn found(stem: &str) -> Option<super::Suggested> {
+    Some(super::Suggested::Name(super::Suggestion {
         stem: stem.into(),
         catalogue: "no-intro-nes".into(),
-    })
+    }))
 }
 
 /// The card opened for `game` with its lookup still running; the returned
@@ -184,11 +184,27 @@ fn found(stem: &str) -> Option<super::Suggestion> {
 fn opened_waiting(
     card: &mut State,
     game: &super::super::library::Game,
-) -> std::sync::mpsc::Sender<Option<super::Suggestion>> {
+) -> std::sync::mpsc::Sender<Option<super::Suggested>> {
     card.open(game);
     let (sender, receiver) = std::sync::mpsc::channel();
     card.suggestion = Some(receiver);
     sender
+}
+
+#[test]
+fn a_chosen_title_without_a_file_name_says_so_instead_of_staying_silent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, _game, _id) = library(temp.path());
+    let mut card = state(temp.path(), database.clone());
+    let game = &games(&database)[0];
+    let answer = opened_waiting(&mut card, game);
+    let why = "you chose this title yourself, and the catalogue's file name for it was not saved. If the catalogue changed, undo your choice and choose again to read it; if the catalogue lists the file more than once, choosing again will not help";
+    answer
+        .send(Some(super::Suggested::Because(why.into())))
+        .unwrap();
+    card.poll_suggestion();
+    assert_eq!(card.not_suggested_because.as_deref(), Some(why));
+    assert!(card.suggested_from.is_none());
 }
 
 #[test]
@@ -450,4 +466,42 @@ fn the_rename_preview_predicts_what_rom_m_does() {
         )
         .is_none()
     );
+}
+
+/// Preview of a single rename asks ES-DE's folders through the storage gate
+/// on the window thread: with ES-DE's ROM folder on a silent drive there is
+/// no artwork note, at once, instead of a frozen window.
+#[test]
+fn the_artwork_note_with_es_de_on_a_silent_drive_is_left_out_without_waiting() {
+    use archivefs_core::bounded_paths::{PathGate, with_gate};
+    use archivefs_core::repair::duplicate_storage::StorageMap;
+    let mounted = "/artwork-note-silent-drive-test";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let settings = home.join("ES-DE/settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("es_settings.xml"),
+        format!(
+            "<?xml version=\"1.0\"?>\n<string name=\"ROMDirectory\" value=\"{mounted}/ROMs\" />\n"
+        ),
+    )
+    .unwrap();
+    let gate = std::sync::Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(&format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+        )),
+        std::time::Duration::from_millis(150),
+        std::time::Duration::from_secs(30),
+    ));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let roms = PathBuf::from(format!("{mounted}/ROMs"));
+    assert_eq!(gate.ask(&roms, move || held.recv().is_ok()), None);
+    let started = std::time::Instant::now();
+    let note = with_gate(&gate, || {
+        super::artwork_note(&home, &roms.join("nes/Old.nes"), &roms.join("nes/New.nes"))
+    });
+    assert_eq!(note, None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    release.send(()).unwrap();
 }

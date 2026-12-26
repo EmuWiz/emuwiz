@@ -142,6 +142,23 @@ impl Default for Preferences {
     }
 }
 
+/// How a command changes what the Save Centre lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveChange {
+    /// Nothing listed changes.
+    None,
+    /// Saves change while it runs: no check starts, a running one is
+    /// dropped, and the list is checked again (disabled meanwhile).
+    WhileRunning,
+    /// The list changes once it has finished: a running check is dropped
+    /// then and the list checked again, buttons kept.
+    OnceFinished,
+    /// As `OnceFinished`, and it writes the remembered choices whole from
+    /// what the page holds: no check that read them before is taken over
+    /// while it runs (review C N1).
+    WritesChoices,
+}
+
 pub(super) enum Command {
     ReconcileLibrary {
         library: SharedLibrary,
@@ -173,6 +190,11 @@ pub(super) enum Command {
         resume: Option<archivefs_core::ScanStoppedAt>,
     },
     EnvironmentCheck,
+    /// The Setup page's facts about the library database: its schema number,
+    /// read without a full check. On the queue, so it is never read beside a
+    /// load, upgrade or restore the queue runs; repair and recovery have
+    /// workers of their own and are not ordered with it.
+    DatabaseFacts,
     LoadRommLibrary,
     NativeRomm(Box<super::native_workflows::native_romm::Work>),
     RommOperation {
@@ -214,9 +236,28 @@ pub(super) enum Command {
     FolderSystems {
         action: super::confirmed_folders_page::FolderAction,
     },
+    /// Once after an update, quietly: games with no system take the one their
+    /// folder's name gives, with one Undo (Detect Systems).
+    LookAtFolderNames,
     /// Read, add or rescan the game folders (Manage Folders).
     LibraryFolders {
         action: super::library_folders_page::FolderAction,
+    },
+    /// The person's choice of title for a file whose exact bytes match
+    /// several entries, and its Undo.
+    ChooseTitle {
+        archive_id: i64,
+        source_id: String,
+        title: String,
+    },
+    UndoTitleChoice {
+        archive_id: i64,
+        source_id: String,
+    },
+    /// Several suggested titles at once, or their Undo.
+    TitleChoices {
+        choices: Vec<super::identify_games_page::TitleToSave>,
+        undo: bool,
     },
     /// Remove the person's own system choice for one game.
     ClearSystem {
@@ -313,7 +354,7 @@ pub(super) enum Command {
         path: PathBuf,
         expected: archivefs_core::manual_document::ManualDocumentId,
     },
-    Save(Preferences),
+    Save(super::preferences_saves::PreferencesSave),
     Restore,
     PlayingLibraryPreview {
         state: Box<PlayingLibraryPageState>,
@@ -345,6 +386,20 @@ pub(super) enum Command {
         /// The library's verified cartridge keys (EmuWiz's Snes9x folders
         /// are named by them).
         snes9x_keys: Vec<String>,
+        /// When the page asked: the log says how long the check waited in
+        /// the queue before it started.
+        queued_at: std::time::Instant,
+        /// Which loaded library `games` came from (its number on the Saves
+        /// page): archive member names read for it are kept and reused until
+        /// another library is loaded.
+        library_stamp: u64,
+        /// Which save change the page had seen when it asked (see
+        /// `SavesStatesState::change_epoch`): a result from before a restore,
+        /// Undo or copy is never taken as the state after it.
+        change_epoch: u64,
+        /// Set when a newer check or a save change makes this one pointless:
+        /// it stops at its next step.
+        cancel: Arc<AtomicBool>,
         /// The library's games, for states matched by file name.
         games: Vec<archivefs_core::save_library::state_names::Candidate>,
         /// Each game's title, for saves whose name reads like a game's.
@@ -358,6 +413,23 @@ pub(super) enum Command {
         /// before cheats (no game file is read).
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
+    },
+    /// What an Undo of a rename or move would do with saves made since
+    /// (read-only, for its preview). Off the queue: it reads RetroArch's
+    /// settings, the process list and the library.
+    UndoCheck {
+        id: String,
+        number: u64,
+        entry: Box<super::history_view::HistoryEntry>,
+    },
+    /// The drive check of battery saves listed only by their file name. Runs
+    /// on its own thread: a drive that never answers holds up nothing else.
+    UntiedSaveCheck {
+        saves: Vec<(
+            archivefs_core::persistent_state_inventory::StateEmulator,
+            std::path::PathBuf,
+        )>,
+        key: (i64, u64),
     },
     CreateSaveSnapshot {
         root: std::path::PathBuf,
@@ -383,9 +455,244 @@ pub(super) enum Command {
     /// can be observed deterministically.
     #[cfg(test)]
     Block(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+    /// The same, among the page reads.
+    #[cfg(test)]
+    PageBlock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
 }
 
 impl Command {
+    /// The command's name, for the worker's timing line in the log.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Command::ReconcileLibrary { .. } => "ReconcileLibrary",
+            Command::ReconcileHash { .. } => "ReconcileHash",
+            Command::ReconcileSupportCheck { .. } => "ReconcileSupportCheck",
+            Command::Load { .. } => "Load",
+            Command::EnvironmentCheck => "EnvironmentCheck",
+            Command::DatabaseFacts => "DatabaseFacts",
+            Command::LoadRommLibrary => "LoadRommLibrary",
+            Command::NativeRomm(..) => "NativeRomm",
+            Command::RommOperation { .. } => "RommOperation",
+            Command::Filter { .. } => "Filter",
+            Command::BuildProblemSummary { .. } => "BuildProblemSummary",
+            Command::Detail { .. } => "Detail",
+            Command::Verify { .. } => "Verify",
+            Command::ScanDuplicates { .. } => "ScanDuplicates",
+            Command::LoadIdentityKnowledge { .. } => "LoadIdentityKnowledge",
+            Command::ChooseTitle { .. } => "ChooseTitle",
+            Command::UndoTitleChoice { .. } => "UndoTitleChoice",
+            Command::AssignSystem { .. } => "AssignSystem",
+            Command::FolderSystems { .. } => "FolderSystems",
+            Command::LookAtFolderNames => "LookAtFolderNames",
+            Command::LibraryFolders { .. } => "LibraryFolders",
+            Command::ClearSystem { .. } => "ClearSystem",
+            Command::TitleChoices { .. } => "TitleChoices",
+            Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
+            Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
+            Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
+            Command::LoadRepairHistory => "LoadRepairHistory",
+            Command::LooseChecksums { .. } => "LooseChecksums",
+            Command::ZipLooseScan { .. } => "ZipLooseScan",
+            Command::EquivalentScan { .. } => "EquivalentScan",
+            Command::EquivalentApply { .. } => "EquivalentApply",
+            Command::StorageReview { .. } => "StorageReview",
+            Command::Recompress { .. } => "Recompress",
+            Command::RecompressUndo { .. } => "RecompressUndo",
+            Command::MediaSetReview { .. } => "MediaSetReview",
+            Command::DiscLookup { .. } => "DiscLookup",
+            Command::ConfirmDiscOrder { .. } => "ConfirmDiscOrder",
+            Command::RemoveDiscOrder { .. } => "RemoveDiscOrder",
+            Command::MissingPreview => "MissingPreview",
+            Command::MissingGone { .. } => "MissingGone",
+            Command::MissingApply { .. } => "MissingApply",
+            Command::MissingUndo { .. } => "MissingUndo",
+            Command::MissingReceipts => "MissingReceipts",
+            Command::OpenFolder(..) => "OpenFolder",
+            Command::CreateStarterConfig { .. } => "CreateStarterConfig",
+            Command::CreateMountRoot { .. } => "CreateMountRoot",
+            Command::DoctorSummary => "DoctorSummary",
+            Command::OpenDocument { .. } => "OpenDocument",
+            Command::Save(..) => "Save",
+            Command::Restore => "Restore",
+            Command::PlayingLibraryPreview { .. } => "PlayingLibraryPreview",
+            Command::PlayingLibraryApply { .. } => "PlayingLibraryApply",
+            Command::PlayingLibrarySpecial { .. } => "PlayingLibrarySpecial",
+            Command::CanonicalOrganisation { .. } => "CanonicalOrganisation",
+            Command::PersistentStateInventory { .. } => "PersistentStateInventory",
+            Command::SaveSnapshotHistory { .. } => "SaveSnapshotHistory",
+            Command::CreateSaveSnapshot { .. } => "CreateSaveSnapshot",
+            Command::CardRestore(..) => "CardRestore",
+            Command::SaveTracking(..) => "SaveTracking",
+            Command::SingleFileRestore(..) => "SingleFileRestore",
+            Command::XboxSaves(..) => "XboxSaves",
+            Command::SaveLocalCopy { .. } => "SaveLocalCopy",
+            Command::UntiedSaveCheck { .. } => "UntiedSaveCheck",
+            Command::UndoCheck { .. } => "UndoCheck",
+            #[cfg(test)]
+            Command::Block(..) => "Block",
+            #[cfg(test)]
+            Command::PageBlock(..) => "PageBlock",
+        }
+    }
+
+    /// How this command changes what the Save Centre lists (review C B2,
+    /// B3). Every card, Xbox, single-file and save-tracking job is named
+    /// (a new one must be placed here); the remaining commands do not touch
+    /// saves, memory cards or the remembered choices (`_ => None`, L3).
+    pub(super) fn save_change(&self) -> SaveChange {
+        use super::card_restore::Job as Card;
+        use super::card_restore::panel::PanelJob as Panel;
+        use super::single_file_restore::Job as Single;
+        use super::xbox_saves::Job as Xbox;
+        match self {
+            Command::CardRestore(job) => match &**job {
+                // Writes to a memory card.
+                Card::Apply { .. } | Card::Undo { .. } => SaveChange::WhileRunning,
+                Card::Panel(panel) => match panel {
+                    // Finishes or undoes an interrupted restore on a card.
+                    Panel::Recover { .. } | Panel::Undo { .. } => SaveChange::WhileRunning,
+                    // Records, reviews and the backup store only.
+                    Panel::Records { .. }
+                    | Panel::Review { .. }
+                    | Panel::MarkReviewed { .. }
+                    | Panel::Storage { .. }
+                    | Panel::Retire { .. } => SaveChange::None,
+                },
+                // Reads cards, or writes a backup of one.
+                Card::History { .. }
+                | Card::Create { .. }
+                | Card::Inspect { .. }
+                | Card::Prepare { .. } => SaveChange::None,
+            },
+            Command::XboxSaves(job) => match &**job {
+                // Writes into the console's drive.
+                Xbox::Restore { .. } | Xbox::Undo(..) => SaveChange::WhileRunning,
+                // Reads the drive, or writes or removes a backup of it.
+                Xbox::Read
+                | Xbox::Export { .. }
+                | Xbox::Backup { .. }
+                | Xbox::Preview { .. }
+                | Xbox::Delete { .. }
+                | Xbox::MeasureGame { .. }
+                | Xbox::BackupGame { .. }
+                | Xbox::ListGameBackups { .. } => SaveChange::None,
+            },
+            Command::SingleFileRestore(job) => {
+                // A step checked against the game shown counts as the step
+                // it carries.
+                let mut job = &**job;
+                while let Single::Checked { job: inner, .. } = job {
+                    job = inner;
+                }
+                match job {
+                    Single::Apply { .. }
+                    | Single::Undo { .. }
+                    | Single::UndoKeepingNewer { .. }
+                    | Single::Checked { .. } => SaveChange::WhileRunning,
+                    Single::Prepare { .. } => SaveChange::None,
+                }
+            }
+            // A new copy, or a remembered choice: listed once finished. A
+            // copy from a drive that hangs never holds up the checks (R3).
+            Command::SaveLocalCopy { .. } => SaveChange::OnceFinished,
+            // Each writes the save-tracking or choices files whole from what
+            // the page holds.
+            Command::SaveTracking(job) => match job {
+                super::save_tracking::Job::Confirm { .. }
+                | super::save_tracking::Job::Withdraw { .. }
+                | super::save_tracking::Job::RememberStateChoices(..) => SaveChange::WritesChoices,
+            },
+            _ => SaveChange::None,
+        }
+    }
+
+    /// Only read, for the page being looked at: see [`super::page_reads`].
+    pub(super) fn is_page_read(&self) -> bool {
+        use super::{confirmed_folders_page as systems, library_folders_page as folders};
+        match self {
+            Command::Detail { .. }
+            | Command::DiscLookup { .. }
+            | Command::LoadIdentityKnowledge { .. }
+            | Command::BuildProblemSummary { .. } => true,
+            Command::FolderSystems { action } => matches!(
+                action,
+                systems::FolderAction::Load
+                    | systems::FolderAction::Review(..)
+                    | systems::FolderAction::Effect(..)
+            ),
+            Command::LibraryFolders { action } => matches!(action, folders::FolderAction::Load),
+            #[cfg(test)]
+            Command::PageBlock(..) => true,
+            _ => false,
+        }
+    }
+
+    /// The same page read once more, for those that open the database.
+    pub(super) fn read_again(&self) -> Option<Self> {
+        match self {
+            Command::Detail { game, generation } => Some(Command::Detail {
+                game: game.clone(),
+                generation: *generation,
+            }),
+            Command::LoadIdentityKnowledge { archive_id } => Some(Command::LoadIdentityKnowledge {
+                archive_id: *archive_id,
+            }),
+            Command::FolderSystems { action } if self.is_page_read() => {
+                Some(Command::FolderSystems {
+                    action: action.clone(),
+                })
+            }
+            Command::LibraryFolders { action } if self.is_page_read() => {
+                Some(Command::LibraryFolders {
+                    action: action.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Commands that run on their own thread beside the queue: each only
+    /// reads for a long time and needs nothing the queued commands change.
+    pub(super) fn runs_beside_queue(&self) -> bool {
+        matches!(
+            self,
+            Command::ZipLooseScan { .. }
+                | Command::LooseChecksums { .. }
+                | Command::SaveLocalCopy { .. }
+                | Command::UntiedSaveCheck { .. }
+                // History's Undo check reads files and RetroArch's settings.
+                | Command::UndoCheck { .. }
+                | Command::CreateSaveSnapshot {
+                    off_queue: true,
+                    ..
+                }
+        ) || matches!(
+            self,
+            // It only reads (settings, emulators, catalogues) and needs
+            // nothing the queue changes; in front of the library load
+            // it held every first opening of the game list for seconds.
+            Command::EnvironmentCheck
+                // The Save Centre check only reads save folders, the
+                // person's remembered choices and (read-only) member names;
+                // its one write is its own last-check file, written whole.
+                // Behind a library load it waited 29 s (2026-12-23).
+                | Command::PersistentStateInventory { .. }
+        ) || matches!(
+            self,
+            Command::CardRestore(job)
+                if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
+        ) || matches!(
+            self,
+            // One Xbox game's backup reads the whole drive twice.
+            Command::XboxSaves(job)
+                if matches!(
+                    **job,
+                    super::xbox_saves::Job::MeasureGame { .. }
+                        | super::xbox_saves::Job::BackupGame { .. }
+                )
+        )
+    }
+
     /// Undo and recovery commands jump the queue: they run before any other
     /// command still waiting, though never alongside one (Night Watch S11-04).
     /// They are all small, and a person asking to put something back should
@@ -421,10 +728,20 @@ pub(super) enum Payload {
     SystemAssigned {
         archive_id: i64,
     },
+    TitleChosen {
+        archive_id: i64,
+    },
+    TitleChoiceUndone {
+        archive_id: i64,
+    },
+    TitlesSaved(super::identify_games_page::TitlesSaved),
     FolderSystems(super::confirmed_folders_page::FolderSystems),
+    /// What the quiet look at folder names did, if anything.
+    FolderNamesLooked(Option<String>),
     LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
+    DatabaseFacts(crate::gui_v2::environment::DatabaseFacts),
     /// A confirmed setup action finished; the plain sentence to show.
     SetupCreated(String),
     DoctorSummary(String),
@@ -454,7 +771,11 @@ pub(super) enum Payload {
         organisations: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         mame_reconstructions: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
+        /// Renames EmuWiz ended in the middle of, read with History.
+        interrupted_renames: Vec<super::organise::InterruptedRename>,
     },
+    /// The rename history could not be read at all (its folder unknown).
+    RepairHistoryFailed(String),
     LooseChecksums(archivefs_core::repair::loose_checksums::ChecksumReport),
     ZipLooseScan(Box<archivefs_core::repair::archive_loose_scan::ArchiveLooseScanReport>),
     EquivalentScan(Box<super::equivalent_duplicates::EquivalentScan>),
@@ -509,8 +830,24 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// Save folders left out because their storage did not answer: the
+        /// saves listed there before are kept, marked as not checked.
+        silent: Vec<std::path::PathBuf>,
+        /// Emulators (by name) whose settings could not be read in time: the
+        /// saves listed for them before are kept the same way.
+        silent_emulators: Vec<String>,
+        /// Each disconnected save folder with its drive: the page offers to
+        /// forget the drive (records only).
+        disconnected: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+        /// The console of each RetroArch memory card, read from its header by
+        /// the worker, so its row can show the right card.
+        card_looks: super::save_centre_rows::CardLooks,
+        change_epoch: u64,
         generation: u64,
     },
+    /// A save check stopped early: a newer one, or a save change, made it
+    /// pointless. Nothing is shown from it.
+    SaveCheckSuperseded,
     SaveTracking(Result<String, String>),
     SaveSnapshotHistory {
         report: super::save_snapshots::SnapshotReport,
@@ -528,6 +865,21 @@ pub(super) enum Payload {
             archivefs_core::save_storage_guard::LocalCopy,
             archivefs_core::save_storage_guard::CopyStopped,
         >,
+    },
+    UndoCheck {
+        id: String,
+        number: u64,
+        preview: Box<super::history_view::UndoPreview>,
+        outlook: Option<
+            Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>,
+        >,
+    },
+    UntiedSaveCheck {
+        checked: std::collections::BTreeMap<
+            std::path::PathBuf,
+            Option<archivefs_core::save_storage_guard::UnwatchableSave>,
+        >,
+        key: (i64, u64),
     },
 }
 
@@ -558,6 +910,24 @@ pub(super) enum Event {
     Finished {
         id: u64,
         outcome: Result<Payload, String>,
+    },
+    /// Before a load's first part: the cards remembered from the last
+    /// complete list, for the Library shelf only (see `start_page`).
+    StartPage {
+        id: u64,
+        page: Box<super::start_page::StartPage>,
+    },
+    /// A library load's first part: every game, its catalogue results still
+    /// to come. The same load then finishes with the whole library.
+    FirstRows {
+        id: u64,
+        library: SharedLibrary,
+    },
+    /// The rest of that load failed: the same rows, no longer waiting and
+    /// verified by nothing. The load then finishes with its error.
+    RestFailed {
+        id: u64,
+        library: SharedLibrary,
     },
 }
 
@@ -595,10 +965,94 @@ impl Queues {
             .pop_front()
             .or_else(|| self.ordinary.pop_front())
     }
+    fn waiting(&self) -> usize {
+        self.recovery.len() + self.ordinary.len()
+    }
 }
+
+/// The game list's own lane. Sorting and searching the list works only on
+/// the library snapshot each request carries (no database, no files), so it
+/// needs nothing the queue's other commands change. Waiting behind them is
+/// what kept a large library's first list on "Updating results…" for
+/// seconds after the library itself had loaded. Only the newest request
+/// waits: a newer one replaces an older one that has not started.
+#[derive(Default)]
+struct ListLaneSlot {
+    waiting: Option<(u64, Command)>,
+    closed: bool,
+}
+
+type ListLane = Arc<(std::sync::Mutex<ListLaneSlot>, std::sync::Condvar)>;
+
+impl ListLaneSlot {
+    /// Puts `request` in line and returns the one it replaced, if any.
+    fn replace(&mut self, request: (u64, Command)) -> Option<(u64, Command)> {
+        self.waiting.replace(request)
+    }
+}
+
+/// Runs the game list's requests one at a time until the backend closes.
+fn run_list_lane(lane: ListLane, answers: Sender<Event>, context: eframe::egui::Context) {
+    loop {
+        let (id, command) = {
+            let (slot, ready) = &*lane;
+            let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if slot.closed {
+                    return;
+                }
+                if let Some(request) = slot.waiting.take() {
+                    break request;
+                }
+                slot = ready
+                    .wait(slot)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+        if answers.send(Event::Started(id)).is_err() {
+            return;
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(id, command, &answers)
+        }))
+        .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+        if answers.send(Event::Finished { id, outcome }).is_err() {
+            return;
+        }
+        context.request_repaint();
+    }
+}
+
+/// The answer for a list request a newer one replaced before it started:
+/// every request is answered once, and its generation is older than the
+/// window's, so its (empty) list is never shown.
+fn replaced_list_answer(id: u64, command: Command) -> Option<Event> {
+    match command {
+        Command::Filter { generation, .. } => Some(Event::Finished {
+            id,
+            outcome: Ok(Payload::Filter {
+                indices: Vec::new(),
+                generation,
+            }),
+        }),
+        _ => None,
+    }
+}
+
+/// The id the game list's requests are sent with: never an activity's (they
+/// count up from 1), so the list's own failure can be told from others'.
+pub(super) const LIST_REQUEST_ID: u64 = u64::MAX - 1;
 
 pub(super) struct Backend {
     queues: Arc<std::sync::Mutex<Queues>>,
+    list_lane: ListLane,
+    /// Answers for replaced list requests, from the window's side.
+    list_answers: Option<Sender<Event>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    list_worker: Option<std::thread::JoinHandle<()>>,
+    page_reads: super::page_reads::PageReads,
+    /// `None` when it could not be started: the queue then reads the pages.
+    page_reader: Option<std::thread::JoinHandle<()>>,
     wake: Sender<()>,
     /// Test seam: a raw request channel standing in for the worker, so a
     /// test can read the exact command the App sent. Never set in production.
@@ -658,11 +1112,25 @@ where
     })
 }
 
+/// Names the calling worker (at most 15 bytes are kept), so that a system
+/// monitor shows which background work is busy.
+pub(crate) fn name_this_worker(name: &std::ffi::CStr) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `name` ends in NUL and outlives the call, which copies it.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = name;
+}
+
 /// The app is closing: no installed-games retry starts or continues.
 #[cfg(not(test))]
 impl Drop for Backend {
     fn drop(&mut self) {
         super::installed_retry::RETRIER.close();
+        self.close_list_lane();
+        self.page_reads.close();
     }
 }
 
@@ -673,6 +1141,15 @@ impl Drop for Backend {
 #[cfg(test)]
 impl Drop for Backend {
     fn drop(&mut self) {
+        self.close_list_lane();
+        self.page_reads.close();
+        for lane in [self.list_worker.take(), self.page_reader.take()] {
+            if let Some(lane) = lane
+                && !std::thread::panicking()
+            {
+                let _ = lane.join();
+            }
+        }
         let Some(worker) = self.worker.take() else {
             return;
         };
@@ -698,11 +1175,36 @@ impl Drop for Backend {
     }
 }
 
+/// Runs `work` and contains a panic in it (a third-party decoder's, say) at
+/// the worker's edge.
+pub(super) fn contained(work: impl FnOnce() -> Result<Payload, String>) -> Result<Payload, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()))
+}
+
 impl Backend {
     pub fn start(context: eframe::egui::Context) -> Self {
+        *WINDOW.lock().unwrap_or_else(|held| held.into_inner()) = Some(context.clone());
         let (wake, tokens) = mpsc::channel::<()>();
         let (answers, rx) = mpsc::channel();
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
+        let list_lane = ListLane::default();
+        let list_worker = {
+            let (lane, sent, repaint) = (Arc::clone(&list_lane), answers.clone(), context.clone());
+            std::thread::Builder::new()
+                .name("game-list".into())
+                .spawn_worker_thread(move || run_list_lane(lane, sent, repaint))
+                .ok()
+        };
+        let page_reads = super::page_reads::PageReads::default();
+        let page_reader = {
+            let (lane, sent, repaint) = (page_reads.clone(), answers.clone(), context.clone());
+            std::thread::Builder::new()
+                .name("page-reads".into())
+                .spawn_worker_thread(move || lane.run(sent, repaint))
+                .ok()
+        };
+        let list_answers = list_worker.is_some().then(|| answers.clone());
         let worker_queues = Arc::clone(&queues);
         // A retried installed-games refresh that ends wakes the window.
         let wake_window = context.clone();
@@ -722,22 +1224,17 @@ impl Backend {
                     break;
                 }
                 context.request_repaint();
+                // What the worker does and for how long: a page waiting for
+                // its answer waits for everything queued before it.
+                let label = command.label();
+                let began = std::time::Instant::now();
+                let behind = worker_queues
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .waiting();
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
-                if matches!(
-                    command,
-                    Command::ZipLooseScan { .. }
-                        | Command::LooseChecksums { .. }
-                        | Command::SaveLocalCopy { .. }
-                        | Command::CreateSaveSnapshot {
-                            off_queue: true,
-                            ..
-                        }
-                ) || matches!(
-                    &command,
-                    Command::CardRestore(job)
-                        if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
-                ) {
+                if command.runs_beside_queue() {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {
                         let outcome =
@@ -762,6 +1259,10 @@ impl Backend {
                     execute(id, command, &answers)
                 }))
                 .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+                log::debug!(
+                    "Background worker: {label} took {} ms ({behind} more waiting)",
+                    began.elapsed().as_millis()
+                );
                 if answers.send(Event::Finished { id, outcome }).is_err() {
                     break;
                 }
@@ -770,6 +1271,11 @@ impl Backend {
         });
         Self {
             queues,
+            list_lane,
+            list_answers,
+            list_worker,
+            page_reads,
+            page_reader,
             wake,
             raw: None,
             rx,
@@ -783,6 +1289,11 @@ impl Backend {
         let (wake, _) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            list_lane: ListLane::default(),
+            list_answers: None,
+            list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: Some(requests),
             rx,
@@ -797,16 +1308,51 @@ impl Backend {
         let (_, rx) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            list_lane: ListLane::default(),
+            list_answers: None,
+            list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: None,
             rx,
             worker: None,
         }
     }
+    /// Ends the game list's lane: a request still waiting is dropped and the
+    /// one running finishes on its own; nothing waits for it.
+    fn close_list_lane(&self) {
+        let (slot, ready) = &*self.list_lane;
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.closed = true;
+        slot.waiting = None;
+        ready.notify_all();
+    }
+
     pub fn send(&self, id: u64, command: Command) -> Result<(), String> {
         const GONE: &str = "The background worker is unavailable. Close and reopen GUI v2; your games have not been changed.";
         if let Some(raw) = &self.raw {
             return raw.send((id, command)).map_err(|_| GONE.into());
+        }
+        if matches!(command, Command::Filter { .. })
+            && let Some(answers) = &self.list_answers
+        {
+            let (slot, ready) = &*self.list_lane;
+            let replaced = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .replace((id, command));
+            ready.notify_one();
+            if let Some((old, command)) = replaced
+                && let Some(answer) = replaced_list_answer(old, command)
+            {
+                let _ = answers.send(answer);
+            }
+            return Ok(());
+        }
+        if self.page_reader.is_some() && command.is_page_read() {
+            self.page_reads.add(id, command);
+            return Ok(());
         }
         self.queues
             .lock()
@@ -844,7 +1390,25 @@ fn clear_unfinished_safety_copies(path: &std::path::Path) {
     });
 }
 
-fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload, String> {
+/// The window of the last started backend: woken when a load sends a part
+/// before it finishes, so a page without animation shows it at once.
+static WINDOW: std::sync::Mutex<Option<eframe::egui::Context>> = std::sync::Mutex::new(None);
+
+fn wake_window() {
+    if let Some(window) = WINDOW
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .as_ref()
+    {
+        window.request_repaint();
+    }
+}
+
+pub(super) fn execute(
+    id: u64,
+    command: Command,
+    answers: &Sender<Event>,
+) -> Result<Payload, String> {
     match command {
         Command::NativeRomm(work) => {
             super::native_workflows::native_romm::run(*work);
@@ -974,6 +1538,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::missing_review::undoable_receipts(),
         )),
         Command::EnvironmentCheck => Ok(Payload::Environment(crate::gui_v2::environment::gather())),
+        Command::DatabaseFacts => Ok(Payload::DatabaseFacts(
+            crate::gui_v2::environment::DatabaseFacts::read(),
+        )),
         Command::LoadRommLibrary => Ok(Payload::RommLibrary(
             crate::gui_v2::romm_library::load_snapshot()?,
         )),
@@ -1028,6 +1595,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         } => {
             let mut scan_note = None;
             let mut scan_stopped_at = None;
+            let mut scan_stopped = None;
             let scan_warning = if scan {
                 let mut send = |progress| {
                     let _ = answers.send(Event::Progress { id, progress });
@@ -1041,6 +1609,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 }
                 .map_err(|error| error.to_string())?;
                 scan_stopped_at = control.stopped_at.take();
+                // A scan stopped early: what it had already saved, in its own numbers.
+                scan_stopped = scan_stopped_at.as_ref().map(|_| {
+                    super::scan_stopped::StoppedScan::of(
+                        summary.as_ref().map(|summary| &summary.counts),
+                    )
+                });
                 let note = summary.as_ref().and_then(scan_mount_note);
                 scan_note = note;
                 summary.as_ref().and_then(scan_warning_text)
@@ -1048,18 +1622,128 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 None
             };
             let path = default_database_path().map_err(|error| error.to_string())?;
+            let before = Instant::now();
             clear_unfinished_safety_copies(&path);
+            let safety_copies = before.elapsed();
             let sources = archivefs_core::load_source_folder_configs_default()
                 .map(|sources| sources.iter().filter(|source| source.enabled).count())
                 .unwrap_or_default();
-            // What RPCS3 has installed now, before the Library is read:
-            // looked at off this thread and waited for a few seconds at most.
-            super::installed_look::sync_installed_games(&path);
-            let mut library = load_library(&path)?;
+            log::debug!(
+                "gui_v2 library: before the first rows: safety copies {} ms, sources {} ms",
+                safety_copies.as_millis(),
+                (before.elapsed() - safety_copies).as_millis(),
+            );
+            // The cards remembered from the last complete list, when it was
+            // written for the library exactly as it is now.
+            let looked = Instant::now();
+            let stamp = Database::open_read_only(&path)
+                .ok()
+                .and_then(|database| super::start_page::stamp(&path, &database));
+            // Otherwise the first cards of the title view, read straight
+            // from the database. Either way the whole list follows.
+            let remembered = stamp
+                .is_some()
+                .then(|| super::start_page::for_start(&path))
+                .flatten();
+            let kind = if remembered.is_some() {
+                "remembered"
+            } else {
+                "live"
+            };
+            if let Some(page) = remembered.or_else(|| super::start_page::live(&path)) {
+                log::debug!(
+                    "gui_v2 library: {kind} start page, {} cards (total {:?}), {} ms",
+                    page.indices.len(),
+                    page.total,
+                    looked.elapsed().as_millis()
+                );
+                let _ = answers.send(Event::StartPage {
+                    id,
+                    page: Box::new(page),
+                });
+            } else {
+                log::debug!(
+                    "gui_v2 library: no start page for this library ({} ms)",
+                    looked.elapsed().as_millis()
+                );
+            }
+            // The games first: the window can show them while their saved
+            // catalogue results are read.
+            let (mut first, rest) = library_first_rows(&path)?;
+            first.start_stamp = stamp.clone();
+            // What RPCS3 has installed now: looked at after the rows are on
+            // screen (off this thread, a few seconds at most). A look that
+            // changed what is listed has the rows read again, so the complete
+            // library includes it.
+            // (No database means nothing to look for: the look needs one.)
+            let installed_look = || {
+                let looked = Instant::now();
+                let changed = super::installed_look::sync_installed_games(&path);
+                log::debug!(
+                    "gui_v2 library: installed look {} ms (changed: {changed})",
+                    looked.elapsed().as_millis()
+                );
+                changed
+            };
+            let mut verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+            let mut library = match rest {
+                None => first,
+                Some(rest) => {
+                    let shown = Arc::new(first);
+                    let _ = answers.send(Event::FirstRows {
+                        id,
+                        library: shown.clone(),
+                    });
+                    wake_window();
+                    // The rows on screen stay; the complete read uses the
+                    // newly listed installed games.
+                    let (shown, rest) = if installed_look() {
+                        match library_first_rows(&path)? {
+                            (again, Some(rest)) => (Arc::new(again), rest),
+                            (_, None) => {
+                                return Err("The library database is no longer there.".into());
+                            }
+                        }
+                    } else {
+                        (shown, rest)
+                    };
+                    // The start-up catalogue check gets a short wait only; its
+                    // later verdicts read the library again.
+                    crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
+                    // Read before the evidence is: a verdict saved after this
+                    // reads the library again.
+                    verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+                    let catalogues = archivefs_core::dat::sources::default_dat_sources_config_path(
+                    )
+                    .map(|path| {
+                        archivefs_core::dat::configured_catalogues::load_configured_catalogues(
+                            &path,
+                        )
+                    })
+                    .unwrap_or_default();
+                    // The window holds the first part: this read goes on with
+                    // its own copy, in the same order.
+                    let mut library = Arc::unwrap_or_clone(shown);
+                    if let Err(error) = library_add_the_rest(&mut library, rest, &path, &catalogues)
+                    {
+                        // The rows shown stay; they stop waiting, unverified.
+                        library.checks_failed();
+                        let _ = answers.send(Event::RestFailed {
+                            id,
+                            library: Arc::new(library),
+                        });
+                        wake_window();
+                        return Err(error);
+                    }
+                    library
+                }
+            };
+            library.catalogue_verdicts = verdicts;
             library.sources = sources;
             library.scan_warning = scan_warning;
             library.scan_note = scan_note;
             library.scan_stopped_at = scan_stopped_at;
+            library.scan_stopped = scan_stopped;
             Ok(Payload::Library(Arc::new(library)))
         }
         Command::Filter {
@@ -1143,9 +1827,40 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::identity_review_page::assign_system_at(&path, &archive_path, &platform)?;
             Ok(Payload::SystemAssigned { archive_id })
         }
+        Command::ChooseTitle {
+            archive_id,
+            source_id,
+            title,
+        } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::identity_review_page::choose_title_at(&path, archive_id, &source_id, &title)?;
+            Ok(Payload::TitleChosen { archive_id })
+        }
+        Command::UndoTitleChoice {
+            archive_id,
+            source_id,
+        } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::identity_review_page::undo_title_at(&path, archive_id, &source_id)?;
+            Ok(Payload::TitleChoiceUndone { archive_id })
+        }
+        Command::TitleChoices { choices, undo } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::TitlesSaved(
+                super::identify_games_page::save_titles_at(&path, choices, undo),
+            ))
+        }
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
+        }
+        Command::LookAtFolderNames => {
+            // Never an error: the look is done quietly, and the window must
+            // learn that it ended either way.
+            let note = default_database_path()
+                .ok()
+                .and_then(|path| super::confirmed_folders_page::look_at_folder_names(&path));
+            Ok(Payload::FolderNamesLooked(note))
         }
         Command::LibraryFolders { action } => {
             super::library_folders_page::run(&action).map(Payload::LibraryFolders)
@@ -1249,7 +1964,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
-        Command::Block(gate) => {
+        Command::Block(gate) | Command::PageBlock(gate) => {
             let (open, signal) = &*gate;
             let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             while !*open {
@@ -1267,11 +1982,16 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::duplicate_undo::undo(*record, &cancel, generation),
         ))),
         Command::LoadRepairHistory => {
-            let journal_dir =
-                archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-                    .map_err(|error| error.to_string())?;
-            let legacy_dirs = archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
-            Ok(load_repair_history(&journal_dir, &legacy_dirs))
+            // Always answers: History must learn the read ended, also when
+            // it could not be done, never keep saying it is checking.
+            match archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir() {
+                Ok(journal_dir) => {
+                    let legacy_dirs =
+                        archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
+                    Ok(load_repair_history(&journal_dir, &legacy_dirs))
+                }
+                Err(error) => Ok(Payload::RepairHistoryFailed(error.to_string())),
+            }
         }
         Command::CreateStarterConfig { expected } => {
             create_starter_config_at(&expected)?;
@@ -1308,8 +2028,8 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 .map_err(|error| error.to_string())?;
             Ok(Payload::Done)
         }
-        Command::Save(preferences) => {
-            save_preferences(&preferences_path()?, &preferences)?;
+        Command::Save(save) => {
+            save.write()?;
             Ok(Payload::Done)
         }
         Command::Restore => {
@@ -1346,7 +2066,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             mut state,
             generation,
         } => {
-            state.confirm_apply();
+            // Its journal writes pause for a closed writer gate as Rename
+            // Games' do (no Cancel here: bounded at two minutes).
+            archivefs_core::dat::rename_apply::gate_pause::during(Default::default(), || {
+                state.confirm_apply()
+            });
             Ok(Payload::PlayingLibraryApply { state, generation })
         }
         Command::PlayingLibrarySpecial {
@@ -1355,6 +2079,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             kind,
             cancel,
         } => {
+            let pause = archivefs_core::dat::rename_apply::gate_pause::GatePause {
+                cancel: cancel.clone(),
+                ..Default::default()
+            };
+            let _paused = archivefs_core::dat::rename_apply::gate_pause::install(pause);
             match kind {
                 super::PlayingLibraryJobKind::PrepareUndoPreview => state
                     .prepare_undo_preview(crate::playing_library_page::game_file_reader(), &cancel),
@@ -1399,12 +2128,38 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 super::CanonicalOrganisationJobKind::Apply => {
                     reporter.phase("Applying the approved changes", "changes", None);
                     reporter.flush();
-                    state.apply_cancellable(&cancel);
+                    let pause = archivefs_core::dat::rename_apply::gate_pause::GatePause {
+                        cancel: cancel.clone(),
+                        ..Default::default()
+                    };
+                    archivefs_core::dat::rename_apply::gate_pause::during(pause, || {
+                        state.apply_cancellable(&cancel)
+                    });
                 }
                 super::CanonicalOrganisationJobKind::Rollback => {
                     reporter.phase("Undoing the organisation", "changes", None);
                     reporter.flush();
-                    state.rollback();
+                    // A writer gate closed by another EmuWiz program during
+                    // the Undo pauses its journal writes, as in Rename Games;
+                    // the job line says so.
+                    let told = answers.clone();
+                    let pause = archivefs_core::dat::rename_apply::gate_pause::GatePause {
+                        cancel: cancel.clone(),
+                        on_wait: Some(std::sync::Arc::new(move |refusal: Option<&str>| {
+                            let mut progress = archivefs_core::job_progress::JobProgress::new(
+                                "Undoing the organisation",
+                                "changes",
+                            );
+                            progress.message = refusal.map(
+                                archivefs_core::dat::rename_apply::gate_pause::paused_sentence,
+                            );
+                            let _ = told.send(Event::Progress { id, progress });
+                        })),
+                        ..Default::default()
+                    };
+                    archivefs_core::dat::rename_apply::gate_pause::during(pause, || {
+                        state.rollback()
+                    });
                 }
                 super::CanonicalOrganisationJobKind::Rescan => {
                     reporter.phase("Finding your game files", "folders", None);
@@ -1421,61 +2176,199 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::PersistentStateInventory {
             mut roots,
             snes9x_keys,
+            queued_at,
+            library_stamp,
+            change_epoch,
+            cancel,
             games,
             titles,
             generation,
         } => {
             #[allow(unused_mut)]
             let mut games = games;
-            // Names of games inside archives, from what the library already
-            // saved (no archive is opened here); a failure just means fewer
-            // name matches, never a wrong one.
-            #[cfg(not(test))]
-            if let Ok(path) = default_database_path()
-                && let Ok(database) = Database::open_read_only(&path)
-            {
-                let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
-                if let Ok(keys) = database.stored_member_keys_for_archives(&ids) {
-                    super::saves_states::fill_member_names(&mut games, &keys);
-                }
+            // A newer check or a save change made this one pointless.
+            macro_rules! stop_if_superseded {
+                () => {
+                    if cancel.load(Ordering::Relaxed) {
+                        log::info!("save centre: an older check stopped early");
+                        return Ok(Payload::SaveCheckSuperseded);
+                    }
+                };
             }
-            roots.extend(super::saves_states::configured_roots());
-            roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
-            let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
-            roots.extend(card_roots);
-            let state_names = archivefs_core::save_library::state_names::default_path()
-                .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
-                .unwrap_or_default();
-            #[allow(unused_mut)]
-            let mut inventory =
-                archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
-            inventory.keep_cards_as_cards();
-            inventory.warnings.extend(cards_unread);
-            // States EmuWiz saw written while it ran a game are tied to it.
+            log::info!(
+                "save centre: check waited {} ms in the queue",
+                queued_at.elapsed().as_millis()
+            );
+            // Every look of the check goes through this one gate (owner
+            // 2026-12-24: a drive that does not answer holds up nothing; real
+            // window: a look outside the gate held the check 144 s). Reading
+            // only: restore, backup, delete and adopt look again themselves.
+            let check_gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let gate: &archivefs_core::bounded_paths::PathGate = &check_gate;
+            // Which mount each save folder was on when it last answered: a
+            // folder gone with its whole drive (pulled out) is disconnected,
+            // its saves kept. EmuWiz's own small file, beside the kept list.
             #[cfg(not(test))]
-            if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
-                archivefs_core::save_library::state_origin::attach_recorded_games(
-                    &records,
-                    &mut inventory,
+            let mounts_file = super::saves_states::folder_mounts::default_path();
+            #[cfg(test)]
+            let mounts_file: Option<std::path::PathBuf> = None;
+            if let Some(path) = &mounts_file {
+                gate.remember_mounts(super::saves_states::folder_mounts::read(path));
+            }
+            archivefs_core::bounded_paths::with_gate(&check_gate, || {
+                // Where the Save Centre's wait goes, stage by stage (owner's
+                // real library: ~3 min before any save showed, 2026-12-23).
+                let started = std::time::Instant::now();
+                let mut stage_at = started;
+                let mut stage = |name: &str, count: usize| {
+                    let now = std::time::Instant::now();
+                    log::info!(
+                        "save centre: {name} took {} ms ({count})",
+                        now.duration_since(stage_at).as_millis()
+                    );
+                    stage_at = now;
+                };
+                // One gate for the whole check: a folder whose storage does not
+                // answer holds up nothing, from the first look on (real window
+                // 2026-12-24: its real path held the check 103 s).
+                roots.extend(super::saves_states::configured_roots(gate));
+                stage("emulator save folders", roots.len());
+                let keys = snes9x_keys.len();
+                roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
+                stage("EmuWiz Snes9x folders", keys);
+                // A folder on storage that hangs is named and left out; the rest
+                // are read (shared stuck-reader management, one gate per check).
+                let (answering, mut silent) = super::saves_states::roots_that_answer(
+                    roots,
+                    gate,
+                    super::saves_states::first_look,
                 );
-            }
-            let name_matches =
-                super::saves_states::name_matches(&inventory.records, &state_names, &games);
-            let suggestions =
-                super::saves_states::name_suggestions(&inventory.records, &games, &titles);
-            let content_hints = super::save_content_hints::content_hints(&inventory.records);
-            let modified = super::save_centre_rows::modified_times(&inventory.records);
-            Ok(Payload::PersistentStateInventory {
-                state_names,
-                name_matches,
-                suggestions,
-                content_hints,
-                modified,
-                inventory,
-                cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
-                adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
-                adopted: archivefs_core::sram_provenance::adopted_saves(),
-                generation,
+                roots = answering;
+                stage("save folders answering", silent.folders.len());
+                stop_if_superseded!();
+                let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
+                roots.extend(card_roots);
+                stage("memory cards found", roots.len());
+                stop_if_superseded!();
+                let state_names = archivefs_core::save_library::state_names::default_path()
+                    .map(|path| {
+                        archivefs_core::save_library::state_names::Associations::load(&path)
+                    })
+                    .unwrap_or_default();
+                #[allow(unused_mut)]
+                let mut inventory =
+                    archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
+                inventory.keep_cards_as_cards();
+                inventory.warnings.extend(cards_unread);
+                // Folders given up while being read: named and kept like the rest.
+                silent.add_noted(check_gate.not_answering(), gate);
+                silent.add_emulators(check_gate.jobs_not_answering());
+                // Drives forgotten meanwhile stay forgotten until they are back.
+                if let Some(path) = &mounts_file
+                    && let Err(error) = super::saves_states::folder_mounts::keep_checked(
+                        path,
+                        gate.remembered_mounts(),
+                        |drive| gate.has_mount(drive),
+                    )
+                {
+                    log::debug!("save centre: folder mounts not kept: {error}");
+                }
+                // A folder reached through a link: its saves were recorded
+                // under where it really is, so they are kept by that too.
+                let real: Vec<_> = silent
+                    .folders
+                    .iter()
+                    .map(|folder| check_gate.real_spelling(folder))
+                    .filter(|real| !silent.folders.contains(real))
+                    .collect();
+                silent.folders.extend(real);
+                let real: Vec<_> = silent
+                    .disconnected
+                    .iter()
+                    .map(|(folder, drive)| (check_gate.real_spelling(folder), drive.clone()))
+                    .filter(|real| !silent.disconnected.contains(real))
+                    .collect();
+                silent.disconnected.extend(real);
+                inventory.warnings.extend(silent.warnings.iter().cloned());
+                stage("saves read", inventory.records.len());
+                stop_if_superseded!();
+                // States EmuWiz saw written while it ran a game are tied to it.
+                #[cfg(not(test))]
+                if let Ok(records) =
+                    archivefs_core::save_library::state_origin::default_record_root()
+                {
+                    archivefs_core::save_library::state_origin::attach_recorded_games(
+                        &records,
+                        &mut inventory,
+                    );
+                }
+                stage("recorded games attached", inventory.records.len());
+                stop_if_superseded!();
+                // Built once for this check: each save is then a lookup, not a
+                // walk over every game in the library. Only when a save can be
+                // matched by name: with none, neither is needed (~0.3 s + ~2 s).
+                let index = if inventory
+                    .records
+                    .iter()
+                    .any(super::saves_states::matched_by_name)
+                {
+                    // Names of games inside archives, from what the library already
+                    // saved (no archive is opened here); a failure just means fewer
+                    // name matches, never a wrong one.
+                    #[cfg(not(test))]
+                    if let Some(keys) = member_keys_for(library_stamp, &games) {
+                        super::saves_states::fill_member_names(&mut games, &keys);
+                    }
+                    #[cfg(test)]
+                    let _ = library_stamp;
+                    stage("member names", games.len());
+                    archivefs_core::save_library::state_names::CandidateIndex::new(games.clone())
+                } else {
+                    archivefs_core::save_library::state_names::CandidateIndex::default()
+                };
+                let name_matches =
+                    super::saves_states::name_matches(&inventory.records, &state_names, &index);
+                stage("file-name matches", name_matches.len());
+                stop_if_superseded!();
+                let suggestions =
+                    super::saves_states::name_suggestions(&inventory.records, &games, &titles);
+                stage("name suggestions", games.len());
+                let content_hints = super::save_content_hints::content_hints(&inventory.records);
+                stage("content hints", content_hints.len());
+                let modified = super::save_centre_rows::modified_times(&inventory.records);
+                stage("modified times", inventory.records.len());
+                // Newest first: the save the person played last is at the top.
+                super::save_centre_rows::newest_first(&mut inventory.records, &modified);
+                // The console of each RetroArch card, from its header (kept by
+                // file, length and time, so unchanged cards are not opened again).
+                // Stops between cards when a newer check or a save change has
+                // made this one pointless.
+                let card_looks = super::save_centre_rows::card_looks(&inventory.records, &|| {
+                    cancel.load(Ordering::Relaxed)
+                });
+                stage("card kinds", card_looks.len());
+                stop_if_superseded!();
+                log::info!(
+                    "save centre: whole check took {} ms",
+                    started.elapsed().as_millis()
+                );
+                Ok(Payload::PersistentStateInventory {
+                    state_names,
+                    name_matches,
+                    suggestions,
+                    content_hints,
+                    modified,
+                    card_looks,
+                    change_epoch,
+                    inventory,
+                    silent: silent.folders,
+                    silent_emulators: silent.emulators,
+                    disconnected: silent.disconnected,
+                    cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
+                    adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
+                    adopted: archivefs_core::sram_provenance::adopted_saves(),
+                    generation,
+                })
             })
         }
         Command::SaveTracking(job) => Ok(Payload::SaveTracking(super::save_tracking::run(job))),
@@ -1485,23 +2378,17 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             game_content,
             generation,
         } => {
-            let restore_roots =
-                archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
-            let receipt_roots = restore_roots
-                .as_ref()
-                .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
-            let mut report = super::save_snapshots::load_history(
-                &root,
-                &targets,
-                &archivefs_core::save_snapshots::history::default_closure_observer(),
-                receipt_roots,
-            );
-            if let Some(content) = &game_content {
-                report.pre_cheat =
-                    super::save_snapshots::pre_cheat_backups(&root, content, &targets);
-                report.pre_cheat_undo =
-                    super::save_snapshots::pre_cheat_undo(&report.pre_cheat, receipt_roots);
-            }
+            // Reading only, through one gate: a save on a drive that does
+            // not answer is named and holds up nothing (owner 2026-12-24).
+            let gate = std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new());
+            let report = archivefs_core::bounded_paths::with_gate(&gate, || {
+                super::save_snapshots::history_report(
+                    &root,
+                    &targets,
+                    game_content.as_ref(),
+                    &archivefs_core::save_snapshots::history::default_closure_observer(),
+                )
+            });
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
@@ -1520,6 +2407,30 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             Ok(Payload::SaveLocalCopy { result, original })
         }
+        Command::UndoCheck { id, number, entry } => Ok(Payload::UndoCheck {
+            id,
+            number,
+            preview: Box::new(super::history_view::check_undo_safety(&entry)),
+            outlook: (entry.source == super::history_view::Source::CanonicalOrganisation).then(
+                || {
+                    archivefs_core::dat::rom_organisation::game_rename::undo_save_outlook(
+                        &entry.transaction,
+                    )
+                },
+            ),
+        }),
+        Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {
+            checked: archivefs_core::bounded_paths::with_gate(
+                &std::sync::Arc::new(archivefs_core::bounded_paths::PathGate::new()),
+                || {
+                    super::save_snapshots::untied_storage(
+                        &saves,
+                        &archivefs_core::save_snapshots::history::default_closure_observer(),
+                    )
+                },
+            ),
+            key,
+        }),
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),
@@ -1534,6 +2445,83 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             ),
         }),
     }
+}
+
+/// Archive member names, kept for the library they were read for.
+#[derive(Default)]
+struct KeptMemberNames {
+    library: Option<u64>,
+    keys: std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>,
+}
+
+impl KeptMemberNames {
+    /// The names for library number `library`: those kept when it is the
+    /// same library, otherwise `read` again. A failed read is not kept.
+    fn for_library(
+        &mut self,
+        library: u64,
+        read: impl FnOnce() -> Option<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>,
+    ) -> Option<std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>>
+    {
+        if self.library == Some(library) {
+            return Some(self.keys.clone());
+        }
+        let keys = std::sync::Arc::new(read()?);
+        self.library = Some(library);
+        self.keys = keys.clone();
+        Some(keys)
+    }
+}
+
+#[cfg(test)]
+mod kept_member_names_tests {
+    use super::KeptMemberNames;
+    use std::collections::HashMap;
+
+    /// ORACLE/review 2026-12-23: a rename keeps every game id, and a new
+    /// library could even reuse the old one's address; only its number says
+    /// it is another library. Names are read again for a new number, kept for
+    /// the same one, and a failed read is not kept.
+    #[test]
+    fn member_names_are_read_again_for_a_new_library_with_the_same_games() {
+        let mut kept = KeptMemberNames::default();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(HashMap::new())
+        };
+        assert!(kept.for_library(1, read).is_some());
+        assert!(kept.for_library(1, read).is_some());
+        assert_eq!(reads.get(), 1, "the same library is not read twice");
+        assert!(kept.for_library(2, read).is_some());
+        assert_eq!(
+            reads.get(),
+            2,
+            "a renamed library (same ids, new number) is read again"
+        );
+        assert!(kept.for_library(3, || None).is_none());
+        assert!(kept.for_library(3, read).is_some());
+        assert_eq!(reads.get(), 3, "a failed read is tried again");
+    }
+}
+
+/// The archive member names the library saved for `games`, read once per
+/// loaded library and kept: reading them for 146,952 games took 1.4-2 s of
+/// every Save Centre check (2026-12-23).
+#[cfg(not(test))]
+fn member_keys_for(
+    library: u64,
+    games: &[archivefs_core::save_library::state_names::Candidate],
+) -> Option<std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>> {
+    static KEPT: std::sync::Mutex<Option<KeptMemberNames>> = std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().ok()?;
+    kept.get_or_insert_with(KeptMemberNames::default)
+        .for_library(library, || {
+            let path = default_database_path().ok()?;
+            let database = Database::open_read_only(&path).ok()?;
+            let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
+            database.stored_member_keys_for_archives(&ids).ok()
+        })
 }
 
 /// The Activity/notice text for a scan that saved but left folders, or
@@ -1571,6 +2559,9 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
             first.detail.as_deref().unwrap_or("not read"),
             more_text(attention.len()),
         ));
+    }
+    if let Some(note) = &summary.arcade_check_note {
+        parts.push(note.clone());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -1759,18 +2750,83 @@ pub(super) fn load_library_with_catalogues(
         archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
     >,
 ) -> Result<Library, String> {
-    let start = Instant::now();
-    if !path.exists() {
-        return Ok(Library::default());
+    let (mut library, rest) = library_first_rows(path)?;
+    if let Some(rest) = rest {
+        library_add_the_rest(&mut library, rest, path, sources)?;
     }
-    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+    Ok(library)
+}
+
+/// How long each part of a library read took, for the debug log.
+struct PartTimes {
+    at: Instant,
+    parts: Vec<(&'static str, u128)>,
+}
+
+impl PartTimes {
+    fn new() -> Self {
+        log::debug!("gui_v2 library: first rows: started");
+        Self {
+            at: Instant::now(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// Ends the part named `name`, started at the last mark. Logged as it
+    /// ends, so the last line of a load that never finishes names the place
+    /// after it.
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        let ms = (now - self.at).as_millis();
+        log::debug!("gui_v2 library: first rows: {name} done, {ms} ms");
+        self.parts.push((name, ms));
+        self.at = now;
+    }
+
+    /// Says which part starts now (the parts are in a fixed order).
+    fn begin(&self, name: &'static str) {
+        log::debug!("gui_v2 library: first rows: {name} starts");
+    }
+
+    fn text(&self) -> String {
+        (self.parts.iter())
+            .map(|(name, ms)| format!("{name} {ms} ms"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// What the second part of a library read needs from the first.
+pub(super) struct LibraryRest {
+    database: Database,
+    gate: archivefs_core::bounded_paths::PathGate,
+    start: Instant,
+    /// The renames the first rows were split by (recorded, unchecked).
+    recorded: archivefs_core::catalogue_supersession::RecordedRenames,
+    /// The sources the first rows counted as current.
+    configured: std::collections::HashSet<i64>,
+}
+
+/// The first part of a library read: every game row, ready to select,
+/// scroll, search and open, with its catalogue results still to come
+/// ([`Library::checks_pending`]). `None` for the rest when there is no
+/// library file (nothing more to read).
+pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<LibraryRest>), String> {
+    let start = Instant::now();
+    let mut parts = PartTimes::new();
+    if !path.exists() {
+        return Ok((Library::default(), None));
+    }
     // A library from the version before is read as it is; the app asks
     // before upgrading it.
+    parts.begin("upgrade check and open");
     let upgrade =
         archivefs_core::pending_index_only_upgrade(path).map(|from| (path.to_path_buf(), from));
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
+    parts.mark("upgrade check and open");
     // The Library asks for installed games explicitly; every file tool reads
     // through loaders that never return them.
+    parts.begin("rows");
     let archives = database
         .load_library_archives()
         .map_err(|error| error.to_string())?;
@@ -1780,17 +2836,24 @@ pub(super) fn load_library_with_catalogues(
         .into_iter()
         .map(|row| (row.archive_id, row))
         .collect();
+    parts.mark("rows");
     // EmuWiz's own applied renames are evidence that an old row has moved. They
     // sit beside the database; nothing is written.
-    let renames = path
+    // What the journals record, no drive looked at: only which rows to show
+    // as an older location until the second part has the checked answer.
+    parts.begin("renames");
+    let recorded = path
         .parent()
         .map(|dir| {
-            archivefs_core::catalogue_supersession::applied_renames_from_journals(
+            archivefs_core::catalogue_supersession::applied_renames_recorded(
                 &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
             )
         })
         .unwrap_or_default();
+    let renames = recorded.for_display();
+    parts.mark("renames");
     // A source that is no longer configured is an old library location.
+    parts.begin("sources and set audits");
     let configured: std::collections::HashSet<i64> = database
         .list_source_folders()
         .map_err(|error| error.to_string())?
@@ -1814,10 +2877,126 @@ pub(super) fn load_library_with_catalogues(
     .filter(|result| !result.stale)
     .filter_map(|result| result.archive_id)
     .collect();
+    parts.mark("sources and set audits");
     // An old-location row is retired only when its path is confirmed absent;
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
+    parts.begin("rows built and sorted (old-location looks)");
     let gate = archivefs_core::bounded_paths::PathGate::new();
+    let mut library =
+        Library::with_history_retiring(archives, renames, Some(&configured), |path| {
+            let file = path.to_path_buf();
+            gate.ask(path, move || std::fs::symlink_metadata(file).err())
+                .flatten()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+    // Unknown is never treated as missing: every mark then counts as unconfirmed.
+    parts.mark("rows built and sorted");
+    // Storage is looked at in the second part: a drive or mount that is slow
+    // to answer never holds back the rows. Until then every row says
+    // "Checking storage…" and nothing about its file is decided.
+    library.mark_storage_pending();
+    parts.begin("reference inventory");
+    for game in &mut library.games {
+        game.installed_unchecked = installed
+            .get(&game.archive.id)
+            .is_some_and(|row| row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked);
+    }
+    library.installed = installed;
+    library.identity_context = super::library::IdentityContext {
+        inventory: crate::dat_catalogue_picker::reference_inventory(),
+        matched,
+    };
+    parts.mark("reference inventory");
+    library.upgrade = upgrade;
+    library.mark_checks_pending();
+    library.verification = super::library::VerificationCounts::of(&library.games);
+    parts.mark("counts");
+    library.load_ms = start.elapsed().as_millis();
+    log::debug!(
+        "gui_v2 library: first rows, {} games, {} ms",
+        library.games.len(),
+        library.load_ms
+    );
+    log::debug!("gui_v2 library: first rows parts: {}", parts.text());
+    Ok((
+        library,
+        Some(LibraryRest {
+            database,
+            gate,
+            start,
+            recorded,
+            configured,
+        }),
+    ))
+}
+
+/// The rest of a library read, onto the first part: multi-disc sets and
+/// every saved catalogue result, judged as before. Games keep their order.
+pub(super) fn library_add_the_rest(
+    library: &mut Library,
+    rest: LibraryRest,
+    path: &Path,
+    sources: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+) -> Result<(), String> {
+    let LibraryRest {
+        database,
+        gate,
+        start,
+        recorded,
+        configured,
+    } = rest;
+    // The checked renames (each folder looked at once, bounded). A journal
+    // held back (redirected, or its drive did not answer) no longer hides
+    // its rows: the split is made again from the checked answer.
+    let checked = path
+        .parent()
+        .map(|dir| {
+            let read =
+                archivefs_core::dat::rename_apply::journal::display_read::DisplayRead::begin();
+            let renames = archivefs_core::catalogue_supersession::applied_renames_from_journals(
+                &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            );
+            log::debug!(
+                "gui_v2 library: renames checked, {} folders looked at",
+                read.folders_looked_at()
+            );
+            renames
+        })
+        .unwrap_or_default();
+    if checked.as_slice() != recorded.for_display() {
+        log::info!(
+            "gui_v2 library: {} recorded renames, {} after checking; the list is split again",
+            recorded.for_display().len(),
+            checked.len()
+        );
+        library.split_again(&checked, Some(&configured), |path| {
+            let file = path.to_path_buf();
+            gate.ask(path, move || std::fs::symlink_metadata(file).err())
+                .flatten()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+    }
+    // First, and whatever follows: a later failure still knows its storage.
+    let looked = Instant::now();
+    library.set_storage(
+        &archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, &gate),
+    );
+    log::debug!(
+        "gui_v2 library: storage looked at after the first rows, {} ms",
+        looked.elapsed().as_millis()
+    );
+    // Every row the first part read (shown, older location, retired).
+    let archives: Vec<archivefs_core::PersistedArchive> = library
+        .games
+        .iter()
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|game| game.archive.clone())
+        .collect();
     // Saved sets are shown only while they still count. Reading them is
     // never a reason for the library not to load.
     let (mut saved_media_sets, saved_disc_files) =
@@ -1835,41 +3014,27 @@ pub(super) fn load_library_with_catalogues(
         &saved_media_sets,
         &gate,
     );
+    drop(archives);
     saved_media_sets.extend(confirmed);
-    let mut library =
-        Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
-            let file = path.to_path_buf();
-            gate.ask(path, move || std::fs::symlink_metadata(file).err())
-                .flatten()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        });
-    // Unknown is never treated as missing: every mark then counts as unconfirmed.
-    library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
-            |_| {
-                vec![FolderFinding {
-                    folder: "/".into(),
-                    state: FolderState::NotConfirmed,
-                }]
-            },
-        ),
-    );
-    for game in &mut library.games {
-        game.installed_unchecked = installed
-            .get(&game.archive.id)
-            .is_some_and(|row| row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked);
-    }
-    library.installed = installed;
+    library.disc_lines = std::sync::Arc::new(crate::multidisc_launch_view::disc_lines_of(
+        &saved_media_sets,
+    ));
     library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
     library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
     library.confirmed_orders_problem = confirmed_orders_problem;
-    library.identity_context = super::library::IdentityContext {
-        inventory: crate::dat_catalogue_picker::reference_inventory(),
-        matched,
-    };
     let dat_evidence = database
         .current_library_dat_evidence_within(sources, &gate)
         .map_err(|error| error.to_string())?;
+    // Descriptions and pictures only: a table that cannot be read leaves
+    // them out and never holds back verification.
+    let enrichments = match database.load_screenscraper_enrichments() {
+        Ok(enrichments) => enrichments,
+        Err(error) => {
+            log::warn!("gui_v2 library: ScreenScraper details were not read: {error}");
+            library.details_unavailable = true;
+            Vec::new()
+        }
+    };
     // Current source and content evidence is shared with Game Details.
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
@@ -1885,6 +3050,7 @@ pub(super) fn load_library_with_catalogues(
                         .map(|entry| entry.game_name.clone())
                         .collect(),
                     sha1: dat_evidence.content_sha1.get(&archive_id).cloned(),
+                    sha256: dat_evidence.content_sha256.get(&archive_id).cloned(),
                 }));
         }
     }
@@ -1914,15 +3080,12 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].dat_state = Some(state);
         }
     }
-    for enrichment in database
-        .load_screenscraper_enrichments()
-        .map_err(|error| error.to_string())?
-    {
+    for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
             library.games[index].screenscraper = Some(enrichment);
         }
     }
-    library.upgrade = upgrade;
+    library.checks_done();
     library.verification = super::library::VerificationCounts::of(&library.games);
     library.load_ms = start.elapsed().as_millis();
     log::debug!(
@@ -1930,11 +3093,18 @@ pub(super) fn load_library_with_catalogues(
         library.games.len(),
         library.load_ms
     );
-    Ok(library)
+    Ok(())
 }
 
 fn load_detail(game: &Game) -> Result<Detail, String> {
-    let metadata = fs::metadata(&game.archive.absolute_path).ok();
+    // A mount that does not answer is given up after a few seconds (the file
+    // then counts as changed: no saved region), never holding the lane.
+    let path = game.archive.absolute_path.clone();
+    let metadata = archivefs_core::bounded_paths::PathGate::new()
+        .ask(&game.archive.absolute_path, move || {
+            fs::metadata(&path).ok()
+        })
+        .flatten();
     let unchanged = metadata.as_ref().is_some_and(|metadata| {
         Some(metadata.len()) == game.archive.size_bytes
             && metadata
@@ -2026,7 +3196,7 @@ pub(super) fn create_mount_root_at(expected: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn preferences_path() -> Result<PathBuf, String> {
+pub(super) fn preferences_path() -> Result<PathBuf, String> {
     archivefs_core::app_dirs::config_path(archivefs_core::app_dirs::GUI_PREFERENCES_FILE)
         .map_err(|error| error.to_string())
 }
@@ -2066,7 +3236,18 @@ mod duplicate_undo_tests;
 /// are found, classified and shown; nothing is rewritten, sealed, moved or
 /// created to display them. Only trusted sealed records can offer Undo.
 pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -> Payload {
+    // For showing History: each folder looked at once, bounded; a folder
+    // that does not answer holds back only the journals naming it. Every
+    // Undo checks its own journal again, directly, before it changes a file.
+    let read = archivefs_core::dat::rename_apply::journal::display_read::DisplayRead::begin();
+    let looked = Instant::now();
     let found = archivefs_core::dat::rename_apply::seal::history_evidence(journal_dir, legacy_dirs);
+    log::debug!(
+        "gui_v2 history: rename history read, {} folders looked at, {} ms",
+        read.folders_looked_at(),
+        looked.elapsed().as_millis()
+    );
+    drop(read);
     let mut duplicates = Vec::new();
     let mut playing_libraries = Vec::new();
     let mut organisations = Vec::new();
@@ -2097,11 +3278,15 @@ pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -
             _ => organisations.push(transaction),
         }
     }
+    // From the journals just read (bounded), never a second read: a drive
+    // that does not answer must not hold History back.
+    let interrupted_renames = super::organise::interrupted_renames(journal_dir, &organisations);
     Payload::RepairHistory {
         duplicates,
         playing_libraries,
         organisations,
         mame_reconstructions,
         evidence,
+        interrupted_renames,
     }
 }

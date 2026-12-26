@@ -277,7 +277,7 @@ fn check_grant_path(path: &Path) -> Result<(), InstallationError> {
     let text = path
         .to_str()
         .ok_or_else(|| unsafe_grant("path is not UTF-8"))?;
-    if text.contains([':', '\0', '\n']) {
+    if text.contains([':', '\0', '\n', '\\']) {
         return Err(unsafe_grant(
             "path contains a character Flatpak would misparse",
         ));
@@ -286,10 +286,12 @@ fn check_grant_path(path: &Path) -> Result<(), InstallationError> {
     if trimmed.is_empty() || BROAD_ROOTS.contains(&trimmed) {
         return Err(unsafe_grant("path is a broad host location"));
     }
-    if let Some(home) = std::env::var_os("HOME")
-        && Path::new(&home) == path
-    {
-        return Err(unsafe_grant("path is the home directory"));
+    if let Some(home) = std::env::var_os("HOME") {
+        // As written and as it really is (`/home` may be a link).
+        let real = std::fs::canonicalize(&home).ok();
+        if Path::new(&home) == path || real.as_deref() == Some(path) {
+            return Err(unsafe_grant("path is the home directory"));
+        }
     }
     Ok(())
 }

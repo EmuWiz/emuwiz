@@ -61,6 +61,10 @@ impl Fixture {
 
     /// Saves a verified match whose proof is the file as it is now.
     fn verify(&mut self, path: &Path, id: i64) {
+        self.verify_with(path, id, DatEcosystem::NoIntro);
+    }
+
+    fn verify_with(&mut self, path: &Path, id: i64, ecosystem: DatEcosystem) {
         let persisted = PersistedLibraryDatIdentity {
             verification_state: DatVerificationState::VerifiedSingleMatch {
                 algorithm: "SHA-1".into(),
@@ -68,7 +72,7 @@ impl Fixture {
             source: DatSourceProvenance {
                 source_id: SOURCE.into(),
                 source_name: "NES".into(),
-                ecosystem: Some(DatEcosystem::NoIntro),
+                ecosystem: Some(ecosystem),
                 variant: None,
                 source_revision: Some("v1".into()),
                 catalogue_sha256: Some(CATALOGUE_SHA256.into()),
@@ -109,6 +113,8 @@ impl Fixture {
             disc_members: Vec::new(),
             disc_member_hashes: Vec::new(),
             audit_file: FileFingerprint::observe(path),
+            raw_disks_as_dim: false,
+            person_choice: None,
         };
         self.database
             .persist_library_dat_identity(id, &persisted)
@@ -151,6 +157,7 @@ fn configure_at(content: &mut RommVerifiedContent, dat: &Path) {
             kind: DatSourceKind::File,
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
+            needs_system: false,
         },
     );
     content.catalogues_read.insert(SOURCE.into());
@@ -217,6 +224,27 @@ fn a_verified_game_finds_the_one_romm_game_holding_its_content() {
         hit.platform,
         crate::identity_source::romm::hash_match::RommPlatformAgreement::Agrees
     );
+}
+
+/// The short code of a MAME software list is no title to look for in RomM.
+#[test]
+fn a_software_lists_short_code_is_no_verified_title() {
+    for (ecosystem, titles) in [
+        (DatEcosystem::MAMESoftwareList, 0),
+        (DatEcosystem::NoIntro, 1),
+    ] {
+        let mut fixture = Fixture::new();
+        let (path, id) = fixture.game("Game.nes", b"test");
+        fixture.verify_with(&path, id, ecosystem);
+        let mut matcher = fixture.matcher(vec![romm(7, "nes", SHA1_TEST)], true);
+        let RommContentLookup::Searched {
+            verified_titles, ..
+        } = matcher.content.find(&path).unwrap()
+        else {
+            panic!("looked up by its content");
+        };
+        assert_eq!(verified_titles.len(), titles, "{ecosystem:?}");
+    }
 }
 
 #[test]
@@ -475,6 +503,7 @@ fn a_managed_catalogue_updated_to_a_new_snapshot_is_a_change() {
             kind: DatSourceKind::File,
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
+            needs_system: false,
         },
     );
     matcher.content.catalogues_read.insert(SOURCE.into());

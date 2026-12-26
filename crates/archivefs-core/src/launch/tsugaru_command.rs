@@ -147,7 +147,7 @@ pub fn build_tsugaru_command_plan(
             LaunchBlockerKind::TsugaruFirmwareMissing,
             "Tsugaru ROM/firmware assets are missing",
         )),
-        FirmwareReadiness::Unknown => blockers.push(blocker(
+        FirmwareReadiness::Unknown | FirmwareReadiness::EmulatorChooses => blockers.push(blocker(
             LaunchBlockerKind::TsugaruFirmwareUnavailable,
             "Tsugaru ROM/firmware readiness is unknown",
         )),

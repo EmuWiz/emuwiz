@@ -66,6 +66,13 @@ pub(super) struct EnvironmentSnapshot {
     pub identification_data_ready: bool,
     pub dat_setup: Option<archivefs_core::dat::catalogue_selection::setup_status::DatSetupStatus>,
     pub lifecycle: Vec<EmulatorLifecycleProjection>,
+    /// What this check found about chosen programs its scan did not list
+    /// (a folder that isn't available, a link). Read here, off the window
+    /// thread; the card only shows it.
+    pub lifecycle_chosen_notes: BTreeMap<String, crate::emulator_install_choice::ChosenNote>,
+    /// The installation choices this check looked at. A choice made since
+    /// is shown as still being checked, never as gone.
+    pub lifecycle_checked_choices: BTreeMap<String, crate::emulator_install_choice::Choice>,
     /// libretro core names found in the usual core folders (read once, here).
     pub retroarch_cores: std::collections::BTreeSet<String>,
     /// The same names kept apart per RetroArch (system or Flatpak), so a
@@ -81,6 +88,129 @@ pub(super) struct EnvironmentSnapshot {
     pub starter_config_path: Option<PathBuf>,
     /// The configured mount root, when it is missing and can be created.
     pub creatable_mount_root: Option<PathBuf>,
+    /// What Play really does for each emulator (lowercase id), asked of Play's
+    /// own resolver on this worker. One state per emulator, whatever the
+    /// Doctor findings say; an emulator absent here has not been wired yet.
+    pub play_states: BTreeMap<String, PlayState>,
+}
+
+/// What Play does for one emulator, in the words a player sees. The
+/// Emulators and Setup pages read it (their change follows this one).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlayState {
+    pub kind: PlayStateKind,
+    /// The plain sentence for a card that is not ready; when ready, a note that
+    /// Play picked the copy itself, else empty.
+    pub sentence: String,
+    /// Which installed copy Play starts, in plain words (ready only).
+    pub starts: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlayStateKind {
+    Ready,
+    ChooseOne,
+    NeedsAttention,
+    NotInstalled,
+}
+
+impl PlayState {
+    pub(super) fn from_play_copy<P>(
+        emulator: &str,
+        copy: &crate::emulator_setup::play_copy::PlayCopy<P>,
+    ) -> Self {
+        use crate::emulator_setup::play_copy::PlayCopy;
+        let kind = match copy {
+            PlayCopy::Exact(..) => PlayStateKind::Ready,
+            PlayCopy::ChooseOne { .. } => PlayStateKind::ChooseOne,
+            PlayCopy::NotFound => PlayStateKind::NotInstalled,
+            PlayCopy::ChosenUnusable { .. } | PlayCopy::ChoicesUnreadable { .. } => {
+                PlayStateKind::NeedsAttention
+            }
+        };
+        Self {
+            kind,
+            // Not ready: why. Ready: a note when Play picked the copy itself
+            // (the one last played with), empty otherwise.
+            sentence: copy.sentence(emulator).unwrap_or_else(|| {
+                copy.same_copy()
+                    .and_then(|same| {
+                        use archivefs_core::emulator_install_choice::Found;
+                        use archivefs_core::launch::installation::LaunchInstallation;
+                        let started = match &same.launch {
+                            LaunchInstallation::Flatpak { app_id } => Found::Flatpak(app_id),
+                            _ => Found::Program(&same.program),
+                        };
+                        archivefs_core::emulator_install_choice::auto_pick_reason(
+                            &emulator.to_ascii_lowercase(),
+                            started,
+                        )
+                    })
+                    .unwrap_or_default()
+            }),
+            starts: copy
+                .same_copy()
+                .map(|same| same.program.display().to_string()),
+        }
+    }
+}
+
+/// Play's answer for every emulator that has one, read on this worker.
+fn play_states() -> BTreeMap<String, PlayState> {
+    use crate::emulator_setup::play_copy as pc;
+    let overrides = crate::emulator_setup_overrides::EmulatorPathOverrides::load();
+    let mut states = BTreeMap::new();
+    let mut put = |id: &str, _name: &str, state: PlayState| {
+        states.insert(id.to_string(), state);
+    };
+    put(
+        "dolphin",
+        "Dolphin",
+        PlayState::from_play_copy("Dolphin", &pc::dolphin_play_copy_now()),
+    );
+    put(
+        "melonds",
+        "melonDS",
+        PlayState::from_play_copy("melonDS", &pc::melonds_play_copy_now()),
+    );
+    put(
+        "pcsx2",
+        "PCSX2",
+        PlayState::from_play_copy("PCSX2", &pc::pcsx2_play_copy_now()),
+    );
+    put(
+        "ppsspp",
+        "PPSSPP",
+        PlayState::from_play_copy("PPSSPP", &pc::ppsspp_play_copy_now(&overrides)),
+    );
+    put(
+        "rpcs3",
+        "RPCS3",
+        PlayState::from_play_copy("RPCS3", &pc::rpcs3_play_copy_now(&overrides)),
+    );
+    put(
+        "cemu",
+        "Cemu",
+        PlayState::from_play_copy("Cemu", &pc::cemu_play_copy_now()),
+    );
+    put(
+        "xemu",
+        "xemu",
+        PlayState::from_play_copy("xemu", &pc::xemu_play_copy_now(&overrides)),
+    );
+    put(
+        "duckstation",
+        "DuckStation",
+        PlayState::from_play_copy("DuckStation", &pc::duckstation_play_copy_now(&overrides)),
+    );
+    put(
+        "vice",
+        "VICE",
+        PlayState::from_play_copy("VICE", &pc::vice_play_copy_now()),
+    );
+    states
 }
 
 impl EnvironmentSnapshot {
@@ -140,6 +270,8 @@ impl Default for EnvironmentSnapshot {
             identification_data_ready: false,
             dat_setup: None,
             lifecycle: Vec::new(),
+            lifecycle_chosen_notes: BTreeMap::new(),
+            lifecycle_checked_choices: BTreeMap::new(),
             retroarch_cores: std::collections::BTreeSet::new(),
             retroarch_cores_by_install: Default::default(),
             legacy_config_present: false,
@@ -149,13 +281,81 @@ impl Default for EnvironmentSnapshot {
             active_data_root: None,
             starter_config_path: None,
             creatable_mount_root: None,
+            play_states: BTreeMap::new(),
         }
     }
 }
 
-/// Gather all filesystem/process probes used by the v2 onboarding and Doctor.
-/// This is called only from the existing GUI-v2 background worker.
+/// What the Setup page says about the library database. Read on the
+/// backend's queue, so never beside a load, upgrade or restore the queue
+/// runs; repair and recovery have workers of their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DatabaseFacts {
+    pub schema: Option<i64>,
+    pub error: Option<String>,
+    pub upgrade_required: bool,
+}
+
+impl DatabaseFacts {
+    pub(super) fn read() -> Self {
+        let data_path = archivefs_core::default_database_path().ok();
+        let present = data_path.as_deref().is_some_and(path_present);
+        let (schema, error) = if present {
+            // The schema number only: no full check of every page, which
+            // took seconds on a large library and would hold the queue.
+            let health = data_path
+                .as_deref()
+                .map(archivefs_core::check_database_health);
+            let schema = health.as_ref().and_then(|health| health.schema_version);
+            let error = health.as_ref().and_then(|health| {
+                if health.never_set_up() {
+                    return health
+                        .error
+                        .as_deref()
+                        .map(|error| super::error_summary::plain_error(error).summary);
+                }
+                ((!health.database_opens || health.error.is_some()) && schema.is_none())
+                    .then(|| "The library database could not be opened safely.".to_string())
+            });
+            (schema, error)
+        } else {
+            (None, None)
+        };
+        // An index-only upgrade is asked about above the page; the library
+        // opens without it.
+        let upgrade_required = schema
+            .is_some_and(|schema| schema < archivefs_core::latest_schema_version())
+            && data_path
+                .as_deref()
+                .and_then(archivefs_core::pending_index_only_upgrade)
+                .is_none();
+        Self {
+            schema,
+            error,
+            upgrade_required,
+        }
+    }
+}
+
+impl EnvironmentSnapshot {
+    pub(super) fn set_database(&mut self, facts: DatabaseFacts) {
+        self.database_schema = facts.schema;
+        self.database_error = facts.error;
+        self.database_upgrade_required = facts.upgrade_required;
+    }
+}
+
+/// Gather all filesystem/process probes used by the v2 onboarding and Doctor,
+/// except the library database (see [`DatabaseFacts`]). Runs on its own
+/// thread beside the GUI-v2 background queue.
 pub(super) fn gather() -> EnvironmentSnapshot {
+    let began = std::time::Instant::now();
+    let step = |name: &str| {
+        log::debug!(
+            "Setup check: {name} done at {} ms",
+            began.elapsed().as_millis()
+        );
+    };
     let config_path = archivefs_core::default_config_path().ok();
     let data_path = archivefs_core::default_database_path().ok();
     let config_present = config_path.as_deref().is_some_and(path_present);
@@ -171,6 +371,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             .and_then(|path| path.parent())
             .map(PathBuf::from)
     });
+    step("diagnostics");
     let active_data_root = data_path
         .as_ref()
         .and_then(|path| path.parent().map(PathBuf::from));
@@ -178,21 +379,23 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let (source_count, available_sources, unavailable_sources, source_error) =
         match archivefs_core::load_source_folder_configs_default() {
             Ok(sources) => {
-                let unavailable = sources
+                // Each enabled source looked at once (through the gate).
+                let (present, unavailable): (Vec<_>, Vec<_>) = sources
                     .iter()
-                    .filter(|source| source.enabled && !path_present(&source.path))
+                    .filter(|source| source.enabled)
+                    .partition(|source| path_present(&source.path));
+                let unavailable = unavailable
+                    .into_iter()
                     .map(|source| source.path.clone())
                     .collect::<Vec<_>>();
-                let available = sources
-                    .iter()
-                    .filter(|source| source.enabled && path_present(&source.path))
-                    .count();
+                let available = present.len();
                 (sources.len(), available, unavailable, None)
             }
             Err(_error) if !config_present => (0, 0, Vec::new(), None),
             Err(error) => (0, 0, Vec::new(), Some(error.to_string())),
         };
 
+    step("sources");
     crate::dat_catalogue_picker::check_unchecked_catalogues_at_startup();
     let dat_setup = crate::dat_catalogue_picker::load_inventory_snapshot()
         .ok()
@@ -206,19 +409,14 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let identification_data_count = dat_setup.as_ref().map_or(0, |status| status.configured);
     let identification_data_ready = dat_setup.as_ref().is_some_and(|status| status.ready > 0);
 
-    let lifecycle = lifecycle_projections();
+    step("catalogues");
+    let (lifecycle, lifecycle_chosen_notes, lifecycle_checked_choices) = lifecycle_projections();
+    step("emulator installations");
     let retroarch_cores = installed_retroarch_cores();
-    let (database_schema, database_error) = if database_present {
-        let report = data_path.as_deref().map(archivefs_core::diagnose_database);
-        let schema = report.as_ref().and_then(|report| report.schema_version);
-        let error = report.as_ref().and_then(|report| {
-            (!report.diagnostics.is_empty() && schema.is_none())
-                .then(|| "The library database could not be opened safely.".to_string())
-        });
-        (schema, error)
-    } else {
-        (None, None)
-    };
+    step("RetroArch cores");
+    // The library database itself is looked at by `DatabaseFacts::read`, on
+    // the queue after loading: never while a load, upgrade, repair or
+    // restore has it open.
     let required_schema = archivefs_core::latest_schema_version();
 
     let (legacy_config_present, legacy_data_present, both_roots_conflict) = legacy_roots();
@@ -234,13 +432,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             .then(|| report.mount_root.clone())
             .flatten()
     });
-    // An index-only upgrade is asked about above the page; the library opens
-    // without it.
-    let database_upgrade_required = database_schema.is_some_and(|schema| schema < required_schema)
-        && data_path
-            .as_deref()
-            .and_then(archivefs_core::pending_index_only_upgrade)
-            .is_none();
+    let (database_schema, database_error, database_upgrade_required) = (None, None, false);
     EnvironmentSnapshot {
         config_path,
         data_path,
@@ -258,6 +450,8 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         identification_data_ready,
         dat_setup,
         lifecycle,
+        lifecycle_chosen_notes,
+        lifecycle_checked_choices,
         retroarch_cores: retroarch_cores.merged(),
         retroarch_cores_by_install: retroarch_cores,
         legacy_config_present,
@@ -267,6 +461,11 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         active_data_root,
         starter_config_path,
         creatable_mount_root,
+        play_states: {
+            let states = play_states();
+            step("what Play does for each emulator");
+            states
+        },
     }
 }
 
@@ -305,14 +504,25 @@ fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
     cores
 }
 
+/// Through the storage gate: a folder on a drive that does not answer is
+/// counted as not available now, never waited on.
 fn path_present(path: &std::path::Path) -> bool {
-    match fs::symlink_metadata(path) {
+    let asked = path.to_path_buf();
+    archivefs_core::look_through_a_gate(path, move || match fs::symlink_metadata(&asked) {
         Ok(_) => true,
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
+    })
+    .unwrap_or(false)
 }
 
-fn lifecycle_projections() -> Vec<EmulatorLifecycleProjection> {
+/// The emulators Setup lists, with the saved installation choices applied,
+/// what was found about chosen programs the scan did not list, and the
+/// choices looked at. On the setup check's worker.
+fn lifecycle_projections() -> (
+    Vec<EmulatorLifecycleProjection>,
+    BTreeMap<String, crate::emulator_install_choice::ChosenNote>,
+    BTreeMap<String, crate::emulator_install_choice::Choice>,
+) {
     let overrides = crate::emulator_setup_overrides::EmulatorPathOverrides::load();
     let mut selected_bindings = crate::emulator_setup_overrides::OverridableEmulator::ALL
         .into_iter()
@@ -357,9 +567,11 @@ fn lifecycle_projections() -> Vec<EmulatorLifecycleProjection> {
             ));
         }
     }
-    crate::emulator_install_choice::apply(&mut projections, &crate::emulator_install_choice::all());
+    let choices = crate::emulator_install_choice::all();
+    let notes = crate::emulator_install_choice::add_chosen_programs(&mut projections, &choices);
+    crate::emulator_install_choice::apply(&mut projections, &choices, &choices);
     projections.sort_by(|left, right| left.emulator_id.cmp(&right.emulator_id));
-    projections
+    (projections, notes, choices)
 }
 
 /// RetroArch's own saved installation choice (the same sidecar launch
@@ -405,6 +617,29 @@ fn legacy_roots() -> (bool, bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_on_a_silent_drive_counts_as_not_available_without_waiting() {
+        use archivefs_core::bounded_paths::{PathGate, with_gate};
+        use archivefs_core::repair::duplicate_storage::StorageMap;
+        let mounted = "/environment-silent-drive-test";
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let source = std::path::PathBuf::from(format!("{mounted}/games"));
+        assert_eq!(gate.ask(&source, move || held.recv().is_ok()), None);
+        let started = std::time::Instant::now();
+        assert!(!with_gate(&gate, || path_present(&source)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let here = tempfile::tempdir().unwrap();
+        assert!(path_present(here.path()));
+        release.send(()).unwrap();
+    }
 
     #[test]
     fn a_default_snapshot_is_conservative_and_not_fresh_when_legacy_exists() {

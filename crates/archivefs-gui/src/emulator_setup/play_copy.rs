@@ -476,6 +476,8 @@ pub(crate) fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscov
 pub(crate) struct XemuPlayInputs {
     pub(crate) chosen: Option<PathBuf>,
     pub(crate) remembered: Option<String>,
+    /// The xemu setup the saved choice for the Xbox system names.
+    pub(crate) choice: Option<String>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -489,7 +491,14 @@ impl XemuPlayInputs {
             .ok()
             .and_then(|all| all.into_iter().find(|one| one.adapter == "xemu"))
             .map(|one| one.profile_id);
-        Self { chosen, remembered }
+        let choice = super::readiness_input::xemu_system_choice(
+            crate::launch_readiness_page::launch_choice::LaunchChoiceState::load_default().inputs(),
+        );
+        Self {
+            chosen,
+            remembered,
+            choice,
+        }
     }
 
     /// Play's xemu roots (`xemu_launch_roots` with Play's own arguments).
@@ -503,7 +512,13 @@ impl XemuPlayInputs {
         &self,
         roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     ) -> archivefs_core::launch::play_installation::PlayInstallation {
-        archivefs_core::launch::play_installation::xemu_play_uses(roots, self.remembered.as_deref())
+        archivefs_core::launch::play_installation::xemu_play_uses_with(
+            roots,
+            archivefs_core::launch::XemuDecisionInputs {
+                choice_profile: self.choice.as_deref(),
+                remembered: self.remembered.as_deref(),
+            },
+        )
     }
 }
 
@@ -780,6 +795,154 @@ pub(crate) fn cemu_play_copy_now() -> PlayCopy<CemuProfile> {
         Ok(roots) => cemu_play_copy(&roots, &saved),
         Err(_) => decide(Vec::new(), 0, &saved),
     }
+}
+
+/// xemu, with Play's own binding (`resolve_xemu_native_launch_binding`).
+pub(crate) fn xemu_play_copy(
+    roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<archivefs_core::patch_manager::XemuProfile> {
+    use archivefs_core::patch_manager::{
+        XemuLaunchBlockerKind, discover_xemu_profiles, resolve_xemu_native_launch_binding,
+    };
+    let answers = discover_xemu_profiles(roots)
+        .profiles
+        .into_iter()
+        .map(
+            |profile| match resolve_xemu_native_launch_binding(&profile) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: profile.configuration_path.clone(),
+                    program: binding.executable,
+                    launch: LaunchInstallation::Native,
+                    profile,
+                }),
+                Err(blocker) if blocker.kind == XemuLaunchBlockerKind::AmbiguousExecutable => {
+                    Bound::Ambiguous
+                }
+                Err(_) => Bound::Unusable,
+            },
+        )
+        .collect();
+    decide_bound(answers, saved)
+}
+
+/// VICE: one answer per program Play could start. VICE keeps no settings
+/// folder of its own that Play binds, so the program's folder stands in.
+pub(crate) fn vice_play_copy(
+    roots: &archivefs_core::patch_manager::ViceProfileDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<archivefs_core::patch_manager::ViceProfile> {
+    use archivefs_core::patch_manager::{
+        discover_vice_profiles, resolve_vice_native_launch_binding,
+    };
+    let answers = discover_vice_profiles(roots)
+        .profiles
+        .into_iter()
+        .map(
+            |profile| match resolve_vice_native_launch_binding(&profile) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: binding
+                        .executable
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default(),
+                    program: binding.executable,
+                    launch: LaunchInstallation::Native,
+                    profile,
+                }),
+                Err(_) => Bound::Unusable,
+            },
+        )
+        .collect();
+    decide_bound(answers, saved)
+}
+
+/// DuckStation, from the one resolver Play and every page share
+/// (`select_for_launch`): its authorised pair that the launch binding can
+/// start is the copy; a refusal says why in words.
+pub(crate) fn duckstation_play_copy(
+    inputs: &super::profile_resolution::DuckStationResolutionInputs,
+    saved: &SavedChoice,
+) -> PlayCopy<archivefs_core::patch_manager::DuckStationProfile> {
+    use super::profile_resolution::{DuckStationLaunchAuthority, select_for_launch};
+    use archivefs_core::patch_manager::resolve_duckstation_native_launch_binding;
+    if let Some(kept_copy) = saved.unreadable.clone() {
+        return PlayCopy::ChoicesUnreadable { kept_copy };
+    }
+    let selection = select_for_launch(inputs);
+    let mut startable = selection.discovery.profiles.iter().filter_map(|profile| {
+        resolve_duckstation_native_launch_binding(profile, &selection.roots)
+            .ok()
+            .map(|binding| (profile, binding))
+    });
+    let first = startable.next();
+    let many = startable.next().is_some();
+    match (&selection.authority, first) {
+        (DuckStationLaunchAuthority::Authorised { .. }, Some((profile, binding))) if !many => {
+            PlayCopy::Exact(
+                profile.clone(),
+                SameCopy {
+                    folder: profile.configuration_path.clone(),
+                    program: binding.executable,
+                    launch: binding.installation,
+                    data: None,
+                },
+            )
+        }
+        (DuckStationLaunchAuthority::Authorised { .. }, Some(_)) => PlayCopy::ChooseOne {
+            copies: selection.discovery.profiles.len().max(2),
+        },
+        (DuckStationLaunchAuthority::Refused { reason }, _) if saved.chosen.is_some() => {
+            PlayCopy::ChosenUnusable {
+                reason: reason.clone(),
+            }
+        }
+        (DuckStationLaunchAuthority::Refused { .. }, _)
+            if selection.discovery.profiles.len() > 1 =>
+        {
+            PlayCopy::ChooseOne {
+                copies: selection.discovery.profiles.len(),
+            }
+        }
+        _ => PlayCopy::NotFound,
+    }
+}
+
+/// The xemu Play uses now, with Setup's `overrides`. Production only.
+pub(crate) fn xemu_play_copy_now(
+    overrides: &EmulatorPathOverrides,
+) -> PlayCopy<archivefs_core::patch_manager::XemuProfile> {
+    let saved = SavedChoice::current("xemu");
+    match super::readiness_input::xemu_launch_roots(
+        overrides.executable(OverridableEmulator::Xemu),
+        managed_appimages("xemu"),
+    ) {
+        Some(roots) => xemu_play_copy(&roots, &saved),
+        None => decide(Vec::new(), 0, &saved),
+    }
+}
+
+/// The DuckStation Play uses now, with Setup's `overrides`. Production only.
+pub(crate) fn duckstation_play_copy_now(
+    overrides: &EmulatorPathOverrides,
+) -> PlayCopy<archivefs_core::patch_manager::DuckStationProfile> {
+    let saved = SavedChoice::current("duckstation");
+    match super::profile_resolution::DuckStationResolutionInputs::from_environment(
+        overrides,
+        &managed_appimages("DuckStation"),
+    ) {
+        Ok(inputs) => duckstation_play_copy(&inputs, &saved),
+        Err(_) => decide(Vec::new(), 0, &saved),
+    }
+}
+
+/// The VICE Play uses now. Production only.
+pub(crate) fn vice_play_copy_now() -> PlayCopy<archivefs_core::patch_manager::ViceProfile> {
+    let saved = SavedChoice::current("vice");
+    vice_play_copy(
+        &archivefs_core::patch_manager::ViceProfileDiscoveryRoots::from_environment(),
+        &saved,
+    )
 }
 
 #[cfg(test)]

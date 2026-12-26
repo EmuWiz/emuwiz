@@ -20,6 +20,7 @@ use crate::ui::{
 use archivefs_core::save_library::pre_cheat::is_pre_cheat;
 use archivefs_core::{
     game_identity::IdentityStatus,
+    memory_card_inventory::restore_guard::LeasePatience,
     persistent_state_inventory::{
         PersistentStateRecord, PersistentStateType, SAVE_STATE_VERSION_WARNING, StateEmulator,
     },
@@ -28,7 +29,7 @@ use archivefs_core::{
         SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
         history::{
             SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, history_for_location,
-            nearest_existing_directory, snapshot_closure_supported, snapshot_emulator_use,
+            nearest_existing_directory, snapshot_closure_supported, snapshot_emulator_use_within,
         },
         tree_restore::safety::{FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider},
     },
@@ -109,6 +110,9 @@ pub(super) struct LocalCopyState {
     pub(super) job: Option<u64>,
     /// The save the running or last copy was made from.
     pub(super) original: Option<PathBuf>,
+    /// That save is listed under the game only by its file name: the copy is
+    /// not remembered as a working copy and claims no owner.
+    pub(super) untied: bool,
     pub(super) result: Option<
         Result<
             archivefs_core::save_storage_guard::LocalCopy,
@@ -131,17 +135,63 @@ pub(super) struct SnapshotReport {
     /// after the app restarts.
     pub(super) pre_cheat_undo:
         BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
+    /// Why this game's saves or backups could not be read (a save's folder
+    /// gone, the backups' folder unreadable): then nothing is listed.
+    pub(super) unreadable: Option<String>,
+    /// Saves of this game whose folder cannot be read now, with the reason:
+    /// nothing of them is offered; this game's other saves are.
+    pub(super) unreadable_saves: BTreeMap<PathBuf, String>,
+}
+
+/// The drive check of the battery saves listed under the game only by their
+/// file name. Its own job, off the shared queue: a drive that never answers
+/// holds up nothing else on the page.
+#[derive(Default)]
+pub(super) struct UntiedState {
+    pub(super) job: Option<u64>,
+    /// (game, inventory generation) the check is for.
+    pub(super) for_key: Option<(i64, u64)>,
+    /// Keyed by path: why each cannot be changed where it is (`None` on an
+    /// ordinary drive). A save missing here has no answer (yet).
+    pub(super) checked:
+        BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
 }
 
 #[derive(Default)]
 pub(super) struct SnapshotPanelState {
     pub(super) local_copy: LocalCopyState,
+    pub(super) untied: UntiedState,
     /// EmuWiz's managed snapshot root. `None` in tests unless a fixture sets it.
     pub(super) root: Option<PathBuf>,
     pub(super) root_resolved: bool,
+    /// The screen pass the Saves page was last drawn in: a page opened
+    /// again (not drawn in the pass before) reads its list afresh.
+    pub(super) drawn_in: Option<u64>,
     /// (game, inventory generation) the current report belongs to.
     pub(super) loaded_for: Option<(i64, u64)>,
+    /// Only ever the history of `wanted`, the game page shown now: cleared
+    /// the moment another game (or inventory) is shown, so no other game's
+    /// backups, and no Restore or Undo for them, are ever on this page.
     pub(super) report: Option<SnapshotReport>,
+    /// (game, inventory generation) of the page shown now.
+    pub(super) wanted: Option<(i64, u64)>,
+    /// The game page shown now, as the page built it (for the worker's
+    /// own check before a Restore or Undo; never taken from `report`).
+    pub(super) shown: Option<super::single_file_restore::ShownGame>,
+    /// (game, inventory generation) the listed report was read for: set
+    /// only when a read for the shown game is accepted. Restore and Undo
+    /// go ahead only while it equals `wanted` (a second, independent check
+    /// beside clearing the list).
+    pub(super) report_for: Option<(i64, u64)>,
+    /// (game, inventory generation) the running history read is for: a
+    /// result for any other is discarded.
+    pub(super) history_for: Option<(i64, u64)>,
+    /// When the running history read began (to say, after a while, that a
+    /// drive is not answering).
+    pub(super) history_started: Option<std::time::Instant>,
+    /// Why the shown game's history could not be read (a drive away, for
+    /// example): said on the page, with Try again; nothing is listed.
+    pub(super) history_problem: Option<String>,
     pub(super) history_job: Option<u64>,
     pub(super) create_job: Option<u64>,
     pub(super) feedback: Option<(bool, String)>,
@@ -292,6 +342,210 @@ pub(super) fn save_location(
     archivefs_core::save_library::pre_cheat::location_for(record, artifact_type)
 }
 
+/// Worker: one game's whole save history, as its page lists it: the
+/// snapshots of its save places and the backups taken before cheats (the
+/// history read and the check before a Restore or Undo use this same read).
+pub(super) fn history_report(
+    root: &std::path::Path,
+    targets: &[SnapshotTarget],
+    game_content: Option<&archivefs_core::save_library::pre_cheat::CataloguedGame>,
+    observer: &dyn QuiescenceProvider,
+) -> SnapshotReport {
+    let restore_roots = archivefs_core::save_snapshots::default_single_file_restore_roots().ok();
+    let receipt_roots = restore_roots
+        .as_ref()
+        .map(|(backups, receipts)| (receipts.as_path(), backups.as_path()));
+    history_report_in(root, targets, game_content, observer, receipt_roots)
+}
+
+/// [`history_report`] with the restore receipts kept in `receipt_roots`
+/// (receipts, backups).
+pub(super) fn history_report_in(
+    root: &std::path::Path,
+    targets: &[SnapshotTarget],
+    game_content: Option<&archivefs_core::save_library::pre_cheat::CataloguedGame>,
+    observer: &dyn QuiescenceProvider,
+    receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
+) -> SnapshotReport {
+    let (whole, unreadable_saves) = unreadable_places(root, targets);
+    // Only the backups' folder unreadable fails the whole game; a save's
+    // folder fails only that save.
+    if whole.is_some() {
+        return SnapshotReport {
+            unreadable: whole,
+            unreadable_saves,
+            ..SnapshotReport::default()
+        };
+    }
+    let mut unreadable_saves = unreadable_saves;
+    // Each save's own storage, through the history's gate: a drive that
+    // stopped answering after its folder's look is named for that save and
+    // holds up nothing (the looks below then run only where it answered).
+    for target in targets {
+        let path = &target.location.path;
+        if unreadable_saves.contains_key(path) {
+            continue;
+        }
+        match archivefs_core::bounded_paths::storage_of(path) {
+            archivefs_core::bounded_paths::Storage::NotAnswering => {
+                unreadable_saves.insert(
+                    path.clone(),
+                    format!(
+                        "the drive with {} is not answering. If it is disconnected, connect it",
+                        path.display()
+                    ),
+                );
+            }
+            archivefs_core::bounded_paths::Storage::Disconnected => {
+                unreadable_saves.insert(
+                    path.clone(),
+                    format!(
+                        "the drive with {} is disconnected. Connect it and look again",
+                        path.display()
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    let readable: Vec<SnapshotTarget> = targets
+        .iter()
+        .filter(|target| !unreadable_saves.contains_key(&target.location.path))
+        .cloned()
+        .collect();
+    let mut report = load_history(root, &readable, observer, receipt_roots);
+    report.unreadable_saves = unreadable_saves;
+    if let Some(content) = game_content {
+        report.pre_cheat = pre_cheat_backups(root, content, targets);
+        report.pre_cheat_undo = pre_cheat_undo(&report.pre_cheat, receipt_roots);
+    }
+    report
+}
+
+/// What one bounded look at a folder found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Look {
+    Folder,
+    NotAFolder,
+    Absent,
+    Unreadable(String),
+    NotAnswering,
+    #[cfg_attr(test, allow(dead_code))]
+    NotChecked,
+}
+
+/// One bounded look at `path` (links followed). In EmuWiz this is the
+/// shared bounded reader, which runs EmuWiz itself as its helper; a test
+/// program is not that helper, so tests look directly, and may name a folder
+/// whose drive does not answer ([`tests_folder_not_answering`]).
+#[cfg(not(test))]
+fn look(path: &std::path::Path) -> Look {
+    use archivefs_core::source_availability::{Bounded, FileKind, SourceProber};
+    match SourceProber::live().stat_bounded(path, true) {
+        Bounded::Answered(facts) if facts.kind == FileKind::Folder => Look::Folder,
+        Bounded::Answered(_) => Look::NotAFolder,
+        Bounded::Absent => Look::Absent,
+        Bounded::Unreadable(why) => Look::Unreadable(why.to_string()),
+        Bounded::Stalled => Look::NotAnswering,
+        _ => Look::NotChecked,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NOT_ANSWERING: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: from now on on this thread, `folder` behaves like a drive that
+/// does not answer.
+#[cfg(test)]
+pub(super) fn tests_folder_not_answering(folder: &std::path::Path) {
+    NOT_ANSWERING.with(|folders| folders.borrow_mut().push(folder.to_path_buf()));
+}
+
+#[cfg(test)]
+fn look(path: &std::path::Path) -> Look {
+    if NOT_ANSWERING.with(|folders| folders.borrow().iter().any(|f| f == path)) {
+        return Look::NotAnswering;
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Look::Folder,
+        Ok(_) => Look::NotAFolder,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Look::Absent,
+        Err(error) => Look::Unreadable(error.to_string()),
+    }
+}
+
+/// Worker: whether this game's save folders and the backups' folder can be
+/// read (one bounded look each). Says a drive is not answering only when
+/// that was found out.
+fn unreadable_places(
+    root: &std::path::Path,
+    targets: &[SnapshotTarget],
+) -> (Option<String>, BTreeMap<PathBuf, String>) {
+    let mut saves = BTreeMap::new();
+    // Each folder is looked at once, however many saves it holds.
+    let mut looked: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    for target in targets {
+        let Some(folder) = target.location.path.parent() else {
+            continue;
+        };
+        let answer = looked
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| folder_problem(folder));
+        if let Some(why) = answer {
+            saves.insert(target.location.path.clone(), why.clone());
+        }
+    }
+    let whole = match look(root) {
+        Look::Folder | Look::Absent => None,
+        Look::NotAFolder => Some(format!(
+            "the folder EmuWiz keeps backups in, {}, is not a folder",
+            root.display()
+        )),
+        Look::Unreadable(why) => Some(format!(
+            "the folder EmuWiz keeps backups in, {}, cannot be read ({why})",
+            root.display()
+        )),
+        Look::NotAnswering => Some(format!(
+            "the drive with {} is not answering. If it is disconnected, connect it",
+            root.display()
+        )),
+        Look::NotChecked => Some(format!(
+            "the folder EmuWiz keeps backups in, {}, could not be checked just now",
+            root.display()
+        )),
+    };
+    (whole, saves)
+}
+
+/// Worker: why one save folder cannot be read now (one bounded look).
+fn folder_problem(folder: &std::path::Path) -> Option<String> {
+    Some(match look(folder) {
+        Look::Folder => return None,
+        Look::NotAFolder => format!(
+            "the folder of this save, {}, is not a folder",
+            folder.display()
+        ),
+        Look::Absent => format!(
+            "the folder of this save, {}, cannot be found. If it is on a drive that is not connected, connect it",
+            folder.display()
+        ),
+        Look::Unreadable(why) => format!(
+            "the folder of this save, {}, cannot be read ({why})",
+            folder.display()
+        ),
+        Look::NotAnswering => format!(
+            "the drive with {} is not answering. If it is disconnected, connect it",
+            folder.display()
+        ),
+        Look::NotChecked => format!(
+            "the folder of this save, {}, could not be checked just now",
+            folder.display()
+        ),
+    })
+}
+
 /// Worker: list, verify and compare snapshots and observe emulator closure.
 pub(super) fn load_history(
     root: &std::path::Path,
@@ -300,23 +554,32 @@ pub(super) fn load_history(
     receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
 ) -> SnapshotReport {
     let listing = archivefs_core::save_snapshots::history::list_snapshots_and_checked_copies(root);
+    let patience = LeasePatience::whole_job();
     let records = targets
         .iter()
         .map(|target| {
             // The same observation the writers make (`observe_card_now`), so
             // "cannot change here" is said exactly when they would refuse.
-            let emulator_use =
-                snapshot_emulator_use(target.emulator, &target.location.path, observer);
-            let working_copies = archivefs_core::save_storage_guard::working_copies_of(
-                &archivefs_core::save_storage_guard::working_copy_root_beside(root),
+            let emulator_use = emulator_use_through_gate(
+                target.emulator,
                 &target.location.path,
-            )
+                observer,
+                &patience,
+            );
+            // Each look through the history's gate (review F3): the copies
+            // where EmuWiz keeps them, the receipts by the save's own bytes.
+            let copies_root = archivefs_core::save_storage_guard::working_copy_root_beside(root);
+            let save = target.location.path.clone();
+            let working_copies = gated(&copies_root.clone(), move || {
+                archivefs_core::save_storage_guard::working_copies_of(&copies_root, &save)
+            })
+            .unwrap_or_default()
             .into_iter()
             .map(|copy| CopyEntry {
                 undoable: receipt_roots
                     .filter(|_| super::single_file_restore::restorable(target))
                     .and_then(|(receipts, backups)| {
-                        super::single_file_restore::undoable_receipt(receipts, backups, &copy.copy)
+                        receipt_through_gate(receipts, backups, &copy.copy, false)
                     }),
                 copy,
             })
@@ -331,7 +594,7 @@ pub(super) fn load_history(
                     ),
                     emulator_use: Some(emulator_use),
                     working_copies,
-                    unwatchable: archivefs_core::save_storage_guard::unwatchable_given(
+                    unwatchable: unwatchable_through_gate(
                         target.emulator,
                         &target.location.path,
                         emulator_use == EmulatorUseStatus::Unknown,
@@ -339,20 +602,12 @@ pub(super) fn load_history(
                     undoable: receipt_roots
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
-                            super::single_file_restore::undoable_receipt(
-                                receipts,
-                                backups,
-                                &target.location.path,
-                            )
+                            receipt_through_gate(receipts, backups, &target.location.path, false)
                         }),
                     played_since: receipt_roots
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
-                            super::single_file_restore::played_since_receipt(
-                                receipts,
-                                backups,
-                                &target.location.path,
-                            )
+                            receipt_through_gate(receipts, backups, &target.location.path, true)
                         }),
                 },
             )
@@ -363,7 +618,126 @@ pub(super) fn load_history(
         warnings: listing.warnings,
         pre_cheat: Vec::new(),
         pre_cheat_undo: BTreeMap::new(),
+        unreadable: None,
+        unreadable_saves: BTreeMap::new(),
     }
+}
+
+/// `look` at `path` through the gate of the reading check on this thread
+/// (directly outside one); `None` when its drive did not answer.
+fn gated<T: Send + 'static>(
+    path: &std::path::Path,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    archivefs_core::bounded_paths::look(path, look).answered()
+}
+
+/// The restore receipt that can be undone (or, `played`, the one played
+/// since) for the save at `save`: it hashes the save, so through the gate.
+/// A drive that does not answer offers no Undo now.
+fn receipt_through_gate(
+    receipts: &std::path::Path,
+    backups: &std::path::Path,
+    save: &std::path::Path,
+    played: bool,
+) -> Option<Box<archivefs_core::save_snapshots::SaveRestoreReceipt>> {
+    let (receipts, backups, asked) = (
+        receipts.to_path_buf(),
+        backups.to_path_buf(),
+        save.to_path_buf(),
+    );
+    gated(save, move || {
+        if played {
+            super::single_file_restore::played_since_receipt(&receipts, &backups, &asked)
+        } else {
+            super::single_file_restore::undoable_receipt(&receipts, &backups, &asked)
+        }
+    })
+    .flatten()
+}
+
+/// Whether the save's emulator is using it now: the check opens the save
+/// (its lease), so in EmuWiz it is made through the reading check's gate,
+/// and a drive that does not answer gives `Unknown`, which offers no change.
+/// Tests keep their own observer.
+fn emulator_use_through_gate(
+    emulator: StateEmulator,
+    path: &std::path::Path,
+    observer: &dyn QuiescenceProvider,
+    patience: &LeasePatience,
+) -> EmulatorUseStatus {
+    if cfg!(test) || archivefs_core::bounded_paths::current_gate().is_none() {
+        return snapshot_emulator_use_within(emulator, path, observer, patience);
+    }
+    let asked = path.to_path_buf();
+    archivefs_core::bounded_paths::look(path, move || {
+        snapshot_emulator_use_within(
+            emulator,
+            &asked,
+            &archivefs_core::save_snapshots::history::default_closure_observer(),
+            &LeasePatience::whole_job(),
+        )
+    })
+    .answered()
+    .unwrap_or(EmulatorUseStatus::Unknown)
+}
+
+/// [`archivefs_core::save_storage_guard::unwatchable_given`] through the
+/// gate of the reading check on this thread (directly outside one). Storage
+/// that does not answer gives no answer here; the save is named as not
+/// answering where its storage was looked at.
+fn unwatchable_through_gate(
+    emulator: StateEmulator,
+    path: &std::path::Path,
+    closure_unknown: bool,
+) -> Option<archivefs_core::save_storage_guard::UnwatchableSave> {
+    let asked = path.to_path_buf();
+    archivefs_core::bounded_paths::look(path, move || {
+        archivefs_core::save_storage_guard::unwatchable_given(emulator, &asked, closure_unknown)
+    })
+    .answered()
+    .flatten()
+}
+
+/// Tests: lets a drive check stuck on a save named `hang-forever.srm` end.
+#[cfg(test)]
+pub(super) static RELEASE_HUNG_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Worker: for each save listed only by its file name, the same storage
+/// check the writers make (never on the window's thread).
+pub(super) fn untied_storage(
+    saves: &[(StateEmulator, PathBuf)],
+    observer: &dyn QuiescenceProvider,
+) -> BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>> {
+    // Tests: a drive that does not answer (bounded, so a failed test ends).
+    #[cfg(test)]
+    if saves.iter().any(|(_, path)| {
+        path.file_name()
+            .is_some_and(|name| name == "hang-forever.srm")
+    }) {
+        for _ in 0..3000 {
+            if RELEASE_HUNG_CHECK.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let patience = LeasePatience::whole_job();
+    saves
+        .iter()
+        .map(|(emulator, path)| {
+            let emulator_use = emulator_use_through_gate(*emulator, path, observer, &patience);
+            (
+                path.clone(),
+                unwatchable_through_gate(
+                    *emulator,
+                    path,
+                    emulator_use == EmulatorUseStatus::Unknown,
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Worker: re-observe closure now, then make one snapshot with the reviewed
@@ -373,6 +747,9 @@ pub(super) fn create(
     target: &SnapshotTarget,
     observer: &dyn QuiescenceProvider,
 ) -> Result<String, String> {
+    // A backup first looks afresh, with a time limit, at the save's drive.
+    archivefs_core::bounded_paths::refuse_unless_answering(&target.location.path)?;
+    archivefs_core::bounded_paths::refuse_unless_answering(root)?;
     let mut location = target.location.clone();
     if location.artifact_type == SaveArtifactType::Other
         && std::fs::symlink_metadata(&location.path).is_ok_and(|metadata| metadata.is_dir())
@@ -553,6 +930,26 @@ pub(super) fn backup_target(
 /// "Backups taken before cheats" on a game page: each can be restored to the
 /// place it was kept from, with the unproved-owner warning and confirm.
 pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
+    if let Some(waiting) = waiting_for_another_games_read(&app.saves_states.snapshots) {
+        ui.add_space(theme::SPACE_XS);
+        ui.colored_label(theme::WARNING, waiting);
+        if own_list_being_read(&app.saves_states.snapshots) && ui.button("Try again").clicked() {
+            read_again_now(app);
+        }
+    }
+    if let Some(problem) = app.saves_states.snapshots.history_problem.clone() {
+        ui.add_space(theme::SPACE_XS);
+        ui.colored_label(
+            theme::WARNING,
+            format!(
+                "This game's earlier saves and backups could not be read: {problem}. Nothing is listed until they can be read, so nothing of another game can be restored here. Press Try again to read them again. Nothing was changed."
+            ),
+        );
+        if ui.button("Try again").clicked() {
+            history_try_again(app);
+        }
+        return;
+    }
     let Some((backups, undo)) = app
         .saves_states
         .snapshots
@@ -626,18 +1023,79 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
             super::single_file_restore::show_flow(ui, app, path);
         });
     }
-    if let Some((receipt, target)) = undo_chosen {
-        app.start_single_file_restore(
-            "Undoing a save restore",
+    if let Some((receipt, target)) = undo_chosen
+        && list_is_for_shown_game(app)
+    {
+        let job = super::single_file_restore::for_shown_game(
+            app,
             super::single_file_restore::Job::Undo {
                 receipt,
                 target: Box::new(target),
             },
         );
+        app.start_single_file_restore("Undoing a save restore", job);
     }
-    if let Some(snapshot) = chosen {
+    if let Some(snapshot) = chosen
+        && list_is_for_shown_game(app)
+    {
         let target = backup_target(&snapshot);
         super::single_file_restore::begin_preview(app, snapshot, target);
+    }
+}
+
+/// The page shows this game now (always, also while a list from before is
+/// on screen and nothing is read): another game's list, and any
+/// confirmation opened on its page, go at once, and the game shown is
+/// remembered for the worker's check.
+pub(super) fn page_shows(
+    app: &mut App,
+    game_id: i64,
+    targets: &[SnapshotTarget],
+    game_content: Option<&archivefs_core::save_library::pre_cheat::CataloguedGame>,
+) {
+    let key = (game_id, app.saves_states.generation);
+    if app.saves_states.snapshots.wanted != Some(key) {
+        if app.saves_states.single_file.job.is_none() {
+            app.saves_states.single_file.flow = super::single_file_restore::Flow::Idle;
+        }
+        let panel = &mut app.saves_states.snapshots;
+        panel.wanted = Some(key);
+        panel.report = None;
+        panel.report_for = None;
+        panel.history_problem = None;
+        // Never the previous game, even if this one cannot be told below.
+        panel.shown = None;
+    }
+    let dirs = app.saves_states.single_file.dirs();
+    let panel = &mut app.saves_states.snapshots;
+    if let Some(root) = panel.root() {
+        panel.shown = Some(super::single_file_restore::ShownGame {
+            root,
+            targets: targets.to_vec(),
+            game_content: game_content.cloned(),
+            dirs,
+        });
+    }
+}
+
+/// The Saves page is drawn in screen pass `pass`. Opened again after it
+/// was away (another page, a game played, a drive taken away meanwhile):
+/// the list read before is dropped and read afresh, and nothing is offered
+/// until that answer is there. A read still running is left to end; its
+/// answer is kept only if it is still for the game shown.
+pub(super) fn page_drawn(app: &mut App, pass: u64) {
+    let panel = &mut app.saves_states.snapshots;
+    let returned = panel
+        .drawn_in
+        .is_some_and(|last| pass != last && pass != last.wrapping_add(1));
+    panel.drawn_in = Some(pass);
+    drop_list_of_slow_own_read(app);
+    let panel = &mut app.saves_states.snapshots;
+    if returned {
+        panel.report = None;
+        panel.report_for = None;
+        panel.history_problem = None;
+        panel.loaded_for = None;
     }
 }
 
@@ -650,23 +1108,196 @@ pub(super) fn ensure_history(
     targets: Vec<SnapshotTarget>,
     game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
 ) {
-    let generation = app.saves_states.generation;
+    page_shows(app, game_id, &targets, game_content.as_ref());
+    let key = (game_id, app.saves_states.generation);
     let panel = &mut app.saves_states.snapshots;
-    if panel.history_job.is_some()
-        || panel.create_job.is_some()
-        || panel.loaded_for == Some((game_id, generation))
-    {
+    if panel.history_job.is_some() || panel.create_job.is_some() || panel.loaded_for == Some(key) {
         return;
     }
     let Some(root) = panel.root() else {
         return;
     };
-    panel.loaded_for = Some((game_id, generation));
+    panel.loaded_for = Some(key);
+    // A list read for another game (or inventory) goes at once. This game's
+    // own list stays while it is read again after a step of its own (the
+    // preview and the result are shown in it); the worker checks every step
+    // against a fresh read anyway. Returning to the page drops it
+    // ([`page_drawn`]).
+    if panel.report_for != Some(key) {
+        panel.report = None;
+        panel.report_for = None;
+    }
+    panel.history_problem = None;
     if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
+        panel.report_for = Some(key);
         return;
     }
-    app.start_snapshot_history(root, targets, game_content);
+    app.start_snapshot_history(root, targets, game_content, key);
+}
+
+/// A history result (or failure) for job `id`: kept only when it is for the
+/// game shown now; otherwise discarded and the shown game read afresh.
+pub(super) fn history_received(
+    app: &mut App,
+    id: u64,
+    result: Result<(SnapshotReport, u64), String>,
+) {
+    let generation = app.saves_states.generation;
+    let panel = &mut app.saves_states.snapshots;
+    if panel.history_job != Some(id) {
+        return;
+    }
+    panel.history_job = None;
+    let for_key = panel.history_for.take();
+    let current = for_key.is_some() && for_key == panel.wanted;
+    // A read that found this game's places unreadable is a failed read.
+    let result = match result {
+        Ok((report, _)) if report.unreadable.is_some() => {
+            Err(report.unreadable.unwrap_or_default())
+        }
+        other => other,
+    };
+    match result {
+        Ok((report, of_generation)) if current && of_generation == generation => {
+            panel.report = Some(report);
+            panel.report_for = for_key;
+            panel.history_problem = None;
+        }
+        Err(why) if current => {
+            panel.report = None;
+            panel.report_for = None;
+            panel.history_problem = Some(why);
+        }
+        // For a game no longer shown, or an older inventory: never listed;
+        // the game shown is read next.
+        _ => panel.loaded_for = None,
+    }
+}
+
+/// How long a history read may take before the page says it is waiting.
+pub(super) const HISTORY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// While the read of the game shown BEFORE still runs (a drive that does
+/// not answer), this game's read waits for it: after a while the page says
+/// so instead of "Checking" for ever. Nothing of that other game is listed.
+pub(super) fn waiting_for_another_games_read(panel: &SnapshotPanelState) -> Option<&'static str> {
+    if panel.history_job.is_none()
+        || !panel
+            .history_started
+            .is_some_and(|started| started.elapsed() >= HISTORY_PATIENCE)
+    {
+        return None;
+    }
+    Some(if panel.history_for != panel.wanted {
+        "EmuWiz is still waiting for the saves of the game shown before: their drive is not answering. This game's saves are read as soon as that ends. Nothing of that game is listed here, and nothing was changed."
+    } else {
+        "This game's saves are taking unusually long to read: the drive they are on may not be answering. Nothing is listed until the read ends, so nothing can be restored by mistake, and nothing was changed."
+    })
+}
+
+/// Try again after a failed read: nothing listed until it succeeds.
+pub(super) fn history_try_again(app: &mut App) {
+    let panel = &mut app.saves_states.snapshots;
+    panel.history_problem = None;
+    panel.report = None;
+    panel.report_for = None;
+    panel.loaded_for = None;
+}
+
+/// The sentence beside steps that wait for this game's list to be read again.
+pub(super) const READ_AGAIN_WAIT: &str =
+    "Your saves are being read again; this is offered again when that ends. Nothing was changed.";
+
+/// The game shown has its own list being read again (after one of its own
+/// steps, or on returning to the page). Until that answer is there no new
+/// Restore or Undo starts; one already running goes on.
+pub(super) fn own_list_being_read(panel: &SnapshotPanelState) -> bool {
+    panel.history_job.is_some() && panel.history_for.is_some() && panel.history_for == panel.wanted
+}
+
+/// The game shown's own read has taken longer than [`HISTORY_PATIENCE`]: its
+/// list goes (nothing offered from it), the page names the slow read and
+/// offers Try again ([`read_again_now`]).
+pub(super) fn drop_list_of_slow_own_read(app: &mut App) {
+    let panel = &mut app.saves_states.snapshots;
+    let slow = own_list_being_read(panel)
+        && panel
+            .history_started
+            .is_some_and(|started| started.elapsed() >= HISTORY_PATIENCE);
+    if slow {
+        panel.report = None;
+        panel.report_for = None;
+    }
+}
+
+/// Try again for a read that has not ended: it is set aside (its answer, if
+/// it ever comes, is not listed) and a fresh one is started for the game shown.
+pub(super) fn read_again_now(app: &mut App) {
+    let panel = &mut app.saves_states.snapshots;
+    panel.history_job = None;
+    panel.history_for = None;
+    panel.history_started = None;
+    panel.report = None;
+    panel.report_for = None;
+    panel.history_problem = None;
+    panel.loaded_for = None;
+}
+
+/// Directly before a Restore or Undo from this page: the listed backups
+/// must have been read for the game shown now. Otherwise nothing starts and
+/// the page says so.
+pub(super) fn list_is_for_shown_game(app: &mut App) -> bool {
+    let panel = &mut app.saves_states.snapshots;
+    // Its buttons are off with the reason beside them while it is read
+    // again; a press that still arrives starts nothing.
+    if own_list_being_read(panel) {
+        return false;
+    }
+    let ok =
+        panel.report.is_some() && panel.report_for.is_some() && panel.report_for == panel.wanted;
+    if !ok {
+        panel.report = None;
+        panel.report_for = None;
+        panel.loaded_for = None;
+        panel.feedback = Some((
+            false,
+            "That list of backups was not read for the game shown now, so nothing was restored or undone. It is being read again for this game.".into(),
+        ));
+    }
+    ok
+}
+
+/// Starts the drive check of `game_id`'s untied battery saves when it is
+/// missing or belongs to another game or inventory generation.
+pub(super) fn ensure_untied(app: &mut App, game_id: i64, saves: Vec<(StateEmulator, PathBuf)>) {
+    let key = (game_id, app.saves_states.generation);
+    let untied = &mut app.saves_states.snapshots.untied;
+    if untied.for_key == Some(key) {
+        return;
+    }
+    untied.for_key = Some(key);
+    untied.checked.clear();
+    untied.job = None;
+    if !saves.is_empty() {
+        app.start_untied_check(saves, key);
+    }
+}
+
+/// The finished check, if it is still for the page shown.
+pub(super) fn untied_received(
+    app: &mut App,
+    id: u64,
+    key: (i64, u64),
+    checked: BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
+) {
+    let untied = &mut app.saves_states.snapshots.untied;
+    if untied.job == Some(id) {
+        untied.job = None;
+    }
+    if untied.for_key == Some(key) {
+        untied.checked = checked;
+    }
 }
 
 /// The Snapshots section shown under one record on a game page.
@@ -706,6 +1337,34 @@ pub(super) fn show(
         .as_ref()
         .and_then(|report| report.records.get(&record.path));
     let Some(record_snapshots) = record_snapshots else {
+        if let Some(why) = panel
+            .report
+            .as_ref()
+            .and_then(|report| report.unreadable_saves.get(&record.path))
+            .cloned()
+        {
+            ui.colored_label(
+                theme::WARNING,
+                format!(
+                    "This save's earlier saves and backups could not be read: {why}. Nothing of this save is offered until they can be read; the game's other saves are not affected. Nothing was changed."
+                ),
+            );
+            if ui
+                .button("Look for saves again")
+                .on_hover_text("Reads this computer's save places again, then this list.")
+                .clicked()
+            {
+                history_try_again(app);
+                if !app.saves_states.loading {
+                    app.start_saves_inventory();
+                }
+            }
+            return;
+        }
+        if panel.history_problem.is_some() {
+            ui.weak("Snapshots could not be read; see the note above.");
+            return;
+        }
         ui.weak(if busy {
             "Checking snapshots…"
         } else {
@@ -807,24 +1466,28 @@ pub(super) fn show(
                 .on_hover_text("Puts back the save you had before the last EmuWiz restore, if the file has not changed since.")
                 .clicked()
         {
-            app.start_single_file_restore(
-                "Undoing a save restore",
+            let job = super::single_file_restore::for_shown_game(
+                app,
                 super::single_file_restore::Job::Undo {
                     receipt,
                     target: Box::new(target.clone()),
                 },
             );
+            app.start_single_file_restore("Undoing a save restore", job);
         }
         super::single_file_restore::show_flow(ui, app, &target.location.path);
     }
     if let Some(snapshot) = preview
         && blocked.is_none()
+        && list_is_for_shown_game(app)
     {
         super::single_file_restore::begin_preview(app, snapshot, target.clone());
     }
     if let Some(copy) = copies.first() {
         working_copy_section(ui, app, target, copy, copies.len() - 1, restore_busy);
-        if let Some(snapshot) = preview_into_copy {
+        if let Some(snapshot) = preview_into_copy
+            && list_is_for_shown_game(app)
+        {
             super::single_file_restore::begin_preview_into(
                 app,
                 snapshot,
@@ -843,7 +1506,14 @@ pub(super) fn show(
                 .map(archivefs_core::save_snapshots::checked_copy_root_beside)
                 .as_deref(),
         );
-        unwatchable_notice(ui, app, reason, &target.location.path);
+        unwatchable_notice(
+            ui,
+            app,
+            reason,
+            &target.location.path,
+            // A save listed only by its file name is never treated as certain.
+            target.owner_unproven,
+        );
     } else if !create_allowed && !busy {
         tip(
             ui,
@@ -920,10 +1590,14 @@ pub(super) fn unwatchable_notice(
     app: &mut super::App,
     reason: &archivefs_core::save_storage_guard::UnwatchableSave,
     original: &std::path::Path,
+    untied: bool,
 ) {
-    use archivefs_core::save_storage_guard::COPY_IS_SEPARATE;
+    use archivefs_core::save_storage_guard::{COPY_IS_SEPARATE, NOT_SURE_WHOSE};
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(egui::RichText::new(reason.sentence()).color(theme::warning(ui)));
+        if untied {
+            ui.label(NOT_SURE_WHOSE);
+        }
         if let Some(why) = reason.cannot_copy {
             ui.label(why);
             ui.collapsing("Advanced details", |ui| ui.label(reason.advanced()));
@@ -934,9 +1608,13 @@ pub(super) fn unwatchable_notice(
         let running = copy.job.is_some();
         let start = ui
             .add_enabled(!running, egui::Button::new("Copy this save to this computer…"))
-            .on_hover_text(format!(
-                "Reads the save here and makes a checked copy in a folder you choose on this computer. The save here is not changed. {COPY_IS_SEPARATE}"
-            ))
+            .on_hover_text(if untied {
+                "Reads the save here and makes a checked copy in a folder you choose on this computer. The save here is not changed. The copy is not kept as this game's save or backup.".to_string()
+            } else {
+                format!(
+                    "Reads the save here and makes a checked copy in a folder you choose on this computer. The save here is not changed. {COPY_IS_SEPARATE}"
+                )
+            })
             .clicked();
         if start {
             crate::ui::picker::request(
@@ -948,7 +1626,7 @@ pub(super) fn unwatchable_notice(
             );
         }
         if let Some(folder) = crate::ui::picker::take(ui.ctx(), slot) {
-            app.start_save_local_copy(original.to_path_buf(), folder);
+            app.start_save_local_copy(original.to_path_buf(), folder, !untied);
         }
         let copy = &app.saves_states.snapshots.local_copy;
         if copy.original.as_deref() == Some(original) {
@@ -958,7 +1636,21 @@ pub(super) fn unwatchable_notice(
                     ui.label("Copying the save and checking the copy…");
                 });
             }
+            let mut open = None;
             match &copy.result {
+                Some(Ok(done)) if copy.untied => {
+                    ui.label(
+                        egui::RichText::new(done.untied_summary(original))
+                            .color(theme::success(ui)),
+                    );
+                    if ui
+                        .button("Open folder")
+                        .on_hover_text("Opens the folder that holds the copy.")
+                        .clicked()
+                    {
+                        open = Some(done.path.clone());
+                    }
+                }
                 Some(Ok(done)) => {
                     ui.label(
                         egui::RichText::new(done.summary(original)).color(theme::success(ui)),
@@ -969,7 +1661,16 @@ pub(super) fn unwatchable_notice(
                 }
                 None => {}
             }
+            if let Some(copy) = open {
+                let job = app.activity.queue(
+                    "Opening the folder with the copy",
+                    super::Route::Section(super::Section::Saves),
+                    false,
+                );
+                app.send(job, super::backend::Command::OpenFolder(copy));
+            }
         }
+        let copy = &app.saves_states.snapshots.local_copy;
         ui.collapsing("Advanced details", |ui| {
             ui.label(reason.advanced());
             if let Some(Ok(done)) = &copy.result
@@ -981,6 +1682,41 @@ pub(super) fn unwatchable_notice(
     });
 }
 
+/// A battery save listed under the game only by its file name: no snapshot
+/// panel. On a network or special drive, the shared notice and the copy to
+/// this computer, claiming no owner; elsewhere, how backups can start.
+pub(super) fn show_untied(ui: &mut egui::Ui, app: &mut App, record: &PersistentStateRecord) {
+    use archivefs_core::save_storage_guard::{
+        BACKUPS_START_WHEN_TRACKED, BACKUPS_START_WHEN_TRACKED_SOME_KEPT,
+    };
+    ui.add_space(theme::SPACE_XS);
+    ui.label(egui::RichText::new(section_title(record.state_type)).strong());
+    let panel = &app.saves_states.snapshots;
+    let checking = panel.untied.job.is_some();
+    // Backups taken before Play with cheats may be listed for it already.
+    let some_kept = panel.report.as_ref().is_some_and(|report| {
+        report
+            .pre_cheat
+            .iter()
+            .any(|(snapshot, _)| snapshot.manifest.original_save_path == record.path)
+    });
+    match panel.untied.checked.get(&record.path).cloned() {
+        Some(Some(reason)) => unwatchable_notice(ui, app, &reason, &record.path, true),
+        // An ordinary drive: how backups can start.
+        Some(None) => {
+            ui.weak(if some_kept {
+                BACKUPS_START_WHEN_TRACKED_SOME_KEPT
+            } else {
+                BACKUPS_START_WHEN_TRACKED
+            });
+        }
+        // No answer: nothing is said about the drive or its backups.
+        None if checking => {
+            ui.weak("Checking this save\u{2026}");
+        }
+        None => {}
+    }
+}
 /// A finished copy: kept for the page, and the line for Activity.
 pub(super) fn local_copy_received(
     app: &mut super::App,
@@ -996,6 +1732,7 @@ pub(super) fn local_copy_received(
         copy.job = None;
     }
     let message = match &result {
+        Ok(done) if copy.untied => done.untied_summary(&original),
         Ok(done) => done.summary(&original),
         Err(stopped) => stopped.to_string(),
     };
@@ -1052,13 +1789,14 @@ fn working_copy_section(
             app.go(super::Route::Tool(super::routes::ToolPage::SaveEditor));
         }
         if undo && let Some(receipt) = entry.undoable.clone() {
-            app.start_single_file_restore(
-                "Undoing a restore into a working copy",
+            let job = super::single_file_restore::for_shown_game(
+                app,
                 super::single_file_restore::Job::Undo {
                     receipt,
                     target: Box::new(copy_target(target, copy)),
                 },
             );
+            app.start_single_file_restore("Undoing a restore into a working copy", job);
         }
         super::single_file_restore::show_flow(ui, app, &copy.copy);
     });
@@ -1160,6 +1898,11 @@ fn history_row(
                 )
                 .on_disabled_hover_text_if(blocked)
                 .clicked();
+            // Said beside the button, not only in its hover (review
+            // follow-up 2026-12-24); the full reason is the notice below.
+            if blocked.is_some() {
+                ui.weak(RESTORE_NOT_OFFERED_HERE);
+            }
         }
         if let Some(enabled) = into_copy {
             clicked_copy = ui
@@ -1182,6 +1925,10 @@ pub(super) const STATE_NOTE: &str = "Save state: it loads only in the emulator b
 
 /// Shown on a snapshot EmuWiz kept before cheats were switched on.
 pub(super) const PRE_CHEAT_BADGE: &str = "Before cheats";
+
+/// Beside a "Preview restore…" that is off because of where the save is kept.
+pub(super) const RESTORE_NOT_OFFERED_HERE: &str =
+    "Restoring is not offered for a save kept here; the reason is in the note below.";
 
 /// The restore button's words: a pre-cheat snapshot says what it brings back.
 pub(super) fn restore_button_text(snapshot: &SaveSnapshot) -> &'static str {

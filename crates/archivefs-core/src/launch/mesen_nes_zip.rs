@@ -503,23 +503,32 @@ pub fn mesen_nes_catalogue_evidence_at(
         dat_sources_config,
         Some(&wanted),
     );
-    let verified = database
+    let proving = database
         .as_ref()
         .zip(archive_id)
-        .and_then(|(db, id)| db.verified_dat_name_for_archive(id, &catalogues).ok());
-    match verified {
-        Some(crate::database::VerifiedDatName::Usable { dat_source_id, .. }) => {
-            MesenNesCatalogueEvidence {
-                library_verified: true,
-                headered_catalogue: catalogues
-                    .get(&dat_source_id)
-                    .and_then(|verified| headered_nes_catalogue_for(verified, &catalogues)),
-            }
+        .and_then(|(db, id)| db.proving_catalogues_for(id, &catalogues).ok())
+        .flatten();
+    MesenNesCatalogueEvidence::proved_by(proving.as_deref(), &catalogues)
+}
+
+impl MesenNesCatalogueEvidence {
+    /// `proving`: the catalogues that verified the game, `None` when none did.
+    /// A MAME software list verifies a game too, but belongs to no pack with a
+    /// headered catalogue.
+    fn proved_by(
+        proving: Option<&[String]>,
+        catalogues: &std::collections::HashMap<String, ConfiguredCatalogue>,
+    ) -> Self {
+        Self {
+            library_verified: proving.is_some(),
+            headered_catalogue: match proving {
+                Some(sources) => sources
+                    .iter()
+                    .filter_map(|source| catalogues.get(source))
+                    .find_map(|verified| headered_nes_catalogue_for(verified, catalogues)),
+                None => sole_headered_nes_catalogue(catalogues),
+            },
         }
-        _ => MesenNesCatalogueEvidence {
-            library_verified: false,
-            headered_catalogue: sole_headered_nes_catalogue(&catalogues),
-        },
     }
 }
 

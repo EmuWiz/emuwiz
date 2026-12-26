@@ -139,8 +139,11 @@ pub(super) fn doctor_action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::RecheckReadiness
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
+        | ReadinessAction::PrepareCopy
         | ReadinessAction::PlayOnceInstead
-        | ReadinessAction::UseOtherCopy(_) => "Open Game Details",
+        | ReadinessAction::InstallRatarmount
+        | ReadinessAction::UseOtherCopy(_)
+        | ReadinessAction::UseProgram { .. } => "Open Game Details",
         other => action_label(other),
     }
 }
@@ -214,8 +217,11 @@ pub(super) fn route(action: ReadinessAction, game_id: i64) -> Option<super::rout
         ReadinessAction::RecheckReadiness
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
+        | ReadinessAction::PrepareCopy
         | ReadinessAction::PlayOnceInstead
-        | ReadinessAction::UseOtherCopy(_) => Some(super::routes::Route::Game(game_id)),
+        | ReadinessAction::InstallRatarmount
+        | ReadinessAction::UseOtherCopy(_)
+        | ReadinessAction::UseProgram { .. } => Some(super::routes::Route::Game(game_id)),
         other => super::native_workflows::route_for_action(other, game_id),
     }
 }
@@ -381,7 +387,7 @@ pub(super) fn show_matches(
     }
     for game in &found.shown {
         if ui
-            .button(format!("{} ({})", game.title, game.platform))
+            .button(format!("{} ({})", game.title, game.system_name()))
             .clicked()
         {
             choice = Some(game.archive.id);

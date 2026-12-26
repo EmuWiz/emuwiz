@@ -129,6 +129,7 @@ impl DatSourceRegistry {
 
     /// The entry was put back another way: nothing is left to undo for it.
     pub fn forget_removed(&mut self, entry: &DatSourceEntry) {
+        self.changed();
         self.removed
             .retain(|one| one.entry.id != entry.id || one.entry.path != entry.path);
     }

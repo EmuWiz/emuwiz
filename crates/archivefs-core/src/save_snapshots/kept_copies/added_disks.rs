@@ -19,7 +19,9 @@ use super::{
 };
 use crate::game_identity_view::ViewDatMatch;
 use crate::launch::game_working_copy::{self, History, names_in_history};
-use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+use crate::memory_card_inventory::restore_guard::{
+    CardLeaseAttempt, CardWriteLease, LeasePatience,
+};
 use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -510,9 +512,10 @@ fn take_back(
     for file in added.files.iter().filter(|file| gone(&file.path)) {
         finish_held(added, file, between)?;
     }
+    let patience = LeasePatience::whole_job();
     let mut leased = Vec::new();
     for file in added.files.iter().filter(|file| !gone(&file.path)) {
-        let lease = match CardWriteLease::acquire(&file.path, None) {
+        let lease = match CardWriteLease::acquire_within(&file.path, None, &patience) {
             CardLeaseAttempt::Held(lease) => lease,
             CardLeaseAttempt::Writers => {
                 return Err(format!(

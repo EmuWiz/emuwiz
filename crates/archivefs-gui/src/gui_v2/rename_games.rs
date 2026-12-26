@@ -7,6 +7,7 @@
 //! preview/approval/apply path (`rename_by_rule`).
 use std::collections::BTreeSet;
 
+use archivefs_core::platform::display_name_for;
 use eframe::egui;
 
 use super::App;
@@ -44,7 +45,8 @@ pub(super) struct PageInput<'a> {
     pub busy: bool,
     /// A preview is on show: the setup cards are folded into one line.
     pub folded: bool,
-    pub platforms: &'a [(String, usize)],
+    /// Each with the number of its games, in words.
+    pub platforms: &'a [(String, String)],
 }
 
 /// The page's own parts: header and scope. The card with the names, the
@@ -72,18 +74,21 @@ pub(super) fn show_rename_games(
     action
 }
 
-/// The older rename views and DAT management, below the page's own work.
+/// What is true of every rename, shown before the first choice.
+pub(super) const KEEP_NAMES_NOTE: &str = "7z and RAR files, and games inside collection archives, keep their file names; only their library title can change.";
+
+/// The older rename views and DAT Catalogues, below the page's own work.
 fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {
     let mut action = None;
     page_kit::advanced_section(ui, "rename-games-advanced", |ui| {
         ui.label(
             egui::RichText::new(
-                "DAT management and naming policy live here. The older rename views are unchanged.",
+                "DAT Catalogues and naming policy live here. The older rename views are unchanged.",
             )
             .size(page_kit::SMALL),
         );
         let choices = [
-            ("DAT management", RenameAction::OpenDatManagement),
+            ("DAT Catalogues", RenameAction::OpenDatManagement),
             (
                 "Naming policy and full rename options",
                 RenameAction::OpenAdvancedRename,
@@ -102,6 +107,20 @@ fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {
     action
 }
 
+/// The system as people know it; with its stored name when another one in the
+/// list reads the same.
+fn listed_name(stored: &str, listed: &[(String, String)]) -> String {
+    let shown = display_name_for(stored);
+    let same = listed
+        .iter()
+        .filter(|(name, _)| display_name_for(name) == shown);
+    if same.count() > 1 {
+        format!("{shown} \u{b7} {stored}")
+    } else {
+        shown.to_string()
+    }
+}
+
 fn scope_card(
     ui: &mut egui::Ui,
     state: &RomOrganisationPageState,
@@ -118,6 +137,8 @@ fn scope_card(
                 .size(page_kit::BODY),
             );
         }
+        // Said before anything is chosen, so nobody finds out at the end.
+        ui.label(egui::RichText::new(KEEP_NAMES_NOTE).size(page_kit::SMALL));
         // On its own line: a disabled button cannot move to the next line,
         // so this row must stay short enough at 150%.
         match state.scope() {
@@ -127,34 +148,32 @@ fn scope_card(
             None => page_kit::status_chip(ui, "Choose games or a platform", Chip::Attention),
         };
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("rename-games-platform")
-                .selected_text(if page.platform_choice.is_empty() {
-                    "Choose a platform".to_string()
-                } else {
-                    page.platform_choice.clone()
-                })
-                .show_ui(ui, |ui| {
-                    for (name, count) in input.platforms {
-                        ui.selectable_value(
-                            &mut page.platform_choice,
-                            name.clone(),
-                            format!("{name} ({count})"),
-                        );
-                    }
-                });
-            ui.add_enabled_ui(!input.busy && !page.platform_choice.is_empty(), |ui| {
-                if page_kit::secondary_button(ui, "Use this platform").clicked() {
-                    *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
-                }
+            let before = page.platform_choice.clone();
+            ui.add_enabled_ui(!input.busy, |ui| {
+                egui::ComboBox::from_id_salt("rename-games-platform")
+                    .selected_text(if page.platform_choice.is_empty() {
+                        "Choose a platform".to_string()
+                    } else {
+                        listed_name(&page.platform_choice, input.platforms)
+                    })
+                    .show_ui(ui, |ui| {
+                        for (name, count) in input.platforms {
+                            ui.selectable_value(
+                                &mut page.platform_choice,
+                                name.clone(),
+                                format!("{} ({count})", listed_name(name, input.platforms)),
+                            );
+                        }
+                    });
             });
+            // Picking a platform in the list takes effect at once; there is
+            // no second button to press, and the check starts by itself.
+            if !input.busy && !page.platform_choice.is_empty() && page.platform_choice != before {
+                *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
+            }
             ui.add_enabled_ui(!input.busy && !input.platforms.is_empty(), |ui| {
                 if page_kit::secondary_button(ui, "Use the whole library").clicked() {
                     *action = Some(RenameAction::ChooseWholeLibrary);
-                }
-            });
-            ui.add_enabled_ui(!input.busy && state.scope().is_some(), |ui| {
-                if page_kit::primary_button(ui, "Check names").clicked() {
-                    *action = Some(RenameAction::Preview);
                 }
             });
         });
@@ -175,13 +194,12 @@ impl App {
             );
         }
         let busy = self.canonical_organisation_job.is_some();
-        let mut platforms: Vec<(String, usize)> = self
+        let platforms: Vec<(String, String)> = self
             .library
             .platforms
-            .iter()
-            .map(|(name, count)| (name.clone(), *count))
+            .keys()
+            .map(|name| (name.clone(), self.library.all_of(name)))
             .collect();
-        platforms.sort_by(|a, b| a.0.cmp(&b.0));
         // The banner's picture already has him in it.
         let mascot = None;
         let folded = !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);
@@ -287,6 +305,7 @@ impl App {
         // for artwork (owner decision 2026-11-15).
         let can_favourite = self.collections.ready() && !self.batch_selecting;
         let is_favourite = self.collections.is_favourite(game);
+        let listed = self.library.game(game).is_some();
         response.context_menu(|ui| {
             if can_favourite {
                 let text = if is_favourite {
@@ -312,9 +331,17 @@ impl App {
                 });
                 ui.close();
             }
-            if ui.button("Rename\u{2026}").clicked() {
+            // A card shown before the library is read cannot be renamed yet.
+            if ui
+                .add_enabled(listed, egui::Button::new("Rename\u{2026}"))
+                .on_disabled_hover_text(super::library::APPLY_AFTER_LOADING)
+                .clicked()
+            {
                 chosen = true;
                 ui.close();
+            }
+            if !listed {
+                ui.small(super::library::APPLY_AFTER_LOADING);
             }
         });
         if favourite {

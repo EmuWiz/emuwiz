@@ -1,13 +1,14 @@
 //! Behavioural coverage for the "why can't I play this?" journey.
 
 use super::diagnosis::{
-    Attempt, AttemptTracker, Cause, StartFailure, classify_start_failure, mame_shortfall,
+    Attempt, AttemptTracker, CHEAT_FILE_CHANGED, CHEAT_LAUNCH_REFUSED, Cause, StartFailure,
+    classify_start_failure, mame_shortfall,
 };
 use super::*;
 use archivefs_core::launch::{LaunchBlocker, LaunchContentRef, LaunchPlanSummary};
 use std::path::PathBuf;
 
-fn blocked(
+pub(super) fn blocked(
     kinds: &[LaunchBlockerKind],
     path: Option<&str>,
     firmware: FirmwareReadiness,
@@ -40,7 +41,7 @@ fn blocked(
     }
 }
 
-fn plan(candidates: Vec<LaunchCandidate>) -> LaunchReadinessInput {
+pub(super) fn plan(candidates: Vec<LaunchCandidate>) -> LaunchReadinessInput {
     LaunchReadinessInput::Plan {
         plan: LaunchPlan {
             platform_id: Some("PSX".into()),
@@ -315,8 +316,12 @@ fn an_emulator_that_closes_immediately_is_described_without_guessing() {
     let mut summary = summary_for(&[]);
     summary.attempt = Some(attempt);
     let text = text_of(&summary);
-    assert!(text.contains("The emulator closed shortly after it was started."));
-    assert!(text.contains("EmuWiz cannot yet tell why it closed."));
+    assert!(text.contains(super::diagnosis::QUICK_CLOSE_EMULATOR));
+    assert!(text.contains("If you closed it yourself, there's nothing to do."));
+    assert_eq!(
+        super::diagnosis::quick_close_headline("The emulator"),
+        super::diagnosis::QUICK_CLOSE_EMULATOR
+    );
     for claim in [
         "crashed",
         "failed",
@@ -709,6 +714,90 @@ fn amiga_ipf_and_missing_settings_point_at_the_emulator_setup() {
     }
 }
 
+#[test]
+fn a_missing_amiga_helper_program_is_named_and_offers_check_again() {
+    let mut candidate = blocked(
+        &[
+            LaunchBlockerKind::WhdloadHelperMissing,
+            LaunchBlockerKind::WhdloadKickstartUnavailable,
+        ],
+        Some("/g/game.lha"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "amiberry",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    candidate.blockers[0].detail =
+        "Amiberry does not have the Amiga helper program WHDLoad. Press Check again here.".into();
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    let finding = &summary.findings[0];
+    assert_eq!(finding.title, "An Amiga file this game needs is missing");
+    assert!(
+        finding
+            .missing
+            .as_deref()
+            .is_some_and(|said| said.contains("helper program WHDLoad"))
+    );
+    assert_eq!(
+        summary.primary_action,
+        Some(ReadinessAction::RecheckReadiness)
+    );
+}
+
+/// The page said only "The emulator setup is incomplete" of an Amiga emulator
+/// whose program was not found.
+#[test]
+fn a_missing_amiga_emulator_program_is_said_first_with_one_button() {
+    let mut candidate = blocked(
+        &[
+            LaunchBlockerKind::WhdloadHelperMissing,
+            LaunchBlockerKind::WhdloadExecutableMissing,
+        ],
+        Some("/g/game.lha"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "amiberry",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    candidate.blockers[1].detail = "EmuWiz found no Amiberry program.".into();
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    // Two different blockers, two sentences: the missing program is said
+    // first (with its one button), the missing helper after it.
+    assert_eq!(summary.findings.len(), 2, "{:?}", summary.findings);
+    let finding = &summary.findings[0];
+    assert_eq!(
+        finding.title,
+        "The Amiga emulator's program is missing or not chosen"
+    );
+    assert_eq!(
+        finding.missing.as_deref(),
+        Some("EmuWiz found no Amiberry program")
+    );
+    assert_eq!(finding.fixes().len(), 1);
+    assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
+}
+
+#[test]
+fn helper_files_that_could_not_be_checked_are_never_called_ready() {
+    let mut candidate = blocked(&[], Some("/g/game.lha"), FirmwareReadiness::NotRequired);
+    candidate.readiness = LaunchReadiness::ReadyWithWarnings;
+    candidate
+        .warnings
+        .push(archivefs_core::launch::LaunchWarning::new(
+            archivefs_core::launch::LaunchWarningKind::WhdloadHelperNotChecked,
+            "Not checked: why",
+        ));
+    let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
+    assert_eq!(summary.headline, "Not checked");
+    assert_eq!(summary_label(&summary), "Not checked");
+    assert_eq!(summary.explanation, "Not checked: why");
+    assert_eq!(summary.primary_action, Some(ReadinessAction::Play));
+}
+
 /// `WhdloadProfileMissing` also stands for a refused WHDLoad boot preparation,
 /// so it must not tell the person to save emulator settings.
 #[test]
@@ -791,6 +880,15 @@ fn a_refused_cheat_launch_offers_play_without_cheats() {
     assert_eq!(attempt.fix(), ReadinessAction::PlayWithoutCheats);
     assert_eq!(attempt.hint(), None);
     assert_eq!(attempt.technical(), technical);
+    // The usual reason after a game was played is said, not left to the details.
+    let technical = format!("{CHEAT_LAUNCH_REFUSED}{CHEAT_FILE_CHANGED}.");
+    let changed = Attempt::CouldNotStart {
+        cause: classify_start_failure(&technical),
+        reason: String::new(),
+        technical,
+    };
+    assert!(changed.why().contains("tick the cheats you want again"));
+    assert!(!changed.why().contains("Technical details"));
     // An ordinary failed start is unchanged.
     let other = Attempt::CouldNotStart {
         cause: classify_start_failure("NotFound"),
@@ -1115,7 +1213,7 @@ fn a_chosen_copy_that_has_gone_says_so_and_offers_emulator_setup() {
     assert_eq!(
         finding.missing.as_deref(),
         Some(
-            "The copy of DuckStation you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy"
+            "The copy of DuckStation you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Fix DuckStation to pick another copy"
         )
     );
     assert_eq!(finding.fix, Some(ReadinessAction::SetUpEmulator));
@@ -1163,7 +1261,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
     assert_eq!(
         finding.fixes(),
         vec![
-            (ReadinessAction::SetUpEmulator, "Choose another".to_owned()),
+            (ReadinessAction::SetUpEmulator, "Fix mGBA".to_owned()),
             (ReadinessAction::RecheckReadiness, "Look again".to_owned()),
         ]
     );
@@ -1202,7 +1300,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
             if both { 2 } else { 1 },
             "{problem:?}"
         );
-        assert_eq!(finding.fixes()[0].1, "Choose another");
+        assert_eq!(finding.fixes()[0].1, "Fix DuckStation");
     }
 }
 
@@ -1287,7 +1385,666 @@ fn a_chosen_flatpak_that_cannot_start_offers_one_button_to_the_other_copy() {
             .expect("the refusal is explained");
         assert_eq!(
             finding.fixes(),
-            vec![(ReadinessAction::SetUpEmulator, "Choose another".to_owned())]
+            vec![(
+                ReadinessAction::SetUpEmulator,
+                format!("Fix {display_name}")
+            )]
         );
     }
+}
+
+/// Every kind of blocker, by its full name. No catch-all arm: a new kind does not compile until
+/// it is put in one of the two groups, so it can never silently become "unrecognised" again.
+fn is_internal_refusal(kind: LaunchBlockerKind) -> bool {
+    use LaunchBlockerKind::*;
+    match kind {
+        // A command plan was handed the wrong candidate, or a value the planner itself
+        // fixes: nothing a person can act on.
+        RetroArchCandidateRequired
+        | DolphinCandidateRequired
+        | Pcsx2CandidateRequired
+        | DuckStationCandidateRequired
+        | Rpcs3CandidateRequired
+        | PpssppCandidateRequired
+        | ScummVmCandidateRequired
+        | FlycastCandidateRequired
+        | MelonDsCandidateRequired
+        | DesmumeCandidateRequired
+        | MgbaCandidateRequired
+        | MesenCandidateRequired
+        | Snes9xCandidateRequired
+        | Vita3kCandidateRequired
+        | FsUaeCandidateRequired
+        | XeniaCandidateRequired
+        | XemuCandidateRequired
+        | DosBoxCandidateRequired
+        | AmiberryCandidateRequired
+        | HatariCandidateRequired
+        | XRoarCandidateRequired
+        | RmgCandidateRequired
+        | StellaCandidateRequired
+        | OpenMsxCandidateRequired
+        | TsugaruCandidateRequired
+        | ViceCandidateRequired
+        | HatariDiskDriveInvalid
+        | HatariContentUnavailable => true,
+        MediaTopologyBlocked
+        | MediaTopologyReviewRequired
+        | AzaharPlatformMismatch
+        | AzaharContentFormatUnsupported
+        | AzaharProfileUnavailable
+        | CandidateBlocked
+        | IdentityUnresolved
+        | IdentityConflict
+        | InspectionIncomplete
+        | NoInstallationCandidate
+        | ContentNotResolved
+        | RequiredFirmwareMissing
+        | ProfileIneligible
+        | CoreMissing
+        | AmbiguousCore
+        | RetroArchProfileMissing
+        | AmbiguousRetroArchProfile
+        | RetroArchCoreMismatch
+        | RetroArchExecutableMissing
+        | AmbiguousRetroArchExecutable
+        | RetroArchPathNotExact
+        | RetroArchFlatpakVisibilityRefused
+        | DolphinPlatformMismatch
+        | DolphinGameIdMissing
+        | DolphinContentFormatUnsupported
+        | DolphinBindingUnavailable
+        | Pcsx2PlatformMismatch
+        | Pcsx2ContentFormatUnsupported
+        | Pcsx2SerialMissing
+        | Pcsx2BindingUnavailable
+        | DuckStationPlatformMismatch
+        | DuckStationContentFormatUnsupported
+        | DuckStationSerialMissing
+        | DuckStationBindingUnavailable
+        | Rpcs3PlatformMismatch
+        | Rpcs3ContentFormatUnsupported
+        | Rpcs3TitleIdMissing
+        | Rpcs3FirmwareUnavailable
+        | Rpcs3BindingUnavailable
+        | PpssppPlatformMismatch
+        | PpssppContentFormatUnsupported
+        | PpssppDiscIdMissing
+        | PpssppBindingUnavailable
+        | ScummVmPlatformMismatch
+        | ScummVmContentUnsupported
+        | ScummVmGameIdMissing
+        | ScummVmBindingUnavailable
+        | FlycastPlatformMismatch
+        | FlycastContentFormatUnsupported
+        | FlycastProductCodeMissing
+        | FlycastBindingUnavailable
+        | MelonDsPlatformMismatch
+        | MelonDsContentFormatUnsupported
+        | MelonDsGameKeyMissing
+        | MelonDsBindingUnavailable
+        | DesmumePlatformMismatch
+        | DesmumeContentFormatUnsupported
+        | DesmumeBindingUnavailable
+        | MgbaPlatformMismatch
+        | MgbaContentFormatUnsupported
+        | MesenPlatformMismatch
+        | MesenContentFormatUnsupported
+        | MesenBindingUnavailable
+        | MgbaBindingUnavailable
+        | Snes9xPlatformMismatch
+        | Snes9xContentFormatUnsupported
+        | Snes9xBindingUnavailable
+        | Vita3kPlatformMismatch
+        | Vita3kContentUnsupported
+        | Vita3kTitleIdMissing
+        | Vita3kBindingUnavailable
+        | Vita3kInstalledTitleMissing
+        | Vita3kFirmwareUnavailable
+        | Vita3kLicenseUnavailable
+        | FsUaePlatformMismatch
+        | FsUaeContentFormatUnsupported
+        | FsUaeIdentityMissing
+        | FsUaeProfileRequired
+        | FsUaeBindingUnavailable
+        | FsUaeKickstartUnavailable
+        | FsUaeIpfBackendUnavailable
+        | XeniaPlatformMismatch
+        | XeniaContentFormatUnsupported
+        | XeniaTitleIdMissing
+        | XeniaBindingUnavailable
+        | XemuPlatformMismatch
+        | XemuContentFormatUnsupported
+        | XemuTitleIdMissing
+        | XemuBindingUnavailable
+        | DosBoxPlatformMismatch
+        | DosBoxContentUnsupported
+        | DosBoxConfigMissing
+        | DosBoxConfigMalformed
+        | DosBoxConfigNoAutoexec
+        | DosBoxBindingUnavailable
+        | DosBoxVariantUnsupported
+        | AmiberryPlatformMismatch
+        | AmiberryBindingUnavailable
+        | AmiberryProfileRequired
+        | AmiberryContentFormatUnsupported
+        | AmiberryMediaNotConfigured
+        | AmiberryMachineAmbiguous
+        | AmiberryKickstartUnavailable
+        | AmiberryIpfBackendUnavailable
+        | WhdloadTargetMissing
+        | WhdloadSlaveMissing
+        | WhdloadProfileAmbiguous
+        | WhdloadTargetUnsupported
+        | WhdloadSlaveNotBound
+        | WhdloadExecutableMissing
+        | WhdloadProfileMissing
+        | WhdloadKickstartUnavailable
+        | WhdloadHelperMissing
+        | WhdloadTrainerOptionsRefused
+        | MamePlatformMismatch
+        | MameSetIdentityUnavailable
+        | MameSetIdentityAmbiguous
+        | MameSetIncomplete
+        | MameSetUnknown
+        | MameCheckDidNotFinish
+        | MameCouldNotRun
+        | MameSetFolderNotUsable
+        | MameDependencyBlocked
+        | MameSetVerdictUnavailable
+        | MameEmulatorUnavailable
+        | MameSearchPathUnconfigured
+        | MameLaunchArrangementUnsupported
+        | FbneoPlatformMismatch
+        | FbneoIdentityUnavailable
+        | FbneoIdentityAmbiguous
+        | FbneoSetIncomplete
+        | FbneoDependencyBlocked
+        | FbneoCompatibilityUnavailable
+        | FbneoEmulatorUnavailable
+        | FbneoContentUnavailable
+        | RetroArchArcadeSetNeedsArchive
+        | RetroArchZippedSaveLocationUnsafe
+        | HatariPlatformMismatch
+        | HatariProfileUnavailable
+        | HatariEmulatorUnavailable
+        | HatariBindingAmbiguous
+        | HatariMachineMismatch
+        | HatariTosMissing
+        | HatariTosUnavailable
+        | HatariContentFormatUnsupported
+        | HatariIpfBackendUnavailable
+        | XRoarPlatformMismatch
+        | XRoarContentFormatUnsupported
+        | XRoarBindingUnavailable
+        | XRoarFirmwareMissing
+        | XRoarFirmwareUnavailable
+        | CemuBindingUnavailable
+        | CemuContentFormatUnsupported
+        | CemuLayoutInvalid
+        | CemuNotABaseTitle
+        | CemuKeysRequired
+        | CemuMlcUnavailable
+        | CemuDriftBeforeSpawn
+        | SameBoyPlatformMismatch
+        | SameBoyRomHeaderInvalid
+        | SameBoyIdentityConflict
+        | SameBoyBindingUnavailable
+        | SameBoyDriftBeforeSpawn
+        | RmgPlatformMismatch
+        | RmgContentFormatUnsupported
+        | RmgBindingUnavailable
+        | StellaPlatformMismatch
+        | StellaContentFormatUnsupported
+        | StellaBindingUnavailable
+        | OpenMsxPlatformMismatch
+        | OpenMsxContentFormatUnsupported
+        | OpenMsxBindingUnavailable
+        | TsugaruPlatformMismatch
+        | TsugaruContentFormatUnsupported
+        | TsugaruProfileUnavailable
+        | TsugaruFirmwareMissing
+        | TsugaruFirmwareUnavailable
+        | VicePlatformMismatch
+        | ViceContentFormatUnsupported
+        | ViceBindingUnavailable => false,
+    }
+}
+
+const ALL_BLOCKER_KINDS: &[LaunchBlockerKind] = &[
+    LaunchBlockerKind::MediaTopologyBlocked,
+    LaunchBlockerKind::MediaTopologyReviewRequired,
+    LaunchBlockerKind::AzaharPlatformMismatch,
+    LaunchBlockerKind::AzaharContentFormatUnsupported,
+    LaunchBlockerKind::AzaharProfileUnavailable,
+    LaunchBlockerKind::RetroArchCandidateRequired,
+    LaunchBlockerKind::CandidateBlocked,
+    LaunchBlockerKind::IdentityUnresolved,
+    LaunchBlockerKind::IdentityConflict,
+    LaunchBlockerKind::InspectionIncomplete,
+    LaunchBlockerKind::NoInstallationCandidate,
+    LaunchBlockerKind::ContentNotResolved,
+    LaunchBlockerKind::RequiredFirmwareMissing,
+    LaunchBlockerKind::ProfileIneligible,
+    LaunchBlockerKind::CoreMissing,
+    LaunchBlockerKind::AmbiguousCore,
+    LaunchBlockerKind::RetroArchProfileMissing,
+    LaunchBlockerKind::AmbiguousRetroArchProfile,
+    LaunchBlockerKind::RetroArchCoreMismatch,
+    LaunchBlockerKind::RetroArchExecutableMissing,
+    LaunchBlockerKind::AmbiguousRetroArchExecutable,
+    LaunchBlockerKind::RetroArchPathNotExact,
+    LaunchBlockerKind::RetroArchFlatpakVisibilityRefused,
+    LaunchBlockerKind::DolphinCandidateRequired,
+    LaunchBlockerKind::DolphinPlatformMismatch,
+    LaunchBlockerKind::DolphinGameIdMissing,
+    LaunchBlockerKind::DolphinContentFormatUnsupported,
+    LaunchBlockerKind::DolphinBindingUnavailable,
+    LaunchBlockerKind::Pcsx2CandidateRequired,
+    LaunchBlockerKind::Pcsx2PlatformMismatch,
+    LaunchBlockerKind::Pcsx2ContentFormatUnsupported,
+    LaunchBlockerKind::Pcsx2SerialMissing,
+    LaunchBlockerKind::Pcsx2BindingUnavailable,
+    LaunchBlockerKind::DuckStationCandidateRequired,
+    LaunchBlockerKind::DuckStationPlatformMismatch,
+    LaunchBlockerKind::DuckStationContentFormatUnsupported,
+    LaunchBlockerKind::DuckStationSerialMissing,
+    LaunchBlockerKind::DuckStationBindingUnavailable,
+    LaunchBlockerKind::Rpcs3CandidateRequired,
+    LaunchBlockerKind::Rpcs3PlatformMismatch,
+    LaunchBlockerKind::Rpcs3ContentFormatUnsupported,
+    LaunchBlockerKind::Rpcs3TitleIdMissing,
+    LaunchBlockerKind::Rpcs3FirmwareUnavailable,
+    LaunchBlockerKind::Rpcs3BindingUnavailable,
+    LaunchBlockerKind::PpssppCandidateRequired,
+    LaunchBlockerKind::PpssppPlatformMismatch,
+    LaunchBlockerKind::PpssppContentFormatUnsupported,
+    LaunchBlockerKind::PpssppDiscIdMissing,
+    LaunchBlockerKind::PpssppBindingUnavailable,
+    LaunchBlockerKind::ScummVmCandidateRequired,
+    LaunchBlockerKind::ScummVmPlatformMismatch,
+    LaunchBlockerKind::ScummVmContentUnsupported,
+    LaunchBlockerKind::ScummVmGameIdMissing,
+    LaunchBlockerKind::ScummVmBindingUnavailable,
+    LaunchBlockerKind::FlycastCandidateRequired,
+    LaunchBlockerKind::FlycastPlatformMismatch,
+    LaunchBlockerKind::FlycastContentFormatUnsupported,
+    LaunchBlockerKind::FlycastProductCodeMissing,
+    LaunchBlockerKind::FlycastBindingUnavailable,
+    LaunchBlockerKind::MelonDsCandidateRequired,
+    LaunchBlockerKind::MelonDsPlatformMismatch,
+    LaunchBlockerKind::MelonDsContentFormatUnsupported,
+    LaunchBlockerKind::MelonDsGameKeyMissing,
+    LaunchBlockerKind::MelonDsBindingUnavailable,
+    LaunchBlockerKind::DesmumeCandidateRequired,
+    LaunchBlockerKind::DesmumePlatformMismatch,
+    LaunchBlockerKind::DesmumeContentFormatUnsupported,
+    LaunchBlockerKind::DesmumeBindingUnavailable,
+    LaunchBlockerKind::MgbaCandidateRequired,
+    LaunchBlockerKind::MgbaPlatformMismatch,
+    LaunchBlockerKind::MgbaContentFormatUnsupported,
+    LaunchBlockerKind::MesenCandidateRequired,
+    LaunchBlockerKind::MesenPlatformMismatch,
+    LaunchBlockerKind::MesenContentFormatUnsupported,
+    LaunchBlockerKind::MesenBindingUnavailable,
+    LaunchBlockerKind::MgbaBindingUnavailable,
+    LaunchBlockerKind::Snes9xCandidateRequired,
+    LaunchBlockerKind::Snes9xPlatformMismatch,
+    LaunchBlockerKind::Snes9xContentFormatUnsupported,
+    LaunchBlockerKind::Snes9xBindingUnavailable,
+    LaunchBlockerKind::Vita3kCandidateRequired,
+    LaunchBlockerKind::Vita3kPlatformMismatch,
+    LaunchBlockerKind::Vita3kContentUnsupported,
+    LaunchBlockerKind::Vita3kTitleIdMissing,
+    LaunchBlockerKind::Vita3kBindingUnavailable,
+    LaunchBlockerKind::Vita3kInstalledTitleMissing,
+    LaunchBlockerKind::Vita3kFirmwareUnavailable,
+    LaunchBlockerKind::Vita3kLicenseUnavailable,
+    LaunchBlockerKind::FsUaeCandidateRequired,
+    LaunchBlockerKind::FsUaePlatformMismatch,
+    LaunchBlockerKind::FsUaeContentFormatUnsupported,
+    LaunchBlockerKind::FsUaeIdentityMissing,
+    LaunchBlockerKind::FsUaeProfileRequired,
+    LaunchBlockerKind::FsUaeBindingUnavailable,
+    LaunchBlockerKind::FsUaeKickstartUnavailable,
+    LaunchBlockerKind::FsUaeIpfBackendUnavailable,
+    LaunchBlockerKind::XeniaCandidateRequired,
+    LaunchBlockerKind::XeniaPlatformMismatch,
+    LaunchBlockerKind::XeniaContentFormatUnsupported,
+    LaunchBlockerKind::XeniaTitleIdMissing,
+    LaunchBlockerKind::XeniaBindingUnavailable,
+    LaunchBlockerKind::XemuCandidateRequired,
+    LaunchBlockerKind::XemuPlatformMismatch,
+    LaunchBlockerKind::XemuContentFormatUnsupported,
+    LaunchBlockerKind::XemuTitleIdMissing,
+    LaunchBlockerKind::XemuBindingUnavailable,
+    LaunchBlockerKind::DosBoxCandidateRequired,
+    LaunchBlockerKind::DosBoxPlatformMismatch,
+    LaunchBlockerKind::DosBoxContentUnsupported,
+    LaunchBlockerKind::DosBoxConfigMissing,
+    LaunchBlockerKind::DosBoxConfigMalformed,
+    LaunchBlockerKind::DosBoxConfigNoAutoexec,
+    LaunchBlockerKind::DosBoxBindingUnavailable,
+    LaunchBlockerKind::DosBoxVariantUnsupported,
+    LaunchBlockerKind::AmiberryPlatformMismatch,
+    LaunchBlockerKind::AmiberryCandidateRequired,
+    LaunchBlockerKind::AmiberryBindingUnavailable,
+    LaunchBlockerKind::AmiberryProfileRequired,
+    LaunchBlockerKind::AmiberryContentFormatUnsupported,
+    LaunchBlockerKind::AmiberryMediaNotConfigured,
+    LaunchBlockerKind::AmiberryMachineAmbiguous,
+    LaunchBlockerKind::AmiberryKickstartUnavailable,
+    LaunchBlockerKind::AmiberryIpfBackendUnavailable,
+    LaunchBlockerKind::WhdloadTargetMissing,
+    LaunchBlockerKind::WhdloadSlaveMissing,
+    LaunchBlockerKind::WhdloadProfileAmbiguous,
+    LaunchBlockerKind::WhdloadTargetUnsupported,
+    LaunchBlockerKind::WhdloadSlaveNotBound,
+    LaunchBlockerKind::WhdloadExecutableMissing,
+    LaunchBlockerKind::WhdloadProfileMissing,
+    LaunchBlockerKind::WhdloadKickstartUnavailable,
+    LaunchBlockerKind::WhdloadHelperMissing,
+    LaunchBlockerKind::WhdloadTrainerOptionsRefused,
+    LaunchBlockerKind::MamePlatformMismatch,
+    LaunchBlockerKind::MameSetIdentityUnavailable,
+    LaunchBlockerKind::MameSetIdentityAmbiguous,
+    LaunchBlockerKind::MameSetIncomplete,
+    LaunchBlockerKind::MameSetUnknown,
+    LaunchBlockerKind::MameCheckDidNotFinish,
+    LaunchBlockerKind::MameCouldNotRun,
+    LaunchBlockerKind::MameSetFolderNotUsable,
+    LaunchBlockerKind::MameDependencyBlocked,
+    LaunchBlockerKind::MameSetVerdictUnavailable,
+    LaunchBlockerKind::MameEmulatorUnavailable,
+    LaunchBlockerKind::MameSearchPathUnconfigured,
+    LaunchBlockerKind::MameLaunchArrangementUnsupported,
+    LaunchBlockerKind::FbneoPlatformMismatch,
+    LaunchBlockerKind::FbneoIdentityUnavailable,
+    LaunchBlockerKind::FbneoIdentityAmbiguous,
+    LaunchBlockerKind::FbneoSetIncomplete,
+    LaunchBlockerKind::FbneoDependencyBlocked,
+    LaunchBlockerKind::FbneoCompatibilityUnavailable,
+    LaunchBlockerKind::FbneoEmulatorUnavailable,
+    LaunchBlockerKind::FbneoContentUnavailable,
+    LaunchBlockerKind::RetroArchArcadeSetNeedsArchive,
+    LaunchBlockerKind::RetroArchZippedSaveLocationUnsafe,
+    LaunchBlockerKind::HatariCandidateRequired,
+    LaunchBlockerKind::HatariPlatformMismatch,
+    LaunchBlockerKind::HatariProfileUnavailable,
+    LaunchBlockerKind::HatariEmulatorUnavailable,
+    LaunchBlockerKind::HatariBindingAmbiguous,
+    LaunchBlockerKind::HatariMachineMismatch,
+    LaunchBlockerKind::HatariTosMissing,
+    LaunchBlockerKind::HatariTosUnavailable,
+    LaunchBlockerKind::HatariContentFormatUnsupported,
+    LaunchBlockerKind::HatariIpfBackendUnavailable,
+    LaunchBlockerKind::HatariDiskDriveInvalid,
+    LaunchBlockerKind::HatariContentUnavailable,
+    LaunchBlockerKind::XRoarCandidateRequired,
+    LaunchBlockerKind::XRoarPlatformMismatch,
+    LaunchBlockerKind::XRoarContentFormatUnsupported,
+    LaunchBlockerKind::XRoarBindingUnavailable,
+    LaunchBlockerKind::XRoarFirmwareMissing,
+    LaunchBlockerKind::XRoarFirmwareUnavailable,
+    LaunchBlockerKind::CemuBindingUnavailable,
+    LaunchBlockerKind::CemuContentFormatUnsupported,
+    LaunchBlockerKind::CemuLayoutInvalid,
+    LaunchBlockerKind::CemuNotABaseTitle,
+    LaunchBlockerKind::CemuKeysRequired,
+    LaunchBlockerKind::CemuMlcUnavailable,
+    LaunchBlockerKind::CemuDriftBeforeSpawn,
+    LaunchBlockerKind::SameBoyPlatformMismatch,
+    LaunchBlockerKind::SameBoyRomHeaderInvalid,
+    LaunchBlockerKind::SameBoyIdentityConflict,
+    LaunchBlockerKind::SameBoyBindingUnavailable,
+    LaunchBlockerKind::SameBoyDriftBeforeSpawn,
+    LaunchBlockerKind::RmgCandidateRequired,
+    LaunchBlockerKind::RmgPlatformMismatch,
+    LaunchBlockerKind::RmgContentFormatUnsupported,
+    LaunchBlockerKind::RmgBindingUnavailable,
+    LaunchBlockerKind::StellaCandidateRequired,
+    LaunchBlockerKind::StellaPlatformMismatch,
+    LaunchBlockerKind::StellaContentFormatUnsupported,
+    LaunchBlockerKind::StellaBindingUnavailable,
+    LaunchBlockerKind::OpenMsxCandidateRequired,
+    LaunchBlockerKind::OpenMsxPlatformMismatch,
+    LaunchBlockerKind::OpenMsxContentFormatUnsupported,
+    LaunchBlockerKind::OpenMsxBindingUnavailable,
+    LaunchBlockerKind::TsugaruCandidateRequired,
+    LaunchBlockerKind::TsugaruPlatformMismatch,
+    LaunchBlockerKind::TsugaruContentFormatUnsupported,
+    LaunchBlockerKind::TsugaruProfileUnavailable,
+    LaunchBlockerKind::TsugaruFirmwareMissing,
+    LaunchBlockerKind::TsugaruFirmwareUnavailable,
+    LaunchBlockerKind::ViceCandidateRequired,
+    LaunchBlockerKind::VicePlatformMismatch,
+    LaunchBlockerKind::ViceContentFormatUnsupported,
+    LaunchBlockerKind::ViceBindingUnavailable,
+];
+
+#[test]
+fn every_kind_of_blocker_has_words_except_the_internal_ones() {
+    for &kind in ALL_BLOCKER_KINDS {
+        let summary = summary_for(&[kind]);
+        if is_internal_refusal(kind) {
+            continue;
+        }
+        let Some(finding) = summary.findings.first() else {
+            continue;
+        };
+        assert_ne!(finding.cause, Cause::Unrecognised, "{kind:?}");
+        assert_ne!(
+            finding.title, "EmuWiz didn't recognise this problem",
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn each_emulator_specific_blocker_leads_to_a_button_that_puts_it_right_or_to_none() {
+    const CASES: &[(LaunchBlockerKind, Option<ReadinessAction>)] = &[
+        (
+            LaunchBlockerKind::MameEmulatorUnavailable,
+            Some(ReadinessAction::SetUpEmulator),
+        ),
+        (
+            LaunchBlockerKind::FbneoEmulatorUnavailable,
+            Some(ReadinessAction::SetUpEmulator),
+        ),
+        (
+            LaunchBlockerKind::HatariEmulatorUnavailable,
+            Some(ReadinessAction::SetUpEmulator),
+        ),
+        (
+            LaunchBlockerKind::HatariBindingAmbiguous,
+            Some(ReadinessAction::SetUpEmulator),
+        ),
+        (
+            LaunchBlockerKind::HatariIpfBackendUnavailable,
+            Some(ReadinessAction::SetUpEmulator),
+        ),
+        (
+            LaunchBlockerKind::AmiberryMediaNotConfigured,
+            Some(ReadinessAction::SetUpEmulator),
+        ),
+        (
+            LaunchBlockerKind::HatariTosMissing,
+            Some(ReadinessAction::CheckFirmware),
+        ),
+        (
+            LaunchBlockerKind::HatariTosUnavailable,
+            Some(ReadinessAction::CheckFirmware),
+        ),
+        (
+            LaunchBlockerKind::FbneoIdentityUnavailable,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::ScummVmContentUnsupported,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::Vita3kContentUnsupported,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::DosBoxContentUnsupported,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::CemuLayoutInvalid,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::CemuNotABaseTitle,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::SameBoyRomHeaderInvalid,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::MameLaunchArrangementUnsupported,
+            Some(ReadinessAction::ReviewProblem),
+        ),
+        (
+            LaunchBlockerKind::FbneoIdentityAmbiguous,
+            Some(ReadinessAction::SetUpArcadeVerification),
+        ),
+        (
+            LaunchBlockerKind::FbneoSetIncomplete,
+            Some(ReadinessAction::CheckGamesFolder),
+        ),
+        (
+            LaunchBlockerKind::FbneoContentUnavailable,
+            Some(ReadinessAction::CheckGamesFolder),
+        ),
+        (
+            LaunchBlockerKind::FlycastProductCodeMissing,
+            Some(ReadinessAction::ReviewIdentity),
+        ),
+        (
+            LaunchBlockerKind::MelonDsGameKeyMissing,
+            Some(ReadinessAction::ReviewIdentity),
+        ),
+        (
+            LaunchBlockerKind::SameBoyIdentityConflict,
+            Some(ReadinessAction::ReviewIdentity),
+        ),
+        (
+            LaunchBlockerKind::CemuDriftBeforeSpawn,
+            Some(ReadinessAction::RecheckReadiness),
+        ),
+        (
+            LaunchBlockerKind::SameBoyDriftBeforeSpawn,
+            Some(ReadinessAction::RecheckReadiness),
+        ),
+        (LaunchBlockerKind::RetroArchArcadeSetNeedsArchive, None),
+        (LaunchBlockerKind::DosBoxConfigMissing, None),
+        (LaunchBlockerKind::DosBoxConfigMalformed, None),
+        (LaunchBlockerKind::DosBoxConfigNoAutoexec, None),
+        (LaunchBlockerKind::DosBoxVariantUnsupported, None),
+        (LaunchBlockerKind::AmiberryMachineAmbiguous, None),
+        (LaunchBlockerKind::HatariMachineMismatch, None),
+        (LaunchBlockerKind::MameSearchPathUnconfigured, None),
+        (LaunchBlockerKind::FbneoCompatibilityUnavailable, None),
+        (LaunchBlockerKind::Vita3kInstalledTitleMissing, None),
+        (LaunchBlockerKind::Vita3kLicenseUnavailable, None),
+        (LaunchBlockerKind::CemuMlcUnavailable, None),
+    ];
+    for &(kind, button) in CASES {
+        let summary = summary_for(&[kind]);
+        assert_eq!(summary.findings[0].fix, button, "{kind:?}");
+        assert!(!is_internal_refusal(kind), "{kind:?}");
+    }
+    // The list names every kind that gained words here, and each only once.
+    let mut seen: Vec<_> = CASES.iter().map(|(kind, _)| format!("{kind:?}")).collect();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), CASES.len());
+}
+
+#[test]
+fn two_blockers_of_one_cause_with_different_sentences_are_two_points_the_program_first() {
+    // Settings missing and the program missing are both "emulator setup".
+    let both = summary_for(&[
+        LaunchBlockerKind::DosBoxConfigMissing,
+        LaunchBlockerKind::MameEmulatorUnavailable,
+    ]);
+    assert_eq!(both.findings.len(), 2, "{:?}", both.findings);
+    assert_eq!(
+        both.findings[0].title,
+        "The emulator's program is missing or not chosen"
+    );
+    assert_eq!(
+        both.findings[1].title,
+        "This DOS game has no DOSBox settings EmuWiz can use"
+    );
+    // The same sentence for two blockers stays one point, with both lines under it.
+    let same = summary_for(&[
+        LaunchBlockerKind::DosBoxConfigMissing,
+        LaunchBlockerKind::DosBoxConfigMalformed,
+    ]);
+    assert_eq!(same.findings.len(), 1, "{:?}", same.findings);
+    assert_eq!(same.findings[0].technical.len(), 2);
+}
+
+#[test]
+fn a_whdload_refusal_with_its_own_sentence_says_it_instead_of_a_safety_check() {
+    for kind in [
+        LaunchBlockerKind::WhdloadTargetMissing,
+        LaunchBlockerKind::WhdloadSlaveMissing,
+        LaunchBlockerKind::WhdloadProfileAmbiguous,
+        LaunchBlockerKind::WhdloadTargetUnsupported,
+        LaunchBlockerKind::WhdloadSlaveNotBound,
+    ] {
+        let summary = blocked_on("fsuae", &[kind]);
+        assert_eq!(summary.findings.len(), 1, "{kind:?}");
+        assert_eq!(
+            summary.findings[0].title, "EmuWiz will not start this Amiga game as it is",
+            "{kind:?}"
+        );
+        let text = text_of(&summary);
+        assert!(
+            !text.contains("can't safely prepare this launch"),
+            "{kind:?}"
+        );
+        assert!(text.contains("technical detail for"), "{kind:?}: {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_start_that_ended_with_an_error_shows_its_sentence_and_keeps_the_program_text_technical() {
+    let text = crate::launch_readiness_page::ended_words::failure_text(
+        "mGBA",
+        &archivefs_core::launch::process_spawn::ProcessExitReport {
+            status: Ok(std::os::unix::process::ExitStatusExt::from_raw(256)),
+            stderr: b"bad frobnicator 7 in a made-up place\n".to_vec(),
+        },
+    )
+    .unwrap();
+    let failure = LaunchFailure::new(None, text);
+    assert_eq!(failure.reason, "mGBA started, then stopped with an error.");
+    assert!(failure.technical.contains("bad frobnicator 7"));
+    assert_eq!(
+        classify_start_failure(&failure.technical),
+        StartFailure::EmulatorStopped
+    );
+}
+
+#[test]
+fn a_start_that_failed_shows_its_sentence_and_keeps_the_rendered_error_technical() {
+    let message = "Dolphin failed to launch.";
+    let technical = crate::launch_readiness_page::ended_words::with_detail(
+        message,
+        "Spawn(Spawn(Os { code: 2, kind: NotFound, message: \"No such file\" }))",
+    );
+    let failure = LaunchFailure::new(Some(message), technical);
+    assert_eq!(failure.reason, message);
+    assert!(failure.technical.contains("Os { code: 2"));
+    assert_eq!(
+        classify_start_failure(&failure.technical),
+        StartFailure::ProgramMissing
+    );
 }

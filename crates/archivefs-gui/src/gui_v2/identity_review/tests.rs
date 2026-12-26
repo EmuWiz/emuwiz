@@ -38,6 +38,8 @@ fn known(state: State, title: Option<&str>) -> DatKnowledge {
         candidates: Vec::new(),
         technical: "technical".into(),
         header: Default::default(),
+        chosen_by_person: false,
+        saved: None,
     }
 }
 
@@ -289,10 +291,70 @@ fn the_most_decisive_source_wins_among_several() {
     assert!(matches!(best.state, State::VerifiedSingleMatch { .. }));
 }
 
+#[test]
+fn the_name_without_a_release_number_is_shown_in_any_order() {
+    for (first, second, shown) in [
+        ("z017 - MySims (World)", "MySims (World)", "MySims (World)"),
+        ("MySims (World)", "z017 - MySims (World)", "MySims (World)"),
+        ("2921 - Game (USA)", "Game (USA)", "Game (USA)"),
+        ("Game (USA)", "2921 - Game (USA)", "Game (USA)"),
+        // Any other difference: as before.
+        ("Game (USA)", "Game (Europe)", "Game (Europe)"),
+    ] {
+        let best = DatKnowledge::best(vec![exact(first), exact(second)]).unwrap();
+        assert_eq!(best.title.as_deref(), Some(shown));
+    }
+    // Of a list that is trusted less the plain name is not taken.
+    let mut less = exact("Game (USA)");
+    less.trusted_source = false;
+    let best = DatKnowledge::best(vec![less, exact("2921 - Game (USA)")]).unwrap();
+    assert!(best.trusted_source);
+    // Nor a plain name whose check is out of date.
+    let mut old = exact("Game (USA)");
+    old.stale = true;
+    let best = DatKnowledge::best(vec![exact("2921 - Game (USA)"), old]).unwrap();
+    assert_eq!(best.title.as_deref(), Some("2921 - Game (USA)"));
+}
+
+/// As in a rename: no catalogue's name goes before the title the person chose.
+#[test]
+fn the_title_the_person_chose_is_shown_before_any_catalogues() {
+    let choice = |saved: &str| {
+        let mut chosen = summary(State::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        });
+        chosen.canonical.canonical_dat_name = Some(saved.into());
+        chosen.person_choice = Some(archivefs_core::dat::title_choice::PersonTitleChoice {
+            title: saved.into(),
+            offered: vec![saved.into(), "Another (USA)".into()],
+            chosen_at: "now".into(),
+        });
+        DatKnowledge::from_summary(&chosen)
+    };
+    let mine = "2921 - Mine (Europe)";
+    for all in [
+        vec![choice(mine), exact("Mine (Europe)")],
+        vec![exact("Mine (Europe)"), choice(mine)],
+        vec![choice(mine), known(State::Probable, Some("x"))],
+    ] {
+        assert_eq!(
+            DatKnowledge::best(all).unwrap().title.as_deref(),
+            Some(mine)
+        );
+    }
+    // Out of date it counts no more than any other.
+    let mut old = choice(mine);
+    old.stale = true;
+    let best = DatKnowledge::best(vec![old, exact("Mine (Europe)")]).unwrap();
+    assert_eq!(best.title.as_deref(), Some("Mine (Europe)"));
+}
+
 fn summary(state: State) -> LibraryDatIdentitySummary {
     use archivefs_core::dat::library_identity_summary::*;
     use archivefs_core::dat::model::DatEcosystem;
     LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
+        person_choice: None,
         verification_state: state,
         source: DatSourceProvenance {
             source_id: "s".into(),
@@ -812,7 +874,9 @@ fn provenance_spoof_from_a_real_dat_cannot_invent_author_or_verified_rows() {
     ));
     let (shown, page, review) = native_provenance(knowledge);
     assert!(matches!(review.state, ReviewState::Ambiguous { .. }));
-    assert!(page.contains("Possible matches"));
+    // The fixture's two entries have the same SHA-1: the person is offered a
+    // choice of title. Nothing below may come from the spoofed header.
+    assert!(page.contains("Which title is yours?"), "{page:?}");
     assert!(
         !shown
             .lines()

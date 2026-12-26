@@ -264,6 +264,41 @@ fn prepended_length<R: Read + Seek>(reader: &mut R) -> std::io::Result<Option<u6
     })())
 }
 
+/// What the end of a ZIP says its directory holds: the number of entries and
+/// the directory's size in bytes. Reads only the last 64 KiB (and the ZIP64
+/// record when the plain one points there), never the directory, so a caller
+/// can refuse an absurd directory before the library allocates for it.
+/// `None`: no end record where one belongs, so nothing is claimed.
+pub fn declared_directory(file: &File) -> std::io::Result<Option<(u64, u64)>> {
+    const LOCATOR: usize = 20;
+    const RECORD64: usize = 56;
+    let mut reader = file;
+    let (_, tail) = tail_of(&mut reader)?;
+    let Some(at) = tail.windows(4).rposition(|bytes| bytes == b"PK\x05\x06") else {
+        return Ok(None);
+    };
+    let record = &tail[at..];
+    let (Some(entries), Some(size)) = (u16_at(record, 10), u32_at(record, 12)) else {
+        return Ok(None);
+    };
+    if entries != 0xFFFF && size != 0xFFFF_FFFF {
+        return Ok(Some((entries, size)));
+    }
+    // ZIP64: the locator right before the record names the ZIP64 record.
+    let Some(locator) = at.checked_sub(LOCATOR).and_then(|from| tail.get(from..at)) else {
+        return Ok(Some((entries, size)));
+    };
+    let Some(record_at) = u64_at(locator, 8).filter(|_| &locator[..4] == b"PK\x06\x07") else {
+        return Ok(Some((entries, size)));
+    };
+    let mut wide = [0_u8; RECORD64];
+    reader.seek(SeekFrom::Start(record_at))?;
+    if reader.read_exact(&mut wide).is_err() || &wide[..4] != b"PK\x06\x06" {
+        return Ok(Some((entries, size)));
+    }
+    Ok(u64_at(&wide, 32).zip(u64_at(&wide, 40)))
+}
+
 /// The end of the file, as much as can hold an end record, and where it starts.
 fn tail_of<R: Read + Seek>(reader: &mut R) -> std::io::Result<(u64, Vec<u8>)> {
     const LONGEST: u64 = 22 + 0xFFFF;
@@ -469,6 +504,65 @@ pub(crate) mod tests {
         bytes.extend([0xFF; 12]);
         bytes.extend([0; 2]);
         bytes
+    }
+
+    /// Not a readable ZIP: only an end record that claims a directory of this
+    /// many entries and bytes (ZIP64 when it cannot fit the plain record).
+    pub(crate) fn declaring(entries: u64, directory: u64) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 100];
+        if entries < 0xFFFF && directory < 0xFFFF_FFFF {
+            bytes.extend(b"PK\x05\x06");
+            bytes.extend([0; 4]);
+            bytes.extend((entries as u16).to_le_bytes());
+            bytes.extend((entries as u16).to_le_bytes());
+            bytes.extend((directory as u32).to_le_bytes());
+            bytes.extend(0_u32.to_le_bytes());
+            bytes.extend([0; 2]);
+            return bytes;
+        }
+        let record_at = bytes.len() as u64;
+        bytes.extend(b"PK\x06\x06");
+        bytes.extend(44_u64.to_le_bytes());
+        bytes.extend([45, 0, 45, 0]);
+        bytes.extend([0; 8]);
+        bytes.extend(entries.to_le_bytes());
+        bytes.extend(entries.to_le_bytes());
+        bytes.extend(directory.to_le_bytes());
+        bytes.extend(0_u64.to_le_bytes());
+        bytes.extend(b"PK\x06\x07");
+        bytes.extend([0; 4]);
+        bytes.extend(record_at.to_le_bytes());
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(b"PK\x05\x06");
+        bytes.extend([0; 4]);
+        bytes.extend([0xFF; 12]);
+        bytes.extend([0; 2]);
+        bytes
+    }
+
+    #[test]
+    fn the_end_record_says_how_big_the_directory_is_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |bytes: Vec<u8>| {
+            let path = dir.path().join("x.zip");
+            std::fs::write(&path, bytes).unwrap();
+            super::declared_directory(&std::fs::File::open(&path).unwrap()).unwrap()
+        };
+        assert_eq!(read(declaring(3, 900)), Some((3, 900)));
+        assert_eq!(
+            read(declaring(5_000_000_000, 7_000_000_000)),
+            Some((5_000_000_000, 7_000_000_000)),
+            "a ZIP64 end record is followed"
+        );
+        assert_eq!(read(zip()), Some((2, read_size(zip()))));
+        assert_eq!(read(vec![1; 5000]), None, "no end record claims nothing");
+    }
+
+    fn read_size(bytes: Vec<u8>) -> u64 {
+        let at = bytes.len() - 22;
+        u64::from(u32::from_le_bytes(
+            bytes[at + 12..at + 16].try_into().unwrap(),
+        ))
     }
 
     #[test]

@@ -57,20 +57,32 @@ library look empty without deleting anything.
 ## The database
 
 The catalogue database upgrades forward only, in steps. The current schema is
-**28**; the `v0.9.0` tag used schema 16, so upgrading from it applies several
+**33**; the `v0.9.0` tag used schema 16, so upgrading from it applies several
 steps. Later versions may use a higher number.
 
-Starting EmuWiz does not upgrade the database. At schema 28, loading the library
-can save a Favourites or collection item against a game's new entry, but only
-when EmuWiz's own finished rename record proves the move
+Starting EmuWiz does not upgrade the database. Since schema 28, loading the
+library can save a Favourites or collection item against a game's new entry, but
+only when EmuWiz's own finished rename record proves the move
 ([details](FAVOURITES_AND_COLLECTIONS.md)). If the database is older than this
-version, the
-app shows an **Outdated** state and does not change it. Upgrade it in the app
-from **All Tools > Database status > Scan and upgrade library**. A plain
-`emuwiz-cli library-scan` refuses an outdated database and does not upgrade it.
-Without a desktop session, `emuwiz-cli library-upgrade` reports what would
-happen and changes nothing; `emuwiz-cli library-upgrade --confirm` takes the
-same verified backup and upgrades.
+version, what the app does depends on how old it is:
+
+- **Schema 31 or 32.** The two newest steps only add an index, so EmuWiz shows
+  your games as they are and asks, above whatever page is open, **Upgrade your
+  library database?** with the buttons **Upgrade library** and **Not now**. The
+  upgrade takes the verified backup and scans no folders. The notice says how
+  much room the backup needs and where; when there is too little it holds the
+  button until you have made room and pressed **Check again**. After **Not
+  now** you can browse your games, but EmuWiz cannot save changes to the
+  library until you choose **Upgrade now**.
+- **Schema 30 or older.** The app says **Library database needs upgrading**
+  and does not change it. Upgrade it in the app from **All Tools > Database
+  status > Scan and upgrade library…**. This takes the verified backup,
+  upgrades, and then scans every game folder.
+
+A plain `emuwiz-cli library-scan` refuses an outdated database and does not
+upgrade it. Without a desktop session, `emuwiz-cli library-upgrade` reports what
+would happen and changes nothing; `emuwiz-cli library-upgrade --confirm` takes
+the same verified backup and upgrades.
 Before upgrading, EmuWiz makes a verified backup copy next to the database,
 named like:
 
@@ -123,12 +135,14 @@ What that involves is in
 1. Close EmuWiz and make the backups above.
 2. Confirm which config and data folders are active.
 3. Keep the old install around until the new one opens your library.
-4. Start the new version. If it shows **Outdated**, use **Scan and upgrade library**
-   (or `emuwiz-cli library-upgrade --confirm`); it makes the backup and upgrades the
-   database. Let it finish.
-5. Check **Sources**, **Emulator Setup**, your DAT choices and **History**
-   before you scan or organise anything.
-6. Run **Check Games** only when your game folders are connected.
+4. Start the new version. If it asks **Upgrade your library database?**, choose
+   **Upgrade library**. If it says **Library database needs upgrading**, use
+   **Scan and upgrade library…** in **Database status** (or
+   `emuwiz-cli library-upgrade --confirm`). Either way EmuWiz makes the backup
+   first and then upgrades the database. Let it finish.
+5. Check your game folders, **Emulators**, **DAT Catalogues** and **History &
+   Undo** before you scan or organise anything.
+6. Run **Identify Games** only when your game folders are connected.
 
 If you installed with `./install.sh`, close EmuWiz first and run `./install.sh`
 again from the new folder. Your configuration is not touched.
@@ -147,9 +161,10 @@ review the path and choose a replacement on purpose.
 
 ### "Database upgrade required"
 
-This is the **Outdated** state. Close other EmuWiz windows, back up
-`library.sqlite3`, then start a scan and let EmuWiz upgrade it. If it fails,
-keep the backup and the error message. Do not run SQL by hand.
+The library was saved by an older EmuWiz. Close other EmuWiz windows, back up
+`library.sqlite3`, then let EmuWiz upgrade it as described under
+[The database](#the-database). If it fails, keep the backup and the error
+message. Do not run SQL by hand.
 
 ### "Both ArchiveFS and EmuWiz data found"
 
@@ -165,13 +180,13 @@ same emulator.
 
 ### "DAT path missing"
 
-Restore the DAT or select it again in **DAT Management**. Missing verification
+Restore the DAT or select it again in **DAT Catalogues**. Missing verification
 data is not replaced by guessing from file names.
 
 ### "An interrupted operation needs attention"
 
-Open **Problems & Repair** or **History**, read the details and use only the
-recovery or undo action it offers. Do not delete journals or temporary files by
+Open **Repair & Recovery** or **History & Undo**, read the details and use only
+the recovery or undo action it offers. Do not delete journals or temporary files by
 hand while an operation is unresolved. A Wii U conversion that was running when
 EmuWiz closed shows as interrupted in **Game Details** and does not restart by
 itself.

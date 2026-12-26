@@ -21,7 +21,8 @@ use super::{
     Availability, Bounded, ChangeEvidence, FileFacts, Ledger, MountState, ProbeResult, Slot,
     SourceProber,
 };
-use crate::save_library::storage::{Mounts, Place, Storage};
+use crate::bounded_paths::PathGate;
+use crate::save_library::storage::{FolderMemo, Mounts, OwnDisks, Place, Storage};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,14 @@ const JOB_OVERDUE: Duration = Duration::from_secs(8);
 const JOB_BYTES_PER_SECOND: u64 = 512 * 1024;
 const JOB_OVERDUE_CEILING: Duration = Duration::from_secs(30 * 60);
 const WORKERS: usize = 3;
+/// A burst of redraws: the few milliseconds a caller may wait for a second
+/// disk's answer are counted over one of these, not over every path asked.
+const WAIT_BURST: Duration = Duration::from_millis(100);
+/// The most one burst waits, all paths together.
+const WAIT_BUDGET: Duration = Duration::from_millis(8);
+/// Questions about one second disk that may wait for its one thread; more are
+/// said to be not answering.
+const OWN_WAITING: usize = 512;
 const REMEMBERED: usize = 1024;
 /// Places are small, and a list can show thousands of files.
 const PLACES_REMEMBERED: usize = 16 * 1024;
@@ -133,6 +142,7 @@ impl Refused {
 pub type Classifier = Arc<dyn Fn(&Path) -> Place + Send + Sync>;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 type Work = Box<dyn FnOnce() + Send>;
+type OwnStat = Arc<dyn Fn(&Path, bool) -> Bounded<FileFacts> + Send + Sync>;
 type Remembered = Arc<dyn Any + Send + Sync>;
 
 /// What a job found: its answer, or why the file could not be used.
@@ -146,7 +156,9 @@ type Found = (u64, ChangeEvidence, Remembered, Instant);
 /// that is not (a name missing from a local folder, a path that is not
 /// absolute). Looking such a path up was already answered by local storage.
 fn in_place(place: &Place) -> bool {
-    place.storage == Storage::Local || place.mount_id.is_none()
+    // A disk of its own (a second or removable disk) is on a mount, so it is
+    // not read in place however local it is.
+    place.mount_id.is_none()
 }
 
 const LOCAL: Place = Place {
@@ -182,7 +194,19 @@ struct State {
     /// Each file's own last probe, and when it finished.
     probes: HashMap<PathBuf, (ProbeResult, Instant)>,
     probing: HashSet<PathBuf>,
+    /// Second disks: the one thread each has, and what waits for it.
+    own: HashMap<u64, OwnDisk>,
     waker: Option<Waker>,
+}
+
+/// What is asked of one second disk. Its questions are answered one at a
+/// time by one thread of its own, so a disk that does not answer holds that
+/// thread and nothing else.
+#[derive(Default)]
+struct OwnDisk {
+    waiting: VecDeque<(PathBuf, bool)>,
+    /// Whether this disk's thread is running.
+    serving: bool,
 }
 
 struct Shared {
@@ -195,29 +219,98 @@ struct Shared {
     jobs_run: AtomicU64,
     facts_refresh: Duration,
     job_overdue: Duration,
+    /// The start of the burst of redraws now being counted, and how much of
+    /// its waiting budget is spent.
+    waited: Mutex<(Instant, Duration)>,
+    /// How a second disk's file is looked at, by that disk's own thread.
+    own_stat: OwnStat,
+    /// A fresh gate for each run of a disk's thread.
+    own_gate: Arc<dyn Fn() -> PathGate + Send + Sync>,
+    /// What one burst of redraws may wait in all ([`WAIT_BUDGET`]).
+    wait_budget: Duration,
 }
 
 /// See the module text. Cheap to clone; every clone is the same watch.
 #[derive(Clone)]
 pub struct StorageWatch(Arc<Shared>);
 
+/// The mount table read at most every [`PLACE_LASTS`], with the folders that
+/// were resolved against it.
+type LiveTable = (Arc<Mounts>, Instant, Arc<Mutex<FolderMemo>>, OwnDisks);
+
+/// Where `path` is kept, by the table in `table` (read again when older than
+/// [`PLACE_LASTS`], by `read`). The lock on `table` is held only to take the
+/// table and its folder memo: never while a link is read or a name looked at,
+/// so a drive that is slow to answer cannot hold every other caller up.
+fn classify_with(
+    table: &Mutex<Option<LiveTable>>,
+    read: fn() -> Mounts,
+    home: Option<&Path>,
+    path: &Path,
+) -> Place {
+    let (mounts, folders, own) = {
+        let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
+        if !table
+            .as_ref()
+            .is_some_and(|(_, at, _, _)| at.elapsed() < PLACE_LASTS)
+        {
+            let mounts = Arc::new(read());
+            let own = mounts.own_disks(home);
+            *table = Some((
+                mounts,
+                Instant::now(),
+                Arc::new(Mutex::new(FolderMemo::default())),
+                own,
+            ));
+        }
+        let (mounts, _, folders, own) = table.as_ref().expect("just read");
+        (mounts.clone(), folders.clone(), *own)
+    };
+    place_with_own_folders(&mounts, &folders, &own, &own_folders(), path)
+}
+
+/// EmuWiz's own folders (data, cache, temporary files): never games. A look
+/// at them is made here as at home, whatever disk they are on. Only these
+/// folders: games on the same disk are still a second disk's.
+fn own_folders() -> Vec<PathBuf> {
+    static FOLDERS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
+        let mut folders = vec![std::env::temp_dir()];
+        folders.extend(crate::app_dirs::data_dir().ok());
+        folders.extend(std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from));
+        folders
+    });
+    FOLDERS.clone()
+}
+
+/// [`Mounts::place_remembering_shared`], except that a path inside one of
+/// EmuWiz's `own_folders` is placed as on the home disk (read in place).
+fn place_with_own_folders(
+    mounts: &Mounts,
+    folders: &Mutex<FolderMemo>,
+    own: &OwnDisks,
+    own_folders: &[PathBuf],
+    path: &Path,
+) -> Place {
+    if own_folders.iter().any(|folder| path.starts_with(folder)) {
+        // Without the rule for second disks, with a memo of its own: the
+        // walk as it always was.
+        let apart = Mutex::new(FolderMemo::default());
+        return mounts.place_remembering_shared(path, &apart, None);
+    }
+    mounts.place_remembering_shared(path, folders, Some(own))
+}
+
 static SHARED: LazyLock<StorageWatch> = LazyLock::new(|| {
     // The mount table is read at most every couple of seconds, however
     // many paths are asked about.
-    let table: Mutex<Option<(Mounts, Instant)>> = Mutex::new(None);
+    // What each folder resolved to is kept only with the table it came from:
+    // a library's games share a few thousand folders, and looking at every
+    // folder above every game again made 1.7 million lookups on a first start.
+    let table: Mutex<Option<LiveTable>> = Mutex::new(None);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     StorageWatch::new(
         SourceProber::live(),
-        Arc::new(move |path: &Path| {
-            let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
-            if !table
-                .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() < PLACE_LASTS)
-            {
-                *table = Some((Mounts::live(), Instant::now()));
-            }
-            let (mounts, _) = table.as_ref().expect("just read");
-            mounts.place(path)
-        }),
+        Arc::new(move |path: &Path| classify_with(&table, Mounts::live, home.as_deref(), path)),
     )
 });
 
@@ -240,6 +333,10 @@ impl StorageWatch {
             jobs_run: AtomicU64::new(0),
             facts_refresh: FACTS_REFRESH,
             job_overdue: JOB_OVERDUE,
+            waited: Mutex::new((Instant::now(), Duration::ZERO)),
+            own_stat: Arc::new(SourceProber::stat_here),
+            own_gate: Arc::new(PathGate::new),
+            wait_budget: WAIT_BUDGET,
         }))
     }
 
@@ -254,6 +351,26 @@ impl StorageWatch {
         let mut shared = Arc::into_inner(Self::new(prober, classify).0).expect("just made");
         shared.facts_refresh = facts_refresh;
         shared.job_overdue = job_overdue;
+        Self(Arc::new(shared))
+    }
+
+    /// For tests: what one burst of redraws may wait, in all.
+    pub fn with_wait_budget(self, budget: Duration) -> Self {
+        let mut shared = Arc::into_inner(self.0).expect("just made");
+        shared.wait_budget = budget;
+        Self(Arc::new(shared))
+    }
+
+    /// For tests: how a second disk's file is looked at by that disk's own
+    /// thread (a stand-in that does not answer, or answers late).
+    pub fn with_second_disk_stat(
+        self,
+        gate: impl Fn() -> PathGate + Send + Sync + 'static,
+        stat: impl Fn(&Path, bool) -> Bounded<FileFacts> + Send + Sync + 'static,
+    ) -> Self {
+        let mut shared = Arc::into_inner(self.0).expect("just made");
+        shared.own_gate = Arc::new(gate);
+        shared.own_stat = Arc::new(stat);
         Self(Arc::new(shared))
     }
 
@@ -522,6 +639,24 @@ impl StorageWatch {
         let fresh = held
             .as_ref()
             .is_some_and(|(_, at)| at.elapsed() < self.0.facts_refresh);
+        if let (false, Some(mount), Storage::Local) = (fresh, place.mount_id, place.storage) {
+            // A second disk: asked by the one thread it has, not by the
+            // window (which waits a few milliseconds at most) and not by a
+            // reader process per question.
+            drop(state);
+            let in_line = self.ask_second_disk(mount, key.clone());
+            return match held {
+                Some((answer, _)) => Held::Known(answer),
+                // Not in line yet (the disk's line is full): "checking", and
+                // asked again at the next draw, once the thread has answered
+                // some and woken the window.
+                None if !in_line => Held::Pending,
+                None => match self.wait_briefly(&key) {
+                    Some(answer) => Held::Known(answer),
+                    None => Held::Pending,
+                },
+            };
+        }
         if !fresh && state.asking.insert(key.clone()) {
             drop(state);
             let watch = self.clone();
@@ -555,6 +690,152 @@ impl StorageWatch {
             Some((answer, _)) => Held::Known(answer),
             None => Held::Pending,
         }
+    }
+
+    /// Puts one question about a second disk in line for the disk's thread,
+    /// starting that thread when none runs; false when the line is full (the
+    /// question is then simply asked again at the next draw: a healthy disk
+    /// is never said to be silent for being asked a lot).
+    ///
+    /// The thread asks through [`PathGate`], and a fresh gate is safe because
+    /// of the process-wide STUCK memory of `bounded_paths`: a look that has
+    /// not come back is remembered there for every gate, so a disk with a look
+    /// hanging gets no second thread from here, and none from there while
+    /// this one hangs. "Not answering" is only ever said when the gate really
+    /// gave a look up.
+    fn ask_second_disk(&self, mount: u64, key: (PathBuf, bool)) -> bool {
+        let mut state = self.state();
+        if state.own.entry(mount).or_default().waiting.len() >= OWN_WAITING {
+            return false;
+        }
+        if !state.asking.insert(key.clone()) {
+            return true;
+        }
+        let disk = state.own.entry(mount).or_default();
+        disk.waiting.push_back(key);
+        if disk.serving {
+            return true;
+        }
+        disk.serving = true;
+        drop(state);
+        let watch = self.clone();
+        let started = std::thread::Builder::new()
+            .name("storage-watch-disk".into())
+            .spawn(move || watch.serve_second_disk(mount));
+        if started.is_err() {
+            let mut state = self.state();
+            if let Some(disk) = state.own.get_mut(&mount) {
+                disk.serving = false;
+                let dropped: Vec<_> = disk.waiting.drain(..).collect();
+                for key in dropped {
+                    state.asking.remove(&key);
+                }
+            }
+        }
+        started.is_ok()
+    }
+
+    /// The thread of one second disk: answers what waits for it, one question
+    /// at a time, through a fresh gate (a gate never asks a mount again after
+    /// giving it up), and ends when nothing waits. A question the gate gives
+    /// up on is answered "not answering", as are the ones behind it while the
+    /// look hangs; the hanging look itself is the one thread left behind.
+    fn serve_second_disk(&self, mount: u64) {
+        let gate = (self.0.own_gate)();
+        loop {
+            let next = {
+                let mut state = self.state();
+                let Some(disk) = state.own.get_mut(&mount) else {
+                    return;
+                };
+                let next = disk.waiting.pop_front();
+                disk.serving = next.is_some();
+                next
+            };
+            let Some(key) = next else {
+                return;
+            };
+            let look = self.0.own_stat.clone();
+            let (path, follow) = key.clone();
+            // A look that was given up on may still come back: a busy disk
+            // that is slow is not a silent one. Its answer is taken when it
+            // arrives (the disk is marked as answering again at once, and
+            // the file's facts are the real ones), however late.
+            let late = self.clone();
+            let late_key = key.clone();
+            let found = gate.ask(&key.0, move || {
+                let answer = look(&path, follow);
+                late.take_late_answer(mount, late_key, answer.clone());
+                answer
+            });
+            let answer = match found {
+                Some(answer) => {
+                    self.0.prober.ledger.record(Some(mount), true, "");
+                    answer
+                }
+                None => {
+                    self.0.prober.ledger.record(
+                        Some(mount),
+                        false,
+                        "A look at this disk has not finished.",
+                    );
+                    Bounded::Stalled
+                }
+            };
+            let mut state = self.state();
+            state.asking.remove(&key);
+            if state.facts.len() >= REMEMBERED {
+                state.facts.clear();
+            }
+            state.facts.insert(key, (answer, Instant::now()));
+            drop(state);
+            self.wake();
+        }
+    }
+
+    /// An answer a second disk's thread got from the disk itself, whether
+    /// or not the question had been given up on by then: the disk answers,
+    /// so it is not remembered as silent, and the facts are the real ones.
+    fn take_late_answer(&self, mount: u64, key: (PathBuf, bool), answer: Bounded<FileFacts>) {
+        self.0.prober.ledger.record(Some(mount), true, "");
+        let mut state = self.state();
+        state.asking.remove(&key);
+        if state.facts.len() >= REMEMBERED {
+            state.facts.clear();
+        }
+        state.facts.insert(key, (answer, Instant::now()));
+        drop(state);
+        self.wake();
+    }
+
+    /// For a caller that may wait a moment: the answer for `key` if it comes
+    /// within what is left of this burst's few milliseconds. One budget for
+    /// all the paths asked in a burst of redraws, so a list of many games on a
+    /// disk that does not answer waits once, not once per game.
+    fn wait_briefly(&self, key: &(PathBuf, bool)) -> Option<Bounded<FileFacts>> {
+        let left = {
+            let mut waited = self.0.waited.lock().unwrap_or_else(PoisonError::into_inner);
+            if waited.0.elapsed() > WAIT_BURST {
+                *waited = (Instant::now(), Duration::ZERO);
+            }
+            self.0.wait_budget.saturating_sub(waited.1)
+        };
+        if left.is_zero() {
+            return None;
+        }
+        let began = Instant::now();
+        let answer = loop {
+            if let Some((answer, _)) = self.state().facts.get(key) {
+                break Some(answer.clone());
+            }
+            if began.elapsed() >= left {
+                break None;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        let mut waited = self.0.waited.lock().unwrap_or_else(PoisonError::into_inner);
+        waited.1 += began.elapsed();
+        answer
     }
 
     /// What `compute` finds in the file `path`, remembered against the

@@ -2964,6 +2964,59 @@ mod tests {
         )
     }
 
+    /// A registered emulator is one more candidate for the systems it names:
+    /// never the automatic route (not even the only one, and it changes no
+    /// other route's decision), choosable, and a gone program is blocked so a
+    /// game that chose it is held; nothing takes its place.
+    #[test]
+    fn a_registered_emulator_is_a_choosable_candidate_and_never_automatic() {
+        use crate::custom_emulator::{CustomEmulator, Program, profile_inputs_for};
+        let mine = CustomEmulator {
+            id: "my-build".into(),
+            name: "My Build".into(),
+            copy_of: None,
+            program: Program::Executable {
+                path: "/apps/my-build".into(),
+            },
+            systems: vec!["Atari 8-bit".into()],
+            extensions: vec!["atr".into()],
+            arguments: vec!["{game}".into()],
+            settings_folder: None,
+            same_folders: false,
+        };
+        let all = [mine];
+        let identity = resolved("Atari 8-bit", "atrsha");
+        let plan_with = |present: bool, retroarch: &RetroArchEnvironmentReport| {
+            let input = profile_inputs_for(&all, "Atari 8-bit", "atr", |_| present);
+            assert_eq!(input.len(), 1);
+            native_plan(&identity, &atr_content(), &input, retroarch)
+        };
+        // Only its own systems and file types.
+        assert!(profile_inputs_for(&all, "NES", "atr", |_| true).is_empty());
+        assert!(profile_inputs_for(&all, "Atari 8-bit", "d64", |_| true).is_empty());
+        // The only route: a candidate you can choose, never picked by itself.
+        let alone = plan_with(true, &empty_retroarch());
+        assert_eq!(alone.candidates.len(), 1);
+        assert_ne!(alone.candidates[0].readiness, LaunchReadiness::Blocked);
+        assert_eq!(
+            automatic(&alone),
+            0,
+            "a registered emulator is never automatic"
+        );
+        assert!(crate::launch::launch_choice::is_choosable(
+            &alone,
+            &alone.candidates[0]
+        ));
+        // Beside a ready RetroArch core it changes nothing about that route.
+        let retroarch = retroarch_with_atari800_core(false);
+        let without = native_plan(&identity, &atr_content(), &[], &retroarch);
+        let with = plan_with(true, &retroarch);
+        assert_eq!(automatic(&with), automatic(&without));
+        // Gone: blocked, and still the candidate that was chosen.
+        let gone = plan_with(false, &empty_retroarch());
+        assert_eq!(gone.candidates[0].readiness, LaunchReadiness::Blocked);
+    }
+
     #[test]
     fn a_flatpak_core_keeps_its_existing_place_and_native_atari800_stays_choosable() {
         let mut retroarch = retroarch_with_atari800_core(false);
@@ -3149,6 +3202,88 @@ mod tests {
                 .iter()
                 .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
         }));
+    }
+
+    /// A game whose saved choice is a registered emulator whose program is
+    /// gone is held: nothing else (a ready RetroArch core) becomes the
+    /// automatic route, and every route carries the "choice unavailable" words.
+    #[test]
+    fn a_saved_registered_emulator_whose_program_is_gone_holds_the_game() {
+        use crate::custom_emulator::{CustomEmulator, Program, profile_inputs_for};
+        use crate::launch::launch_choice::{
+            LaunchChoiceInputs, LaunchChoiceOutcome, LaunchPreference, apply,
+        };
+        let mine = CustomEmulator {
+            id: "my-build".into(),
+            name: "My Build".into(),
+            copy_of: None,
+            program: Program::Executable {
+                path: "/apps/my-build".into(),
+            },
+            systems: vec!["Atari 8-bit".into()],
+            extensions: vec!["atr".into()],
+            arguments: vec!["{game}".into()],
+            settings_folder: None,
+            same_folders: false,
+        };
+        let input = profile_inputs_for(&[mine], "Atari 8-bit", "atr", |_| false);
+        let mut plan = native_plan(
+            &resolved("Atari 8-bit", "atrsha"),
+            &atr_content(),
+            &input,
+            &retroarch_with_atari800_core(false),
+        );
+        assert!(plan.candidates.len() >= 2, "a ready core is there");
+        let wanted = crate::launch::launch_choice::launch_option_id(
+            &plan
+                .candidates
+                .iter()
+                .find(|c| {
+                    matches!(
+                        &c.target,
+                        LaunchTarget::Standalone {
+                            adapter_id: "custom",
+                            ..
+                        }
+                    )
+                })
+                .unwrap()
+                .target,
+        );
+        let saved = [LaunchPreference::game("Atari 8-bit", "atrsha", &wanted)];
+        let outcome = apply(
+            &mut plan,
+            LaunchChoiceInputs {
+                once: None,
+                preferences: Ok(&saved),
+            },
+        );
+        assert!(matches!(
+            outcome,
+            LaunchChoiceOutcome::PreferredUnavailable { .. }
+        ));
+        assert_eq!(automatic(&plan), 0, "nothing takes its place");
+        // The rule: every route that could have started carries the words, and
+        // every route without them was already blocked for its own reason (the
+        // gone program itself). Nothing is automatic (checked above).
+        for candidate in &plan.candidates {
+            let words = candidate
+                .warnings
+                .iter()
+                .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable);
+            let own_blocker = matches!(
+                &candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "custom",
+                    ..
+                }
+            );
+            assert!(
+                words || own_blocker,
+                "a route that could start has no words: {:?}",
+                candidate.target
+            );
+        }
     }
 
     #[test]
@@ -4205,6 +4340,43 @@ mod tests {
             find(&plan, "swanstation").preference,
             CandidatePreference::Undetermined
         );
+    }
+
+    #[test]
+    fn pcsx2_choosing_a_bios_never_changes_the_chosen_emulator() {
+        let input = |id: &str, firmware| StandaloneProfileInput {
+            adapter_id: "pcsx2",
+            profile_id: id.to_string(),
+            profile_path: Some(PathBuf::from(format!("/profiles/{id}"))),
+            eligible: true,
+            firmware,
+        };
+        let remembered = [RememberedPreference {
+            adapter_id: "pcsx2".to_string(),
+            profile_id: "chooses".to_string(),
+        }];
+        let plan = build_launch_plan(
+            &resolved("PS2", "SLES-12345"),
+            &resolved_content(),
+            &[
+                input("chooses", FirmwareReadiness::EmulatorChooses),
+                input("verified", FirmwareReadiness::Verified),
+            ],
+            &empty_retroarch(),
+            &remembered,
+        );
+        let by = |id: &str| {
+            plan.candidates
+                .iter()
+                .find(|c| matches!(&c.target, LaunchTarget::Standalone { profile_id, .. } if profile_id == id))
+                .unwrap_or_else(|| panic!("no {id}"))
+        };
+        // The remembered copy stays the chosen one, with its note; the other
+        // verified copy is not substituted for it.
+        assert_eq!(by("chooses").preference, CandidatePreference::Remembered);
+        assert_eq!(by("chooses").readiness, LaunchReadiness::ReadyWithWarnings);
+        assert!(by("chooses").blockers.is_empty());
+        assert_ne!(by("verified").preference, CandidatePreference::Remembered);
     }
 
     #[test]

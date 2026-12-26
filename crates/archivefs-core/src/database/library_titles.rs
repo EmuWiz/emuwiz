@@ -134,7 +134,86 @@ pub fn title_receipts(dir: &Path) -> Vec<TitleReceipt> {
     receipts
 }
 
+/// Whether `raw` is the library refusing a write because it was busy.
+pub fn is_library_busy(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("database is locked") || lower.contains("database is busy")
+}
+
+enum TitlesAre {
+    AllOld,
+    AllNew,
+    Mixed,
+}
+
+/// What the person reads when the library refused a write: never the raw
+/// database text, which stays as technical detail (MORPHEUS 2026-12-25).
+/// `nothing_changed` only where the write is known not to have happened.
+pub fn library_busy_words(raw: &str, nothing_changed: bool) -> String {
+    let head = if is_library_busy(raw) {
+        "EmuWiz is saving something else in your library right now. Try again in a moment."
+    } else {
+        "EmuWiz could not save this in your library."
+    };
+    let tail = if nothing_changed {
+        " Nothing was changed."
+    } else {
+        " Check History before trying again."
+    };
+    format!("{head}{tail} (Technical details: {raw})")
+}
+
 impl Database {
+    /// A receipt left `Applying` (EmuWiz stopped between writing it and the
+    /// library change) is shown as done only once the library shows the
+    /// change: then it is marked applied, so its Undo is offered. Otherwise
+    /// it stays as it is and the page does not list it.
+    fn settle_applying_title_receipts(&self, dir: &Path) {
+        for mut receipt in title_receipts(dir)
+            .into_iter()
+            .filter(|receipt| receipt.state == TitleState::Applying)
+        {
+            match self.where_titles_are(&receipt) {
+                TitlesAre::AllNew => {
+                    receipt.state = TitleState::Applied;
+                    let _ = save_receipt(dir, &receipt);
+                }
+                // Verifiably nothing happened: the receipt has nothing to undo.
+                TitlesAre::AllOld => {
+                    let _ = std::fs::remove_file(receipt_path(dir, &receipt.id));
+                }
+                TitlesAre::Mixed => {}
+            }
+        }
+    }
+
+    /// Reads back every title a receipt changes (ORACLE 2026-12-25: what is
+    /// said after a failure is proved, not assumed). Unreadable is Mixed.
+    fn where_titles_are(&self, receipt: &TitleReceipt) -> TitlesAre {
+        let mut old = 0;
+        let mut new = 0;
+        for change in &receipt.changes {
+            match self
+                .connection
+                .query_row(
+                    "SELECT display_name FROM archives WHERE id = ?1",
+                    [change.archive_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+            {
+                Some(title) if title == change.new_title => new += 1,
+                Some(title) if title == change.old_title => old += 1,
+                _ => return TitlesAre::Mixed,
+            }
+        }
+        match (old, new) {
+            (_, 0) => TitlesAre::AllOld,
+            (0, _) => TitlesAre::AllNew,
+            _ => TitlesAre::Mixed,
+        }
+    }
+
     /// Changes the shown titles of `requests` as one undoable change.
     pub fn apply_title_changes(
         &mut self,
@@ -142,6 +221,7 @@ impl Database {
         requests: &[TitleRequest],
     ) -> Result<TitleApplied, String> {
         let mut done = TitleApplied::default();
+        self.settle_applying_title_receipts(dir);
         let mut changes = Vec::new();
         for request in requests {
             let skip = |why: &str| (request.path.clone(), why.to_string());
@@ -212,17 +292,38 @@ impl Database {
             changes,
         };
         save_receipt(dir, &receipt)?;
-        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
-        for change in &receipt.changes {
-            done.changed += set_title(
-                &transaction,
-                change.archive_id,
-                &change.old_title,
-                &change.new_title,
-                &search_form(&change.new_title),
-            )?;
-        }
-        transaction.commit().map_err(|e| e.to_string())?;
+        let written = (|| {
+            let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
+            let mut changed = 0;
+            for change in &receipt.changes {
+                changed += set_title(
+                    &transaction,
+                    change.archive_id,
+                    &change.old_title,
+                    &change.new_title,
+                    &search_form(&change.new_title),
+                )?;
+            }
+            transaction.commit().map_err(|e| e.to_string())?;
+            Ok::<usize, String>(changed)
+        })();
+        let changed = match written {
+            Ok(changed) => changed,
+            Err(raw) => match self.where_titles_are(&receipt) {
+                // Read back, not assumed: every title still the old one.
+                // The receipt goes, so the page never says a title "is now"
+                // anything (if it cannot go, it stays Applying, which the
+                // page never lists).
+                TitlesAre::AllOld => {
+                    let _ = std::fs::remove_file(receipt_path(dir, &receipt.id));
+                    return Err(library_busy_words(&raw, true));
+                }
+                // The failure was reported after the change had landed.
+                TitlesAre::AllNew => receipt.changes.len(),
+                TitlesAre::Mixed => return Err(library_busy_words(&raw, false)),
+            },
+        };
+        done.changed += changed;
         receipt.state = TitleState::Applied;
         // The titles are changed and the receipt that undoes them is on disk;
         // failing to mark it finished must not report the change as failed.
@@ -233,6 +334,7 @@ impl Database {
 
     /// Puts back the titles one receipt changed.
     pub fn undo_title_changes(&mut self, dir: &Path, id: &str) -> Result<TitleUndone, String> {
+        self.settle_applying_title_receipts(dir);
         let mut receipt = title_receipts(dir)
             .into_iter()
             .find(|receipt| receipt.id == id)

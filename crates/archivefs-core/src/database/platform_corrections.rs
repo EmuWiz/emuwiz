@@ -386,7 +386,7 @@ impl Database {
             match provenance {
                 PlatformProvenanceClass::Inferred => {
                     if let Some(other) =
-                        other_strong_result(&self.connection, archive_id, &identity.source.source_id, &platform)?
+                        other_strong_result(&self.connection, archive_id, &identity.source.source_id, &current.platform, &platform)?
                     {
                         (G::Ambiguous, other)
                     } else if catalogue.sha256.is_none() {
@@ -475,11 +475,14 @@ impl Database {
 
 /// A saved exact result from another catalogue that identifies this game as
 /// a different system than `proposed`: the evidence then points at two
-/// systems, and the correction is ambiguous. `None` when there is none.
+/// systems, and the correction is ambiguous. `None` when there is none. A
+/// raw X68000 disk matched by its contents counts for a game now filed under
+/// that system (`recorded`): it can only stop a correction, never propose one.
 fn other_strong_result(
     conn: &Connection,
     archive_id: i64,
     source_id: &str,
+    recorded: &str,
     proposed: &str,
 ) -> Result<Option<String>> {
     let mut stmt = conn
@@ -501,7 +504,9 @@ fn other_strong_result(
                 "a saved result from another catalogue ({other}) cannot be read, so it cannot be ruled out"
             )));
         };
-        if !identifies_system(&saved) {
+        if !identifies_system(&saved)
+            && !crate::dat::identity::confirms_x68000_by_dim_contents(&saved, Some(recorded))
+        {
             continue;
         }
         if let CatalogueSystems::One(system) = catalogue_systems(&saved.source)
@@ -741,6 +746,7 @@ fn recheck(
         conn,
         id,
         &candidate.identity.source.source_id,
+        &candidate.current.platform,
         &candidate.proposed_platform,
     )? {
         return Ok(Err(other));

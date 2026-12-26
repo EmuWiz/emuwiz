@@ -671,3 +671,150 @@ fn a_cue_bin_release_gets_a_retroarch_playlist_when_the_core_lists_cue_and_m3u()
         other => panic!("{other:?}"),
     }
 }
+
+/// A title a person chose among entries for the same bytes never backs a saved
+/// disk order, though the same result without the choice does.
+#[test]
+fn a_persons_chosen_title_does_not_back_a_saved_disk_order() {
+    use archivefs_core::dat::library_identity_summary::{
+        DatCanonicalIdentity, DatHashEvidenceSummary, DatProvenanceFreshness,
+        DatSetDependencySummary, DatSourceProvenance, DatVerificationState,
+        LibraryDatIdentitySummary,
+    };
+    let root = temp_root("chosen-order");
+    let names = ["Orbit (USA) (Disc 1)", "Orbit (USA) (Disc 2)"];
+    let (set, paths) = catalogue_set(&root, MediaFamily::Optical, &names, Some(2));
+    let summary_for = |name: &str| LibraryDatIdentitySummary {
+        cue_sheet_differs: false,
+        person_choice: None,
+        verification_state: DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        },
+        source: DatSourceProvenance {
+            source_id: "tosec".into(),
+            source_name: "TOSEC".into(),
+            ecosystem: None,
+            variant: None,
+            source_revision: Some("1".into()),
+            catalogue_sha256: None,
+            author: None,
+            configured_platform: None,
+            catalogue_names: vec![],
+            dat_path: "x".into(),
+        },
+        canonical: DatCanonicalIdentity {
+            canonical_dat_name: Some(name.into()),
+            canonical_rom_name: None,
+            region: None,
+            revision: None,
+        },
+        hash_evidence: DatHashEvidenceSummary {
+            matched_algorithm: Some("SHA-1".into()),
+            matched_value: Some("abc".into()),
+            available_algorithms: vec!["SHA-1".into()],
+        },
+        provenance_freshness: DatProvenanceFreshness::Current,
+        ambiguous_candidates: Vec::new(),
+        candidate_provenance: Vec::new(),
+        set_dependency: DatSetDependencySummary::Pending {
+            reason: "not retained".into(),
+        },
+    };
+    let archive_ids: std::collections::HashMap<&Path, i64> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_path(), index as i64 + 1))
+        .collect();
+    let revisions =
+        std::collections::HashMap::from([("tosec".to_string(), (Some("1".to_string()), None))]);
+    let mut identities: DatIdentities = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (index as i64 + 1, vec![summary_for(name)]))
+        .collect();
+    assert!(dat_order_still_backed(
+        &set,
+        &archive_ids,
+        &identities,
+        &revisions
+    ));
+    identities.get_mut(&2).unwrap()[0].person_choice =
+        Some(archivefs_core::dat::title_choice::PersonTitleChoice {
+            title: names[1].into(),
+            offered: vec![names[1].into(), "Orbit (Europe) (Disc 2)".into()],
+            chosen_at: "2026-12-23".into(),
+        });
+    assert!(!dat_order_still_backed(
+        &set,
+        &archive_ids,
+        &identities,
+        &revisions
+    ));
+}
+
+#[test]
+fn a_catalogue_counted_set_says_how_many_discs_and_which_is_not_here() {
+    let root = temp_root("certain-line");
+    let (mut set, _paths) = verified_set(&root, 3);
+    assert_eq!(certain_disc_line(&set).as_deref(), Some("3 discs"));
+    set.members.remove(1);
+    set.state = MediaSetState::IncompleteSet;
+    assert_eq!(
+        certain_disc_line(&set).as_deref(),
+        Some("3 discs · disc 2 of 3 isn't here")
+    );
+    set.members.truncate(1);
+    assert_eq!(
+        certain_disc_line(&set).as_deref(),
+        Some("3 discs · disc 2 of 3, disc 3 of 3 aren't here")
+    );
+    // A lone disc of a catalogue-counted set is the card's main case.
+    let lines = disc_lines_of(std::slice::from_ref(&set));
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines.values().next().map(String::as_str),
+        Some("3 discs · disc 2 of 3, disc 3 of 3 aren't here")
+    );
+}
+
+#[test]
+fn file_names_alone_never_say_how_many_discs() {
+    let root = temp_root("names-only-line");
+    let names = ["Game (Disc 1 of 3).iso", "Game (Disc 3 of 3).iso"];
+    let paths: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+    for path in &paths {
+        fs::write(path, [0u8; 16]).unwrap();
+    }
+    let archives = catalogue_archives(&paths);
+    let sets = sets_from(&[], &archives);
+    let context = MultiDiscLaunchContext::for_content(&sets, &paths[0], &archives).unwrap();
+    // The guidance may still show its name-based hint, but no sure line.
+    assert!(
+        certain_disc_line(&context.sets[0]).is_none(),
+        "{:?}",
+        certain_disc_line(&context.sets[0])
+    );
+    assert!(disc_lines_of(&context.sets).is_empty());
+}
+
+#[test]
+fn a_catalogue_set_without_a_known_total_says_nothing_sure() {
+    let root = temp_root("unknown-total-line");
+    let (set, _paths) = catalogue_set(
+        &root,
+        MediaFamily::Optical,
+        &["Orbit (USA) (Disc 1)", "Orbit (USA) (Disc 2)"],
+        None,
+    );
+    assert!(certain_disc_line(&set).is_none());
+}
+
+#[test]
+fn the_words_follow_the_count_and_the_gaps() {
+    assert_eq!(disc_words(1, "disc", &[]), "1 disc");
+    assert_eq!(disc_words(2, "disk", &[]), "2 disks");
+    assert_eq!(
+        disc_words(4, "disc", &["Disc 3 of 4".into()]),
+        "4 discs · disc 3 of 4 isn't here"
+    );
+}

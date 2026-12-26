@@ -66,12 +66,25 @@ pub(super) fn before_start(
 ) -> Option<u64> {
     // The lock is not held while the gate runs.
     let gate = BEFORE_START.lock().ok()?.clone()?;
-    let arguments: Vec<String> = arguments
-        .iter()
-        .take(6)
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
-    gate(executable, &arguments)
+    gate(executable, &kept_arguments(arguments))
+}
+
+/// The first few arguments, without the Kickstart files handed to Amiberry:
+/// where the player keeps those is nobody's business here.
+pub(super) fn kept_arguments(arguments: &[std::ffi::OsString]) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for argument in arguments {
+        let argument = argument.to_string_lossy();
+        if argument.starts_with(super::amiberry_kickstarts::ROM_ARGUMENT) {
+            if kept.last().is_some_and(|last| last == "-s") {
+                kept.pop();
+            }
+            continue;
+        }
+        kept.push(argument.into_owned());
+    }
+    kept.truncate(6);
+    kept
 }
 
 struct Log {
@@ -112,11 +125,7 @@ pub(super) fn record_start(
         pid,
         start_ticks: start_ticks(pid),
         executable: executable.to_path_buf(),
-        arguments: arguments
-            .iter()
-            .take(6)
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect(),
+        arguments: kept_arguments(arguments),
         exit: None,
         gate_token,
     });

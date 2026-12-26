@@ -2,6 +2,37 @@
 //! validation callers, and is replaced atomically with the entry list.
 use super::*;
 
+/// The moment this run of the program first saved an expected list, as
+/// `now_utc_string` writes it. Every row a save of this run writes is
+/// stamped at that moment or later; a row stamped earlier was written by an
+/// earlier run, which may have been another version of the program.
+fn first_list_save_of_this_run() -> &'static str {
+    static FIRST_SAVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FIRST_SAVE.get_or_init(now_utc_string)
+}
+
+/// Makes `entries` the stored expected list of `dat_source_id`, with its
+/// metadata row, inside the caller's transaction.
+///
+/// The first save of a catalogue in each run of the program writes its whole
+/// list, as every save once did. Later saves in the same run leave the list
+/// alone while it is still the one for these exact catalogue bytes: the
+/// metadata row carries this same checksum, revision, ecosystem, entry count
+/// and duplicate count, the list holds that many rows, and all of them were
+/// written during this run. Only the row's validation time is refreshed
+/// then. Identifying games saves batch after batch against the same
+/// catalogue, and deleting and inserting its whole list each time kept the
+/// library's write lock for as long as the catalogue is big.
+///
+/// A list written by an earlier run is never trusted in this way, whatever
+/// its checksum says: another version of the program may read different
+/// entries from the same bytes, and the first save of each run is what
+/// brings such a list up to date. A stored list without a checksum, and a
+/// caller that has none, are always replaced.
+///
+/// Returns how many entries the source's stored list holds afterwards: the
+/// rows written, or, when nothing was rewritten, the same number of rows
+/// already there.
 pub(super) fn replace_inventory(
     tx: &rusqlite::Connection,
     dat_source_id: &str,
@@ -19,7 +50,56 @@ pub(super) fn replace_inventory(
         .map_err(|error| {
             ArchiveFsError::Database(format!("failed to encode DAT ecosystem: {error}"))
         })?;
+    // Taken before `now`, so that no row this call writes is stamped earlier.
+    let this_run_since = first_list_save_of_this_run();
     let now = now_utc_string();
+
+    if let Some(sha256) = catalogue_sha256 {
+        // One statement, and a write: like the DELETE below it takes the
+        // write lock before it reads, so a caller's deferred transaction
+        // still waits for another writer instead of failing at once because
+        // it had read first. The comparison and the refresh cannot come
+        // apart, and a stored NULL checksum never compares equal.
+        //
+        // The last condition compares two texts written by `now_utc_string`,
+        // `YYYY-MM-DDTHH:MM:SSZ`: always UTC, every field of fixed width
+        // with leading zeros, the largest unit first. Such texts sort as
+        // their moments do. They count whole seconds, hence `>=`: a row
+        // written in the second this run first saved in belongs to this run.
+        // A list with no rows has no oldest row; the comparison is then NULL
+        // and the list is written.
+        let unchanged = tx
+            .execute(
+                "UPDATE dat_expected_inventory_meta \
+                 SET validated_at = ?7, updated_at = ?7 \
+                 WHERE dat_source_id = ?1 \
+                   AND catalogue_sha256 = ?2 \
+                   AND source_revision IS ?3 \
+                   AND ecosystem IS ?4 \
+                   AND entry_count = ?5 \
+                   AND duplicate_names_skipped = ?6 \
+                   AND (SELECT COUNT(*) FROM dat_expected_entries \
+                        WHERE dat_source_id = ?1) = ?5 \
+                   AND (SELECT MIN(updated_at) FROM dat_expected_entries \
+                        WHERE dat_source_id = ?1) >= ?8",
+                params![
+                    dat_source_id,
+                    sha256,
+                    source_revision,
+                    ecosystem_json,
+                    entries.len() as i64,
+                    duplicate_names_skipped as i64,
+                    now,
+                    this_run_since,
+                ],
+            )
+            .map_err(|error| {
+                db_error("failed to refresh unchanged expected DAT inventory", error)
+            })?;
+        if unchanged == 1 {
+            return Ok(entries.len());
+        }
+    }
 
     tx.execute(
         "DELETE FROM dat_expected_entries WHERE dat_source_id = ?1",
@@ -105,6 +185,10 @@ impl Database {
 impl Database {
     /// Saves only a successful complete catalogue validation, binding the
     /// inventory to the bytes consumed by that validation's streaming parser.
+    ///
+    /// Returns how many entries the catalogue's stored list then holds. A
+    /// list this run of the program has already stored for these exact
+    /// bytes is not written again and still counts in full.
     pub fn persist_validated_dat_inventory(
         &mut self,
         report: &crate::dat::sources::validation::DatValidationReport,

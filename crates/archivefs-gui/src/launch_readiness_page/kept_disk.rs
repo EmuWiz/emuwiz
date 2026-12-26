@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use archivefs_core::launch::dosbox_folder_copy::size_words;
-use archivefs_core::launch::dosbox_overlay;
+use archivefs_core::launch::dosbox_overlay::{self, Counted};
 use archivefs_core::launch::game_working_copy::{
     self as kept, RowKeptStatus, keep_saved_for_row, kept_status_for_row, play_folder_for_row,
 };
@@ -52,8 +52,8 @@ pub(crate) struct EarlierRow {
     /// Why it was set aside, in words.
     pub(crate) why: &'static str,
     pub(crate) kept_by_player: bool,
-    /// How much space it uses, when that is known.
-    pub(crate) bytes: Option<u64>,
+    /// How much space it uses, when that was counted.
+    pub(crate) bytes: Option<Counted>,
     /// Why it cannot be removed, when it cannot.
     pub(crate) locked: Option<&'static str>,
 }
@@ -74,7 +74,7 @@ pub(crate) fn remove_earlier_question(
 ) -> (String, String) {
     let size = row
         .bytes
-        .map(|bytes| format!(" ({})", size_words(bytes)))
+        .map(|counted| format!(" ({})", counted.words()))
         .unwrap_or_default();
     (
         format!("Remove this earlier saved disk of {game}?"),
@@ -93,7 +93,7 @@ pub(crate) fn remove_earlier_question(
 }
 
 /// The title and body of "Remove unfinished copy".
-pub(crate) fn remove_unfinished_question(game: &str, bytes: u64) -> (String, String) {
+pub(crate) fn remove_unfinished_question(game: &str, counted: Counted) -> (String, String) {
     (
         format!("Remove the unfinished copy of {game}?"),
         format!(
@@ -104,7 +104,7 @@ pub(crate) fn remove_unfinished_question(game: &str, bytes: u64) -> (String, Str
             "An unfinished copy of this game ({}) was left behind when a copy did not finish. \
              It holds no progress and is never played. Removing it cannot be undone. The \
              original game and your current saved disk are not affected.",
-            size_words(bytes)
+            counted.words()
         ),
     )
 }
@@ -139,6 +139,58 @@ pub(crate) fn confirm_removal(
     answer
 }
 
+pub(crate) const FINISH_REMOVAL_LABEL: &str = "Finish removing";
+
+pub(crate) fn finish_removal_question(game: &str, left: &Path, bytes: u64) -> (String, String) {
+    (
+        format!("Finish removing what is left for {game}?"),
+        format!(
+            "You asked EmuWiz to remove this before, and it did not finish. What is left{} \
+             is in {}. It may be incomplete, and removing it cannot be undone. The original \
+             game, your current saved disk and the other earlier ones are not affected.",
+            dosbox_overlay::least_left(bytes)
+                .map_or_else(String::new, |least| format!(" ({least})")),
+            left.display()
+        ),
+    )
+}
+
+/// The removals that did not end; the one the player wants to finish.
+pub(crate) fn show_removals(
+    ui: &mut egui::Ui,
+    removals: &[(PathBuf, u64)],
+    enabled: bool,
+) -> Option<PathBuf> {
+    let mut asked = None;
+    for (left, bytes) in removals {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "A removal you confirmed for this game did not finish. What is left still uses {}.",
+                dosbox_overlay::least_left(*bytes).unwrap_or_else(|| "some space".into())
+            ));
+            if ui
+                .add_enabled(enabled, egui::Button::new("Finish removing…"))
+                .on_hover_text(left.display().to_string())
+                .clicked()
+            {
+                asked = Some(left.clone());
+            }
+        });
+    }
+    asked
+}
+
+/// What is said when something asked for was not done, or not completely.
+pub(crate) fn not_done(reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    if reason.contains(dosbox_overlay::PARTLY_REMOVED) {
+        return format!(
+            "The removal did not finish: {reason}. You can finish it on this game's page."
+        );
+    }
+    format!("That could not be done: {reason}. Nothing was deleted.")
+}
+
 const BY_RESET: &str = "set aside by Reset";
 const BY_START_AGAIN: &str = "set aside when you started again from a new original";
 const BY_EARLIER: &str = "set aside when an earlier one was brought back";
@@ -154,7 +206,7 @@ impl From<&Earlier> for EarlierRow {
                 Reason::ReplacedByEarlier => BY_EARLIER,
             },
             kept_by_player: earlier.record.kept_by_player,
-            bytes: Some(earlier.record.total_bytes),
+            bytes: Some(Counted::exact(earlier.record.total_bytes)),
             locked: if earlier.record.kept_by_player {
                 Some(LOCKED_BY_KEEP)
             } else {
@@ -194,6 +246,20 @@ pub(crate) struct Shown {
     pub(crate) linked_to: Option<PathBuf>,
     /// Other library games that play the same saved disk.
     pub(crate) shared_with: Vec<PathBuf>,
+    /// What is left of removals that did not end, with sizes.
+    pub(crate) removals: Vec<(PathBuf, u64)>,
+}
+
+impl Shown {
+    pub(super) fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            status: RowKeptStatus::Unavailable(reason.into()),
+            earlier: Vec::new(),
+            linked_to: None,
+            shared_with: Vec::new(),
+            removals: Vec::new(),
+        }
+    }
 }
 
 /// "A", "A, B", or three names and "and N more".
@@ -233,6 +299,8 @@ pub(crate) enum Action {
     Tick(PathBuf, bool),
     /// The player's confirmed, permanent removal of one earlier saved disk.
     Remove(PathBuf),
+    /// The rest of such a removal that did not end; confirmed again.
+    FinishRemoval(PathBuf),
 }
 
 /// A choice made in the "Earlier saved disks" list.
@@ -293,6 +361,8 @@ fn act(disks: &Disks<'_>, row: &Path, real: &Path, action: &Action) -> Result<St
         }
         Action::Remove(entry) => earlier::remove_earlier(disks.root, entry, disks.observer)
             .map(|removed| format!("Removed. {} was freed.", size_words(removed.bytes))),
+        Action::FinishRemoval(left) => earlier::finish_removal(disks.root, left)
+            .map(|removed| format!("Removed. {} was freed.", size_words(removed.bytes))),
         Action::Tick(entry, keep) => earlier::set_kept_by_player(entry, *keep).map(|()| {
             if *keep {
                 "Marked to keep.".to_owned()
@@ -316,22 +386,14 @@ pub(crate) fn perform(
             return (
                 None,
                 Shown {
-                    status: RowKeptStatus::Unavailable(reason),
                     earlier: earlier::earlier_of_row(disks.root, row),
-                    linked_to: None,
-                    shared_with: Vec::new(),
+                    ..Shown::unavailable(reason)
                 },
             );
         }
     };
-    let note = action.map(|action| {
-        act(disks, row, &real, action).unwrap_or_else(|reason| {
-            format!(
-                "That could not be done: {}. Nothing was deleted.",
-                reason.trim_end_matches('.')
-            )
-        })
-    });
+    let note = action
+        .map(|action| act(disks, row, &real, action).unwrap_or_else(|reason| not_done(&reason)));
     // A refresh holds the original's digest for the unchanged file; after
     // an action the original is read again.
     let status = if action.is_some() {
@@ -348,7 +410,9 @@ pub(crate) fn perform(
     // A shared saved disk's earlier ones are listed for every game that
     // plays it, whichever game moved them aside.
     let mut earlier = earlier::earlier_of_row(disks.root, row);
-    if let Some(key) = folder.and_then(|f| f.file_name()).and_then(|n| n.to_str()) {
+    let key = folder.and_then(|f| f.file_name()).and_then(|n| n.to_str());
+    let removals = earlier::unfinished_removals(disks.root, row, key);
+    if let Some(key) = key {
         for other in earlier::earlier(disks.root, key) {
             if !earlier.iter().any(|known| known.entry == other.entry) {
                 earlier.push(other);
@@ -367,110 +431,202 @@ pub(crate) fn perform(
         linked_to: (real.as_path() != row).then(|| real.clone()),
         status,
         earlier,
+        removals,
     };
     (note, shown)
 }
+
+/// What a worker found: what an action did (if one was asked for), and what
+/// there is now.
+type Found = (Option<String>, Shown);
+
+/// [`perform`] on EmuWiz's own kept copies.
+fn perform_here(row: &Path, action: Option<&Action>) -> Found {
+    match kept::root() {
+        Ok(root) => perform(
+            &Disks {
+                root: &root,
+                observer: &archivefs_core::save_snapshots::history::default_closure_observer(),
+                history: &kept::names_in_history,
+            },
+            row,
+            action,
+        ),
+        Err(reason) => (
+            action.map(|_| not_done(&reason)),
+            Shown::unavailable(reason),
+        ),
+    }
+}
+
+/// Runs `work` on a worker and wakes the window when it has ended. When no
+/// thread can be started the sender goes with the work, and the receiver
+/// says so.
+fn on_worker(
+    ctx: &egui::Context,
+    work: impl FnOnce() -> Found + Send + 'static,
+) -> Receiver<Found> {
+    let (sender, receiver) = mpsc::channel();
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("kept-disk".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+            ctx.request_repaint();
+        });
+    receiver
+}
+
+impl Action {
+    fn working_words(&self) -> &'static str {
+        match self {
+            Self::Keep | Self::Tick(..) => "Noting your choice…",
+            Self::StartAgain | Self::Reset => "Moving the saved disk aside…",
+            Self::UseAgain(_) => "Bringing that saved disk back…",
+            Self::Remove(_) | Self::FinishRemoval(_) => "Removing…",
+        }
+    }
+}
+
+/// One action being carried out.
+struct Acting {
+    /// The library row of the game it is for.
+    row: PathBuf,
+    words: &'static str,
+    done: Receiver<Found>,
+}
+
+/// Beside the choices while RetroArch may use the disk.
+pub(crate) const RETROARCH_HOLDS: &str = "RetroArch is starting or running. Your saved disk can \
+     be changed here again when it is closed.";
+/// Beside the emulator while an action holds Play.
+pub(crate) const PLAY_WAITS: &str =
+    "Play is offered again when EmuWiz has finished with the saved disk.";
+/// When Play was pressed elsewhere meanwhile.
+pub(crate) const PLAY_REFUSED: &str = "Nothing was started: EmuWiz is still working on a saved \
+     disk (a Reset, a saved disk brought back or a removal). Press Play again when that is done.";
 
 /// The kept-disk part of the shared standalone launch state.
 #[derive(Default)]
 pub(crate) struct Panel {
     row: Option<PathBuf>,
-    job: Option<Receiver<(Option<String>, Shown)>>,
+    /// The look at the game on screen.
+    job: Option<Receiver<Found>>,
     shown: Option<Shown>,
     note: Option<String>,
     confirm_reset: bool,
     /// The earlier saved disk whose removal is being confirmed.
     confirm_remove: Option<PathBuf>,
-    /// The first look waits for the storage to be known to answer.
-    waiting_for_storage: bool,
+    /// The unfinished removal whose completion is being confirmed.
+    confirm_finish: Option<PathBuf>,
+    /// The game on screen is to be looked at: it is new here, an action has
+    /// ended, or its storage was not yet known to answer.
+    look: bool,
+    /// The action being carried out. It goes on when another game is shown,
+    /// and no game is looked at meanwhile: a disk that is being moved or
+    /// removed would be reported as missing or unfinished, also for another
+    /// game that shares it.
+    acting: Option<Acting>,
+    /// What an action did, by the game it was for, until that game is shown.
+    outcomes: std::collections::BTreeMap<PathBuf, String>,
 }
 
 impl Panel {
-    fn run(&mut self, ctx: &egui::Context, action: Option<Action>) {
+    /// Looks at the game on screen.
+    fn run(&mut self, ctx: &egui::Context) {
         let Some(row) = self.row.clone() else { return };
-        let (sender, receiver) = mpsc::channel();
-        self.job = Some(receiver);
-        let ctx = ctx.clone();
         // Counted against the shared reader budget: no worker is started
         // while the game's storage is not answering or already has as many
         // readers as it may (review F3 of #776).
-        let permit = match crate::storage_gate::permit_for(&row, 0) {
-            Ok(permit) => permit,
-            Err(refused) => {
-                self.job = None;
-                if matches!(
-                    refused,
-                    archivefs_core::source_availability::Refused::Checking
-                ) {
-                    // Asked again on the next frame (the window is woken
-                    // when the storage has answered).
-                    self.waiting_for_storage = true;
-                } else {
-                    self.waiting_for_storage = false;
-                    self.shown = Some(Shown {
-                        status: RowKeptStatus::Unavailable(refused.sentence().to_owned()),
-                        earlier: Vec::new(),
-                        linked_to: None,
-                        shared_with: Vec::new(),
-                    });
-                }
-                return;
-            }
-        };
-        self.waiting_for_storage = false;
-        let started =
-            std::thread::Builder::new()
-                .name("kept-disk".into())
-                .spawn(move || {
+        match crate::storage_gate::permit_for(&row, 0) {
+            Ok(permit) => {
+                self.look = false;
+                self.job = Some(on_worker(ctx, move || {
                     let _permit = permit;
-                    let result = match kept::root() {
-                Ok(root) => perform(
-                    &Disks {
-                        root: &root,
-                        observer:
-                            &archivefs_core::save_snapshots::history::default_closure_observer(),
-                        history: &kept::names_in_history,
-                    },
-                    &row,
-                    action.as_ref(),
-                ),
-                Err(reason) => (
-                    None,
-                    Shown {
-                        status: RowKeptStatus::Unavailable(reason),
-                        earlier: Vec::new(),
-                        linked_to: None,
-                        shared_with: Vec::new(),
-                    },
-                ),
-            };
-                    let _ = sender.send(result);
-                    ctx.request_repaint();
-                });
-        if started.is_err() {
-            self.job = None;
+                    perform_here(&row, None)
+                }));
+            }
+            // Asked again on the next frame (the window is woken when the
+            // storage has answered).
+            Err(archivefs_core::source_availability::Refused::Checking) => self.look = true,
+            Err(refused) => {
+                self.look = false;
+                self.shown = Some(Shown::unavailable(refused.sentence()));
+            }
         }
+    }
+
+    /// Carries `action` out for the game on screen.
+    fn act(&mut self, ctx: &egui::Context, action: Action) {
+        let Some(row) = self.row.clone() else { return };
+        match crate::storage_gate::permit_for(&row, 0) {
+            Ok(permit) => self.begin(ctx, row.clone(), action.working_words(), move || {
+                let _permit = permit;
+                perform_here(&row, Some(&action))
+            }),
+            Err(refused) => self.note = Some(not_done(refused.sentence())),
+        }
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        ctx: &egui::Context,
+        row: PathBuf,
+        words: &'static str,
+        work: impl FnOnce() -> Found + Send + 'static,
+    ) {
+        self.note = None;
+        self.acting = Some(Acting {
+            row,
+            words,
+            done: on_worker(ctx, work),
+        });
+    }
+
+    /// Whether an action is still being carried out, for whichever game. Two
+    /// library games can have one saved disk, so no game that plays a kept
+    /// disk starts meanwhile.
+    pub(super) fn is_acting(&mut self) -> bool {
+        self.settle();
+        self.acting.is_some()
+    }
+
+    /// Takes in an action that has ended.
+    fn settle(&mut self) {
+        let Some(acting) = &self.acting else { return };
+        let (note, shown) = match acting.done.try_recv() {
+            Ok((note, shown)) => (note, Some(shown)),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => (
+                Some(
+                    "That stopped unexpectedly. What is kept now is shown after the check.".into(),
+                ),
+                None,
+            ),
+        };
+        let Some(acting) = self.acting.take() else {
+            return;
+        };
+        let on_screen = self.row.as_ref() == Some(&acting.row);
+        if let Some(note) = note {
+            self.outcomes.insert(acting.row, note);
+        }
+        self.shown = shown.filter(|_| on_screen);
+        // Another game on screen may share the disk that was changed.
+        self.look = self.shown.is_none();
     }
 
     fn poll(&mut self) {
         let Some(job) = &self.job else { return };
         match job.try_recv() {
-            Ok((note, shown)) => {
-                if note.is_some() {
-                    self.note = note;
-                }
+            Ok((_, shown)) => {
                 self.shown = Some(shown);
                 self.job = None;
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.job = None;
-                self.shown = Some(Shown {
-                    status: RowKeptStatus::Unavailable("the check stopped unexpectedly".into()),
-                    earlier: Vec::new(),
-                    linked_to: None,
-                    shared_with: Vec::new(),
-                });
+                self.shown = Some(Shown::unavailable("the check stopped unexpectedly"));
             }
         }
     }
@@ -533,21 +689,29 @@ pub(crate) fn show_earlier(
     let mut choice = None;
     ui.add_space(4.0);
     ui.label(EARLIER_TITLE);
-    let known: Vec<u64> = earlier.iter().filter_map(|kept| kept.bytes).collect();
+    let known: Vec<Counted> = earlier.iter().filter_map(|kept| kept.bytes).collect();
     if known.len() == earlier.len() {
-        ui.small(format!(
-            "They use {} in all. EmuWiz removes none of them by itself.",
-            size_words(known.iter().sum())
-        ));
+        let all = Counted {
+            bytes: known.iter().map(|counted| counted.bytes).sum(),
+            whole: known.iter().all(|counted| counted.whole),
+        };
+        ui.small(if all.is_known() {
+            format!(
+                "They use {} in all. EmuWiz removes none of them by itself.",
+                all.words()
+            )
+        } else {
+            "EmuWiz removes none of them by itself.".to_owned()
+        });
     }
     for kept in earlier {
         ui.horizontal(|ui| {
             ui.label(match kept.bytes {
-                Some(bytes) => format!(
+                Some(counted) => format!(
                     "{}, {}, {}",
                     when(kept.unix_seconds),
                     kept.why,
-                    size_words(bytes)
+                    counted.words()
                 ),
                 None => format!("{}, {}", when(kept.unix_seconds), kept.why),
             });
@@ -598,23 +762,51 @@ pub(crate) fn show(
     row: &Path,
     manual_save: Option<&str>,
 ) {
-    let active = state.is_active();
+    let retroarch = state.retroarch_busy;
+    let active = state.is_active() || retroarch;
     let panel = &mut state.kept_disk;
     if panel.row.as_deref() != Some(row) {
+        // An action for the game that was on screen goes on, and what it
+        // did is kept for that game.
         *panel = Panel {
             row: Some(row.to_path_buf()),
+            look: true,
+            acting: panel.acting.take(),
+            outcomes: std::mem::take(&mut panel.outcomes),
             ..Panel::default()
         };
-        panel.run(ui.ctx(), None);
-    } else if panel.waiting_for_storage {
-        panel.run(ui.ctx(), None);
     }
-    panel.poll();
-    let idle = !active && panel.job.is_none();
+    panel.settle();
     ui.add_space(4.0);
     ui.label(KEPT_SENTENCE);
     if let Some(sentence) = manual_save {
         ui.label(egui::RichText::new(sentence).strong());
+    }
+    if let Some(acting) = &panel.acting {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            if acting.row == row {
+                ui.label(acting.words);
+            } else {
+                ui.label(format!(
+                    "EmuWiz is still working on the saved disk of {}. This game's saved disk is \
+                     checked after that.",
+                    game_name(&acting.row)
+                ));
+            }
+        });
+        return;
+    }
+    if panel.look {
+        panel.run(ui.ctx());
+    }
+    panel.poll();
+    if let Some(outcome) = panel.outcomes.remove(row) {
+        panel.note = Some(outcome);
+    }
+    let idle = !active && panel.job.is_none();
+    if retroarch {
+        ui.small(RETROARCH_HOLDS);
     }
     let status = panel.shown.as_ref().map(|shown| shown.status.clone());
     let earlier: Vec<EarlierRow> = panel
@@ -682,7 +874,7 @@ pub(crate) fn show(
                 .clicked()
             {
                 crate::storage_gate::watch().forget(row);
-                panel.run(ui.ctx(), None);
+                panel.run(ui.ctx());
             }
         }
     }
@@ -722,13 +914,37 @@ pub(crate) fn show(
             }
         }
     }
+    let removals = panel
+        .shown
+        .as_ref()
+        .map(|shown| shown.removals.clone())
+        .unwrap_or_default();
+    if let Some(left) = show_removals(ui, &removals, idle) {
+        panel.confirm_finish = Some(left);
+    }
+    if let Some(left) = panel.confirm_finish.clone() {
+        match removals.iter().find(|(found, _)| *found == left) {
+            None => panel.confirm_finish = None,
+            Some((_, bytes)) => {
+                let question = finish_removal_question(&game_name(row), &left, *bytes);
+                match confirm_removal(ui.ctx(), &question, FINISH_REMOVAL_LABEL) {
+                    Some(true) => {
+                        panel.confirm_finish = None;
+                        action = Some(Action::FinishRemoval(left));
+                    }
+                    Some(false) => panel.confirm_finish = None,
+                    None => {}
+                }
+            }
+        }
+    }
     if let Some(note) = &panel.note {
         ui.label(note);
     }
     if let Some(action) = action
         && idle
     {
-        panel.run(ui.ctx(), Some(action));
+        panel.act(ui.ctx(), action);
     }
 }
 

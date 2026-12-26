@@ -5,25 +5,40 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod download_limits_tests;
 mod process_probe;
 mod safety;
+
+/// See [`safety::directory_at_is_private`].
+pub(crate) fn directory_is_private(path: &Path) -> bool {
+    safety::directory_at_is_private(path)
+}
 pub use safety::FileIdentity;
 
 use crate::emulator_inventory::{
     BuildChannel, EmulatorInstallation, InstallationType, InventoryEmulator, SaveStateRisk,
-    UpdateCapability, VersionSource,
+    VersionSource,
 };
 
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
+/// A release's own listing (every file it offers, e.g. Amiberry's) is bigger than a record.
+const MAX_RELEASE_BYTES: usize = 2 * 1024 * 1024;
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A large AppImage on a slow line must not be cut off after a minute: asking
+/// and answering stay quick (30 s each), while the whole download has a long ceiling.
+const DOWNLOAD_CEILING: Duration = Duration::from_secs(20 * 60);
+const DOWNLOAD_ANSWER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum UpdateStatus {
@@ -53,6 +68,10 @@ pub struct AvailableVersion {
     pub source: UpdateMetadataSource,
     pub provenance: String,
     pub checked_unix_seconds: u64,
+    /// The SHA-256 of every file the release publishes (lower case), so a
+    /// program of unknown version can be told to be exactly that release.
+    #[serde(default)]
+    pub asset_digests: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -124,6 +143,40 @@ pub struct UpdateArtifact {
     pub sha256: Option<String>,
     pub source: UpdateMetadataSource,
     pub provenance: String,
+    /// The download's size in bytes as the release states it: shown in the
+    /// review, never kept in a record.
+    #[serde(skip)]
+    pub size: Option<u64>,
+}
+
+/// Why a download ended, in plain words for the connection faults a person
+/// meets; anything else keeps its own text.
+fn plain_download_words(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if has(&["timeout", "timed out"]) {
+        "the server stopped answering, so EmuWiz gave up waiting".into()
+    } else if has(&[
+        "disconnected",
+        "connection reset",
+        "unexpected eof",
+        "unexpected end",
+        "broken pipe",
+        "connection closed",
+    ]) {
+        "the connection was cut before the download was complete".into()
+    } else if has(&[
+        "host not found",
+        "failed to lookup",
+        "dns",
+        "network is unreachable",
+        "connection refused",
+        "no route to host",
+    ]) {
+        "EmuWiz could not reach the server; check your internet connection".into()
+    } else {
+        error.to_string()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -230,10 +283,24 @@ impl std::error::Error for UpdateExecutionError {}
 
 pub trait UpdateDownloader {
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError>;
+
+    /// Lets the page watch and stop a download: `cancel` set ends it before
+    /// anything is replaced; `received` / `total` (0 = unknown) count bytes.
+    fn watch(&mut self, _watch: DownloadWatch) {}
+}
+
+/// Shared with the page: stop a download and read how far it is.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadWatch {
+    pub cancel: Arc<AtomicBool>,
+    pub received: Arc<AtomicU64>,
+    pub total: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
-pub struct HttpsUpdateDownloader;
+pub struct HttpsUpdateDownloader {
+    watch: Option<DownloadWatch>,
+}
 
 /// Hosts a release asset download may legitimately be redirected to: GitHub
 /// answers an asset URL with a redirect to its own download hosts.
@@ -266,7 +333,28 @@ pub(crate) fn next_redirect_hop(current: &str, location: &str) -> Result<String,
     Ok(next.to_string())
 }
 
+type AgentConfig = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+
+/// How long a download may take: `answer` without a single byte ends it, its
+/// length does not (up to the ceiling).
+fn download_limits(builder: AgentConfig, answer: Duration) -> AgentConfig {
+    builder
+        .timeout_global(Some(DOWNLOAD_CEILING))
+        .timeout_connect(Some(answer))
+        // ureq 3 keeps a phase's limit running through the phase after it.
+        // The request's limit therefore also ends a server that never answers.
+        // An answer limit would run on through the body: once it has passed,
+        // one second of silence cuts the download off, however steady it was.
+        .timeout_send_request(Some(answer))
+        .timeout_recv_response(None)
+        .timeout_recv_body(Some(answer))
+}
+
 impl UpdateDownloader for HttpsUpdateDownloader {
+    fn watch(&mut self, watch: DownloadWatch) {
+        self.watch = Some(watch);
+    }
+
     fn download(&mut self, url: &str, destination: &mut File) -> Result<(), UpdateExecutionError> {
         if !url.starts_with("https://") {
             return Err(UpdateExecutionError::Download(
@@ -276,11 +364,10 @@ impl UpdateDownloader for HttpsUpdateDownloader {
         // Redirects are followed by hand, one validated hop at a time: an
         // official asset URL redirects to GitHub's download hosts.
         let agent = crate::http_agent::config(|builder| {
-            builder
+            download_limits(builder, DOWNLOAD_ANSWER)
                 .https_only(true)
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(UPDATE_TIMEOUT))
         })
         .new_agent();
         let mut current = url.to_string();
@@ -293,7 +380,9 @@ impl UpdateDownloader for HttpsUpdateDownloader {
                     concat!("archivefs/", env!("CARGO_PKG_VERSION")),
                 )
                 .call()
-                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+                .map_err(|error| {
+                    UpdateExecutionError::Download(plain_download_words(&error.to_string()))
+                })?;
             let status = reply.status().as_u16();
             if (300..400).contains(&status) {
                 let location = reply
@@ -317,9 +406,43 @@ impl UpdateDownloader for HttpsUpdateDownloader {
         let mut response =
             response.ok_or_else(|| UpdateExecutionError::Download("too many redirects".into()))?;
         let output = destination;
+        if let Some(watch) = &self.watch {
+            let total = response
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            watch.total.store(total, Ordering::Relaxed);
+            watch.received.store(0, Ordering::Relaxed);
+        }
         let mut limited = response.body_mut().as_reader().take(MAX_UPDATE_BYTES + 1);
-        let copied = std::io::copy(&mut limited, output)
-            .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+        let mut copied = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            if self
+                .watch
+                .as_ref()
+                .is_some_and(|w| w.cancel.load(Ordering::Relaxed))
+            {
+                return Err(UpdateExecutionError::Download(
+                    "cancelled; nothing was replaced".into(),
+                ));
+            }
+            let read = limited.read(&mut chunk).map_err(|error| {
+                UpdateExecutionError::Download(plain_download_words(&error.to_string()))
+            })?;
+            if read == 0 {
+                break;
+            }
+            output
+                .write_all(&chunk[..read])
+                .map_err(|error| UpdateExecutionError::Download(error.to_string()))?;
+            copied += read as u64;
+            if let Some(watch) = &self.watch {
+                watch.received.store(copied, Ordering::Relaxed);
+            }
+        }
         if copied > MAX_UPDATE_BYTES {
             return Err(UpdateExecutionError::Download(
                 "download exceeded size limit".into(),
@@ -453,7 +576,42 @@ pub fn plan_staged_update(
     artifact: UpdateArtifact,
     quiescence: QuiescenceEvidence,
 ) -> UpdateExecutionPlan {
-    let installed_version = installation.version.clone().unwrap_or_default();
+    plan_staged_update_in(installation, update, artifact, quiescence, None)
+}
+
+/// [`plan_staged_update`] with the applications folder handed in (`None`:
+/// the person's own), so a test can show a launcher entry without writing one
+/// into any real folder.
+#[must_use]
+pub fn plan_staged_update_in(
+    installation: &EmulatorInstallation,
+    update: &UpdateResult,
+    artifact: UpdateArtifact,
+    quiescence: QuiescenceEvidence,
+    applications: Option<&Path>,
+) -> UpdateExecutionPlan {
+    // A link is followed: the real file is replaced and the link stays, so
+    // shortcuts and the chosen emulator keep working.
+    let real = crate::emulator_update_centre::real_executable(&installation.executable_path);
+    let followed;
+    let installation = if real != installation.executable_path
+        || real.parent() != Some(installation.installation_root.as_path())
+    {
+        // The folder of the real file is the root: one folder, one record namespace.
+        let mut item = installation.clone();
+        if let Some(parent) = real.parent() {
+            item.installation_root = parent.to_path_buf();
+        }
+        item.executable_path = real;
+        followed = item;
+        &followed
+    } else {
+        installation
+    };
+    let installed_version = installation
+        .version
+        .clone()
+        .unwrap_or_else(|| UNKNOWN_VERSION.to_string());
     let verification = if artifact.sha256.is_some() {
         UpdateVerificationLevel::Sha256
     } else {
@@ -474,12 +632,13 @@ pub fn plan_staged_update(
     } else if !matches!(
         installation.installation_type,
         InstallationType::AppImage | InstallationType::Portable | InstallationType::Managed
-    ) || installation.update_capability != UpdateCapability::PortableManaged
+    ) || crate::emulator_update_centre::update_blocker_in(installation, applications)
+        .is_some()
     {
-        // Unsupported for either reason: the install kind cannot be updated
-        // in place, or this installation is not the portable/managed one.
+        // The same decision the Update Centre row shows: one function, so the
+        // page never offers what the plan refuses.
         UpdateExecutionEligibility::UnsupportedInstallType
-    } else if installation.version.is_none() {
+    } else if installation.version.is_none() && update.status != UpdateStatus::UpdateAvailable {
         UpdateExecutionEligibility::VersionUnknown
     } else if update.status != UpdateStatus::UpdateAvailable
         || update.available_version.as_deref() != Some(artifact.version.as_str())
@@ -509,6 +668,9 @@ pub fn plan_staged_update(
         ));
     UpdateExecutionPlan { transaction_id, emulator: installation.emulator, installation_type: installation.installation_type, target_path: installation.executable_path.clone(), target_sha256, installed_version, installed_channel: installation.channel, new_version: artifact.version.clone(), new_channel: artifact.channel, artifact, verification, rollback_path, eligibility, save_state_warning: update.save_state_warning, warning: (verification == UpdateVerificationLevel::Unverified).then_some("No published checksum/signature was supplied; execution is not safe to claim verified.".into()) }
 }
+
+/// What the plan, the record and the page call a version EmuWiz could not read.
+pub const UNKNOWN_VERSION: &str = "unknown";
 
 pub const ROLLBACK_DIR: &str = ".emuwiz-update-rollback";
 
@@ -541,8 +703,14 @@ fn hash_reader(file: &mut File) -> Result<String, UpdateExecutionError> {
         .map(|b| format!("{b:02x}"))
         .collect())
 }
+#[cfg(test)]
+thread_local! {
+    static HASHES_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn hash_file(path: &Path) -> Result<String, UpdateExecutionError> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    HASHES_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
     let slot = safety::Slot::open(path)?;
     let mut file = slot.read()?;
     let before = file.metadata().map_err(io_err)?;
@@ -589,7 +757,27 @@ enum Observed {
     Hash(String),
 }
 
+thread_local! {
+    /// Set only while `assess_records` runs (read-only, on a worker): each
+    /// file is hashed once per read, not once per question asked about it.
+    static READ_CACHE: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Observed>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn observe(path: &Path) -> Result<Observed, UpdateExecutionError> {
+    if let Some(hit) = READ_CACHE.with(|c| c.borrow().as_ref().and_then(|m| m.get(path).cloned())) {
+        return Ok(hit);
+    }
+    let seen = observe_uncached(path)?;
+    READ_CACHE.with(|c| {
+        if let Some(map) = c.borrow_mut().as_mut() {
+            map.insert(path.to_path_buf(), seen.clone());
+        }
+    });
+    Ok(seen)
+}
+
+fn observe_uncached(path: &Path) -> Result<Observed, UpdateExecutionError> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Observed::Missing),
         Err(error) => Err(io_err(error)),
@@ -622,6 +810,8 @@ enum Fault {
     Crash(UpdateTransactionState),
     FailPublishRename,
     FailRestoreRename,
+    /// Tests only: take the one-step swap (the other tests exercise the fallback).
+    UseExchange,
     CrashBoundary(MutationBoundary),
 }
 
@@ -721,8 +911,54 @@ fn load_journal(path: &Path) -> Result<UpdateJournal, UpdateExecutionError> {
             "record exceeds size limit".into(),
         ));
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| UpdateExecutionError::Record(format!("{} is corrupt: {e}", path.display())))
+    let mut journal: UpdateJournal = serde_json::from_slice(&bytes)
+        .map_err(|e| UpdateExecutionError::Record(format!("{} is corrupt: {e}", path.display())))?;
+    align_devices(&mut journal);
+    Ok(journal)
+}
+
+/// A disk's device number can change with a restart; its own identity does
+/// not. When the folder is provably the same storage (`same_storage`: same
+/// folder, same filesystem type and non-zero filesystem id), the recorded
+/// device number is replaced by today's one, in the recorded bindings and in
+/// the file identities that were taken on that device. Nowhere else is an
+/// identity accepted with a different device, and every program is still
+/// checked by its hash.
+fn align_devices(journal: &mut UpdateJournal) {
+    let mut moved: Vec<(u64, u64)> = Vec::new();
+    if let (Some(recorded), Some(now)) = (
+        journal.target_parent_binding.clone(),
+        journal
+            .target_path
+            .parent()
+            .and_then(crate::catalogue_health::SourceRootBinding::inspect),
+    ) && recorded.device != now.device
+        && recorded.same_storage(&now)
+    {
+        moved.push((recorded.device, now.device));
+        journal.target_parent_binding = Some(now);
+    }
+    if let (Some(recorded), Some(now)) = (
+        journal.root_binding.clone(),
+        journal
+            .rollback_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(crate::catalogue_health::SourceRootBinding::inspect),
+    ) && recorded.device != now.device
+        && recorded.same_storage(&now)
+    {
+        moved.push((recorded.device, now.device));
+        journal.root_binding = Some(now);
+    }
+    for identity in [&mut journal.original_identity, &mut journal.staged_identity]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((_, now)) = moved.iter().find(|(old, _)| *old == identity.device) {
+            identity.device = *now;
+        }
+    }
 }
 fn acquire_lock(
     _directory: &Path,
@@ -905,10 +1141,12 @@ where
     }
     require_stopped(quiescence())?;
     if installation.emulator != plan.emulator
-        || update.executable_path != plan.target_path
-        || installation.executable_path != plan.target_path
+        || crate::emulator_update_centre::real_executable(&update.executable_path)
+            != plan.target_path
+        || crate::emulator_update_centre::real_executable(&installation.executable_path)
+            != plan.target_path
         || installation.installation_type != plan.installation_type
-        || installation.version.as_deref() != Some(plan.installed_version.as_str())
+        || installation.version.as_deref().unwrap_or(UNKNOWN_VERSION) != plan.installed_version
         || installation.channel != plan.installed_channel
         || update.status != UpdateStatus::UpdateAvailable
         || update.available_version.as_deref() != Some(plan.new_version.as_str())
@@ -919,8 +1157,24 @@ where
     if observe(&plan.target_path)? != Observed::Hash(plan.target_sha256.clone()) {
         return Err(UpdateExecutionError::Stale);
     }
+    // The same bytes under another version name are not an update.
+    if plan
+        .artifact
+        .sha256
+        .as_deref()
+        .is_some_and(|new| new.eq_ignore_ascii_case(&plan.target_sha256))
+    {
+        return Err(UpdateExecutionError::UnsafeTarget(
+            "the installed file already is exactly this release; nothing was changed".into(),
+        ));
+    }
+    // The plan made the folder of the real file the root.
+    let root = plan
+        .target_path
+        .parent()
+        .unwrap_or(&installation.installation_root);
     let paths = safety::Paths::new(
-        &installation.installation_root,
+        root,
         &plan.target_path,
         &plan.transaction_id,
         plan.emulator,
@@ -1097,90 +1351,141 @@ where
     crashed(UpdateTransactionState::Applying)?;
     lock.check()?;
     paths.check()?;
-    if let Err(error) = move_noreplace(&plan.target_path, &plan.rollback_path) {
-        if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
-            return Err(error);
-        }
-        return Err(fail_before_publication(&mut journal, &staging, error));
-    }
-    crashed_boundary(MutationBoundary::OriginalMoved)?;
-    // The preserved copy must be exactly the file that was reviewed.
-    match observe(&plan.rollback_path) {
-        Ok(Observed::Hash(ref backup))
-            if *backup == plan.target_sha256
-                && file_identity(&plan.rollback_path).ok() == journal.original_identity => {}
-        other => {
-            // The target changed between the check and the move: what we
-            // moved is someone else's file.  Give it back untouched.
-            let cause = UpdateExecutionError::Stale;
-            let note = format!(
-                "preserved copy did not match the reviewed file ({})",
-                other
-                    .as_ref()
-                    .map(describe)
-                    .unwrap_or_else(|e| e.to_string())
-            );
-            journal.failure = Some(note);
-            return match move_noreplace(&plan.rollback_path, &plan.target_path) {
-                Ok(()) => Err(fail_before_publication(&mut journal, &staging, cause)),
-                Err(error) => {
-                    let message = format!(
-                        "target changed during update and could not be restored ({error}); it is preserved at {}",
-                        plan.rollback_path.display()
-                    );
-                    mark_failed(
-                        &mut journal,
-                        UpdateTransactionState::NeedsReconciliation,
-                        &message,
-                    );
-                    Err(UpdateExecutionError::NeedsReconciliation(message))
-                }
-            };
-        }
-    }
-    journal.state = UpdateTransactionState::BackupMoved;
-    if let Err(error) = persist_journal(&journal) {
-        return Err(compensate(
-            &mut journal,
-            &staging,
-            error,
-            paths,
-            lock,
-            quiescence,
-        ));
-    }
-    crashed(UpdateTransactionState::BackupMoved)?;
-    if let Err(cause) = lock.check().and_then(|_| paths.check()) {
-        return Err(partial_failure(&mut journal, "Update", &cause));
-    }
-    // Download ownership and bytes must still match immediately before publication.
-    if !matches_file(&staging, &journal.published_sha256, journal.staged_identity)? {
-        return Err(compensate(
-            &mut journal,
-            &staging,
-            UpdateExecutionError::Stale,
-            paths,
-            lock,
-            quiescence,
-        ));
-    }
-    let published = if fault_hit(Fault::FailPublishRename) {
-        Err(io_err("injected publish failure"))
+    // One kernel step swaps the new program into place: at no moment is there
+    // no program at the install path. Where the file system cannot, the old way
+    // (move the original aside, then the new one in) is used below.
+    let swapped = if cfg!(test) && !fault_hit(Fault::UseExchange) {
+        false
     } else {
-        move_noreplace(&staging, &plan.target_path)
-    };
-    if let Err(error) = published {
-        if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
-            return Err(error);
+        match safety::exchange_entries(&staging, &plan.target_path) {
+            Ok(done) => done,
+            Err(error) => {
+                if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
+                    return Err(error);
+                }
+                return Err(fail_before_publication(&mut journal, &staging, error));
+            }
         }
-        return Err(compensate(
-            &mut journal,
-            &staging,
-            error,
-            paths,
-            lock,
-            quiescence,
-        ));
+    };
+    if swapped {
+        crashed_boundary(MutationBoundary::OriginalMoved)?;
+        // The staging name now holds the original: keep it where Undo looks.
+        if let Err(error) = move_noreplace(&staging, &plan.rollback_path) {
+            // The record stays at "Applying": recovery recognises this exact
+            // state (new in place, old still at the staging name) and finishes.
+            let message = format!(
+                "the new program is in place, but the old one could not be moved to {} ({error}); it is still at {}. Use Recover",
+                plan.rollback_path.display(),
+                staging.display()
+            );
+            return Err(UpdateExecutionError::NeedsReconciliation(message));
+        }
+        let kept_is_the_original = matches!(observe(&plan.rollback_path), Ok(Observed::Hash(ref h)) if *h == plan.target_sha256)
+            && file_identity(&plan.rollback_path).ok() == journal.original_identity;
+        if !kept_is_the_original {
+            let message = format!(
+                "the kept copy at {} is not the file that was reviewed; both files were preserved",
+                plan.rollback_path.display()
+            );
+            mark_failed(
+                &mut journal,
+                UpdateTransactionState::NeedsReconciliation,
+                &message,
+            );
+            return Err(UpdateExecutionError::NeedsReconciliation(message));
+        }
+        journal.state = UpdateTransactionState::BackupMoved;
+        if let Err(error) = persist_journal(&journal) {
+            return Err(UpdateExecutionError::NeedsReconciliation(format!(
+                "the update was swapped in but its record could not be saved ({error}); run recovery"
+            )));
+        }
+    } else {
+        if let Err(error) = move_noreplace(&plan.target_path, &plan.rollback_path) {
+            if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
+                return Err(error);
+            }
+            return Err(fail_before_publication(&mut journal, &staging, error));
+        }
+        crashed_boundary(MutationBoundary::OriginalMoved)?;
+        // The preserved copy must be exactly the file that was reviewed.
+        match observe(&plan.rollback_path) {
+            Ok(Observed::Hash(ref backup))
+                if *backup == plan.target_sha256
+                    && file_identity(&plan.rollback_path).ok() == journal.original_identity => {}
+            other => {
+                // The target changed between the check and the move: what we
+                // moved is someone else's file.  Give it back untouched.
+                let cause = UpdateExecutionError::Stale;
+                let note = format!(
+                    "preserved copy did not match the reviewed file ({})",
+                    other
+                        .as_ref()
+                        .map(describe)
+                        .unwrap_or_else(|e| e.to_string())
+                );
+                journal.failure = Some(note);
+                return match move_noreplace(&plan.rollback_path, &plan.target_path) {
+                    Ok(()) => Err(fail_before_publication(&mut journal, &staging, cause)),
+                    Err(error) => {
+                        let message = format!(
+                            "target changed during update and could not be restored ({error}); it is preserved at {}",
+                            plan.rollback_path.display()
+                        );
+                        mark_failed(
+                            &mut journal,
+                            UpdateTransactionState::NeedsReconciliation,
+                            &message,
+                        );
+                        Err(UpdateExecutionError::NeedsReconciliation(message))
+                    }
+                };
+            }
+        }
+        journal.state = UpdateTransactionState::BackupMoved;
+        if let Err(error) = persist_journal(&journal) {
+            return Err(compensate(
+                &mut journal,
+                &staging,
+                error,
+                paths,
+                lock,
+                quiescence,
+            ));
+        }
+        crashed(UpdateTransactionState::BackupMoved)?;
+        if let Err(cause) = lock.check().and_then(|_| paths.check()) {
+            return Err(partial_failure(&mut journal, "Update", &cause));
+        }
+        // Download ownership and bytes must still match immediately before publication.
+        if !matches_file(&staging, &journal.published_sha256, journal.staged_identity)? {
+            return Err(compensate(
+                &mut journal,
+                &staging,
+                UpdateExecutionError::Stale,
+                paths,
+                lock,
+                quiescence,
+            ));
+        }
+        let published = if fault_hit(Fault::FailPublishRename) {
+            Err(io_err("injected publish failure"))
+        } else {
+            move_noreplace(&staging, &plan.target_path)
+        };
+        if let Err(error) = published {
+            if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
+                return Err(error);
+            }
+            return Err(compensate(
+                &mut journal,
+                &staging,
+                error,
+                paths,
+                lock,
+                quiescence,
+            ));
+        }
     }
     crashed_boundary(MutationBoundary::PublishedMoved)?;
     if let Some(parent) = plan.target_path.parent() {
@@ -1485,6 +1790,30 @@ fn terminal_consistent(j: &UpdateJournal) -> Result<bool, UpdateExecutionError> 
         })
 }
 /// Directory filenames are display order only; never Undo authority.
+/// The version EmuWiz itself installed (or restored) at this exact file, from
+/// its update record, when the file is still exactly what that record made.
+/// A file or link NAME can say an older version for ever (`Cemu-2.6-x86_64.AppImage`
+/// pointing at a file that now is 2.7); the record is the better witness.
+#[must_use]
+pub fn recorded_version(real: &Path) -> Option<String> {
+    let root = real.parent()?;
+    let current = file_identity(real).ok()?;
+    let latest = discover_update_records(root)
+        .into_iter()
+        .filter_map(|entry| entry.journal.ok())
+        .filter(|journal| journal.target_path == real)
+        .max_by_key(|journal| journal.sequence.unwrap_or(0))?;
+    match latest.state {
+        UpdateTransactionState::Published if latest.staged_identity == Some(current) => {
+            Some(latest.new_version)
+        }
+        UpdateTransactionState::RolledBack if latest.original_identity == Some(current) => {
+            (latest.old_version != UNKNOWN_VERSION).then_some(latest.old_version)
+        }
+        _ => None,
+    }
+}
+
 pub fn discover_update_records(root: &Path) -> Vec<UpdateRecordEntry> {
     let directory = root.join(ROLLBACK_DIR);
     let failure = |message: String| UpdateRecordEntry {
@@ -1613,6 +1942,48 @@ fn latest_record(records: &[UpdateRecordEntry], target: &Path) -> Option<UpdateJ
     };
     Some(selected.clone())
 }
+/// What the page draws from, worked out ONCE per read of the records (it hashes
+/// whole programs): the targets whose latest update can be undone, and which
+/// records need attention (same order as `records`). Call it on a worker.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordAssessment {
+    pub undo_targets: std::collections::BTreeSet<PathBuf>,
+    pub attention: Vec<bool>,
+}
+
+#[must_use]
+pub fn assess_records(records: &[UpdateRecordEntry]) -> RecordAssessment {
+    READ_CACHE.with(|c| *c.borrow_mut() = Some(std::collections::HashMap::new()));
+    let assessment = RecordAssessment {
+        undo_targets: records
+            .iter()
+            .filter_map(|e| e.journal.as_ref().ok())
+            .map(|j| j.target_path.clone())
+            .filter(|target| actionable_undo(records, target).is_some())
+            .collect(),
+        attention: records
+            .iter()
+            .map(UpdateRecordEntry::needs_attention)
+            .collect(),
+    };
+    READ_CACHE.with(|c| *c.borrow_mut() = None);
+    assessment
+}
+
+/// The record Undo would act on, using an assessment already made (no disk
+/// read): `None` unless that read found it can actually be undone.
+#[must_use]
+pub fn assessed_undo(
+    records: &[UpdateRecordEntry],
+    undo_targets: &std::collections::BTreeSet<PathBuf>,
+    target: &Path,
+) -> Option<UpdateJournal> {
+    undo_targets
+        .contains(target)
+        .then(|| latest_record(records, target))
+        .flatten()
+}
+
 pub fn actionable_undo(records: &[UpdateRecordEntry], target: &Path) -> Option<UpdateJournal> {
     // A control is offered only when Undo can actually run: the latest record,
     // Published, consistent with disk, and carrying the ownership receipts Undo
@@ -1763,7 +2134,10 @@ where
                     &mut quiescence,
                 )?;
                 crashed_boundary(MutationBoundary::RecoveryMoved)?;
-            } else if target == published && backup == original && journal.state == S::BackupMoved {
+            } else if target == published
+                && backup == original
+                && matches!(journal.state, S::Applying | S::BackupMoved)
+            {
                 if !matches_file(
                     &paths.backup,
                     &journal.original_sha256,
@@ -1775,6 +2149,24 @@ where
                 )? {
                     return Err(refuse());
                 }
+                journal.state = S::Published;
+                journal.staged_path = None;
+                persist_verified_terminal(&journal)?;
+                return Ok(journal);
+            } else if journal.state == S::Applying
+                && target == published
+                && backup == Observed::Missing
+                && let Some(stage) = journal.staged_path.clone()
+                && matches_file(&stage, &journal.original_sha256, journal.original_identity)?
+                && matches_file(
+                    &paths.target,
+                    &journal.published_sha256,
+                    journal.staged_identity,
+                )?
+            {
+                // The one-step swap happened and the process stopped before the
+                // old program was moved to its kept place: finish that move.
+                move_noreplace(&stage, &paths.backup)?;
                 journal.state = S::Published;
                 journal.staged_path = None;
                 persist_verified_terminal(&journal)?;
@@ -1971,10 +2363,10 @@ impl OfficialMetadataProvider {
         response
             .body_mut()
             .as_reader()
-            .take((MAX_METADATA_BYTES + 1) as u64)
+            .take((MAX_RELEASE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| MetadataError::Offline(e.to_string()))?;
-        if bytes.len() > MAX_METADATA_BYTES {
+        if bytes.len() > MAX_RELEASE_BYTES {
             return Err(MetadataError::Malformed(
                 "metadata response exceeded size limit".into(),
             ));
@@ -2003,6 +2395,18 @@ impl OfficialMetadataProvider {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            asset_digests: json
+                .get("assets")
+                .and_then(|v| v.as_array())
+                .map(|assets| {
+                    assets
+                        .iter()
+                        .filter_map(|a| a.get("digest").and_then(|d| d.as_str()))
+                        .filter_map(|d| d.strip_prefix("sha256:"))
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -2094,6 +2498,7 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                     source: UpdateMetadataSource::PackageMetadata,
                     provenance: format!("apt-cache policy {}{note}", owner.package),
                     checked_unix_seconds: now,
+                    asset_digests: Vec::new(),
                 })
             }
             InstallationType::Flatpak => {
@@ -2107,24 +2512,35 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                         ));
                         }
                     };
-                let version = crate::emulator_resolve::flatpak_remote_version(&app_id).map_err(
-                    |e| match e {
-                        crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
-                            MetadataError::Offline(m)
-                        }
-                        crate::emulator_resolve::FlatpakRemoteError::NoVersionField => {
-                            MetadataError::Unsupported(
-                                "Flathub lists this application but publishes no version number for it"
-                                    .into(),
-                            )
-                        }
-                        crate::emulator_resolve::FlatpakRemoteError::NotInstalledHere => {
-                            MetadataError::Unsupported(
-                                "This Flatpak is not installed in a way EmuWiz can query".into(),
-                            )
-                        }
-                    },
-                )?;
+                // The installation this row is about (system-wide or the
+                // user's own), not whichever `flatpak list` names first.
+                let scope = if installation
+                    .installation_root
+                    .starts_with("/var/lib/flatpak")
+                {
+                    "system"
+                } else {
+                    "user"
+                };
+                let remote_error = |e: crate::emulator_resolve::FlatpakRemoteError| match e {
+                    crate::emulator_resolve::FlatpakRemoteError::Unreachable(m) => {
+                        MetadataError::Offline(m)
+                    }
+                    crate::emulator_resolve::FlatpakRemoteError::NoVersionField => {
+                        MetadataError::Unsupported(
+                            "Flathub lists this application but publishes no version number for it"
+                                .into(),
+                        )
+                    }
+                    crate::emulator_resolve::FlatpakRemoteError::NotInstalledHere => {
+                        MetadataError::Unsupported(
+                            "This Flatpak is not installed in a way EmuWiz can query".into(),
+                        )
+                    }
+                };
+                let version =
+                    crate::emulator_resolve::flatpak_remote_version_in(&app_id, Some(scope))
+                        .map_err(remote_error)?;
                 let note = upstream(self);
                 Ok(AvailableVersion {
                     version,
@@ -2132,6 +2548,7 @@ impl UpdateMetadataProvider for OfficialMetadataProvider {
                     source: UpdateMetadataSource::FlatpakMetadata,
                     provenance: format!("flatpak remote-info {app_id}{note}"),
                     checked_unix_seconds: now,
+                    asset_digests: Vec::new(),
                 })
             }
             _ => self.latest(installation.emulator, channel),
@@ -2365,6 +2782,44 @@ pub fn compare_versions(installed: &str, available: &str) -> Option<std::cmp::Or
     }
 }
 
+/// Whether an installation of unknown version is byte for byte one of the
+/// files the newest release publishes: `Some(true)`/`Some(false)` when the
+/// release published digests and the file could be hashed, else `None`.
+/// Hashing is remembered by size, time and inode, so a large file is read once.
+fn unknown_version_matches_release(
+    installation: &EmulatorInstallation,
+    digests: &[String],
+) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    type Memo = std::collections::HashMap<(u64, u64, u64, i64), String>;
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+    if digests.is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(&installation.executable_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let key = (meta.dev(), meta.ino(), meta.len(), meta.mtime());
+    let known = MEMO
+        .lock()
+        .ok()
+        .and_then(|memo| memo.as_ref().and_then(|m| m.get(&key).cloned()));
+    let hash = match known {
+        Some(hash) => hash,
+        None => {
+            let mut file = File::open(&installation.executable_path).ok()?;
+            let hash = hash_reader(&mut file).ok()?;
+            if let Ok(mut memo) = MEMO.lock() {
+                memo.get_or_insert_with(Default::default)
+                    .insert(key, hash.clone());
+            }
+            hash
+        }
+    };
+    Some(digests.iter().any(|d| d.eq_ignore_ascii_case(&hash)))
+}
+
 pub fn compare_installation(
     installation: &EmulatorInstallation,
     latest: Result<AvailableVersion, MetadataError>,
@@ -2389,14 +2844,41 @@ pub fn compare_installation(
                     Some("The available metadata describes a different release channel.".into()),
                 )
             } else if installation.version.is_none() {
-                (
-                    Some(metadata.version),
-                    channel,
-                    metadata.source,
-                    metadata.provenance,
-                    UpdateStatus::VersionUnknown,
-                    Some("Installed version is unknown, so no comparison was made.".into()),
-                )
+                // The file's own SHA-256 against what the release publishes: equal
+                // is certain without starting the program.
+                let replaceable =
+                    crate::emulator_update_centre::own_build_blocker(installation).is_none();
+                match unknown_version_matches_release(installation, &metadata.asset_digests) {
+                    Some(true) => (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpToDate,
+                        Some("The file is exactly the newest official release (its SHA-256 matches the published one).".into()),
+                    ),
+                    Some(false) if replaceable => (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpdateAvailable,
+                        Some("The installed version is unknown: this file differs from the newest official release; it may be older, newer or a build of your own. EmuWiz never updates by itself; if you update, the old file is kept and Undo puts back exactly that file.".into()),
+                    ),
+                    _ => (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::VersionUnknown,
+                        Some(if replaceable {
+                            "Installed version is unknown, so no comparison was made.".into()
+                        } else {
+                            "This is your own build; EmuWiz never replaces it, so no update is offered."
+                                .into()
+                        }),
+                    ),
+                }
             } else if let Some(ordering) = if metadata.source
                 == UpdateMetadataSource::PackageMetadata
                 && installation.installation_type == InstallationType::SystemPackage
@@ -2424,19 +2906,35 @@ pub fn compare_installation(
                     &metadata.version,
                 )
             } {
-                let status = match ordering {
-                    std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
-                    std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
-                    std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
-                };
-                (
-                    Some(metadata.version),
-                    channel,
-                    metadata.source,
-                    metadata.provenance,
-                    status,
-                    None,
-                )
+                // The file itself outranks its label: byte-identical to the
+                // newest official file means up to date, whatever it is called.
+                if ordering == std::cmp::Ordering::Less
+                    && unknown_version_matches_release(installation, &metadata.asset_digests)
+                        == Some(true)
+                {
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        UpdateStatus::UpToDate,
+                        Some("The file is exactly the newest official release (its SHA-256 matches the published one), whatever its version label says.".into()),
+                    )
+                } else {
+                    let status = match ordering {
+                        std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable,
+                        std::cmp::Ordering::Equal => UpdateStatus::UpToDate,
+                        std::cmp::Ordering::Greater => UpdateStatus::InstalledNewer,
+                    };
+                    (
+                        Some(metadata.version),
+                        channel,
+                        metadata.source,
+                        metadata.provenance,
+                        status,
+                        None,
+                    )
+                }
             } else {
                 (
                     Some(metadata.version),
@@ -2615,6 +3113,7 @@ pub fn upstream_release_url(emulator: InventoryEmulator) -> Option<&'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulator_inventory::UpdateCapability;
     use crate::emulator_inventory::{InventoryCandidate, VersionConfidence, VersionSource};
     use std::fs;
     fn stopped() -> QuiescenceEvidence {
@@ -2681,8 +3180,42 @@ mod tests {
             source: UpdateMetadataSource::OfficialReleaseApi,
             provenance: "fixture".into(),
             checked_unix_seconds: 1,
+            asset_digests: Vec::new(),
         }
     }
+    #[test]
+    fn an_unknown_version_is_judged_by_the_files_own_sha256_against_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = existing_appimage(dir.path(), "Cemu.AppImage");
+        item.version = None;
+        let own = hash_file(&item.executable_path).unwrap();
+        let mut latest = metadata("2.6", BuildChannel::Stable);
+        // Nothing published to compare with: the version stays unknown.
+        assert_eq!(
+            compare_installation(&item, Ok(latest.clone())).status,
+            UpdateStatus::VersionUnknown
+        );
+        // The file is exactly the newest release.
+        latest.asset_digests = vec!["0".repeat(64), own.to_ascii_uppercase()];
+        let same = compare_installation(&item, Ok(latest.clone()));
+        assert_eq!(same.status, UpdateStatus::UpToDate);
+        assert_eq!(same.available_version.as_deref(), Some("2.6"));
+        // A different file: offered, saying the version is unknown.
+        latest.asset_digests = vec!["1".repeat(64)];
+        let other = compare_installation(&item, Ok(latest));
+        assert_eq!(other.status, UpdateStatus::UpdateAvailable);
+        assert!(other.warning.unwrap().contains("unknown"));
+        // And the plan for it is allowed (the update is proven different).
+        let mut update = update_result(&item);
+        update.installed_version = None;
+        let plan = plan_staged_update(&item, &update, artifact(NEW), QuiescenceEvidence::Stopped);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        // Without that proof an unknown version is still not updated.
+        update.status = UpdateStatus::VersionUnknown;
+        let plan = plan_staged_update(&item, &update, artifact(NEW), QuiescenceEvidence::Stopped);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::VersionUnknown);
+    }
+
     #[test]
     fn a_github_asset_redirect_is_followed_only_to_github_download_hosts() {
         let start = "https://github.com/o/r/releases/download/v1/a.AppImage";
@@ -2809,7 +3342,156 @@ mod tests {
         item.executable_path = path;
         item.installation_root = root.to_path_buf();
         item.update_capability = UpdateCapability::PortableManaged;
+        // An emulator EmuWiz can fetch from its official release feed: the plan
+        // refuses any other, exactly as the Update Centre row does.
+        item.emulator = InventoryEmulator::Cemu;
         item
+    }
+
+    fn existing_appimage(root: &Path, name: &str) -> EmulatorInstallation {
+        let mut item = executable_install(root);
+        let path = root.join(name);
+        fs::rename(&item.executable_path, &path).unwrap();
+        item.executable_path = path;
+        item.installation_type = InstallationType::AppImage;
+        item.update_capability = UpdateCapability::UpstreamRelease;
+        item.emulator = InventoryEmulator::Cemu;
+        item
+    }
+
+    fn plan_for(item: &EmulatorInstallation) -> UpdateExecutionPlan {
+        plan_staged_update(
+            item,
+            &update_result(item),
+            artifact(NEW),
+            QuiescenceEvidence::Stopped,
+        )
+    }
+
+    #[test]
+    fn an_appimage_the_person_already_had_is_updatable_at_its_own_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = existing_appimage(dir.path(), "Cemu-2.5-x86_64.AppImage");
+        let plan = plan_for(&item);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        assert_eq!(plan.target_path, item.executable_path);
+        assert!(crate::emulator_update_centre::update_blocker(&item).is_none());
+    }
+
+    #[test]
+    fn a_link_to_an_appimage_replaces_the_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("apps");
+        fs::create_dir(&real_dir).unwrap();
+        let mut item = existing_appimage(&real_dir, "Cemu.AppImage");
+        let link = dir.path().join("cemu");
+        std::os::unix::fs::symlink(&item.executable_path, &link).unwrap();
+        let real = fs::canonicalize(&item.executable_path).unwrap();
+        item.executable_path = link.clone();
+        let plan = plan_for(&item);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        assert_eq!(plan.target_path, real);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn an_appimage_another_program_looks_after_is_not_taken_over_and_says_who() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = existing_appimage(dir.path(), "Cemu-looked-after.AppImage");
+        // A launcher entry as an AppImage manager writes one, in a folder of
+        // this test's own: no real applications folder is read or written.
+        let applications = tempfile::tempdir().unwrap();
+        fs::write(
+            applications.path().join("appimagekit_cemu.desktop"),
+            format!(
+                "[Desktop Entry]\nExec={} %U\nX-AppImageLauncher-Version=2\n",
+                item.executable_path.display()
+            ),
+        )
+        .unwrap();
+        let plan = plan_staged_update_in(
+            &item,
+            &update_result(&item),
+            artifact(NEW),
+            QuiescenceEvidence::Stopped,
+            Some(applications.path()),
+        );
+        assert_eq!(
+            plan.eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType
+        );
+        let why =
+            crate::emulator_update_centre::update_blocker_in(&item, Some(applications.path()))
+                .unwrap();
+        assert!(why.contains("AppImageLauncher"), "{why}");
+    }
+
+    /// An emulator EmuWiz has no official download for (Dolphin) was never
+    /// updatable here: the artifact step refuses it before any plan exists.
+    /// The plan says so in the same words as the Update Centre row.
+    #[test]
+    fn an_emulator_without_an_official_download_is_refused_with_its_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = existing_appimage(dir.path(), "Dolphin.AppImage");
+        item.emulator = InventoryEmulator::Dolphin;
+        assert_eq!(
+            plan_for(&item).eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType
+        );
+        let why = crate::emulator_update_centre::update_blocker(&item).unwrap();
+        assert!(why.contains("does not download Dolphin itself"), "{why}");
+    }
+
+    #[test]
+    fn the_update_row_and_the_update_plan_always_agree() {
+        use InventoryEmulator as E;
+        let all = [
+            E::Mame,
+            E::Dolphin,
+            E::Rpcs3,
+            E::Pcsx2,
+            E::Ppsspp,
+            E::DuckStation,
+            E::Xemu,
+            E::ShadPs4,
+            E::Flycast,
+            E::Stella,
+            E::Hatari,
+            E::FsUae,
+            E::Azahar,
+            E::Vice,
+            E::Atari800,
+            E::ScummVm,
+            E::DosBox,
+            E::Caprice32,
+            E::Beebjit,
+            E::Cemu,
+            E::Amiberry,
+            E::Mesen,
+            E::Mgba,
+            E::Vita3k,
+            E::Xenia,
+            E::Eden,
+            E::Rmg,
+            E::MelonDs,
+        ];
+        for emulator in all {
+            for kind in [InstallationType::AppImage, InstallationType::Portable] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut item = existing_appimage(dir.path(), "x.AppImage");
+                item.emulator = emulator;
+                item.installation_type = kind;
+                let row_offers = crate::emulator_update_centre::update_blocker(&item).is_none();
+                let plan_allows = plan_for(&item).eligibility
+                    != UpdateExecutionEligibility::UnsupportedInstallType;
+                assert_eq!(row_offers, plan_allows, "{emulator:?} {kind:?}");
+            }
+        }
     }
 
     fn update_result(install: &EmulatorInstallation) -> UpdateResult {
@@ -2847,6 +3529,7 @@ mod tests {
 
     fn artifact(bytes: &[u8]) -> UpdateArtifact {
         UpdateArtifact {
+            size: None,
             version: "2.0".into(),
             channel: BuildChannel::Stable,
             url: "https://example.invalid/dolphin".into(),
@@ -2892,6 +3575,46 @@ mod tests {
         );
         assert!(!plan.rollback_path.exists());
         installation.version = Some("2.0".into());
+    }
+
+    /// Undo goes by the record of what EmuWiz did, never by today's update
+    /// rule: a finished update stays undoable after the rule would refuse the
+    /// installation (a manager entry added later, the install no longer
+    /// counted as an official-release install).
+    #[test]
+    fn a_finished_update_stays_undoable_when_the_update_rule_would_refuse_it_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = existing_appimage(dir.path(), "Cemu-1.0-undo-after-rule-change.AppImage");
+        let plan = plan_for(&item);
+        assert_eq!(plan.eligibility, UpdateExecutionEligibility::Ready);
+        let update = update_result(&item);
+        let mut downloader = FixtureDownloader {
+            bytes: NEW.to_vec(),
+        };
+        let journal =
+            execute_staged_update(&plan, &item, &update, stopped, &mut downloader).unwrap();
+        assert_eq!(journal.state, UpdateTransactionState::Published);
+        // Later: a manager adds a launcher entry for the file (a folder of
+        // this test's own), and the installation is no longer classed as one
+        // of the update rule's.
+        let applications = tempfile::tempdir().unwrap();
+        fs::write(
+            applications.path().join("appimagekit_cemu.desktop"),
+            format!(
+                "[Desktop Entry]\nExec={} %U\nX-AppImageLauncher-Version=2\n",
+                item.executable_path.display()
+            ),
+        )
+        .unwrap();
+        item.installation_type = InstallationType::Manual;
+        assert!(
+            crate::emulator_update_centre::update_blocker_in(&item, Some(applications.path()))
+                .is_some(),
+            "the rule must refuse this installation today for the test to mean anything"
+        );
+        let undone = rollback_staged_update(&journal, stopped).unwrap();
+        assert_eq!(undone.state, UpdateTransactionState::RolledBack);
+        assert_eq!(fs::read(&item.executable_path).unwrap(), b"old emulator");
     }
 
     #[test]
@@ -2940,6 +3663,27 @@ mod tests {
             fs::read(&installation.executable_path).unwrap(),
             b"old emulator"
         );
+    }
+
+    #[test]
+    fn a_release_that_is_the_installed_file_is_never_an_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let installation = executable_install(directory.path());
+        let update = update_result(&installation);
+        let plan = plan_staged_update(
+            &installation,
+            &update,
+            artifact(b"old emulator"),
+            QuiescenceEvidence::Stopped,
+        );
+        let mut downloader = FixtureDownloader {
+            bytes: b"old emulator".to_vec(),
+        };
+        assert!(matches!(
+            execute_staged_update(&plan, &installation, &update, stopped, &mut downloader),
+            Err(UpdateExecutionError::UnsafeTarget(_))
+        ));
+        assert!(discover_update_records(directory.path()).is_empty());
     }
 
     #[test]
@@ -3299,6 +4043,66 @@ mod tests {
     }
 
     #[test]
+    fn the_one_step_swap_applies_and_undoes() {
+        let f = fixture();
+        let journal = with_fault(Fault::UseExchange, || run(&f, stopped).unwrap());
+        assert_eq!(journal.state, UpdateTransactionState::Published);
+        assert_eq!(target(&f), NEW);
+        assert_eq!(fs::read(&f.plan.rollback_path).unwrap(), OLD);
+        no_leftovers(&f);
+        rollback_staged_update(&journal, stopped).unwrap();
+        assert_eq!(target(&f), OLD);
+    }
+
+    #[test]
+    fn a_stop_after_the_old_program_is_kept_but_before_that_is_recorded_is_recovered() {
+        let f = fixture();
+        let err = with_faults(
+            &[
+                Fault::UseExchange,
+                Fault::FailPersist(UpdateTransactionState::BackupMoved),
+            ],
+            || run(&f, stopped).unwrap_err(),
+        );
+        assert!(
+            matches!(err, UpdateExecutionError::NeedsReconciliation(_)),
+            "{err:?}"
+        );
+        // The new program is in place and the old one is in its kept place.
+        assert_eq!(target(&f), NEW);
+        assert_eq!(fs::read(&f.plan.rollback_path).unwrap(), OLD);
+        let records = discover_update_records(&f.installation.installation_root);
+        assert_eq!(records.len(), 1);
+        let recovered = recover_update(&records[0].path, stopped).unwrap();
+        assert_eq!(recovered.state, UpdateTransactionState::Published);
+        rollback_staged_update(&recovered, stopped).unwrap();
+        assert_eq!(target(&f), OLD);
+    }
+
+    #[test]
+    fn a_stop_right_after_the_swap_is_finished_by_recovery_with_no_gap_in_between() {
+        let f = fixture();
+        let err = with_faults(
+            &[
+                Fault::UseExchange,
+                Fault::CrashBoundary(MutationBoundary::OriginalMoved),
+            ],
+            || run(&f, stopped).unwrap_err(),
+        );
+        assert!(matches!(err, UpdateExecutionError::Io(_)), "{err:?}");
+        // At every moment of the stop a program was at the install path.
+        assert_eq!(target(&f), NEW);
+        let records = discover_update_records(&f.installation.installation_root);
+        assert_eq!(records.len(), 1);
+        let recovered = recover_update(&records[0].path, stopped).unwrap();
+        assert_eq!(recovered.state, UpdateTransactionState::Published);
+        assert_eq!(target(&f), NEW);
+        assert_eq!(fs::read(&f.plan.rollback_path).unwrap(), OLD);
+        rollback_staged_update(&recovered, stopped).unwrap();
+        assert_eq!(target(&f), OLD);
+    }
+
+    #[test]
     fn crash_after_old_moved_is_found_and_recovered_conservatively() {
         let f = fixture();
         let err = with_fault(Fault::Crash(UpdateTransactionState::BackupMoved), || {
@@ -3377,6 +4181,22 @@ mod tests {
             UpdateTransactionState::RolledBack
         );
         assert_eq!(target(&f), OLD);
+    }
+
+    #[test]
+    fn after_an_update_the_record_not_the_links_name_says_the_version_and_undo_restores_it() {
+        let f = fixture();
+        let real = fs::canonicalize(&f.installation.executable_path).unwrap();
+        // Nothing recorded yet: nothing to say.
+        assert_eq!(recorded_version(&real), None);
+        let journal = run(&f, stopped).unwrap();
+        assert_eq!(recorded_version(&real), Some(journal.new_version.clone()));
+        let original = fs::read(&f.plan.rollback_path).unwrap();
+        let undone = rollback_staged_update(&journal, stopped).unwrap();
+        assert_eq!(undone.state, UpdateTransactionState::RolledBack);
+        // Byte for byte the old file, and the old version again.
+        assert_eq!(target(&f), original);
+        assert_eq!(recorded_version(&real), Some(journal.old_version.clone()));
     }
 
     #[test]
@@ -3623,4 +4443,5 @@ mod tests {
     }
     include!("emulator_update/safety_tests.rs");
     include!("emulator_update/closure_tests.rs");
+    include!("emulator_update/apply_kinds_tests.rs");
 }

@@ -354,11 +354,13 @@ fn a_platform_chosen_by_the_caller_survives_into_setup_with_plain_guidance() {
         state.simple.select_platform(platform);
         assert_eq!(state.simple.platform(), Some(platform));
         let lines = render(&view, &mut state);
-        // Still on the chosen platform: no chooser, no searching again.
+        // Still on the chosen platform: no chooser, no searching again. It
+        // is written with the name every other page uses.
+        let shown = shown_name(platform);
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains(&format!("Check My Games › {platform}"))),
+                .any(|line| line.contains(&format!("Check My Games › {shown}"))),
             "{platform}: {lines:?}"
         );
         assert!(!lines.iter().any(|line| line.contains("Choose a platform")));
@@ -379,11 +381,206 @@ fn missing_identification_data_opens_setup_and_says_so_in_plain_words() {
             .iter()
             .any(|l| l.contains("identification data is not set up yet"))
     );
-    assert!(lines.iter().any(|l| l.contains("Set up Game Boy Advance")));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Set up Nintendo Game Boy Advance")),
+        "{lines:?}"
+    );
     assert!(
         !lines
             .iter()
             .any(|l| l.contains("DAT registry") || l.contains("projection"))
+    );
+}
+
+/// Every painted text with how far down the page it starts.
+fn placed_text(shape: &egui::epaint::Shape, texts: &mut Vec<(String, f32)>) {
+    match shape {
+        egui::epaint::Shape::Text(text) => {
+            texts.push((text.galley.text().to_string(), text.pos.y));
+        }
+        egui::epaint::Shape::Vec(shapes) => {
+            for shape in shapes {
+                placed_text(shape, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The page as it is painted once it has settled: each text and its height
+/// on the page.
+fn render_placed(view: &DatSourcesPageView, state: &mut DatSourcesPageUi) -> Vec<(String, f32)> {
+    let ctx = egui::Context::default();
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 2200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(show(ui, view, state).is_none());
+                });
+            },
+        );
+        texts.clear();
+        for shape in output.shapes {
+            placed_text(&shape.shape, &mut texts);
+        }
+    }
+    texts
+}
+
+/// Where the first text holding `wanted` starts, counted from the top.
+fn top_of(texts: &[(String, f32)], wanted: &str) -> f32 {
+    texts
+        .iter()
+        .filter(|(text, _)| text.contains(wanted))
+        .map(|(_, top)| *top)
+        .reduce(f32::min)
+        .unwrap_or_else(|| panic!("nothing on the page says {wanted:?}: {texts:?}"))
+}
+
+/// A system with no catalogue, reached with its stored id as Identify Games
+/// passes it: the page writes the name people know, and the way to add a
+/// catalogue is the first button, straight under the sentence and above the
+/// explanation.
+#[test]
+fn a_system_without_a_catalogue_is_named_as_elsewhere_and_offers_the_import_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = page(dir.path());
+    let view = page.view();
+    let mut state = DatSourcesPageUi::default();
+    state.simple.select_platform("AmigaCD32");
+    let texts = render_placed(&view, &mut state);
+    let lines: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+    for wanted in [
+        "Check My Games › Amiga CD32",
+        "Amiga CD32",
+        "Needs setup",
+        "Amiga CD32 identification data is not set up yet.",
+        "Set up Amiga CD32",
+    ] {
+        assert!(lines.contains(&wanted), "{wanted}: {lines:?}");
+    }
+    assert!(
+        !lines.iter().any(|line| line.contains("AmigaCD32")),
+        "the stored id is never shown: {lines:?}"
+    );
+    // The sentence, then the button, then what the button does, and only
+    // then the explanation of how checking works.
+    let sentence = top_of(&texts, "identification data is not set up yet");
+    let button = top_of(&texts, IMPORT);
+    let what_it_does = top_of(&texts, "Choose a catalogue file (.dat or .xml)");
+    let explanation = top_of(&texts, "Catalogue installed ›");
+    let not_ready = top_of(&texts, "This platform is not ready to check yet");
+    assert!(sentence < button, "{texts:?}");
+    assert!(button < what_it_does, "{texts:?}");
+    assert!(what_it_does < explanation, "{texts:?}");
+    assert!(explanation < not_ready, "{texts:?}");
+    // Nothing else stands between the sentence and its button.
+    assert!(
+        !texts
+            .iter()
+            .any(|(_, top)| *top > sentence && *top < button),
+        "{texts:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("downloaded for Amiga CD32")),
+        "{lines:?}"
+    );
+    // The button that only opened the lower card is not offered as well.
+    assert!(!lines.contains(&"Set up verification"), "{lines:?}");
+    // No provider page is known to this page here, so none is offered.
+    assert!(!lines.contains(&"Open its download page"), "{lines:?}");
+}
+
+/// The list of systems writes the same names, and finds a system by either
+/// its name or its stored id.
+#[test]
+fn the_list_of_systems_shows_names_not_stored_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = page(dir.path());
+    let view = page.view();
+    for query in ["cd32", "amiga cd"] {
+        let mut state = DatSourcesPageUi::default();
+        state.simple.query = query.to_string();
+        let lines = render(&view, &mut state);
+        assert!(
+            lines.iter().any(|line| line == "Amiga CD32"),
+            "{query}: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "Set up Amiga CD32"),
+            "{query}: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("AmigaCD32")),
+            "{query}: {lines:?}"
+        );
+    }
+}
+
+/// Every sentence about where a system's catalogue stands carries the name
+/// it is given, whatever the state.
+#[test]
+fn every_sentence_about_a_system_carries_its_name() {
+    assert_eq!(shown_name("AmigaCD32"), "Amiga CD32");
+    assert_eq!(shown_name("AmstradGX4000"), "Amstrad GX4000");
+    // A system this build does not know is still written as something.
+    assert_eq!(shown_name("Platform 00"), "Platform 00");
+    let system = shown_name("AmigaCD32");
+    for (status, has_choices, installed_unused) in [
+        (Status::NeedsAttention, true, false),
+        (Status::NeedsAttention, false, true),
+        (Status::NeedsSetup, false, true),
+        (Status::NeedsAttention, false, false),
+        (Status::NeedsSetup, false, false),
+        (Status::NotSupported, false, false),
+    ] {
+        let said = state_guidance(system, status, has_choices, installed_unused);
+        assert!(said.contains("Amiga CD32"), "{status:?}: {said}");
+    }
+}
+
+/// When the page knows where the provider publishes the catalogue, it names
+/// the provider and offers its page, below the import button. Nothing is
+/// fetched: the person opens the page.
+#[test]
+fn a_known_provider_page_is_offered_below_the_import_button() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = page(dir.path());
+    let mut view = page.view();
+    let support = archivefs_core::dat::catalogue_support::platform_catalogue_support(
+        "AmigaCD32",
+        &Default::default(),
+        &Default::default(),
+    );
+    assert!(support.source_link.is_some());
+    let publisher = support.ecosystems[0].label().to_string();
+    view.catalogue_coverage = vec![super::super::update_all::CoverageRow { games: 3, support }];
+    let mut state = DatSourcesPageUi::default();
+    state.simple.select_platform("AmigaCD32");
+    let texts = render_placed(&view, &mut state);
+    let lines: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+    let said = format!("No file yet? {publisher} publishes this catalogue on its own page.");
+    assert!(lines.contains(&said.as_str()), "{lines:?}");
+    assert!(lines.contains(&"Open its download page"), "{lines:?}");
+    let button = top_of(&texts, IMPORT);
+    let link = top_of(&texts, "Open its download page");
+    let explanation = top_of(&texts, "Catalogue installed ›");
+    assert!(button < link && link < explanation, "{texts:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("AmigaCD32")),
+        "{lines:?}"
     );
 }
 

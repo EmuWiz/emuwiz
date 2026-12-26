@@ -508,3 +508,22 @@ fn journal_whose_destination_is_or_contains_an_input_is_refused() {
     assert!(load(&p.journal_path).is_err());
     f.assert_source();
 }
+
+/// Undo keeps the copy beside its destination, which may be a game folder.
+#[test]
+fn a_copy_taken_out_by_undo_is_not_a_game_for_the_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let kept = staging_in(temp.path()).unwrap();
+    fs::write(kept.path().join("Kept.sfc"), b"kept").unwrap();
+    let own = temp.path().join(".emuwiz-patch-tree-my games");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("Own.sfc"), b"own").unwrap();
+    fs::write(temp.path().join("Game.sfc"), b"game").unwrap();
+    let report = crate::ingestion::discovery::discover_source(temp.path()).unwrap();
+    // A folder holding one game is listed as that folder, not by its file.
+    let mut found: Vec<_> = report.items.into_iter().map(|item| item.path).collect();
+    found.sort();
+    let mut expected = vec![own, temp.path().join("Game.sfc")];
+    expected.sort();
+    assert_eq!(found, expected);
+}

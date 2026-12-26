@@ -392,6 +392,39 @@ fn case_punctuation_spaces_underscores_and_hyphens_all_fold_together() {
     }
 }
 
+/// The Commodore CDTV under the names people give its folder, with and
+/// without the maker's name, and as the collection name that a file-name
+/// length limit cut short.
+#[test]
+fn a_commodore_cdtv_folder_is_recognised_under_its_usual_names() {
+    for folder in [
+        "CDTV",
+        "cdtv",
+        "Commodore CDTV",
+        "Commodore - CDTV",
+        "commodore_cdtv",
+        "Amiga CDTV",
+        "Commodore Amiga CDTV",
+        "commodore-cdtv-champion-collection",
+        "commodore-cdtv-champion-collectio",
+    ] {
+        assert_eq!(
+            platform_for_folder_name(folder).map(|platform| platform.id),
+            Some("Commodore CDTV"),
+            "`{folder}` names the Commodore CDTV"
+        );
+    }
+    // The Amiga computer and the CD32 are other machines, and a longer name
+    // is not this one.
+    for folder in ["amiga-cd", "cd32", "amiga", "cdtv-and-cd32"] {
+        assert_ne!(
+            platform_for_folder_name(folder).map(|platform| platform.id),
+            Some("Commodore CDTV"),
+            "`{folder}` is not the Commodore CDTV"
+        );
+    }
+}
+
 // --- 3. Exact component matching, never substring -------------------------
 
 /// Test 4
@@ -3496,6 +3529,7 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
         "Amstrad GX4000",
         "AmstradGX4000",
         "Apple II",
+        "Apple IIGS",
         "Apple Macintosh",
         "Arcade",
         "Atari 2600",
@@ -3513,6 +3547,7 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
         "Enterprise 64/128",
         "FM Towns",
         "Intellivision",
+        "Interton VC 4000",
         "MS-DOS",
         "MSX",
         "MSX2",

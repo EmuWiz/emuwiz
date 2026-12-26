@@ -17,6 +17,12 @@ use crate::emulator_lifecycle::ExactBinding;
 
 const FILE_NAME: &str = "emulator_installation_choices.json";
 
+/// A chosen copy installed beside with its OWN settings and saves is kept in
+/// this second file, never in [`FILE_NAME`]: dev.10.6 acts on the old file
+/// and does not know the separation, so going back to it must find only
+/// choices it understands. Readers see both laid over each other.
+const SEPARATE_FILE_NAME: &str = "emulator_separate_choices.json";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Choice {
@@ -58,7 +64,76 @@ impl Choice {
     }
 }
 
-static CACHE: Mutex<Option<BTreeMap<String, Choice>>> = Mutex::new(None);
+/// The two layers of saved choices: the old file (what dev.10.6 acts on) and
+/// the separate-copy file laid over it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layers {
+    pub old: BTreeMap<String, Choice>,
+    pub separate: BTreeMap<String, Choice>,
+}
+
+impl Layers {
+    /// What readers see: the separate choice wins over the old one.
+    #[must_use]
+    pub fn overlaid(&self) -> BTreeMap<String, Choice> {
+        let mut all = self.old.clone();
+        all.extend(self.separate.clone());
+        all
+    }
+}
+
+/// Reads both files. A missing file is no choices; either one unreadable is
+/// an error (Play guesses nothing).
+pub fn load_layers_checked(old: &Path, separate: &Path) -> Result<Layers, UnreadableChoices> {
+    Ok(Layers {
+        old: load_checked(old)?,
+        separate: load_checked(separate)?,
+    })
+}
+
+/// Saves what changed between `before` and `after`: the OLD file first (and
+/// only when its layer changed), then the separate file. A separate file that
+/// never existed is not created for nothing.
+pub fn save_layers_changed(
+    old_file: &Path,
+    separate_file: &Path,
+    before: &Layers,
+    after: &Layers,
+) -> std::io::Result<()> {
+    if before.old != after.old {
+        save_at(old_file, &after.old)?;
+    }
+    if before.separate != after.separate && (!after.separate.is_empty() || separate_file.exists()) {
+        save_at(separate_file, &after.separate)?;
+    }
+    Ok(())
+}
+
+static CACHE: Mutex<Option<Layers>> = Mutex::new(None);
+
+/// The kept copy of each unreadable choices file: `[old file, separate file]`.
+static KEPT: Mutex<[Option<PathBuf>; 2]> = Mutex::new([None, None]);
+
+/// The separate-choices file could not be read (the old one may be fine).
+static SEPARATE_UNREADABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Raised on every change to what the saved choices say (a choice saved,
+/// forgotten, started afresh, or first read). A page that remembers an
+/// answer worked out from a choice keys it on this number, so it never
+/// reads the choices file or the chosen program to learn that the choice
+/// changed.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The number of the saved choices as they stand now; see [`GENERATION`].
+#[must_use]
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn choices_changed() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 #[must_use]
 /// The saved choices, or an empty map when there are none or the file cannot
@@ -75,7 +150,16 @@ pub struct UnreadableChoices;
 /// cannot be read or parsed is an error, never silently "no choices".
 pub fn load_checked(file: &Path) -> Result<BTreeMap<String, Choice>, UnreadableChoices> {
     match std::fs::read_to_string(file) {
-        Ok(text) => serde_json::from_str(&text).map_err(|_| UnreadableChoices),
+        // Keys are matched in lower case everywhere; a file written or edited by
+        // hand with `"Amiberry"` must not silently choose nothing.
+        Ok(text) => serde_json::from_str::<BTreeMap<String, Choice>>(&text)
+            .map(|choices| {
+                choices
+                    .into_iter()
+                    .map(|(name, choice)| (name.to_ascii_lowercase(), choice))
+                    .collect()
+            })
+            .map_err(|_| UnreadableChoices),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(_) => Err(UnreadableChoices),
     }
@@ -126,27 +210,57 @@ pub fn save_at(file: &Path, choices: &BTreeMap<String, Choice>) -> std::io::Resu
 /// kept, the settings folder cannot be found, or the new file cannot be
 /// saved; the choices then stay unreadable, so Play still guesses nothing.
 pub fn start_fresh_choices() -> Result<(), String> {
-    let Some(kept) = unreadable_choices_file() else {
+    if unreadable_choices_file().is_none() {
         return Ok(());
-    };
-    let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
+    }
+    let (Ok(old_file), Ok(separate_file)) = (
+        crate::app_dirs::config_path(FILE_NAME),
+        crate::app_dirs::config_path(SEPARATE_FILE_NAME),
+    ) else {
         return Err(
             "EmuWiz could not find its settings folder, so it cannot save your choices.".into(),
         );
     };
-    if kept == file {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kept.iter().all(Option::is_none) {
         return Err(
-            "EmuWiz could not keep a copy of the old choices file, so it will not save over it."
+            "EmuWiz could not tell which choices file to start afresh, so it will not save over anything."
                 .into(),
         );
     }
-    // The choices made in this run; no lock is held while they are read or
-    // saved.
-    save_at(&file, &all())
-        .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
+    // The choices made in this run, each layer into its own file (never the
+    // laid-over map into the old one); no lock is held while they are saved.
+    let layers = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_default();
+    // Each unreadable file needs its own kept copy first; a file whose copy
+    // could not be made is never saved over, and one repaired file does not
+    // clear the other's refusal.
+    for (index, file, layer) in [
+        (0, &old_file, &layers.old),
+        (1, &separate_file, &layers.separate),
+    ] {
+        let Some(copy) = kept[index].clone() else {
+            continue;
+        };
+        if &copy == file {
+            return Err(
+                "EmuWiz could not keep a copy of the old choices file, so it will not save over it."
+                    .into(),
+            );
+        }
+        save_at(file, layer)
+            .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
+        kept[index] = None;
+    }
     *UNREADABLE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = kept.iter().flatten().next().cloned();
+    SEPARATE_UNREADABLE.store(kept[1].is_some(), std::sync::atomic::Ordering::Relaxed);
+    drop(kept);
+    choices_changed();
     Ok(())
 }
 
@@ -193,30 +307,62 @@ pub fn choices_unreadable() -> Option<PathBuf> {
     unreadable_choices_file()
 }
 
+/// The words every card uses when the emulator copy the player chose cannot be
+/// started, so one problem never gets two explanations (the launch card's
+/// `CHOSEN_COPY_GONE` / `CHOSEN_COPY_NOT_READY` and the Amiga card).
+pub const CHOSEN_COPY_GONE_TITLE: &str = "The emulator copy you chose can't be found";
+pub const CHOSEN_COPY_NOT_READY_TITLE: &str = "The emulator copy you chose isn't ready to play yet";
+pub const CHOSEN_COPY_AWAY_TITLE: &str =
+    "The drive or folder with the emulator copy you chose isn't available";
+pub const CHOSEN_COPY_AWAY_WHY: &str = "Your choice is kept for when it is back.";
+pub const CHOSEN_COPY_WHY: &str = "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.";
+
 fn key(emulator_id: &str) -> String {
     emulator_id.to_ascii_lowercase()
 }
 
-fn load_saved() -> BTreeMap<String, Choice> {
+fn load_saved() -> Layers {
+    choices_changed();
     // A settings folder that cannot be found is not "nothing chosen": the
     // player may have chosen a copy, so it is treated as unreadable (with
     // no copy kept) and Play guesses nothing.
-    let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
+    let (Ok(file), Ok(separate_file)) = (
+        crate::app_dirs::config_path(FILE_NAME),
+        crate::app_dirs::config_path(SEPARATE_FILE_NAME),
+    ) else {
         *UNREADABLE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PathBuf::new());
-        return BTreeMap::new();
+        return Layers::default();
     };
+    let mut layers = Layers::default();
     match load_checked(&file) {
-        Ok(choices) => choices,
+        Ok(choices) => layers.old = choices,
         Err(UnreadableChoices) => {
             let kept = keep_unreadable_copy(&file).unwrap_or(file);
+            KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[0] = Some(kept.clone());
             *UNREADABLE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(kept);
-            BTreeMap::new()
         }
     }
+    match load_checked(&separate_file) {
+        Ok(choices) => layers.separate = choices,
+        Err(UnreadableChoices) => {
+            // The second file is unreadable: Play guesses nothing, and the
+            // old file is not saved over either until this is dealt with.
+            let kept = keep_unreadable_copy(&separate_file).unwrap_or(separate_file);
+            SEPARATE_UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[1] = Some(kept.clone());
+            let mut slot = UNREADABLE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(kept);
+            }
+        }
+    }
+    layers
 }
 
 /// Every saved choice, keyed by lower-case emulator id.
@@ -228,7 +374,40 @@ pub fn all() -> BTreeMap<String, Choice> {
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get_or_insert_with(load_saved).clone()
+    cache.get_or_insert_with(load_saved).overlaid()
+}
+
+/// The choice in the OLD layer only (what dev.10.6 would act on).
+#[must_use]
+pub fn old_layer_choice(emulator_id: &str) -> Option<Choice> {
+    if let Some(old) = in_memory_old_layer() {
+        return old.get(&key(emulator_id)).cloned();
+    }
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache
+        .get_or_insert_with(load_saved)
+        .old
+        .get(&key(emulator_id))
+        .cloned()
+}
+
+/// The choice in the SEPARATE layer only: a copy installed beside with its
+/// own settings and saves.
+#[must_use]
+pub fn separate_choice(emulator_id: &str) -> Option<Choice> {
+    if let Some(separate) = in_memory_separate_layer() {
+        return separate.get(&key(emulator_id)).cloned();
+    }
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache
+        .get_or_insert_with(load_saved)
+        .separate
+        .get(&key(emulator_id))
+        .cloned()
 }
 
 #[must_use]
@@ -301,8 +480,26 @@ pub fn listed_programs<T: Copy>(
 /// refusal and Emulator Setup's explanation all follow this one list; a
 /// test checks that each finder named here really asks with its id.
 pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
-    "Amiberry", "Azahar", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX",
-    "RMG", "SameBoy", "shadPS4", "Snes9x", "Stella", "VICE", "Vita3K", "xemu",
+    "Amiberry",
+    "Atari800",
+    "Azahar",
+    "Caprice32",
+    "DeSmuME",
+    "FS-UAE",
+    "Flycast",
+    "Hatari",
+    "Mesen",
+    "mGBA",
+    "openMSX",
+    "RMG",
+    "SameBoy",
+    "shadPS4",
+    "Snes9x",
+    "Stella",
+    "VICE",
+    "Vita3K",
+    "beebjit",
+    "xemu",
 ];
 
 /// How far EmuWiz can start one emulator's Flatpak yet.
@@ -549,12 +746,52 @@ fn keep_chosen<T>(
         return Vec::new();
     }
     let Some(chosen) = get(emulator_id) else {
-        return items;
+        // No choice: the copy last played with is the one used, but only when
+        // exactly one installed copy is that one. It is never recorded as the
+        // player's choice, so Play once / Choose another stay available.
+        return auto_pick(emulator_id, items, is_chosen);
     };
     items
         .into_iter()
         .filter(|item| is_chosen(&chosen, item))
         .collect()
+}
+
+/// With no saved choice: only the copy last started when exactly one of
+/// `items` is it; otherwise every item, as before.
+fn auto_pick<T>(
+    emulator_id: &str,
+    items: Vec<T>,
+    is_chosen: impl Fn(&Choice, &T) -> bool,
+) -> Vec<T> {
+    if items.len() < 2 {
+        return items;
+    }
+    let Some(last) = crate::emulator_last_started::last_started(emulator_id) else {
+        return items;
+    };
+    let mut matching = items.iter().filter(|item| is_chosen(&last, item));
+    if matching.next().is_some() && matching.next().is_none() {
+        return items
+            .into_iter()
+            .filter(|item| is_chosen(&last, item))
+            .collect();
+    }
+    items
+}
+
+/// Why Play uses this copy with no saved choice: the sentence a card shows,
+/// or `None` when the copy is chosen by the player or there was nothing to
+/// pick between. `started` is the copy Play starts.
+#[must_use]
+pub fn auto_pick_reason(emulator_id: &str, started: Found<'_>) -> Option<String> {
+    if get(emulator_id).is_some() {
+        return None;
+    }
+    let last = crate::emulator_last_started::last_started(emulator_id)?;
+    last.is(started).then(|| {
+        "Picked automatically: it is the one you last played with. You can change it.".into()
+    })
 }
 
 /// How a finder identifies one installation it found.
@@ -601,6 +838,114 @@ thread_local! {
 
 fn ignoring_choices() -> bool {
     IGNORE_CHOICES.with(std::cell::Cell::get)
+}
+
+/// [`get`], but nothing inside [`without_choice`]: the choice in force for
+/// the decision being made now.
+#[must_use]
+pub fn get_in_force(emulator_id: &str) -> Option<Choice> {
+    if ignoring_choices() {
+        None
+    } else {
+        get(emulator_id)
+    }
+}
+
+/// What the player has said about one program, from the two ways they can say
+/// it: a program path set by hand (an executable override file) and the
+/// installation chosen in Emulator Setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgramAnswer {
+    /// Neither was given: the finder's own rules apply.
+    Nothing,
+    /// Exactly this program is the player's choice ("Chosen by you"). A
+    /// program that has gone is still the choice: the finder then refuses
+    /// (Fix / Play once / Choose another); no other copy takes its place.
+    Chosen(PathBuf),
+    /// Both were given and name different programs, and nothing says which is
+    /// newer (the saved choices carry no time): ask once, start neither.
+    Conflict { by_hand: PathBuf, saved: PathBuf },
+    /// Both were given with different text and the real files are still being
+    /// compared in the background (window thread only): hold, repaint.
+    Checking,
+}
+
+/// A program path set by hand IS the player's choice. Nothing is deleted or
+/// rewritten: the answer is worked out, never stored. "The same program" is
+/// the same real file (links resolved: [`same_program`]); this reads the
+/// disk, so it belongs on a worker, never on the window thread (use
+/// [`program_answer_without_waiting`] there).
+#[must_use]
+pub fn program_answer(emulator_id: &str, by_hand: Option<&Path>) -> ProgramAnswer {
+    program_answer_with(emulator_id, by_hand, same_program)
+}
+
+fn program_answer_with(
+    emulator_id: &str,
+    by_hand: Option<&Path>,
+    same: impl FnOnce(&Path, &Path) -> bool,
+) -> ProgramAnswer {
+    let saved = get_in_force(emulator_id).and_then(|choice| choice.path().map(Path::to_path_buf));
+    match (by_hand, saved) {
+        (None, None) => ProgramAnswer::Nothing,
+        (Some(path), None) => ProgramAnswer::Chosen(path.to_path_buf()),
+        (None, Some(path)) => ProgramAnswer::Chosen(path),
+        (Some(hand), Some(saved)) if saved == hand || same(&saved, hand) => {
+            ProgramAnswer::Chosen(hand.to_path_buf())
+        }
+        (Some(hand), Some(saved)) => ProgramAnswer::Conflict {
+            by_hand: hand.to_path_buf(),
+            saved,
+        },
+    }
+}
+
+static SAME_FILE_ANSWERS: Mutex<Vec<(PathBuf, PathBuf, bool)>> = Mutex::new(Vec::new());
+
+/// [`program_answer`] for the window thread: it never touches the disk. Two
+/// different texts are compared by their real files on a background thread;
+/// until that answers, the result is [`ProgramAnswer::Checking`]. A player
+/// who only set the path by hand (or only chose in Emulator Setup) never
+/// reaches the comparison.
+#[must_use]
+pub fn program_answer_without_waiting(emulator_id: &str, by_hand: Option<&Path>) -> ProgramAnswer {
+    let mut missing: Option<(PathBuf, PathBuf)> = None;
+    let answer = program_answer_with(emulator_id, by_hand, |saved, hand| {
+        let known = SAME_FILE_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(a, b, _)| a == saved && b == hand)
+            .map(|(_, _, same)| *same);
+        known.unwrap_or_else(|| {
+            missing = Some((saved.to_path_buf(), hand.to_path_buf()));
+            false
+        })
+    });
+    let Some((saved, hand)) = missing else {
+        return answer;
+    };
+    std::thread::spawn(move || {
+        let same = same_program(&saved, &hand);
+        let mut known = SAME_FILE_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if known.len() >= 16 {
+            known.remove(0);
+        }
+        known.push((saved, hand, same));
+    });
+    ProgramAnswer::Checking
+}
+
+/// [`choices_unreadable`], but nothing inside [`without_choice`].
+#[must_use]
+pub fn choices_unreadable_in_force() -> Option<PathBuf> {
+    if ignoring_choices() {
+        None
+    } else {
+        choices_unreadable()
+    }
 }
 
 /// Runs `work` with every finder on this thread reporting all the
@@ -668,26 +1013,44 @@ pub enum ChosenCopyProblem {
     FlatpakNotStartable,
 }
 
+/// Why a program the player set (a saved choice, or an older program setting)
+/// leaves Play nothing to start: gone, on an unplugged drive, or there but
+/// not startable yet.
+#[must_use]
+pub fn program_problem(path: &Path) -> ChosenCopyProblem {
+    if path.is_file() {
+        return ChosenCopyProblem::NotReady;
+    }
+    match path.parent() {
+        Some(folder) if !folder.is_dir() => ChosenCopyProblem::PlaceUnavailable {
+            folder: folder.to_path_buf(),
+        },
+        _ => ChosenCopyProblem::Gone,
+    }
+}
+
 /// Why `emulator_id`'s saved choice leaves Play nothing to start. Call it
 /// only when no settings folder of that emulator can be started. `None`
 /// when nothing is chosen.
 #[must_use]
 pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
-    if let Some(kept_copy) = choices_unreadable() {
+    chosen_copy_problem_for(emulator_id, choices_unreadable(), get(emulator_id))
+}
+
+/// [`chosen_copy_problem`] for a choice and an "unreadable" answer the caller
+/// already took from memory: a worker that looks at the disk is handed them
+/// rather than asking again (a test's choices belong to its own thread).
+#[must_use]
+pub fn chosen_copy_problem_for(
+    emulator_id: &str,
+    unreadable: Option<PathBuf>,
+    choice: Option<Choice>,
+) -> Option<ChosenCopyProblem> {
+    if let Some(kept_copy) = unreadable {
         return Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy });
     }
-    match get(emulator_id)? {
-        Choice::Path { path } => {
-            if path.is_file() {
-                return Some(ChosenCopyProblem::NotReady);
-            }
-            match path.parent() {
-                Some(folder) if !folder.is_dir() => Some(ChosenCopyProblem::PlaceUnavailable {
-                    folder: folder.to_path_buf(),
-                }),
-                _ => Some(ChosenCopyProblem::Gone),
-            }
-        }
+    match choice? {
+        Choice::Path { path } => Some(program_problem(&path)),
         Choice::Flatpak { app_id } => {
             let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()?;
             Some(flatpak_problem(emulator_id, &app_id, &roots))
@@ -729,53 +1092,149 @@ pub fn found_by_launch<'a>(
     }
 }
 
-/// Saves (or, for `None`, clears) the choice for one emulator.
+/// Saves (or, for `None`, clears) the choice for one emulator. A choice made
+/// here is an ordinary one: it goes into the old file FIRST, and only then
+/// does a separate-copy choice for the same emulator go (choosing another
+/// version replaces it).
 pub fn set(emulator_id: &str, choice: Option<Choice>) {
-    if set_in_memory_only(emulator_id, &choice) {
-        return;
-    }
+    let _ = set_checked(emulator_id, choice);
+}
+
+/// [`set`], saying whether the choice was written. `Err`: it holds for this
+/// run only ([`CHOICE_NOT_SAVED_SENTENCE`]); never reported as saved.
+pub fn set_checked(emulator_id: &str, choice: Option<Choice>) -> Result<(), ChoiceNotSaved> {
+    let saved = change(emulator_id, |layers, id| {
+        match choice {
+            Some(choice) => layers.old.insert(id.to_string(), choice),
+            None => layers.old.remove(id),
+        };
+        layers.separate.remove(id);
+    });
+    if saved { Ok(()) } else { Err(ChoiceNotSaved) }
+}
+
+/// Saves (or clears) a choice that is a copy installed beside with its OWN
+/// settings and saves. It goes into the separate file only: the old file is
+/// not touched (dev.10.6 would not know the separation).
+/// Says whether the choice was written (as [`set_checked`]).
+pub fn set_separate_checked(
+    emulator_id: &str,
+    choice: Option<Choice>,
+) -> Result<(), ChoiceNotSaved> {
+    let saved = change(emulator_id, |layers, id| match choice {
+        Some(choice) => {
+            layers.separate.insert(id.to_string(), choice);
+        }
+        None => {
+            layers.separate.remove(id);
+        }
+    });
+    if saved { Ok(()) } else { Err(ChoiceNotSaved) }
+}
+
+/// One emulator's choice in both layers: the old one and the separate one.
+pub type LayerPair = (Option<Choice>, Option<Choice>);
+
+/// Puts `new` in place of `seen`, both layers in one step, and only while they
+/// still say what was seen (the Undo of a copy beside). `false`: a person
+/// chose something meanwhile; their press stays and nothing was changed.
+pub fn replace_layers_if_unchanged(emulator_id: &str, seen: &LayerPair, new: LayerPair) -> bool {
+    let mut replaced = false;
+    let _ = change(emulator_id, |layers, id| {
+        if layers.old.get(id) != seen.0.as_ref() || layers.separate.get(id) != seen.1.as_ref() {
+            return;
+        }
+        replaced = true;
+        for (layer, choice) in [(&mut layers.old, new.0), (&mut layers.separate, new.1)] {
+            match choice {
+                Some(choice) => layer.insert(id.to_string(), choice),
+                None => layer.remove(id),
+            };
+        }
+    });
+    replaced
+}
+
+/// One change to the layers, saved old file first, then the separate file.
+fn change(emulator_id: &str, edit: impl FnOnce(&mut Layers, &str)) -> bool {
+    let id = key(emulator_id);
+    let edit = match change_in_memory(&id, edit) {
+        Ok(()) => return !save_fails_for_test(),
+        Err(edit) => edit,
+    };
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut choices = cache.take().unwrap_or_else(load_saved);
-    match choice {
-        Some(choice) => choices.insert(key(emulator_id), choice),
-        None => choices.remove(&key(emulator_id)),
-    };
+    let mut layers = cache.take().unwrap_or_else(load_saved);
+    let before = layers.clone();
+    edit(&mut layers, &id);
     // An unreadable file is never saved over: the choice holds for this run.
-    if unreadable_choices_file().is_none()
-        && let Ok(file) = crate::app_dirs::config_path(FILE_NAME)
-    {
-        let _ = save_at(&file, &choices);
-    }
-    *cache = Some(choices);
+    let saved = unreadable_choices_file().is_none()
+        && match (
+            crate::app_dirs::config_path(FILE_NAME),
+            crate::app_dirs::config_path(SEPARATE_FILE_NAME),
+        ) {
+            (Ok(old), Ok(separate)) => {
+                save_layers_changed(&old, &separate, &before, &layers).is_ok()
+            }
+            _ => false,
+        };
+    *cache = Some(layers);
+    choices_changed();
+    saved
 }
 
+/// The choice was not written to the choices file: it holds only until
+/// EmuWiz is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoiceNotSaved;
+
+/// What a page says when [`set_checked`] returns `Err`.
+pub const CHOICE_NOT_SAVED_SENTENCE: &str =
+    "This choice could not be saved. It holds only until you close EmuWiz.";
+
 /// Forgets which copy of `emulator_id` the player chose: removes that one
-/// entry from the choices file, so Play follows its automatic rule again
-/// (and asks when there are several copies). Touches only the choices file:
-/// never an emulator's settings, saves, BIOS files, its program or its
-/// Flatpak, and never a choice made for a single game or system. The file is
-/// replaced whole and flushed first ([`save_at`]); a file that can't be read
-/// is never written over: that is refused with the reason.
+/// entry from the choices files (the old file first, then the separate-copy
+/// file), so Play follows its automatic rule again (and asks when there are
+/// several copies). Touches only the choices files: never an emulator's
+/// settings, saves, BIOS files, its program or its Flatpak, and never a choice
+/// made for a single game or system. Each file is replaced whole and flushed
+/// first ([`save_at`]); a file that can't be read is never written over: that
+/// is refused with the reason.
 pub fn forget(emulator_id: &str) -> Result<(), String> {
     if let Some(kept) = choices_unreadable() {
         return Err(choices_unreadable_sentence(emulator_id, &kept));
     }
-    if set_in_memory_only(emulator_id, &None) {
+    if forget_in_memory(&key(emulator_id)) {
         return Ok(());
     }
     if let Some(kept) = choices_unreadable() {
         return Err(choices_unreadable_sentence(emulator_id, &kept));
     }
-    let file = crate::app_dirs::config_path(FILE_NAME).map_err(|_| {
-        "EmuWiz could not find its settings folder, so it cannot change your choices.".to_owned()
-    })?;
+    let (file, separate_file) = match (
+        crate::app_dirs::config_path(FILE_NAME),
+        crate::app_dirs::config_path(SEPARATE_FILE_NAME),
+    ) {
+        (Ok(file), Ok(separate)) => (file, separate),
+        _ => {
+            return Err(
+                "EmuWiz could not find its settings folder, so it cannot change your choices."
+                    .to_owned(),
+            );
+        }
+    };
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let choices = forget_at(&file, emulator_id, emulator_id)?;
-    *cache = Some(choices);
+    let old = forget_at(&file, emulator_id, emulator_id)?;
+    let mut separate = load_checked(&separate_file)
+        .map_err(|UnreadableChoices| choices_unreadable_sentence(emulator_id, &separate_file))?;
+    if separate.remove(&key(emulator_id)).is_some() {
+        save_at(&separate_file, &separate)
+            .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
+    }
+    *cache = Some(Layers { old, separate });
+    choices_changed();
     Ok(())
 }
 
@@ -813,12 +1272,103 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 // real file.
 #[cfg(any(test, feature = "test-support"))]
 fn in_memory_choices() -> Option<BTreeMap<String, Choice>> {
-    Some(TEST_CHOICES.with(|choices| choices.borrow().clone().unwrap_or_default()))
+    let mut all = TEST_CHOICES.with(|choices| choices.borrow().clone().unwrap_or_default());
+    all.extend(TEST_SEPARATE.with(|choices| choices.borrow().clone()));
+    Some(all)
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
 fn in_memory_choices() -> Option<BTreeMap<String, Choice>> {
     None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn in_memory_old_layer() -> Option<BTreeMap<String, Choice>> {
+    in_memory_choices_old()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn in_memory_old_layer() -> Option<BTreeMap<String, Choice>> {
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn in_memory_separate_layer() -> Option<BTreeMap<String, Choice>> {
+    Some(TEST_SEPARATE.with(|choices| choices.borrow().clone()))
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn in_memory_separate_layer() -> Option<BTreeMap<String, Choice>> {
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn in_memory_choices_old() -> Option<BTreeMap<String, Choice>> {
+    Some(TEST_CHOICES.with(|choices| choices.borrow().clone().unwrap_or_default()))
+}
+
+/// This thread's test choices, as two layers, edited and read back. Hands the
+/// edit back when this build keeps its choices in the real files.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unnecessary_wraps)]
+fn change_in_memory<F: FnOnce(&mut Layers, &str)>(id: &str, edit: F) -> Result<(), F> {
+    let mut layers = Layers {
+        old: in_memory_choices_old().unwrap_or_default(),
+        separate: TEST_SEPARATE.with(|choices| choices.borrow().clone()),
+    };
+    edit(&mut layers, id);
+    choices_changed();
+    TEST_CHOICES.with(|choices| *choices.borrow_mut() = Some(layers.old));
+    TEST_SEPARATE.with(|choices| *choices.borrow_mut() = layers.separate);
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn change_in_memory<F: FnOnce(&mut Layers, &str)>(_id: &str, edit: F) -> Result<(), F> {
+    Err(edit)
+}
+
+// A test's "the choices file cannot be written", on its own thread only.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_SAVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on no choice of this test's thread can be written (or it can
+/// again): for the tests of what a page then says.
+#[cfg(any(test, feature = "test-support"))]
+pub fn choices_cannot_be_saved_for_test(fails: bool) {
+    TEST_SAVE_FAILS.with(|kept| kept.set(fails));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn save_fails_for_test() -> bool {
+    TEST_SAVE_FAILS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn save_fails_for_test() -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn forget_in_memory(id: &str) -> bool {
+    change_in_memory(id, |layers, id| {
+        layers.old.remove(id);
+        layers.separate.remove(id);
+    })
+    .is_ok()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn forget_in_memory(_id: &str) -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_SEPARATE: std::cell::RefCell<BTreeMap<String, Choice>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -830,17 +1380,6 @@ fn in_memory_unreadable() -> Option<Option<PathBuf>> {
 #[cfg(not(any(test, feature = "test-support")))]
 fn in_memory_unreadable() -> Option<Option<PathBuf>> {
     None
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn set_in_memory_only(emulator_id: &str, choice: &Option<Choice>) -> bool {
-    set_in_memory_for_test(emulator_id, choice.clone());
-    true
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn set_in_memory_only(_emulator_id: &str, _choice: &Option<Choice>) -> bool {
-    false
 }
 
 // A test's choices belong to its own thread: a choice one test sets (a gone
@@ -863,6 +1402,7 @@ thread_local! {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_unreadable_for_test(kept_copy: Option<PathBuf>) {
+    choices_changed();
     TEST_UNREADABLE.with(|kept| *kept.borrow_mut() = kept_copy);
 }
 
@@ -870,6 +1410,7 @@ pub fn set_unreadable_for_test(kept_copy: Option<PathBuf>) {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
+    choices_changed();
     TEST_CHOICES.with(|choices| {
         let mut choices = choices.borrow_mut();
         let choices = choices.get_or_insert_with(BTreeMap::new);
@@ -1200,6 +1741,137 @@ mod tests {
         assert!(allowed && unchosen && !unreadable);
     }
 
+    /// Atari800 and Caprice32 (one finder, `discover_executables_choosing`):
+    /// two installed copies and no choice offer both; the second chosen
+    /// offers exactly it; a chosen copy that has gone offers none (never the
+    /// other one).
+    #[test]
+    fn a_chosen_copy_of_the_shared_native_finder_is_the_only_one_offered() {
+        use crate::launch::native_support::discover_executables_choosing;
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        for (id, name) in [("Atari800", "atari800"), ("Caprice32", "caprice32")] {
+            let folder = tempfile::TempDir::new().unwrap();
+            let make = |dir: &str| {
+                let path = folder.path().join(dir).join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            let (first, second) = (make("a"), make("b"));
+            let search =
+                std::env::join_paths([first.parent().unwrap(), second.parent().unwrap()]).unwrap();
+            let offered = |id: &str| {
+                discover_executables_choosing(id, &[], Some(search.as_os_str()), &[name])
+                    .executables
+            };
+            set_in_memory_for_test(id, None);
+            assert_eq!(offered(id).len(), 2, "{id}: no choice offers both");
+            set_in_memory_for_test(
+                id,
+                Some(Choice::Path {
+                    path: second.clone(),
+                }),
+            );
+            assert_eq!(
+                offered(id),
+                std::slice::from_ref(&second),
+                "{id}: exactly the chosen one"
+            );
+            set_in_memory_for_test(
+                id,
+                Some(Choice::Path {
+                    path: folder.path().join("gone").join(name),
+                }),
+            );
+            assert!(
+                offered(id).is_empty(),
+                "{id}: a gone choice offers no other"
+            );
+            set_in_memory_for_test(id, None);
+        }
+    }
+
+    /// A hand-set program path counts as the player's choice: alone it is
+    /// chosen, beside the same saved program it is chosen, beside a different
+    /// one it is a conflict (neither starts); nothing is written.
+    #[test]
+    fn a_hand_set_program_is_the_choice_and_two_different_ones_conflict() {
+        let _guard = test_guard();
+        let folder = tempfile::TempDir::new().unwrap();
+        let (hand, saved) = (folder.path().join("hand"), folder.path().join("saved"));
+        set_in_memory_for_test("mame", None);
+        assert_eq!(program_answer("mame", None), ProgramAnswer::Nothing);
+        assert_eq!(
+            program_answer("mame", Some(&hand)),
+            ProgramAnswer::Chosen(hand.clone())
+        );
+        set_in_memory_for_test(
+            "mame",
+            Some(Choice::Path {
+                path: saved.clone(),
+            }),
+        );
+        assert_eq!(
+            program_answer("mame", None),
+            ProgramAnswer::Chosen(saved.clone())
+        );
+        assert_eq!(
+            program_answer("mame", Some(&saved)),
+            ProgramAnswer::Chosen(saved.clone())
+        );
+        assert_eq!(
+            program_answer("mame", Some(&hand)),
+            ProgramAnswer::Conflict {
+                by_hand: hand,
+                saved
+            }
+        );
+        set_in_memory_for_test("mame", None);
+    }
+
+    /// Two texts for one real file are the same program (a link); on the
+    /// window thread the comparison happens in the background and the answer
+    /// is `Checking` until it is known. A hand-set program that has gone never
+    /// hands the choice to the saved one.
+    #[test]
+    fn the_same_real_file_is_one_program_and_a_gone_one_never_falls_back() {
+        let _guard = test_guard();
+        let folder = tempfile::TempDir::new().unwrap();
+        let real = folder.path().join("mame");
+        std::fs::write(&real, b"x").unwrap();
+        let link = folder.path().join("link-to-mame");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        set_in_memory_for_test("mame", Some(Choice::Path { path: real.clone() }));
+        // The hand-set path is a link to the saved real file: one program.
+        assert_eq!(
+            program_answer("mame", Some(&link)),
+            ProgramAnswer::Chosen(link.clone())
+        );
+        // Window thread: never the disk; settles after the background look.
+        let mut answer = program_answer_without_waiting("mame", Some(&link));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while answer == ProgramAnswer::Checking && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            answer = program_answer_without_waiting("mame", Some(&link));
+        }
+        assert_eq!(answer, ProgramAnswer::Chosen(link));
+        // A hand-set program that has gone, beside a saved one: a conflict,
+        // never the saved program.
+        let gone = folder.path().join("gone").join("mame");
+        assert!(matches!(
+            program_answer("mame", Some(&gone)),
+            ProgramAnswer::Conflict { .. }
+        ));
+        // Only ever set by hand: exactly that path, no comparison at all.
+        set_in_memory_for_test("mame", None);
+        assert_eq!(
+            program_answer_without_waiting("mame", Some(&gone)),
+            ProgramAnswer::Chosen(gone)
+        );
+    }
+
     /// Each emulator in [`PROGRAM_CHOICE_EMULATORS`] has a finder that asks
     /// [`prefer_chosen`] with exactly that id, so the list above is the one
     /// Play follows.
@@ -1210,7 +1882,9 @@ mod tests {
                 "Amiberry",
                 include_str!("patch_manager/amiga_whdload_local.rs"),
             ),
+            ("Atari800", include_str!("launch/atari800.rs")),
             ("Azahar", include_str!("patch_manager/azahar_local.rs")),
+            ("Caprice32", include_str!("launch/caprice32.rs")),
             ("DeSmuME", include_str!("launch/desmume_profile.rs")),
             (
                 "FS-UAE",
@@ -1231,6 +1905,7 @@ mod tests {
             ("Stella", include_str!("patch_manager/stella_local.rs")),
             ("VICE", include_str!("patch_manager/vice_local.rs")),
             ("Vita3K", include_str!("patch_manager/vita3k_local.rs")),
+            ("beebjit", include_str!("launch/beebjit.rs")),
             ("xemu", include_str!("patch_manager/xemu_local.rs")),
         ];
         let ids: Vec<&str> = finders.iter().map(|&(id, _)| id).collect();
@@ -1238,7 +1913,8 @@ mod tests {
         for &(id, source) in finders {
             let compact: String = source.split_whitespace().collect();
             assert!(
-                compact.contains(&format!("emulator_install_choice::prefer_chosen(\"{id}\",")),
+                compact.contains(&format!("emulator_install_choice::prefer_chosen(\"{id}\","))
+                    || compact.contains(&format!("discover_executables_choosing(\"{id}\",")),
                 "{id}'s finder does not keep only the chosen program"
             );
         }
@@ -1490,6 +2166,65 @@ mod tests {
         assert_eq!(load_at(&file), choices);
         assert!(load_at(&directory.join("missing.json")).is_empty());
     }
+    /// The copy last played with is used only with no saved choice and only
+    /// when exactly one installed copy is it.
+    #[test]
+    fn the_copy_last_played_with_is_picked_only_when_nothing_is_chosen_and_it_is_the_one() {
+        use crate::emulator_last_started::{forget_for_test, note_started};
+        let a = PathBuf::from("/apps/a/Emu.AppImage");
+        let b = PathBuf::from("/apps/b/Emu.AppImage");
+        let items = || vec![a.clone(), b.clone()];
+        let id = "autopick-emulator";
+        set_in_memory_for_test(id, None);
+        forget_for_test();
+        // Two copies and nothing last started: both, as before.
+        assert_eq!(prefer_chosen(id, items(), PathBuf::as_path), items());
+        assert_eq!(auto_pick_reason(id, Found::Program(&b)), None);
+        // Two copies and one last started: that one, with a reason.
+        note_started(id, Choice::Path { path: b.clone() });
+        assert_eq!(
+            prefer_chosen(id, items(), PathBuf::as_path),
+            vec![b.clone()]
+        );
+        assert!(
+            auto_pick_reason(id, Found::Program(&b))
+                .unwrap()
+                .contains("last played")
+        );
+        note_started(
+            "autopick-flatpak",
+            Choice::Flatpak {
+                app_id: "org.example.Emu".into(),
+            },
+        );
+        assert!(auto_pick_reason("autopick-flatpak", Found::Flatpak("org.example.Emu")).is_some());
+        assert_eq!(
+            auto_pick_reason("autopick-flatpak", Found::Flatpak("org.other.Emu")),
+            None
+        );
+        assert_eq!(auto_pick_reason(id, Found::Program(&a)), None);
+        // It is never shown as the player's choice.
+        assert_eq!(get(id), None);
+        // The last copy is gone: both again, as before.
+        assert_eq!(
+            prefer_chosen(
+                id,
+                vec![a.clone(), PathBuf::from("/apps/c/Emu.AppImage")],
+                PathBuf::as_path
+            )
+            .len(),
+            2
+        );
+        // An explicit choice always wins over it.
+        set_in_memory_for_test(id, Some(Choice::Path { path: a.clone() }));
+        assert_eq!(
+            prefer_chosen(id, items(), PathBuf::as_path),
+            vec![a.clone()]
+        );
+        assert_eq!(auto_pick_reason(id, Found::Program(&a)), None);
+        set_in_memory_for_test(id, None);
+        forget_for_test();
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1521,5 +2256,100 @@ mod same_program_tests {
         let stable = folder.path().join("Emu.AppImage");
         std::os::unix::fs::symlink(&versioned, &stable).unwrap();
         assert!(same_program(&stable, &stable));
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    fn path_choice(p: &str) -> Choice {
+        Choice::Path { path: p.into() }
+    }
+
+    /// The old file is what dev.10.6 acts on: a separate-copy choice never
+    /// reaches it, whatever is chosen afterwards.
+    #[test]
+    fn a_separate_choice_never_reaches_the_old_file() {
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join(FILE_NAME);
+        let sep = d.path().join(SEPARATE_FILE_NAME);
+
+        // 1. Nothing saved yet; choosing a separate copy: the old file is still
+        // absent, the new one exists.
+        let before = load_layers_checked(&old, &sep).unwrap();
+        let mut after = before.clone();
+        after
+            .separate
+            .insert("cemu".into(), path_choice("/beside/cemu"));
+        save_layers_changed(&old, &sep, &before, &after).unwrap();
+        assert!(!old.exists());
+        assert!(sep.exists());
+
+        // 2. An old file with an ordinary choice; choosing a separate copy for
+        // ANOTHER emulator leaves it byte for byte.
+        let mut ordinary = Layers::default();
+        ordinary
+            .old
+            .insert("mgba".into(), path_choice("/usr/bin/mgba"));
+        save_layers_changed(&old, &sep, &Layers::default(), &ordinary).unwrap();
+        let bytes = std::fs::read(&old).unwrap();
+        let before = load_layers_checked(&old, &sep).unwrap();
+        let mut after = before.clone();
+        after
+            .separate
+            .insert("ppsspp".into(), path_choice("/beside/ppsspp"));
+        save_layers_changed(&old, &sep, &before, &after).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), bytes);
+
+        // 3. Restart: both layers come back, laid over each other.
+        let again = load_layers_checked(&old, &sep).unwrap();
+        assert_eq!(again.separate.len(), 2);
+        assert_eq!(again.old.len(), 1);
+        assert_eq!(again.overlaid().len(), 3);
+
+        // 4. Choosing for ANOTHER emulator (an ordinary choice) changes only
+        // that entry of the old file; the separate entries stay in their file
+        // and do not leak into the old one.
+        let separate_bytes = std::fs::read(&sep).unwrap();
+        let mut after = again.clone();
+        after
+            .old
+            .insert("snes9x".into(), path_choice("/usr/bin/snes9x"));
+        save_layers_changed(&old, &sep, &again, &after).unwrap();
+        let old_now = load_checked(&old).unwrap();
+        assert_eq!(
+            old_now.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["mgba", "snes9x"]
+        );
+        assert_eq!(std::fs::read(&sep).unwrap(), separate_bytes);
+
+        // 5. Choosing an ordinary version for an emulator that had a separate
+        // choice: the old file is saved first, then the separate entry goes.
+        let mut after = load_layers_checked(&old, &sep).unwrap();
+        let loaded = after.clone();
+        after
+            .old
+            .insert("cemu".into(), path_choice("/usr/bin/cemu"));
+        after.separate.remove("cemu");
+        save_layers_changed(&old, &sep, &loaded, &after).unwrap();
+        let end = load_layers_checked(&old, &sep).unwrap();
+        assert_eq!(end.old.get("cemu"), Some(&path_choice("/usr/bin/cemu")));
+        assert!(!end.separate.contains_key("cemu"));
+        assert!(end.separate.contains_key("ppsspp"));
+    }
+
+    /// A second file that cannot be read is "unreadable choices": nothing is
+    /// guessed, and the old file is not touched by loading it.
+    #[test]
+    fn an_unreadable_separate_file_is_unreadable_choices() {
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join(FILE_NAME);
+        let sep = d.path().join(SEPARATE_FILE_NAME);
+        std::fs::write(&old, r#"{"mgba":{"kind":"path","path":"/usr/bin/mgba"}}"#).unwrap();
+        std::fs::write(&sep, "{ not json").unwrap();
+        let bytes = std::fs::read(&old).unwrap();
+        assert_eq!(load_layers_checked(&old, &sep), Err(UnreadableChoices));
+        assert_eq!(std::fs::read(&old).unwrap(), bytes);
     }
 }

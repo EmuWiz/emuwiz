@@ -165,6 +165,42 @@ fn every_size_boundary_is_supported() {
         assert_eq!(parse_whdload_slave(&slave(v)).unwrap().runtime_version, v)
     }
 }
+/// `slave` with these bytes at the end of its code.
+fn slave_holding(version: u16, held: &[u8]) -> Vec<u8> {
+    let mut bytes = slave(version);
+    let end = bytes.len() - 4;
+    let mut held = held.to_vec();
+    held.resize(held.len().next_multiple_of(4), 0);
+    bytes.splice(end..end, held);
+    let words = ((bytes.len() - 32 - 4) / 4) as u32;
+    put32(&mut bytes, 20, words);
+    put32(&mut bytes, 28, words);
+    bytes
+}
+#[test]
+fn an_older_slave_hints_at_the_kickstarts_its_code_names() {
+    let hints = |version, held: &[u8]| {
+        parse_whdload_slave(&slave_holding(version, held))
+            .unwrap()
+            .kick_hints
+    };
+    assert_eq!(hints(15, b"\x4a\xfc34005.a500\0"), ["kick34005.A500"]);
+    // The long form, and two names.
+    assert_eq!(
+        hints(10, b"\0kick40068.A1200\0\x4e\x7534005.a500\0"),
+        ["kick34005.A500", "kick40068.A1200"]
+    );
+    assert!(hints(15, b"nothing of the kind\0").is_empty());
+    // Text for the player is no request, nor is a name without its end.
+    assert!(hints(15, b"needs kick34005.A500\0").is_empty());
+    assert!(hints(15, b"\x0034005.a500 is needed\0").is_empty());
+    assert!(hints(15, b"\0\x0034005.a500").is_empty());
+    // From version 16 on the header says it.
+    assert!(hints(16, b"\x4a\xfc34005.a500\0").is_empty());
+    let mut cut = slave_holding(15, b"\x4a\xfc34005.a500\0");
+    cut.truncate(cut.len() - 10);
+    assert!(parse_whdload_slave(&cut).is_err());
+}
 #[test]
 fn future_version_fails_closed() {
     assert!(parse_whdload_slave(&slave(21)).is_err())

@@ -276,7 +276,12 @@ pub fn isolated_config_seed(machine: Caprice32Machine, rom_directory: &Path) -> 
 /// Bounded discovery only; never runs a candidate. PATH symlinks are reported
 /// with their eligible target rather than followed.
 pub fn discover_executables(explicit: &[PathBuf], path_env: Option<&OsStr>) -> ExecutableDiscovery {
-    super::native_support::discover_executables(explicit, path_env, &[ADAPTER_ID, "cap32"])
+    super::native_support::discover_executables_choosing(
+        "Caprice32",
+        explicit,
+        path_env,
+        &[ADAPTER_ID, "cap32"],
+    )
 }
 
 fn executable_binding(path: &Path) -> Result<ExecutableBinding, Caprice32Error> {

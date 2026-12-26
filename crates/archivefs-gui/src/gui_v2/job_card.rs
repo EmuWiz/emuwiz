@@ -62,26 +62,80 @@ pub(super) struct JobText {
     pub cancel_hint: Option<&'static str>,
 }
 
+/// "1 file", "12,831 files".
+pub(super) fn counted(value: u64, one: &str, many: &str) -> String {
+    format!("{} {}", count(value), if value == 1 { one } else { many })
+}
+
+/// The name of a library scan's last phase, as the scan itself reports it
+/// when every folder is done and what it found is written into the library.
+/// The scan counts nothing in that phase.
+const SAVING_THE_LIBRARY: &str = "Saving the library";
+
+/// What a library scan is doing right now, in one sentence with the numbers
+/// it has measured: which folder it is reading and how many files it has
+/// looked at so far (no total is known then, so there is no percentage), or
+/// which folder it is saving and how many of the games found there are saved.
+/// Between the two it says that the folder has been read and that what was
+/// found is being recorded, with the folder's final count of files: nothing
+/// is counted then, so no number is shown that would have to move. Its last
+/// phase has no numbers, so it is said in words alone and not as
+/// "0 steps so far". `None` for every other kind of progress.
+pub(super) fn scan_sentence(progress: &super::activity::JobProgress) -> Option<String> {
+    if let Some((folder, files)) = progress.reading_folder_now() {
+        return Some(format!(
+            "{folder}. {} looked at so far.",
+            counted(files, "file", "files")
+        ));
+    }
+    if let Some((folder, files)) = progress.recording_folder_now() {
+        return Some(format!(
+            "{folder} has been read ({} looked at). Recording what was found; \
+             this can take many minutes for a very large folder.",
+            counted(files, "file", "files")
+        ));
+    }
+    if let Some((folder, saved, games)) = progress.saving_folder_now() {
+        return Some(format!(
+            "{folder}. {} of {} so far.",
+            count(saved),
+            counted(games, "game", "games")
+        ));
+    }
+    (progress.phase == SAVING_THE_LIBRARY && progress.total.is_none())
+        .then(|| "Saving what was found.".to_string())
+}
+
 pub(super) fn describe(job: &Job) -> JobText {
     let progress = job
         .progress
         .as_ref()
         .filter(|_| job.phase == Phase::Running);
-    let counts = progress.map(|progress| match (progress.total, progress.percent()) {
-        (Some(total), Some(percent)) => format!(
-            "{} / {} {} · {percent}%",
-            count(progress.completed),
-            count(total),
-            progress.unit
-        ),
-        _ => format!("{} {} so far", count(progress.completed), progress.unit),
+    // A library scan speaks in its own sentence; it stands where the counts
+    // stand, so the status bar and every card show it.
+    let scan = progress.and_then(scan_sentence);
+    let counts = scan.clone().or_else(|| {
+        progress.map(|progress| match (progress.total, progress.percent()) {
+            (Some(total), Some(percent)) => format!(
+                "{} / {} {} · {percent}%",
+                count(progress.completed),
+                count(total),
+                progress.unit
+            ),
+            _ => format!("{} {} so far", count(progress.completed), progress.unit),
+        })
     });
     let timing = match job.phase {
         Phase::Running => {
             let mut text = format!("{} elapsed", duration(job.elapsed()));
-            if let Some(remaining) = job.eta() {
+            // A scan's numbers are of the folder it is on, while the time so
+            // far is the whole scan's: no time left can be worked out from
+            // the two, so none is shown and none is promised.
+            let estimated = scan.is_none();
+            if let Some(remaining) = job.eta().filter(|_| estimated) {
                 text.push_str(&format!(" · {} remaining", about(remaining)));
-            } else if progress.is_some_and(|p| p.total.is_some())
+            } else if estimated
+                && progress.is_some_and(|p| p.total.is_some())
                 && job.elapsed() >= Duration::from_secs(3)
             {
                 text.push_str(" · Estimating…");
@@ -96,12 +150,16 @@ pub(super) fn describe(job: &Job) -> JobText {
     JobText {
         title: job.title.clone(),
         status: job.status_label(),
+        // The scan's sentence already names the phase and carries the note.
         phase: progress
+            .filter(|_| scan.is_none())
             .map(|progress| progress.phase.clone())
             .filter(|phase| *phase != job.title),
         counts,
         timing,
-        note: progress.and_then(|progress| progress.message.clone()),
+        note: progress
+            .filter(|_| scan.is_none())
+            .and_then(|progress| progress.message.clone()),
         cancel_hint: (job.active() && job.cancel.is_some()).then(|| job.cancel_policy.hint()),
     }
 }
@@ -168,13 +226,18 @@ pub(super) fn show_inline(ui: &mut egui::Ui, job: &Job) -> JobCardResponse {
     let text = describe(job);
     let mut response = JobCardResponse::default();
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let title = super::title_fit::fit(ui, &text.title, &font, 260.0);
+    // Whole words, and the room the bar has: a fixed 260 px ended
+    // "Identifying games in the bac…" in the middle of a word.
+    let room = ui.available_width();
+    let title =
+        super::title_fit::fit_words(ui, &text.title, &font, (room * 0.4).clamp(260.0, 520.0));
     ui.separator();
     ui.label(egui::RichText::new(title).strong())
         .on_hover_text(&text.title);
     let detail = text.counts.clone().or_else(|| text.phase.clone());
     if let Some(detail) = detail {
-        let shown = super::title_fit::fit(ui, &detail, &font, 240.0);
+        let shown =
+            super::title_fit::fit_words(ui, &detail, &font, (room * 0.3).clamp(240.0, 420.0));
         ui.label(shown).on_hover_text(detail);
     }
     if let Some(fraction) = job.fraction() {
@@ -242,6 +305,182 @@ mod tests {
         assert_eq!(text.counts.as_deref(), Some("12,831 files so far"));
         assert!(!text.counts.unwrap().contains('%'));
         assert!(!text.timing.unwrap().contains("Estimating"));
+    }
+
+    #[test]
+    fn a_scan_reading_a_folder_says_how_many_files_it_has_looked_at_and_no_percentage() {
+        let mut activity = Activity::default();
+        let id = activity.queue_with(
+            crate::gui_v2::scan_history::SCAN_JOB_TITLE,
+            Route::Home,
+            CancelPolicy::AfterCurrentStep,
+        );
+        activity.start(id);
+        // Nothing is known yet: no line at all, never a bare "0%".
+        let text = describe(&activity.jobs[&id]);
+        assert_eq!((text.counts, text.phase), (None, None));
+        assert_eq!(activity.jobs[&id].fraction(), None);
+
+        activity.update_progress(id, JobProgress::reading_folder(1, 5, "Nintendo 64", 0));
+        let text = describe(&activity.jobs[&id]);
+        assert_eq!(
+            text.counts.as_deref(),
+            Some("Reading folder 1 of 5: Nintendo 64. 0 files looked at so far.")
+        );
+
+        activity.update_progress(id, JobProgress::reading_folder(1, 5, "Nintendo 64", 38_421));
+        let job = &activity.jobs[&id];
+        let text = describe(job);
+        assert_eq!(
+            text.counts.as_deref(),
+            Some("Reading folder 1 of 5: Nintendo 64. 38,421 files looked at so far.")
+        );
+        // The sentence is the whole line: nothing repeats it beside it, no
+        // percentage, no progress bar and no estimate, because no total is known.
+        assert_eq!((text.phase, text.note), (None, None));
+        assert!(!text.counts.unwrap().contains('%'));
+        assert_eq!(job.fraction(), None);
+        assert!(!text.timing.unwrap().contains("Estimating"));
+
+        // One file is "1 file", and the next folder goes on from the same count.
+        assert_eq!(
+            scan_sentence(&JobProgress::reading_folder(1, 1, "Sega", 1)).as_deref(),
+            Some("Reading folder 1 of 1: Sega. 1 file looked at so far.")
+        );
+        activity.update_progress(id, JobProgress::reading_folder(2, 5, "Sega", 38_422));
+        assert_eq!(
+            describe(&activity.jobs[&id]).counts.as_deref(),
+            Some("Reading folder 2 of 5: Sega. 38,422 files looked at so far.")
+        );
+    }
+
+    #[test]
+    fn a_scan_saving_a_folder_says_how_many_of_its_games_are_saved() {
+        let mut activity = Activity::default();
+        let id = activity.queue_with(
+            crate::gui_v2::scan_history::SCAN_JOB_TITLE,
+            Route::Home,
+            CancelPolicy::AfterCurrentStep,
+        );
+        activity.start(id);
+        activity.update_progress(id, JobProgress::reading_folder(1, 5, "Nintendo 64", 4_000));
+        activity.update_progress(
+            id,
+            JobProgress::saving_folder(1, 5, "Nintendo 64", 1_000, 4_000),
+        );
+        let job = &activity.jobs[&id];
+        let text = describe(job);
+        assert_eq!(
+            text.counts.as_deref(),
+            Some("Saving folder 1 of 5: Nintendo 64. 1,000 of 4,000 games so far.")
+        );
+        assert_eq!((text.phase, text.note), (None, None));
+        // Here the total is known, so the bar can show how far it is.
+        assert_eq!(
+            job.progress.as_ref().and_then(JobProgress::percent),
+            Some(25)
+        );
+        assert_eq!(
+            scan_sentence(&JobProgress::saving_folder(2, 2, "Sega", 0, 1)).as_deref(),
+            Some("Saving folder 2 of 2: Sega. 0 of 1 game so far.")
+        );
+        // Any other progress keeps the ordinary wording.
+        assert_eq!(
+            scan_sentence(&JobProgress::new("Saving arcade results", "steps")),
+            None
+        );
+        // The total is of this folder's games and the time so far is the
+        // whole scan's, so however long it has run, no time left is shown or
+        // promised.
+        let job = activity.jobs.get_mut(&id).unwrap();
+        job.started = Some(std::time::Instant::now() - Duration::from_secs(600));
+        let timing = describe(&activity.jobs[&id]).timing.unwrap();
+        assert!(timing.contains("elapsed"), "{timing}");
+        assert!(
+            !timing.contains("remaining") && !timing.contains("Estimating"),
+            "{timing}"
+        );
+    }
+
+    #[test]
+    fn a_scan_that_has_read_a_folder_says_so_and_no_longer_says_reading() {
+        let mut activity = Activity::default();
+        let id = activity.queue_with(
+            crate::gui_v2::scan_history::SCAN_JOB_TITLE,
+            Route::Home,
+            CancelPolicy::AfterCurrentStep,
+        );
+        activity.start(id);
+        activity.update_progress(id, JobProgress::reading_folder(1, 5, "Nintendo 64", 38_421));
+        // The walk has ended; what it found is recorded before the saving.
+        activity.update_progress(
+            id,
+            JobProgress::recording_folder(1, 5, "Nintendo 64", 38_421),
+        );
+        let job = &activity.jobs[&id];
+        let text = describe(job);
+        let said = text.counts.unwrap();
+        assert_eq!(
+            said,
+            "Folder 1 of 5: Nintendo 64 has been read (38,421 files looked at). Recording what \
+             was found; this can take many minutes for a very large folder."
+        );
+        // Not "Reading", and no number that would have to move: no "so far",
+        // no percentage, no progress bar and no estimate.
+        assert!(
+            !said.contains("Reading") && !said.contains("so far"),
+            "{said}"
+        );
+        assert!(!said.contains('%'), "{said}");
+        assert_eq!((text.phase, text.note), (None, None));
+        assert_eq!(job.fraction(), None);
+        assert!(!text.timing.unwrap().contains("Estimating"));
+        let rendered = card_text(job);
+        assert!(rendered.contains("has been read"), "{rendered}");
+        assert!(!rendered.contains("Reading folder"), "{rendered}");
+
+        // A later folder gives its own files, not the scan's count so far,
+        // and one file is "1 file".
+        activity.update_progress(id, JobProgress::reading_folder(2, 5, "Sega", 38_422));
+        activity.update_progress(id, JobProgress::recording_folder(2, 5, "Sega", 1));
+        assert_eq!(
+            describe(&activity.jobs[&id]).counts.as_deref(),
+            Some(
+                "Folder 2 of 5: Sega has been read (1 file looked at). Recording what was \
+                 found; this can take many minutes for a very large folder."
+            )
+        );
+        // The saving sentence follows as before.
+        activity.update_progress(id, JobProgress::saving_folder(2, 5, "Sega", 0, 1));
+        assert_eq!(
+            describe(&activity.jobs[&id]).counts.as_deref(),
+            Some("Saving folder 2 of 5: Sega. 0 of 1 game so far.")
+        );
+    }
+
+    #[test]
+    fn a_scan_saving_what_it_found_says_so_in_words_and_counts_no_steps() {
+        let (mut activity, id) = running(CancelPolicy::AfterCurrentStep);
+        activity.update_progress(
+            id,
+            JobProgress::saving_folder(1, 5, "Nintendo 64", 4_000, 4_000),
+        );
+        // The scan's last report: it has no numbers of its own.
+        activity.update_progress(id, JobProgress::new("Saving the library", "steps"));
+        let text = describe(&activity.jobs[&id]);
+        assert_eq!(text.counts.as_deref(), Some("Saving what was found."));
+        // The sentence stands for the phase's name too.
+        assert_eq!(text.phase, None);
+        let rendered = card_text(&activity.jobs[&id]);
+        assert!(rendered.contains("Saving what was found."), "{rendered}");
+        assert!(!rendered.contains("steps so far"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+
+        // The same line stays while a Cancel waits for this phase to end.
+        activity.jobs[&id].request_cancel();
+        let rendered = card_text(&activity.jobs[&id]);
+        assert!(rendered.contains("Saving what was found."), "{rendered}");
+        assert!(!rendered.contains("steps so far"), "{rendered}");
     }
 
     #[test]

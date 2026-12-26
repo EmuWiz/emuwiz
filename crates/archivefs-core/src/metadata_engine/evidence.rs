@@ -165,17 +165,24 @@ pub fn evidence_from_view(
             .platform
             .clone()
             .filter(|platform| !platform.is_empty()),
-        verified: view.dat_matches.iter().find_map(|matched| {
-            matched
-                .canonical_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(|name| VerifiedName {
-                    name: name.to_string(),
-                    source: matched.source_id.clone(),
+        verified: {
+            let named: Vec<(&str, &String)> = view
+                .dat_matches
+                .iter()
+                .filter_map(|matched| {
+                    let name = matched.canonical_name.as_deref()?.trim();
+                    (!name.is_empty()).then_some((name, &matched.source_id))
                 })
-        }),
+                .collect();
+            // Providers know a game without the release number that some
+            // catalogues put in front of its name.
+            let names: Vec<&str> = named.iter().map(|(name, _)| *name).collect();
+            let plain = crate::dat::release_names::plain_name(&names).unwrap_or(0);
+            named.get(plain).map(|(name, source)| VerifiedName {
+                name: name.to_string(),
+                source: source.to_string(),
+            })
+        },
         title_hint: archive
             .absolute_path
             .file_stem()
@@ -390,6 +397,51 @@ mod tests {
             platform,
             basis,
         }
+    }
+
+    #[test]
+    fn metadata_is_looked_up_by_the_name_without_a_release_number() {
+        let matched = |source: &str, name: &str| crate::game_identity_view::ViewDatMatch {
+            source_id: source.into(),
+            canonical_name: Some(name.into()),
+            rom_name: None,
+            region: None,
+            revision: None,
+            matched_hash: None,
+        };
+        let archive = crate::database::PersistedArchive {
+            id: 7,
+            source_folder_id: 1,
+            relative_path: "a.nds".into(),
+            absolute_path: "/library/a.nds".into(),
+            archive_kind: "file".to_string(),
+            display_name: "a".to_string(),
+            normalized_name: "a".to_string(),
+            size_bytes: Some(1),
+            modified_time_unix_seconds: None,
+            platform: None,
+            platform_source: None,
+            last_known_health: "ok".to_string(),
+            last_seen_at: String::new(),
+            last_verified_missing_at: None,
+            identity_report: None,
+        };
+        let mut view = crate::game_identity_view::GameIdentityView::default();
+        view.dat_matches = vec![
+            matched("numbered", "z017 - MySims (World) (Proto)"),
+            matched("plain", "MySims (World) (Proto)"),
+        ];
+        for _ in 0..2 {
+            let verified = evidence_from_view(&archive, &view).verified.unwrap();
+            assert_eq!(verified.name, "MySims (World) (Proto)");
+            assert_eq!(verified.source, "plain");
+            view.dat_matches.reverse();
+        }
+        // Any other difference: the first, as before.
+        view.dat_matches[1].canonical_name = Some("Other".into());
+        let first = view.dat_matches[0].canonical_name.clone();
+        let verified = evidence_from_view(&archive, &view).verified;
+        assert_eq!(verified.map(|found| found.name), first);
     }
 
     #[test]
