@@ -222,9 +222,9 @@ fn a_check_result_is_not_shown_once_another_collection_is_chosen() {
         platform: Some("Arcade".into()),
     });
     let mut ui = DatSourcesPageUi::default();
+    ui.simple.platform = Some("Arcade".into());
     let action = click(&state.view(), &mut ui, "Save setup");
     state.apply(action);
-    ui.simple.platform = Some("Arcade".into());
     let action = click(&state.view(), &mut ui, "Verify Arcade Collection");
     state.apply(action);
     finish(&mut state);
