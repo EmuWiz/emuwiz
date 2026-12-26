@@ -269,13 +269,13 @@ fn audit_chd(
 }
 
 /// Whether a catalogue lists discs as the files a person holds (a `.cue`,
-/// `.iso`, `.img` or `.wav` among its entries), so a CHD can be compared with
+/// `.iso`, `.img`, `.bin` or `.wav` among its entries), so a CHD can be compared with
 /// it by [`audit_chd_files`].
 pub fn lists_disc_files(games: &[DatGameEntry]) -> bool {
     games.iter().any(|game| {
         game.roms.iter().any(|rom| {
             Path::new(&rom.name).extension().is_some_and(|extension| {
-                ["cue", "ccd", "mds", "iso", "img", "wav"]
+                ["cue", "ccd", "mds", "iso", "img", "bin", "wav"]
                     .iter()
                     .any(|known| extension.eq_ignore_ascii_case(known))
             })

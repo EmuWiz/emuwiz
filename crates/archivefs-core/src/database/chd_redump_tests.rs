@@ -745,3 +745,22 @@ fn two_catalogue_entries_with_the_same_files_are_never_chosen_for_a_chd() {
         "{verdict:?}"
     );
 }
+
+/// A list whose only disc entry is one whole-disc `.bin` (no `.cue`) still
+/// names discs as files, so a CHD can be compared with it.
+#[test]
+fn a_list_of_whole_disc_bin_files_makes_a_chd_eligible() {
+    use crate::dat::chd_track_audit::lists_disc_files;
+    use crate::dat::model::{DatGameEntry, DatRomEntry};
+    let entry = |name: &str| DatGameEntry {
+        name: "Orbit".into(),
+        roms: vec![DatRomEntry {
+            name: name.into(),
+            ..DatRomEntry::default()
+        }],
+        ..DatGameEntry::default()
+    };
+    assert!(lists_disc_files(&[entry("Orbit.bin")]));
+    assert!(lists_disc_files(&[entry("Orbit.BIN")]));
+    assert!(!lists_disc_files(&[entry("Orbit.zip")]));
+}
