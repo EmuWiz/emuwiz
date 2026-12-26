@@ -240,7 +240,8 @@ impl App {
             workflows.app.emulator_readiness.show_xemu_drive(ui);
             ui.add_space(page_kit::GAP);
         }
-        let mut go = None;
+        // A downloaded emulator that was never opened has no tile yet.
+        let mut go = self.fetched_first_start_section(ui);
         page_kit::card_grid(
             ui,
             "emulator_centre_installed",
@@ -308,6 +309,7 @@ impl App {
             self.activity.start(job);
             self.activity.finish(job, summary, None);
             let context = ui.ctx().clone();
+            super::emulator_coverage_panel::refresh_fetched_copies();
             self.refresh_environment(&context);
         }
         if self.environment.is_some() {

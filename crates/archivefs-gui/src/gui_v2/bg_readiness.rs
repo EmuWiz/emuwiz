@@ -247,6 +247,8 @@ impl EnvSnapshot {
         // moved): earlier "isn't ready" answers are worked out again.
         hasher.write_u64(crate::emulator_setup::program_facts::changes());
         hash_debug(&mut hasher, &crate::mame_folders::revision());
+        // A downloaded emulator was opened once and may have its settings now.
+        hasher.write_u64(super::fetched_first_start::closed_count());
         // The native Atari800 setup: a verdict made before its first check
         // answered, or before the setup changed, is recomputed.
         #[cfg(target_os = "linux")]
@@ -1536,6 +1538,17 @@ mod tests {
         let after = EnvSnapshot::cached_signature(&state, &mut cache, now);
         assert_ne!(before, after, "launch choices are hashed on every call");
         assert_eq!(after, EnvSnapshot::signature(&state));
+    }
+
+    #[test]
+    fn an_emulator_closed_after_its_first_start_makes_the_library_ask_again() {
+        let state = finished_state();
+        let mut cache = HeavySignatureCache::default();
+        let now = std::time::Instant::now();
+        let before = EnvSnapshot::cached_signature(&state, &mut cache, now);
+        crate::gui_v2::fetched_first_start::count_closed();
+        let after = EnvSnapshot::cached_signature(&state, &mut cache, now);
+        assert_ne!(before, after);
     }
 
     #[test]

@@ -53,6 +53,7 @@ mod emulator_coverage_panel;
 mod environment;
 mod equivalent_duplicates;
 mod error_summary;
+mod fetched_first_start;
 mod folder_check;
 mod frame_watch;
 mod free_later;
@@ -4770,8 +4771,26 @@ impl eframe::App for App {
                 .emulator_inventory_page
                 .take_installations_changed()
         });
+        // An emulator opened once to set it up was closed (on whatever page
+        // the person is now): the cards, the count and Play look again.
+        for emulator in fetched_first_start::closed_now(ui.ctx()) {
+            emulator_coverage_panel::refresh_fetched_copies();
+            if let Some(workflows) = self.native_workflows.as_mut() {
+                workflows
+                    .app
+                    .emulator_readiness
+                    .installation_choice_changed(&emulator);
+            }
+            native_workflows::note_installations_changed(ui.ctx());
+        }
         if native_workflows::take_installations_changed(ui.ctx()) | updated {
-            self.refresh_environment(ui.ctx());
+            if self.environment_job.is_some() {
+                // The check under way may have looked before the change: look
+                // once more after it, instead of forgetting that it was asked.
+                native_workflows::note_installations_changed(ui.ctx());
+            } else {
+                self.refresh_environment(ui.ctx());
+            }
         }
         if std::mem::take(&mut self.pcsx2_controller.open_setup)
             | std::mem::take(&mut self.ps2_style.open_setup)

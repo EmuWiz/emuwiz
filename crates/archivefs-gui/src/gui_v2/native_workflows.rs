@@ -8872,7 +8872,7 @@ fn installation_cards_width(available: f32, visible: f32) -> f32 {
 
 /// The program chosen for an emulator, looked up on disk only when the saved
 /// choices changed (their generation number), not on every frame.
-fn chosen_program_cached(ui: &egui::Ui, emulator_id: &str) -> Option<PathBuf> {
+pub(super) fn chosen_program_cached(ui: &egui::Ui, emulator_id: &str) -> Option<PathBuf> {
     let generation = archivefs_core::emulator_install_choice::generation();
     let key = egui::Id::new(("chosen-program-cache", emulator_id.to_ascii_lowercase()));
     if let Some((seen, answer)) = ui.data(|d| d.get_temp::<(u64, Option<PathBuf>)>(key))
@@ -9810,7 +9810,7 @@ fn installations_changed_id() -> egui::Id {
 }
 
 /// Asks the page to read the installed emulators again.
-fn note_installations_changed(context: &egui::Context) {
+pub(super) fn note_installations_changed(context: &egui::Context) {
     context.data_mut(|data| data.insert_temp(installations_changed_id(), true));
 }
 
@@ -9879,7 +9879,7 @@ fn shown_other_copy(
         .map(|(_, path)| path)
 }
 
-fn lifecycle_executable_path(
+pub(super) fn lifecycle_executable_path(
     binding: &archivefs_core::emulator_lifecycle::ExactBinding,
 ) -> Option<&std::path::Path> {
     match binding {

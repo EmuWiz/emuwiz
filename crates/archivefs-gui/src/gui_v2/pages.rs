@@ -4315,6 +4315,10 @@ impl App {
     }
 
     fn emulator_setup(&mut self, ui: &mut egui::Ui) {
+        // First: without this step nothing else here makes Play work.
+        if let Some(route) = self.fetched_first_start_section(ui) {
+            self.go(route);
+        }
         let environment = self.environment.clone();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(

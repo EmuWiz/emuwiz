@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 
 use archivefs_core::emulator_coverage::{
     BulkSetupItem, CoverageState, FetchedCopy, InstalledSet, SystemCoverage, bulk_setup_plan,
-    coverage, describe, first_start_settings_exist, manual_line, manual_suggestions,
-    with_fetched_copies,
+    coverage, describe, manual_line, manual_suggestions, with_fetched_copies,
+};
+use archivefs_core::managed_emulator_install::first_start::{
+    FirstStartSettings, first_start_settings,
 };
 use eframe::egui;
 
@@ -57,7 +59,7 @@ pub(super) fn refresh_fetched_copies() {
 
 /// The fetched copies and whether each has been started once, looked up at
 /// most every 3 seconds (the settings check reads a few small files).
-fn fetched_copies() -> Vec<FetchedCopy> {
+pub(super) fn fetched_copies() -> Vec<FetchedCopy> {
     use std::time::{Duration, Instant};
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, copies)) = cache.as_ref()
@@ -68,14 +70,18 @@ fn fetched_copies() -> Vec<FetchedCopy> {
     let copies: Vec<FetchedCopy> =
         archivefs_core::diagnostics::profiles::discover_managed_appimage_installations()
             .into_iter()
-            .map(|found| FetchedCopy {
-                has_settings: first_start_settings_exist(&found.emulator),
-                program: found
-                    .executable
-                    .as_ref()
-                    .map(|path| path.display.clone())
-                    .unwrap_or_default(),
-                emulator: found.emulator,
+            .map(|found| {
+                let settings = first_start_settings(&found.emulator);
+                FetchedCopy {
+                    has_settings: settings == FirstStartSettings::Exist,
+                    settings_refused: settings == FirstStartSettings::CannotTell,
+                    program: found
+                        .executable
+                        .as_ref()
+                        .map(|path| path.display.clone())
+                        .unwrap_or_default(),
+                    emulator: found.emulator,
+                }
             })
             .collect();
     *cache = Some((Instant::now(), copies.clone()));

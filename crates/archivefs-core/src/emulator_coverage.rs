@@ -207,6 +207,9 @@ pub struct FetchedCopy {
     /// Whether the emulator's own settings exist (it has been started once):
     /// the same test Play's finder applies, see [`first_start_settings_exist`].
     pub has_settings: bool,
+    /// There is a settings folder Play's finder refuses (a link, for example):
+    /// opening the emulator would not help, so that is not offered.
+    pub settings_refused: bool,
 }
 
 /// Adds EmuWiz's own fetched copies to what counts as installed, for the
@@ -230,44 +233,12 @@ pub fn with_fetched_copies(mut installed: InstalledSet, fetched: &[FetchedCopy])
     installed
 }
 
-/// Whether the settings Play's finder requires for `emulator` exist, asked of
-/// the finders themselves (PPSSPP, PCSX2, RPCS3, xemu): true when any profile
-/// they discover is eligible. An emulator EmuWiz fetched but never started has
-/// none. Read-only.
+/// Whether the settings Play's finder requires for `emulator` exist, see
+/// [`first_start_settings`](crate::managed_emulator_install::first_start::first_start_settings).
 #[must_use]
 pub fn first_start_settings_exist(emulator: &str) -> bool {
-    use crate::patch_manager as pm;
-    match emulator.to_ascii_lowercase().as_str() {
-        "ppsspp" => pm::PpssppProfileDiscoveryRoots::from_environment()
-            .map(|roots| {
-                pm::discover_ppsspp_profiles(&roots)
-                    .profiles
-                    .iter()
-                    .any(|p| p.eligible)
-            })
-            .unwrap_or(false),
-        "pcsx2" => pm::Pcsx2ProfileDiscoveryRoots::from_environment()
-            .ok()
-            .and_then(|roots| pm::discover_pcsx2_profiles(&roots).ok())
-            .is_some_and(|found| found.profiles.iter().any(|p| p.eligible)),
-        "rpcs3" => pm::Rpcs3ProfileDiscoveryRoots::from_environment()
-            .map(|roots| {
-                pm::discover_rpcs3_profiles(&roots)
-                    .profiles
-                    .iter()
-                    .any(|p| p.eligible)
-            })
-            .unwrap_or(false),
-        "xemu" => pm::XemuProfileDiscoveryRoots::from_environment()
-            .map(|roots| {
-                pm::discover_xemu_profiles(&roots)
-                    .profiles
-                    .iter()
-                    .any(|p| p.eligible)
-            })
-            .unwrap_or(false),
-        _ => false,
-    }
+    use crate::managed_emulator_install::first_start::{FirstStartSettings, first_start_settings};
+    first_start_settings(emulator) == FirstStartSettings::Exist
 }
 
 /// Coverage for every library system, most games first. Systems with no
@@ -672,12 +643,22 @@ pub fn not_started_line(emulator: &str, program: &str) -> String {
     let mut line = format!(
         "{emulator} was fetched but has never been opened. Its program is at {program}. Open it once and close it so it can create its settings; after that Play can use it."
     );
-    if ["pcsx2", "rpcs3", "xemu"].contains(&emulator.to_ascii_lowercase().as_str()) {
-        line.push_str(&format!(
-            " {emulator} also needs the console's own startup software (BIOS / firmware): add your own legally obtained files in BIOS Setup."
-        ));
+    if let Some(note) = startup_software_note(emulator) {
+        line.push(' ');
+        line.push_str(&note);
     }
     line
+}
+
+/// What an emulator needs besides its settings: the console's own startup
+/// software. `None` for PPSSPP, which needs none.
+#[must_use]
+pub fn startup_software_note(emulator: &str) -> Option<String> {
+    ["pcsx2", "rpcs3", "xemu"]
+        .contains(&emulator.to_ascii_lowercase().as_str())
+        .then(|| format!(
+            "{emulator} also needs the console's own startup software (BIOS / firmware): add your own legally obtained files in BIOS Setup."
+        ))
 }
 
 #[cfg(test)]
@@ -881,6 +862,7 @@ mod tests {
             emulator: name.to_string(),
             program: "/data/emulators/x/x.AppImage".to_string(),
             has_settings,
+            settings_refused: false,
         };
         let have = with_fetched_copies(none, &[copy("xemu", true), copy("Flycast", true)]);
         let c = coverage(&lib, &have);
@@ -900,6 +882,7 @@ mod tests {
             emulator: name.to_string(),
             program: "/data/emulators/x/x.AppImage".to_string(),
             has_settings,
+            settings_refused: false,
         };
         let start = installed(&[], false, &[]);
         let have = with_fetched_copies(start, &[copy("xemu", false), copy("PPSSPP", true)]);
