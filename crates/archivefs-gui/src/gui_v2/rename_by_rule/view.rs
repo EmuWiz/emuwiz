@@ -1181,7 +1181,10 @@ fn row(
     let not_in_any_list = no_catalogue
         || matches!(
             state.check_games.outcome_of(&row.source),
-            Some(super::check_games::GameOutcome::NotInCatalogue)
+            Some(
+                super::check_games::GameOutcome::NotInCatalogue
+                    | super::check_games::GameOutcome::KindNotListed
+            )
         );
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::title_only(&row.source);
