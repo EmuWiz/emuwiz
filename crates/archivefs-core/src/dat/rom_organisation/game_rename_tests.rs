@@ -7492,6 +7492,66 @@ fn race_two_renames_of_one_game() -> Raced {
     (lib, renamed, a, b)
 }
 
+/// The lost race can leave the loser's record (ApplyFailed) reading as a lock
+/// while the winner's file sits at the destination. Whenever a round gives
+/// that, the way out (Undo on the loser's record) must never move the winner's
+/// correctly renamed file; what Undo said and whether the game is then free is
+/// written to `results/diag-loser-undo.txt` for the test job to keep.
+#[test]
+fn undo_of_a_lost_race_record_never_moves_the_winners_file() {
+    use super::game_rename::rename_lock;
+    let mut notes = Vec::new();
+    let mut seen_lock = 0;
+    for n in 0..60 {
+        let (lib, renamed, a, b) = race_two_renames_of_one_game();
+        let winner = [&a, &b].into_iter().find_map(|r| r.as_ref().ok());
+        let Some(winner) = winner else { continue };
+        let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+        let Some(loser) = journals.iter().find(|record| {
+            record.transaction_id != winner.transaction.transaction_id
+                && rename_lock(record).is_some()
+        }) else {
+            continue;
+        };
+        seen_lock += 1;
+        let before = std::fs::read(&renamed).unwrap();
+        let said = super::game_rename::undo_rename_group(
+            &lib.journal(),
+            &loser.transaction_id,
+            &no_cancel(),
+        );
+        let (after_journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+        let still_locked = after_journals
+            .iter()
+            .any(|record| rename_lock(record).is_some());
+        notes.push(format!(
+            "round {n}: undo of the loser = {said:?}; winner file at new name = {}; at old name = {}; bytes same = {}; game still locked = {still_locked}",
+            renamed.exists(),
+            lib.game.exists(),
+            std::fs::read(&renamed).ok().as_deref() == Some(before.as_slice()),
+        ));
+        let moved = !renamed.exists() || std::fs::read(&renamed).ok() != Some(before);
+        if moved {
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(folder.join("diag-loser-undo.txt"), notes.join("\n"));
+            panic!(
+                "Undo of the loser moved the winner's file: {}",
+                notes.join(" | ")
+            );
+        }
+    }
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    let _ = std::fs::create_dir_all(&folder);
+    let _ = std::fs::write(
+        folder.join("diag-loser-undo.txt"),
+        format!(
+            "lost-race records met: {seen_lock} of 60 rounds\n{}",
+            notes.join("\n")
+        ),
+    );
+}
+
 /// The first, combined form of the race test failed once on GitLab with no
 /// readable text. This runs every promise in one round, 30 rounds, and on the
 /// first broken one writes WHAT was seen (the check that broke and the two
