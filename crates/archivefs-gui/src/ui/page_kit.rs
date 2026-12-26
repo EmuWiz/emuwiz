@@ -675,8 +675,6 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn a_long_result_splits_into_a_summary_and_folded_details() {
         let (summary, details) = split_details(

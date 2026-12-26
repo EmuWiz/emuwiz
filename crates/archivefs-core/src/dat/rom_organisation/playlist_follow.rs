@@ -1387,7 +1387,7 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     let mut details = String::new();
     if !left.is_empty() {
         said.push(format!(
-            "{} playlist or list file{} left as {} (not changed; your originals are kept).",
+            "{} file{} left as {} (not changed; your originals are kept).",
             left.len(),
             if left.len() == 1 { " was" } else { "s were" },
             if left.len() == 1 { "it is" } else { "they are" },

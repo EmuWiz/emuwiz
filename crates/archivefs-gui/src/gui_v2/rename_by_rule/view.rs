@@ -787,7 +787,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             );
         }
     }
-    if let Some(summary) = &state.check_games.summary {
+    if let Some(summary) = state.shown_summary() {
         ui.label(
             egui::RichText::new(summary.line())
                 .size(page_kit::SMALL)

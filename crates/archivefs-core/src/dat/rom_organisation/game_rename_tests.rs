@@ -2684,8 +2684,18 @@ fn a_group_undo_carries_on_past_a_step_that_cannot_be_undone_and_says_so() {
         super::game_rename::undo_rename_group(&lib.journal(), &last.transaction_id, &no_cancel())
             .unwrap_err();
     assert!(refused.contains("Step 2 of 3: "), "{refused}");
+    // The summary and the next step come first; the step-by-step account
+    // stays after the "Technical details" mark.
+    let (summary, _details) = refused
+        .split_once(" Technical details: ")
+        .expect("the long account is folded away");
+    assert!(!summary.contains("Step 2 of 3"), "{summary}");
+    assert!(summary.contains("Press Undo again"), "{summary}");
     assert!(refused.contains("Partly undone: 2 of 3 games"), "{refused}");
-    assert!(refused.contains("1 are still renamed"), "{refused}");
+    assert!(
+        refused.contains("1 game still has its new name"),
+        "{refused}"
+    );
     assert!(dir.join("three_X.nes").exists(), "the later step is back");
     assert!(dir.join("one_X.nes").exists(), "the earlier step is back");
     assert!(

@@ -579,9 +579,19 @@ impl RuleState {
     pub fn start_check_games(&mut self) {
         let paths = check_games::unchecked_paths(&self.rows, &self.excluded, &self.check_games);
         match self.locations() {
-            Ok((database, _, _)) => self.check_games.start(database, paths),
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                self.check_games.start(database, paths, scope)
+            }
             Err(reason) => self.message = Some(reason),
         }
+    }
+
+    /// The last check's account, only while the games on the page are the ones
+    /// it was made for.
+    fn shown_summary(&self) -> Option<&check_games::Summary> {
+        self.check_games
+            .summary_for(check_games::scope_key(&self.rows))
     }
 
     pub fn busy(&self) -> bool {
@@ -4003,10 +4013,7 @@ mod tests {
         let state = apply(&f, games, "_X", "", 1);
         let message = state.message.clone().unwrap();
         assert!(message.contains("1 artwork or manual file(s)"), "{message}");
-        assert!(
-            message.contains("1 left with the previous name"),
-            "{message}"
-        );
+        assert!(message.contains("1 file was left as it is"), "{message}");
         assert!(message.contains("already exists"), "{message}");
         let journal = f.temp.path().join("journal");
         let context = egui::Context::default();

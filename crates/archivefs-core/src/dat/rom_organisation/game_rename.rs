@@ -3574,9 +3574,10 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[(String, C
     }
     if still > 0 {
         message.push_str(&format!(
-            " {} still {} their new names. Press Undo again to put {} back.",
+            " {} still {} new {}. Press Undo again to put {} back.",
             count(still, "game", "games"),
-            if still == 1 { "has" } else { "have" },
+            if still == 1 { "has its" } else { "have their" },
+            if still == 1 { "name" } else { "names" },
             if still == 1 { "it" } else { "them" },
         ));
     }
