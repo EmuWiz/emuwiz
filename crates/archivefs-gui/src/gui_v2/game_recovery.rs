@@ -1373,7 +1373,7 @@ fn show_bulk(
                     ));
                     egui::ScrollArea::vertical()
                         .id_salt("game-recovery-bulk-list")
-                        .max_height(320.0)
+                        .max_height(320.0).min_scrolled_height(320.0)
                         .show(ui, |ui| {
                             for item in plan.actionable() {
                                 let path = &item.candidate.path;

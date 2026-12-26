@@ -123,7 +123,7 @@ pub(crate) fn show_shell(
             ui.heading("EmuWiz");
             ui.label("Simple Mode");
             ui.add_space(16.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical().min_scrolled_height(200.0).show(ui, |ui| {
                 for (target, label) in [(MainView::Home, "Home"), (MainView::Library, "My Games")]
                     .into_iter()
                     .chain(TASKS.map(|(target, label, _)| (target, label)))

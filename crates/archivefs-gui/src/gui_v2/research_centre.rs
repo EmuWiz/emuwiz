@@ -212,7 +212,7 @@ impl App {
             });
             // The automated tools being unavailable never hides what else can be done.
             ui.add_space(kit::GAP);
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::vertical().min_scrolled_height(200.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.research_coverage_panel(ui));
             if open_setup {
@@ -220,7 +220,7 @@ impl App {
             }
             return;
         }
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().min_scrolled_height(200.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.research_model_state(ui) {
@@ -809,7 +809,7 @@ impl App {
     /// ROSETTA Museum: CALIBURN's Known discoveries list (documented, verified and unresolved), whole.
     /// No second database: this only shows the list the Cheats Centre already loads.
     pub(super) fn rosetta_museum(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().min_scrolled_height(200.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 super::hero_panel::page_hero(

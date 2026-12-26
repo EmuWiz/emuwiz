@@ -488,7 +488,7 @@ fn show_apply_details(ui: &mut egui::Ui, details: &str, page: &mut usize) {
     });
     egui::ScrollArea::vertical()
         .id_salt("blue_bounded_import_reasons")
-        .max_height(240.0)
+        .max_height(240.0).min_scrolled_height(240.0)
         .show(ui, |ui| {
             for reason in details.lines().skip(*page * 50).take(50) {
                 ui.label(reason);
@@ -514,7 +514,7 @@ fn show_report(ui: &mut egui::Ui, report: &MediaPreview, filter: &mut usize, pag
         format!("Comparison problems ({})", report.problems.len()),
         |ui| {
             egui::ScrollArea::vertical()
-                .max_height(140.0)
+                .max_height(140.0).min_scrolled_height(140.0)
                 .show(ui, |ui| {
                     for problem in &report.problems {
                         ui.label(problem);
@@ -574,7 +574,7 @@ fn show_report(ui: &mut egui::Ui, report: &MediaPreview, filter: &mut usize, pag
     });
     egui::ScrollArea::vertical()
         .id_salt("blue_media_preview_rows")
-        .max_height(260.0)
+        .max_height(260.0).min_scrolled_height(260.0)
         .show(ui, |ui| {
             for row in rows.iter().skip(*page * 50).take(50) {
                 ui.separator();

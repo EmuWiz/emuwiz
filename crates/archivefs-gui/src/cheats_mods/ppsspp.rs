@@ -384,7 +384,7 @@ pub(crate) fn show(
         ));
         ui.collapsing("Review exact installed text", |ui| {
             egui::ScrollArea::vertical()
-                .max_height(180.0)
+                .max_height(180.0).min_scrolled_height(180.0)
                 .show(ui, |ui| {
                     let count = p.native.staged.contents.lines().count();
                     state.text_page = state.text_page.min(count.saturating_sub(1) / 50);

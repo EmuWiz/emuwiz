@@ -109,7 +109,7 @@ pub(super) fn show_skipped_files_window(
             // of entries stays scannable instead of reading like raw
             // per-file diagnostics.
             egui::ScrollArea::vertical()
-                .max_height(480.0)
+                .max_height(480.0).min_scrolled_height(480.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let selected_filter = *filter;
@@ -570,7 +570,7 @@ fn show_item_details_bounded_sample(ui: &mut egui::Ui, summary: &ScanPersistSumm
             }
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
-                .max_height(420.0)
+                .max_height(420.0).min_scrolled_height(420.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for item in matching {
@@ -595,7 +595,7 @@ fn show_item_details_bounded_sample(ui: &mut egui::Ui, summary: &ScanPersistSumm
                 ),
             );
             egui::ScrollArea::vertical()
-                .max_height(420.0)
+                .max_height(420.0).min_scrolled_height(420.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for item in &summary.ingestion_recognised_sample {
@@ -859,7 +859,7 @@ fn show_item_details_paged(ui: &mut egui::Ui, database_path: &Path, run_id: i64)
         // frame, however large `total` is - never one widget per item in
         // the full result set.
         egui::ScrollArea::vertical()
-            .max_height(420.0)
+            .max_height(420.0).min_scrolled_height(420.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for row in &page.rows {

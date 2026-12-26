@@ -332,7 +332,7 @@ pub(crate) fn show_sidebar(
     overlay: ToolsOverlay,
 ) -> Option<NavClick> {
     let mut clicked = None;
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::vertical().min_scrolled_height(200.0)
         .id_salt("primary_navigation_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {

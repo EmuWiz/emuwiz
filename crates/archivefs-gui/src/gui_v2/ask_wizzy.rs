@@ -1124,7 +1124,7 @@ impl App {
             .show(ctx, |ui| {
                 // The whole body scrolls, so the answer, its button and the AI
                 // controls are always reachable however small the window is.
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().min_scrolled_height(200.0)
                     .id_salt("ask_wizzy_scroll")
                     .max_height(scroll_height(screen_height))
                     .auto_shrink([false, true])

@@ -1492,10 +1492,11 @@ pub(crate) fn show_repair_review_page(ui: &mut egui::Ui, state: &mut RepairRevie
         // The list takes most of the remaining height but not all of it, so
         // the selection controls and details panel below stay reachable
         // without scrolling the whole page.
-        let list_height = (ui.available_height() * 0.6).clamp(row_height * 2.0, row_height * 12.0);
+        let list_height = crate::ui::layout::list_box_height(ui, 0.6, row_height * 4.0, row_height * 12.0);
         egui::ScrollArea::vertical()
             .id_salt("repair_review_rows")
             .max_height(list_height)
+            .min_scrolled_height(list_height)
             .auto_shrink([false, false])
             .show_rows(ui, row_height, rows.len(), |ui, row_range| {
                 for visible_index in row_range {

@@ -521,7 +521,7 @@ pub(crate) fn show_activity_panel(
             }
             egui::ScrollArea::vertical()
                 .id_salt("activity_history")
-                .max_height(220.0)
+                .max_height(220.0).min_scrolled_height(220.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Collected as owned data *before* the loop, rather

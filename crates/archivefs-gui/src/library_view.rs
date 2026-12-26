@@ -412,7 +412,7 @@ pub(crate) fn show_loaded_data(
                 let selected_body_height = (ui.available_height() * 0.35)
                     .min((viewport_height * 0.28).clamp(120.0, 220.0))
                     .clamp(120.0, 220.0);
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().min_scrolled_height(200.0)
                     .id_salt("library_selected_archive_scroll")
                     .max_height(selected_body_height)
                     .auto_shrink([false, true])
@@ -671,7 +671,7 @@ pub(crate) fn show_loaded_data(
                 // copy may scroll, but confirmation and cancellation must never be clipped.
                 let detail_height = (ui.ctx().input(|input| input.screen_rect().height()) * 0.55)
                     .clamp(80.0, 360.0);
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().min_scrolled_height(200.0)
                     .id_salt("unmount_selected_confirmation_details")
                     .max_height(detail_height)
                     .auto_shrink([false, true])

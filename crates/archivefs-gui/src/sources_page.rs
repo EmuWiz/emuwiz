@@ -400,7 +400,7 @@ pub(super) fn show_retroarch_catalogue_manager(
                                         "provider_exclusion_examples_scroll",
                                         &entry.source.source_id,
                                     ))
-                                    .max_height(220.0)
+                                    .max_height(220.0).min_scrolled_height(220.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         for example in &entry.exclusion_examples {

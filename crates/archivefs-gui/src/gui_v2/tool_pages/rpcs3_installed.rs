@@ -508,7 +508,7 @@ pub(in crate::gui_v2) fn show(
             Guidance::Titles => {
                 let busy = state.busy();
                 let running = state.playing.as_ref().map(|(id, _)| id.as_str());
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().min_scrolled_height(200.0)
                     .id_salt("v2_rpcs3_installed")
                     .show(ui, |ui| {
                         for (index, profile) in loaded.scan.profiles.iter().enumerate() {

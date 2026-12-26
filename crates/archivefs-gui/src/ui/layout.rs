@@ -81,6 +81,21 @@ pub(crate) fn page<R>(
     page_contents(ui, width, None, add_contents)
 }
 
+/// How tall a list box inside a page may be. A page scrolls, so the room left
+/// below the point where the box starts says nothing about what the box needs:
+/// further down the page it reads (nearly) nothing, and a box sized from it
+/// shrinks to a few lines surrounded by empty page. Only a box that really
+/// starts in the first screen is sized from the room; below that it takes the
+/// middle of its range, so that it always shows a usable number of rows.
+pub(crate) fn list_box_height(ui: &egui::Ui, share: f32, minimum: f32, maximum: f32) -> f32 {
+    let room = ui.available_height();
+    if room < minimum * 2.0 {
+        (minimum + maximum) * 0.5
+    } else {
+        (room * share).clamp(minimum, maximum)
+    }
+}
+
 fn page_contents<R>(
     ui: &mut egui::Ui,
     width: ContentWidth,
@@ -113,6 +128,21 @@ fn page_contents<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_box_far_down_a_page_is_not_sized_from_the_room_left() {
+        let context = egui::Context::default();
+        let mut heights = Vec::new();
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                heights.push(list_box_height(ui, 0.6, 60.0, 360.0));
+                ui.add_space(ui.available_height() + 500.0);
+                heights.push(list_box_height(ui, 0.6, 60.0, 360.0));
+            });
+        });
+        assert!(heights[0] >= 60.0 && heights[0] <= 360.0);
+        assert_eq!(heights[1], 210.0, "below the first screen: the middle of the range, never the minimum");
+    }
 
     #[test]
     fn responsive_classes_cover_laptop_and_large_desktop_widths() {

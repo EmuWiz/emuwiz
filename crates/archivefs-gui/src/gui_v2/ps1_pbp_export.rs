@@ -53,7 +53,7 @@ fn confirmation_contents(
         disc_lines.len()
     ));
     egui::ScrollArea::vertical()
-        .max_height(160.0)
+        .max_height(160.0).min_scrolled_height(160.0)
         .show(ui, |ui| {
             for line in disc_lines {
                 ui.label(line);
