@@ -138,12 +138,123 @@ pub fn keeps_its_name(path: &Path) -> Option<&'static str> {
     Some(KEEPS_ITS_NAME_WHY)
 }
 
+/// Why a game on an arcade-machine system keeps its file name.
+pub const SYSTEM_KEEPS_ITS_NAME_WHY: &str = "arcade machine games keep the file name they have, because the emulator finds the game by it; only the title EmuWiz shows can change";
+
+/// Whether the games of `platform` keep their file names whatever the file is:
+/// an arcade machine (and so a laserdisc arcade game) is started by its set
+/// name, and its parent, clone, BIOS, CHD and video files are found by theirs.
+/// Decided by the game's system, never by the folder it sits in. Neo Geo CD
+/// is a disc system, not an arcade machine system, and is not listed.
+#[must_use]
+pub fn system_keeps_file_names(platform: Option<&str>) -> bool {
+    platform
+        .and_then(crate::canonical_platform_for_alias)
+        .is_some_and(|system| {
+            super::identity::ARCADE_MACHINE_SYSTEMS
+                .iter()
+                .any(|own| super::catalogue_recognition::same_platform(own, system))
+        })
+}
+
+/// [`name_policy`] for a game whose system is known (`None` when it is not).
+#[must_use]
+pub fn name_policy_for(path: &Path, platform: Option<&str>) -> NamePolicy {
+    if system_keeps_file_names(platform) {
+        NamePolicy::KeepsItsName
+    } else {
+        name_policy(path)
+    }
+}
+
+/// [`name_policy_by_name`] for a game whose system is known.
+#[must_use]
+pub fn name_policy_by_name_for(path: &Path, platform: Option<&str>) -> NamePolicy {
+    if system_keeps_file_names(platform) {
+        NamePolicy::KeepsItsName
+    } else {
+        name_policy_by_name(path)
+    }
+}
+
+/// [`keeps_its_name`] for a game whose system is known.
+#[must_use]
+pub fn keeps_its_name_for(path: &Path, platform: Option<&str>) -> Option<&'static str> {
+    if system_keeps_file_names(platform) {
+        return Some(SYSTEM_KEEPS_ITS_NAME_WHY);
+    }
+    keeps_its_name(path)
+}
+
+/// [`keeps_its_name_by_name`] for a game whose system is known.
+#[must_use]
+pub fn keeps_its_name_by_name_for(path: &Path, platform: Option<&str>) -> Option<&'static str> {
+    if system_keeps_file_names(platform) {
+        return Some(SYSTEM_KEEPS_ITS_NAME_WHY);
+    }
+    keeps_its_name_by_name(path)
+}
+
 /// Why a file that cannot be opened is left alone.
 pub const UNREADABLE_WHY: &str = "this file cannot be read right now, so EmuWiz cannot tell what kind of archive it is and leaves its name alone";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arcade_machine_systems_keep_their_file_names_wherever_the_file_is() {
+        for system in ["Arcade", "NeoGeo", "NeoGeo64", "Daphne"] {
+            for path in [
+                "/games/arcade/sf2.zip",
+                "/anywhere/odd folder/Street Fighter II.zip",
+                "/games/daphne/roms/cliff.zip",
+            ] {
+                let path = Path::new(path);
+                assert_eq!(
+                    name_policy_for(path, Some(system)),
+                    NamePolicy::KeepsItsName,
+                    "{system} {path:?}"
+                );
+                assert_eq!(
+                    name_policy_by_name_for(path, Some(system)),
+                    NamePolicy::KeepsItsName
+                );
+                assert_eq!(
+                    keeps_its_name_for(path, Some(system)),
+                    Some(SYSTEM_KEEPS_ITS_NAME_WHY)
+                );
+                assert_eq!(
+                    keeps_its_name_by_name_for(path, Some(system)),
+                    Some(SYSTEM_KEEPS_ITS_NAME_WHY)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_systems_and_unknown_systems_are_not_held_by_their_system() {
+        let path = Path::new("/games/x/Game.zip");
+        for system in [
+            Some("NES"),
+            Some("Sony PlayStation"),
+            Some("NeoGeo CD"),
+            Some("Neo Geo CD"),
+            None,
+        ] {
+            assert!(!system_keeps_file_names(system), "{system:?}");
+            assert_eq!(
+                name_policy_by_name_for(path, system),
+                NamePolicy::MayRename,
+                "{system:?}"
+            );
+        }
+        // A 7z or RAR is held whatever its system.
+        assert_eq!(
+            name_policy_by_name_for(Path::new("/g/Game.7z"), Some("NES")),
+            NamePolicy::KeepsItsName
+        );
+    }
 
     #[test]
     fn names_of_7z_and_rar_and_their_parts_keep_their_name() {

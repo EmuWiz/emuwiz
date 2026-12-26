@@ -65,6 +65,30 @@ pub struct GameRenamePreview {
     pub disc_set: Option<super::disc_set_rename::DiscSetRename>,
 }
 
+impl GameRenamePreview {
+    /// The system of the game being renamed, as the plan recorded it.
+    #[must_use]
+    pub fn platform_id(&self) -> Option<&str> {
+        self.plan
+            .entries
+            .iter()
+            .find(|entry| entry.source_path == self.source)
+            .and_then(|entry| entry.platform.as_deref())
+    }
+
+    /// [`crate::dat::rename_policy::name_policy`] with the game's system.
+    #[must_use]
+    pub fn name_policy(&self) -> crate::dat::rename_policy::NamePolicy {
+        crate::dat::rename_policy::name_policy_for(&self.source, self.platform_id())
+    }
+
+    /// Why this game keeps its file name, `None` when it may be renamed.
+    #[must_use]
+    pub fn keeps_its_name(&self) -> Option<&'static str> {
+        crate::dat::rename_policy::keeps_its_name_for(&self.source, self.platform_id())
+    }
+}
+
 /// A game's own folder renamed together with the game: the folder holds
 /// nothing else, so it moves with the file and the empty old folder goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2805,24 +2829,20 @@ fn apply_batch_inner(
     let kept = previews
         .iter()
         .filter(|preview| {
-            crate::dat::rename_policy::name_policy(&preview.source)
-                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+            preview.name_policy() == crate::dat::rename_policy::NamePolicy::KeepsItsName
         })
         .count();
     let allowed: Vec<&GameRenamePreview> = previews
         .iter()
         .copied()
-        .filter(|preview| {
-            crate::dat::rename_policy::name_policy(&preview.source)
-                == crate::dat::rename_policy::NamePolicy::MayRename
-        })
+        .filter(|preview| preview.name_policy() == crate::dat::rename_policy::NamePolicy::MayRename)
         .collect();
     let previews_all = previews;
     let previews = allowed.as_slice();
     let Some(first) = previews.first() else {
         let why = previews_all
             .iter()
-            .find_map(|preview| crate::dat::rename_policy::keeps_its_name(&preview.source))
+            .find_map(|preview| preview.keeps_its_name())
             .unwrap_or(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY);
         return Err(format!(
             "{kept} game(s) keep their file name: {why}. Nothing was changed."
@@ -5213,10 +5233,12 @@ pub(crate) fn refuse_arcade_set_in(
     let arcade_folder = folders
         .iter()
         .any(|folder| folder.path == source_root && folder.role == crate::SourceRole::ArcadeRomset);
+    // Every arcade-machine system, by the game's system and not by where the
+    // file sits: Arcade, Neo Geo cartridge sets and laserdisc arcade games.
     let arcade_platform = matches!(
         resolution,
         crate::platform::identity::PlatformIdentityResolution::Resolved { platform, .. }
-            if platform.eq_ignore_ascii_case("arcade")
+            if crate::dat::rename_policy::system_keeps_file_names(Some(&platform[..]))
     );
     if arcade_folder || arcade_platform {
         return Err("Arcade games must keep their set name (MAME and FBNeo find them by it), so this one cannot be renamed. Nothing was changed.".into());

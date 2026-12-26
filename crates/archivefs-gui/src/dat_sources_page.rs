@@ -5891,8 +5891,10 @@ impl DatSourcesPageState {
                             path.file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
-                            archivefs_core::dat::rename_policy::keeps_its_name(path)
-                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY),
+                            // Not a 7z or RAR: held by its system.
+                            archivefs_core::dat::rename_policy::keeps_its_name(path).unwrap_or(
+                                archivefs_core::dat::rename_policy::SYSTEM_KEEPS_ITS_NAME_WHY,
+                            ),
                         )
                     })
                     .collect();

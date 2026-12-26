@@ -235,6 +235,14 @@ pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
         && a.ctime_nsec() == b.ctime_nsec()
 }
 
+/// Whether `platform` is a system whose games are arcade machines
+/// ([`super::identity::ARCADE_MACHINE_SYSTEMS`]).
+pub(crate) fn is_arcade_machine_system(platform: &str) -> bool {
+    super::identity::ARCADE_MACHINE_SYSTEMS
+        .iter()
+        .any(|system| super::catalogue_recognition::same_platform(system, platform))
+}
+
 /// Whether the frozen catalogue is for `platform`, from its own header.
 ///
 /// An ordinary game list must name `platform`. Any other header is only
@@ -249,6 +257,10 @@ pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 fn catalogue_is_for(parsed: &ParsedDat, platform: &str, chosen: Option<&str>) -> bool {
     use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
     let ecosystem = Some(parsed.source.ecosystem);
+    // A MAME arcade list is the list for every arcade-machine system.
+    if parsed.source.ecosystem == DatEcosystem::MAMEArcade && is_arcade_machine_system(platform) {
+        return true;
+    }
     let chosen_here = || {
         chosen
             .and_then(crate::canonical_platform_for_alias)
@@ -317,10 +329,14 @@ fn catalogue_fits(
         // The same rule as recognition: equivalent ids (PC Engine and
         // TurboGrafx-16) name one system.
         .is_some_and(|p| !super::catalogue_recognition::same_platform(p, platform))
+        // A MAME arcade list assigned to one arcade-machine system serves
+        // every arcade-machine system.
+        && !(parsed.source.ecosystem == DatEcosystem::MAMEArcade
+            && is_arcade_machine_system(platform))
     {
         return Err("Assigned and parsed catalogue platforms disagree.".into());
     }
-    if parsed.source.ecosystem == DatEcosystem::MAMEArcade {
+    if parsed.source.ecosystem == DatEcosystem::MAMEArcade && !is_arcade_machine_system(platform) {
         return Err(
             "Use the existing MAME collection health workflow for arcade set verification.".into(),
         );

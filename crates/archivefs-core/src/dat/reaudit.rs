@@ -1136,9 +1136,25 @@ fn catalogues_for(
             "the catalogue is not a single readable file with a content digest".into(),
         )
     };
-    let candidates = match for_platform(platform) {
+    // A MAME arcade list lists every arcade machine, so it is the catalogue of
+    // every arcade-machine system (a laserdisc arcade game is a MAME machine
+    // listed under its own set name). It stays assigned to Arcade; it is used
+    // for the others through this rule, matched by member hashes like any list.
+    let arcade_machines = super::library_verification::is_arcade_machine_system(platform);
+    let mut first = for_platform(platform);
+    if arcade_machines
+        && matches!(
+            first,
+            Err(CatalogueResolveError::NoCatalogueForPlatform { .. })
+        )
+        && let Ok(mame) = for_platform("Arcade")
+        && mame.ecosystem == super::model::DatEcosystem::MAMEArcade
+    {
+        first = Ok(mame);
+    }
+    let candidates = match first {
         Ok(resolved) => {
-            if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade {
+            if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade && !arcade_machines {
                 return Err(FirstMatchWait::CatalogueUnusable(
                     "arcade sets are checked with the MAME collection tools".into(),
                 ));
@@ -1201,7 +1217,7 @@ fn catalogues_for(
         let resolved = resolve(&source_id).map_err(|why| {
             FirstMatchWait::CatalogueUnusable(format!("{name} cannot be read now: {why}"))
         })?;
-        if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade {
+        if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade && !arcade_machines {
             return Err(FirstMatchWait::CatalogueUnusable(
                 "arcade sets are checked with the MAME collection tools".into(),
             ));

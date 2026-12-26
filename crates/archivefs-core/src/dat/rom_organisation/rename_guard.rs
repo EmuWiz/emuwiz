@@ -396,8 +396,10 @@ pub fn bulk_save_entries(
         // A 7z or RAR keeps its file name, so its saves keep theirs: saves
         // follow only a game that is really renamed.
         if entry.destination_path.file_name() != entry.source_path.file_name()
-            && crate::dat::rename_policy::name_policy(&entry.source_path)
-                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+            && crate::dat::rename_policy::name_policy_for(
+                &entry.source_path,
+                entry.platform.as_deref(),
+            ) == crate::dat::rename_policy::NamePolicy::KeepsItsName
         {
             continue;
         }

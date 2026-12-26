@@ -412,6 +412,12 @@ pub fn negative_dat_result_applies(
     let Some(item) = item_platform.and_then(crate::canonical_platform_for_alias) else {
         return false;
     };
+    // A MAME arcade list names machines, not a system, but it lists every
+    // arcade machine: for a game on an arcade-machine system it is the list
+    // that would hold the game, so "not in it" says something.
+    if ecosystem == Some(DatEcosystem::MAMEArcade) && ARCADE_MACHINE_SYSTEMS.contains(&item) {
+        return true;
+    }
     match dat_platform_from_catalogue_names(catalogue_names, ecosystem) {
         DatPlatformIdentity::Resolved { platform, .. } => {
             platform == item || equivalent_platform_ids(&platform).contains(&item)

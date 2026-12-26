@@ -492,8 +492,10 @@ fn derive_proposal(
     // row that would really change the name is refused: one already named
     // right stays "correct".
     if proposed_basename.is_some()
-        && let Some(why) =
-            crate::dat::rename_policy::keeps_its_name_by_name(Path::new(&entry.local_path))
+        && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+            Path::new(&entry.local_path),
+            context.platform,
+        )
     {
         state = ProposalState::Unsupported;
         proposed_basename = None;
@@ -718,8 +720,10 @@ fn derive_outer_archive_proposals(
         // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
         // stays visible and counted. One already named right stays "correct".
         if proposed_basename.is_some()
-            && let Some(why) =
-                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+                &archive.archive_path,
+                context.platform,
+            )
         {
             state = ProposalState::Unsupported;
             proposed_basename = None;
@@ -868,8 +872,10 @@ fn derive_combined_archive_proposals(
         // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
         // stays visible and counted. One already named right stays "correct".
         if proposed_basename.is_some()
-            && let Some(why) =
-                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+                &archive.archive_path,
+                context.platform,
+            )
         {
             state = ProposalState::Unsupported;
             proposed_basename = None;
