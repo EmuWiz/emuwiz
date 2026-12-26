@@ -25,8 +25,8 @@
 //! - no writable mount of its namespace exposes any place this process keeps
 //!   Undo state in or is changing: the profile roots, every journal folder
 //!   and every game folder of the work in hand;
-//! - none of its open descriptors, nor its working directory, is in such a
-//!   place, and no descriptor is on a folder that contains one (an open
+//! - no descriptor opened on a mount that is not its own, nor its working
+//!   directory, is in such a place, and no such descriptor is on a folder that contains one (an open
 //!   folder handed down from outside the jail reaches everything below it);
 //! - none of those places is on a FUSE or union filesystem, whose real
 //!   storage a mount of another device could alias;
@@ -36,9 +36,9 @@
 //!   closes files all the time, and demanding an unchanged list closed the
 //!   gate of the installed EmuWiz at random whenever a sandboxed copy was busy
 //!   (two bulk renames cut off, 2026-12-26). Nothing is lost by it: what the
-//!   peer opens through its own mounts is harmless by the mounts, and a
-//!   descriptor handed down from outside stays open until it is closed, so it
-//!   is seen and judged.
+//!   peer opens through its own mounts is decided by those mounts, which hold
+//!   still, and a descriptor handed down from outside stays open until it is
+//!   closed, so it is seen and judged.
 //!
 //! Every writable mount counts, reachable or shadowed: the check never tries
 //! to work out which mount is on top. Anything unreadable, unparsable or
@@ -316,25 +316,39 @@ struct Openings {
 fn openings(process: &Path) -> Option<Openings> {
     let working_folder = std::fs::read_link(process.join("cwd")).ok()?;
     let mut handles = Vec::new();
-    for entry in std::fs::read_dir(process.join("fd")).ok()? {
+    'descriptors: for entry in std::fs::read_dir(process.join("fd")).ok()? {
         let entry = entry.ok()?;
-        let target = match std::fs::read_link(entry.path()) {
-            Ok(target) => target,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+        let link = || match std::fs::read_link(entry.path()) {
+            Ok(target) => Some(Some(target)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
         };
-        let mount = descriptor_mount(&process.join("fdinfo").join(entry.file_name()));
-        match std::fs::read_link(entry.path()) {
-            Ok(again) if again == target => handles.push((target, mount?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return None,
+        // Its number may be given to the next file at any moment: only this
+        // descriptor is read again then, not the whole list.
+        for _ in 0..DESCRIPTOR_READS {
+            let Some(target) = link()? else {
+                continue 'descriptors;
+            };
+            let mount = descriptor_mount(&process.join("fdinfo").join(entry.file_name()));
+            match link()? {
+                None => continue 'descriptors,
+                Some(again) if again == target => {
+                    handles.push((target, mount?));
+                    continue 'descriptors;
+                }
+                Some(_) => {}
+            }
         }
+        return None;
     }
     Some(Openings {
         working_folder,
         handles,
     })
 }
+
+/// How often one descriptor is read while its number changes hands.
+const DESCRIPTOR_READS: usize = 16;
 
 /// The `mnt_id:` line of a descriptor's `fdinfo`.
 fn descriptor_mount(fdinfo: &Path) -> Option<u64> {
@@ -513,7 +527,18 @@ impl Inspector<'_> {
             {
                 return Err(Conflict("it has a file or folder of this process open"));
             }
-            for (handle, _) in open.handles.iter().filter(|(path, _)| path.is_absolute()) {
+            // Opened through one of its own mounts (its mount id is in the
+            // peer's table): what it can do with it is what that mount
+            // allows, and every one was shown above to be read-only or
+            // elsewhere. So a sandboxed copy that lists `/mnt` or reads a file
+            // of ours through its read-only view is no writer. Only what was
+            // opened on a mount that is not its own can reach further.
+            let handed_down = |mount: &u64| !before.mounts.iter().any(|own| own.id == *mount);
+            for (handle, _) in open
+                .handles
+                .iter()
+                .filter(|(path, mount)| path.is_absolute() && handed_down(mount))
+            {
                 if places.iter().any(|place| handle.starts_with(&place.host)) {
                     return Err(Conflict("it has a file or folder of this process open"));
                 }

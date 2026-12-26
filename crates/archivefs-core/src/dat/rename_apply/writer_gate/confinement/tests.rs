@@ -706,7 +706,7 @@ fn a_busy_jail_that_opens_and_closes_its_own_files_does_not_close_the_gate() {
 fn a_file_of_ours_opened_between_the_readings_still_closes_the_gate() {
     let f = Fixture::new();
     let journal = f.data().join("journal.json");
-    assert!(!f.confined_with(&[], || f.fd("11", &journal, 903)));
+    assert!(!f.confined_with(&[], || f.fd("11", &journal, 22)));
     assert!(!f.confined(), "and stays open");
     f.close("11");
     assert!(!f.confined_with(&[], || f.fd("11", "/", 22)));
@@ -715,4 +715,24 @@ fn a_file_of_ours_opened_between_the_readings_still_closes_the_gate() {
         std::fs::remove_file(f.peer().join("cwd")).unwrap();
         symlink(f.data(), f.peer().join("cwd")).unwrap();
     }));
+}
+
+/// A sandboxed copy sees the whole computer through its read-only root. It
+/// may look at any folder there, one above ours included, without being taken
+/// for a writer; the same folder handed down from outside still counts, and
+/// so does a writable mount that reaches ours.
+#[test]
+fn looking_through_its_own_read_only_mounts_does_not_close_the_gate() {
+    let f = Fixture::new();
+    let home = f.ours.path().canonicalize().unwrap();
+    let journal = f.data().join("journal.json");
+    for seen in [Path::new("/"), home.as_path(), journal.as_path()] {
+        f.fd("15", seen, 900);
+        assert!(f.confined(), "{}", seen.display());
+        f.fd("15", seen, 22);
+        assert!(!f.confined(), "handed down: {}", seen.display());
+    }
+    f.fd("15", &journal, 950);
+    f.mounts(&f.jail(&f.rw_bind(&f.data())));
+    assert!(!f.confined(), "through a writable mount");
 }
