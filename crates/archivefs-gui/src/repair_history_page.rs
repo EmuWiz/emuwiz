@@ -1761,7 +1761,8 @@ fn show_clear_confirmation_dialog(ui: &mut egui::Ui, state: &mut RepairHistoryPa
             );
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
-                .max_height(160.0).min_scrolled_height(160.0)
+                .max_height(160.0)
+                .min_scrolled_height(160.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for id in &ids {

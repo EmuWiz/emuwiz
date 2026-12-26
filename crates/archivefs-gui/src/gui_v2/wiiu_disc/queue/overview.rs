@@ -125,7 +125,8 @@ pub(super) fn show(ui: &mut egui::Ui, c: &mut Controller) -> bool {
         ui.small("Start includes the items waiting now. Later additions or retries wait for another Start. A failed, cancelled or interrupted item pauses the remaining queue.");
         egui::ScrollArea::vertical()
             .id_salt("converter-durable-items")
-            .max_height(380.0).min_scrolled_height(380.0)
+            .max_height(380.0)
+            .min_scrolled_height(380.0)
             .show(ui, |ui| {
                 for job in ordered {
                     ui.push_id(("converter-job", job.id), |ui| {

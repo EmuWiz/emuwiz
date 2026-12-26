@@ -630,7 +630,8 @@ impl ArchiveFsApp {
                     ui.available_height().min(romm_window_body_cap(maximum)),
                     footer_height,
                 );
-                egui::ScrollArea::vertical().min_scrolled_height(200.0)
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(200.0)
                     .id_salt("romm_configuration_body")
                     .scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
@@ -739,7 +740,8 @@ impl ArchiveFsApp {
                     ui.available_height().min(romm_window_body_cap(maximum)),
                     footer_height,
                 );
-                egui::ScrollArea::vertical().min_scrolled_height(200.0)
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(200.0)
                     .id_salt("romm_browse_body")
                     .scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,

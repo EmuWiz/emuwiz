@@ -320,7 +320,8 @@ impl Controller {
                     let height = ui.text_style_height(&egui::TextStyle::Body);
                     egui::ScrollArea::vertical()
                         .id_salt("verification-unchecked")
-                        .max_height(180.0).min_scrolled_height(180.0)
+                        .max_height(180.0)
+                        .min_scrolled_height(180.0)
                         .show_rows(ui, height, t.unchecked.len(), |ui, range| {
                             for i in range {
                                 let item = &t.unchecked[i];

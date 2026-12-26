@@ -656,7 +656,8 @@ fn links(ui: &mut egui::Ui, state: &mut State, report: &ReconciliationReport) {
         .collect();
     egui::ScrollArea::vertical()
         .id_salt("collection_reconcile_link_groups")
-        .max_height(180.0).min_scrolled_height(180.0)
+        .max_height(180.0)
+        .min_scrolled_height(180.0)
         .show(ui, |ui| {
             for group in &groups {
                 ui.horizontal_wrapped(|ui| {

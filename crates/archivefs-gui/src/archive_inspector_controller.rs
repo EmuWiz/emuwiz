@@ -672,7 +672,8 @@ pub(crate) fn show_archive_inspector_panel(
             let widths = [state.path_column_width, INSPECTOR_DETAILS_COLUMN_WIDTH];
 
             let body_height = ui.available_height().max(row_height);
-            egui::ScrollArea::vertical().min_scrolled_height(200.0)
+            egui::ScrollArea::vertical()
+                .min_scrolled_height(200.0)
                 .id_salt("inspector_entries_vertical")
                 .max_height(body_height)
                 .auto_shrink([false, false])
