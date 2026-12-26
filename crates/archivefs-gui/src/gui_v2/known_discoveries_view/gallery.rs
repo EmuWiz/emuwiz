@@ -827,17 +827,21 @@ impl KnownView {
         let mut open = true;
         let mut want = None;
         let screen = ctx.screen_rect().size();
-        let (title, width) = if entry.restoration.is_some() {
-            ("Restoration", (screen.x * 0.8).min(1100.0))
+        let title = if entry.restoration.is_some() {
+            "Restoration"
         } else {
-            ("Exhibit", (screen.x * 0.6).min(760.0))
+            "Exhibit"
         };
+        let (width, height) = exhibit_window_size(screen, entry.restoration.is_some());
         // Always in the middle of the window, tall enough to read, never in a
-        // corner: the exhibit is what the player just asked to see.
+        // corner: the exhibit is what the player just asked to see. It opens at
+        // a reading height instead of shrinking to the first screenful of its
+        // content (a narrow, short box with the card scrolling inside it).
         let window = crate::ui::components::centered_window(title)
             .open(&mut open)
             .default_width(width)
-            .max_height(screen.y * 0.8)
+            .default_height(height)
+            .max_height(screen.y * 0.9)
             .vscroll(true);
         window.show(ctx, |ui| {
             let mut env = RowEnv {
@@ -859,6 +863,19 @@ impl KnownView {
             self.gallery.open = None;
         }
     }
+}
+
+/// The size an exhibit (or restoration) window opens at in a window of
+/// `screen` points: wide enough for the card's text and pictures, tall enough
+/// to read without scrolling at once, and never more than the window allows.
+pub(super) fn exhibit_window_size(screen: egui::Vec2, restoration: bool) -> (f32, f32) {
+    let width = if restoration {
+        (screen.x * 0.8).min(1100.0)
+    } else {
+        (screen.x * 0.65).clamp(480.0, 1000.0).min(screen.x)
+    };
+    let height = (screen.y * 0.75).clamp(360.0, 900.0).min(screen.y * 0.9);
+    (width, height)
 }
 
 #[cfg(test)]
@@ -937,6 +954,15 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn the_exhibit_window_opens_wide_and_tall_in_a_large_window() {
+        let (width, height) = exhibit_window_size(egui::vec2(2200.0, 1200.0), false);
+        assert!(width >= 900.0 && width <= 1000.0, "{width}");
+        assert!(height >= 800.0, "{height}");
+        let (small_w, small_h) = exhibit_window_size(egui::vec2(700.0, 500.0), false);
+        assert!(small_w <= 700.0 && small_h <= 450.0, "{small_w} x {small_h}");
     }
 
     /// The exhibit window once opened in the top left corner, over the sidebar.
