@@ -1148,6 +1148,9 @@ pub(super) const SAVE_VAULT_PURPOSE: &str = "Restore PS2 memory-card saves in th
 pub(super) const RESTORE_FROM_GAME: &str = "Restore it from its game's Saves & States.";
 /// A save or state no game is tied to: one line, the rule on hover.
 pub(super) const NOT_MATCHED: &str = "Not matched to a game yet.";
+/// Under a save whose memory card needs review.
+pub(super) const CARD_NEEDS_REVIEW: &str =
+    "Its memory card needs review: see the card's own row for what was found.";
 pub(super) const NOT_MATCHED_WHY: &str = "A file name alone is never proof: at most it lists a save on a game's page as \"Matched by filename\", not verified.";
 
 /// The page scrolls as one, so a save's restore points and actions sit
@@ -1909,6 +1912,10 @@ fn show_records(
         .iter()
         .map(|record| super::card_restore::card_location(record, &inventory.records))
         .collect();
+    // Cards whose own check found a problem, from the whole inventory (a
+    // filter may hide the card's row): the saves listed from them say so
+    // (dev.10.8-r1 look: a save on a damaged card read like any other).
+    let cards_to_review = cards_needing_review(&inventory.records);
     let records: Vec<PersistentStateRecord> = records.into_iter().cloned().collect();
     // Cheat-tracking failures are shown per game below; the rest are
     // location warnings.
@@ -1970,6 +1977,10 @@ fn show_records(
                             imagery: &mut app.imagery,
                             artwork: &mut app.artwork,
                             state_target: state_target.as_ref(),
+                            card_needs_review: record
+                                .container_path
+                                .as_deref()
+                                .is_some_and(|card| cards_to_review.contains(card)),
                         },
                     );
                     if not_checked_now(record) {
@@ -2044,6 +2055,21 @@ fn show_records(
             }
         });
     }
+}
+
+/// The memory cards whose own check left a warning.
+fn cards_needing_review(
+    records: &[PersistentStateRecord],
+) -> std::collections::HashSet<std::path::PathBuf> {
+    records
+        .iter()
+        .filter(|card| {
+            card.state_type == PersistentStateType::MemoryCard
+                && card.container_path.is_none()
+                && !card.warnings.is_empty()
+        })
+        .map(|card| card.path.clone())
+        .collect()
 }
 
 /// Whether a card says "Not matched to a game yet": never for a save tied to
@@ -3302,6 +3328,9 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                         .color(crate::ui::theme::blue::SECONDARY_TEXT),
                 );
                 ui.label(egui::RichText::new(kind.description()).size(page_kit::BODY));
+                if kind == SaveKind::SaveOnCard && row.card_needs_review {
+                    ui.colored_label(theme::warning(ui), CARD_NEEDS_REVIEW);
+                }
                 // A save the player confirmed is theirs to vouch for: its card
                 // says so (below) instead of "Not matched" (real run 2026-12-22).
                 let confirmed_by_player = record
@@ -3353,7 +3382,11 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
             ui.label(format!("Path: {}", record.path.display()));
             ui.label(format!(
                 "State type: {}",
-                state_type_label(record.state_type)
+                if kind == SaveKind::SaveOnCard {
+                    kind.heading()
+                } else {
+                    state_type_label(record.state_type)
+                }
             ));
             ui.label(format!(
                 "Portability: {}",
@@ -3435,6 +3468,8 @@ pub(super) struct RowContext<'a> {
     /// details (under Advanced: owner 2026-12-26, the block was repeated in
     /// full under every state).
     pub state_target: Option<&'a super::save_state_guidance::Context>,
+    /// A save inside a card whose own check found a problem.
+    pub card_needs_review: bool,
 }
 
 /// The game's cover from local artwork only (never a provider request), or
@@ -4083,6 +4118,40 @@ mod tests {
             .warnings
             .push("file exceeds bounded hash limit".into());
         assert_eq!(compatibility_label(&warned).0, "Restore unavailable");
+    }
+
+    /// dev.10.8-r1 look: "Why this is blocked: No running emulator was
+    /// detected" under a greyed card snapshot button while a restore step
+    /// was open on another card. A save on a card whose check found a
+    /// problem said nothing about it.
+    #[test]
+    fn blocked_card_snapshot_and_a_damaged_cards_save_say_what_is_really_so() {
+        use super::super::card_restore::{ANOTHER_RESTORE_OPEN, create_blocked_reason};
+        use archivefs_core::save_snapshots::EmulatorUseStatus;
+        assert_eq!(
+            create_blocked_reason(false, Some(EmulatorUseStatus::NotDetected)),
+            ANOTHER_RESTORE_OPEN
+        );
+        let running = create_blocked_reason(false, Some(EmulatorUseStatus::Running));
+        assert!(running.contains("is running"), "{running}");
+        let unknown = create_blocked_reason(true, None);
+        assert!(!unknown.contains("No running emulator"), "{unknown}");
+
+        let mut sound = record_at("/saves/memcards/Mcd003.ps2");
+        sound.state_type = PersistentStateType::MemoryCard;
+        let mut damaged = record_at("/saves/memcards/Mcd004.ps2");
+        damaged.state_type = PersistentStateType::MemoryCard;
+        damaged
+            .warnings
+            .push("Some saves on this card have structural warnings".into());
+        let mut on_damaged = record_at("/saves/memcards/Mcd004.ps2");
+        on_damaged.container_path = Some("/saves/memcards/Mcd004.ps2".into());
+        on_damaged
+            .warnings
+            .push("validated PS2 card save directory: BASLUS-1".into());
+        let review = cards_needing_review(&[sound, damaged, on_damaged]);
+        assert_eq!(review.len(), 1);
+        assert!(review.contains(std::path::Path::new("/saves/memcards/Mcd004.ps2")));
     }
 
     fn record_at(path: &str) -> PersistentStateRecord {
