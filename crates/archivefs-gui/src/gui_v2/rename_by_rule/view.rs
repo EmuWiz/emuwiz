@@ -794,7 +794,13 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 .color(blue::SECONDARY_TEXT),
         );
     }
-    // The way out of a dead end sits right under the line that names it.
+    // The way out of a dead end sits right under the line that names it:
+    // first each system whose list is known by name, then any other.
+    if matches!(state.kind, super::RuleKind::Catalogue)
+        && let Some(asked) = super::catalogue_route::show(ui, state, busy)
+    {
+        state.route_asked = Some(asked);
+    }
     if matches!(state.kind, super::RuleKind::Catalogue)
         && super::check_games::show_no_catalogue(ui, state)
     {

@@ -211,6 +211,20 @@ impl CheckGames {
             .map(|(_, summary)| summary)
     }
 
+    /// Test seam: what a check found for one game.
+    #[cfg(test)]
+    pub fn set_outcome(&mut self, path: PathBuf, outcome: GameOutcome) {
+        self.outcomes.insert(path, outcome);
+    }
+
+    /// Forgets what the last check found for these games: their list has
+    /// changed, so it no longer holds and they may be checked again.
+    pub fn forget(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            self.outcomes.remove(path);
+        }
+    }
+
     pub fn cancel(&self) {
         if let Some(r) = &self.running {
             r.cancel.store(true, Ordering::Relaxed);
@@ -507,6 +521,8 @@ pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
     let mut systems: Vec<String> = from_check
         .chain(known)
         .filter(|platform| !platform.is_empty())
+        // Named in a box of its own, with its way to the list.
+        .filter(|platform| !super::catalogue_route::has_box(state, platform))
         .map(|platform| archivefs_core::platform::display_name_for(platform).to_owned())
         .collect();
     systems.sort();
@@ -528,6 +544,7 @@ pub(super) fn first_system_without_catalogue(state: &RuleState) -> Option<String
     let mut systems: Vec<&str> = from_check
         .chain(known)
         .filter(|platform| !platform.is_empty())
+        .filter(|platform| !super::catalogue_route::has_box(state, platform))
         .collect();
     systems.sort_unstable();
     systems.first().map(|system| (*system).to_owned())
@@ -550,7 +567,11 @@ pub(super) fn no_catalogue_sentence(systems: &[String]) -> String {
 /// Shows that sentence with the button; true when the button is pressed.
 pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
     let systems = systems_without_catalogue(state);
-    if systems.is_empty() && !needs_a_catalogue(state) {
+    let boxed = state
+        .needed_lists
+        .keys()
+        .any(|platform| super::catalogue_route::has_box(state, platform));
+    if systems.is_empty() && (boxed || !needs_a_catalogue(state)) {
         return false;
     }
     ui.label(no_catalogue_sentence(&systems));
@@ -594,28 +615,6 @@ fn known_without_catalogue(state: &RuleState) -> bool {
         })
         .peekable();
     known.peek().is_some() && known.all(|platform| state.no_catalogue_for.contains(platform))
-}
-
-/// The systems among `platforms` that no installed catalogue covers; empty
-/// when the installed list cannot be read, because nothing is then proven.
-pub(super) fn systems_with_no_catalogue_installed<'a>(
-    platforms: impl Iterator<Item = &'a String>,
-) -> std::collections::BTreeSet<String> {
-    use archivefs_core::dat::catalogue_support::{CatalogueSupport, platform_catalogue_support};
-    let Some(inventory) = crate::dat_catalogue_picker::reference_inventory() else {
-        return Default::default();
-    };
-    let failed = std::collections::BTreeSet::new();
-    platforms
-        .filter(|platform| {
-            !platform.is_empty() && platform.as_str() != crate::gui_v2::library::UNKNOWN_PLATFORM
-        })
-        .filter(|platform| {
-            platform_catalogue_support(platform, &inventory, &failed).state
-                != CatalogueSupport::InstalledWorking
-        })
-        .cloned()
-        .collect()
 }
 
 /// Mr Wizzy's line for that dead end: it agrees with what the check just said.

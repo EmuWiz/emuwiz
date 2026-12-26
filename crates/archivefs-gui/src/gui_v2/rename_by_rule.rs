@@ -479,6 +479,28 @@ pub(super) struct RuleState {
     /// Systems of these games with no catalogue installed, known before any
     /// check from what is installed (empty when that cannot be proven).
     no_catalogue_for: std::collections::BTreeSet<String>,
+    /// The main list each system of these games still needs, read with
+    /// `no_catalogue_for` (a disc system's Redump list for CHD images while
+    /// only its TOSEC list is there, say).
+    needed_lists:
+        std::collections::BTreeMap<String, archivefs_core::dat::catalogue_support::NeededCatalogue>,
+    /// Installed lists of these systems that cannot be used, named on the page.
+    unusable_lists: std::collections::BTreeMap<String, Vec<crate::dat_catalogue_picker::Unusable>>,
+    /// Systems no catalogue is known for: nobody is sent to look for one.
+    no_list_known: std::collections::BTreeSet<String>,
+    /// System -> the list of it that arrived since its games were checked:
+    /// their check is offered again.
+    lists_arrived: std::collections::BTreeMap<String, String>,
+    /// The person went to the catalogues from here: what is installed is read
+    /// again when this page is next drawn.
+    pub(super) away_for_catalogues: bool,
+    /// A list downloaded for this system is on its way into the catalogue
+    /// list; its games are checked once it is there.
+    entering: Option<String>,
+    /// What the person pressed in a system's box, for the app to do.
+    pub(super) route_asked: Option<catalogue_route::RouteAction>,
+    /// The list being downloaded for this system at the person's request.
+    getting: Option<(String, Receiver<super::dat_auto_update::CatalogueRun>)>,
     /// Each game's library id, for its cover.
     art_ids: std::collections::HashMap<std::path::PathBuf, i64>,
     pub find: String,
@@ -667,11 +689,15 @@ impl RuleState {
         if !self.platforms.values().any(|name| *name == self.system) {
             self.system.clear();
         }
-        self.no_catalogue_for = if cfg!(test) {
+        let needs = if cfg!(test) {
             Default::default()
         } else {
-            check_games::systems_with_no_catalogue_installed(self.platforms.values())
+            catalogue_route::read_needs(self.platforms.values())
         };
+        self.no_catalogue_for = needs.none_for;
+        self.no_list_known = needs.unknown;
+        self.needed_lists = needs.needed;
+        self.unusable_lists = needs.unusable;
         std::thread::spawn(move || {
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
@@ -1197,6 +1223,22 @@ impl RuleState {
         self.undoing = Some(receiver);
     }
 
+    /// A list Rename Games asked for is on its way into the catalogue list.
+    pub(super) fn entering_list(&self) -> bool {
+        self.entering.is_some()
+    }
+
+    /// Checks again exactly the games of `platform` that waited for its list.
+    fn recheck_system(&mut self, platform: &str) {
+        let paths = catalogue_route::waiting_for_list(self, platform);
+        self.lists_arrived.remove(platform);
+        self.check_games.forget(&paths);
+        match self.locations() {
+            Ok((database, _, _)) => self.check_games.start(database, paths),
+            Err(reason) => self.message = Some(reason),
+        }
+    }
+
     fn platform_of(&self, path: &std::path::Path) -> &str {
         self.platforms.get(path).map_or("", String::as_str)
     }
@@ -1437,6 +1479,25 @@ impl App {
             // The Organise Library page is moving games or putting them back.
             || self.folder_check.organise.changing();
         self.interrupted_rename_card(ui, busy);
+        self.poll_rename_list(ui.ctx());
+        if std::mem::take(&mut self.rename_rule.away_for_catalogues) {
+            // Back from the catalogues: what is there now. A system whose
+            // list arrived is offered its check again.
+            if !cfg!(test) {
+                let now = catalogue_route::read_needs(self.rename_rule.platforms.values());
+                catalogue_route::take_new_needs(&mut self.rename_rule, now);
+            }
+            if let Some(platform) = self.rename_rule.entering.take() {
+                if self.rename_rule.lists_arrived.contains_key(&platform) {
+                    self.rename_rule.recheck_system(&platform);
+                } else {
+                    let display = archivefs_core::platform::display_name_for(&platform);
+                    self.rename_rule.message = Some(format!(
+                        "The list was added to your catalogues, but EmuWiz could not yet tell that it is for {display}. Look at it in DAT Catalogues, where its system can be set."
+                    ));
+                }
+            }
+        }
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {
@@ -1465,7 +1526,11 @@ impl App {
             },
         );
         self.rename_rule.art_ids = ids;
+        if let Some(asked) = self.rename_rule.route_asked.take() {
+            self.rename_route(asked);
+        }
         if actions.open_catalogues {
+            self.rename_rule.away_for_catalogues = true;
             match check_games::first_system_without_catalogue(&self.rename_rule) {
                 Some(system) => self.open_catalogue_for_system(
                     &system,
@@ -1733,6 +1798,93 @@ fn keeps_name(row: &RuleRow) -> bool {
     })
 }
 
+impl super::App {
+    /// What the person pressed in a system's box on Rename Games.
+    fn rename_route(&mut self, asked: catalogue_route::RouteAction) {
+        use catalogue_route::RouteAction;
+        match asked {
+            RouteAction::Import(platform, path) => {
+                // The catalogue page imports it (its own check, save and
+                // Undo), on this system, with the way back here.
+                self.review.dat_pending_add = Some(path);
+                self.rename_rule.away_for_catalogues = true;
+                self.open_catalogue_for_system(
+                    &platform,
+                    (super::routes::Route::RenameGames, "Back to Rename Games"),
+                );
+            }
+            RouteAction::Get(platform) => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                if !cfg!(test) {
+                    let asked = platform.clone();
+                    super::backend::spawn_worker(move || {
+                        let _ = sender
+                            .send(super::dat_auto_update::production_catalogues(Some(&asked)));
+                    });
+                }
+                self.rename_rule.message = None;
+                self.rename_rule.getting = Some((platform, receiver));
+            }
+            RouteAction::Recheck(platform) => self.rename_rule.recheck_system(&platform),
+            RouteAction::Open(platform) => {
+                self.rename_rule.away_for_catalogues = true;
+                self.open_catalogue_for_system(
+                    &platform,
+                    (super::routes::Route::RenameGames, "Back to Rename Games"),
+                );
+            }
+        }
+    }
+
+    /// Every frame on Rename Games: a finished download joins the catalogue
+    /// list.
+    fn poll_rename_list(&mut self, context: &egui::Context) {
+        let Some((platform, receiver)) = &self.rename_rule.getting else {
+            return;
+        };
+        let run = match receiver.try_recv() {
+            Ok(run) => run,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                context.request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the download stopped unexpectedly".into())
+            }
+        };
+        let platform = platform.clone();
+        self.rename_rule.getting = None;
+        match run {
+            Ok(report) if !report.added.is_empty() => {
+                self.rename_rule.entering = Some(platform);
+                self.enter_catalogues_for_rename(report.added);
+                context.request_repaint();
+            }
+            run => {
+                self.rename_rule.message =
+                    Some(super::identity_review_page::get_catalogue::failure(&run));
+            }
+        }
+    }
+
+    /// The list Rename Games asked for is in the catalogue list, or not.
+    pub(super) fn rename_list_entered(
+        &mut self,
+        result: Result<super::identity_review_page::get_catalogue::InList, String>,
+    ) {
+        match result {
+            // Read again on the next frame; its games are checked then.
+            Ok(_) => self.rename_rule.away_for_catalogues = true,
+            Err(why) => {
+                self.rename_rule.entering = None;
+                self.rename_rule.message =
+                    Some(super::identity_review_page::get_catalogue::not_added(&why));
+            }
+        }
+    }
+}
+
+mod catalogue_route;
 mod check_games;
 mod permissions;
 pub(super) mod titles;
