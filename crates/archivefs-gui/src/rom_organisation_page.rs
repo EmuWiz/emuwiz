@@ -5204,7 +5204,7 @@ fn show_plan(
             let row_height = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::vertical()
                 .id_salt("apply-confirmation-changes")
-                .max_height(260.0)
+                .max_height(260.0).min_scrolled_height(260.0)
                 .show_rows(ui, row_height, changes.len(), |ui, range| {
                     for (entry, line) in &changes[range] {
                         let shown = state.shows(entry);

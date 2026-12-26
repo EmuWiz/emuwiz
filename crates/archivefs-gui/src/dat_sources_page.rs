@@ -16575,7 +16575,7 @@ fn show_rename_apply_review_and_outcome(
             );
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
-                .max_height(220.0)
+                .max_height(220.0).min_scrolled_height(220.0)
                 .id_salt("dat-apply-review-rows")
                 .show(ui, |ui| {
                     for row in &review.rows {
@@ -16673,7 +16673,7 @@ fn show_rename_apply_review_and_outcome(
             );
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
-                .max_height(220.0)
+                .max_height(220.0).min_scrolled_height(220.0)
                 .id_salt("dat-apply-outcome-rows")
                 .show(ui, |ui| {
                     for row in &outcome.rows {
@@ -16961,7 +16961,7 @@ fn show_quick_rename_success(
         if ui_state.quick_success_details_open {
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
-                .max_height(220.0)
+                .max_height(220.0).min_scrolled_height(220.0)
                 .id_salt("quick-rename-outcome-rows")
                 .show(ui, |ui| {
                     for row in &outcome.rows {
@@ -17197,7 +17197,7 @@ fn show_rename_plan_section(
             ui.add_space(4.0);
         }
         egui::ScrollArea::vertical()
-            .max_height(360.0)
+            .max_height(360.0).min_scrolled_height(360.0)
             .id_salt("dat-rename-plan-rows")
             .show(ui, |ui| {
                 for row in &visible[start..end] {
@@ -17742,7 +17742,7 @@ fn show_audit_result(ui: &mut egui::Ui, audit: &AuditResultView) {
     widgets::card(ui, |ui| {
         widgets::section_header(ui, "Files", None);
         egui::ScrollArea::vertical()
-            .max_height(320.0)
+            .max_height(320.0).min_scrolled_height(320.0)
             .id_salt("dat-audit-entries")
             .show(ui, |ui| {
                 for entry in &audit.entries {

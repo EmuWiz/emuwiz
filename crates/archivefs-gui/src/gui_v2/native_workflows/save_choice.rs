@@ -196,7 +196,7 @@ impl NativeWorkflows {
                 "Snes9x saves for this game are waiting for your choice, next to the game file or in your own Snes9x folder. EmuWiz will not choose for you. A save EmuWiz replaces is kept first; you can put it back from the Saves page.",
             );
             egui::ScrollArea::vertical()
-                .max_height(420.0)
+                .max_height(420.0).min_scrolled_height(420.0)
                 .show(ui, |ui| {
                     if working {
                         ui.horizontal(|ui| {

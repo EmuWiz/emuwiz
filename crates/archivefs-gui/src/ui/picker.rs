@@ -667,7 +667,7 @@ pub(crate) fn show(context: &egui::Context) {
             step = Some(Step::Choose(active.dir.clone()));
         }
         egui::ScrollArea::vertical()
-            .max_height(380.0)
+            .max_height(380.0).min_scrolled_height(380.0)
             .show(ui, |ui| {
                 if let Some(parent) = active.dir.parent()
                     && row(ui, "⬆ Up one folder")

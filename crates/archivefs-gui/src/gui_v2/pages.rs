@@ -1168,7 +1168,7 @@ impl App {
                         ui.set_max_height(popup_height);
                         ui.label("Feature families");
                         ui.separator();
-                        egui::ScrollArea::vertical()
+                        egui::ScrollArea::vertical().min_scrolled_height(200.0)
                             .max_height(popup_height)
                             .show(ui, |ui| {
                                 for family in [
@@ -2076,7 +2076,7 @@ impl App {
             }
         }
         ui.collapsing("Advanced details", |ui| {
-            egui::ScrollArea::vertical().id_salt("v2_filter_details").max_height(150.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("v2_filter_details").max_height(150.0).min_scrolled_height(150.0).show(ui, |ui| {
             ui.label(format!("Selected platform ID: {} · display label: {}", self.filter.platform, archivefs_core::platform::display_name_for(&self.filter.platform)));
             ui.label("Platform IDs are the catalogue's exact current assignments; no alias grouping or artwork filter is applied.");
             ui.label(format!("Search: {:?} · readiness: {} · source/path filter: none", self.filter.search, self.filter.readiness.label()));
@@ -2456,7 +2456,7 @@ impl App {
         // grid's edge, so the cover is sized to keep a whole card in view.
         let cover_height = super::museum_card::cover_height(ui, ui.available_height());
         let row_height = cover_height + super::museum_card::height_around_cover(ui);
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().min_scrolled_height(200.0)
             .id_salt(("v2_museum_titles", &selected_platform))
             .show_rows(ui, row_height, rows, |ui, visible| {
                 for row in visible {
@@ -2670,7 +2670,7 @@ impl App {
             let mut open = None;
             egui::ScrollArea::vertical()
                 .id_salt(("v2_check_rows", &platform))
-                .max_height(360.0)
+                .max_height(360.0).min_scrolled_height(360.0)
                 .show_rows(ui, 30.0, rows.len(), |ui, range| {
                     for (id, label) in &rows[range] {
                         if let Some(game) = self.library.game(*id) {
@@ -2999,7 +2999,10 @@ impl App {
                     egui::Frame::group(ui.style())
                         .show(ui, |ui| self.problem_details(ui, &summary.problems[problem_index]));
                 }
-                egui::ScrollArea::vertical().id_salt(("v2_problem_rows", category)).show_rows(ui, 96.0, entries.len(), |ui, range| {
+                // Sized from its rows, never from the room left on the page: far down
+                // the page that room is nothing and the list became one clipped row.
+                let rows_height = (entries.len() as f32 * 96.0).min(480.0);
+                egui::ScrollArea::vertical().id_salt(("v2_problem_rows", category)).max_height(rows_height).min_scrolled_height(rows_height).show_rows(ui, 96.0, entries.len(), |ui, range| {
                     for index in range {
                         let problem = &summary.problems[entries[index]];
                         let is_selected = selected.as_deref() == Some(problem.id.as_str());

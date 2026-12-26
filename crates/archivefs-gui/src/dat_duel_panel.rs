@@ -703,7 +703,7 @@ impl DatDuelPanel {
             .collect();
         egui::ScrollArea::vertical()
             .id_salt("dat-duel-results")
-            .max_height(360.0)
+            .max_height(360.0).min_scrolled_height(360.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for row in &page_rows {

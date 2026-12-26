@@ -234,7 +234,7 @@ impl NativeWorkflows {
             ));
             ui.small(SHARED_SAVE_NOTE);
             ui.add_space(6.0);
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(360.0).min_scrolled_height(360.0).show(ui, |ui| {
                 if let Some(current) = &choice.check.current {
                     ui.horizontal_wrapped(|ui| {
                         if ui

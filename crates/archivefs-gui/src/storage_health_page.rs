@@ -132,7 +132,7 @@ impl StorageHealthPageState {
             });
         ui.separator();
         ui.heading("Items");
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().min_scrolled_height(200.0)
             .id_salt("storage_health_items")
             .show(ui, |ui| {
                 for item in &report.items {

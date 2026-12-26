@@ -2021,7 +2021,7 @@ pub(crate) fn show_pages(
                                 );
                                 ui.separator();
                                 let body_height = ui.available_height().max(row_height);
-                                egui::ScrollArea::vertical()
+                                egui::ScrollArea::vertical().min_scrolled_height(200.0)
                                     .id_salt("cache_preview_vertical")
                                     .max_height(body_height)
                                     .auto_shrink([false, false])

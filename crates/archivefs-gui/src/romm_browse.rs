@@ -1083,7 +1083,7 @@ pub(crate) fn show_browse_panel(
             .show(&context, |ui| {
                 let footer_height = 44.0;
                 let body_height = detail_body_height(ui.available_height(), footer_height);
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().min_scrolled_height(200.0)
                     .id_salt("romm_record_detail_body")
                     .scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,

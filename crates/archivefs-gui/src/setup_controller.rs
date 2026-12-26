@@ -621,7 +621,7 @@ pub(crate) fn show_setup_diagnostics(
         );
     }
     ui.separator();
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::vertical().min_scrolled_height(200.0)
         .id_salt("setup_diagnostics_checks")
         .show(ui, |ui| {
             for check in &report.checks {

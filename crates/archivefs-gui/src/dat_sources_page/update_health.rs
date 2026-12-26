@@ -548,7 +548,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             ui.label("No installed catalogues.");
         }
         egui::CollapsingHeader::new("Details for each catalogue").default_open(false).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("dat-health-overview").max_height(340.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("dat-health-overview").max_height(340.0).min_scrolled_height(340.0).show(ui, |ui| {
                 let listed = view.update_health.len();
                 for row in &view.update_health {
                     long_list::row(ui, listed, row.key.as_str(), |ui| {

@@ -1582,7 +1582,7 @@ impl App {
                         if edition.files.len() > 24 {
                             let more = &edition.files[24..];
                             ui.menu_button(format!("{} more", more.len()), |ui| {
-                                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show(ui, |ui| {
                                     for file in more {
                                         let Some(other) = library.game(file.game) else {
                                             continue;
