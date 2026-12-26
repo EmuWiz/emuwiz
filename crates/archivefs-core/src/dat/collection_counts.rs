@@ -671,10 +671,17 @@ pub const REASON_DIFFERENT_NAMES: &str =
     "the catalogues give it different names and none ranks first";
 pub const REASON_LISTED_TWICE: &str = "the catalogue lists it more than once";
 
+/// Read, but no installed catalogue lists this kind of file in a way that
+/// can be compared with it.
+pub const REASON_NOT_MATCHABLE: &str =
+    "no installed catalogue lists it in a way that can be matched";
+/// The catalogue does not cover this kind of file at all.
+pub const REASON_FORMAT_NOT_COVERED: &str = "its format is not covered by the catalogue";
+
 pub fn plain_unsettled_reason(raw: &str) -> String {
     let raw = raw.trim();
     if raw.starts_with("No catalogue of the system could give a definitive result") {
-        "no installed catalogue lists it in a way that can be matched".into()
+        REASON_NOT_MATCHABLE.into()
     } else if raw.starts_with("Archive member evidence") {
         "its archive's contents could not be matched to a catalogue entry".into()
     } else if raw.contains("catalogues disagree") || raw.contains("name it differently") {
@@ -684,7 +691,7 @@ pub fn plain_unsettled_reason(raw: &str) -> String {
     } else if raw.starts_with("Not settled by") {
         "the catalogue has no usable content evidence for it".into()
     } else if raw.starts_with("Format not represented") {
-        "its format is not covered by the catalogue".into()
+        REASON_FORMAT_NOT_COVERED.into()
     } else {
         "the catalogues could not settle it".into()
     }
