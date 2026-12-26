@@ -47,6 +47,8 @@ pub(super) struct PageInput<'a> {
     pub folded: bool,
     /// Each with the number of its games, in words.
     pub platforms: &'a [(String, String)],
+    /// Some listed games have files that were gone at the last scan.
+    pub some_files_missing: bool,
 }
 
 /// The page's own parts: header and scope. The card with the names, the
@@ -75,6 +77,9 @@ pub(super) fn show_rename_games(
 }
 
 /// What is true of every rename, shown before the first choice.
+/// Said under the list of systems when a count in it has games with missing files.
+pub(super) const MISSING_FILES_NOTE: &str = "\u{201c}Whose files are missing\u{201d} means games still in your library whose files EmuWiz could not find at the last scan (a drive that is not connected, or files that were moved or deleted). It is not about catalogue entries: a catalogue entry you have no game for is counted in DAT Catalogues. To see those games, open the Library and choose Show missing games. They are not renamed.";
+
 pub(super) const KEEP_NAMES_NOTE: &str = "7z and RAR files, and games inside collection archives, keep their file names; only their library title can change.";
 
 /// The older rename views and DAT Catalogues, below the page's own work.
@@ -177,6 +182,9 @@ fn scope_card(
                 }
             });
         });
+        if input.some_files_missing {
+            ui.label(egui::RichText::new(MISSING_FILES_NOTE).size(page_kit::SMALL));
+        }
     });
     ui.add_space(page_kit::GAP);
 }
@@ -209,6 +217,7 @@ impl App {
                 folded,
                 busy,
                 platforms: &platforms,
+                some_files_missing: self.library.known_missing.values().any(|n| *n > 0),
             };
             show_rename_games(
                 ui,

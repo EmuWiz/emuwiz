@@ -110,12 +110,14 @@ impl LibraryBreakdown {
 }
 
 /// Follows a number that has missing games in it on purpose: nothing, or
-/// ", including 3 missing".
+/// ", including 3 whose files are missing". "Missing" here is about files on
+/// disk (gone at the last scan), never about entries a catalogue lists.
 pub(super) fn including_missing(missing: usize) -> String {
     match missing {
         0 => String::new(),
+        1 => ", including 1 whose file is missing".to_string(),
         missing => format!(
-            ", including {} missing",
+            ", including {} whose files are missing",
             super::browse_play::thousands(missing)
         ),
     }

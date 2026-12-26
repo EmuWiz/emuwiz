@@ -228,7 +228,7 @@ fn every_page_names_the_same_number_of_games() {
         app.filter.platform.clear();
     }
     // Where all records are worked on, it says that a missing one is among them.
-    assert_eq!(app.library.all_of(&system), "9, including 1 missing");
+    assert_eq!(app.library.all_of(&system), "9, including 1 whose file is missing");
 }
 
 /// While the catalogue results are being read, and when they cannot be, no
@@ -370,4 +370,21 @@ fn a_game_is_never_counted_as_verified_and_as_waiting() {
     assert_eq!(library.verification.away_matched, 0, "not counted twice");
     library.recount_away();
     assert_eq!(library.verification.away_matched, 0);
+}
+
+#[test]
+fn a_missing_count_says_it_is_about_files_and_never_about_catalogue_entries() {
+    assert_eq!(super::library::including_missing(0), "");
+    assert_eq!(
+        super::library::including_missing(1),
+        ", including 1 whose file is missing"
+    );
+    assert_eq!(
+        super::library::including_missing(5),
+        ", including 5 whose files are missing"
+    );
+    let note = super::rename_games::MISSING_FILES_NOTE;
+    assert!(note.contains("files EmuWiz could not find"), "{note}");
+    assert!(note.contains("not about catalogue entries"), "{note}");
+    assert!(note.contains("Show missing games"), "{note}");
 }

@@ -31,6 +31,7 @@ fn frame(
                     folded: false,
                     busy: false,
                     platforms: &platforms,
+                    some_files_missing: false,
                 },
             );
         });
