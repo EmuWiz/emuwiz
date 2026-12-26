@@ -2684,8 +2684,19 @@ fn plain_cause(cause: &str) -> Cause {
             Some((words, detail)) => (words, Some(detail.trim().to_string())),
             None => (rest, None),
         };
+        // The cause ends where the next sentence (it starts with a count)
+        // begins.
+        let end = words
+            .match_indices(". ")
+            .find(|(at, _)| {
+                words[at + 2..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_digit())
+            })
+            .map_or(words.len(), |(at, _)| at);
         return Cause {
-            words: words.trim().trim_end_matches('.').to_string(),
+            words: words[..end].trim().trim_end_matches('.').to_string(),
             detail,
         };
     }
