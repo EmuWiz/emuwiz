@@ -1342,3 +1342,16 @@ fn an_undecided_check_is_answered_until_the_list_changes() {
     f.write_unsure_dat("v3", Some(b"in no catalogue"));
     assert_eq!(answered(), None);
 }
+
+/// A CHD's "no definitive result" note from before a catalogue of files could
+/// settle it must not keep the disc from being read again; other files and
+/// newer notes are untouched.
+#[test]
+fn an_older_note_about_a_chd_no_longer_settles_it() {
+    use crate::dat::reaudit::note_predates_chd_file_rules;
+    let chd = std::path::Path::new("/home/user/Games/Orbit.chd");
+    let iso = std::path::Path::new("/home/user/Games/Orbit.iso");
+    assert!(note_predates_chd_file_rules(chd, "2026-12-26T15:00:00Z"));
+    assert!(!note_predates_chd_file_rules(chd, "2026-12-27T08:00:00Z"));
+    assert!(!note_predates_chd_file_rules(iso, "2026-12-26T15:00:00Z"));
+}

@@ -1992,6 +1992,18 @@ fn changed_since(path: &Path, attempted_at: &str) -> bool {
     }
 }
 
+/// Notes written before this moment about a CHD were made when a CHD could only
+/// be matched with a Redump catalogue, or by its header. A catalogue of files
+/// (a TOSEC, No-Intro or libretro list) now settles it too, so a note that
+/// called it undecidable then says nothing about now: the game is read again
+/// once. The disc is not decoded again when its evidence is already kept.
+const CHD_FILE_RULES_FROM: &str = "2026-12-27T00:00:00Z";
+
+/// Whether `note_time` is before [`CHD_FILE_RULES_FROM`] for a `.chd` at `path`.
+pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool {
+    is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
+}
+
 /// What `note` (an earlier check of the game at `path` that saved nothing)
 /// means now, or `None` when it no longer applies: other catalogue bytes, or
 /// the file changed since. `catalogue_sha256` is the digest the game would
@@ -2004,6 +2016,9 @@ pub fn prior_attempt(
 ) -> Option<PriorAttempt> {
     let then = note.catalogue_sha256.as_deref()?;
     if catalogue_sha256.is_some_and(|now| now != then) || changed_since(path, &note.attempted_at) {
+        return None;
+    }
+    if note_predates_chd_file_rules(path, &note.attempted_at) {
         return None;
     }
     if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {
