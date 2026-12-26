@@ -240,10 +240,12 @@ pub fn playlists_listing(
 /// documentation calls the six-line format deprecated; EmuWiz does not rewrite it.
 pub const LEGACY_REASON: &str = "an older six-line (legacy) playlist, left exactly as it is";
 
-/// Why a playlist whose bytes are not valid UTF-8 is left as it is. RetroArch
-/// writes file names as the file system holds them, so a list naming a file
-/// with a non-UTF-8 name (or kept in another text encoding) is not valid text.
-pub const NOT_UTF8_REASON: &str = "not valid UTF-8 (another text encoding), left exactly as it is";
+/// Why a playlist whose bytes are not valid UTF-8 is left as it is. Only what
+/// is known is said: part of the list is not readable text (in real lists, one
+/// header field, `base_content_directory`, holds junk bytes while every game
+/// line is valid text).
+pub const NOT_UTF8_REASON: &str =
+    "one part of this list is not readable text, so EmuWiz left it exactly as it is";
 
 /// Whether `bytes` contain `needle` (an old game path), without decoding.
 fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
@@ -730,6 +732,36 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("emuwiz-before"))
             .count();
         assert_eq!(backups, 1, "only the rewritten list has a backup");
+    }
+
+    /// The real shape: an ordinary JSON list whose only invalid bytes sit in
+    /// the `base_content_directory` header, every game line valid. Left
+    /// exactly as it is, said briefly, because it names a moved game.
+    #[test]
+    fn a_list_with_junk_only_in_its_header_field_is_left_exactly_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"{\n  \"version\": \"1.5\",\n  \"base_content_directory\": \"".to_vec();
+        bytes.extend_from_slice(&[0xC3, 0x28, 0xA0, 0xA1, 0xFF, b'x']);
+        bytes.extend_from_slice(
+            b"\",\n  \"items\": [\n    {\"path\": \"/games/snes/Game (USA).zip\", \"label\": \"G\"}\n  ]\n}\n",
+        );
+        let list = dir.path().join("Made up system.lpl");
+        std::fs::write(&list, &bytes).unwrap();
+        let report = relink_playlists_with(&[dir.path().to_path_buf()], &moves(), false);
+        assert_eq!(report.items, 0);
+        assert!(report.rewritten.is_empty());
+        assert_eq!(std::fs::read(&list).unwrap(), bytes, "byte for byte");
+        assert_eq!(
+            report.skipped,
+            vec![(list.clone(), NOT_UTF8_REASON.to_string())]
+        );
+        assert!(!NOT_UTF8_REASON.contains("encoding"));
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("emuwiz-before"))
+            .count();
+        assert_eq!(backups, 0, "nothing was changed, so no backup");
     }
 
     #[test]
