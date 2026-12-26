@@ -153,6 +153,9 @@ pub struct Ps2MemoryCardInventory {
 pub enum MemoryCardFormat {
     Ps1Raw,
     Ps2,
+    /// A Dreamcast VMU image: the same 128 KiB as a raw PS1 card, told apart
+    /// by its root block, never by its size.
+    DreamcastVmu,
     Unknown,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -2025,6 +2028,42 @@ fn ps1_identity(header: &[u8], data: &[u8]) -> MemoryCardEntryIdentity {
     }
 }
 
+/// A Dreamcast VMU, through the card manager's own reader: healthy when its
+/// table of contents and every save's blocks add up. Its saves are not listed
+/// one by one here (the Memory Cards page shows them); the card is.
+fn inspect_vmu(path: &Path, bytes: &[u8]) -> MemoryCardInventory {
+    use crate::memory_card_manager::CardHealth;
+    let report = crate::memory_card_manager::vmu::report(path, bytes, String::new());
+    let health = match report.health {
+        CardHealth::Healthy => MemoryCardHealth::Healthy,
+        CardHealth::Warnings => MemoryCardHealth::StructuralWarning,
+        CardHealth::Unreadable => MemoryCardHealth::CorruptionSuspected,
+    };
+    let mut warnings = Vec::new();
+    if health != MemoryCardHealth::Healthy {
+        warnings.extend(report.notes.iter().cloned());
+        for save in &report.saves {
+            for note in &save.notes {
+                warnings.push(format!("{}: {note}", save.name));
+            }
+        }
+    }
+    MemoryCardInventory {
+        path: path.into(),
+        format: MemoryCardFormat::DreamcastVmu,
+        format_confidence: MemoryCardFormatConfidence::ConfirmedFormat,
+        health,
+        card_size_bytes: bytes.len() as u64,
+        entries: Vec::new(),
+        used_blocks: None,
+        free_blocks: None,
+        warnings,
+        shared_container: true,
+        ps2_geometry: None,
+        ps2_inventory: None,
+    }
+}
+
 /// Reads a raw 128 KiB PS1 card.  Block 0 is the directory: frame 0 holds the
 /// `MC` header and frames 1-15 (128 bytes each) describe data blocks 1-15.
 /// A save's first data block starts with `SC` and carries its title at
@@ -2753,6 +2792,11 @@ fn inspect_ps2_filesystem(bytes: &[u8], geometry: &Ps2Geometry) -> Ps2MemoryCard
     }
 }
 
+/// The card-level line for a PS2 card that is readable but holds a save,
+/// folder or file with a structural warning of its own.
+pub const PS2_SAVE_WARNINGS: &str =
+    "Some saves on this card have structural warnings; see the Memory Cards page.";
+
 pub fn inspect_memory_card(path: &Path) -> Result<MemoryCardInventory, String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -2786,6 +2830,15 @@ fn read_saying_progress(path: &Path) -> std::io::Result<Vec<u8>> {
 /// As [`inspect_memory_card`], for bytes the caller has already read from
 /// `path` (so one read can feed several checks). Read-only and pure.
 pub(crate) fn inspect_memory_card_bytes(path: &Path, bytes: &[u8]) -> MemoryCardInventory {
+    // A Dreamcast VMU is as long as a raw PS1 card. Read as one it always
+    // "lacks its `MC` header" and a sound card looked damaged (owner
+    // 2026-12-26, Flycast cards in Save Centre): its own root block decides.
+    if bytes.len() == PS1_CARD_BYTES
+        && bytes.get(..2) != Some(b"MC".as_slice())
+        && crate::memory_card_manager::vmu::detect(bytes)
+    {
+        return inspect_vmu(path, bytes);
+    }
     if bytes.len() == PS1_CARD_BYTES {
         return inspect_ps1(path, bytes);
     }
@@ -2832,8 +2885,20 @@ pub(crate) fn inspect_memory_card_bytes(path: &Path, bytes: &[u8]) -> MemoryCard
             entries: Vec::new(),
             used_blocks: None,
             free_blocks: None,
+            // Only problems are warnings. The sentence for a sound card used
+            // to be the first warning of every PS2 card, so each one "needed
+            // review" and its save folders could never be restored (owner
+            // 2026-12-26). A card that is not healthy always keeps at least
+            // one line, so nothing that checks for warnings lets it through.
             warnings: {
-                let mut warnings = vec![warning];
+                let mut warnings = Vec::new();
+                if health != MemoryCardHealth::Healthy {
+                    warnings.push(if geometry.is_some() {
+                        PS2_SAVE_WARNINGS.to_string()
+                    } else {
+                        warning
+                    });
+                }
                 if let Some(inventory) = &ps2_inventory {
                     warnings.extend(
                         inventory
@@ -3122,6 +3187,63 @@ pub(crate) mod tests {
         assert_eq!(geometry.spare_bytes, 16);
         assert_eq!(geometry.alloc_offset, 41);
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    /// Owner 2026-12-26: every PS2 card "needed review" because the sentence
+    /// for a sound card was its first warning, so a card save folder could
+    /// never be restored. A sound card has no warnings; a damaged one keeps
+    /// at least one, so nothing that checks for warnings lets it through.
+    #[test]
+    fn a_sound_ps2_card_has_no_warnings_and_a_damaged_one_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mcd001.ps2");
+        fs::write(&path, ps2_fixture(PS2_PHYSICAL_PAGE_BYTES)).unwrap();
+        let inv = inspect_memory_card(&path).unwrap();
+        assert_eq!(inv.health, MemoryCardHealth::Healthy);
+        assert!(inv.warnings.is_empty(), "{:?}", inv.warnings);
+        let mut bytes = ps2_fixture(PS2_PHYSICAL_PAGE_BYTES);
+        bytes[0x28..0x2a].copy_from_slice(&(513u16).to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let inv = inspect_memory_card(&path).unwrap();
+        assert_ne!(inv.health, MemoryCardHealth::Healthy);
+        assert!(!inv.warnings.is_empty());
+    }
+
+    /// Owner 2026-12-26 (Flycast cards in Save Centre): a VMU is 128 KiB like
+    /// a raw PS1 card and was read as one, so every sound VMU "lacked its
+    /// `MC` header" and was marked damaged. Its own root block decides.
+    #[test]
+    fn a_dreamcast_vmu_is_not_read_as_a_damaged_ps1_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vmu_save_A1.bin");
+        let card = crate::memory_card_manager::vmu::tests::test_card();
+        assert_eq!(card.len(), PS1_CARD_BYTES);
+        fs::write(&path, &card).unwrap();
+        let inv = inspect_memory_card(&path).unwrap();
+        assert_eq!(inv.format, MemoryCardFormat::DreamcastVmu);
+        assert_eq!(inv.health, MemoryCardHealth::Healthy, "{:?}", inv.warnings);
+        assert!(inv.warnings.is_empty(), "{:?}", inv.warnings);
+        assert_eq!(fs::read(&path).unwrap(), card, "read-only");
+
+        // A VMU whose table of contents is impossible is still a VMU, and
+        // still flagged.
+        let mut broken = card.clone();
+        let root = crate::memory_card_manager::vmu::VMU_ROOT_OFFSET;
+        broken[root + 0x4A..root + 0x4C].copy_from_slice(&999u16.to_le_bytes());
+        let inv = inspect_memory_card_bytes(&path, &broken);
+        assert_eq!(inv.format, MemoryCardFormat::DreamcastVmu);
+        assert_ne!(inv.health, MemoryCardHealth::Healthy);
+        assert!(!inv.warnings.is_empty());
+
+        // A real PS1 card and a 128 KiB file that is neither stay as before.
+        assert_eq!(
+            inspect_memory_card_bytes(&path, &fixture()).format,
+            MemoryCardFormat::Ps1Raw
+        );
+        let blank = vec![0u8; PS1_CARD_BYTES];
+        let inv = inspect_memory_card_bytes(&path, &blank);
+        assert_eq!(inv.format, MemoryCardFormat::Ps1Raw);
+        assert_ne!(inv.health, MemoryCardHealth::Healthy);
     }
 
     #[test]

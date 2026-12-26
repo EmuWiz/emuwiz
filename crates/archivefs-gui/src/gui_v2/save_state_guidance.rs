@@ -13,7 +13,7 @@ use archivefs_core::{
 };
 use eframe::egui;
 
-type Context = (SaveStateCompatibilityTarget, Vec<LaunchBlocker>);
+pub(super) type Context = (SaveStateCompatibilityTarget, Vec<LaunchBlocker>);
 
 pub(super) fn selected_context(
     selection: &LaunchTarget,

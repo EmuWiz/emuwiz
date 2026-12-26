@@ -299,18 +299,23 @@ fn refused_steps_and_unsupported_records_are_explained() {
     // The same card listed twice is ambiguous; savestates are explained.
     let mut savestate = state_record(PersistentStateType::SaveState, StateEmulator::Pcsx2);
     savestate.path = world.card.with_file_name("SLUS-20001.p2s");
+    let mut second_state = savestate.clone();
+    second_state.path = world.card.with_file_name("SLUS-20001.01.p2s");
     app.saves_states.inventory = Some(saves_inventory(vec![
         world.record.clone(),
         world.record.clone(),
         savestate,
+        second_state,
     ]));
     let strings = shown(&context, &mut app);
     assert!(has(&strings, "listed more than once"), "{strings:?}");
-    assert!(
-        has(
-            &strings,
-            "Save states of other emulators cannot be restored yet"
-        ),
+    // Owner 2026-12-26: said once for the list, not under every state.
+    assert_eq!(
+        strings
+            .iter()
+            .filter(|value| value.contains("Save states of other emulators cannot be restored yet"))
+            .count(),
+        1,
         "{strings:?}"
     );
     assert!(!has(&strings, "Restore a save folder…"));
