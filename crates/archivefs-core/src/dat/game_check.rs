@@ -76,6 +76,72 @@ pub enum CheckKind {
     Blocked,
 }
 
+/// What a person is told about a game's identification. One list for every
+/// page: a page says what this says and offers what [`CheckState::next_step`]
+/// names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckState {
+    /// Not read yet, or an earlier result no longer applies.
+    NotCheckedYet,
+    /// The game's file is gone from where the library has it.
+    FileMissingFromDisk,
+    /// The drive or folder the file lives on cannot be reached now.
+    StorageUnavailable,
+    /// No catalogue for this system is installed.
+    CatalogueNotInstalled,
+    /// Catalogues that fit this system are installed, but none is assigned to it.
+    CatalogueInstalledButUnassigned,
+    /// Read, but no installed catalogue lists this kind of file or checksum.
+    FormatNotSupported,
+    /// Read and compared, but the catalogues could not settle it.
+    Inconclusive,
+    /// Read and compared with the installed catalogues: none lists it.
+    AbsentFromCatalogues,
+    /// Matched a catalogue entry by full hash.
+    Verified,
+}
+
+/// What a page offers for a [`CheckState`]. Only a game never checked is
+/// offered a check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextStep {
+    CheckNow,
+    Nothing,
+    ReconnectStorage,
+    /// Get the catalogue this system needs (download where allowed, otherwise
+    /// the official source and an import).
+    GetCatalogue,
+    AssignCatalogue,
+    /// Add a catalogue that lists this kind of file or checksum.
+    AddCatalogueForFormat,
+    SeeEvidence,
+    /// Give it a title yourself, or look for a better catalogue.
+    NameItYourself,
+}
+
+impl CheckState {
+    pub fn next_step(self) -> NextStep {
+        match self {
+            Self::NotCheckedYet => NextStep::CheckNow,
+            Self::Verified => NextStep::Nothing,
+            Self::FileMissingFromDisk | Self::StorageUnavailable => NextStep::ReconnectStorage,
+            Self::CatalogueNotInstalled => NextStep::GetCatalogue,
+            Self::CatalogueInstalledButUnassigned => NextStep::AssignCatalogue,
+            Self::FormatNotSupported => NextStep::AddCatalogueForFormat,
+            Self::Inconclusive => NextStep::SeeEvidence,
+            Self::AbsentFromCatalogues => NextStep::NameItYourself,
+        }
+    }
+}
+
+/// What is installed for a game's system, known only to the caller that counts
+/// the catalogues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogueSupply {
+    NoneInstalled,
+    InstalledUnassigned,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameCheck {
     pub why: CheckWhy,
@@ -146,6 +212,32 @@ impl GameCheck {
             CheckWhy::Unsettled(_) | CheckWhy::NeedsChoice => CheckKind::Inconclusive,
             CheckWhy::FileMoved => return None,
         })
+    }
+
+    /// Where the game stands. A verified game has no [`GameCheck`]
+    /// ([`check_of`] gives [None]); it is [`CheckState::Verified`].
+    pub fn state(&self, supply: CatalogueSupply) -> CheckState {
+        match &self.why {
+            CheckWhy::Ready
+            | CheckWhy::TriedAgainLater
+            | CheckWhy::NeedsCheckingAgain
+            | CheckWhy::CheckedAgainLater
+            | CheckWhy::Waiting(WaitingFor::NetworkStorage)
+            | CheckWhy::Waiting(WaitingFor::SystemKnown) => CheckState::NotCheckedYet,
+            CheckWhy::FileMoved => CheckState::FileMissingFromDisk,
+            CheckWhy::Waiting(WaitingFor::FileAccess) => CheckState::StorageUnavailable,
+            CheckWhy::Waiting(WaitingFor::Catalogue) => match supply {
+                CatalogueSupply::NoneInstalled => CheckState::CatalogueNotInstalled,
+                CatalogueSupply::InstalledUnassigned => CheckState::CatalogueInstalledButUnassigned,
+            },
+            CheckWhy::NoMatch => CheckState::AbsentFromCatalogues,
+            CheckWhy::Unsettled(reason)
+                if reason == REASON_FORMAT_NOT_COVERED || reason == REASON_NOT_MATCHABLE =>
+            {
+                CheckState::FormatNotSupported
+            }
+            CheckWhy::Unsettled(_) | CheckWhy::NeedsChoice => CheckState::Inconclusive,
+        }
     }
 
     /// The existing action that solves it, where there is one.
@@ -284,6 +376,53 @@ mod tests {
         for check in [&unsupported, &covered, &inconclusive, &absent, &blocked] {
             assert_ne!(check.fix(), Some(CheckFix::CheckNow));
         }
+    }
+
+    #[test]
+    fn only_a_game_never_checked_is_offered_a_check_and_each_state_is_told_apart() {
+        for state in [
+            CheckState::NotCheckedYet,
+            CheckState::FileMissingFromDisk,
+            CheckState::StorageUnavailable,
+            CheckState::CatalogueNotInstalled,
+            CheckState::CatalogueInstalledButUnassigned,
+            CheckState::FormatNotSupported,
+            CheckState::Inconclusive,
+            CheckState::AbsentFromCatalogues,
+            CheckState::Verified,
+        ] {
+            assert_eq!(
+                state.next_step() == NextStep::CheckNow,
+                state == CheckState::NotCheckedYet
+            );
+        }
+        let none = CatalogueSupply::NoneInstalled;
+        let waiting = |wait| {
+            check_of(&one(|b| {
+                b.waiting.insert(wait, 1);
+            }))
+            .unwrap()
+        };
+        let no_catalogue = waiting(WaitingFor::Catalogue);
+        assert_eq!(no_catalogue.state(none), CheckState::CatalogueNotInstalled);
+        assert_eq!(
+            no_catalogue.state(CatalogueSupply::InstalledUnassigned),
+            CheckState::CatalogueInstalledButUnassigned
+        );
+        assert_eq!(
+            waiting(WaitingFor::FileAccess).state(none),
+            CheckState::StorageUnavailable
+        );
+        let moved = check_of(&one(|b| b.file_moved = 1)).unwrap();
+        assert_eq!(moved.state(none), CheckState::FileMissingFromDisk);
+        let unsupported = check_of(&one(|b| {
+            b.checked_unsettled = 1;
+            b.unsettled_reasons.insert(REASON_NOT_MATCHABLE.into(), 1);
+        }))
+        .unwrap();
+        assert_eq!(unsupported.state(none), CheckState::FormatNotSupported);
+        let absent = check_of(&one(|b| b.checked_no_match = 1)).unwrap();
+        assert_eq!(absent.state(none), CheckState::AbsentFromCatalogues);
     }
 
     #[test]
