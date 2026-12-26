@@ -3207,6 +3207,27 @@ pub(crate) mod tests {
         let inv = inspect_memory_card(&path).unwrap();
         assert_ne!(inv.health, MemoryCardHealth::Healthy);
         assert!(!inv.warnings.is_empty());
+        // Cut short: the header is intact but half the card is missing.
+        let sound = ps2_inventory_fixture();
+        fs::write(&path, &sound[..sound.len() / 2]).unwrap();
+        let inv = inspect_memory_card(&path).unwrap();
+        assert_ne!(inv.health, MemoryCardHealth::Healthy);
+        assert!(!inv.warnings.is_empty(), "truncated card keeps a warning");
+        // A card with a sound header but a save whose chain loops.
+        let mut looped = sound.clone();
+        looped[8 * 1024 + 3 * 4..8 * 1024 + 4 * 4].copy_from_slice(&0x8000_0003u32.to_le_bytes());
+        fs::write(&path, &looped).unwrap();
+        let inv = inspect_memory_card(&path).unwrap();
+        assert_eq!(inv.health, MemoryCardHealth::StructuralWarning);
+        assert!(
+            !inv.warnings.is_empty(),
+            "a damaged save keeps the card flagged"
+        );
+        // And the sound card with a save on it has none.
+        fs::write(&path, &sound).unwrap();
+        let inv = inspect_memory_card(&path).unwrap();
+        assert_eq!(inv.health, MemoryCardHealth::Healthy, "{:?}", inv.warnings);
+        assert!(inv.warnings.is_empty(), "{:?}", inv.warnings);
     }
 
     /// Owner 2026-12-26 (Flycast cards in Save Centre): a VMU is 128 KiB like
