@@ -46,12 +46,19 @@ pub(super) fn installed_set(environment: &EnvironmentSnapshot) -> InstalledSet {
     with_fetched_copies(installed, &fetched_copies())
 }
 
+static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<FetchedCopy>)>> =
+    std::sync::Mutex::new(None);
+
+/// Forgets the remembered look, so the next frame re-reads whether each fetched
+/// emulator has made its settings (call after an emulator was opened and closed).
+pub(super) fn refresh_fetched_copies() {
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The fetched copies and whether each has been started once, looked up at
 /// most every 3 seconds (the settings check reads a few small files).
 fn fetched_copies() -> Vec<FetchedCopy> {
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, Vec<FetchedCopy>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, copies)) = cache.as_ref()
         && at.elapsed() < Duration::from_secs(3)
