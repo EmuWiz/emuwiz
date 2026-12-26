@@ -1322,7 +1322,7 @@ version string was found.
 ## Saltbox DISPLAY :0 spot check (2026-09-06)
 
 The previously SSH-headless session limitation was rechecked against the real
-desktop: `DISPLAY=:0`, Xauthority `/home/davedap/.Xauthority`, and
+desktop: `DISPLAY=:0`, Xauthority `/home/user/.Xauthority`, and
 `XDG_RUNTIME_DIR=/run/user/1000` were accepted by `xdpyinfo` (exit 0). The
 native `target/release/emuwiz` instance was observed through the Sunshine /
 Moonlight desktop at 1100x720. Screenshots from the disposable spot check live

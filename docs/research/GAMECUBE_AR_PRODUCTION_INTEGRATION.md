@@ -3,7 +3,7 @@
 Date: 2026-10-03. Starting authoritative `main` and `origin/main`:
 `370f059f48a03469be4da2757d5028edc216e515`, with a clean tracked main tree.
 Branch: `feature/old-backlog-gamecube-ar-integration`.
-Worktree: `/home/davedap/emuwiz-old-backlog-gamecube-ar-integration`.
+Worktree: `/home/user/emuwiz-old-backlog-gamecube-ar-integration`.
 
 ## Post-MAME selection and ownership
 
@@ -53,41 +53,41 @@ without dirt is not listed as a collision.
 
 | Required file | Status | Worktree owner |
 | --- | --- | --- |
-| `crates/archivefs-core/src/save_snapshots.rs` | ` M` | `/home/davedap/emuwiz-old-backlog-save-directory-restore` |
-| `crates/archivefs-core/src/standalone_patch.rs` | ` M` | `/home/davedap/emuwiz-custom-dat-lifecycle` |
-| `crates/archivefs-core/src/standalone_patch.rs` | `UU` | `/home/davedap/emuwiz-xdelta-live-integration-2` |
-| `crates/archivefs-core/src/optical_preservation.rs` | ` M` | `/home/davedap/emuwiz-cue-chd-current-main` |
-| `crates/archivefs-core/src/repair/optical_conversion.rs` | ` M` | `/home/davedap/emuwiz-snes9x-stella-readiness` |
-| `crates/archivefs-core/src/repair/optical_conversion.rs` | ` M` | `/home/davedap/emuwiz-vita3k-readiness` |
-| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/davedap/emuwiz-082-batch3-launch` |
-| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/davedap/emuwiz-082-batch3-launch-clean` |
-| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/davedap/emuwiz-082-batch4-dat-dryrun` |
-| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/davedap/emuwiz-snes9x-stella-readiness` |
-| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/davedap/emuwiz-vita3k-readiness` |
-| `crates/archivefs-core/src/launch/process_spawn.rs` | ` M` | `/home/davedap/emuwiz-082-batch3-launch` |
-| `crates/archivefs-core/src/launch/process_spawn.rs` | ` M` | `/home/davedap/emuwiz-082-batch3-launch-clean` |
-| `crates/archivefs-core/src/launch/process_spawn.rs` | ` M` | `/home/davedap/emuwiz-082-batch4-dat-dryrun` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-9f-tape-refactor` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch1-dryrun` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch1a-dryrun` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch1b-dryrun` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch3-launch` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch3-launch-clean` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch4-dat-dryrun` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch5-diagnostics-dryrun` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch5-v2` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch7-self-update-dryrun` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-batch7-v2` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-first-wave-reapply-check` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-082-integration` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-codex-mods` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-mount-root-reconciliation-final-20260902` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-snes9x-stella-readiness` |
-| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/davedap/emuwiz-vita3k-readiness` |
+| `crates/archivefs-core/src/save_snapshots.rs` | ` M` | `/home/user/emuwiz-old-backlog-save-directory-restore` |
+| `crates/archivefs-core/src/standalone_patch.rs` | ` M` | `/home/user/emuwiz-custom-dat-lifecycle` |
+| `crates/archivefs-core/src/standalone_patch.rs` | `UU` | `/home/user/emuwiz-xdelta-live-integration-2` |
+| `crates/archivefs-core/src/optical_preservation.rs` | ` M` | `/home/user/emuwiz-cue-chd-current-main` |
+| `crates/archivefs-core/src/repair/optical_conversion.rs` | ` M` | `/home/user/emuwiz-snes9x-stella-readiness` |
+| `crates/archivefs-core/src/repair/optical_conversion.rs` | ` M` | `/home/user/emuwiz-vita3k-readiness` |
+| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/user/emuwiz-082-batch3-launch` |
+| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/user/emuwiz-082-batch3-launch-clean` |
+| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/user/emuwiz-082-batch4-dat-dryrun` |
+| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/user/emuwiz-snes9x-stella-readiness` |
+| `crates/archivefs-core/src/launch/mod.rs` | ` M` | `/home/user/emuwiz-vita3k-readiness` |
+| `crates/archivefs-core/src/launch/process_spawn.rs` | ` M` | `/home/user/emuwiz-082-batch3-launch` |
+| `crates/archivefs-core/src/launch/process_spawn.rs` | ` M` | `/home/user/emuwiz-082-batch3-launch-clean` |
+| `crates/archivefs-core/src/launch/process_spawn.rs` | ` M` | `/home/user/emuwiz-082-batch4-dat-dryrun` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-9f-tape-refactor` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch1-dryrun` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch1a-dryrun` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch1b-dryrun` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch3-launch` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch3-launch-clean` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch4-dat-dryrun` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch5-diagnostics-dryrun` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch5-v2` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch7-self-update-dryrun` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-batch7-v2` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-first-wave-reapply-check` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-082-integration` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-codex-mods` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-mount-root-reconciliation-final-20260902` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-snes9x-stella-readiness` |
+| `crates/archivefs-core/src/lib.rs` | ` M` | `/home/user/emuwiz-vita3k-readiness` |
 
 The one unmerged path is `standalone_patch.rs` in
-`/home/davedap/emuwiz-xdelta-live-integration-2`. The other staged paths belong
-to `/home/davedap/emuwiz-082-batch2b-media-gui`, not the selected lane.
+`/home/user/emuwiz-xdelta-live-integration-2`. The other staged paths belong
+to `/home/user/emuwiz-082-batch2b-media-gui`, not the selected lane.
 The complete observation snapshots are retained under
 `/tmp/emuwiz-post-mame-backlog-r7ctxhez/ownership*.json`.
 

@@ -215,12 +215,12 @@ mount health, existing identity semantics and Cheat Core APIs remain unchanged.
 
 Base: `dffed242fd9ad5e36febcaec8c93d23098d794b2`; local main equalled
 fresh origin/main and was tracked-clean. Branch `fix/catalogue-health-truth`,
-worktree `/home/davedap/emuwiz-catalogue-health-truth`. No promotion or push.
+worktree `/home/user/emuwiz-catalogue-health-truth`. No promotion or push.
 The prior audit was read directly from `e379d745`.
 
 ## Root cause proven by source and persisted history
 
-Source 22 is `/mnt/usbdrive/games`, role `games`, containing a nested `arcade`
+Source 22 is `/media/games`, role `games`, containing a nested `arcade`
 folder. Commit `d150a51d5` (20 September 2026, 13:15 BST) introduced the
 specialist shortcut. The exact path is:
 
@@ -316,7 +316,7 @@ presence/evidence lifecycle separately. It does not invent an integrity worker.
 
 ## Database safety and initial measurements
 
-Real DB: `/home/davedap/.local/share/archivefs/library.sqlite3`, schema/user version
+Real DB: `/home/user/.local/share/archivefs/library.sqlite3`, schema/user version
 21, 463,847,424 bytes, 132,064 rows. SQLite read-only backup:
 `/tmp/emuwiz-catalogue-health-real-backup.sqlite3`, mode 0600, same size,
 `PRAGMA quick_check = ok`. This backup was verified before mutation tests.
@@ -436,7 +436,7 @@ Reproduce the read-only report from this worktree:
 cargo run --offline --locked -p archivefs-core \
   --example catalogue_health_preview -- \
   DATABASE_COPY.sqlite3 \
-  /home/davedap/.config/archivefs/config.toml
+  /home/user/.config/archivefs/config.toml
 ```
 
 The example accepts only database/config paths and has no apply option.

@@ -9,7 +9,7 @@ Snapshot taken on 2026-09-14:
 
 | Item | Value |
 |---|---|
-| Worktree | `/home/davedap/emuwiz-main-release-fix` |
+| Worktree | `/home/user/emuwiz-main-release-fix` |
 | Branch | `main` |
 | HEAD under test | `df59eb080bb81e974ca9ad6d66394a307a867fbf` |
 | Build command | `cargo check -p archivefs-core` |
@@ -37,7 +37,7 @@ supported-migration regression in this run.
 
 The most urgent follow-up is to isolate the test environment from discovered
 emulator installations. A large launch/discovery cluster sees real executables
-under `/home/davedap/.local/bin` and then correctly refuses ambiguous binding,
+under `/home/user/.local/bin` and then correctly refuses ambiguous binding,
 but the fixtures expect a controlled synthetic environment. The highest-risk
 individual test concern is the 60-second-plus `the_store_is_bounded` test; it
 did not fail, but it is unsuitable for an unbounded full-suite timing path.
@@ -99,7 +99,7 @@ if those states feed launch diagnostics.
 | `launch::hatari_execution::tests::preflight_rechecks_config_content_and_executable`<br>all 11 `launch::pcsx2_execution::tests::*` failures<br>all 4 `launch::rpcs3_execution::tests::*` failures<br>all 3 `launch::xemu_execution::tests::*` failures<br>`diagnostics::profiles::tests::rpcs3_readiness_is_only_assessed_for_eligible_profiles`<br>`diagnostics::profiles::tests::xemu_readiness_is_only_assessed_for_eligible_profiles` | `ENVIRONMENT_DEPENDENT` | `NOT_ACTIONABLE_NOW` (test reliability is `V1_IMPORTANT`) | Preflight reports `AmbiguousExecutable` because two viable executables are discovered. The failures include expected command/spawn tests and blocker-priority tests, which never reach their intended assertion. |
 
 The test environment discovers host installations, including
-`/home/davedap/.local/bin/xemu`. This is not a product regression by itself.
+`/home/user/.local/bin/xemu`. This is not a product regression by itself.
 The smallest repair is fixture isolation or explicit executable injection in
 the test harness; do not loosen ambiguity refusal.
 

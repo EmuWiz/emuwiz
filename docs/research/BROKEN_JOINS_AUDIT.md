@@ -11,7 +11,7 @@
 > Current committed reference for this documentation pass: `46af6e8`
 > (`2026-08-31`). This is not a re-audit of the findings below.
 
-**Repo:** `/home/davedap/archivefs` · **Branch:** `feature/archivefs-unified-platform`
+**Repo:** `/home/user/archivefs` · **Branch:** `feature/archivefs-unified-platform`
 **Scope:** whole-repository, read-only research audit. Every claim below was verified against source on this branch. This audit deliberately hunts **broken joins** — two mature pieces with a missing connection — over new features.
 
 ---

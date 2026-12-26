@@ -170,7 +170,7 @@ the final race.
 
 ## Evidence, preservation and validation
 
-Host artifacts: `/home/davedap/emuwiz-qa-artifacts/job21-xroar-play/`.
+Host artifacts: `/home/user/emuwiz-qa-artifacts/job21-xroar-play/`.
 `evidence/environment.json` and `start-session.py` preserve the isolated
 launch setup. `cassette-catalogue-evidence.json` records exact media matches
 across the 36 DATs. `trex-blue-child.json` records the real executable, argv,
@@ -334,7 +334,7 @@ XRoar likewise belong to the emulator's user interface.
 ### Follow-up evidence and gates
 
 Artifacts are retained separately at
-`/home/davedap/emuwiz-qa-artifacts/job21-xroar-followup/`; the PR #136 evidence
+`/home/user/emuwiz-qa-artifacts/job21-xroar-followup/`; the PR #136 evidence
 is preserved. `sessions/{dragon32,dragon64,coco2,coco3}/` contains isolated
 environments, process/argument/asset hashes, exact-match screenshots, real
 loading/gameplay and Blue exit screens. `evidence/playback-matrix.json`

@@ -1137,7 +1137,10 @@ fn choose_view(ui: &mut egui::Ui, state: &mut MountsState) -> Option<PageRequest
             if ui
                 .add(egui::Button::selectable(
                     state.platform.as_deref() == Some(name.as_str()),
-                    format!("{name} ({count})"),
+                    format!(
+                        "{} ({count})",
+                        archivefs_core::platform::display_name_for(name)
+                    ),
                 ))
                 .clicked()
             {

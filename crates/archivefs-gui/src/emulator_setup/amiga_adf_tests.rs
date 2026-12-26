@@ -323,6 +323,7 @@ fn preflight_local(
             kind: archivefs_core::dat::sources::DatSourceKind::File,
             sha256: None,
             revision: None,
+            needs_system: false,
         },
     );
     archivefs_core::launch::preflight_fsuae_adf_launch(request, &database, &catalogues)
@@ -539,6 +540,7 @@ fn a_file_that_left_the_library_is_refused_at_click_time() {
             kind: archivefs_core::dat::sources::DatSourceKind::File,
             sha256: None,
             revision: None,
+            needs_system: false,
         },
     );
     let refused =

@@ -975,16 +975,17 @@ pub(super) fn exit_failure(launched: &LaunchedAtari800) -> Option<String> {
     let report = launched.process.process.exit_report()?;
     match &report.status {
         Ok(status) if status.success() => refused,
-        _ => Some(
-            [
-                Some(super::exit_line("Atari800", report)),
+        _ => {
+            let said = [
+                super::exit_failure_text("Atari800", report),
                 cleanup_line(&outcome),
             ]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
-            .join(" "),
-        ),
+            .join(" ");
+            (!said.is_empty()).then_some(said)
+        }
     }
 }
 

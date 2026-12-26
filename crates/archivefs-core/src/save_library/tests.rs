@@ -2134,3 +2134,44 @@ fn retroarch_states_and_unreadable_settings_are_named_not_taken_for_none() {
     );
     assert!(library.not_read.iter().any(|named| named.path == usual));
 }
+
+/// Review X2: an emulator launcher that is a link onto a drive that does not
+/// answer holds up neither the portable-install look nor a folder listing:
+/// both go through the check's gate first, and the place is named.
+#[test]
+fn a_launcher_linked_to_a_silent_drive_holds_up_nothing() {
+    use crate::bounded_paths::{PathGate, with_gate};
+    use crate::repair::duplicate_storage::StorageMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let home = tempfile::tempdir().unwrap();
+    let launcher = home.path().join("pcsx2-qt");
+    symlink("/net-x2-test/pcsx2/pcsx2-qt", &launcher).unwrap();
+    let gate = Arc::new(PathGate::with(
+        StorageMap::from_mountinfo(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:52 / /net-x2-test rw - nfs4 a:/x rw\n",
+        ),
+        Duration::from_millis(200),
+        Duration::MAX,
+    ));
+    // The drive hangs: its first look never answers.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let _ = gate.ask(Path::new("/net-x2-test/x"), move || held.recv().is_ok());
+    let guard = Guard {
+        fixed: Some(storage::Mounts::parse(b"1 1 8:1 / / rw - ext4 /dev/a rw\n")),
+    };
+    let started = Instant::now();
+    with_gate(&gate, || {
+        assert_eq!(portable_folder(&launcher, "portable.ini", &guard), None);
+        assert!(listed(&launcher.join("memcards"), &guard).is_empty());
+    });
+    assert!(started.elapsed() < Duration::from_secs(2), "held up");
+    assert!(
+        gate.not_answering()
+            .iter()
+            .any(|(path, _)| path == &launcher),
+        "{:?}",
+        gate.not_answering()
+    );
+    let _ = release.send(());
+}

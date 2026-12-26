@@ -218,6 +218,14 @@ impl Request {
     }
 }
 
+/// What the person reads when Play is off for a Cemu copy (plain words, no
+/// developer terms). Tests assert these exact sentences.
+const REFUSAL_APPIMAGE: &str = "EmuWiz can't start games with a Cemu that comes as an AppImage file yet. Install Cemu as a normal program, for example from your system's software centre, and choose it in Emulator Setup.";
+const REFUSAL_OTHER_SETTINGS: &str = "EmuWiz can only start Cemu when Cemu uses its normal settings folder and EmuWiz itself was not started from an AppImage. That is not so here, so Play is off for this copy.";
+const REFUSAL_PORTABLE: &str = "This Cemu keeps its settings in a folder named portable beside the program, which EmuWiz can't start yet. Use a Cemu without that folder.";
+const REFUSAL_NOT_PLAIN_PLACE: &str = "EmuWiz can't safely start this Cemu: its program or its settings folder is not at a plain place without links.";
+const REFUSAL_NO_PROGRAM: &str = "No Cemu program is set for this settings folder.";
+
 fn runtime_profile_refusal(
     roots: &CemuProfileDiscoveryRoots,
     profile: &archivefs_core::launch::cemu_readiness::CemuProfilePreview,
@@ -228,17 +236,14 @@ fn runtime_profile_refusal(
     if std::env::var_os("APPIMAGE").is_some()
         || profile.profile_path != roots.xdg_config_home.join("Cemu")
     {
-        return Some(
-            "Cemu launch requires the native default XDG profile without inherited APPIMAGE mode"
-                .into(),
-        );
+        return Some(REFUSAL_OTHER_SETTINGS.into());
     }
     let Some(executable) = profile.executable.as_ref() else {
-        return Some("No Cemu executable is bound to this profile".into());
+        return Some(REFUSAL_NO_PROGRAM.into());
     };
     for path in [executable.as_path(), profile.profile_path.as_path()] {
         if !path.is_absolute() {
-            return Some("Cemu profile and executable must use absolute paths".into());
+            return Some(REFUSAL_NOT_PLAIN_PLACE.into());
         }
         let mut prefix = PathBuf::new();
         for component in path.components() {
@@ -246,13 +251,11 @@ fn runtime_profile_refusal(
                 component,
                 std::path::Component::RootDir | std::path::Component::Normal(_)
             ) {
-                return Some("Cemu profile or executable path is not safely resolved".into());
+                return Some(REFUSAL_NOT_PLAIN_PLACE.into());
             }
             prefix.push(component);
             if !std::fs::symlink_metadata(&prefix).is_ok_and(|m| !m.file_type().is_symlink()) {
-                return Some(
-                    "Cemu profile or executable has missing or symlinked components".into(),
-                );
+                return Some(REFUSAL_NOT_PLAIN_PLACE.into());
             }
         }
     }
@@ -261,7 +264,7 @@ fn runtime_profile_refusal(
     };
     if !matches!(std::fs::symlink_metadata(parent.join("portable")),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
     {
-        return Some("Cemu portable mode may override the inspected XDG profile; use a native installation without an adjacent portable directory".into());
+        return Some(REFUSAL_PORTABLE.into());
     }
     // Wrappers and AppImages may redirect configuration. The AppImage spec
     // defines AI\x01/AI\x02 at offset 8, independent of filename:
@@ -277,7 +280,7 @@ fn runtime_profile_refusal(
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("AppImage"))
     {
-        return Some("Blue Cemu launch requires a native ELF executable; wrapper and AppImage runtime profiles are not yet bound".into());
+        return Some(REFUSAL_APPIMAGE.into());
     }
     None
 }
@@ -635,8 +638,8 @@ mod tests {
                 profile_id: profile.profile_id.clone(),
                 context,
             };
-            assert!(request.validate().unwrap_err().contains("APPIMAGE"));
-            assert!(matches!(request.execute(), Err(reason) if reason.contains("APPIMAGE")));
+            assert_eq!(request.validate().unwrap_err(), REFUSAL_OTHER_SETTINGS);
+            assert!(matches!(request.execute(), Err(reason) if reason == REFUSAL_OTHER_SETTINGS));
         });
     }
     #[test]
@@ -649,13 +652,12 @@ mod tests {
                 let request = context.request(&plan, &plan.candidates[0]).unwrap();
                 let mut empty_xdg = context.roots.clone();
                 empty_xdg.xdg_config_home = PathBuf::new();
-                assert!(
-                    runtime_profile_refusal(&empty_xdg, &context.inspection.profiles[0])
-                        .unwrap()
-                        .contains("XDG")
+                assert_eq!(
+                    runtime_profile_refusal(&empty_xdg, &context.inspection.profiles[0]).as_deref(),
+                    Some(REFUSAL_OTHER_SETTINGS)
                 );
                 fs::create_dir(root.join("bin/portable")).unwrap();
-                assert!(request.validate().unwrap_err().contains("portable"));
+                assert_eq!(request.validate().unwrap_err(), REFUSAL_PORTABLE);
                 let updated = Context::new(
                     context.selected.clone(),
                     (*context.inspection).clone(),
@@ -667,7 +669,7 @@ mod tests {
                     blocked.candidates[0]
                         .blockers
                         .iter()
-                        .any(|b| b.detail.contains("portable"))
+                        .any(|b| b.detail == REFUSAL_PORTABLE)
                 );
                 assert!(!matches!(
                     gamer_play_action(&input(blocked, updated)),
@@ -677,13 +679,12 @@ mod tests {
                 let mut appimage = fs::read(root.join("bin/Cemu")).unwrap();
                 appimage[8..11].copy_from_slice(b"AI\x02");
                 fs::write(root.join("bin/Cemu"), appimage).unwrap();
-                assert!(request.validate().unwrap_err().contains("AppImage"));
+                assert_eq!(request.validate().unwrap_err(), REFUSAL_APPIMAGE);
                 let mut profile = context.inspection.profiles[0].clone();
                 profile.profile_path = root.join("unselected-profile");
-                assert!(
-                    runtime_profile_refusal(&context.roots, &profile)
-                        .unwrap()
-                        .contains("XDG")
+                assert_eq!(
+                    runtime_profile_refusal(&context.roots, &profile).as_deref(),
+                    Some(REFUSAL_OTHER_SETTINGS)
                 );
             },
         );

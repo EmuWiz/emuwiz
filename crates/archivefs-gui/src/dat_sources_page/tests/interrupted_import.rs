@@ -59,7 +59,10 @@ fn copies() -> Vec<PathBuf> {
 
 /// What a start does with a download that is still there.
 fn start(page: &mut DatSourcesPageState, pack: &DetectedPack) {
-    let again = attempts::due_at_start(&page.tosec_packs_path, |path| path.exists());
+    let automatic = AutoState::load(&default_state_path().unwrap())
+        .unwrap()
+        .enabled;
+    let again = attempts::due_at_start(&page.tosec_packs_path, automatic, |path| path.exists());
     page.import_again(again);
     if page.is_busy() {
         page.wait_tosec_job();
@@ -270,6 +273,21 @@ fn step() {
             assert!(!page.is_busy(), "and not a second time");
             assert!(page.view().unfinished_imports.is_empty());
         }
+        // Automatic catalogues were switched off after it was closed midway.
+        "switched off" => {
+            AutoState::update(&state, |state| state.enabled = false).unwrap();
+            start(&mut page, &pack);
+            assert!(!page.is_busy(), "off, and imported all the same");
+            assert!(page.tosec_packs.is_empty());
+            assert_eq!(only_unfinished(&page).button(), "Try again");
+            page.apply(DatSourcesPageAction::TryImportAgain {
+                source: pack.path.clone(),
+            });
+            page.wait_tosec_job();
+            assert_eq!(page.tosec_packs.len(), 1, "{:?}", page.tosec_action_error);
+            println!("step done");
+            std::process::exit(0);
+        }
         "import by hand" => {
             page.start_pack_import(pack.path);
             page.wait_tosec_job();
@@ -457,6 +475,12 @@ fn closed_midway() -> Profile {
 fn an_import_closed_midway_is_finished_at_the_next_start() {
     let temp = closed_midway();
     run(&temp.root, "start again").unwrap();
+}
+
+#[test]
+fn an_import_closed_midway_waits_for_the_person_once_automatic_catalogues_are_off() {
+    let temp = closed_midway();
+    run(&temp.root, "switched off").unwrap();
 }
 
 #[test]

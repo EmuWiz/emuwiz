@@ -72,6 +72,9 @@ const CHOOSABLE: &[Choosable] = &[
     choosable("cemu", "Cemu", "Cemu", Rule::Installation),
     choosable("dolphin", "Dolphin", "Dolphin", Rule::Installation),
     choosable("amiberry", "Amiberry", "Amiberry", Rule::Program),
+    choosable("atari800", "Atari800", "Atari800", Rule::Program),
+    choosable("beebjit", "beebjit", "beebjit", Rule::Program),
+    choosable("caprice32", "Caprice32", "Caprice32", Rule::Program),
     choosable("azahar", "Azahar", "Azahar", Rule::Program),
     choosable("desmume", "DeSmuME", "DeSmuME", Rule::Program),
     choosable("fsuae", "FS-UAE", "FS-UAE", Rule::Program),
@@ -126,8 +129,21 @@ pub(crate) fn chosen_copy_named(choice_id: &str) -> Option<String> {
 /// Reads the real installations, so it is never called from a test.
 #[must_use]
 pub(crate) fn other_copies(choice_id: &str) -> Vec<PathBuf> {
+    other_copies_for(
+        choice_id,
+        archivefs_core::emulator_install_choice::get(choice_id),
+    )
+}
+
+/// [`other_copies`] for a choice already taken from memory (a worker is
+/// handed it).
+#[must_use]
+pub(crate) fn other_copies_for(
+    choice_id: &str,
+    choice: Option<archivefs_core::emulator_install_choice::Choice>,
+) -> Vec<PathBuf> {
     use archivefs_core::emulator_install_choice::{self as choices, Choice};
-    let mut found = match choices::get(choice_id) {
+    let mut found = match choice {
         None => return Vec::new(),
         Some(Choice::Flatpak { .. }) => choices::other_programs(choice_id),
         Some(Choice::Path { path }) => {
@@ -206,17 +222,17 @@ pub(crate) fn sentence(
         },
         ChosenCopyProblem::Gone => match chosen {
             Some(chosen) => format!(
-                "{GONE_START}{display_name} you chose can't be found: EmuWiz looked for {chosen} and it isn't there. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy."
+                "{GONE_START}{display_name} you chose can't be found: EmuWiz looked for {chosen} and it isn't there. If it's on a drive that isn't connected, connect it and press Look again. Or press Fix {display_name} to pick another copy."
             ),
             None => format!(
-                "{GONE_START}{display_name} you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy."
+                "{GONE_START}{display_name} you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Fix {display_name} to pick another copy."
             ),
         },
         ChosenCopyProblem::NotReady => format!(
             "{GONE_START}{display_name} you chose isn't ready to play yet (a copy that has never been opened has no settings folder). Open it once on its own, or open Emulator Setup to choose another copy."
         ),
         ChosenCopyProblem::PlaceUnavailable { folder } => format!(
-            "{GONE_START}{display_name} you chose is in {}, which isn't available. Connect that drive and press Look again, or press Choose another to pick another copy.",
+            "{GONE_START}{display_name} you chose is in {}, which isn't available. Connect that drive and press Look again, or press Fix {display_name} to pick another copy.",
             folder.display()
         ),
         ChosenCopyProblem::ChoicesUnreadable { kept_copy } => {
@@ -243,10 +259,70 @@ pub(crate) fn gone_with_other_copy(
     )
 }
 
+/// The question text when more than one xemu is there and none is chosen.
+pub(crate) const XEMU_ASK_START: &str = "there is more than one xemu here";
+const ONCE_PROGRAM_AT: &str = " You can play once with the xemu at ";
+const ONCE_FLATPAK: &str = " You can play once with the xemu Flatpak.";
+const ONCE_SEVERAL: &str =
+    " More than one other xemu was found; open Emulator Setup to choose which one.";
+
+/// What the card says about playing once with another xemu: the one other
+/// that can start, with its drive named when it differs, or where to go when
+/// there are several. Empty when there is none.
+#[must_use]
+pub(crate) fn xemu_once_sentence(
+    others: &[archivefs_core::patch_manager::XemuOnce],
+    chosen_flatpak: bool,
+) -> String {
+    use archivefs_core::patch_manager::XemuOnce;
+    match others {
+        [] => String::new(),
+        [XemuOnce::Program(path)] => format!(
+            "{ONCE_PROGRAM_AT}{}.{}",
+            path.display(),
+            if chosen_flatpak {
+                " It uses xemu's own drive and saves, not the Flatpak's."
+            } else {
+                ""
+            }
+        ),
+        [XemuOnce::Flatpak] => format!("{ONCE_FLATPAK} It uses the Flatpak's own drive and saves."),
+        _ => ONCE_SEVERAL.to_owned(),
+    }
+}
+
+/// The one-time xemu a refusal's text offers, and the button's label.
+#[must_use]
+pub(crate) fn xemu_once_from(
+    detail: &str,
+) -> Option<(archivefs_core::patch_manager::XemuOnce, String)> {
+    use archivefs_core::patch_manager::XemuOnce;
+    if let Some((_, rest)) = detail.split_once(ONCE_PROGRAM_AT) {
+        let path = rest.split(". It uses ").next().unwrap_or(rest);
+        let path = path.strip_suffix('.').unwrap_or(path);
+        let note = if rest.contains("not the Flatpak's") {
+            " (its own drive and saves, not the Flatpak's)"
+        } else {
+            ""
+        };
+        return Some((
+            XemuOnce::Program(PathBuf::from(path)),
+            format!("Play once using xemu at {path}{note}"),
+        ));
+    }
+    detail.contains(ONCE_FLATPAK).then(|| {
+        (
+            XemuOnce::Flatpak,
+            "Play once using the xemu Flatpak (its own drive and saves)".to_owned(),
+        )
+    })
+}
+
 /// Whether a blocker's text is one of these refusals.
 #[must_use]
 pub(crate) fn is_refusal(detail: &str) -> bool {
-    (detail.starts_with(GONE_START) && detail.contains(" you chose "))
+    detail.starts_with(XEMU_ASK_START)
+        || (detail.starts_with(GONE_START) && detail.contains(" you chose "))
         || flatpak_not_startable(detail).is_some()
 }
 
@@ -273,7 +349,16 @@ fn refusal_entry(detail: &str) -> Option<&'static Choosable> {
 pub(crate) fn offered_copy(detail: &str) -> Option<(&'static str, PathBuf)> {
     let entry = refusal_entry(detail)?;
     let (_, other) = detail.rsplit_once(OTHER_COPY_AT)?;
-    let other = other.strip_suffix('.').unwrap_or(other);
+    // The path ends where the "Play once" words begin (they follow it).
+    let other = [ONCE_PROGRAM_AT, ONCE_FLATPAK, ONCE_SEVERAL]
+        .iter()
+        .filter_map(|marker| other.find(marker))
+        .min()
+        .map_or(other, |end| &other[..end]);
+    let other = other
+        .trim_end()
+        .strip_suffix('.')
+        .unwrap_or(other.trim_end());
     (!other.is_empty()).then(|| (entry.choice_id, PathBuf::from(other)))
 }
 
@@ -309,6 +394,47 @@ pub(crate) fn flatpak_not_startable(detail: &str) -> Option<(&'static str, Optio
 const UNUSABLE_ENTRY: &str = ":chosen-copy-unusable";
 const NOT_USED_START: &str = "Your chosen ";
 const NOT_USED_MIDDLE: &str = " isn't used for these games yet; ";
+const NOT_USED_END: &str = " plays them.";
+
+/// Whether a blocker's text is [`not_used_sentence`].
+fn is_not_used_text(detail: &str) -> bool {
+    detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE)
+}
+
+const NOT_READY: &str = " you chose isn't ready to play yet";
+
+/// Gives [`not_used_sentence`] or the "isn't ready to play yet" refusal the
+/// emulator's own reason, in place of a guess ("never been opened"), so the
+/// card can say what to do. Every other text stays as it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn say_own_reason(detail: &mut String, reason: &str) {
+    if is_not_used_text(detail) && detail.ends_with(NOT_USED_END) {
+        detail.push(' ');
+        detail.push_str(reason);
+    } else if is_not_ready(detail)
+        && let Some(name) = refused_name(detail)
+    {
+        *detail = format!("{GONE_START}{name}{NOT_READY}: {reason}");
+    }
+}
+
+/// The reason [`say_own_reason`] gave.
+fn own_reason(detail: &str) -> Option<&str> {
+    let reason = if is_not_used_text(detail) {
+        detail.split_once(NOT_USED_END)?.1
+    } else {
+        let (_, after) = detail.strip_prefix(GONE_START)?.split_once(NOT_READY)?;
+        after.strip_prefix(": ")?
+    };
+    let reason = reason.trim().trim_end_matches('.');
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// The name of the emulator a refusal is about.
+#[must_use]
+pub(crate) fn refused_name(detail: &str) -> Option<&'static str> {
+    refusal_entry(detail).map(|entry| entry.display_name)
+}
 
 /// Whether a blocker's text is one this module set for a chosen copy: a
 /// refusal, the "choices can't be read" sentence, or "isn't used for these
@@ -317,7 +443,7 @@ const NOT_USED_MIDDLE: &str = " isn't used for these games yet; ";
 pub(crate) fn is_chosen_copy_text(detail: &str) -> bool {
     is_refusal(detail)
         || detail == MGBA_APPIMAGE_NOT_STARTABLE
-        || (detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE))
+        || is_not_used_text(detail)
         || is_choices_unreadable_text(detail)
 }
 
@@ -342,6 +468,27 @@ pub(crate) fn stopped_by_chosen_copy(candidate: &LaunchCandidate) -> bool {
         })
 }
 
+/// The id a copy of an emulator is saved under, from the profile id the
+/// launch check names (`pcsx2-flatpak-user-…`) or, failing that, the name the
+/// player knows it by. `None` for an emulator whose copy can't be chosen.
+#[must_use]
+pub(crate) fn choice_id_for(name: &str, profile: &str) -> Option<&'static str> {
+    let adapter = profile
+        .split(['-', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    CHOOSABLE
+        .iter()
+        .find(|entry| !adapter.is_empty() && entry.adapter_id == adapter)
+        .or_else(|| {
+            CHOOSABLE
+                .iter()
+                .find(|entry| entry.display_name.eq_ignore_ascii_case(name))
+        })
+        .map(|entry| entry.choice_id)
+}
+
 /// The name the player knows the emulator saved under `adapter_id` by, for
 /// an emulator whose finders honour a saved choice.
 #[must_use]
@@ -358,22 +505,24 @@ pub(crate) fn display_name_of(adapter_id: &str) -> Option<&'static str> {
 /// emulator's entry.
 #[must_use]
 pub(crate) fn plays_instead_sentence(route: &str, display_name: &str, detail: &str) -> String {
-    if detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE) {
-        // A chosen copy that is there but that Play doesn't use for these
-        // games is not "not ready": nothing is wrong with it.
+    if is_not_used_text(detail) {
+        // Picking a copy in Emulator Setup is not choosing that emulator for
+        // a game or system. This copy has no set-up that starts this game, so
+        // it can't be chosen for it either: never send the player there.
+        let reason = own_reason(detail).map_or_else(String::new, |reason| format!(": {reason}"));
         return format!(
-            "{route} plays this game; EmuWiz doesn't use your chosen {display_name} for it yet."
+            "{route} plays this game. The {display_name} you picked in Emulator Setup can't start it yet{reason}."
         );
     }
-    let reason = detail.trim().trim_end_matches('.');
+    let reason = own_reason(detail).unwrap_or(detail.trim().trim_end_matches('.'));
     format!("{route} plays this game; your chosen {display_name} isn't ready: {reason}.")
 }
 
 /// Owner rule (2026-12-22): an installation choice alone, for an emulator
 /// that is never this game's automatic route (the mGBA AppImage on GB, GBC
 /// and GBA games RetroArch plays, opt-in Mesen on NES), holds nothing: those
-/// games keep playing, and the card says "EmuWiz doesn't use your chosen
-/// mGBA for it yet" ([`plays_instead_sentence`]). Set this to `true` to hold
+/// games keep playing, and the card says "The mGBA you picked in Emulator
+/// Setup can't start it yet" ([`plays_instead_sentence`]). Set this to `true` to hold
 /// every game a chosen emulator is offered for instead.
 pub(crate) const INSTALLATION_CHOICE_ALONE_HOLDS: bool = false;
 
@@ -386,7 +535,14 @@ pub(crate) const MGBA_APPIMAGE_NOT_STARTABLE: &str = "EmuWiz can't start this mG
 /// <reason>." `detail` is the chosen copy's text on that emulator's entry.
 #[must_use]
 pub(crate) fn held_sentence(display_name: &str, detail: &str) -> String {
-    let reason = detail.trim().trim_end_matches('.');
+    let reason = match own_reason(detail) {
+        Some(reason) => reason,
+        // "RetroArch plays them" is not so while the game is held.
+        None if is_not_used_text(detail) => {
+            return format!("Your chosen {display_name} can't start this game.");
+        }
+        None => detail.trim().trim_end_matches('.'),
+    };
     format!("Your chosen {display_name} can't start this game: {reason}.")
 }
 
@@ -399,7 +555,7 @@ pub(crate) fn unfixable_line(detail: &str) -> Option<String> {
         return Some(MGBA_APPIMAGE_NOT_STARTABLE.to_owned());
     }
     // Only when there is really no other copy: with one, "Use … instead";
-    // with several, Emulator Setup ("Choose another") to pick one.
+    // with several, Emulator Setup ("Fix <emulator>") to pick one.
     let (_, _) = flatpak_not_startable(detail)?;
     let name = refusal_entry(detail)?.display_name;
     if !detail.ends_with(&format!("{NO_OTHER_COPY}{name} is installed.")) {
@@ -421,7 +577,7 @@ pub(crate) fn is_place_unavailable(detail: &str) -> bool {
 /// be started yet.
 #[must_use]
 pub(crate) fn is_not_ready(detail: &str) -> bool {
-    is_refusal(detail) && detail.contains(" you chose isn't ready to play yet")
+    is_refusal(detail) && detail.contains(NOT_READY)
 }
 
 /// Whether the builder offers the emulator saved under `choice_id` for
@@ -513,6 +669,149 @@ pub(crate) fn unusable<Others: IntoIterator<Item = PathBuf>>(
                 choice_id: entry.choice_id,
                 display_name: entry.display_name,
                 problem: Some(problem),
+                chosen,
+            })
+        })
+        .collect()
+}
+
+/// What the window is told about the copy chosen for `choice_id` without
+/// reading the disk: the facts a worker found ([`super::program_facts`]), or
+/// `Checking` while it looks. The disk is read on the worker only.
+pub(crate) fn copies_known(choice_id: &str, platform: &str) -> super::program_facts::Facts {
+    use super::program_facts::{FactKind, ProgramFacts, Subject, facts, shared};
+    use archivefs_core::emulator_install_choice as choices;
+    let id = choice_id.to_owned();
+    // Tests keep their choices per thread while the store is shared by the
+    // whole process, so a test's facts are its own thread's.
+    #[cfg(test)]
+    let extra = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::thread::current().id().hash(&mut hasher);
+        hasher.finish() | 1
+    };
+    #[cfg(not(test))]
+    let extra = 0_u64;
+    let ask = || {
+        // The subject (which carries the choices' generation) is built BEFORE
+        // the choices are read, on the asking thread, and the worker only
+        // looks at the disk. A choice saved in between then lands under the
+        // old key (harmless); read first, the old choice would be kept under
+        // the new generation and the wrong copy judged until the next change.
+        let subject = Subject::now(FactKind::Copies, choice_id, platform, 0, extra);
+        let choice = choices::get(choice_id);
+        let unreadable = choices::choices_unreadable();
+        let id = id.clone();
+        facts(shared(), &subject, move || ProgramFacts::Copies {
+            chosen: choice.as_ref().and_then(|c| c.path().map(PathBuf::from)),
+            problem: choices::chosen_copy_problem_for(&id, unreadable, choice.clone()),
+            others: other_copies_for(&id, choice),
+        })
+    };
+    settle(ask(), ask)
+}
+
+/// A test waits (at most 5 s) for the worker's answer; the window never
+/// does. A test of the first moment (nothing known yet) asks it not to.
+#[cfg(test)]
+fn settle(
+    mut answer: super::program_facts::Facts,
+    ask: impl Fn() -> super::program_facts::Facts,
+) -> super::program_facts::Facts {
+    if FIRST_MOMENT.get() {
+        return answer;
+    }
+    let started = std::time::Instant::now();
+    while answer == super::program_facts::Facts::Checking
+        && started.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        answer = ask();
+    }
+    answer
+}
+
+#[cfg(not(test))]
+fn settle(
+    answer: super::program_facts::Facts,
+    _ask: impl Fn() -> super::program_facts::Facts,
+) -> super::program_facts::Facts {
+    answer
+}
+
+// Test switch, on this thread only: do not wait for the worker, so the first
+// moment (nothing known yet) can be looked at.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRST_MOMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Why a copy's facts are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Checking,
+    NotAnswering,
+    BrokeOff,
+}
+
+/// The entries for emulators whose chosen copy has not been looked at yet:
+/// "still checking", which holds Play exactly where an unusable copy would,
+/// so nothing starts on a guess. `ids` are the choice ids still being looked
+/// at; one that already has a usable settings folder is left out.
+#[must_use]
+pub(crate) fn still_checking(
+    profiles: &[StandaloneProfileInput],
+    ids: &[(String, Wait)],
+    chosen: impl Fn(&str) -> Option<String>,
+) -> Vec<Unusable> {
+    CHOOSABLE
+        .iter()
+        .filter(|entry| ids.iter().any(|(id, _)| id == entry.choice_id))
+        .filter(|entry| {
+            !profiles
+                .iter()
+                .any(|profile| profile.adapter_id == entry.adapter_id && profile.eligible)
+        })
+        .filter_map(|entry| {
+            // Only a copy the player chose is waited for, except DuckStation:
+            // what Play starts for it is worked out off the window, and until
+            // that is known no other emulator may start in its place.
+            let chosen = chosen(entry.choice_id);
+            if chosen.is_none() && entry.choice_id != "DuckStation" {
+                return None;
+            }
+            let wait = ids
+                .iter()
+                .find(|(id, _)| id == entry.choice_id)
+                .map_or(Wait::Checking, |(_, wait)| *wait);
+            let name = entry.display_name;
+            let sentence = match (&chosen, wait) {
+                (Some(chosen), Wait::Checking) => format!(
+                    "EmuWiz is still checking the {name} you chose ({chosen}). Play waits until it has."
+                ),
+                (None, Wait::Checking) => {
+                    format!("EmuWiz is still checking which {name} to use. Play waits until it has.")
+                }
+                (Some(chosen), Wait::NotAnswering) => format!(
+                    "The drive with the {name} you chose ({chosen}) is not answering. Nothing starts by itself; you can fix it, play once with another emulator, or choose another."
+                ),
+                (None, Wait::NotAnswering) => format!(
+                    "A drive that holds a {name} is not answering. Nothing starts by itself; you can fix it, play once with another emulator, or choose another."
+                ),
+                (Some(chosen), Wait::BrokeOff) => format!(
+                    "EmuWiz could not look at the {name} you chose ({chosen}) just now. Nothing starts by itself; you can look again, play once with another emulator, or choose another."
+                ),
+                (None, Wait::BrokeOff) => format!(
+                    "EmuWiz could not look for a {name} just now. Nothing starts by itself; you can look again, play once with another emulator, or choose another."
+                ),
+            };
+            Some(Unusable {
+                adapter_id: entry.adapter_id,
+                sentence,
+                choice_id: entry.choice_id,
+                display_name: entry.display_name,
+                problem: None,
                 chosen,
             })
         })
@@ -799,7 +1098,7 @@ fn say_not_used(plan: &mut LaunchPlan, found: &[Unusable]) {
 /// RetroArch plays them."
 #[must_use]
 pub(crate) fn not_used_sentence(display_name: &str, what: &str, route: &str) -> String {
-    format!("{NOT_USED_START}{display_name} ({what}){NOT_USED_MIDDLE}{route} plays them.")
+    format!("{NOT_USED_START}{display_name} ({what}){NOT_USED_MIDDLE}{route}{NOT_USED_END}")
 }
 
 /// Emulator Setup's line for a chosen copy that is there but that Play
@@ -881,6 +1180,27 @@ mod tests {
         assert_eq!(chosen_not_used_in_setup("Mesen", &appimage, on_path), None);
     }
 
+    #[test]
+    fn a_copy_not_yet_looked_at_holds_play_and_says_it_is_still_checking() {
+        let ids = vec![("Cemu".to_owned(), Wait::Checking)];
+        let chosen = |_: &str| Some("/apps/Cemu.AppImage".to_owned());
+        let held = still_checking(&[input("cemu", false)], &ids, chosen);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].sentence.contains("still checking the Cemu"));
+        assert_eq!(held[0].problem, None);
+        // A usable settings folder of it needs no wait; nothing chosen, none.
+        assert!(still_checking(&[input("cemu", true)], &ids, chosen).is_empty());
+        assert!(still_checking(&[input("cemu", false)], &ids, |_| None).is_empty());
+        let stuck = vec![("Cemu".to_owned(), Wait::NotAnswering)];
+        let said = still_checking(&[input("cemu", false)], &stuck, chosen);
+        assert!(said[0].sentence.contains("is not answering"));
+        assert!(!said[0].sentence.contains("still checking"));
+        let broke = vec![("Cemu".to_owned(), Wait::BrokeOff)];
+        let said = still_checking(&[input("cemu", false)], &broke, chosen);
+        assert!(said[0].sentence.contains("could not look"));
+        assert!(still_checking(&[input("cemu", false)], &[], chosen).is_empty());
+    }
+
     fn input(adapter_id: &'static str, eligible: bool) -> StandaloneProfileInput {
         StandaloneProfileInput {
             adapter_id,
@@ -920,7 +1240,7 @@ mod tests {
         );
         assert_eq!(
             gone,
-            "The copy of PCSX2 you chose can't be found: EmuWiz looked for /opt/pcsx2/pcsx2-qt and it isn't there. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy."
+            "The copy of PCSX2 you chose can't be found: EmuWiz looked for /opt/pcsx2/pcsx2-qt and it isn't there. If it's on a drive that isn't connected, connect it and press Look again. Or press Fix PCSX2 to pick another copy."
         );
         let away = sentence(
             "PCSX2",
@@ -936,6 +1256,34 @@ mod tests {
         let unopened = sentence("PCSX2", &ChosenCopyProblem::NotReady, None);
         assert!(is_refusal(&unopened) && is_not_ready(&unopened));
         assert!(!is_not_ready(&gone) && !unopened.contains("can't be found"));
+    }
+
+    /// An emulator's own reason replaces the guess, and the held card says
+    /// it once, without "never been opened" or who plays "them".
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_emulators_own_reason_replaces_the_guess() {
+        const WHY: &str = "No profile was found. Save one, then check again.";
+        let mut unready = sentence("PCSX2", &ChosenCopyProblem::NotReady, None);
+        say_own_reason(&mut unready, WHY);
+        assert!(is_refusal(&unready) && is_not_ready(&unready), "{unready}");
+        let mut not_used = not_used_sentence("PCSX2", "an AppImage", "RetroArch");
+        assert_eq!(
+            held_sentence("PCSX2", &not_used),
+            "Your chosen PCSX2 can't start this game."
+        );
+        say_own_reason(&mut not_used, WHY);
+        for detail in [&unready, &not_used] {
+            assert_eq!(
+                held_sentence("PCSX2", detail),
+                format!("Your chosen PCSX2 can't start this game: {WHY}")
+            );
+        }
+        // A copy that has gone keeps its own words.
+        let gone = sentence("PCSX2", &ChosenCopyProblem::Gone, None);
+        let mut same = gone.clone();
+        say_own_reason(&mut same, WHY);
+        assert_eq!(same, gone);
     }
 
     #[test]
@@ -1014,6 +1362,78 @@ mod tests {
         );
         assert_eq!(plan.candidates[0].blockers[0].detail, found[0].sentence);
     }
+    /// Emulators EmuWiz can start with a program of their own whose finder
+    /// does not yet honour a saved choice of installation, so they are not in
+    /// [`CHOOSABLE`]. A listed emulator must be wired (moved into CHOOSABLE)
+    /// or stay here with its reason; a new one that is neither fails the test.
+    const NOT_CHOOSABLE_YET: &[(&str, &str)] = &[
+        (
+            "amiga_whdload",
+            "it starts through Amiberry or FS-UAE and follows their choices",
+        ),
+        (
+            "dosbox-staging",
+            "its finder does not ask for the saved choice yet",
+        ),
+        ("fbneo", "its finder does not ask for the saved choice yet"),
+        (
+            "freej2me",
+            "its finder does not ask for the saved choice yet",
+        ),
+        ("fuse", "its finder does not ask for the saved choice yet"),
+        ("mame", "its finder does not ask for the saved choice yet"),
+        (
+            "mame_software",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "pumpkinos",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "ryujinx",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "scummvm",
+            "its finder does not ask for the saved choice yet",
+        ),
+        (
+            "tsugaru",
+            "its finder does not ask for the saved choice yet",
+        ),
+        ("xenia", "its finder does not ask for the saved choice yet"),
+        ("xroar", "its finder does not ask for the saved choice yet"),
+    ];
+
+    /// Every emulator EmuWiz can start with a standalone program is either
+    /// offered where the copy is chosen or named here with the reason it is
+    /// not: whatever can be started but not chosen can no longer be missed
+    /// without anyone saying so.
+    #[test]
+    fn every_startable_emulator_is_choosable_or_named_with_a_reason() {
+        let mut startable: Vec<&str> = archivefs_core::launch::LAUNCH_COMPATIBILITY
+            .iter()
+            .flat_map(|row| row.standalone_adapters.iter().copied())
+            .collect();
+        startable.sort_unstable();
+        startable.dedup();
+        let chosen: Vec<&str> = CHOOSABLE.iter().map(|entry| entry.adapter_id).collect();
+        let mut missing: Vec<&str> = startable
+            .iter()
+            .copied()
+            .filter(|adapter| !chosen.contains(adapter))
+            .collect();
+        let mut named: Vec<&str> = NOT_CHOOSABLE_YET.iter().map(|&(id, _)| id).collect();
+        missing.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(
+            missing, named,
+            "an emulator that EmuWiz can start is neither choosable nor named in NOT_CHOOSABLE_YET"
+        );
+        assert!(NOT_CHOOSABLE_YET.iter().all(|&(_, why)| !why.is_empty()));
+    }
+
     /// Every emulator whose finder keeps only the chosen program (the core
     /// list) is explained here too, under the id its choice is saved with.
     #[test]
@@ -1341,7 +1761,7 @@ mod tests {
                 crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan)
                     .map(|aside| aside.line),
                 Some(
-                    "RetroArch plays this game; EmuWiz doesn't use your chosen mGBA for it yet."
+                    "RetroArch plays this game. The mGBA you picked in Emulator Setup can't start it yet."
                         .to_owned()
                 )
             );
@@ -1470,7 +1890,7 @@ mod tests {
     /// DuckStation gone where it was the automatic route (a PlayStation CHD,
     /// which DuckStation reads better than this core): the core is held
     /// until the player chooses, and DuckStation's entry is the refusal
-    /// that offers Choose another and Look again.
+    /// that offers Fix and Look again.
     #[test]
     fn a_gone_duckstation_holds_the_core_where_duckstation_was_automatic() {
         let environment = retroarch(&[("pcsx_rearmed", "Sony - PlayStation")]);
@@ -1490,7 +1910,7 @@ mod tests {
         let said = detail_of(&plan, "duckstation").unwrap_or_default();
         assert_eq!(said, found[0].sentence);
         // A gone copy (not an unplugged drive, not "not ready"): the card
-        // offers Choose another and Look again.
+        // offers Fix and Look again.
         assert!(is_refusal(&said) && !is_not_ready(&said) && !is_place_unavailable(&said));
     }
 
@@ -1708,7 +2128,7 @@ mod tests {
                 ChosenCopyProblem::Gone => {
                     let labels: Vec<&str> =
                         card.fixes.iter().map(|(_, label)| label.as_str()).collect();
-                    assert_eq!(labels, ["Choose another", "Look again"]);
+                    assert_eq!(labels, ["Fix Flycast", "Look again"]);
                     assert_eq!(card.unfixable, None);
                 }
                 // A Flatpak EmuWiz can't start, with no other copy: nothing
@@ -1734,7 +2154,7 @@ mod tests {
     /// A chosen Flatpak EmuWiz can't start yet says "nothing helps" (no
     /// Fix, the plain line) only when no other copy is installed. With one
     /// other copy the Fix is "Use Flycast at … instead"; with more than one
-    /// it is Emulator Setup ("Choose another") to pick one of them.
+    /// it is Emulator Setup ("Fix Flycast") to pick one of them.
     #[test]
     fn a_chosen_flatpak_says_nothing_helps_only_with_no_other_copy() {
         let flatpak = || Some(ChosenCopyProblem::FlatpakNotStartable);
@@ -1785,7 +2205,7 @@ mod tests {
         assert_eq!(card.unfixable, None, "{card:?}");
         assert_eq!(
             card.fixes,
-            vec![(ReadinessAction::SetUpEmulator, "Choose another".to_owned())]
+            vec![(ReadinessAction::SetUpEmulator, "Fix Flycast".to_owned())]
         );
         assert!(card.play_once.is_some(), "{card:?}");
     }
@@ -1930,8 +2350,11 @@ mod tests {
         assert!(is_retroarch(automatic(&this_launch)), "{this_launch:?}");
 
         // The launch started: the one-time choice is used up.
-        state.observe_launches(true);
-        state.observe_launches(false);
+        let claim = crate::launch_readiness_page::launch_choice::UseClaim {
+            game_key: state.once.as_ref().unwrap().game_key.clone(),
+            option_id: state.once.as_ref().unwrap().option_id.clone(),
+        };
+        state.used_by_success(&claim);
         assert_eq!(state.once, None);
         assert_eq!(state.preferences, saved_before);
         assert_eq!(choices::get("Flycast"), Some(chosen));
@@ -2045,12 +2468,17 @@ mod tests {
         ("sameboy", "/g/a.gb", StandIn::ReviewedCore),
         ("snes9x", "/g/a.sfc", StandIn::ReviewedCore),
         ("stella", "/g/a.a26", StandIn::ReviewedCore),
+        // Opt-in beside RetroArch (never the automatic route): nothing is held.
+        ("caprice32", "/g/a.dsk", StandIn::ReviewedCore),
         ("vice", "/g/a.d64", StandIn::ReviewedCore),
         // A working copy and an unreviewed core: Play asks. Gone, the core
         // would be the only route and start silently, so the game is held.
         ("pcsx2", "/g/a.iso", StandIn::UnreviewedCore),
         ("azahar", "/g/a.3ds", StandIn::UnreviewedCore),
         ("openmsx", "/g/a.mx1", StandIn::UnreviewedCore),
+        // Atari 8-bit's core is a cheat route only, so it is an unreviewed
+        // stand-in for launching; native Atari800 is opt-in: nothing is held.
+        ("atari800", "/g/a.atr", StandIn::UnreviewedCore),
         ("snes9x", "/g/a.sfc", StandIn::UnreviewedCore),
         // The same with the other DS emulator and no core at all.
         ("melonds", "/g/a.nds", StandIn::Standalone("desmume")),
@@ -2188,7 +2616,14 @@ mod tests {
 
     /// Systems no RetroArch core plays at all (no libretro core exists for
     /// them), so not even an unreviewed core can stand in there.
-    const NO_LIBRETRO_CORE: &[&str] = &["PS3", "PS4", "WiiU", "PlayStation Vita", "Xbox"];
+    const NO_LIBRETRO_CORE: &[&str] = &[
+        "PS3",
+        "PS4",
+        "WiiU",
+        "PlayStation Vita",
+        "Xbox",
+        "BBC Micro",
+    ];
 
     /// Chosen emulators with no stand-in route of any kind: every system
     /// they play is in [`NO_LIBRETRO_CORE`] and offers no other standalone,
@@ -2213,6 +2648,10 @@ mod tests {
         (
             "xemu",
             "Xbox: no RetroArch core exists, reviewed or not, and no other standalone",
+        ),
+        (
+            "beebjit",
+            "BBC Micro: no RetroArch core is reviewed for it and no other standalone plays it",
         ),
     ];
 
@@ -2824,5 +3263,35 @@ mod tests {
         // No choice: nothing is explained.
         let unchosen = unusable(&[folder(false)], |_| None, |_| None, |_| None);
         assert!(unchosen.is_empty(), "{unchosen:?}");
+    }
+
+    /// Reviewer A point 4: the card's words name the one other xemu that can
+    /// play once, and its drive when it differs; several send to Emulator
+    /// Setup; the button parses back exactly what the words said.
+    #[test]
+    fn the_play_once_words_round_trip_and_name_the_other_drive() {
+        use archivefs_core::patch_manager::XemuOnce;
+        let program = XemuOnce::Program("/home/p/Applications/xemu-kvm".into());
+        let said = xemu_once_sentence(std::slice::from_ref(&program), true);
+        let (once, label) =
+            xemu_once_from(&format!("The copy of xemu you chose can't be found.{said}"))
+                .expect("offered");
+        assert_eq!(once, program);
+        assert!(label.contains("/home/p/Applications/xemu-kvm"), "{label}");
+        assert!(label.contains("not the Flatpak's"), "{label}");
+        // Both native: the same settings folder, nothing to say about a drive.
+        let same = xemu_once_sentence(std::slice::from_ref(&program), false);
+        let (_, label) = xemu_once_from(&same).unwrap();
+        assert!(!label.contains("drive"), "{label}");
+        // The Flatpak: its own drive and saves, named.
+        let flatpak = xemu_once_sentence(&[XemuOnce::Flatpak], false);
+        let (once, label) = xemu_once_from(&flatpak).unwrap();
+        assert_eq!(once, XemuOnce::Flatpak);
+        assert!(label.contains("own drive and saves"), "{label}");
+        // Several, or none: no button, and the words say where to go.
+        assert!(
+            xemu_once_from(&xemu_once_sentence(&[XemuOnce::Flatpak, program], false)).is_none()
+        );
+        assert!(xemu_once_sentence(&[], false).is_empty());
     }
 }

@@ -35,6 +35,8 @@ pub(super) struct Counter {
     pub(super) not_added: Vec<String>,
     just_removed: Option<String>,
     pub(super) pack_just_used: bool,
+    /// `said` is about systems that were set in one step from the status.
+    pub(super) named_systems_just_used: bool,
     /// Looks whether the files of entries that come back are the same.
     pub(super) putting_back: Option<put_back::Looking>,
     /// Read from small files, so kept between frames.
@@ -75,7 +77,7 @@ fn new_removal() -> (String, u64) {
     (since.as_nanos().to_string(), since.as_secs())
 }
 
-fn undo_dropped(one: &Removal) -> String {
+pub(super) fn undo_dropped(one: &Removal) -> String {
     format!(
         "History keeps the last {REMOVALS_KEPT} removals. The Undo of the oldest one ({}, from {}) made room for this one.",
         format_unix_timestamp(one.unix_seconds),
@@ -138,6 +140,25 @@ impl DatSourcesPageState {
             self.status_counts.job = Some(receiver);
         }
         false
+    }
+
+    /// Changes when another catalogue has no system, or none has. `None`
+    /// until they are counted.
+    pub(crate) fn lists_without_system(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let overview = self.status_counts.overview.as_ref()?;
+        let mut hasher = DefaultHasher::new();
+        for lists in [&overview.choices, &overview.certain] {
+            lists.len().hash(&mut hasher);
+            for one in lists {
+                (&one.id, &one.systems).hash(&mut hasher);
+            }
+        }
+        Some(hasher.finish())
+    }
+
+    pub(crate) fn counting_catalogues(&self) -> bool {
+        self.status_counts.job.is_some()
     }
 
     /// Work that ends, or an action, may have changed what is installed.
@@ -327,6 +348,16 @@ impl DatSourcesPageState {
     /// but not in use is nothing to compare with.
     pub(super) fn shown_preview(&self) -> Option<TosecManagedPreviewView> {
         let mut preview = self.tosec_managed_preview.clone()?;
+        // One left out since is not offered again.
+        if let Some(pack) = self
+            .tosec_packs
+            .iter()
+            .find(|pack| pack.pack_id == preview.release_identifier)
+        {
+            let on: BTreeSet<&PathBuf> =
+                pack.selected_dats().map(|dat| &dat.relative_path).collect();
+            preview.by_release.retain(|path| on.contains(path));
+        }
         if !self.active_in_use() {
             preview.differs_from_active = true;
             preview.revision_comparison = TosecRevisionComparison::NoActiveRelease;
@@ -363,8 +394,14 @@ impl DatSourcesPageState {
         self.status_counts.pack_just_used && self.update_all.pack_undo_available && !self.is_busy()
     }
 
+    /// Counted, and there is none.
+    pub(crate) fn has_no_catalogue(&self) -> bool {
+        let overview = self.status_counts.overview.as_ref();
+        overview.is_some_and(|all| all.in_list == 0 && all.in_packs == 0)
+    }
+
     /// The newest imported pack, when its ticked catalogues are not in use.
-    fn ready_pack(&self) -> Option<ReadyPack> {
+    pub(super) fn ready_pack(&self) -> Option<ReadyPack> {
         if self.tosec_job.is_some() || self.tosec_managed_reading.is_some() {
             return None;
         }
@@ -378,7 +415,6 @@ impl DatSourcesPageState {
             return Some(ReadyPack {
                 pack_id: staged.snapshot.pack_id.clone(),
                 catalogues: preview.dat_count,
-                prepared: true,
                 change: self.pack_change(&staged.snapshot.pack_id)?,
             });
         }
@@ -399,22 +435,18 @@ impl DatSourcesPageState {
         }
         let is_active = active.active_pack_id.as_ref() == Some(&pack.pack_id)
             || active.active_source_path.as_ref() == Some(&pack.root_path);
-        let begun = match ended(&pack.pack_id) {
-            Some(PackUse::Unfinished) => true,
-            _ if !self.active_in_use() => is_active && ended(&pack.pack_id).is_none(),
-            _ if is_active
-                || active
-                    .active_since
-                    .is_some_and(|since| since >= pack.imported_unix_seconds) =>
-            {
-                return None;
-            }
-            _ => false,
-        };
+        let used_since = active
+            .active_since
+            .is_some_and(|since| since >= pack.imported_unix_seconds);
+        if ended(&pack.pack_id) != Some(PackUse::Unfinished)
+            && self.active_in_use()
+            && (is_active || used_since)
+        {
+            return None;
+        }
         Some(ReadyPack {
             pack_id: pack.pack_id.clone(),
             catalogues,
-            prepared: begun,
             change: self.pack_change(&pack.pack_id)?,
         })
     }
@@ -432,8 +464,11 @@ impl DatSourcesPageState {
             catalogues: self.status_counts.overview.clone(),
             games: identification.games,
             games_updating: identification.updating,
+            games_count_at: identification.count_at,
             games_wait_for_game: identification.waits_for_game,
             games_last_known: identification.last_known,
+            lists_outdated: identification.lists_outdated,
+            lists_last_known: identification.lists_last_known,
             catalogues_unreadable: self.load_error.is_some(),
             games_unreadable: identification.unreadable,
             systems_without_catalogue: identification.systems_without_catalogue,
@@ -554,6 +589,27 @@ impl DatSourcesPageState {
         } else {
             "The list could not be saved. Nothing changed.".into()
         });
+    }
+
+    /// Undo stands beside what was said about it.
+    pub(crate) fn named_systems_just_used(&self) -> bool {
+        self.status_counts.named_systems_just_used
+            && self.status_counts.said.is_some()
+            && self.suggested_view().undo > 0
+    }
+
+    /// Uses the system the header of a catalogue set to the wrong one names.
+    pub(crate) fn use_system_named_in_header(&mut self, id: &str, system: &str) {
+        self.status_counts.said = None;
+        self.status_counts.pack_just_used = false;
+        self.use_named_system_for_wrong(id, system);
+        self.status_counts.named_systems_just_used = matches!(self.suggested.answer(), Some(Ok(_)));
+        self.status_counts.said = self.take_suggested_answer();
+    }
+
+    pub(crate) fn undo_named_systems(&mut self) {
+        self.undo_suggested_systems();
+        self.status_counts.said = self.take_suggested_answer();
     }
 
     pub(crate) fn status_said(&self) -> Option<&str> {
@@ -683,21 +739,78 @@ impl DatSourcesPageState {
         said
     }
 
+    /// Switches these catalogues on, saves the list and reads them. What the
+    /// person was still editing in the list stays as it is.
+    fn switch_on(&mut self, ids: &[String]) {
+        if self.is_busy() {
+            self.status_counts.said =
+                Some("Wait for the running catalogue work to finish first.".into());
+            return;
+        }
+        let mut saved = self.saved.clone();
+        let mut draft = self.draft.clone();
+        let mut on = 0;
+        for id in ids {
+            for registry in [&mut draft, &mut saved] {
+                if let Some(entry) = registry.get_mut(id) {
+                    entry.enabled = true;
+                }
+            }
+            on += usize::from(saved.get(id).is_some());
+        }
+        self.status_counts.said = Some(if on == 0 {
+            "It is not in your list any more.".into()
+        } else if self.save_registry(saved, &[]) {
+            self.draft = draft;
+            self.start_validate_matching(true);
+            match on {
+                1 => "1 catalogue is switched on.".into(),
+                on => format!("{on} catalogues are switched on."),
+            }
+        } else {
+            "The list could not be saved. Nothing changed.".into()
+        });
+    }
+
     /// Does what a button of the status says, where this page does it.
     /// `false`: the step belongs to another part of EmuWiz.
     pub(crate) fn take_status_step(&mut self, step: &Step) -> bool {
         self.status_counts.said = None;
         self.status_counts.pack_just_used = false;
+        self.status_counts.named_systems_just_used = false;
         let action = match step {
+            Step::UseForNamedSystems { choices, .. } => {
+                self.use_suggested_systems(choices);
+                // Undo stands there only for what this press did.
+                self.status_counts.named_systems_just_used =
+                    matches!(self.suggested.answer(), Some(Ok(_)));
+                self.status_counts.said = self.take_suggested_answer();
+                return true;
+            }
             Step::RemoveOldEntries { folder, .. } => {
                 self.remove_old_entries(folder);
                 return true;
             }
+            Step::SwitchOn { ids } => {
+                self.switch_on(ids);
+                return true;
+            }
+            Step::SetSystems { ids } => {
+                let mut certain =
+                    archivefs_core::dat::sources::recognition::safe_matches(&self.saved);
+                certain.retain(|one| ids.contains(&one.source_id));
+                self.apply(DatSourcesPageAction::ApplyRecognisedSystems { preview: certain });
+                self.status_counts.said = match &self.recognition_message {
+                    Some(Ok(said)) => Some(format!("{said} You can undo this under Details.")),
+                    Some(Err(why)) => Some(why.clone()),
+                    None => None,
+                };
+                return true;
+            }
             Step::UseImported { pack_id } => {
-                self.use_imported(pack_id);
-                if self.tosec_job.is_none() {
-                    self.status_counts.said = self.tosec_action_error.clone();
-                }
+                self.apply(DatSourcesPageAction::UseImportedPack {
+                    pack_id: pack_id.clone(),
+                });
                 return true;
             }
             Step::ImportPack { source, .. } => DatSourcesPageAction::TryImportAgain {

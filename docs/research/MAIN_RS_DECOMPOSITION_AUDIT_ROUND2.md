@@ -1,7 +1,7 @@
 # `main.rs` Decomposition Audit — Round 2
 
 Audit date: 2026-09-15  
-Worktree: `/home/davedap/emuwiz-main-release-fix`  
+Worktree: `/home/user/emuwiz-main-release-fix`  
 Starting revision: `2908c3c5e80592f2dcfe17594188966020a04519`  
 Scope: read-only architecture audit; no Rust moves or behaviour changes.
 

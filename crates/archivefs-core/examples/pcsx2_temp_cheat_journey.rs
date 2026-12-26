@@ -108,6 +108,7 @@ mod supported {
             profile_id: profile.profile_id.clone(),
             expected_executable: binding.executable,
             expected_user_directory_mode: binding.user_directory_mode,
+            expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::Verified,
             expected_installation: binding.installation,
         };
         let bios = std::fs::read(profile.configuration_path.join("bios/probe-bios.bin"))

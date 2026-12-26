@@ -1335,7 +1335,20 @@ pub(crate) enum InstallerLockState {
 /// unlinks the lock file, then releases the lock.
 pub(crate) struct InstallerLock {
     path: PathBuf,
-    _file: File,
+    file: File,
+}
+
+/// The lock kept by whoever probed it, let go explicitly when dropped: a
+/// program another thread is starting holds a copy of every open file until
+/// it runs, and closing alone would leave the lock held as long, so the next
+/// probe would take a finished rollback for a running install.
+#[derive(Debug)]
+pub(crate) struct ProbedLock(File);
+
+impl Drop for ProbedLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl InstallerLock {
@@ -1351,7 +1364,7 @@ impl InstallerLock {
             .open(&path)
             .map_err(|error| format!("could not create the installer lock: {error}"))?;
         match try_lock_exclusive(&file) {
-            Ok(true) => Ok(Self { path, _file: file }),
+            Ok(true) => Ok(Self { path, file }),
             Ok(false) => Err(format!(
                 "another run already holds the installer lock {}",
                 path.display()
@@ -1363,7 +1376,9 @@ impl InstallerLock {
     /// Probes (non-blocking) whether a live installer holds the lock for
     /// `journal_path`. On `NotHeld` with an existing lock file, the
     /// returned guard keeps the lock for the caller's lifetime.
-    pub(crate) fn probe(journal_path: &Path) -> io::Result<(InstallerLockState, Option<File>)> {
+    pub(crate) fn probe(
+        journal_path: &Path,
+    ) -> io::Result<(InstallerLockState, Option<ProbedLock>)> {
         let path = installer_lock_path(journal_path);
         let file = match OpenOptions::new().read(true).open(&path) {
             Ok(file) => file,
@@ -1373,7 +1388,7 @@ impl InstallerLock {
             Err(error) => return Err(error),
         };
         if try_lock_exclusive(&file)? {
-            Ok((InstallerLockState::NotHeld, Some(file)))
+            Ok((InstallerLockState::NotHeld, Some(ProbedLock(file))))
         } else {
             Ok((InstallerLockState::HeldByLiveInstaller, None))
         }
@@ -1384,8 +1399,10 @@ impl Drop for InstallerLock {
     fn drop(&mut self) {
         // Unlink while still holding the lock: anyone who opens the path
         // afterwards finds nothing, anyone who opened it before gets the
-        // lock only once this run is done.
+        // lock only once this run is done. Let go for every copy of the file
+        // (see [`ProbedLock`]).
         let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 

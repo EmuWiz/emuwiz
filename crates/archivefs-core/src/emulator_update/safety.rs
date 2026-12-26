@@ -184,6 +184,36 @@ pub(super) fn move_entry(source: &Path, destination: &Path) -> Result<(), Update
     a.sync().and_then(|_| b.sync()).map_err(|e| UpdateExecutionError::NeedsReconciliation(format!("entry moved but directory durability is uncertain ({e}); inspect/recover the recorded operation")))
 }
 
+/// Swaps two entries in ONE kernel step (`RENAME_EXCHANGE`): at no moment is
+/// either name missing. `Ok(true)` when swapped; `Ok(false)` when the file
+/// system cannot do it, with nothing changed.
+pub(super) fn exchange_entries(a: &Path, b: &Path) -> Result<bool, UpdateExecutionError> {
+    let first = Slot::open(a)?;
+    let second = Slot::open(b)?;
+    let from = CString::new(first.name.as_bytes()).map_err(io_err)?;
+    let to = CString::new(second.name.as_bytes()).map_err(io_err)?;
+    // SAFETY: both names are single components, and both directory FDs stay live.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            first.parent.as_raw_fd(),
+            from.as_ptr(),
+            second.parent.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(io_err(error)),
+        };
+    }
+    first.sync().and_then(|_| second.sync()).map_err(|e| UpdateExecutionError::NeedsReconciliation(format!("entries swapped but directory durability is uncertain ({e}); inspect/recover the recorded operation")))?;
+    Ok(true)
+}
+
 /// Exclusion for one installation directory, held by the kernel.
 ///
 /// The lock is an advisory `flock` on the **pinned installation directory's own
@@ -246,8 +276,7 @@ pub(super) fn acquire(target: &Path) -> Result<TargetLock, UpdateExecutionError>
         .ok_or_else(|| bad("target has no directory"))?;
     let directory = pin_directory(parent)?;
     check_lock_storage(&directory)?;
-    let m = directory.metadata().map_err(io_err)?;
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+    if !directory_is_private(&directory) {
         return Err(bad("installation directory is not privately owned"));
     }
     // flock belongs to the open file description. A multi-threaded process that
@@ -337,8 +366,7 @@ impl Paths {
             ));
         }
         let root_file = pin_directory(root)?;
-        let m = root_file.metadata().map_err(io_err)?;
-        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+        if !directory_is_private(&root_file) {
             return Err(bad("installation root is not privately owned"));
         }
         let binding = SourceRootBinding::inspect(root)
@@ -375,7 +403,7 @@ impl Paths {
         }
         let parent = pin_directory(self.target.parent().unwrap())?;
         let pm = parent.metadata().map_err(io_err)?;
-        if pm.uid() != unsafe { libc::geteuid() } || pm.mode() & 0o022 != 0 {
+        if !directory_is_private(&parent) {
             return Err(bad("target directory is not privately owned"));
         }
         if SourceRootBinding::inspect(self.target.parent().unwrap())
@@ -515,4 +543,17 @@ pub(super) fn persist(j: &UpdateJournal) -> Result<(), UpdateExecutionError> {
     } else {
         move_entry(&temp, &record)
     }
+}
+
+/// Whether a folder is the person's own to put programs in: theirs and not
+/// writable by anyone else (the one shared rule: the person's own private
+/// group may write, the usual `umask 0002` makes folders 0775). EmuWiz never
+/// changes a folder's permissions. Judged from the pinned descriptor.
+pub(crate) fn directory_is_private(directory: &File) -> bool {
+    crate::only_owner_writes::judge_open_file(directory, false).is_safe()
+}
+
+/// [`directory_is_private`] for a folder known only by its path.
+pub(crate) fn directory_at_is_private(path: &Path) -> bool {
+    crate::only_owner_writes::judge_path(path, false).is_safe()
 }

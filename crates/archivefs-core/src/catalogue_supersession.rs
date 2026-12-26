@@ -96,6 +96,28 @@ pub fn applied_renames_from_journals(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// The applied moves the rename journals RECORD, read without looking at any
+/// drive (nothing about where the folders are now was checked). For showing
+/// the Library sooner only: it deliberately offers nothing a writing path
+/// accepts. [`applied_renames_from_journals`] is the checked answer and
+/// replaces it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordedRenames(Vec<(PathBuf, PathBuf)>);
+
+impl RecordedRenames {
+    /// What to hide on screen until the checked answer is in.
+    pub fn for_display(&self) -> &[(PathBuf, PathBuf)] {
+        &self.0
+    }
+}
+
+/// [`applied_renames_from_journals`] from the journals' own records, with no
+/// drive looked at: see [`RecordedRenames`].
+pub fn applied_renames_recorded(dir: &Path) -> RecordedRenames {
+    let _unchecked = crate::dat::rename_apply::journal::display_read::DisplayRead::records_only();
+    RecordedRenames(applied_renames_from_journals(dir))
+}
+
 fn is_missing(archive: &PersistedArchive) -> bool {
     archive.last_verified_missing_at.is_some()
 }

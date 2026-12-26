@@ -304,6 +304,50 @@ fn a_saved_disc_that_may_be_open_elsewhere_is_never_started() {
     assert_eq!(std::fs::read(&kept.disk).unwrap(), standard());
 }
 
+/// The handle is let go after the first 100 ms, which is all the lease waits
+/// for by itself.
+#[test]
+fn a_saved_disc_let_go_a_moment_later_is_still_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("game-working");
+    let game = dir.path().join("Game.ssd");
+    std::fs::write(&game, standard()).unwrap();
+    let kept = keep(&root, &game).unwrap();
+    let open = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&kept.disk)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(open);
+    });
+    let again = keep(&root, &game).unwrap();
+    release.join().unwrap();
+    assert_eq!(again.disk, kept.disk);
+}
+
+#[test]
+fn a_saved_disc_that_stays_open_is_refused_after_a_short_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("game-working");
+    let game = dir.path().join("Game.ssd");
+    std::fs::write(&game, standard()).unwrap();
+    let kept = keep(&root, &game).unwrap();
+    let _open = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&kept.disk)
+        .unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(
+        keep(&root, &game).unwrap_err(),
+        "this game's saved disc is open in another program. Close it first, so that neither overwrites the other's saves"
+    );
+    let waited = start.elapsed();
+    // About 0.6 s; the rest is room for a busy test machine.
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    assert_eq!(std::fs::read(&kept.disk).unwrap(), standard());
+}
+
 /// The rule the player relies on: what a game saves is there next time, and
 /// the game file is the same to the byte, also when it cannot be written.
 #[test]
@@ -538,4 +582,40 @@ fn a_same_size_same_time_edit_keeps_a_remembered_choice_but_not_a_checked_launch
     assert!(remembered.matches_unchanged(file.path()));
     assert!(read_disc(file.path()).is_err());
     assert!(launch_disc(file.path(), &checked).is_err());
+}
+
+/// Two copies and no choice are refused (never the first by name); the chosen
+/// one alone is used; a chosen copy that has gone uses no other.
+#[test]
+fn the_chosen_copy_is_the_only_one_used_and_two_unchosen_are_refused() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+    let _guard = test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second, opt) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("opt"),
+    );
+    program(&first);
+    program(&second);
+    roms(&opt);
+    let search = vec![first.clone(), second.clone()];
+    let find = || discover_choosing(search.clone(), std::slice::from_ref(&opt));
+
+    set_in_memory_for_test("beebjit", None);
+    assert!(matches!(find(), Err(InstallationError::Several { .. })));
+
+    set_in_memory_for_test(
+        "beebjit",
+        Some(Choice::Path {
+            path: second.join(EXECUTABLE),
+        }),
+    );
+    assert_eq!(find().unwrap().executable, second.join(EXECUTABLE));
+
+    std::fs::remove_file(second.join(EXECUTABLE)).unwrap();
+    assert_eq!(find(), Err(InstallationError::NotInstalled));
+    set_in_memory_for_test("beebjit", None);
+    // One single copy, none chosen: exactly as before.
+    assert_eq!(find().unwrap().executable, first.join(EXECUTABLE));
 }

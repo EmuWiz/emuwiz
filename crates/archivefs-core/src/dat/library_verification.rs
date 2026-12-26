@@ -37,9 +37,14 @@ pub const NOT_IN_CATALOGUE_FORMATS: &str =
     "Format not represented by this catalogue or unsupported container";
 pub const MEMBERS_WITHOUT_RESULT: &str =
     "Archive member evidence is ambiguous, partial, weak or outside this catalogue's formats";
+/// Everything that counts in an archive is in the catalogue, by exact content,
+/// yet nothing in the catalogue says that this is all of one game.
+pub const EXACT_NOT_WHOLE: &str = "Every game file in it matches the catalogue exactly, but the catalogue cannot confirm that this is the whole game";
 /// A game on network or archive-mounted storage, skipped by a check of many
 /// games. It was not read: it neither failed nor is it unmatched.
 pub const REMOTE_NOT_READ: &str = "On network or archive-mounted storage: skipped by a check of many games (check it from its own page, or include such games)";
+/// EmuWiz may not read the file. It waits until that is allowed.
+const NOT_READABLE: &str = "Unreadable file permissions";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -137,6 +142,8 @@ pub struct VerificationPreview {
     scope: VerificationScope,
     database_path: PathBuf,
     request: DatAuditRequest,
+    /// The disks of a TOSEC list EmuWiz downloaded itself.
+    downloaded_disks: Option<super::dim_contents::DownloadedDisks>,
     fingerprints: BTreeMap<PathBuf, std::fs::Metadata>,
     // Frozen physical audit population, including descriptor companions that
     // are not Library rows. Only scope.eligible may receive saved identities.
@@ -191,7 +198,7 @@ fn ext(path: &Path) -> String {
 /// Whether a game file can be compared with this entry: an ordinary file with
 /// an MD5 or SHA-1. A catalogue with no such entry verifies nothing.
 pub(crate) fn has_comparable_checksum(game: &super::model::DatGameEntry) -> bool {
-    game.roms.iter().any(|r| {
+    game.all_roms().any(|r| {
         r.loadflag.is_none()
             && (r.md5.is_some() || r.sha1.is_some())
             && !ext(Path::new(&r.name)).is_empty()
@@ -215,7 +222,7 @@ fn digest(path: &Path) -> Result<String, String> {
     }
     Ok(hex(&hasher.finalize()))
 }
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.is_file()
         && b.is_file()
@@ -276,7 +283,7 @@ fn catalogue_fits(
         // Says where it is fixed too: the preview has no control for it
         // (#753 acceptance, Amiberry B1).
         return Err(
-            "Catalogue platform is unknown, ambiguous or incompatible with the selected system. To fix it, open All Tools > DAT Management, select this catalogue and use \"Change…\" beside Platform to set the system it is for."
+            "Catalogue platform is unknown, ambiguous or incompatible with the selected system. To fix it, open All Tools > DAT Catalogues, select this catalogue and use \"Change…\" beside Platform to set the system it is for."
                 .into(),
         );
     }
@@ -475,7 +482,7 @@ fn preview_verification(
     let formats: BTreeSet<_> = parsed
         .games
         .iter()
-        .flat_map(|g| &g.roms)
+        .flat_map(|g| g.all_roms())
         .filter(|r| r.loadflag.is_none() && (r.md5.is_some() || r.sha1.is_some()))
         .map(|r| ext(Path::new(&r.name)))
         .filter(|e| !e.is_empty())
@@ -483,7 +490,7 @@ fn preview_verification(
     let weak_formats: BTreeSet<_> = parsed
         .games
         .iter()
-        .flat_map(|g| &g.roms)
+        .flat_map(|g| g.all_roms())
         .filter(|r| r.loadflag.is_some() || (r.md5.is_none() && r.sha1.is_none()))
         .map(|r| ext(Path::new(&r.name)))
         .collect();
@@ -567,6 +574,9 @@ fn preview_verification(
         },
         database_path,
         request: resolved.to_dat_audit_request(PathBuf::from("/"), limits, None),
+        downloaded_disks: (resolved.tosec_download.as_ref() == Some(&sha256))
+            .then(|| super::dim_contents::DownloadedDisks::read(&frozen))
+            .flatten(),
         fingerprints: BTreeMap::new(),
         targets: CatalogueAuditTargets::default(),
         _snapshot: snapshot,
@@ -653,7 +663,7 @@ fn preview_verification(
             use std::os::unix::fs::PermissionsExt;
             metadata.as_ref().unwrap().permissions().mode() & 0o444 == 0
         } {
-            Some("Unreadable file permissions")
+            Some(NOT_READABLE)
         } else if crate::ingestion::discovery::is_known_non_game_extension(&ext(&path)) {
             Some("Unrelated support file")
         } else if !preview.formats.contains(&ext(&path))
@@ -665,6 +675,9 @@ fn preview_verification(
             // that catalogue's formats, so it can only be verified, never
             // recorded as a definitive negative.
             && !header_kind.is_some_and(|kind| extension_fits_kind(&path, kind))
+            // A raw X68000 disk is compared as the DIM image a catalogue lists.
+            && !(super::dim_contents::is_x68000(Some(&preview.platform))
+                && super::dim_contents::raw_disk_name(&path))
             // A CHD holds a Redump disc's tracks; the audit hashes each one as
             // Redump hashed its `.bin` (see `dat::chd_track_audit`).
             && !(ext(&path) == "chd" && parsed.source.ecosystem == DatEcosystem::Redump)
@@ -906,9 +919,23 @@ impl VerificationPreview {
 
     /// Nothing is left to read, and only for reasons that are no failure:
     /// formats the catalogue does not list, or games on network or
-    /// archive-mounted storage that this check skips.
+    /// archive-mounted storage that this check skips. In a re-check of given
+    /// games also files that may not be read: they are noted one by one, and
+    /// the run goes on with the others instead of ending there.
     fn reads_nothing(&self) -> bool {
         self.lists_none_of_these_formats()
+            || (self.rows_population
+                && self.scope.eligible.is_empty()
+                && !self.exclusions.is_empty()
+                && self.exclusions.iter().all(|exclusion| {
+                    matches!(
+                        exclusion.reason.as_str(),
+                        NOT_IN_CATALOGUE_FORMATS
+                            | "Unrelated support file"
+                            | REMOTE_NOT_READ
+                            | NOT_READABLE
+                    )
+                }))
             || (self.scope.eligible.is_empty()
                 && self.remote_skipped.games > 0
                 && self.exclusions.iter().all(|exclusion| {
@@ -1064,6 +1091,31 @@ impl VerificationPreview {
             }
         }
         totals.saved = saved.inserted + saved.updated;
+        // A check of one game that settled nothing is remembered with its
+        // reason, as the background check does for its games: the game was
+        // checked, and its page has to say so. Only an answer: a read that
+        // failed is not one, and a note of it would keep the background check
+        // away from the game for a day. (A re-check of rows records its own
+        // reasons.)
+        if self.single_game && !self.rows_population {
+            let notes: Vec<_> = totals
+                .unchecked
+                .iter()
+                .filter(|one| super::reaudit::reason_is_definitive(&one.reason))
+                .filter_map(|one| {
+                    let row = self.scope.eligible.get(&one.path)?;
+                    Some((*row, one.path.clone(), one.reason.clone()))
+                })
+                .collect();
+            let answered = super::dim_contents::answer_digest(&self.platform, &self.sha256);
+            if let Err(error) =
+                db.record_dat_recheck_attempts(&self.scope.source_id, Some(&answered), &notes)
+            {
+                totals.save_withheld.get_or_insert(format!(
+                    "That this game was checked could not be saved: {error}"
+                ));
+            }
+        }
         totals.protected_prior = saved.skipped_protected_prior_result;
         // The disc-order rebuild reads and rewrites every release in the
         // library, so a one-game check leaves it to the next platform check.
@@ -1145,6 +1197,8 @@ impl VerificationPreview {
         let mut outcome =
             run_dat_audit_with_targets(&self.request, trusted, cancel, progress, cache, &targets)
                 .map_err(|e| e.to_string())?;
+        // (The audit itself saw only the frozen copy.)
+        outcome.downloaded_disks = self.downloaded_disks.clone();
         // A same-system catalogue may cover only TAP, for example. Decoded ZIP
         // members in other representations cannot authorize a negative identity.
         let incomplete_coverage: BTreeSet<_> = outcome
@@ -1171,6 +1225,40 @@ impl VerificationPreview {
             .map(|a| a.archive_path.to_string_lossy().into_owned())
             .collect();
         let unhashed: BTreeSet<_> = outcome.unhashed.iter().map(|f| f.path.as_str()).collect();
+        // Only a game that would get "no usable evidence" is asked for: any
+        // other verdict came from what was read. A .rar has no verdict of its
+        // own here, only what is in it has: every file, or something was not
+        // read.
+        let with_verdict: BTreeSet<&Path> = outcome
+            .report
+            .entries
+            .iter()
+            .filter(|e| !matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence))
+            .map(|e| Path::new(&e.local_path))
+            .chain(
+                outcome
+                    .archives
+                    .iter()
+                    .filter(|a| a.completion == super::archive::ArchivePassCompletion::Complete)
+                    .filter(|a| {
+                        !a.members.is_empty() && a.members.iter().all(|m| m.verdict.is_some())
+                    })
+                    .map(|a| a.archive_path.as_path()),
+            )
+            .collect();
+        let read_failed: BTreeMap<PathBuf, &'static str> = outcome
+            .archives
+            .iter()
+            .filter(|archive| {
+                let path = archive.archive_path.as_path();
+                self.scope.eligible.contains_key(path)
+                    && !with_verdict.contains(path)
+                    && !path.to_str().is_some_and(|path| unhashed.contains(path))
+            })
+            .filter_map(|archive| {
+                Some((archive.archive_path.clone(), read_failed(archive, cancel)?))
+            })
+            .collect();
         outcome.report.entries.retain(|e| {
             // Companion hashes already fed the whole-disc judgement above.
             // They are evidence for that game, not additional Library games.
@@ -1181,6 +1269,7 @@ impl VerificationPreview {
             // unavailable when either the content representation or any relevant
             // catalogue hashes could not be compared by this engine.
             !unhashed.contains(e.local_path.as_str())
+                && !read_failed.contains_key(Path::new(&e.local_path))
                 && (!matches!(e.verdict, super::audit::AuditVerdict::NotInDat)
                     || (!incomplete_coverage.contains(&e.local_path)
                         && (self
@@ -1251,6 +1340,8 @@ impl VerificationPreview {
                 outcome.unhashed.iter().find(|f| Path::new(&f.path) == path)
             {
                 format!("Could not read content: {}", failure.detail)
+            } else if let Some(why) = read_failed.get(path) {
+                (*why).into()
             } else if let Some(archive) = outcome.archives.iter().find(|a| a.archive_path == *path)
             {
                 if archive.completion != super::archive::ArchivePassCompletion::Complete
@@ -1262,7 +1353,9 @@ impl VerificationPreview {
                         )
                     })
                 {
-                    "Archive content was unreadable, unsupported or incompletely inspected".into()
+                    archive_not_read(&archive.completion)
+                } else if super::library_identity_projection::only_exact_members(archive) {
+                    EXACT_NOT_WHOLE.into()
                 } else {
                     MEMBERS_WITHOUT_RESULT.into()
                 }
@@ -1311,6 +1404,118 @@ impl VerificationPreview {
             totals,
             member_hits,
         })
+    }
+}
+
+// Why an archive was not read. None of them is an answer about the file, so the
+// game is tried again.
+const STORAGE_FAILED: &str = "Could not read content: its drive or folder stopped answering";
+const NOT_ALLOWED: &str = "Could not read content: EmuWiz is not allowed to read this file";
+pub(super) const TOOK_TOO_LONG: &str = "Could not read content: opening it took too long";
+const CHANGED_OR_GONE: &str =
+    "Could not read content: the file changed, or its drive stopped answering, during the read";
+
+/// Why an archive was not read, when that lies in the reading and not in what
+/// is in it. A drive that goes away can still answer for the file's size and
+/// date, and the readers report that as a damaged archive, some of them
+/// without its cause: such a file is then read through once more. One that is
+/// locked, of an unknown kind or too large is never read for this.
+fn read_failed(
+    archive: &super::sources::audit_run::DatArchiveAudit,
+    cancel: &AtomicBool,
+) -> Option<&'static str> {
+    use super::archive::{ArchiveMemberStatus, ArchivePassCompletion, ArchivePassStopReason};
+    let mut causes = Vec::new();
+    match &archive.completion {
+        ArchivePassCompletion::Incomplete {
+            reason: ArchivePassStopReason::OuterFileChanged,
+        } => return Some(CHANGED_OR_GONE),
+        ArchivePassCompletion::Incomplete {
+            reason:
+                ArchivePassStopReason::SourceError { detail }
+                | ArchivePassStopReason::MemberRefused {
+                    status: ArchiveMemberStatus::Corrupt { detail },
+                    ..
+                },
+        } => causes.push(detail),
+        _ => {}
+    }
+    causes.extend(
+        archive
+            .members
+            .iter()
+            .filter_map(|m| match &m.evidence.status {
+                ArchiveMemberStatus::Corrupt { detail } => Some(detail),
+                _ => None,
+            }),
+    );
+    let too_many = super::archive::limits::too_many_files();
+    causes.retain(|detail| {
+        !["Encrypted", "Unsupported", "RefusedLimits"]
+            .iter()
+            .any(|answer| detail.starts_with(answer))
+            && **detail != too_many
+    });
+    if causes.is_empty() {
+        return None;
+    }
+    let says = |one: &dyn Fn(&str) -> bool| causes.iter().any(|detail| one(detail.as_str()));
+    if says(&super::sources::archive_reads::timed_out) {
+        return Some(TOOK_TOO_LONG);
+    }
+    // How an error of the operating system reads, shown and in debug form.
+    if says(&|detail| detail.contains("(os error 13)") || detail.contains("Os { code: 13,")) {
+        return Some(NOT_ALLOWED);
+    }
+    if says(&|detail| detail.contains("(os error ") || detail.contains("Os { code")) {
+        return Some(STORAGE_FAILED);
+    }
+    super::sources::archive_reads::read_through(
+        &archive.archive_path,
+        archive.outer_identity.as_ref(),
+        || reads_through(&archive.archive_path, cancel),
+    )
+}
+
+/// Reads the whole file: `Ok(None)` when that works, `Ok(Some(why))` when it
+/// does not, `Err` when it was cancelled.
+fn reads_through(path: &Path, cancel: &AtomicBool) -> Result<Option<&'static str>, ()> {
+    use std::io::{ErrorKind, Read};
+    #[cfg(test)]
+    if tests::STORAGE_AWAY.with(std::cell::Cell::get) {
+        return Ok(Some(STORAGE_FAILED));
+    }
+    let why = |error: std::io::Error| match error.kind() {
+        ErrorKind::PermissionDenied => Ok(Some(NOT_ALLOWED)),
+        _ => Ok(Some(STORAGE_FAILED)),
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return why(error),
+    };
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return why(error),
+        }
+    }
+}
+
+/// Why an archive has no result, in the words the list of games shows.
+fn archive_not_read(completion: &super::archive::ArchivePassCompletion) -> String {
+    use super::archive::{ArchivePassCompletion, ArchivePassStopReason};
+    let too_many = super::archive::limits::too_many_files();
+    match completion {
+        ArchivePassCompletion::Incomplete {
+            reason: ArchivePassStopReason::SourceError { detail },
+        } if *detail == too_many => too_many,
+        _ => "Archive content was unreadable, unsupported or incompletely inspected".into(),
     }
 }
 

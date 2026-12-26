@@ -250,7 +250,7 @@ impl GameIdentityView {
             })
             .map(|summary| ViewDatMatch {
                 source_id: summary.source.source_id.clone(),
-                canonical_name: summary.canonical.canonical_dat_name.clone(),
+                canonical_name: summary.title_name().map(str::to_string),
                 rom_name: summary.canonical.canonical_rom_name.clone(),
                 region: summary.canonical.region.clone(),
                 revision: summary.canonical.revision.clone(),

@@ -54,7 +54,7 @@ pub fn attach_dat_identity(record: &mut MediaRecord, summary: &LibraryDatIdentit
         record.warnings.push("DAT identity is not a current single cryptographic match; no trusted topology claim added".into());
         return;
     }
-    let Some(name) = &summary.canonical.canonical_dat_name else {
+    let Some(name) = summary.title_name() else {
         return;
     };
     let mut e = filename_evidence(name, record.family);

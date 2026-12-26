@@ -8,11 +8,13 @@
 //! itself asks for a permit first and is counted against the one reader
 //! budget. Files on local disks are looked at in place, as they always were.
 
+use crate::emulator_setup::media_checks::{ABANDONED, Checked, SLOW, SLOW_REASON};
 use archivefs_core::source_availability::{
     Bounded, FileFacts, Held, Permit, ProbeResult, Refused, StorageWatch,
 };
 use eframe::egui;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -41,6 +43,68 @@ pub(crate) fn on_unanswered_remote_storage<T>(work: impl FnOnce() -> T) -> T {
     use archivefs_core::source_availability::SourceProber;
     let watch: &'static StorageWatch = Box::leak(Box::new(StorageWatch::new(
         SourceProber::new("/nonexistent/emuwiz-reader".into(), Vec::new()).with_own_ledger(),
+        Arc::new(|_: &Path| Place {
+            storage: Storage::Remote,
+            mount_id: Some(7),
+            absent: false,
+            through_link: false,
+        }),
+    )));
+    let before = TEST_WATCH.replace(Some(watch));
+    let done = work();
+    TEST_WATCH.set(before);
+    done
+}
+
+/// For tests: the same remote mount, with a reader that never comes back, so
+/// whatever is asked stays asked.
+#[cfg(test)]
+pub(crate) fn on_silent_remote_storage<T>(work: impl FnOnce() -> T) -> T {
+    use archivefs_core::save_library::storage::{Place, Storage};
+    use archivefs_core::source_availability::SourceProber;
+    let mut prober = SourceProber::new(
+        "/bin/sh".into(),
+        vec!["-c".into(), "exec /bin/sleep 600".into()],
+    );
+    prober.deadline = std::time::Duration::from_secs(600);
+    let watch: &'static StorageWatch = Box::leak(Box::new(StorageWatch::new(
+        prober.with_own_ledger(),
+        Arc::new(|_: &Path| Place {
+            storage: Storage::Remote,
+            mount_id: Some(7),
+            absent: false,
+            through_link: false,
+        }),
+    )));
+    let before = TEST_WATCH.replace(Some(watch));
+    let done = work();
+    TEST_WATCH.set(before);
+    done
+}
+
+/// For tests: the same remote mount, with a real reader (this program run
+/// again), so what is asked is answered a little later.
+#[cfg(test)]
+pub(crate) fn on_answering_remote_storage<T>(work: impl FnOnce() -> T) -> T {
+    use archivefs_core::save_library::storage::{Place, Storage};
+    use archivefs_core::source_availability::SourceProber;
+    let mut prober = SourceProber::new(
+        std::env::current_exe().unwrap(),
+        [
+            "--exact",
+            "gui_v2::launch_readiness_summary::source_availability::tests::helper_entry",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(Into::into)
+        .to_vec(),
+    );
+    prober
+        .environment
+        .push(("EMUWIZ_SOURCE_PROBE_CHILD".into(), "1".into()));
+    prober.deadline = std::time::Duration::from_secs(20);
+    let watch: &'static StorageWatch = Box::leak(Box::new(StorageWatch::new(
+        prober.with_own_ledger(),
         Arc::new(|_: &Path| Place {
             storage: Storage::Remote,
             mount_id: Some(7),
@@ -315,6 +379,199 @@ pub(crate) fn looked_for<T: Send + Sync + 'static>(
 
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// [`looked`], for an answer whose absence means something: "not known yet"
+/// is never handed over as "no". `Known(None)` when there is no such file,
+/// and `Failed` when the look was refused or failed, or once this game has
+/// been waited for as long as any check of a file may take ([`SLOW`]).
+pub(crate) fn looked_checked<T: Send + Sync + 'static>(
+    kind: &'static str,
+    path: &Path,
+    also: u64,
+    compute: impl FnOnce(&Path) -> T + Send + 'static,
+) -> Checked<Option<Arc<T>>> {
+    if MAY_WAIT.get() {
+        return Checked::Known(Some(Arc::new(compute(path))));
+    }
+    let answer = match watch().found_within(kind, path, also, Some(LOOK_AGAIN), compute) {
+        Held::Known(Bounded::Answered(found)) => Some(found),
+        Held::Known(Bounded::Absent) => None,
+        Held::Pending => return not_yet(kind, path),
+        Held::Known(_) => {
+            settled(kind, path);
+            return Checked::Failed("the disk could not be read");
+        }
+    };
+    settled(kind, path);
+    Checked::Known(answer)
+}
+
+/// The wait of [`not_yet`] that is for this game's saved catalogue match, not
+/// for its file.
+pub(crate) const MATCH: &str = "saved-match";
+/// Why there is no answer about it.
+pub(crate) const MATCH_NOT_CHECKED: &str = "the catalogue check has not finished yet";
+
+/// What is awaited about one game, all looks together.
+struct Wait {
+    since: Instant,
+    /// When an answer was last asked for.
+    asked: Instant,
+    /// The answers still out, and when each was last asked for.
+    out: Vec<(&'static str, Instant)>,
+    /// Nothing was out when the last readiness build began.
+    quiet: bool,
+    /// Play is off because of it (see [`holds_play`]).
+    holds_play: bool,
+    /// The drive it is awaited from, once that has been said.
+    place: Option<String>,
+}
+
+thread_local! {
+    static AWAITED: std::cell::RefCell<HashMap<PathBuf, Wait>> = std::cell::RefCell::default();
+}
+
+/// The `kind` answer about `path` is still awaited: `Checking`, and the
+/// reason instead once this game has been waited for longer than [`SLOW`].
+/// Looks that follow each other share that one limit. A wait nobody asked
+/// about for a while starts again.
+pub(crate) fn not_yet<T>(kind: &'static str, path: &Path) -> Checked<T> {
+    let now = now();
+    let recent = |at: Instant| now.saturating_duration_since(at) < ABANDONED;
+    AWAITED.with_borrow_mut(|awaited| {
+        awaited.retain(|_, wait| recent(wait.asked));
+        let wait = awaited.entry(path.to_path_buf()).or_insert_with(|| Wait {
+            since: now,
+            asked: now,
+            out: Vec::new(),
+            quiet: false,
+            holds_play: false,
+            place: None,
+        });
+        wait.asked = now;
+        wait.quiet = false;
+        wait.out
+            .retain(|(out, asked)| *out != kind && recent(*asked));
+        wait.out.push((kind, now));
+        if now.saturating_duration_since(wait.since) < SLOW {
+            Checked::Checking
+        } else if kind == MATCH {
+            Checked::Failed(MATCH_NOT_CHECKED)
+        } else {
+            Checked::Failed(SLOW_REASON)
+        }
+    })
+}
+
+/// How long an answer is awaited before the page says what it waits for.
+const SAY_WAITING: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A readiness build of `path` begins: nothing holds Play yet.
+pub(crate) fn readiness_begins(path: &Path) {
+    AWAITED.with_borrow_mut(|awaited| {
+        if let Some(wait) = awaited.get_mut(path) {
+            wait.holds_play = false;
+            // An answer that has just come may lead to another look in this
+            // build, which belongs to the same wait.
+            if wait.out.is_empty() && std::mem::replace(&mut wait.quiet, true) {
+                awaited.remove(path);
+            }
+        }
+    });
+}
+
+/// Play of `path` is off for no other reason than an answer still awaited.
+/// Said by the readiness build, each time.
+pub(crate) fn holds_play(path: &Path) {
+    AWAITED.with_borrow_mut(|awaited| {
+        if let Some(wait) = awaited.get_mut(path) {
+            wait.holds_play = true;
+        }
+    });
+}
+
+/// The sentence for a Play that has been off for a while because an answer
+/// about `path` is awaited. The drive is named from the mount table and the
+/// path's spelling, once: nothing is asked of the drive that is not answering.
+pub(crate) fn waiting_text(path: &Path) -> Option<String> {
+    let now = now();
+    AWAITED.with_borrow_mut(|awaited| {
+        let wait = awaited.get_mut(path).filter(|wait| {
+            wait.holds_play
+                && now.saturating_duration_since(wait.asked) < ABANDONED
+                && now.saturating_duration_since(wait.since) >= SAY_WAITING
+        })?;
+        if wait.out.iter().any(|(out, _)| *out == MATCH) {
+            return Some(
+                "Still checking this game against your catalogues. Play stays off until then."
+                    .into(),
+            );
+        }
+        if wait.out.is_empty() {
+            return None;
+        }
+        let place = wait.place.get_or_insert_with(|| place_name(path));
+        Some(format!(
+            "Still waiting for {place} to answer about this game's file. Play stays off until then."
+        ))
+    })
+}
+
+/// The drive `path` is on, by name, or its folder on the system's own disk.
+fn place_name(path: &Path) -> String {
+    let name = |at: &Path| {
+        at.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    let drive = archivefs_core::save_library::storage::Mounts::live().mount_point_as_spelt(path);
+    if let Some(drive) = drive.as_deref().and_then(name) {
+        return format!("the drive \"{drive}\"");
+    }
+    match path.parent().and_then(name) {
+        Some(folder) => format!("the folder \"{folder}\""),
+        None => "its drive".into(),
+    }
+}
+
+/// The `kind` answer about `path` has come.
+pub(crate) fn settled(kind: &'static str, path: &Path) {
+    AWAITED.with_borrow_mut(|awaited| {
+        if let Some(wait) = awaited.get_mut(path) {
+            wait.out.retain(|(out, _)| *out != kind);
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    static WAITED_LONGER: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+#[cfg(test)]
+fn now() -> Instant {
+    Instant::now() + WAITED_LONGER.get()
+}
+
+/// For tests: every game waited for on this thread has been waited for the
+/// whole of [`SLOW`].
+#[cfg(test)]
+pub(crate) fn waited_too_long() {
+    AWAITED.with_borrow_mut(|awaited| {
+        WAITED_LONGER.set(WAITED_LONGER.get() + SLOW);
+        for wait in awaited.values_mut() {
+            wait.asked += SLOW;
+            for (_, asked) in &mut wait.out {
+                *asked += SLOW;
+            }
+        }
+    });
+}
+
 /// Whether `path` is read in place, as it always was: it is on this
 /// computer's own disks.
 pub(crate) fn in_place(path: &Path) -> bool {
@@ -352,6 +609,7 @@ pub(crate) fn source(path: &Path) -> Source {
 
 /// Recheck: ask the storage again at the next look.
 pub(crate) fn recheck(path: &Path) {
+    AWAITED.with_borrow_mut(|awaited| awaited.remove(path));
     watch().forget(path);
 }
 
@@ -512,9 +770,101 @@ mod tests {
         let closure = &closure[..closure.find("\n        };\n").expect("its end")];
         assert!(closure.contains("changed_since_verified("), "{closure}");
         assert!(
-            closure.contains("crate::storage_gate::looked("),
+            closure.contains("crate::storage_gate::looked_checked("),
             "the file's stamp is compared on the interface thread:\n{closure}"
         );
+    }
+
+    /// The page stops waiting after a while, but an answer that comes later
+    /// is used without anyone asking again.
+    #[test]
+    fn an_answer_that_comes_after_the_wait_was_given_up_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game.zip");
+        std::fs::write(&game, b"game").unwrap();
+        on_answering_remote_storage(|| {
+            let (answer, held_back) = std::sync::mpsc::channel::<()>();
+            let held_back = Arc::new(std::sync::Mutex::new(held_back));
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let look = || {
+                let (held_back, started) = (Arc::clone(&held_back), Arc::clone(&started));
+                looked_checked("late-look", &game, 0, move |_| {
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = held_back.lock().unwrap().recv();
+                    7
+                })
+                .map(|found| Checked::Known(found.map(|found| *found)))
+            };
+            let until = Instant::now() + Duration::from_secs(60);
+            // The first look asks for the file's facts, a later one for this.
+            while !started.load(std::sync::atomic::Ordering::SeqCst) {
+                assert_eq!(look(), Checked::Checking);
+                assert!(Instant::now() < until, "never looked at");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            waited_too_long();
+            assert_eq!(look(), Checked::Failed(SLOW_REASON));
+            answer.send(()).unwrap();
+            while look() != Checked::Known(Some(7)) {
+                assert!(Instant::now() < until, "the answer was not used");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+
+    /// Said only after a while, and only where Play is off because of it.
+    #[test]
+    fn the_wait_is_named_only_where_it_holds_play() {
+        let game = Path::new("/no such drive/collection/game.zip");
+        assert_eq!(not_yet::<()>("test-look", game), Checked::Checking);
+        holds_play(game);
+        assert_eq!(waiting_text(game), None, "too early to say");
+        waited_too_long();
+        let text = waiting_text(game).unwrap();
+        assert!(text.contains("the folder \"collection\""), "{text}");
+        readiness_begins(game);
+        assert_eq!(waiting_text(game), None);
+        holds_play(game);
+        settled("test-look", game);
+        assert_eq!(waiting_text(game), None);
+        // A wait for the catalogue check names no drive.
+        assert_eq!(
+            not_yet::<()>(MATCH, game),
+            Checked::Failed(MATCH_NOT_CHECKED)
+        );
+        holds_play(game);
+        let text = waiting_text(game).unwrap();
+        assert!(text.contains("against your catalogues"), "{text}");
+    }
+
+    /// Looks that follow each other share one limit; a later wait has its own.
+    #[test]
+    fn looks_one_after_another_share_one_limit() {
+        let game = Path::new("/no such drive/collection/other.zip");
+        readiness_begins(game);
+        assert_eq!(not_yet::<()>("first", game), Checked::Checking);
+        waited_too_long();
+        settled("first", game);
+        readiness_begins(game);
+        assert_eq!(not_yet::<()>("second", game), Checked::Failed(SLOW_REASON));
+        settled("second", game);
+        readiness_begins(game);
+        readiness_begins(game);
+        assert_eq!(not_yet::<()>("second", game), Checked::Checking);
+    }
+
+    /// A look that is refused is said at once, not after the whole wait.
+    #[test]
+    fn a_refused_look_is_not_waited_for() {
+        on_unanswered_remote_storage(|| {
+            let started = Instant::now();
+            let look = || looked_checked("refused", Path::new("/remote/a.zip"), 0, |_| ());
+            while look() == Checked::Checking {
+                assert!(started.elapsed() < Duration::from_secs(15), "still waiting");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(matches!(look(), Checked::Failed(_)));
+        });
     }
 
     /// The text of each function, split at lines that begin one.

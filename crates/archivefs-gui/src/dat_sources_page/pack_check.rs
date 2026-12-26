@@ -2,7 +2,7 @@
 //! catalogue update's worker) into the open DAT page: the refreshed DAT lists
 //! replace the saved ones, ticked groups stay, and nothing is added or
 //! activated. The page's own file write is the same atomic save the manual
-//! "Refresh catalogues" uses.
+//! "Read my pack folders again" uses.
 
 use super::DatSourcesPageState;
 use archivefs_core::dat::tosec_release_pack::save_tosec_packs;

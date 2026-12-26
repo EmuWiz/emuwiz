@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::archive_mounts::ArchiveMounts;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NO_VERIFIED_NAME, RuleRow,
+    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, KEEPS_ITS_NAME_ROW, NAME_OPEN,
+    NO_VERIFIED_NAME, RuleRow,
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
@@ -42,13 +43,36 @@ pub(super) fn inside_collection_archive(path: &Path) -> bool {
     guard.as_ref().is_some_and(|(_, m)| m.covers(path))
 }
 
-/// A game in a collection archive is never offered a file rename. A game
-/// still waiting for a catalogue check keeps saying so, so it can be checked.
+/// Whether the file is a 7z or RAR archive on disk: it keeps its file name
+/// (owner decision 26 Nov 2026) and only its library title can change. By
+/// name alone: no file is opened.
+pub(super) fn keeps_its_file_name(path: &Path) -> bool {
+    archivefs_core::dat::rename_policy::name_policy_by_name(path)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+}
+
+/// Whether the row is offered a new title and never a new file name: a game
+/// read in place from a collection archive, or a 7z or RAR file.
+pub(super) fn title_only(path: &Path) -> bool {
+    inside_collection_archive(path) || keeps_its_file_name(path)
+}
+
+/// Why this row's file keeps its name, in words.
+pub(super) fn title_only_reason(path: &Path) -> &'static str {
+    if inside_collection_archive(path) {
+        IN_COLLECTION_ARCHIVE
+    } else {
+        KEEPS_ITS_NAME_ROW
+    }
+}
+
+/// A game in a collection archive, or a 7z or RAR file, is never offered a
+/// file rename. A game still waiting for a catalogue check keeps saying so,
+/// so it can be checked; one with several names keeps asking which it is.
 pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
-    if inside_collection_archive(&row.source)
-        && row.preview.as_ref().err().map(String::as_str) != Some(NO_VERIFIED_NAME)
-    {
-        row.preview = Err(IN_COLLECTION_ARCHIVE.into());
+    let asks = |why: &String| why == NO_VERIFIED_NAME || why.starts_with(NAME_OPEN);
+    if title_only(&row.source) && !row.preview.as_ref().err().is_some_and(asks) {
+        row.preview = Err(title_only_reason(&row.source).into());
     }
 }
 
@@ -62,14 +86,8 @@ fn verified_name(row: &RuleRow) -> Option<&CandidateName> {
     {
         return Some(rechecked);
     }
-    let mut proved = row
-        .candidates
-        .iter()
-        .filter(|c| c.status == CandidateStatus::Applicable);
-    let first = proved.next()?;
-    proved
-        .all(|other| other.stem == first.stem)
-        .then_some(first)
+    let agreed = row.agreed.as_ref();
+    agreed.filter(|c| c.status == CandidateStatus::Applicable)
 }
 
 #[derive(Clone, Debug)]
@@ -107,18 +125,19 @@ pub(super) fn suggestion(row: &RuleRow) -> Option<&CandidateName> {
     if verified_name(row).is_some() {
         return None;
     }
-    let first = row.candidates.first()?;
-    row.candidates
-        .iter()
-        .all(|other| other.stem == first.stem)
-        .then_some(first)
-        .filter(|c| c.stem != row.title)
+    row.agreed.as_ref().filter(|c| c.stem != row.title)
 }
 
 /// What would change for one row, if anything. A typed title wins, then the
 /// person's rule, then a verified name, then a suggestion they accepted.
 pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Option<NewTitle> {
-    if !inside_collection_archive(&row.source) {
+    // A title the person typed is theirs for any game: it changes only what
+    // EmuWiz shows, never a file.
+    if let Some(title) = titles.typed.get(&row.source) {
+        let new = NewTitle::Typed(title.clone());
+        return (new.text() != row.title).then_some(new);
+    }
+    if !title_only(&row.source) {
         return None;
     }
     // A catalogue candidate carries its audit; a rule's result does not.
@@ -132,7 +151,9 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         NewTitle::Rule(candidate.stem.clone())
     } else if let Some(candidate) = verified_name(row) {
         NewTitle::Verified(candidate.clone())
-    } else if titles.accepted.contains(&row.source) {
+    } else if titles.accepted.contains(&row.source) && inside_collection_archive(&row.source) {
+        // Never a title from a guess for a 7z or RAR file: only a verified
+        // name, or one the person typed or made with their own rule.
         NewTitle::Suggested(suggestion(row)?.clone())
     } else {
         return None;
@@ -313,8 +334,9 @@ pub(super) fn cell(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!(
-                            "Title: {}. {IN_COLLECTION_ARCHIVE}",
-                            row.title
+                            "Title: {}. {}",
+                            row.title,
+                            title_only_reason(&row.source)
                         ))
                         .size(page_kit::SMALL)
                         .color(blue::DIM_TEXT),
@@ -336,6 +358,35 @@ pub(super) fn cell(
     })
     .inner
 }
+
+/// On a game no catalogue names, and on one whose typed title is waiting:
+/// the way to a title of the person's own. True when "Give it a title
+/// yourself" (or "Edit title") is pressed.
+pub(super) fn offer_own_title(
+    ui: &mut egui::Ui,
+    row: &RuleRow,
+    new: Option<&NewTitle>,
+    not_in_any_list: bool,
+) -> bool {
+    if let Some(new) = new {
+        ui.label(
+            egui::RichText::new(format!("Title: {}. The file keeps its name.", new.text()))
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+        return ui.small_button("Edit title").clicked();
+    }
+    let _ = row;
+    not_in_any_list
+        && ui
+            .small_button(OWN_TITLE_BUTTON)
+            .on_hover_text(OWN_TITLE_HOVER)
+            .clicked()
+}
+
+pub(super) const OWN_TITLE_BUTTON: &str = "Give it a title yourself";
+pub(super) const OWN_TITLE_HOVER: &str =
+    "Changes only the title EmuWiz shows. The file keeps its name.";
 
 /// The toolbar button, the typing box and the confirmation.
 pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
@@ -422,6 +473,14 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     }
 }
 
+/// The receipts History lists: one still Applying is never shown as done.
+fn listed_receipts(receipts: Vec<TitleReceipt>) -> Vec<TitleReceipt> {
+    receipts
+        .into_iter()
+        .filter(|receipt| receipt.state != TitleState::Applying)
+        .collect()
+}
+
 /// The title changes listed on the History page.
 #[derive(Default)]
 pub(in crate::gui_v2) struct TitleHistory {
@@ -433,6 +492,31 @@ pub(in crate::gui_v2) struct TitleHistory {
 }
 
 impl TitleHistory {
+    /// Reads the receipts again when they are older than five seconds. Not
+    /// under test: the folder is the person's real data folder.
+    fn refresh(&mut self, dir: &Path) {
+        if !cfg!(test)
+            && self
+                .read_at
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+        {
+            // A receipt still Applying is never shown as done (its change may
+            // not have reached the library; the next title change settles it
+            // on the worker).
+            self.receipts = listed_receipts(title_receipts(dir));
+            self.read_at = Some(Instant::now());
+        }
+    }
+
+    /// Whether the section has anything to list (History decides its
+    /// "nothing yet" card from this before the section is drawn).
+    pub(in crate::gui_v2) fn has_entries(&mut self) -> bool {
+        if let Ok(dir) = default_title_receipt_dir() {
+            self.refresh(&dir);
+        }
+        !self.receipts.is_empty()
+    }
+
     /// Draws the section; true once an Undo has changed the library.
     pub(in crate::gui_v2) fn show(&mut self, ui: &mut egui::Ui, database: Option<&Path>) -> bool {
         let Ok(dir) = default_title_receipt_dir() else {
@@ -447,15 +531,7 @@ impl TitleHistory {
             self.undoing = None;
             self.read_at = None;
         }
-        // Not under test: the folder is the person's real data folder.
-        if !cfg!(test)
-            && self
-                .read_at
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
-        {
-            self.receipts = title_receipts(&dir);
-            self.read_at = Some(Instant::now());
-        }
+        self.refresh(&dir);
         if self.receipts.is_empty() {
             return changed;
         }
@@ -501,12 +577,20 @@ impl TitleHistory {
                         .map_err(|e| e.to_string())
                         .and_then(|mut db| db.undo_title_changes(&dir, &id))
                         .map(|done| {
-                            let mut line = format!("{} titles put back.", done.restored);
+                            let mut line = if done.restored == 1 {
+                                "1 title put back.".to_string()
+                            } else {
+                                format!("{} titles put back.", done.restored)
+                            };
                             if done.kept > 0 {
-                                line += &format!(
-                                    " {} were changed again since and were left alone.",
-                                    done.kept
-                                );
+                                line += &if done.kept == 1 {
+                                    " 1 was changed again since and was left alone.".to_string()
+                                } else {
+                                    format!(
+                                        " {} were changed again since and were left alone.",
+                                        done.kept
+                                    )
+                                };
                             }
                             line
                         });
@@ -520,5 +604,33 @@ impl TitleHistory {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod own_title_tests {
+    #[test]
+    fn a_receipt_still_applying_is_not_listed() {
+        let receipt = |id: &str, state| TitleReceipt {
+            id: id.to_owned(),
+            created_at_unix: 1,
+            state,
+            changes: Vec::new(),
+        };
+        let listed = listed_receipts(vec![
+            receipt("a", TitleState::Applying),
+            receipt("b", TitleState::Applied),
+            receipt("c", TitleState::Undone),
+        ]);
+        let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]);
+    }
+
+    use super::*;
+
+    #[test]
+    fn the_words_say_the_file_keeps_its_name() {
+        assert!(OWN_TITLE_HOVER.contains("keeps its name"));
+        assert_eq!(OWN_TITLE_BUTTON, "Give it a title yourself");
     }
 }

@@ -42,6 +42,9 @@ pub(crate) mod play_copy;
 pub(crate) mod pocket;
 pub(crate) mod prepared_media;
 pub(crate) mod profile_resolution;
+// The hand-over of facts about installed programs; its first users (the chosen-copy look, xemu) follow.
+#[allow(dead_code)]
+pub(crate) mod program_facts;
 pub(crate) mod readiness_input;
 pub(crate) mod ryujinx;
 #[cfg(target_os = "linux")]
@@ -77,3 +80,11 @@ pub(crate) fn catalogued_content_shape_ok(
 #[allow(unused_imports)]
 pub(crate) use controller::*;
 pub(crate) use state::*;
+
+/// The saved choices and the Flatpak stand-in are process-wide: tests that
+/// change them take this lock, one at a time.
+#[cfg(test)]
+pub(crate) fn xemu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

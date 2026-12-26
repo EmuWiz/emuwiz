@@ -40,7 +40,7 @@ merely because another emulator might run it. No broader alias was added.
 ## Copy and read-only source validation
 
 The production catalogue was opened with SQLite `mode=ro` and backed up to
-`/home/davedap/emuwiz-audit-ledger/2026-10-17-platform-folders/library-copy.sqlite3`.
+`/home/user/emuwiz-audit-ledger/2026-10-17-platform-folders/library-copy.sqlite3`.
 All catalogue analysis used that snapshot. Filesystem checks were limited to
 exact affected catalogue paths; no collection scan or archive extraction ran.
 Three 32-byte samples under `preservation/ipf` begin with CAPS/IPF container
@@ -81,10 +81,10 @@ Separate explicit owner approval is required for a **targeted per-record
 identity refresh**, bypassing old cached platform results, for the allowlisted
 4,052 IDs in the external `proposed-production-refresh.json` manifest:
 
-- `/mnt/usbdrive/games/pc-8800-series`: 3,898 rows.
-- `/mnt/usbdrive/games/acpc`: 94 rows.
-- `/mnt/usbdrive/games/sega32`: 28 rows.
-- `/mnt/usbdrive/games/dc`: 32 rows.
+- `/media/games/pc-8800-series`: 3,898 rows.
+- `/media/games/acpc`: 94 rows.
+- `/media/games/sega32`: 28 rows.
+- `/media/games/dc`: 32 rows.
 
 After approval, first take a fresh SQLite backup and revalidate each ID, source
 root, relative/absolute path, current Unknown state, user/custom/source

@@ -47,17 +47,16 @@ use crate::patch_manager::{
     AzaharDiscoveryRoots, AzaharEvidenceState, CemuKeysState, CemuMlcState,
     CemuProfileDiscoveryRoots, DolphinProfileDiscovery, DolphinProfileDiscoveryRoots,
     DuckStationProfileDiscovery, DuckStationProfileDiscoveryRoots, EmulatorProfileSelection,
-    Pcsx2ProfileDiscovery, Pcsx2ProfileDiscoveryRoots, PpssppInstallationType, PpssppLaunchBlocker,
+    Pcsx2ProfileDiscovery, Pcsx2ProfileDiscoveryRoots, PpssppLaunchBlocker,
     PpssppLaunchBlockerKind, PpssppProfileDiscovery, PpssppProfileDiscoveryRoots, Rpcs3GameRequest,
-    Rpcs3InstallationType, Rpcs3LaunchBlocker, Rpcs3LaunchBlockerKind, Rpcs3ProfileDiscovery,
-    Rpcs3ProfileDiscoveryRoots, XemuGameRequest, XemuInstallationType, XemuLaunchBlocker,
-    XemuLaunchBlockerKind, XemuProfileDiscovery, XemuProfileDiscoveryRoots, XemuSystemFileState,
-    XeniaLaunchBlocker, XeniaLaunchBlockerKind, XeniaProfileDiscovery, XeniaProfileDiscoveryRoots,
-    discover_azahar_executable, discover_azahar_profile, discover_cemu_profiles,
-    discover_dolphin_profiles, discover_duckstation_profiles, discover_pcsx2_profiles,
-    discover_ppsspp_profiles, discover_rpcs3_profiles, discover_xemu_profiles,
-    discover_xenia_profiles, inspect_rpcs3_game, inspect_xemu_game,
-    resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
+    Rpcs3LaunchBlocker, Rpcs3LaunchBlockerKind, Rpcs3ProfileDiscovery, Rpcs3ProfileDiscoveryRoots,
+    XemuGameRequest, XemuLaunchBlocker, XemuLaunchBlockerKind, XemuProfileDiscovery,
+    XemuProfileDiscoveryRoots, XemuSystemFileState, XeniaLaunchBlocker, XeniaLaunchBlockerKind,
+    XeniaProfileDiscovery, XeniaProfileDiscoveryRoots, discover_azahar_executable,
+    discover_azahar_profile, discover_cemu_profiles, discover_dolphin_profiles,
+    discover_duckstation_profiles, discover_pcsx2_profiles, discover_ppsspp_profiles,
+    discover_rpcs3_profiles, discover_xemu_profiles, discover_xenia_profiles, inspect_rpcs3_game,
+    inspect_xemu_game, resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
     resolve_xemu_native_launch_binding, resolve_xenia_launch_binding_with, select_dolphin_profile,
 };
 
@@ -276,9 +275,12 @@ fn first_executable(home: &Path, names: &[&str]) -> Option<PathBuf> {
 /// enough to call from a per-frame launch-readiness projection, unlike the
 /// full sweep. Returns an empty vec when `$HOME` is unset.
 pub fn discover_managed_appimage_installations() -> Vec<LinuxEmulatorInstallationEvidence> {
-    match env::var_os("HOME").map(PathBuf::from) {
-        Some(home) => discover_managed_emulator_installations(&home),
-        None => Vec::new(),
+    // The same folder the one-click setup and the downloader write to, so a
+    // data-folder override (EMUWIZ_DATA_HOME, XDG_DATA_HOME) is honoured and
+    // a fetched copy is found where it was put.
+    match crate::app_dirs::data_dir() {
+        Ok(data_dir) => managed_installations_in(&data_dir),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -287,9 +289,13 @@ fn discover_managed_emulator_installations(home: &Path) -> Vec<LinuxEmulatorInst
     let Ok(data_dir) = crate::app_dirs::data_dir_in(home) else {
         return Vec::new();
     };
+    managed_installations_in(&data_dir)
+}
+
+fn managed_installations_in(data_dir: &Path) -> Vec<LinuxEmulatorInstallationEvidence> {
     let mut evidence = Vec::new();
     for spec in crate::emulator_download::EMULATOR_DOWNLOAD_CATALOGUE {
-        if let Some(binary) = crate::emulator_download::managed_appimage_install(&data_dir, spec) {
+        if let Some(binary) = crate::emulator_download::managed_appimage_install(data_dir, spec) {
             evidence.push(LinuxEmulatorInstallationEvidence {
                 emulator: spec.display_name.to_string(),
                 installation_form: MANAGED_APPIMAGE_INSTALLATION_FORM.to_string(),
@@ -1492,6 +1498,35 @@ pub struct DiscoveredProfilesOverrides {
     pub xenia_executable: Option<PathBuf>,
 }
 
+/// One emulator's discovery as one bounded job of the reading check's gate
+/// (directly outside one): a look inside it that was missed and waits on a
+/// drive that does not answer holds up only this emulator, which is named
+/// (`PathGate::jobs_not_answering`), never the next one.
+fn bounded_discovery<T: Send + 'static>(
+    name: &'static str,
+    discover: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match crate::bounded_paths::bounded_job(name, discover) {
+        crate::bounded_paths::Looked::Answered(found) => found,
+        crate::bounded_paths::Looked::NotAnswering => Err(format!(
+            "{name} profiles were not read now: a drive their settings name did not answer in time"
+        )),
+    }
+}
+
+/// The PPSSPP profiles in the ordinary folders `roots` names, whatever copy is
+/// chosen; `beside` (the chosen version with its own settings) is not one of
+/// their programs.
+fn ordinary_ppsspp_profiles(
+    mut roots: PpssppProfileDiscoveryRoots,
+    beside: &Path,
+) -> PpssppProfileDiscovery {
+    roots
+        .explicit_executables
+        .retain(|path| !crate::emulator_install_choice::same_program(path, beside));
+    crate::emulator_install_choice::without_choice(|| discover_ppsspp_profiles(&roots))
+}
+
 impl DiscoveredProfiles {
     /// Discovers Dolphin, PCSX2, PPSSPP, DuckStation, xemu and RPCS3
     /// profiles from their documented paths, plus Xenia from the supplied
@@ -1506,6 +1541,31 @@ impl DiscoveredProfiles {
         )
     }
 
+    /// As [`Self::from_environment`], for the inventories of SAVES: PPSSPP is
+    /// always looked for in the player's ordinary folders. While a version
+    /// installed beside with its own settings is chosen, the ordinary discovery
+    /// names that version's own folder, so the save places Save Centre's card
+    /// search and the saves report look in would follow the chosen copy, not
+    /// the player's folders.
+    pub fn for_saves() -> Self {
+        let mut profiles = Self::from_environment(Vec::new());
+        let own = crate::managed_emulator_install::beside::separate_profile_roots("ppsspp")
+            .and(crate::emulator_install_choice::chosen_program("ppsspp"));
+        if let Some(program) = own {
+            profiles.ppsspp = bounded_discovery(
+                crate::persistent_state_inventory::StateEmulator::Ppsspp.as_str(),
+                move || {
+                    PpssppProfileDiscoveryRoots::ordinary_from_environment()
+                        .map_err(|error| {
+                            format!("PPSSPP profiles could not be discovered: {error}")
+                        })
+                        .map(|roots| ordinary_ppsspp_profiles(roots, &program))
+                },
+            );
+        }
+        profiles
+    }
+
     /// Like [`Self::from_environment`], but also folds in any
     /// caller-confirmed [`DiscoveredProfilesOverrides`] - see that type's
     /// own doc comment for exactly what "additive" means here.
@@ -1513,88 +1573,159 @@ impl DiscoveredProfiles {
         explicit_xenia_roots: Vec<PathBuf>,
         overrides: &DiscoveredProfilesOverrides,
     ) -> Self {
-        let dolphin = DolphinProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("Dolphin profiles could not be discovered: {error}"))
-            .and_then(|mut roots| {
-                if let Some(configuration_root) = &overrides.dolphin_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
+        let dolphin = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Dolphin.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    DolphinProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| {
+                            format!("Dolphin profiles could not be discovered: {error}")
+                        })
+                        .and_then(|mut roots| {
+                            if let Some(configuration_root) = &overrides.dolphin_configuration_root
+                            {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_dolphin_profiles(&roots).map_err(|error| {
+                                format!("Dolphin profiles could not be discovered: {error}")
+                            })
+                        })
                 }
-                discover_dolphin_profiles(&roots)
-                    .map_err(|error| format!("Dolphin profiles could not be discovered: {error}"))
-            });
-        let pcsx2 = Pcsx2ProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("PCSX2 profiles could not be discovered: {error}"))
-            .and_then(|mut roots| {
-                if let Some(executable) = &overrides.pcsx2_executable {
-                    roots.explicit_executables.push(executable.clone());
+            },
+        );
+        let pcsx2 = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Pcsx2.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    Pcsx2ProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| format!("PCSX2 profiles could not be discovered: {error}"))
+                        .and_then(|mut roots| {
+                            if let Some(executable) = &overrides.pcsx2_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            discover_pcsx2_profiles(&roots).map_err(|error| {
+                                format!("PCSX2 profiles could not be discovered: {error}")
+                            })
+                        })
                 }
-                discover_pcsx2_profiles(&roots)
-                    .map_err(|error| format!("PCSX2 profiles could not be discovered: {error}"))
-            });
+            },
+        );
         // The standard profile folder is added when Xenia has made it; with
         // no folder at all there is nothing to discover.
-        let xenia_roots = XeniaProfileDiscoveryRoots {
-            explicit_configuration_roots: explicit_xenia_roots,
-            chosen_executable: overrides.xenia_executable.clone(),
-        }
-        .with_standard_profile(crate::patch_manager::xenia_data_home_from_environment().as_deref());
-        let xenia = (!xenia_roots.explicit_configuration_roots.is_empty())
-            .then(|| discover_xenia_profiles(&xenia_roots));
-        let ppsspp = PpssppProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("PPSSPP profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.ppsspp_executable {
-                    roots.explicit_executables.push(executable.clone());
+        let xenia_chosen = overrides.xenia_executable.clone();
+        let xenia = match crate::bounded_paths::bounded_job(
+            crate::persistent_state_inventory::StateEmulator::Xenia.as_str(),
+            move || {
+                // Looking for the standard folder is part of the job (review).
+                let xenia_roots = XeniaProfileDiscoveryRoots {
+                    explicit_configuration_roots: explicit_xenia_roots,
+                    chosen_executable: xenia_chosen,
                 }
-                if let Some(configuration_root) = &overrides.ppsspp_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
+                .with_standard_profile(
+                    crate::patch_manager::xenia_data_home_from_environment().as_deref(),
+                );
+                (!xenia_roots.explicit_configuration_roots.is_empty())
+                    .then(|| discover_xenia_profiles(&xenia_roots))
+            },
+        ) {
+            crate::bounded_paths::Looked::Answered(found) => found,
+            crate::bounded_paths::Looked::NotAnswering => None,
+        };
+        let ppsspp = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Ppsspp.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    PpssppProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| {
+                            format!("PPSSPP profiles could not be discovered: {error}")
+                        })
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.ppsspp_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            if let Some(configuration_root) = &overrides.ppsspp_configuration_root {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_ppsspp_profiles(&roots)
+                        })
                 }
-                discover_ppsspp_profiles(&roots)
-            });
-        let duckstation = DuckStationProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("DuckStation profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.duckstation_executable {
-                    roots.explicit_executables.push(executable.clone());
+            },
+        );
+        let duckstation = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::DuckStation.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    DuckStationProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| {
+                            format!("DuckStation profiles could not be discovered: {error}")
+                        })
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.duckstation_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            if let Some(configuration_root) =
+                                &overrides.duckstation_configuration_root
+                            {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_duckstation_profiles(&roots)
+                        })
                 }
-                if let Some(configuration_root) = &overrides.duckstation_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
+            },
+        );
+        let xemu = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Xemu.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    XemuProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| format!("xemu profiles could not be discovered: {error}"))
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.xemu_executable {
+                                roots.explicit_executables.push(executable.clone());
+                            }
+                            if let Some(configuration_root) = &overrides.xemu_configuration_root {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_xemu_profiles(&roots)
+                        })
                 }
-                discover_duckstation_profiles(&roots)
-            });
-        let xemu = XemuProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("xemu profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.xemu_executable {
-                    roots.explicit_executables.push(executable.clone());
+            },
+        );
+        let rpcs3 = bounded_discovery(
+            crate::persistent_state_inventory::StateEmulator::Rpcs3.as_str(),
+            {
+                let overrides = overrides.clone();
+                move || {
+                    Rpcs3ProfileDiscoveryRoots::from_environment()
+                        .map_err(|error| format!("RPCS3 profiles could not be discovered: {error}"))
+                        .map(|mut roots| {
+                            if let Some(executable) = &overrides.rpcs3_executable {
+                                roots.explicit_executables.push(executable.clone());
+                                roots.selected_executable = Some(executable.clone());
+                            }
+                            if let Some(configuration_root) = &overrides.rpcs3_configuration_root {
+                                roots
+                                    .explicit_configuration_roots
+                                    .push(configuration_root.clone());
+                            }
+                            discover_rpcs3_profiles(&roots)
+                        })
                 }
-                if let Some(configuration_root) = &overrides.xemu_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
-                }
-                discover_xemu_profiles(&roots)
-            });
-        let rpcs3 = Rpcs3ProfileDiscoveryRoots::from_environment()
-            .map_err(|error| format!("RPCS3 profiles could not be discovered: {error}"))
-            .map(|mut roots| {
-                if let Some(executable) = &overrides.rpcs3_executable {
-                    roots.explicit_executables.push(executable.clone());
-                    roots.selected_executable = Some(executable.clone());
-                }
-                if let Some(configuration_root) = &overrides.rpcs3_configuration_root {
-                    roots
-                        .explicit_configuration_roots
-                        .push(configuration_root.clone());
-                }
-                discover_rpcs3_profiles(&roots)
-            });
+            },
+        );
         let preferred_dolphin = dolphin.as_ref().ok().and_then(|discovery| {
             match select_dolphin_profile(discovery, None) {
                 EmulatorProfileSelection::Auto { profile_id, .. } => Some(profile_id),
@@ -1775,24 +1906,7 @@ pub fn assess_xemu_readiness(
                     .as_ref()
                     .ok()
                     .map(|binding| EncodedPath::from_path(&binding.executable)),
-                binding_problem: binding.as_ref().err().map(|blocker| {
-                    if let Some(candidate) = profile.executable_candidates.iter().find(|candidate| {
-                        candidate.installation_type != XemuInstallationType::Native
-                    }) {
-                        format!(
-                            "{} executable found at {}; EmuWiz has not enabled direct launch for this installation form",
-                            match candidate.installation_type {
-                                XemuInstallationType::Portable => "Portable/AppImage xemu",
-                                XemuInstallationType::FlatpakUser => "Flatpak xemu",
-                                XemuInstallationType::Explicit => "Configured xemu",
-                                XemuInstallationType::Native => "Native xemu",
-                            },
-                            candidate.path.display()
-                        )
-                    } else {
-                        xemu_binding_problem(blocker)
-                    }
-                }),
+                binding_problem: binding.as_ref().err().map(xemu_binding_problem),
                 mcpx: health.mcpx,
                 flash_bios: health.flash_bios,
                 eeprom: health.eeprom,
@@ -2181,24 +2295,7 @@ pub fn assess_ppsspp_readiness(
                     .as_ref()
                     .ok()
                     .map(|binding| EncodedPath::from_path(&binding.executable)),
-                binding_problem: binding.as_ref().err().map(|blocker| {
-                    if let Some(candidate) = profile.executable_candidates.iter().find(|candidate| {
-                        candidate.installation_type != PpssppInstallationType::Native
-                    }) {
-                        format!(
-                            "{} executable found at {}; EmuWiz has not enabled direct launch for this installation form",
-                            match candidate.installation_type {
-                                PpssppInstallationType::Portable => "Portable/AppImage PPSSPP",
-                                PpssppInstallationType::FlatpakUser => "Flatpak PPSSPP",
-                                PpssppInstallationType::Explicit => "Configured PPSSPP",
-                                PpssppInstallationType::Native => "Native PPSSPP",
-                            },
-                            candidate.path.display()
-                        )
-                    } else {
-                        ppsspp_binding_problem(blocker)
-                    }
-                }),
+                binding_problem: binding.as_ref().err().map(ppsspp_binding_problem),
             }
         })
         .collect()
@@ -2355,24 +2452,7 @@ pub fn assess_rpcs3_readiness(
                     .as_ref()
                     .ok()
                     .map(|binding| EncodedPath::from_path(&binding.executable)),
-                binding_problem: binding.as_ref().err().map(|blocker| {
-                    if let Some(candidate) = profile.executable_candidates.iter().find(|candidate| {
-                        candidate.installation_type != Rpcs3InstallationType::Native
-                    }) {
-                        format!(
-                            "{} executable found at {}; EmuWiz has not enabled direct launch for this installation form",
-                            match candidate.installation_type {
-                                Rpcs3InstallationType::Portable => "Portable/AppImage RPCS3",
-                                Rpcs3InstallationType::FlatpakUser => "Flatpak RPCS3",
-                                Rpcs3InstallationType::Explicit => "Configured RPCS3",
-                                Rpcs3InstallationType::Native => "Native RPCS3",
-                            },
-                            candidate.path.display()
-                        )
-                    } else {
-                        rpcs3_binding_problem(blocker)
-                    }
-                }),
+                binding_problem: binding.as_ref().err().map(rpcs3_binding_problem),
                 firmware: rpcs3_firmware_readiness(&health.firmware),
             }
         })
@@ -2415,6 +2495,7 @@ fn rpcs3_firmware_label(firmware: FirmwareReadiness) -> &'static str {
         FirmwareReadiness::PresentUnverified => "present (not hash-verified)",
         FirmwareReadiness::Missing => "missing",
         FirmwareReadiness::Unknown => "could not be determined",
+        FirmwareReadiness::EmulatorChooses => "chosen by the emulator (not verified)",
         FirmwareReadiness::NotRequired => "not required",
     }
 }
@@ -3702,6 +3783,8 @@ mod tests {
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
+            candidate_executables: Vec::new(),
+            once: None,
             known_version_outputs: std::collections::BTreeMap::new(),
             appimage_directory: None,
             path_override: Some(Vec::new()),
@@ -4349,6 +4432,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_fetched_copy_is_found_in_a_data_folder_that_is_not_under_home() {
+        // The one-click setup writes to the resolved data folder, which an
+        // override can put anywhere; the finder must look in that folder.
+        let data = TempTree::new("managed-override-data");
+        let elsewhere = TempTree::new("managed-override-home");
+        let spec = crate::emulator_download::emulator_download_spec("xemu").unwrap();
+        let directory = data.path().join("emulators").join(spec.id);
+        fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join(spec.installed_binary);
+        fs::write(&binary, b"\x7fELF managed fixture").unwrap();
+        fs::write(directory.join("install.json"), b"{\"emulator\":\"x\"}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = managed_installations_in(data.path());
+        assert!(found.iter().any(|e| e.emulator == spec.display_name));
+        // Looked up through an unrelated home, the same copy is not there.
+        assert!(discover_managed_emulator_installations(elsewhere.path()).is_empty());
+    }
+
     /// Lays out a successful EmuWiz-managed AppImage install for `id` under
     /// a temp `home`: `<home>/.local/share/emuwiz/emulators/<id>/<binary>`
     /// (executable) plus an `install.json` provenance marker.
@@ -4671,6 +4777,50 @@ mod tests {
                 .evidence
                 .iter()
                 .any(|line| line.contains("some titles may require it"))
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ordinary_saves_tests {
+    use super::*;
+
+    /// A version installed beside with its own settings is chosen: the saves
+    /// of the player's own PPSSPP are still the ones Save Centre lists.
+    #[test]
+    fn a_chosen_separate_ppsspp_never_hides_the_ordinary_saves() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("home/.config");
+        let saves = config.join("ppsspp/PSP/SAVEDATA");
+        std::fs::create_dir_all(saves.join("ULUS00001DATA")).unwrap();
+        let beside = folder.path().join("beside.AppImage");
+        std::fs::write(&beside, b"x").unwrap();
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        set_in_memory_for_test(
+            "ppsspp",
+            Some(Choice::Path {
+                path: beside.clone(),
+            }),
+        );
+        let mut roots = PpssppProfileDiscoveryRoots::ordinary_from_environment().unwrap();
+        roots.home = folder.path().join("home");
+        roots.xdg_config_home = config;
+        roots.xdg_data_home = folder.path().join("home/.local/share");
+        roots.path_override = Some(Vec::new());
+        roots.explicit_executables = vec![beside.clone()];
+        let found = ordinary_ppsspp_profiles(roots, &beside);
+        set_in_memory_for_test("ppsspp", None);
+        assert!(found.profiles.iter().any(|p| p.savedata_path == saves));
+        assert!(
+            found
+                .profiles
+                .iter()
+                .flat_map(|p| &p.executable_candidates)
+                .all(|program| program.path != beside),
+            "the version beside does not own these saves"
         );
     }
 }

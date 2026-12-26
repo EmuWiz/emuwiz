@@ -236,7 +236,7 @@ pub(crate) fn persist_audit(
     }
     if !enrichment.proposed_corrections.is_empty() {
         result.warn(format!(
-            "{} game(s) match this catalogue exactly but are on another system, guessed by the scanner (from their folder, file type, archive layout or RomM). Their system was not changed and their result was not saved. Correcting them needs a preview you can undo, which is not available yet.",
+            "{} game(s) match this catalogue exactly but are on another system, guessed by the scanner (from their folder, file type, archive layout or RomM). Their system was not changed and their result was not saved. To correct them, use Platform Corrections on this page: it lists each game first, changes only library records and can be undone.",
             enrichment.proposed_corrections.len()
         ));
         result

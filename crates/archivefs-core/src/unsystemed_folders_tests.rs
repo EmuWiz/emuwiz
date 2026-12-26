@@ -178,7 +178,7 @@ fn a_game_identified_since_the_list_was_drawn_is_left_alone_and_counted() {
         .assign_platform(a, Some("nes"), "header_identity")
         .unwrap();
     let paths = vec![lib.root.join("Disks/a.d64"), lib.root.join("Disks/b.d64")];
-    let done = choose_system(&mut lib.db, &paths, d64()).unwrap();
+    let done = choose_system(&mut lib.db, &lib.store, &paths, d64()).unwrap();
     assert_eq!((done.set, done.skipped), (1, 1));
     let rows = lib.db.manual_choice_rows().unwrap();
     assert_eq!(rows.len(), 1);
@@ -198,9 +198,21 @@ fn two_choices_are_listed_apart_and_each_is_undone_alone_after_a_reload() {
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let path = |name: &str| lib.root.join("Disks").join(name);
-    choose_system(&mut lib.db, &[path("a.d64"), path("b.d64")], d64()).unwrap();
+    choose_system(
+        &mut lib.db,
+        &lib.store,
+        &[path("a.d64"), path("b.d64")],
+        d64(),
+    )
+    .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    choose_system(&mut lib.db, &[path("c.adf"), path("d.adf")], adf()).unwrap();
+    choose_system(
+        &mut lib.db,
+        &lib.store,
+        &[path("c.adf"), path("d.adf")],
+        adf(),
+    )
+    .unwrap();
 
     // A reload: a fresh connection to the same file.
     let db_path = lib.store.with_file_name("lib.sqlite3");
@@ -254,4 +266,106 @@ fn a_choice_saved_by_content_does_not_come_back_at_the_next_scan_after_undo() {
         0
     );
     assert!(lib.db.manual_choice_rows().unwrap().is_empty());
+}
+
+impl Lib {
+    /// A record of `relative` that came from the game folder `source`.
+    fn record_from(&mut self, source: &Path, relative: &str) -> i64 {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, relative.as_bytes()).unwrap();
+        let folder = self
+            .db
+            .list_source_folders()
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.path == source)
+            .unwrap()
+            .id;
+        let archive = crate::Archive::from_path_in_root(&path, source).unwrap();
+        self.db
+            .upsert_archive(folder, source, &archive)
+            .unwrap()
+            .archive_id
+    }
+
+    /// One folder with a game of the folder in use, and of a removed game
+    /// folder one game whose file is still there and one old record.
+    fn with_a_removed_game_folder() -> (Self, PathBuf) {
+        let mut lib = Lib::new();
+        let (root, disks) = (lib.root.clone(), lib.root.join("Disks"));
+        std::fs::create_dir_all(&disks).unwrap();
+        lib.db
+            .register_source_folders(&[root.clone(), disks.clone()])
+            .unwrap();
+        lib.record_from(&root, "Disks/a.d64");
+        lib.record_from(&disks, "Disks/still-there.d64");
+        lib.record_from(&disks, "Disks/gone.d64");
+        std::fs::remove_file(disks.join("gone.d64")).unwrap();
+        lib.db.register_source_folders(&[root]).unwrap();
+        (lib, disks)
+    }
+}
+
+#[test]
+fn a_folder_with_games_and_an_old_record_shows_the_same_numbers_everywhere() {
+    let (mut lib, disks) = Lib::with_a_removed_game_folder();
+    let found = lib.read();
+    assert_eq!((found.folders.len(), found.total_games), (1, 2));
+    assert_eq!(found.folders[0].games, 2, "the card");
+    let paths = &found.folders[0].kinds[0].paths;
+    assert!(!paths.contains(&disks.join("gone.d64")));
+    let effect = confirm_effect(&lib.db, &lib.store, &disks, d64()).unwrap();
+    assert_eq!(effect.changed(), 2, "the sentence says what the card says");
+    assert_eq!(effect.old_records, 1, "and names the old record apart");
+    let applied =
+        folders::confirm(&mut lib.db, &lib.store, &[(disks.clone(), d64().into())]).unwrap();
+    assert_eq!(applied.confirmed, effect.changed() + effect.old_records);
+    // Undo takes all of it back, the old record too.
+    assert_eq!(
+        folders::undo(&mut lib.db, &lib.store, &[disks]).unwrap(),
+        applied.confirmed
+    );
+    assert_eq!(lib.read().total_games, 2);
+}
+
+/// The rule for old records is asked with the short list of the library. It
+/// must answer as it does with the whole one.
+#[test]
+fn the_short_list_of_the_library_gives_the_same_old_records() {
+    let (lib, _) = Lib::with_a_removed_game_folder();
+    let short = lib.db.load_archives_without_reports().unwrap();
+    let whole = lib.db.load_archives().unwrap();
+    assert_eq!(short.len(), whole.len());
+    let old = |rows: &[_]| crate::dat::reaudit::old_location_rows(&lib.db, &lib.store, rows);
+    assert_eq!(old(&short).unwrap(), old(&whole).unwrap());
+    assert_eq!(old(&short).unwrap().len(), 1);
+}
+
+#[test]
+fn a_removed_game_folder_added_again_has_its_games_listed_again() {
+    let (mut lib, disks) = Lib::with_a_removed_game_folder();
+    assert_eq!(lib.read().total_games, 2);
+    let both = [lib.root.clone(), disks.clone()];
+    lib.db.register_source_folders(&both).unwrap();
+    assert_eq!(lib.read().total_games, 3);
+    let effect = confirm_effect(&lib.db, &lib.store, &disks, d64()).unwrap();
+    assert_eq!((effect.changed(), effect.old_records), (3, 0));
+}
+
+#[test]
+fn a_choice_for_some_games_leaves_an_old_record_at_the_same_place_alone() {
+    let (mut lib, disks) = Lib::with_a_removed_game_folder();
+    let root = lib.root.clone();
+    // The game folder in use knows the same place, on a drive that is away.
+    let now = lib.record_from(&root, "Disks/gone.d64");
+    std::fs::remove_file(disks.join("gone.d64")).unwrap();
+    let found = lib.read();
+    assert_eq!(found.total_games, 3);
+    let paths = vec![disks.join("gone.d64")];
+    let done = choose_system(&mut lib.db, &lib.store, &paths, d64()).unwrap();
+    assert_eq!((done.set, done.skipped), (1, 0));
+    let chosen = lib.db.manual_choice_rows().unwrap();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].archive_id, now);
 }

@@ -56,12 +56,21 @@ pub struct CemuProfileDiscoveryRoots {
 
 impl CemuProfileDiscoveryRoots {
     pub fn from_environment() -> Result<Self, CemuDiscoveryError> {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or(CemuDiscoveryError::HomeUnavailable)?;
-        let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
+        // A chosen copy installed beside with its own settings is judged by
+        // its own folder, never by the ordinary one.
+        let own = crate::managed_emulator_install::beside::separate_profile_roots("cemu");
+        let home = match &own {
+            Some((home, _, _)) => home.clone(),
+            None => env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or(CemuDiscoveryError::HomeUnavailable)?,
+        };
+        let xdg_config_home = match &own {
+            Some((_, config, _)) => config.clone(),
+            None => env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config")),
+        };
         let appimage_directory =
             env::var_os("APPIMAGE").and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf));
         Ok(Self {

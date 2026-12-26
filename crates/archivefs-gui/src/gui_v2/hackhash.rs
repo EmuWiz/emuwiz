@@ -254,7 +254,12 @@ impl HackHashPageState {
                             );
                             (path.clone(), observed, inspection)
                         })
-                        .map_err(|error| format!("Patch hash: {error:?}"))
+                        .map_err(|error| {
+                            super::plain_words::with_technical(
+                                "The patch file could not be read to check it.",
+                                &format!("{error:?}"),
+                            )
+                        })
                 });
             let _ = sender.send(result);
         });
@@ -463,10 +468,16 @@ impl HackHashPageState {
             }
         }
         if let Some(error) = &self.error {
+            let (plain, technical) = super::plain_words::split_technical(error);
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                format!("HackHash list: {error}"),
+                format!("HackHash list: {plain}"),
             );
+            if let Some(technical) = technical {
+                crate::ui::components::technical_details(ui, "hackhash_error_details", |ui| {
+                    ui.monospace(technical);
+                });
+            }
         }
         ui.horizontal_wrapped(|ui| {
             let clicked = ui
@@ -623,7 +634,10 @@ impl HackHashPageState {
                     readiness.expected_output_hashes.join("; ")
                 ));
                 ui.label(format!("Evidence: {}", readiness.provider_provenance));
-                ui.label(format!("Status: {:?}", readiness.status));
+                ui.label(format!(
+                    "Status: {}",
+                    super::plain_words::patch_readiness(readiness.status)
+                ));
                 ui.label(format!("Why: {}", readiness.explanation));
                 for reason in readiness
                     .refusal_reasons
@@ -738,7 +752,7 @@ impl HackHashPageState {
                     }
                 }
                 if let Some(status) = self.undo_status {
-                    ui.label(format!("Undo result: {status:?}"));
+                    ui.label(super::plain_words::apply_result(status));
                     if status == archivefs_core::patch_manager::SharedApplyStatus::Success {
                         ui.label("Generated output removed; the provenance remains attached to the rolled-back history entry.");
                     }
@@ -787,7 +801,7 @@ impl HackHashPageState {
 }
 
 fn show_apply_status(ui: &mut egui::Ui, result: &archivefs_core::patch_manager::SharedApplyResult) {
-    ui.label(format!("Apply result: {:?}", result.journal.status));
+    ui.label(super::plain_words::apply_result(result.journal.status));
     crate::shared_apply_warnings::show(ui, &crate::shared_apply_warnings::lines(result));
 }
 

@@ -173,17 +173,12 @@ mod tests {
         });
         let view = page.view();
         assert!(view.no_intro_checking);
-        assert_eq!(
-            verify_summary::build(&view).no_intro,
-            verify_summary::NoIntroHealthView::Unavailable,
-            "still checking is not the same as no pack"
-        );
         let ctx = egui::Context::default();
         let mut texts = Vec::new();
         for _ in 0..2 {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    family_status_panel::show(ui, &view);
+                    front::show(ui, &view, &mut DatSourcesPageUi::default());
                     show_no_intro_lifecycle_status(ui, &view);
                 });
             });
@@ -200,7 +195,7 @@ mod tests {
         assert!(
             !texts
                 .iter()
-                .any(|text| text.starts_with("Updated by importing a pack."))
+                .any(|text| text.starts_with("Not there yet. Download the pack"))
         );
         // The window goes on without waiting for it.
         assert!(!page.poll_no_intro_check());

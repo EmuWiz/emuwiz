@@ -26,7 +26,7 @@ use crate::game_identity::{
     MAX_LOOSE_ROM_BYTES, StableFileMetadata, open_read_only_regular, supported_loose_rom_format,
 };
 use crate::launch::unverified_media::{ZX_PLATFORM, platform_lists_extension};
-use crate::recovery::{DiscSetLimits, inspect_disc_zip};
+use crate::recovery::{DiscSetLimits, DiscSetRefusal, inspect_disc_zip};
 use crate::safe_read::TrustedRoots;
 use crate::zip_cartridge_select::is_loose_cartridge_platform;
 use crate::zip_cartridge_stage::{StageZipError, StagedCartridge, staging_platform};
@@ -40,6 +40,7 @@ const CACHE_LIMIT: usize = 256;
 /// from one measurement (about 190 MB/s), not a claim that larger discs cannot
 /// work; a larger Saturn disc needs the prepared copy `recovery` makes.
 const MAX_ZIPPED_TRACK_BYTES: u64 = 64 * 1024 * 1024;
+const TRACK_TOO_LARGE: &str = "one of its disc tracks is too large to read smoothly from a ZIP";
 /// How long a "does not fit" answer, which a read error can also cause, and
 /// the search for Ratarmount are remembered.
 const RECHECK: Duration = Duration::from_secs(5);
@@ -124,7 +125,7 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
         )
         .map_err(|refusal| format!("not one complete cue/bin disc: {refusal}"))?;
         if !disc_plays_directly(&disc) {
-            return Err("one of its disc tracks is too large to read smoothly from a ZIP".into());
+            return Err(TRACK_TOO_LARGE.into());
         }
         (disc.cue_name().to_string(), disc.members[0].size_bytes)
     } else if is_rar(path) {
@@ -289,11 +290,70 @@ pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
     shows && before.is_some() && observe() == before
 }
 
+/// Why Play cannot mount an archive for its system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountRefusal {
+    /// Ratarmount, which opens a zipped disc in place, cannot be run.
+    ToolMissing,
+    /// A complete disc, with a track over [`MAX_ZIPPED_TRACK_BYTES`].
+    TooLarge,
+    /// A readable ZIP on a disc system this route does not serve.
+    NotFromZip,
+    /// What the archive itself holds stops it, in [`mounted_member`]'s words.
+    Contents(String),
+}
+
+/// Whether `path` is a ZIP on a disc system that lists ZIP as a type of its
+/// own (PlayStation, PlayStation 2), which keeps it off this route. By name
+/// only.
+pub fn is_unserved_disc_zip(path: &Path, platform_id: &str) -> bool {
+    path.extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
+        && platform_lists_extension(platform_id, "zip")
+        && platform_lists_extension(platform_id, "cue")
+}
+
+/// Why [`mounted_member_fits`] says no, or why a disc ZIP is not served at
+/// all; `None` when Play can mount it or another route decides. Reads the archive's directory: never on
+/// the drawing thread.
+pub fn mount_refusal(path: &Path, platform_id: &str) -> Option<MountRefusal> {
+    if is_unserved_disc_zip(path, platform_id) {
+        let looked = inspect_disc_zip(
+            path,
+            &TrustedRoots::none(),
+            &DiscSetLimits::default(),
+            &AtomicBool::new(false),
+        );
+        return Some(match looked {
+            Err(why @ (DiscSetRefusal::Source(_) | DiscSetRefusal::Archive(_))) => {
+                MountRefusal::Contents(why.to_string())
+            }
+            _ => MountRefusal::NotFromZip,
+        });
+    }
+    if mounted_member_fits(path, platform_id) != Some(false) {
+        return None;
+    }
+    match mounted_member(path, platform_id) {
+        Err(why) if why == TRACK_TOO_LARGE => Some(MountRefusal::TooLarge),
+        Err(why) => Some(MountRefusal::Contents(why)),
+        Ok(_) => (!ratarmount_installed()).then_some(MountRefusal::ToolMissing),
+    }
+}
+
+static RATARMOUNT: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+
+/// The person asked to check again: Ratarmount is looked for anew. A search
+/// running right now is new enough and is not waited for.
+pub fn look_for_ratarmount_again() {
+    if let Ok(mut answer) = RATARMOUNT.try_lock() {
+        *answer = None;
+    }
+}
+
 /// Whether Ratarmount can be run; asked while drawing, so briefly remembered.
 pub(crate) fn ratarmount_installed() -> bool {
-    static ANSWER: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
-    let answer = ANSWER.get_or_init(Default::default);
-    let mut answer = answer
+    let mut answer = RATARMOUNT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((installed, at)) = *answer

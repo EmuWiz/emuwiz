@@ -40,12 +40,59 @@ pub(super) fn platform_scope(library: &Library, names: &BTreeSet<String>) -> Org
     }
 }
 
+/// Shown on the rename job card while Organise Library moves or undoes games.
+pub(super) const ORGANISE_RUNNING_NOTICE: &str = "Organise Library is moving or undoing games. Wait for it to finish, then try again. Nothing was started.";
+
 impl App {
+    /// What else changes the library's files right now, in words, or None.
+    /// Organise Library's moves and Undo never start beside any of these
+    /// (the same files and catalogue), and they never start beside it.
+    pub(super) fn other_change_reason(&self) -> Option<&'static str> {
+        if self.load_job.is_some() {
+            Some("a library scan")
+        } else if self.rename_rule.busy() {
+            Some("a rename")
+        } else if self.canonical_organisation_job.is_some() {
+            Some("a rename or an Undo in History")
+        } else {
+            None
+        }
+    }
+
+    /// The status bar's line while something is changing the library's files,
+    /// or None when nothing is. It must never say "Ready" then.
+    pub(super) fn library_work_line(&self) -> Option<String> {
+        let organise = &self.folder_check.organise;
+        let (done, total) = organise.progress.counts();
+        library_work_words(
+            organise.changing(),
+            organise.settling,
+            organise.undoing,
+            (done, total),
+            self.other_change_reason(),
+        )
+    }
+
+    /// Every frame: tells Organise Library what else is running, and drops the
+    /// rename page's "Organise is running" notice once that is over.
+    pub(super) fn sync_organise_lockout(&mut self) {
+        self.folder_check.organise.other_change = self.other_change_reason();
+        if !self.folder_check.organise.changing()
+            && self.organisation.busy_notice.as_deref() == Some(ORGANISE_RUNNING_NOTICE)
+        {
+            self.organisation.busy_notice = None;
+        }
+    }
+
     /// The one check every Blue entry point makes before changing the
     /// Organise & Export mode or scope: while a preview, apply or other
     /// organisation job runs, the page keeps the mode and scope that job
     /// started with, and the job card says why.
     pub(super) fn organisation_may_change(&mut self) -> bool {
+        if self.folder_check.organise.changing() {
+            self.organisation.busy_notice = Some(ORGANISE_RUNNING_NOTICE.into());
+            return false;
+        }
         if self.canonical_organisation_job.is_none() {
             self.organisation.busy_notice = None;
             return true;
@@ -102,9 +149,10 @@ impl App {
                     .id_salt("rename-scope-platforms")
                     .max_height(220.0)
                     .show(ui, |ui| {
-                        for (name, count) in &library.platforms {
+                        for name in library.platforms.keys() {
                             let mut on = picker.platforms.contains(name);
-                            if ui.checkbox(&mut on, format!("{name} ({count})")).changed() {
+                            let text = format!("{name} ({})", library.all_of(name));
+                            if ui.checkbox(&mut on, text).changed() {
                                 if on {
                                     picker.platforms.insert(name.clone());
                                 } else {
@@ -169,5 +217,60 @@ impl App {
         {
             self.canonical_organisation.set_scope(Some(scope));
         }
+    }
+}
+
+/// The words for [`App::library_work_line`], pure so they can be tested.
+pub(super) fn library_work_words(
+    organise_changing: bool,
+    settling: bool,
+    undoing: bool,
+    (done, total): (usize, usize),
+    other: Option<&'static str>,
+) -> Option<String> {
+    if organise_changing {
+        let what = if settling {
+            "Finishing folder moves"
+        } else if undoing {
+            "Putting moves back"
+        } else {
+            "Moving games"
+        };
+        return Some(if total > 0 && !settling {
+            format!("{what} · {done} of {total}")
+        } else {
+            what.to_string()
+        });
+    }
+    other.map(|why| format!("EmuWiz is changing your library ({why})"))
+}
+
+#[cfg(test)]
+mod library_work_line_tests {
+    use super::library_work_words;
+
+    #[test]
+    fn the_status_line_names_the_work_while_moves_or_an_undo_run() {
+        assert_eq!(
+            library_work_words(true, false, true, (3, 47), None).as_deref(),
+            Some("Putting moves back · 3 of 47")
+        );
+        assert_eq!(
+            library_work_words(true, false, false, (0, 0), None).as_deref(),
+            Some("Moving games")
+        );
+        assert_eq!(
+            library_work_words(true, true, false, (1, 2), None).as_deref(),
+            Some("Finishing folder moves")
+        );
+    }
+
+    #[test]
+    fn another_change_is_named_and_an_idle_library_has_no_line() {
+        assert_eq!(
+            library_work_words(false, false, false, (0, 0), Some("a rename")).as_deref(),
+            Some("EmuWiz is changing your library (a rename)")
+        );
+        assert_eq!(library_work_words(false, false, false, (0, 0), None), None);
     }
 }

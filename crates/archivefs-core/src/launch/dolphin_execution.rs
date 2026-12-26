@@ -402,12 +402,13 @@ pub fn preflight_dolphin_launch(
             ),
         ));
     }
-    let command = command_plan.command.ok_or_else(|| {
+    let mut command = command_plan.command.ok_or_else(|| {
         preflight_error(
             DolphinLaunchPreflightErrorKind::CommandMissing,
             "command plan reported no blockers but also no command",
         )
     })?;
+    add_picture_style(&mut command, profile);
 
     // --- 10: recheck immediately before spawn ---
     recheck_executable(&command.executable)?;
@@ -435,6 +436,75 @@ pub fn preflight_dolphin_launch(
     }
 
     Ok(command)
+}
+
+/// Adds the remembered APOLLO picture style as Dolphin `-C` options for this
+/// start only (nothing is written). Emulator arguments come after the
+/// application name in every installation kind (Flatpak included), so the
+/// options are appended the same way. Never blocks Play.
+fn add_picture_style(
+    command: &mut DolphinCommand,
+    profile: &crate::patch_manager::DolphinLocalProfile,
+) {
+    let flatpak = matches!(
+        command.selection.installation,
+        crate::launch::installation::LaunchInstallation::Flatpak { .. }
+    );
+    // Not proven with the Flatpak Dolphin yet: no style is added there.
+    if flatpak {
+        return;
+    }
+    let probed = profile
+        .executable_candidates
+        .iter()
+        .find(|candidate| candidate.path == command.executable)
+        .and_then(|candidate| candidate.version.clone());
+    // No Dolphin is run for its version: the package description is read.
+    let described = || {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        crate::apollo::dolphin::installed_version_text(
+            flatpak,
+            &command.executable,
+            home.as_deref(),
+        )
+    };
+    let version = probed.or_else(described);
+    let version = version.as_deref();
+    // Only the game's own file by its verified id; an unreadable one is
+    // treated as absent (the note is informational).
+    let id_is_plain = !command.selection.game_id.is_empty()
+        && command
+            .selection
+            .game_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric());
+    let ini = id_is_plain
+        .then(|| {
+            std::fs::read_to_string(
+                profile
+                    .game_settings_path
+                    .join(format!("{}.ini", command.selection.game_id)),
+            )
+            .ok()
+        })
+        .flatten();
+    let platform = command.selection.platform_id.clone();
+    let game = command.selection.game_id.clone();
+    if let Some(applied) = crate::apollo::dolphin::apply_saved_dolphin_style(
+        &platform,
+        &game,
+        version,
+        ini.as_deref(),
+        &mut command.arguments,
+    ) {
+        log::info!(
+            "APOLLO: Dolphin picture style {:?} added for this start{}",
+            applied.preset,
+            crate::apollo::dolphin::game_file_note(&applied.shadowed)
+                .map(|note| format!(" ({note})"))
+                .unwrap_or_default()
+        );
+    }
 }
 
 fn inspect_and_capture_content_identity(
@@ -639,6 +709,9 @@ pub struct LaunchedDolphinProcess {
     pub pid: u32,
     pub command_facts: DolphinLaunchCommandFacts,
     watched: WatchedProcess,
+    started: std::time::Instant,
+    /// How long it ran, once it has ended.
+    ran: Option<std::time::Duration>,
 }
 
 impl LaunchedDolphinProcess {
@@ -646,11 +719,23 @@ impl LaunchedDolphinProcess {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.ran.get_or_insert_with(|| self.started.elapsed());
+        }
         self.watched.poll()
     }
 
     pub fn is_running(&self) -> bool {
         self.watched.is_running()
+    }
+
+    /// The exit report, when it ended almost at once (see
+    /// [`process_spawn::early_exit_explanation`]: a normal long session, and a
+    /// stop asked for, are not early). The caller words it itself.
+    pub fn stopped_early_report(&self) -> Option<&ProcessExitReport> {
+        let report = self.watched.exit_report()?;
+        process_spawn::early_exit_explanation("Dolphin", self.ran?, report)?;
+        Some(report)
     }
 
     /// Forwards an explicit, scoped stop request to the owned launched
@@ -684,6 +769,8 @@ pub fn spawn_dolphin(
         pid: watched.pid,
         command_facts: facts,
         watched,
+        started: std::time::Instant::now(),
+        ran: None,
     })
 }
 

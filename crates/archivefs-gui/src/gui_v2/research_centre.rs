@@ -812,14 +812,17 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                kit::hero_banner(
+                super::hero_panel::page_hero(
                     ui,
+                    super::hero_panel::PageHero::Museum,
                     "ROSETTA Museum",
                     "Hidden menus, debug features and unused content.",
-                    None,
                 );
+                self.cheats_centre.known.measured_width = ui.available_width();
                 self.museum_library(ui);
-                self.cheats_centre.known.show_in_museum(ui);
+                self.cheats_centre
+                    .known
+                    .show_in_museum(ui, Some(&mut self.artwork));
                 self.check_pressed_code(ui.ctx());
                 self.play_pressed(ui.ctx());
             });

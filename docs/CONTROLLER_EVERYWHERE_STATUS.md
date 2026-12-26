@@ -42,7 +42,7 @@ in this run.
 
 Run (scratch HOME, never the live library):
 
-    export HOME=$(mktemp -d); DISPLAY=:0 XAUTHORITY=/home/davedap/.Xauthority \
+    export HOME=$(mktemp -d); DISPLAY=:0 XAUTHORITY=/home/user/.Xauthority \
       <worktree>/target/debug/emuwiz-gui
 
 Checklist, with the Moonlight pad only (no mouse/keyboard) unless stated:

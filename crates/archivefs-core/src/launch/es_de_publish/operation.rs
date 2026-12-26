@@ -163,7 +163,19 @@ pub fn discover(dir: &Path) -> (Vec<OperationOutcome>, Vec<String>) {
         }
     };
     let mut ids = Vec::new();
-    for (index, entry) in entries.enumerate() {
+    for (index, entry) in entries
+        // Lock files beside rename journals (`<id>.live`) are not receipts
+        // and never count towards the bound.
+        .filter(|entry| {
+            !entry.as_ref().is_ok_and(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(crate::dat::rename_apply::journal::LIVE_LOCK_SUFFIX)
+            })
+        })
+        .enumerate()
+    {
         if index == 1000 {
             errors.push("RetroDECK recovery discovery reached its 1000-entry bound; further receipts require review".into());
             break;

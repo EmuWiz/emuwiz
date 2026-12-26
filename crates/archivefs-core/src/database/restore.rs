@@ -57,6 +57,7 @@ use libc::statvfs;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
+use super::library_file::{LibraryFile, LibraryFilesystem, LibraryReplacement, names};
 use super::{
     MIGRATIONS, apply_migrations, backup_ownership, journal_state, latest_known_version,
     open_connection_with, open_read_only_connection, pending_migration_versions, schema_version,
@@ -209,6 +210,12 @@ pub struct DatabaseRestoreReceipt {
     pub rollback_staging_sha256: Option<String>,
     #[serde(default)]
     pub rollback_identity: Option<FileIdentity>,
+    /// The filesystem the library was on at the restore and at the rollback:
+    /// a restart may change the device numbers above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_filesystem: Option<LibraryFilesystem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_filesystem: Option<LibraryFilesystem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,6 +606,7 @@ pub fn restore_database(
     };
     receipt.exclusion_held = true;
     receipt.original_identity = Some(exclusion.identity);
+    receipt.original_filesystem = filesystem_of(&plan.live_database_path);
     if let Err(error) = restore_stage(STAGE_AFTER_EXCLUSION)
         .and_then(|()| validate_plan(plan, &exclusion))
         .and_then(|()| ensure_sufficient_space(plan))
@@ -909,6 +917,7 @@ pub fn rollback_database_restore(
     // The restored database's identity is what an interrupted rollback is
     // judged against; record it before anything is staged.
     updated.replacement_identity = Some(exclusion.identity);
+    updated.rollback_filesystem = filesystem_of(&live);
     updated.message = format!(
         "Rolling back the completed restore from the verified emergency backup {}.",
         emergency.display()
@@ -1542,6 +1551,61 @@ pub fn finalise_interrupted_restore(
 
 /// Receipt files beside `live` whose restore never reached a terminal state.
 pub fn interrupted_restore_receipts(live: &Path) -> Vec<PathBuf> {
+    let mut found = restore_receipts(live);
+    found.retain(|path| read_receipt(path).is_ok_and(|receipt| !receipt.state.is_terminal()));
+    found.sort();
+    found
+}
+
+/// The library files that finished restores, and finished rollbacks of them,
+/// put in another's place.
+pub(super) fn replacements(library: &Path) -> Vec<LibraryReplacement> {
+    let mut steps = Vec::new();
+    for receipt in restore_receipts(library)
+        .iter()
+        .filter_map(|path| read_receipt(path).ok())
+        .filter(|receipt| names(&receipt.plan.live_database_path, library))
+    {
+        let file = |identity: Option<FileIdentity>, filesystem: &Option<LibraryFilesystem>| {
+            identity.map(|identity| LibraryFile {
+                device: identity.device,
+                inode: identity.inode,
+                filesystem: filesystem.clone(),
+            })
+        };
+        let original = file(receipt.original_identity, &receipt.original_filesystem);
+        let (befores, after) = match receipt.state {
+            DatabaseRestoreState::Completed => (
+                vec![original],
+                file(receipt.replacement_identity, &receipt.original_filesystem),
+            ),
+            // Without a rollback identity the very original was put back.
+            DatabaseRestoreState::RolledBack => (
+                vec![
+                    original,
+                    file(receipt.replacement_identity, &receipt.rollback_filesystem),
+                ],
+                file(receipt.rollback_identity, &receipt.rollback_filesystem),
+            ),
+            _ => continue,
+        };
+        let Some(after) = after else { continue };
+        for before in befores.into_iter().flatten() {
+            steps.push(LibraryReplacement {
+                before,
+                after: after.clone(),
+            });
+        }
+    }
+    steps
+}
+
+fn filesystem_of(library: &Path) -> Option<LibraryFilesystem> {
+    LibraryFile::at(library).ok()?.filesystem
+}
+
+/// Every restore receipt beside `live`.
+fn restore_receipts(live: &Path) -> Vec<PathBuf> {
     let Some(parent) = live.parent() else {
         return Vec::new();
     };
@@ -1552,7 +1616,7 @@ pub fn interrupted_restore_receipts(live: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(parent) else {
         return Vec::new();
     };
-    let mut found: Vec<PathBuf> = entries
+    entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
@@ -1560,10 +1624,7 @@ pub fn interrupted_restore_receipts(live: &Path) -> Vec<PathBuf> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
         })
-        .filter(|path| read_receipt(path).is_ok_and(|receipt| !receipt.state.is_terminal()))
-        .collect();
-    found.sort();
-    found
+        .collect()
 }
 
 pub fn read_receipt(path: &Path) -> Result<DatabaseRestoreReceipt> {
@@ -2052,6 +2113,8 @@ fn receipt_for(
         rollback_staging_path: None,
         rollback_staging_sha256: None,
         rollback_identity: None,
+        original_filesystem: None,
+        rollback_filesystem: None,
     }
 }
 pub fn receipt_path(receipt: &DatabaseRestoreReceipt) -> PathBuf {

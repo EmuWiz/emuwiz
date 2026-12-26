@@ -16,27 +16,43 @@ use eframe::egui::{self, Color32};
 use super::{artwork::PictureLabel, imagery::Imagery, library::UNKNOWN_PLATFORM};
 use crate::ui::{
     platform_artwork::{
-        canonical_platform_for_artwork, platform_asset_id, platform_fallback_asset_id,
+        PlatformAssetCategory, canonical_platform_for_artwork, platform_asset_category,
+        platform_asset_id, platform_fallback_asset_id,
     },
     theme,
 };
 
-/// Muted plates that all keep white text at WCAG AA contrast (tested).
-const PALETTE: [Color32; 12] = [
-    Color32::from_rgb(0x8e, 0x3b, 0x46),
-    Color32::from_rgb(0xa0, 0x52, 0x2d),
-    Color32::from_rgb(0x85, 0x67, 0x1c),
-    Color32::from_rgb(0x4f, 0x7a, 0x28),
-    Color32::from_rgb(0x2e, 0x7d, 0x5b),
-    Color32::from_rgb(0x1f, 0x76, 0x7a),
-    Color32::from_rgb(0x2b, 0x6c, 0xa3),
-    Color32::from_rgb(0x46, 0x52, 0xa8),
-    Color32::from_rgb(0x6a, 0x4c, 0x9c),
-    Color32::from_rgb(0x8e, 0x3e, 0x7e),
-    Color32::from_rgb(0x7a, 0x52, 0x30),
-    Color32::from_rgb(0x3d, 0x6e, 0x8c),
+/// One calm plate for each kind of system, from the cool end of Blue, so a
+/// shelf of games without pictures reads as one quiet set and not as a row of
+/// errors. All keep white text at WCAG AA contrast (tested). The system's own
+/// name, short label and hardware picture still say which system it is.
+const PLATES: [(PlatformAssetCategory, Color32); 6] = [
+    (
+        PlatformAssetCategory::Console,
+        Color32::from_rgb(0x2b, 0x58, 0x88),
+    ),
+    (
+        PlatformAssetCategory::Handheld,
+        Color32::from_rgb(0x28, 0x68, 0x72),
+    ),
+    (
+        PlatformAssetCategory::Computer,
+        Color32::from_rgb(0x45, 0x55, 0x93),
+    ),
+    (
+        PlatformAssetCategory::Arcade,
+        Color32::from_rgb(0x66, 0x4d, 0x8c),
+    ),
+    (
+        PlatformAssetCategory::OpticalDisc,
+        Color32::from_rgb(0x37, 0x64, 0x7c),
+    ),
+    (
+        PlatformAssetCategory::Cartridge,
+        Color32::from_rgb(0x2d, 0x66, 0x62),
+    ),
 ];
-/// A game whose platform is not known gets a neutral plate, not a "platform" colour.
+/// A game whose system is not known gets a neutral plate.
 const UNKNOWN_PLATE: Color32 = Color32::from_rgb(0x4a, 0x55, 0x68);
 const BAND_HEIGHT: f32 = 22.0;
 const BAND_FONT: f32 = 12.0;
@@ -44,6 +60,14 @@ const TITLE_FONT: f32 = 14.0;
 const STATUS_FONT: f32 = 11.0;
 const TEXT: Color32 = theme::PRIMARY_TEXT;
 const MUTED: Color32 = Color32::from_rgb(0xd5, 0xdd, 0xea);
+
+/// The plate of one kind of system; a kind this build cannot name is neutral.
+fn plate_for(category: PlatformAssetCategory) -> Color32 {
+    PLATES
+        .iter()
+        .find(|(kind, _)| *kind == category)
+        .map_or(UNKNOWN_PLATE, |(_, plate)| *plate)
+}
 
 /// How one platform's missing-artwork tile looks. Built once per platform.
 #[derive(Debug, PartialEq)]
@@ -65,10 +89,7 @@ impl Style {
         let band = if unknown {
             UNKNOWN_PLATE
         } else {
-            // Stable across builds and runs: the canonical id, or the stored
-            // text for a platform this build does not know.
-            PALETTE
-                [(fnv1a(known.map_or(platform, |known| known.id)) % PALETTE.len() as u64) as usize]
+            plate_for(platform_asset_category(platform))
         };
         let name = known.map_or(platform, |known| known.display_name);
         let short = known
@@ -193,7 +214,7 @@ pub(super) fn paint(
     }
     // Blue: the same dashed outline as before, so it never reads as a cover.
     if theme::blue_profile(ui) {
-        crate::ui::components::paint_dashed_outline(&painter, rect, theme::blue::BORDER_STRONG);
+        crate::ui::components::paint_dashed_outline(&painter, rect, theme::blue::BORDER_SUBTLE);
     } else {
         painter.rect_stroke(rect, 8.0, theme::border(ui), egui::StrokeKind::Inside);
     }
@@ -211,12 +232,6 @@ fn one_line(text: &str, font: egui::FontId, wrap: f32, color: Color32) -> egui::
 fn scale(color: Color32, factor: f32) -> Color32 {
     let channel = |value: u8| (f32::from(value) * factor).round() as u8;
     Color32::from_rgb(channel(color.r()), channel(color.g()), channel(color.b()))
-}
-
-fn fnv1a(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// Common short names for the registry's canonical ids. Plain abbreviations
@@ -327,7 +342,11 @@ mod tests {
     #[test]
     fn every_plate_keeps_the_label_readable() {
         let text = luminance(TEXT);
-        for plate in PALETTE.iter().chain([&UNKNOWN_PLATE]) {
+        for plate in PLATES
+            .iter()
+            .map(|(_, plate)| plate)
+            .chain([&UNKNOWN_PLATE])
+        {
             let contrast = (text + 0.05) / (luminance(*plate) + 0.05);
             assert!(contrast >= 4.5, "{plate:?}: {contrast}");
         }
@@ -339,7 +358,7 @@ mod tests {
         assert_eq!(snes.name, "Super Nintendo Entertainment System");
         assert_eq!(snes.short, "SNES");
         assert_eq!(snes.asset_id, "snes");
-        assert!(PALETTE.contains(&snes.band));
+        assert_eq!(snes.band, plate_for(PlatformAssetCategory::Console));
         // Display names and aliases resolve to the same platform and plate.
         assert_eq!(
             Style::for_platform("Super Nintendo Entertainment System"),
@@ -347,19 +366,24 @@ mod tests {
         );
         assert_eq!(Style::for_platform("Game Boy Advance").short, "GBA");
         assert_eq!(Style::for_platform("PSX").short, "PS1");
-        // Neighbouring systems are told apart by colour, not only by text.
-        let distinct: std::collections::HashSet<_> = [
+        // One plate per kind of system; the name band and hardware picture
+        // tell the systems of one kind apart.
+        let kinds: std::collections::HashSet<_> = [
             "SNES",
-            "NES",
-            "MegaDrive",
-            "PSX",
             "Game Boy Advance",
             "Amiga",
+            "Arcade",
+            "Sega CD",
+            "Atari2600",
         ]
         .into_iter()
         .map(|platform| Style::for_platform(platform).band)
         .collect();
-        assert!(distinct.len() >= 5, "{distinct:?}");
+        assert_eq!(kinds.len(), 6, "{kinds:?}");
+        assert_eq!(
+            Style::for_platform("NES").band,
+            Style::for_platform("MegaDrive").band
+        );
         // Every registry short label is short enough for the list tile.
         for platform in archivefs_core::platform::PLATFORMS {
             if let Some(short) = short_label(platform.id) {
@@ -376,12 +400,12 @@ mod tests {
         assert_eq!(unknown.fallback, "unknown");
         assert_eq!(Style::for_platform("").band, UNKNOWN_PLATE);
         // A platform this build does not know keeps its stored text verbatim,
-        // a stable colour and the generic glyph; it is never renamed.
+        // the neutral plate and the generic glyph; it is never renamed.
         let stored = Style::for_platform("Future Console 9");
         assert_eq!(stored.name, "Future Console 9");
         assert_eq!(stored.short, "Future Console 9");
         assert_eq!(stored.fallback, "unknown");
-        assert!(PALETTE.contains(&stored.band));
+        assert_eq!(stored.band, UNKNOWN_PLATE);
         assert_eq!(Style::for_platform("Future Console 9"), stored);
     }
 

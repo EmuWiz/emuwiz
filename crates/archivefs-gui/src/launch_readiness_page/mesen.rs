@@ -502,7 +502,7 @@ pub(super) fn exit_failure(process: &LaunchedMesenProcess) -> Option<String> {
     match &report.status {
         Ok(status) if status.success() => None,
         _ if stopped_by_request(process) => None,
-        _ => Some(super::exit_line("Mesen", report)),
+        _ => super::exit_failure_text("Mesen", report),
     }
 }
 

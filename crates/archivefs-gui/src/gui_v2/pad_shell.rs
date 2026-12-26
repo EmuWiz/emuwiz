@@ -779,6 +779,10 @@ impl App {
                 .and_then(super::nav_groups::entry_for_row)
         {
             self.simple.nav.toggle_pin(entry.id);
+            // The row moves between its group and PINNED: focus follows it,
+            // so the controller is not left without a focused row.
+            let moved = super::nav_groups::drawn_row_id(&self.simple.nav, entry);
+            context.memory_mut(|m| m.request_focus(moved));
             context.request_repaint();
             return;
         }

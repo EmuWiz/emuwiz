@@ -83,6 +83,6 @@ pub(super) fn exit_failure(
 ) -> Option<String> {
     match &report.status {
         Ok(status) if status.success() => None,
-        _ => Some(super::exit_line(system.emulator(), report)),
+        _ => super::exit_failure_text(system.emulator(), report),
     }
 }

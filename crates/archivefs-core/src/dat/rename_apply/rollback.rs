@@ -50,7 +50,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::identity::{capture_identity, identity_matches};
 use super::journal::checkpoint_journal as write_journal;
 use super::model::{
-    EntryState, RenameTransaction, RollbackResult, TransactionOperation, TransactionState,
+    EntryState, ObjectKind, RenameTransaction, RollbackResult, TransactionOperation,
+    TransactionState,
 };
 use super::noclobber::NoClobberError;
 use crate::safe_read::TrustedRoots;
@@ -259,6 +260,11 @@ pub fn rollback_disc_sets(
 /// its RetroArch saves is one group with them.
 pub(crate) fn undo_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
     if is_game_with_saves(transaction) {
+        // Each game with its own saves (and its disc set): all or none for
+        // that game, never one game's saves held by another's.
+        if let Some(groups) = per_game_groups(transaction) {
+            return groups;
+        }
         let lead = transaction
             .entries
             .iter()
@@ -268,6 +274,43 @@ pub(crate) fn undo_groups(transaction: &RenameTransaction) -> Vec<Option<String>
         return vec![Some(lead); transaction.entries.len()];
     }
     set_groups(transaction)
+}
+
+/// Every save grouped with the game its entry names, every game with its
+/// disc set (or alone); `None` when a save names no game of this
+/// transaction (the whole transaction is then one group, as before).
+fn per_game_groups(transaction: &RenameTransaction) -> Option<Vec<Option<String>>> {
+    let sets = set_groups(transaction);
+    let game_group = |entry: &super::model::TransactionEntry, set: &Option<String>| {
+        set.clone()
+            .unwrap_or_else(|| entry.source_path.to_string_lossy().into_owned())
+    };
+    let group_of_game = |game: &str| {
+        transaction
+            .entries
+            .iter()
+            .zip(&sets)
+            .find(|(entry, _)| !is_save(entry) && entry.source_path.to_string_lossy() == game)
+            .map(|(entry, set)| game_group(entry, set))
+    };
+    transaction
+        .entries
+        .iter()
+        .zip(&sets)
+        .map(|(entry, set)| {
+            if is_save(entry) {
+                entry
+                    .unknown
+                    .get(crate::database::organisation_paths::SAVE_KEY)?
+                    .get("game")?
+                    .as_str()
+                    .and_then(group_of_game)
+                    .map(Some)
+            } else {
+                Some(Some(game_group(entry, set)))
+            }
+        })
+        .collect()
 }
 
 fn set_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
@@ -303,6 +346,123 @@ fn set_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
                 })
         })
         .collect()
+}
+
+/// How the reason of a game held by [`saves_played_before_settling`] begins.
+/// It is a marker, never shown: Undo's message takes the words after it.
+pub const PLAYED_SINCE_HOLD: &str = "save held: ";
+
+/// The games to hold, with why, when every unsettled entry is a save that
+/// its place on disk could not settle (both names there, neither, or the
+/// save and its game apart). `None` when any unsettled entry is something
+/// else (a game, or evidence that could not be read): then nothing goes
+/// back, as before. Holds only that game, also when it is the only one.
+fn saves_played_before_settling(
+    transaction: &RenameTransaction,
+    issues: &[super::reconcile::RecoveryIssue],
+) -> Option<std::collections::BTreeMap<String, String>> {
+    use super::reconcile::RecoveryIssueKind as K;
+    let groups = undo_groups(transaction);
+    let mut hold = std::collections::BTreeMap::new();
+    for issue in issues {
+        match issue.kind {
+            K::RenameDidNotHappen | K::RenameConfirmed => continue,
+            K::DestinationIdentityChanged
+            | K::SourceIdentityChanged
+            | K::BothSourceAndDestination
+            | K::BothAbsent => {}
+            _ => return None,
+        }
+        let entry = transaction.entries.get(issue.entry_index)?;
+        let lead = groups.get(issue.entry_index)?.clone()?;
+        if !is_save(entry) {
+            return None;
+        }
+        hold.entry(lead).or_insert_with(|| {
+            format!("{PLAYED_SINCE_HOLD}{}", held_save_words(transaction, entry))
+        });
+    }
+    (!hold.is_empty()).then_some(hold)
+}
+
+/// Where a held save and its game are, read from disk, in plain words, with
+/// where the newest save is and what to do.
+fn held_save_words(
+    transaction: &RenameTransaction,
+    save: &super::model::TransactionEntry,
+) -> String {
+    let name = |path: &std::path::Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let here = |path: &std::path::Path| std::fs::symlink_metadata(path).ok();
+    let game =
+        save.unknown
+            .get(crate::database::organisation_paths::SAVE_KEY)
+            .and_then(|value| value.get("game"))
+            .and_then(|value| value.as_str())
+            .and_then(|game| {
+                transaction.entries.iter().find(|entry| {
+                    entry.source_path == std::path::Path::new(game) && !is_save(entry)
+                })
+            });
+    let game_words = match game {
+        Some(game) => match (
+            here(&game.source_path).is_some(),
+            here(&game.destination_path).is_some(),
+        ) {
+            (false, true) => format!("{} (its new name)", name(&game.destination_path)),
+            (true, false) => format!("{} (its old name)", name(&game.source_path)),
+            (true, true) => format!(
+                "both {} and {}",
+                name(&game.source_path),
+                name(&game.destination_path)
+            ),
+            (false, false) => format!(
+                "neither {} nor {} (EmuWiz cannot find it)",
+                name(&game.source_path),
+                name(&game.destination_path)
+            ),
+        },
+        None => "where the rename left it".into(),
+    };
+    let (old, new) = (name(&save.source_path), name(&save.destination_path));
+    match (here(&save.source_path), here(&save.destination_path)) {
+        (Some(before), Some(after)) => {
+            // Dates only for the words: a sync program can give a new file an
+            // old date, so nothing is decided on them.
+            let when = |meta: &std::fs::Metadata| {
+                meta.modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|since| {
+                        let text =
+                            crate::database::format_unix_timestamp_utc(since.as_secs() as i64);
+                        format!(" (saved {} {} UTC)", &text[..10], &text[11..16])
+                    })
+                    .unwrap_or_default()
+            };
+            let newer = match (before.modified(), after.modified()) {
+                (Ok(a), Ok(b)) if a > b => &old,
+                _ => &new,
+            };
+            format!(
+                "The game is {game_words}. Its save is there twice: {old}{} and {new}{}; the newer one by date is {newer}. Both are kept and nothing was changed for this game. Move aside the save you do not want, then press Try Undo again",
+                when(&before),
+                when(&after)
+            )
+        }
+        (None, Some(_)) => format!(
+            "The game is {game_words}, but its save is {new} (its new name), apart from it. Your newest save is {new}; it is kept and nothing was changed for this game. Give the save the same name as the game, then press Try Undo again"
+        ),
+        (Some(_), None) => format!(
+            "The game is {game_words}, but its save is {old} (its old name), apart from it. Your newest save is {old}; it is kept and nothing was changed for this game. Give the save the same name as the game, then press Try Undo again"
+        ),
+        (None, None) => format!(
+            "The game is {game_words}. Its save is neither {old} nor {new}: EmuWiz cannot find it, so nothing was changed for this game. If you moved the save, put it back beside the game under the game's name, then press Try Undo again"
+        ),
+    }
 }
 
 fn is_save(entry: &super::model::TransactionEntry) -> bool {
@@ -355,21 +515,31 @@ fn sheet_holds_recorded_text(entry: &super::model::TransactionEntry) -> bool {
 pub(crate) fn disc_sets_to_keep_by_metadata(
     transaction: &RenameTransaction,
 ) -> std::collections::BTreeMap<String, String> {
-    disc_sets_to_keep_by(transaction, |entry| {
-        std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
-            let known = &entry.identity;
-            #[cfg(unix)]
-            let same = {
-                use std::os::unix::fs::MetadataExt;
-                now.ino() == known.ino
-                    && now.dev() == known.dev
-                    && now.mtime() == known.modified_unix
-            };
-            #[cfg(not(unix))]
-            let same = true;
-            same && now.is_file() && now.len() == known.size_bytes
-        }) || sheet_holds_recorded_text(entry)
-    })
+    #[cfg(unix)]
+    let transaction = &*super::drive_number::with_numbers_now(transaction);
+    disc_sets_to_keep_by(transaction, looks_unchanged)
+}
+
+/// Whether the moved file of `entry` still looks like the recorded one, from
+/// metadata only.
+pub(crate) fn looks_unchanged(entry: &super::model::TransactionEntry) -> bool {
+    std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+        let known = &entry.identity;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            now.ino() == known.ino && now.dev() == known.dev && now.mtime() == known.modified_unix
+        };
+        #[cfg(not(unix))]
+        let same = true;
+        // A game may itself be a link, which Undo puts back like a file.
+        let same_kind = match known.kind {
+            ObjectKind::RegularFile => now.is_file(),
+            ObjectKind::Symlink | ObjectKind::BrokenSymlink => now.file_type().is_symlink(),
+            ObjectKind::Other => false,
+        };
+        same && same_kind && now.len() == known.size_bytes
+    }) || sheet_holds_recorded_text(entry)
 }
 
 fn disc_sets_to_keep_by(
@@ -399,6 +569,16 @@ fn disc_sets_to_keep_by(
             std::fs::symlink_metadata(&entry.source_path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         );
+        #[cfg(unix)]
+        if !unchanged && super::drive_number::seems_only_renumbered(entry) {
+            let path = entry.destination_path.display();
+            let reason = format!(
+                "kept with its {what} ({lead}): {path}: {}. Nothing of this set was changed",
+                super::drive_number::unproven(&entry.destination_path)
+            );
+            held.insert(lead, reason);
+            continue;
+        }
         let why = if !unchanged {
             format!(
                 "{} has changed since it was moved",
@@ -584,6 +764,8 @@ fn split_disc_sets_on_disk(
             sets.entry(lead).or_default().push(entry);
         }
     }
+    #[cfg(unix)]
+    let numbers = super::drive_number::DriveNumbers::of(transaction);
     // Where a file is, from metadata only (device and inode): its content
     // is never read to locate it, and a file that cannot be read is still
     // where it is.
@@ -595,7 +777,8 @@ fn split_disc_sets_on_disk(
         {
             use std::os::unix::fs::MetadataExt;
             std::fs::symlink_metadata(path).is_ok_and(|current| {
-                current.ino() == entry.identity.ino && current.dev() == entry.identity.dev
+                current.ino() == entry.identity.ino
+                    && current.dev() == numbers.now(entry.identity.dev)
             })
         }
         #[cfg(not(unix))]
@@ -715,6 +898,42 @@ pub fn split_disc_set_reports(transaction: &RenameTransaction) -> Vec<(String, S
     reports
 }
 
+/// The first step of an Undo that looks at saves before the engine runs: puts
+/// the numbers the drives have now on record, in the sealed journal, before
+/// anything judges a file by them. The caller holds the transaction's Undo
+/// lock. Changes nothing when no drive got another number, and leaves every
+/// refusal to [`rollback_transaction`], which checks the same things again.
+#[cfg(unix)]
+pub(crate) fn put_drive_numbers_on_record(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+) -> Result<(), String> {
+    let settled =
+        transaction.state.undo_surrendered() || transaction.state == TransactionState::RolledBack;
+    if settled || !super::drive_number::DriveNumbers::of(transaction).changed() {
+        return Ok(());
+    }
+    // A compact journal is written only through its own checkpoints.
+    #[cfg(target_os = "linux")]
+    if super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id) {
+        return Ok(());
+    }
+    crate::launch::es_de_publish::operation::require_independent(journal_dir, transaction)?;
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
+    super::writer_gate::check()?;
+    // Takes the journal's word: another Undo may have finished meanwhile.
+    let mut fence = JournalFence::validate(transaction, journal_dir)?;
+    if fence.is_some()
+        && transaction.state != TransactionState::RolledBack
+        && !transaction.state.undo_surrendered()
+        && super::drive_number::take_numbers_now(transaction)
+    {
+        persist(journal_dir, transaction, &mut fence)?;
+    }
+    Ok(())
+}
+
 /// How many plain renames one journal write may put in flight together on Undo.
 const UNDO_WINDOW_ENTRIES: usize = 32;
 
@@ -742,7 +961,7 @@ fn rollback_transaction_inner(
     if transaction.state.undo_surrendered() {
         return Err(undo_surrendered_message(transaction.state));
     }
-    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id);
+    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id)?;
     let mame_lock = crate::dat::mame_merged_reconstruction::staging_lifecycle::lock_undo(
         transaction,
         journal_dir,
@@ -814,6 +1033,13 @@ fn rollback_transaction_inner(
         });
     }
 
+    // A drive that has another number since is met with its number of now, on
+    // record before anything moves; every check below then stays as it is.
+    #[cfg(unix)]
+    if fence.is_some() && super::drive_number::take_numbers_now(transaction) {
+        persist(journal_dir, transaction, &mut fence)?;
+    }
+
     // Reconcile any in-flight entries first: a crash can have left an entry
     // `Applying` (rename may or may not have run) or `RollingBack` (reverse
     // rename may or may not have run). The filesystem decides which. An entry
@@ -826,6 +1052,12 @@ fn rollback_transaction_inner(
         // journal must still equal it before this pass writes again.
         fence = JournalFence::validate(transaction, journal_dir)?;
     }
+    // A save still in flight that the files cannot settle because it was
+    // played since (its new name changed, or a new save is there beside the
+    // old one) holds only its own game: that game keeps its new name with
+    // both saves, is named with why, and every other game goes back. Any
+    // other unsettled entry stays as strict as before (the whole Undo waits).
+    let saves_in_play = saves_played_before_settling(transaction, &issues);
     let unresolved = issues
         .iter()
         .filter(|issue| {
@@ -833,7 +1065,7 @@ fn rollback_transaction_inner(
                 issue.kind,
                 super::reconcile::RecoveryIssueKind::RenameDidNotHappen
                     | super::reconcile::RecoveryIssueKind::RenameConfirmed
-            )
+            ) && saves_in_play.is_none()
         })
         .count();
     if unresolved > 0 {
@@ -888,6 +1120,8 @@ fn rollback_transaction_inner(
     let groups = undo_groups(transaction);
     let what = group_words(transaction);
     let mut held = disc_sets_to_keep(transaction);
+    let played_holds = saves_in_play.unwrap_or_default();
+    held.extend(played_holds.clone());
     // A set the library could not follow is left whole too, so one such file
     // never stops the others.
     for (index, problem) in crate::database::organisation_paths::undo_problems(transaction) {
@@ -1391,11 +1625,26 @@ fn rollback_transaction_inner(
         failed.push((std::path::PathBuf::from(lead), report));
     }
 
+    // A game held for its save is named once, with why, even when none of
+    // its entries is still Applied (its save in flight, its game back).
+    for (lead, reason) in &played_holds {
+        if !failed.iter().any(|(_, why)| why == reason) {
+            failed.push((std::path::PathBuf::from(lead), reason.clone()));
+        }
+    }
+
+    // An entry still in flight is never complete: the journal is never
+    // recorded as put back while one is.
     let remaining_incomplete: Vec<std::path::PathBuf> = transaction
         .entries
         .iter()
         .filter(|entry| in_scope(entry))
-        .filter(|entry| matches!(entry.state, EntryState::Applied | EntryState::RollingBack))
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollingBack | EntryState::Applying
+            )
+        })
         .map(|entry| entry.source_path.clone())
         .collect();
 
@@ -1441,10 +1690,34 @@ fn rollback_transaction_inner(
             ) && keep.contains(&entry.destination_path)
         })
     });
-    transaction.state = if entries_kept && fully_rolled_back {
+    // A kept entry an earlier attempt marked failed was not touched by this
+    // one: when its file is still where the change left it (and nothing is
+    // at its old name), it is applied again, so the next Undo offers it.
+    let mut kept_settled = true;
+    if entries_kept && fully_rolled_back {
+        // Renamed files only: a kept link keeps its recorded state.
+        for entry in transaction.entries.iter_mut().filter(|entry| {
+            entry.state == EntryState::RollbackFailed
+                && matches!(entry.operation, TransactionOperation::RenameMove)
+                && keep.is_some_and(|keep| keep.contains(&entry.destination_path))
+        }) {
+            let in_place = std::fs::symlink_metadata(&entry.destination_path).is_ok()
+                && std::fs::symlink_metadata(&entry.source_path).is_err();
+            if in_place {
+                entry.state = EntryState::Applied;
+                entry.failure_reason = None;
+            } else {
+                kept_settled = false;
+            }
+        }
+    }
+    transaction.state = if entries_kept && fully_rolled_back && kept_settled {
         // Everything else was put back; the kept links are still in place,
         // so the export is still applied and a later Undo covers them.
         TransactionState::Applied
+    } else if entries_kept && fully_rolled_back {
+        // A kept entry is not where it should be: still needs attention.
+        TransactionState::RollbackFailed
     } else if only_sets.is_some() && fully_rolled_back {
         // Only the named sets were put back: the transaction keeps its state
         // (the other entries are untouched and a normal Undo still covers them).
@@ -1604,6 +1877,10 @@ fn guarded_move_retry(entry: &super::model::TransactionEntry) -> Result<(), Stri
     }
     let current = capture_identity(&entry.destination_path)
         .map_err(|_| "the moved file at its recorded location cannot be identified".to_string())?;
+    #[cfg(unix)]
+    if super::drive_number::only_number_differs(&entry.identity, &current) {
+        return Err(super::drive_number::unproven(&entry.destination_path).into());
+    }
     if !identity_matches(&entry.identity, &current) {
         return Err(
             "the file at the recorded location is no longer the one that was moved (identity changed)"
@@ -1700,7 +1977,7 @@ pub fn is_journal_integrity_loss(error: &str) -> bool {
     error.contains(JOURNAL_INTEGRITY_LOST) || super::seal::is_seal_refusal(error)
 }
 
-fn integrity_lost(detail: &str) -> String {
+pub(crate) fn integrity_lost(detail: &str) -> String {
     format!(
         "{JOURNAL_INTEGRITY_LOST}: {detail}. Nothing further was written or moved; this Undo \
          needs a reviewed recovery of its journal before it can run again"
@@ -1925,7 +2202,7 @@ pub fn abandon_unavailable_links(
     super::writer_gate::protect(journal_dir);
     super::writer_gate::protect(Path::new(&transaction.source_scan_root));
     super::writer_gate::check()?;
-    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id);
+    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id)?;
     if indices.is_empty() {
         return Err("no link was selected to abandon".into());
     }
@@ -2096,7 +2373,12 @@ fn rollback_mutation(
             identity_matches(&entry.identity, &destination)
         };
         if !identity_matches(&entry.identity, &source) || !destination_matches {
-            return Err("rollback refused: hardlink identity changed".to_string());
+            return Err(
+                "rollback refused: hardlink identity changed, or its drive has another number \
+                 now, so EmuWiz cannot tell that this is the link it made. The link stays where \
+                 it is and can be used; if you no longer want it, check it and remove it yourself"
+                    .to_string(),
+            );
         }
         // Removed through a private quarantine (see `remove_recorded_hardlink`),
         // never by an unchecked unlink of the export name. Leftovers are
@@ -2158,6 +2440,13 @@ fn rollback_mutation(
                 "rollback refused: the destination no longer exists (it was changed externally)"
                     .to_string(),
             );
+        }
+        #[cfg(unix)]
+        Ok(current) if super::drive_number::only_number_differs(&entry.identity, &current) => {
+            return Err(format!(
+                "rollback refused: {}",
+                super::drive_number::unproven(&entry.destination_path)
+            ));
         }
         Ok(current)
             if !identity_matches(&entry.identity, &current)

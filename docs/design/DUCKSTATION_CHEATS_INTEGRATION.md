@@ -82,7 +82,7 @@ profile EmuWiz cannot launch from, and any FORCED selection that is unusable.
 ## Measured on the real library (read-only)
 
 Without any DAT match (the library has none for these discs), the 291 PS1 CHDs in
-`/mnt/usbdrive/games/psx` resolve as: **252 single-disc proven** by the portable
+`/media/games/psx` resolve as: **252 single-disc proven** by the portable
 DuckStation install's own game database, **25 multi-disc** (refused, correctly),
 **14 with no verifiable PS1 serial** (translations, prototypes and a few discs the
 identity inspector cannot read a serial from), **0** with a serial but no proof.

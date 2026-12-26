@@ -190,6 +190,7 @@ fn library() -> Library {
             kind: DatSourceKind::File,
             sha256: Some(sha256(body.as_bytes())),
             revision: Some("20260101".into()),
+            needs_system: false,
         },
     )]);
     Library {
@@ -584,6 +585,7 @@ fn b6_rehearsal_on_copied_gbc_files() {
             kind: DatSourceKind::File,
             sha256: Some(sha256(&body)),
             revision: None,
+            needs_system: false,
         },
     )]);
     let lib = Library {
@@ -733,4 +735,34 @@ fn b6_rehearsal_on_copied_gbc_files() {
         format!("{applied}undo: every name and byte restored ({} files); records back on the original paths\n", before.len()),
     )
     .unwrap();
+}
+
+/// Two files that would both get the plain name, one of them through a list
+/// with release numbers: neither is renamed on its own.
+#[test]
+fn two_files_with_one_plain_name_are_a_conflict() {
+    let mut lib = library();
+    let numbered = ConfiguredCatalogue {
+        source_id: "numbered".into(),
+        ..lib.catalogues["gbc"].clone()
+    };
+    lib.catalogues.insert("numbered".into(), numbered);
+    let mut save = |file: &str, list: &str, name: &str| {
+        let id = lib.ids[&lib.root.join(file)];
+        let row = lib.db.library_dat_identity_for_item(id, "gbc");
+        let mut row = row.unwrap().unwrap();
+        row.source.source_id = list.into();
+        row.canonical.canonical_dat_name = Some(name.into());
+        lib.db.persist_library_dat_identity(id, &row).unwrap();
+    };
+    save("alpha.zip", "numbered", "2921 - Alpha (USA)");
+    save("beta.zip", "numbered", "2921 - Alpha (USA)");
+    save("beta.zip", "gbc", "Alpha (USA)");
+    let proposal = propose(&lib);
+    let plan = plan(&lib, &proposal);
+    for file in ["alpha.zip", "beta.zip"] {
+        let choice = &proposal.choices[&lib.root.join(file)];
+        assert_eq!(choice.name.as_deref(), Some("Alpha (USA).zip"), "{file}");
+        assert_eq!(entry(&plan, file).status, OrganisationStatus::Conflict);
+    }
 }

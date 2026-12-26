@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(
             route_for(D::DatReview),
             Route::Section(Section::Dat),
-            "DAT items open DAT Management"
+            "DAT items open DAT Catalogues"
         );
     }
 
@@ -754,7 +754,7 @@ mod tests {
             "Title b",
             "Evidence and recovery details",
             "Coverage and freshness",
-            "Open DAT Management",
+            "Open DAT Catalogues",
             "Open History",
         ] {
             assert!(

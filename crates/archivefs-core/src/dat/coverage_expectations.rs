@@ -149,6 +149,7 @@ pub(crate) const TOSEC_PRIMARY_PLATFORMS: &[&str] = &[
     "Acorn Electron",
     "Amstrad CPC",
     "Apple II",
+    "Apple IIGS",
     "AtariST",
     "BBC Micro",
     "Commodore 128",
@@ -218,8 +219,9 @@ pub fn expected_authoritative_coverage(platform_hint: Option<&str>) -> PlatformC
         // instead of treating every platform with a ROM extension as No-Intro.
         "Atari2600" | "Atari5200" | "Atari7800" | "Atari Lynx" | "ColecoVision" | "GameGear"
         | "Game Boy" | "Game Boy Advance" | "Game Boy Color" | "MasterSystem" | "MegaDrive"
-        | "N64" | "NES" | "Nintendo DS" | "PC Engine" | "SNES" | "Sega 32X" | "TurboGrafx-16"
-        | "Virtual Boy" | "Watara Supervision" | "WonderSwan" | "WonderSwan Color" => {
+        | "N64" | "NES" | "Nintendo 3DS" | "Nintendo DS" | "PC Engine" | "PlayStation Vita"
+        | "SNES" | "Sega 32X" | "TurboGrafx-16" | "Virtual Boy" | "Watara Supervision"
+        | "WonderSwan" | "WonderSwan Color" => {
             Some(PlatformCoverageExpectation::ExpectedAuthoritativeSource {
                 platform: platform.to_string(),
                 source: source(
@@ -478,11 +480,12 @@ mod tests {
         );
     }
 
-    const REVIEWED_TOSEC_PLATFORMS: [&str; 10] = [
+    const REVIEWED_TOSEC_PLATFORMS: [&str; 11] = [
         "Amiga",
         "Acorn Electron",
         "Amstrad CPC",
         "Apple II",
+        "Apple IIGS",
         "AtariST",
         "BBC Micro",
         "Commodore 128",
@@ -590,7 +593,9 @@ mod tests {
             "MegaDrive",
             "N64",
             "NES",
+            "Nintendo 3DS",
             "Nintendo DS",
+            "PlayStation Vita",
             "PC Engine",
             "SNES",
             "Sega 32X",

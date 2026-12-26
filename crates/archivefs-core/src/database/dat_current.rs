@@ -22,6 +22,11 @@ pub struct CurrentLibraryDatEvidence {
     /// game inside an archive the matched member's, where `exact_hashes` has
     /// the archive's. Absent when it is not known or two rows disagree.
     pub content_sha1: HashMap<i64, String>,
+    /// The SHA-256 of the game itself, by the same rules as `content_sha1`:
+    /// for a game inside an archive the matched catalogue entry's (when the
+    /// catalogue lists one), never the archive's. Absent when not known or
+    /// two rows disagree.
+    pub content_sha256: HashMap<i64, String>,
     /// The catalogue entries behind each exact match in `exact`.
     pub exact_entries: HashMap<i64, Vec<crate::editions::VerifiedEntry>>,
     /// The one system a current SHA-1 or SHA-256 match establishes, where it
@@ -83,25 +88,31 @@ impl VerifiedSystem {
 
     /// For a game filed under `recorded`, matched by `saved` (a current row).
     /// Only a match strong enough to identify a system
-    /// ([`crate::dat::identity::identifies_system`]), from a catalogue of
-    /// exactly the recorded one, counts; a disc's other files are not covered
-    /// by the stamp, so disc sets never do.
-    fn of(
+    /// ([`crate::dat::identity::identifies_system`]), or a raw X68000 disk
+    /// matched by its contents
+    /// ([`crate::dat::identity::confirms_x68000_by_dim_contents`]), from a
+    /// catalogue of exactly the recorded one, counts; a disc's other files are
+    /// not covered by the stamp, so disc sets never do.
+    ///
+    /// This part needs no file: the system such a match may stand for, or
+    /// `None` when it cannot stand for one (then the file needs no stamp).
+    fn could_be(
         saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
         recorded: Option<&str>,
-        path: &std::path::Path,
-    ) -> Option<Self> {
+    ) -> Option<&'static str> {
         let platform = recorded.and_then(crate::canonical_platform_for_alias)?;
-        if !crate::dat::identity::identifies_system(saved)
-            || !saved.disc_members.is_empty()
-            || !names_system(saved, platform)
-        {
-            return None;
-        }
-        let stamp = file_stamp(path)?;
-        // Judged again after the stamp, so the stamp is of the matched file.
-        (saved.file_state_for_path(path) == DiscFileState::Unchanged)
-            .then_some(Self { platform, stamp })
+        ((crate::dat::identity::identifies_system(saved)
+            || crate::dat::identity::confirms_x68000_by_dim_contents(saved, Some(platform)))
+            && saved.disc_members.is_empty()
+            && names_system(saved, platform))
+        .then_some(platform)
+    }
+
+    /// From the file's one look ([`look_once`]): its stamp, taken first, and
+    /// its state judged after it, so the stamp is of the matched file.
+    fn from_look(platform: &'static str, look: &LookOnce) -> Option<Self> {
+        let stamp = look.stamp?;
+        (look.state.0 == DiscFileState::Unchanged).then_some(Self { platform, stamp })
     }
 }
 
@@ -282,21 +293,42 @@ fn weak_storage_match(
 pub(super) fn verified_content_sha1(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> Option<String> {
+    verified_content_hash(saved, "SHA-1", saved.audited_hashes.sha1.as_ref())
+}
+
+/// The SHA-256 of the game's own bytes, by the rules of `verified_content_sha1`.
+pub(crate) fn verified_content_sha256(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+) -> Option<String> {
+    verified_content_hash(saved, "SHA-256", saved.audited_hashes.sha256.as_ref())
+}
+
+/// A checksum of the game itself, never an archive's. For a game inside an
+/// archive: the one matched catalogue entry's (member audits keep the
+/// entry's checksums). For a loose file: only its own audited value. Loose
+/// audits keep no entry checksums, and the audit need not have computed
+/// every algorithm, so a loose file matched on SHA-1 has no SHA-256 here.
+fn verified_content_hash(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    name: &str,
+    own: Option<&String>,
+) -> Option<String> {
     let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
     if algorithm == crate::dat::chd_track_audit::TRACK_SHA1 || algorithm.contains("header") {
         return None;
     }
-    let sha1 = if saved.archive_member.is_none() {
-        saved.audited_hashes.sha1.clone()
+    let value = if saved.archive_member.is_none() {
+        own.cloned()
     } else if let [entry] = saved.matched_entries.as_slice() {
         (entry.checksums.iter())
-            .find(|(name, _)| name.eq_ignore_ascii_case("SHA-1"))
+            .find(|(label, _)| label.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
     } else {
         None
     };
-    sha1.map(|sha1| sha1.trim().to_ascii_lowercase())
-        .filter(|sha1| !sha1.is_empty())
+    value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
 }
 
 /// The state of the file `saved` is about, and whether its storage could show
@@ -311,9 +343,196 @@ fn look_at(
     (state, weak)
 }
 
+/// One look at a matched file for both of its uses: its stamp (only when
+/// the match may stand for a system), taken first, then its state.
+struct LookOnce {
+    state: (DiscFileState, bool),
+    stamp: Option<FileStamp>,
+}
+
+fn look_once(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    path: &std::path::Path,
+    wants_stamp: bool,
+) -> LookOnce {
+    let stamp = if wants_stamp { file_stamp(path) } else { None };
+    LookOnce {
+        state: look_at(saved, path),
+        stamp,
+    }
+}
+
+/// One stored evidence row: archive id, catalogue id, saved facts, size,
+/// recorded platform, catalogue kind, path, audit time.
+type RawEvidenceRow = (
+    i64,
+    String,
+    Vec<u8>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Vec<u8>,
+    String,
+);
+
+/// One row judged on its own: what the combining step needs.
+struct JudgedRow {
+    archive_id: i64,
+    source_id: String,
+    saved: std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>,
+    path: PathBuf,
+    platform: Option<String>,
+    ecosystem: Option<String>,
+    audited_at: String,
+    status: SavedDatEvidenceStatus,
+    summary: Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
+    could_be: Option<&'static str>,
+    looked_once: Option<LookOnce>,
+}
+
+/// Decodes and judges one row. Reads nothing but the row, the configured
+/// catalogues and its own file (through the gate).
+fn judge_row(
+    row: RawEvidenceRow,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    gate: &crate::bounded_paths::PathGate,
+) -> Result<JudgedRow> {
+    let (archive_id, source_id, bytes, size_bytes, platform, ecosystem, path_bytes, audited_at) =
+        row;
+    let saved: std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity> =
+        std::sync::Arc::new(serde_json::from_slice(&bytes).map_err(|error| {
+            ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
+        })?);
+    let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
+    // The query already excludes rows marked stale or missing.
+    // One look at the file serves both the judgement and the system (it
+    // used to be looked at twice).
+    let could_be = VerifiedSystem::could_be(&saved, platform.as_deref());
+    let mut looked_once = None;
+    let (status, summary) = judge_saved_row(
+        &saved,
+        &SavedRowInputs {
+            source_id: &source_id,
+            source: catalogues.get(&source_id),
+            size_bytes,
+            platform: platform.as_deref(),
+            marked_stale: false,
+            library_missing: false,
+        },
+        || {
+            let (looked, at) = (saved.clone(), path.clone());
+            let look = gate.ask(&path, move || look_once(&looked, &at, could_be.is_some()))?;
+            let state = look.state.clone();
+            looked_once = Some(look);
+            Some(state)
+        },
+    );
+    Ok(JudgedRow {
+        archive_id,
+        source_id,
+        saved,
+        path,
+        platform,
+        ecosystem,
+        audited_at,
+        status,
+        summary,
+        could_be,
+        looked_once,
+    })
+}
+
+/// Below this many rows (a small library) the rows are judged on the
+/// calling thread; tests always are.
+const JUDGE_IN_PARALLEL_FROM: usize = 4096;
+/// The machine also runs games and media: at most half its cores, never
+/// more than this, each at low priority, and one thread while a game runs.
+const JUDGE_THREADS_AT_MOST: usize = 4;
+
+/// Every row judged, in the stored order: on several threads for a large
+/// library, each taking one unbroken stretch of rows.
+fn judge_rows(
+    raw: Vec<RawEvidenceRow>,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    gate: &crate::bounded_paths::PathGate,
+) -> Vec<Result<JudgedRow>> {
+    let threads = (std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) / 2)
+        .min(JUDGE_THREADS_AT_MOST);
+    // Never beside a game that is starting or running.
+    if cfg!(test)
+        || raw.len() < JUDGE_IN_PARALLEL_FROM
+        || threads < 2
+        || crate::emulator_maintenance::game_running()
+    {
+        return raw
+            .into_iter()
+            .map(|row| judge_row(row, catalogues, gate))
+            .collect();
+    }
+    let stretch = raw.len().div_ceil(threads);
+    let mut rows = raw.into_iter();
+    let mut stretches = Vec::new();
+    loop {
+        let part: Vec<RawEvidenceRow> = rows.by_ref().take(stretch).collect();
+        if part.is_empty() {
+            break;
+        }
+        stretches.push(part);
+    }
+    std::thread::scope(|scope| {
+        let running: Vec<_> = stretches
+            .into_iter()
+            .map(|part| {
+                scope.spawn(move || {
+                    // Low priority for this thread only (Linux: a thread's
+                    // own nice value); failing to lower it changes nothing.
+                    // SAFETY: gettid and setpriority have no preconditions.
+                    unsafe {
+                        let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                        libc::setpriority(libc::PRIO_PROCESS, me, 10);
+                    }
+                    part.into_iter()
+                        .map(|row| judge_row(row, catalogues, gate))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|part| {
+                part.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
 /// The single rule for whether a saved row is current. The summary is
 /// returned only for a current row: an unconfirmed one gives no evidence.
+///
+/// A result that would have to be checked again with a catalogue that has no
+/// system waits for that catalogue instead: the check would be refused, so none
+/// is planned and none is promised.
 fn judge_saved_row(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    row: &SavedRowInputs<'_>,
+    look: impl FnOnce() -> Option<(DiscFileState, bool)>,
+) -> (
+    SavedDatEvidenceStatus,
+    Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
+) {
+    use SavedDatEvidenceStatus as S;
+    match judge_whether_current(saved, row, look) {
+        (S::MissingProof | S::FileChanged | S::CatalogueChanged, _)
+            if row.source.is_some_and(|source| source.needs_system) =>
+        {
+            (S::CatalogueUnavailable, None)
+        }
+        judged => judged,
+    }
+}
+
+fn judge_whether_current(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     row: &SavedRowInputs<'_>,
     look: impl FnOnce() -> Option<(DiscFileState, bool)>,
@@ -430,6 +649,48 @@ impl Database {
             .map_err(|error| db_error("failed to read unlisted DAT result list", error))
     }
 
+    /// Of [`Self::saved_dat_unlisted_sources`], the X68000 results saved
+    /// before raw disks were compared with DIM images, with the digest of the
+    /// catalogue they are about: `(game, catalogue, digest)`.
+    pub(crate) fn unlisted_before_raw_disks_as_dim(
+        &self,
+    ) -> Result<std::collections::HashSet<(i64, String, String)>> {
+        let platforms: Vec<String> = self
+            .connection
+            .prepare("SELECT DISTINCT platform FROM platform_assignments WHERE is_current = 1")
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .map_err(|error| db_error("failed to list the library's systems", error))?;
+        let mut found = std::collections::HashSet::new();
+        for platform in platforms
+            .iter()
+            .filter(|platform| crate::dat::dim_contents::is_x68000(Some(platform)))
+        {
+            let rows: Vec<(i64, String, Option<String>)> = self
+                .connection
+                .prepare(&format!(
+                    "SELECT d.archive_id, d.dat_source_id, \
+                            json_extract(CAST(d.facts_json AS TEXT), '$.source.catalogue_sha256') \
+                     FROM library_dat_identities d JOIN platform_assignments p \
+                       ON p.archive_id = d.archive_id AND p.is_current = 1 \
+                     WHERE p.platform = ?1 AND d.verification_state IN {UNLISTED_STATES} \
+                     AND json_extract(CAST(d.facts_json AS TEXT), '$.raw_disks_as_dim') IS NOT 1"
+                ))
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([platform], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?
+                        .collect()
+                })
+                .map_err(|error| db_error("failed to read older X68000 results", error))?;
+            found.extend(
+                rows.into_iter()
+                    .filter_map(|(game, catalogue, sha)| Some((game, catalogue, sha?))),
+            );
+        }
+        Ok(found)
+    }
+
     /// Every saved DAT row with why it is or is not current. Reads saved rows
     /// and file metadata only: no audit, matching or content hashing.
     pub fn saved_dat_evidence_status(
@@ -505,6 +766,7 @@ impl Database {
             .next()
             .map_err(|error| db_error("failed to read saved DAT evidence status", error))?
         {
+            crate::dat::reaudit::note_progress();
             if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(ArchiveFsError::Database(
                     crate::dat::reaudit::PLANNING_STOPPED.into(),
@@ -572,6 +834,7 @@ impl Database {
         let mut conflicting_hashes = std::collections::HashSet::new();
         let mut conflicting_current = std::collections::HashSet::new();
         let mut conflicting_content = std::collections::HashSet::new();
+        let mut conflicting_content_sha256 = std::collections::HashSet::new();
         let mut system_unsettled = std::collections::HashSet::new();
         let mut unconfirmed: HashMap<i64, (PathBuf, Vec<(String, _)>)> = HashMap::new();
         let mut statement = self.connection.prepare(
@@ -594,45 +857,35 @@ impl Database {
                 ))
             })
             .map_err(|error| db_error("failed to query current DAT evidence", error))?;
+        let mut raw = Vec::new();
         for row in rows {
-            let (
-                archive_id,
-                source_id,
-                bytes,
-                size_bytes,
-                platform,
-                ecosystem,
-                path_bytes,
-                audited_at,
-            ) = row.map_err(|error| db_error("failed to read current DAT evidence", error))?;
+            let row =
+                row.map_err(|error| db_error("failed to read current DAT evidence", error))?;
             // A row of a catalogue that is not configured can never count,
             // so it is skipped unread: one unreadable row of a removed
             // catalogue must not take the whole library's evidence with it.
-            if !catalogues.contains_key(&source_id) {
-                continue;
+            if catalogues.contains_key(&row.1) {
+                raw.push(row);
             }
-            let saved: std::sync::Arc<
-                crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
-            > = std::sync::Arc::new(serde_json::from_slice(&bytes).map_err(|error| {
-                ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
-            })?);
-            let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
-            // The query already excludes rows marked stale or missing.
-            let (status, summary) = judge_saved_row(
-                &saved,
-                &SavedRowInputs {
-                    source_id: &source_id,
-                    source: catalogues.get(&source_id),
-                    size_bytes,
-                    platform: platform.as_deref(),
-                    marked_stale: false,
-                    library_missing: false,
-                },
-                || {
-                    let (looked, at) = (saved.clone(), path.clone());
-                    gate.ask(&path, move || look_at(&looked, &at))
-                },
-            );
+        }
+        // Each row is judged on its own (decoded, its file looked at once
+        // through the gate), on several threads for a large library; the
+        // rows are then taken in the stored order, so the result is the
+        // same either way.
+        for judged in judge_rows(raw, catalogues, gate) {
+            let JudgedRow {
+                archive_id,
+                source_id,
+                saved,
+                path,
+                platform,
+                ecosystem,
+                audited_at,
+                status,
+                summary,
+                could_be,
+                looked_once,
+            } = judged?;
             if status == SavedDatEvidenceStatus::ContentUnconfirmed {
                 unconfirmed
                     .entry(archive_id)
@@ -647,8 +900,12 @@ impl Database {
             let state = match summary.verification_state {
                 DatVerificationState::VerifiedSingleMatch { .. } => LibraryDatState::Verified,
                 DatVerificationState::Probable => LibraryDatState::Probable,
-                DatVerificationState::AmbiguousMultipleCandidates { .. }
-                | DatVerificationState::Conflicting { .. } => LibraryDatState::Ambiguous,
+                DatVerificationState::Conflicting { detail } => {
+                    crate::database::disagreement_state(&detail)
+                }
+                DatVerificationState::AmbiguousMultipleCandidates { .. } => {
+                    LibraryDatState::Ambiguous
+                }
                 DatVerificationState::NoMatch => LibraryDatState::NoMatch,
                 _ => continue,
             };
@@ -675,16 +932,18 @@ impl Database {
             let recorded = platform
                 .as_deref()
                 .and_then(crate::canonical_platform_for_alias);
-            if state == LibraryDatState::Ambiguous
-                || (state != LibraryDatState::NoMatch
-                    && !recorded.is_some_and(|platform| names_system(&saved, platform)))
+            if matches!(
+                state,
+                LibraryDatState::Ambiguous
+                    | LibraryDatState::KnownBadDump
+                    | LibraryDatState::PartOfDisc
+            ) || (state != LibraryDatState::NoMatch
+                && !recorded.is_some_and(|platform| names_system(&saved, platform)))
             {
                 system_unsettled.insert(archive_id);
             } else if state == LibraryDatState::Verified
-                && let (looked, at) = (saved.clone(), path.clone())
-                && let Some(Some(system)) = gate.ask(&path, move || {
-                    VerifiedSystem::of(&looked, platform.as_deref(), &at)
-                })
+                && let (Some(platform), Some(look)) = (could_be, &looked_once)
+                && let Some(system) = VerifiedSystem::from_look(platform, look)
             {
                 result.verified_systems.insert(archive_id, system);
             }
@@ -703,8 +962,11 @@ impl Database {
                         }
                     })
                     .or_insert(label);
-                // Only a match that names one entry says which release it is.
-                if let [entry] = saved.matched_entries.as_slice() {
+                // Only a match that names one entry says which release it is; a
+                // short code names none.
+                if let [entry] = saved.matched_entries.as_slice()
+                    && !names_games_by_short_code(saved.source.ecosystem)
+                {
                     let entry = crate::editions::VerifiedEntry {
                         source_id: source_id.clone(),
                         game_name: entry.game_name.clone(),
@@ -716,6 +978,15 @@ impl Database {
                         .entry(archive_id)
                         .or_default()
                         .push(entry);
+                }
+                if let Some(sha256) = verified_content_sha256(&saved) {
+                    let kept = result
+                        .content_sha256
+                        .entry(archive_id)
+                        .or_insert_with(|| sha256.clone());
+                    if *kept != sha256 {
+                        conflicting_content_sha256.insert(archive_id);
+                    }
                 }
                 if let Some(sha1) = verified_content_sha1(&saved) {
                     let kept = result
@@ -742,6 +1013,9 @@ impl Database {
         result
             .content_sha1
             .retain(|id, _| !conflicting_content.contains(id));
+        result
+            .content_sha256
+            .retain(|id, _| !conflicting_content_sha256.contains(id));
         result
             .verified_systems
             .retain(|id, _| !system_unsettled.contains(id) && !conflicting_hashes.contains(id));
@@ -784,6 +1058,16 @@ impl Database {
             return Ok(());
         }
         let now = now_utc_string();
+        use crate::dat::dim_contents::{PLATFORM, answer_digest};
+        let saved_under =
+            |row: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity| {
+                let sha = row.source.catalogue_sha256.clone()?;
+                Some(if row.raw_disks_as_dim {
+                    answer_digest(PLATFORM, &sha)
+                } else {
+                    sha
+                })
+            };
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -797,7 +1081,7 @@ impl Database {
                     |row| {
                         (row.audit_file.is_some() || !row.disc_members.is_empty())
                             && catalogue_sha256.is_some()
-                            && row.source.catalogue_sha256.as_deref() == catalogue_sha256
+                            && saved_under(&row).as_deref() == catalogue_sha256
                     },
                 );
             if saved_by_this_check {
@@ -828,6 +1112,41 @@ impl Database {
         }
         tx.commit()
             .map_err(|error| db_error("failed to commit DAT re-check notes", error))
+    }
+
+    /// Puts back what the note `reason` replaced: `earlier`, or no note. A
+    /// note that says something else by now stays.
+    pub(crate) fn take_back_dat_recheck_attempt(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        reason: &str,
+        earlier: Option<&DatRecheckAttempt>,
+    ) -> Result<()> {
+        let ours = "archive_id = ?1 AND dat_source_id = ?2 AND reason = ?3";
+        let done = match earlier {
+            None => self.connection.execute(
+                &format!("DELETE FROM dat_recheck_attempts WHERE {ours}"),
+                params![archive_id, dat_source_id, reason],
+            ),
+            Some(earlier) => self.connection.execute(
+                &format!(
+                    "UPDATE dat_recheck_attempts SET archive_path = ?4, attempted_at = ?5, \
+                     reason = ?6, catalogue_sha256 = ?7 WHERE {ours}"
+                ),
+                params![
+                    archive_id,
+                    dat_source_id,
+                    reason,
+                    earlier.path.as_os_str().as_bytes(),
+                    earlier.attempted_at,
+                    earlier.reason,
+                    earlier.catalogue_sha256
+                ],
+            ),
+        };
+        done.map(|_| ())
+            .map_err(|error| db_error("failed to take back a DAT re-check note", error))
     }
 
     /// Every recorded reason a re-check saved nothing. A note is returned only
@@ -882,7 +1201,33 @@ pub struct SavedDatNameRow {
     pub canonical_dat_name: Option<String>,
     /// The match was made through one member of an outer archive.
     pub through_archive_member: bool,
+    /// The kind of catalogue that made the match. A MAME software list names
+    /// games by short codes ("barb2"), never by file names, so it verifies a
+    /// file but never names it.
+    pub ecosystem: Option<crate::dat::model::DatEcosystem>,
+    /// The title is a person's choice among entries for the same bytes.
+    pub person_choice: bool,
+    /// The file is a disc's sheet: the disc is named, not one of its files.
+    pub loose_disc: bool,
+    /// How authoritative the catalogue's names are
+    /// ([`crate::dat::release_names::naming_rank`]).
+    pub rank: u8,
+    /// Matched by SHA-1 or SHA-256.
+    pub exact: bool,
+    /// The catalogue lists a file of the same kind (extension) as this one.
+    pub same_kind: bool,
 }
+
+/// The one rule: a catalogue of this kind (a MAME software list) names games by
+/// short codes, so a match from it verifies a file but gives no title and no
+/// file name. Arcade catalogues are different: there the short name is right.
+#[must_use]
+pub fn names_games_by_short_code(ecosystem: Option<crate::dat::model::DatEcosystem>) -> bool {
+    ecosystem == Some(crate::dat::model::DatEcosystem::MAMESoftwareList)
+}
+
+/// Said when only a MAME software list verified the file.
+pub const SOFTWARE_LIST_NAMES_NO_FILE: &str = "the catalogue that verified this game (a MAME software list) names games by short codes, not by file names, so your file name is kept; you can still choose a name yourself";
 
 /// Whether a library item has one verified catalogue name that a rename may
 /// use. Only current, unique, single-match evidence qualifies.
@@ -917,84 +1262,250 @@ fn status_reason(status: SavedDatEvidenceStatus) -> &'static str {
         S::CatalogueChanged => {
             "the catalogue has changed since the game was checked; check the game again"
         }
-        S::CatalogueUnavailable => "the catalogue that checked this game is not available now",
+        S::CatalogueUnavailable => {
+            "the catalogue that checked this game is not available now, or has no system"
+        }
         S::DoesNotApply => "the saved check does not apply to this game",
     }
 }
 
-/// The single rule for a verified rename name, on already-judged rows.
-pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
+/// The catalogues' one name for a library item, and how sure it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatName {
+    /// The new file name without its extension.
+    pub stem: String,
+    pub rom_name: String,
+    pub game_name: String,
+    pub dat_source_id: String,
+    pub through_archive_member: bool,
+}
+
+/// What the saved checks say about one item's name: the single rule for every
+/// place that offers a rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatNameDecision {
+    /// No saved check names this item.
+    None,
+    Proved(DatName),
+    /// Its storage cannot show that the file is unchanged since the check.
+    Recheck(DatName),
+    /// The person has to choose; the text says why.
+    Open(String),
+    /// Saved evidence exists but is not current; the text says why.
+    NotUsable(String),
+}
+
+/// The single rule for a verified rename name, on already-judged rows. Every
+/// catalogue whose check still counts has a say, also when only the storage
+/// keeps it from being proved; [`crate::dat::release_names::one_name`] says
+/// which of their names is used. A list that names games by short codes has no
+/// say at all, not even as the title a person chose.
+pub fn decide_dat_name(rows: &[SavedDatNameRow]) -> DatNameDecision {
     use SavedDatEvidenceStatus as S;
-    let current: Vec<&SavedDatNameRow> = rows.iter().filter(|r| r.status == S::Current).collect();
-    if current.iter().any(|r| {
-        matches!(
-            r.saved_verdict.as_str(),
-            "conflicting" | "ambiguous_multiple_candidates"
-        )
-    }) {
-        return VerifiedDatName::NotUsable(
-            "a catalogue check found more than one possible match".into(),
-        );
-    }
-    let verified: Vec<&&SavedDatNameRow> = current
+    let (short, naming): (Vec<_>, Vec<_>) = rows
         .iter()
-        .filter(|r| r.saved_verdict == "verified_single_match")
-        .collect();
-    if verified.is_empty() {
-        return match rows
-            .iter()
-            .find(|r| r.saved_verdict == "verified_single_match")
-        {
-            Some(stale) => VerifiedDatName::NotUsable(status_reason(stale.status).into()),
-            None => VerifiedDatName::None,
-        };
+        .cloned()
+        .partition(|row| names_games_by_short_code(row.ecosystem));
+    let decision = decide_among_naming_lists(&naming);
+    if decision != DatNameDecision::None {
+        return decision;
     }
-    let mut names: Vec<(&str, &str, &str, bool)> = Vec::new();
-    for row in &verified {
-        let (Some(rom), Some(game)) = (
-            row.canonical_rom_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty()),
-            row.canonical_dat_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty()),
-        ) else {
-            return VerifiedDatName::NotUsable(
-                "the saved match does not record a single catalogue file name".into(),
-            );
-        };
-        match names.iter_mut().find(|(r, ..)| *r == rom) {
-            Some(existing) => existing.3 |= row.through_archive_member,
-            None => names.push((
-                rom,
-                game,
-                row.dat_source_id.as_str(),
-                row.through_archive_member,
-            )),
-        }
-    }
-    if names.len() > 1 {
-        return VerifiedDatName::NotUsable(format!(
-            "catalogues disagree on the name: {}",
-            names
-                .iter()
-                .map(|(rom, _, source, _)| format!("'{rom}' ({source})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    let (rom, game, source, member) = names[0];
-    VerifiedDatName::Usable {
-        rom_name: rom.to_string(),
-        game_name: game.to_string(),
-        dat_source_id: source.to_string(),
-        through_archive_member: member,
+    // No other list knows the file: say what the short-code list did.
+    let counted = |verdict: &str| {
+        short.iter().any(|row| {
+            matches!(row.status, S::Current | S::ContentUnconfirmed) && row.saved_verdict == verdict
+        })
+    };
+    if counted("verified_single_match") {
+        DatNameDecision::NotUsable(SOFTWARE_LIST_NAMES_NO_FILE.into())
+    } else if counted("ambiguous_multiple_candidates") || counted("conflicting") {
+        DatNameDecision::NotUsable(MORE_THAN_ONE_MATCH.into())
+    } else {
+        DatNameDecision::None
     }
 }
 
+const MORE_THAN_ONE_MATCH: &str = "a catalogue check found more than one possible match";
+
+fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
+    use crate::dat::release_names::{NoOneName, VerifiedAs, file_stem_for, one_name};
+    use DatNameDecision as D;
+    use SavedDatEvidenceStatus as S;
+    let counts = |row: &&SavedDatNameRow| matches!(row.status, S::Current | S::ContentUnconfirmed);
+    if rows.iter().filter(counts).any(|row| {
+        matches!(
+            row.saved_verdict.as_str(),
+            "conflicting" | "ambiguous_multiple_candidates"
+        )
+    }) {
+        return D::Open(MORE_THAN_ONE_MATCH.into());
+    }
+    let matches = |row: &&SavedDatNameRow| row.saved_verdict == "verified_single_match";
+    let mut named = Vec::new();
+    for row in rows.iter().filter(counts).filter(matches) {
+        let text = |name: &Option<String>| {
+            let name = name.as_deref().map(str::trim);
+            name.filter(|name| !name.is_empty()).map(str::to_string)
+        };
+        let (Some(rom), Some(game)) =
+            (text(&row.canonical_rom_name), text(&row.canonical_dat_name))
+        else {
+            if row.person_choice {
+                return D::NotUsable(
+                    "you chose this title yourself, and the catalogue's file name for it was not saved. If the catalogue changed, undo your choice and choose again to read it; if the catalogue lists the file more than once, choosing again will not help"
+                        .into(),
+                );
+            }
+            return D::NotUsable(
+                "the saved match does not record a single catalogue file name".into(),
+            );
+        };
+        let whole = row.through_archive_member || row.loose_disc;
+        let stem = file_stem_for(&game, (!whole).then_some(rom.as_str()));
+        named.push((row, rom, game, stem));
+    }
+    // The person said which title this is: no other catalogue names it then.
+    if named.iter().any(|(row, ..)| row.person_choice) {
+        named.retain(|(row, ..)| row.person_choice);
+    }
+    let proved = named.iter().any(|(row, ..)| row.status == S::Current);
+    named.sort_by(|a, b| a.0.dat_source_id.cmp(&b.0.dat_source_id));
+    let choose = |only_proved: bool| {
+        let counted = named.iter().enumerate();
+        let of: Vec<usize> = counted
+            .filter(|(_, (row, ..))| !only_proved || row.status == S::Current)
+            .map(|(index, _)| index)
+            .collect();
+        let as_named = |index: &usize| {
+            let (row, _, _, stem) = &named[*index];
+            let (rank, exact) = (row.rank, row.exact);
+            VerifiedAs {
+                name: stem,
+                rank,
+                exact,
+            }
+        };
+        one_name(&of.iter().map(as_named).collect::<Vec<_>>()).map(|index| of[index])
+    };
+    if named.is_empty() {
+        return match rows.iter().find(matches) {
+            Some(stale) => D::NotUsable(status_reason(stale.status).into()),
+            None => D::None,
+        };
+    }
+    // All of them have to agree; then a proved one names the file.
+    let chosen = match choose(false).and_then(|_| choose(proved)) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            let why = match why {
+                NoOneName::Differ => "catalogues disagree on the name",
+                NoOneName::EqualRank => {
+                    "catalogues name this game in different ways, and neither goes first"
+                }
+            };
+            let names = named.iter().map(|(row, _, _, stem)| {
+                let source = &row.dat_source_id;
+                format!("'{stem}' ({source})")
+            });
+            return D::Open(format!("{why}: {}", names.collect::<Vec<_>>().join(", ")));
+        }
+    };
+    let (row, rom, game, stem) = &named[chosen];
+    // The file keeps its own extension: any catalogue that lists this kind of
+    // file will do for that.
+    let kind = |name: &str| {
+        let kind = Path::new(name).extension()?;
+        Some(kind.to_string_lossy().into_owned())
+    };
+    let own = named
+        .iter()
+        .find(|(row, ..)| row.same_kind)
+        .filter(|_| !row.same_kind);
+    let rom_name = match kind(own.map_or(rom, |(_, rom, ..)| rom)) {
+        Some(kind) if !row.through_archive_member => format!("{stem}.{kind}"),
+        _ => rom.clone(),
+    };
+    let name = DatName {
+        stem: stem.clone(),
+        rom_name,
+        game_name: game.clone(),
+        dat_source_id: row.dat_source_id.clone(),
+        through_archive_member: named.iter().any(|(row, ..)| row.through_archive_member),
+    };
+    if proved {
+        D::Proved(name)
+    } else {
+        D::Recheck(name)
+    }
+}
+
+/// [`decide_dat_name`] for a rename that needs a proved name.
+pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
+    match decide_dat_name(rows) {
+        DatNameDecision::None => VerifiedDatName::None,
+        DatNameDecision::Proved(name) => VerifiedDatName::Usable {
+            rom_name: name.rom_name,
+            game_name: name.game_name,
+            dat_source_id: name.dat_source_id,
+            through_archive_member: name.through_archive_member,
+        },
+        DatNameDecision::Recheck(_) => VerifiedDatName::NotUsable(
+            status_reason(SavedDatEvidenceStatus::ContentUnconfirmed).into(),
+        ),
+        DatNameDecision::Open(why) | DatNameDecision::NotUsable(why) => {
+            VerifiedDatName::NotUsable(why)
+        }
+    }
+}
+
+/// Whether a current, proved check that no person decided verifies the file,
+/// asked apart from its name: the catalogues with such a check, the one whose
+/// names go first leading. Empty when only lists that name games by short codes
+/// did it; `None` when it is not verified, or a current check contradicts it.
+pub(crate) fn proving_catalogues(rows: &[SavedDatNameRow]) -> Option<Vec<String>> {
+    let current = rows
+        .iter()
+        .filter(|row| row.status == SavedDatEvidenceStatus::Current);
+    let (short, naming): (Vec<_>, Vec<_>) =
+        current.partition(|row| names_games_by_short_code(row.ecosystem));
+    let contradicted = |rows: &[&SavedDatNameRow]| {
+        rows.iter().any(|row| {
+            matches!(
+                row.saved_verdict.as_str(),
+                "conflicting" | "ambiguous_multiple_candidates"
+            )
+        })
+    };
+    let proves = |row: &&&SavedDatNameRow| {
+        row.saved_verdict == "verified_single_match" && !row.person_choice
+    };
+    if contradicted(&naming) {
+        return None;
+    }
+    let mut proving: Vec<_> = naming.iter().filter(proves).collect();
+    if proving.is_empty() && (contradicted(&short) || !short.iter().any(|row| proves(&row))) {
+        return None;
+    }
+    proving.sort_by(|a, b| (a.rank, &a.dat_source_id).cmp(&(b.rank, &b.dat_source_id)));
+    Some(
+        proving
+            .iter()
+            .map(|row| row.dat_source_id.clone())
+            .collect(),
+    )
+}
+
 impl Database {
+    /// [`proving_catalogues`] for one library item. Read-only.
+    pub(crate) fn proving_catalogues_for(
+        &self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<Option<Vec<String>>> {
+        let rows = self.judged_name_rows(archive_id, catalogues)?;
+        Ok(rows.and_then(|rows| proving_catalogues(&rows)))
+    }
+
     /// The verified catalogue name for one library item, judged by the same
     /// currency rule as every other consumer (live file state, catalogue
     /// digest, revision marks). Read-only; no matching or hashing of ROMs.
@@ -1003,6 +1514,32 @@ impl Database {
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<VerifiedDatName> {
+        let rows = self.judged_name_rows(archive_id, catalogues)?;
+        Ok(rows.map_or_else(
+            || VerifiedDatName::NotUsable(UNREADABLE_SAVED_CHECK.into()),
+            |rows| decide_verified_dat_name(&rows),
+        ))
+    }
+
+    /// [`decide_dat_name`] for one library item. Read-only.
+    pub fn dat_name_decision(
+        &self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<DatNameDecision> {
+        let rows = self.judged_name_rows(archive_id, catalogues)?;
+        Ok(rows.map_or_else(
+            || DatNameDecision::NotUsable(UNREADABLE_SAVED_CHECK.into()),
+            |rows| decide_dat_name(&rows),
+        ))
+    }
+
+    /// The item's saved rows judged now. `None`: one of them is unreadable.
+    fn judged_name_rows(
+        &self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<Option<Vec<SavedDatNameRow>>> {
         let mut statement = self.connection.prepare(
             "SELECT d.dat_source_id, d.facts_json, a.size_bytes, p.platform, a.absolute_path_cached, \
                     d.revision_marked_stale, a.last_verified_missing_at IS NOT NULL, d.verification_state \
@@ -1020,11 +1557,11 @@ impl Database {
         {
             // Unreadable saved evidence is never a name; it is reported.
             let Some((name_row, _)) = judge_name_row(row, catalogues)? else {
-                return Ok(VerifiedDatName::NotUsable(UNREADABLE_SAVED_CHECK.into()));
+                return Ok(None);
             };
             judged.push(name_row);
         }
-        Ok(decide_verified_dat_name(&judged))
+        Ok(Some(judged))
     }
 }
 
@@ -1071,14 +1608,32 @@ fn judge_name_row(
         || Some(look_at(&saved, &path)),
     );
     let raw_sha1 = saved.audited_hashes.sha1.clone();
+    let rom_name = saved.canonical.canonical_rom_name.clone();
+    let same_kind = rom_name.as_deref().is_some_and(|name| {
+        let kind = |path: &Path| path.extension().map(|kind| kind.to_ascii_lowercase());
+        kind(Path::new(name)) == kind(&path)
+    });
+    let list = catalogues.get(&dat_source_id);
+    let list = list.map_or(saved.source.source_name.as_str(), |list| &list.display_name);
+    // A saved row without a provider names like the unranked ones.
+    let provider = saved.source.ecosystem;
+    let provider = provider.unwrap_or(crate::dat::model::DatEcosystem::GenericLogiqx);
+    let rank = crate::dat::release_names::naming_rank(provider, list);
+    let exact = saved.verification_state.exact_match();
     Ok(Some((
         SavedDatNameRow {
             dat_source_id,
             status,
             saved_verdict,
-            canonical_rom_name: saved.canonical.canonical_rom_name.clone(),
+            canonical_rom_name: rom_name,
             canonical_dat_name: saved.canonical.canonical_dat_name.clone(),
             through_archive_member: saved.archive_member.is_some(),
+            ecosystem: saved.source.ecosystem,
+            person_choice: saved.person_choice.is_some(),
+            loose_disc: !saved.disc_members.is_empty(),
+            rank,
+            exact,
+            same_kind,
         },
         raw_sha1,
     )))
@@ -1240,11 +1795,17 @@ impl CatalogueSet {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
+        let mut set = serde_json::json!({
             "platform": self.platform,
             "catalogues": self.catalogues,
-        }))
-        .unwrap_or_default()
+        });
+        // Raw disks are compared with DIM images now: an answer saved before
+        // that is not the answer the same lists give today. (2: nor is one
+        // from before libretro's lists could verify any.)
+        if crate::dat::dim_contents::is_x68000(Some(&self.platform)) {
+            set["raw_disks_as_dim"] = 2.into();
+        }
+        serde_json::to_vec(&set).unwrap_or_default()
     }
 
     pub fn sha256(&self) -> String {
@@ -1309,17 +1870,34 @@ impl Database {
     /// Every saved "listed in no catalogue of the set" record whose game is
     /// still at the path it had then (schema 29).
     pub fn catalogue_set_no_matches(&self) -> Result<HashMap<i64, CatalogueSetNoMatch>> {
+        self.catalogue_set_no_matches_where(None)
+    }
+
+    /// [`Self::catalogue_set_no_matches`] for one game.
+    pub(crate) fn catalogue_set_no_match_for(
+        &self,
+        archive_id: i64,
+    ) -> Result<Option<CatalogueSetNoMatch>> {
+        let mut found = self.catalogue_set_no_matches_where(Some(archive_id))?;
+        Ok(found.remove(&archive_id))
+    }
+
+    fn catalogue_set_no_matches_where(
+        &self,
+        archive_id: Option<i64>,
+    ) -> Result<HashMap<i64, CatalogueSetNoMatch>> {
+        let only = archive_id.map_or("", |_| "WHERE n.archive_id = ?1");
         let mut statement = self
             .connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT n.archive_id, n.archive_path, n.platform, n.set_sha256, n.catalogue_count, \
                         n.checked_at, n.facts_json \
                  FROM dat_catalogue_set_no_matches n JOIN archives a \
-                   ON a.id = n.archive_id AND a.absolute_path_cached = n.archive_path",
-            )
+                   ON a.id = n.archive_id AND a.absolute_path_cached = n.archive_path {only}"
+            ))
             .map_err(|error| db_error("failed to prepare catalogue-set results", error))?;
         let mut rows = statement
-            .query([])
+            .query(rusqlite::params_from_iter(archive_id))
             .map_err(|error| db_error("failed to query catalogue-set results", error))?;
         let mut out = HashMap::new();
         while let Some(row) = rows
@@ -1381,6 +1959,17 @@ impl Database {
             )
             .map_err(|error| db_error("failed to clear a catalogue-set result", error))?;
         }
+        // An answer replaces what was noted about an earlier try with the set.
+        let answered = |id: i64| {
+            tx.execute(
+                "DELETE FROM dat_recheck_attempts WHERE archive_id = ?1 AND dat_source_id = ?2",
+                params![id, crate::dat::reaudit::catalogue_set_key(&set.platform)],
+            )
+            .map_err(|error| db_error("failed to clear a finished DAT re-check note", error))
+        };
+        for id in matched {
+            answered(*id)?;
+        }
         let mut written = Vec::new();
         if !no_match.is_empty() {
             tx.execute(
@@ -1437,6 +2026,7 @@ impl Database {
                 )
                 .map_err(|error| db_error("failed to record a catalogue-set result", error))?;
             if inserted == 1 {
+                answered(*archive_id)?;
                 written.push(*archive_id);
             }
         }

@@ -20,11 +20,12 @@
 //! [`choice_batches`] lists them and [`undo_choice`] takes them back together,
 //! also after a restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::confirmed_folders::{self as folders, Reach};
 use crate::database::Database;
+use crate::database::confirmed_folders::FolderGame;
 
 /// The source of a system that was only guessed from a file or folder name.
 pub const GUESS_SOURCE: &str = "heuristic-path-detector";
@@ -84,6 +85,13 @@ pub struct Unsystemed {
 /// file, whether its system was only a guess, and that guess.
 type Entry = (PathBuf, bool, bool, Option<String>);
 
+/// No system yet, or only a guess from the path.
+fn is_open(game: &FolderGame) -> bool {
+    game.current
+        .as_ref()
+        .is_none_or(|(_, source)| source == GUESS_SOURCE)
+}
+
 fn systems_using(extension: &str) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = crate::platform::PLATFORMS
         .iter()
@@ -93,6 +101,25 @@ fn systems_using(extension: &str) -> Vec<&'static str> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Which of `games` are old records and not games: they came from a folder the
+/// person removed, and their file is gone or known at its new place. The rule
+/// is the one the shared count leaves records out by, never a second one.
+/// `beside` is any file beside the library. Reads no game file; without a game
+/// of a removed folder nothing more is read at all (a present game of a folder
+/// still in use is never an old record).
+pub(crate) fn old_records(
+    database: &Database,
+    beside: &Path,
+    games: &[&FolderGame],
+) -> crate::Result<HashSet<i64>> {
+    if games.iter().all(|game| game.source_configured) {
+        return Ok(HashSet::new());
+    }
+    let archives = database.load_archives_without_reports()?;
+    crate::dat::reaudit::old_location_rows(database, beside, &archives)
+        .map_err(crate::ArchiveFsError::Database)
 }
 
 /// The folders that hold games with no system (or only a guessed one),
@@ -105,12 +132,15 @@ pub fn unsystemed_folders(
     let rules = folders::load(store)?.rules;
     let mut by_folder: BTreeMap<PathBuf, Vec<Entry>> = BTreeMap::new();
     let mut total = 0usize;
-    for game in database.all_folder_games()? {
-        let (guessed, guess) = match &game.current {
-            None => (false, None),
-            Some((platform, source)) if source == GUESS_SOURCE => (true, Some(platform.clone())),
-            Some(_) => continue,
-        };
+    let games = database.all_folder_games()?;
+    let open: Vec<&FolderGame> = games.iter().filter(|game| is_open(game)).collect();
+    let old = old_records(database, store, &open)?;
+    for game in open {
+        if old.contains(&game.archive_id) {
+            continue;
+        }
+        let guess = game.current.as_ref().map(|(platform, _)| platform.clone());
+        let guessed = guess.is_some();
         if folders::nearest(&rules, &game.path).is_some() {
             continue;
         }
@@ -169,7 +199,30 @@ pub fn unsystemed_folders(
         let suggested = match guesses.as_slice() {
             [only] if together.contains(&only.as_str()) => Some(only.clone()),
             _ => None,
-        };
+        }
+        .or_else(|| {
+            // A name that starts with a system's name but says more
+            // (`commodore-cdtv-champion-collection`): never set by itself,
+            // but the choice is filled in so one press is enough.
+            let name = folder.file_name()?.to_string_lossy().into_owned();
+            let id = system_a_name_starts_with(&name)?;
+            if together.contains(&id.as_str()) {
+                return Some(id);
+            }
+            // The name says the system and at least one kind of file in the
+            // folder fits it (a collection with `.img` beside `.chd` and
+            // `.iso`): it is offered, first. Only what fits is ever set
+            // (the rest is shown as left out); nothing is confirmed by this.
+            // A kind with no ending (inside archives) says nothing.
+            let fits_a_kind = kinds
+                .iter()
+                .any(|kind| kind.extension.is_some() && kind.systems.contains(&id.as_str()));
+            let known = crate::platform::PLATFORMS.iter().find(|p| p.id == id)?;
+            fits_a_kind.then(|| {
+                together.push(known.id);
+                id
+            })
+        });
         out.push(UnsystemedFolder {
             reach: (position < REACH_ASKED).then(|| folders::reach(prober, &folder)),
             folder,
@@ -184,6 +237,32 @@ pub fn unsystemed_folders(
         folders: out,
         total_games: total,
     })
+}
+
+/// The system whose name a folder name STARTS with at word boundaries, longest
+/// name first (`commodore-cdtv-champion-collection` is the CDTV, not
+/// Commodore 64). A name that only contains a system's name somewhere inside
+/// gives nothing.
+#[must_use]
+pub fn system_a_name_starts_with(folder_name: &str) -> Option<String> {
+    let words: Vec<String> = folder_name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let (count, id) = (1..=words.len()).rev().find_map(|count| {
+        crate::platform::detect::platform_for_folder_name(&words[..count].concat())
+            .map(|platform| (count, platform.id))
+    })?;
+    // A name that goes on to name ANOTHER system (`amiga-cd32-cdtv-mix`) is
+    // not clear about which one the folder is: no hint, the person decides.
+    let names_another = (count..words.len()).any(|start| {
+        (start + 1..=words.len().min(start + 3)).any(|end| {
+            crate::platform::detect::platform_for_folder_name(&words[start..end].concat())
+                .is_some_and(|other| other.id != id)
+        })
+    });
+    (!names_another).then(|| id.to_string())
 }
 
 /// What confirming one folder for one system would do, counted with the same
@@ -202,6 +281,9 @@ pub struct ConfirmEffect {
     pub kept: usize,
     /// Files this system does not use, left out.
     pub left_out: usize,
+    /// Old records of a removed game folder that get the system too. No page
+    /// counts them as games.
+    pub old_records: usize,
 }
 
 impl ConfirmEffect {
@@ -227,15 +309,26 @@ pub fn confirm_effect(
             platform: platform.to_string(),
             binding: None,
             confirmed_at_unix: 0,
+            by_name: false,
         });
     }
     let mut effect = ConfirmEffect::default();
-    for game in database
-        .all_folder_games()?
+    let games = database.all_folder_games()?;
+    let inside: Vec<&FolderGame> = games
         .iter()
         .filter(|game| game.path != folder && game.path.starts_with(folder))
-    {
-        match folders::fate(game, &after, folder, platform) {
+        .collect();
+    let old = old_records(database, store, &inside)?;
+    for game in inside {
+        let fate = folders::fate(game, &after, folder, platform);
+        if old.contains(&game.archive_id) {
+            // Counted apart, so the numbers of games are the list's.
+            if matches!(fate, folders::Fate::Change { .. }) {
+                effect.old_records += 1;
+            }
+            continue;
+        }
+        match fate {
             folders::Fate::Change { guess } => {
                 if game.path.parent() == Some(folder) {
                     effect.here += 1;
@@ -265,23 +358,25 @@ pub struct Chosen {
 
 /// Sets `platform` as the person's own choice for `paths`, in one write that
 /// reads no game file. Each game is checked again here: one that has since
-/// been identified, or chosen for, is left as it is and counted.
+/// been identified, or chosen for, is left as it is and counted. An old record
+/// at the same place is no game of the list and is left as it is.
 pub fn choose_system(
     database: &mut Database,
+    store: &Path,
     paths: &[PathBuf],
     platform: &str,
 ) -> crate::Result<Chosen> {
-    let wanted: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+    let wanted: HashSet<&PathBuf> = paths.iter().collect();
     let mut ids = Vec::new();
-    for game in database.all_folder_games()?.iter() {
-        if !wanted.contains(&game.path) {
-            continue;
-        }
-        let open = match &game.current {
-            None => true,
-            Some((_, source)) => source == GUESS_SOURCE,
-        };
-        if open
+    let games = database.all_folder_games()?;
+    let games: Vec<&FolderGame> = games
+        .iter()
+        .filter(|game| wanted.contains(&game.path))
+        .collect();
+    let old = old_records(database, store, &games)?;
+    for game in games {
+        if is_open(game)
+            && !old.contains(&game.archive_id)
             && crate::database::confirmed_folders::format_fits(game.direct, &game.path, platform)
         {
             ids.push(game.archive_id);
@@ -378,3 +473,34 @@ pub struct Undone {
 #[cfg(test)]
 #[path = "unsystemed_folders_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::system_a_name_starts_with as starts;
+
+    #[test]
+    fn a_name_starting_with_a_system_name_suggests_it_longest_first() {
+        assert_eq!(
+            starts("commodore-cdtv-champion-collection").as_deref(),
+            Some("Commodore CDTV")
+        );
+        assert_eq!(starts("msx-turbo").as_deref(), Some("MSX"));
+    }
+
+    #[test]
+    fn a_name_that_only_contains_a_system_name_inside_suggests_nothing() {
+        assert_eq!(starts("my-snes-backup"), None);
+        assert_eq!(starts("roms"), None);
+        // Not at a word boundary: "msxy" is not "msx".
+        assert_eq!(starts("msxy-things"), None);
+    }
+
+    #[test]
+    fn a_name_that_goes_on_to_name_another_system_suggests_nothing() {
+        assert_eq!(starts("amiga-cd32-cdtv-mix"), None);
+        assert_eq!(starts("pc-88-pc-98-collection"), None);
+        // One system named twice is still clear.
+        assert_eq!(starts("msx-msx-turbo").as_deref(), Some("MSX"));
+        assert_eq!(starts("cdtv-games").as_deref(), Some("Commodore CDTV"));
+    }
+}

@@ -189,6 +189,28 @@ fn platform_counts(members: &HashMap<i64, Member>, library: &Library) -> Vec<(St
     ordered
 }
 
+/// How many members a collection has. The missing ones are among them: a
+/// person's own list never loses a game by itself.
+fn member_count(view: &View, library: &Library) -> String {
+    let missing = match library.known_missing.is_empty() {
+        true => 0,
+        false => view
+            .members
+            .keys()
+            .filter(|id| {
+                library
+                    .game(**id)
+                    .is_some_and(super::library::Game::known_missing)
+            })
+            .count(),
+    };
+    format!(
+        "{}{}",
+        thousands(view.members.len()),
+        super::library::including_missing(missing)
+    )
+}
+
 /// The members matching `filter`, in `sort` order. Costs the size of the
 /// collection, not of the library.
 pub(super) fn scoped_indices(
@@ -284,17 +306,33 @@ impl Change {
     }
 }
 
-/// What is shown when a change could not be saved, with the database's own
-/// words when the plain message replaces them.
-fn not_saved(error: &str, whole: bool) -> (String, Option<String>) {
-    let saved = if whole {
+/// What a change that failed left behind: nothing when it saves whole.
+fn left_by(whole: bool) -> crate::library_busy::Saved {
+    if whole {
         crate::library_busy::Saved::Nothing
     } else {
         crate::library_busy::Saved::Earlier
-    };
-    match crate::library_busy::plain(error, saved) {
+    }
+}
+
+/// What is shown when a change could not be saved, with the database's own
+/// words when the plain message replaces them.
+fn not_saved(error: &str, whole: bool) -> (String, Option<String>) {
+    match crate::library_busy::plain(error, left_by(whole)) {
         Some(plain) => (plain, Some(error.to_string())),
         None => (format!("That change was not saved: {error}"), None),
+    }
+}
+
+/// [`not_saved`], told whether a scan of this EmuWiz is running (`scanning`:
+/// the files it has looked at so far). A library that is busy then is busy
+/// with that scan, which is said instead of the general advice.
+fn not_saved_while(error: &str, whole: bool, scanning: Option<u64>) -> (String, Option<String>) {
+    let during_scan = scanning
+        .and_then(|files| crate::library_busy::plain_during_scan(error, left_by(whole), files));
+    match during_scan {
+        Some(plain) => (plain, Some(error.to_string())),
+        None => not_saved(error, whole),
     }
 }
 
@@ -336,8 +374,12 @@ fn apply(path: &Path, change: Change) -> Result<Option<i64>, String> {
 /// it fails, and items still show through the rename record meanwhile.
 /// Returns whether automatic updates were paused by an untrusted record
 /// (`Some(false)` when there is no record to check); `None` when the library
-/// could not be opened, which changes nothing on screen.
-fn save_journalled_moves(path: &Path) -> Option<bool> {
+/// could not be opened, which changes nothing on screen, and while a repair
+/// of the library can still be undone: the load after "Done" saves then.
+pub(super) fn save_journalled_moves(path: &Path) -> Option<bool> {
+    if super::library_repair::holds_automatic_changes_to(path) {
+        return None;
+    }
     let Some(journals) = path
         .parent()
         .map(|dir| dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY))
@@ -458,6 +500,11 @@ pub(super) struct State {
     open_after_create: bool,
     pub(super) scope: Option<i64>,
     pub(super) sort: CollectionSort,
+    /// Set by the window before every [`State::poll`]: while a scan of this
+    /// EmuWiz is running, the number of files it has looked at so far;
+    /// `None` when no scan is running. A change the library was too busy to
+    /// save is then said to wait for that scan.
+    pub(super) scanning: Option<u64>,
 }
 
 impl State {
@@ -533,6 +580,18 @@ impl State {
 
     /// Collect finished work. Called every frame; does nothing when idle.
     pub(super) fn poll(&mut self, library: &Arc<Library>) {
+        // A change refused during a scan was said to wait for that scan, with
+        // the offer to cancel it. Once no scan runs that is no longer true,
+        // so the sentence goes.
+        if self.scanning.is_none()
+            && self
+                .message
+                .as_deref()
+                .is_some_and(crate::library_busy::names_a_scan)
+        {
+            self.message = None;
+            self.details = None;
+        }
         let mut newest = None;
         while let Some((_, answers)) = &self.worker {
             let answer = match answers.try_recv() {
@@ -549,7 +608,7 @@ impl State {
             };
             self.pending = self.pending.saturating_sub(1);
             if let Some(error) = &answer.error {
-                let (message, details) = not_saved(error, answer.whole);
+                let (message, details) = not_saved_while(error, answer.whole, self.scanning);
                 self.message = Some(message);
                 self.details = details;
             }
@@ -773,7 +832,7 @@ impl App {
             if let Some(view) = self.collections.favourites()
                 && scope_button(
                     ui,
-                    format!("{STAR} Favourites  {}", thousands(view.members.len())),
+                    format!("{STAR} Favourites  {}", member_count(view, &self.library)),
                     scope == Some(view.id),
                 )
             {
@@ -795,7 +854,8 @@ impl App {
                         .iter()
                         .filter(|view| !view.favourites)
                     {
-                        let text = format!("{}  ·  {}", view.name, thousands(view.members.len()));
+                        let text =
+                            format!("{}  ·  {}", view.name, member_count(view, &self.library));
                         if ui.selectable_label(scope == Some(view.id), text).clicked() {
                             chosen = Some(Some(view.id));
                         }
@@ -940,7 +1000,7 @@ impl App {
         match &mut self.collections.dialog {
             Dialog::None => {}
             Dialog::Create { name, game } => {
-                egui::Window::new("New collection")
+                crate::ui::components::centered_window("New collection")
                     .collapsible(false)
                     .resizable(false)
                     .show(context, |ui| {
@@ -968,7 +1028,7 @@ impl App {
                 seen,
                 name,
             } => {
-                egui::Window::new("Rename collection")
+                crate::ui::components::centered_window("Rename collection")
                     .collapsible(false)
                     .resizable(false)
                     .show(context, |ui| {
@@ -992,7 +1052,7 @@ impl App {
             }
             Dialog::Delete { collection } => {
                 let (name, count, _) = selected.unwrap_or_default();
-                egui::Window::new("Delete collection")
+                crate::ui::components::centered_window("Delete collection")
                     .collapsible(false)
                     .resizable(false)
                     .show(context, |ui| {
@@ -1020,7 +1080,7 @@ impl App {
                 let collection = *collection;
                 let (name, _, rows) = selected.unwrap_or_default();
                 let mut open = true;
-                egui::Window::new("No longer in the library")
+                crate::ui::components::centered_window("No longer in the library")
                     .open(&mut open)
                     .default_width(460.0)
                     .show(context, |ui| {

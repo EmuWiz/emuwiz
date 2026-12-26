@@ -1243,6 +1243,12 @@ pub(super) fn update_game_ini_text(
 // Profile folders
 // ---------------------------------------------------------------------------
 
+/// Why a DuckStation folder was refused for now: its drive did not answer
+/// (or is disconnected). Not a fault of the setting; it is checked again
+/// once the drive answers.
+pub const FOLDER_NOT_ANSWERING: &str =
+    "its drive did not answer in time (or is disconnected), so it was not checked now";
+
 fn resolve_folder(
     data_root: &Path,
     configured: Option<&str>,
@@ -1278,6 +1284,17 @@ fn resolve_folder(
         return Err(unsafe_folder(
             "the folder is a filesystem root or a top-level directory",
         ));
+    }
+    // Looked at through the reading check's gate first (owner 2026-12-24;
+    // real window: this resolution held the Save Centre's check on a silent
+    // drive). A folder whose drive does not answer, or is disconnected, is
+    // noted for the check (which names it and keeps its cards) and refused
+    // for now: never waited on, never handed on unchecked.
+    if let why @ (crate::bounded_paths::Storage::NotAnswering
+    | crate::bounded_paths::Storage::Disconnected) = crate::bounded_paths::storage_of(&folder)
+    {
+        crate::bounded_paths::note_unreachable(&folder, why);
+        return Err(unsafe_folder(FOLDER_NOT_ANSWERING));
     }
     // A relative folder must stay below the data root and may not pass through
     // a symlink; an absolute folder may not itself be a symlink.

@@ -95,7 +95,7 @@ recorded with tester, date, commit SHA, and outcome.
 
 | Tester  | Date       | Runtime commit                              | A    | B    | C    | D    | E    |
 |---------|------------|----------------------------------------------|------|------|------|------|------|
-| davedap | 2026-08-18 | `703992d9e3ca686eb431741856609784ab6428e6`   | PASS | PASS | PASS | PASS | PASS |
+| user | 2026-08-18 | `703992d9e3ca686eb431741856609784ab6428e6`   | PASS | PASS | PASS | PASS | PASS |
 
 **Documentation-only final commit - smoke not repeated.** The commit that
 will actually be tagged is a documentation-only descendant of

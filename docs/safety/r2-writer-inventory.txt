@@ -4,7 +4,7 @@ Independent source inventory and feasibility assessment
 Audited baseline: 426bf2d9a56a1c5ea47e1a424a008aa5b4ce8a6f
 Baseline tree: 3facdc63681cb229607b8e1f7f11bd73c54ea872
 Fetched main reported/previously checked: ce8815d63c6d2797fdc480c9d1f7d840035ca6f1
-Repository: /home/davedap/emuwiz-r2-real-integration-20261015
+Repository: /home/user/emuwiz-r2-real-integration-20261015
 Reviewer: independent acceptance agent; 2026-10-15
 
 This is a READ-ONLY source inventory, not acceptance of whole-application

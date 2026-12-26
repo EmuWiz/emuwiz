@@ -5,7 +5,7 @@ use crate::dat::catalogue_selection::{CatalogueInventoryInputs, CatalogueRef, re
 use crate::dat::sources::{DatSourceEntry, DatSourceRegistry};
 
 /// #753 acceptance (Amiberry B1): the refusal also says where it is fixed.
-const PLATFORM_REFUSAL: &str = "Catalogue platform is unknown, ambiguous or incompatible with the selected system. To fix it, open All Tools > DAT Management, select this catalogue and use \"Change…\" beside Platform to set the system it is for.";
+const PLATFORM_REFUSAL: &str = "Catalogue platform is unknown, ambiguous or incompatible with the selected system. To fix it, open All Tools > DAT Catalogues, select this catalogue and use \"Change…\" beside Platform to set the system it is for.";
 
 /// The preview's answer for a catalogue with `header`, optionally set to
 /// `assigned` by the person, checked for `platform`.

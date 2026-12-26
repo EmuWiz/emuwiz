@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 
 use super::{
-    ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE, Database, MANUAL_PLATFORM_SOURCE,
-    db_error, provenance_priority,
+    ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE, Database, FOLDER_NAME_AUTO_SOURCE,
+    MANUAL_PLATFORM_SOURCE, db_error, is_folder_confirmation, provenance_priority,
 };
 use crate::Result;
 
@@ -22,6 +22,9 @@ pub struct FolderGame {
     pub path: PathBuf,
     /// The folder the scan started from.
     pub source_root: PathBuf,
+    /// That folder is still one of the person's game folders. A game of a
+    /// removed one can be an old record: see `unsystemed_folders`.
+    pub source_configured: bool,
     /// Played straight from the file (not from inside an archive).
     pub direct: bool,
     /// The current system and where it came from.
@@ -40,6 +43,10 @@ pub enum ConfirmOutcome {
     /// Stronger evidence says another system: it stays, and is reported.
     Conflict { platform: String, source: String },
 }
+
+/// A game, the system its folder name gave it, and what it had before
+/// (platform, source).
+pub type FolderNameChange = (i64, String, Option<(String, String)>);
 
 impl Database {
     /// Present games whose path is inside `folder` (any depth).
@@ -80,6 +87,7 @@ impl Database {
                             | super::CUSTOM_FOLDER_ALIAS_SOURCE
                             | super::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
                             | CONFIRMED_FOLDER_SOURCE
+                            | FOLDER_NAME_AUTO_SOURCE
                     )
                 })
             })
@@ -87,7 +95,8 @@ impl Database {
     }
 
     fn folder_games(&self, prefix: Option<&[u8]>, with_missing: bool) -> Result<Vec<FolderGame>> {
-        let sql = "SELECT a.id, a.absolute_path_cached, s.path, a.archive_kind, p.platform, p.source \
+        let sql = "SELECT a.id, a.absolute_path_cached, s.path, a.archive_kind, p.platform, p.source, \
+             s.removed_from_config_at IS NULL \
              FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
              WHERE (?2 OR a.last_verified_missing_at IS NULL) \
@@ -107,17 +116,19 @@ impl Database {
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })
             .map_err(|error| db_error("failed to look up games in a folder", error))?;
         let mut games = Vec::new();
         for row in rows {
-            let (archive_id, path, root, kind, platform, source) =
+            let (archive_id, path, root, kind, platform, source, source_configured) =
                 row.map_err(|error| db_error("failed to read a game in a folder", error))?;
             games.push(FolderGame {
                 archive_id,
                 path,
                 source_root: root,
+                source_configured,
                 direct: kind == "direct_game_image",
                 current: platform.zip(source),
             });
@@ -157,6 +168,157 @@ impl Database {
         }
     }
 
+    /// A short fingerprint of the games that are present (not marked
+    /// missing): their number, the newest row and the latest change. It
+    /// differs when a game goes and another comes, or one is renamed or moved,
+    /// though their number stays the same. One cheap query.
+    pub fn present_archives_fingerprint(&self) -> Result<String> {
+        self.connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), '') \
+                 FROM archives WHERE last_verified_missing_at IS NULL",
+                [],
+                |row| {
+                    Ok(format!(
+                        "{}.{}.{}",
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?
+                    ))
+                },
+            )
+            .map_err(|error| db_error("failed to fingerprint the games", error))
+    }
+
+    /// How many distinct games taking back the folder-name systems would
+    /// change now: the listed games still on exactly the system the look gave
+    /// them, plus every game whose system is a folder confirmed from its name.
+    /// A game is counted once, however many runs set it.
+    pub fn count_folder_name_changes(&self, items: &[(i64, String)]) -> Result<usize> {
+        // A game planned twice counts once.
+        let mut items = items.to_vec();
+        items.sort();
+        items.dedup();
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT 1 FROM platform_assignments WHERE archive_id = ?1 AND is_current = 1 \
+                 AND platform = ?2 AND source = 'folder_alias'",
+            )
+            .map_err(|error| db_error("failed to prepare the Undo count", error))?;
+        let mut looked = 0;
+        for (archive_id, platform) in &items {
+            if statement
+                .exists(params![archive_id, platform])
+                .map_err(|error| db_error("failed to count the Undo", error))?
+            {
+                looked += 1;
+            }
+        }
+        let confirmed: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(DISTINCT archive_id) FROM platform_assignments \
+                 WHERE is_current = 1 AND source = ?1",
+                params![FOLDER_NAME_AUTO_SOURCE],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("failed to count the Undo", error))?;
+        Ok(looked + usize::try_from(confirmed).unwrap_or(0))
+    }
+
+    /// What [`Self::set_from_folder_names`] would change for these games, read
+    /// only, so the record can hold it before the library is written.
+    pub fn plan_from_folder_names(&self, names: &[(i64, String)]) -> Result<Vec<FolderNameChange>> {
+        let mut planned = Vec::new();
+        for (archive_id, platform) in names {
+            let previous = self.current_platform_assignment(*archive_id)?;
+            if folder_name_may_set(&previous, platform) {
+                planned.push((*archive_id, platform.clone(), previous));
+            }
+        }
+        Ok(planned)
+    }
+
+    /// Gives each game the system its folder name names, when it has none or
+    /// only a guess from its path. Reads no game file. Returns what each game
+    /// had before, so [`Self::restore_before_folder_names`] can put it back.
+    pub fn set_from_folder_names(
+        &mut self,
+        names: &[(i64, String)],
+    ) -> Result<Vec<FolderNameChange>> {
+        self.write_batch(|db| {
+            let mut done = Vec::new();
+            for (archive_id, platform) in names {
+                let previous = db.current_platform_assignment(*archive_id)?;
+                let open = folder_name_may_set(&previous, platform);
+                if !open {
+                    continue;
+                }
+                db.connection
+                    .execute(
+                        "UPDATE platform_assignments SET is_current = 0 \
+                         WHERE archive_id = ?1 AND is_current = 1",
+                        params![archive_id],
+                    )
+                    .map_err(|error| db_error("failed to retire a system guess", error))?;
+                db.connection
+                    .execute(
+                        "INSERT INTO platform_assignments \
+                         (archive_id, platform, source, is_current, assigned_at) \
+                         VALUES (?1, ?2, 'folder_alias', 1, ?3)",
+                        params![archive_id, platform, super::now_utc_string()],
+                    )
+                    .map_err(|error| db_error("failed to record a folder-name system", error))?;
+                done.push((*archive_id, platform.clone(), previous));
+            }
+            Ok(done)
+        })
+    }
+
+    /// Takes back [`Self::set_from_folder_names`]: a game still on exactly the
+    /// system that call gave it goes back to what it had; any other game
+    /// (chosen, identified or changed since) is left alone. Returns how many
+    /// went back.
+    pub fn restore_before_folder_names(&mut self, items: &[FolderNameChange]) -> Result<usize> {
+        self.write_batch(|db| {
+            let mut restored = 0;
+            // Last to first: a game changed twice (none → Apple II, then
+            // Apple II → Apple IIGS) ends at the very first state, and a game
+            // planned twice after a crash goes back once.
+            for (archive_id, platform, previous) in items.iter().rev() {
+                let current = db.current_platform_assignment(*archive_id)?;
+                if current.as_ref() != Some(&(platform.clone(), "folder_alias".to_string())) {
+                    continue;
+                }
+                db.connection
+                    .execute(
+                        "UPDATE platform_assignments SET is_current = 0 \
+                         WHERE archive_id = ?1 AND is_current = 1",
+                        params![archive_id],
+                    )
+                    .map_err(|error| db_error("failed to take back a folder-name system", error))?;
+                if let Some((old_platform, old_source)) = previous {
+                    db.connection
+                        .execute(
+                            "INSERT INTO platform_assignments \
+                             (archive_id, platform, source, is_current, assigned_at) \
+                             VALUES (?1, ?2, ?3, 1, ?4)",
+                            params![
+                                archive_id,
+                                old_platform,
+                                old_source,
+                                super::now_utc_string()
+                            ],
+                        )
+                        .map_err(|error| db_error("failed to restore a system guess", error))?;
+                }
+                restored += 1;
+            }
+            Ok(restored)
+        })
+    }
+
     /// Records `platform` as confirmed for this game's folder, unless the
     /// person chose a system for the game itself or stronger evidence says
     /// otherwise. Never replaces a stronger row.
@@ -164,6 +326,7 @@ impl Database {
         &mut self,
         archive_id: i64,
         platform: &str,
+        by_name: bool,
     ) -> Result<ConfirmOutcome> {
         let current = self.current_platform_assignment(archive_id)?;
         if let Some((current_platform, source)) = &current {
@@ -172,7 +335,25 @@ impl Database {
             }
             // Another folder's confirmation is replaced: only the nearest
             // confirmed folder is applied to a game.
-            if source == CONFIRMED_FOLDER_SOURCE && current_platform == platform {
+            // A confirmation from a folder's name only replaces what a name or
+            // a guess gave: never a system a person set (their own folder
+            // name, a source's system, a confirmed folder, a choice) nor
+            // evidence about the game itself.
+            if by_name && !name_may_replace(source) {
+                return Ok(if current_platform == platform {
+                    ConfirmOutcome::Already
+                } else {
+                    ConfirmOutcome::Conflict {
+                        platform: current_platform.clone(),
+                        source: source.clone(),
+                    }
+                });
+            }
+            // The person's confirmation is never weakened to one by name; a
+            // name's is made the person's when they confirm the folder.
+            let same_kind =
+                source == CONFIRMED_FOLDER_SOURCE || (by_name && source == FOLDER_NAME_AUTO_SOURCE);
+            if same_kind && current_platform == platform {
                 return Ok(ConfirmOutcome::Already);
             }
             if own_content_beats_folder(source) {
@@ -186,7 +367,12 @@ impl Database {
                 });
             }
         }
-        self.replace_current_platform(archive_id, platform, CONFIRMED_FOLDER_SOURCE)?;
+        let source = if by_name {
+            FOLDER_NAME_AUTO_SOURCE
+        } else {
+            CONFIRMED_FOLDER_SOURCE
+        };
+        self.replace_current_platform(archive_id, platform, source)?;
         Ok(ConfirmOutcome::Confirmed)
     }
 
@@ -198,23 +384,28 @@ impl Database {
         let current = self.current_platform_assignment(archive_id)?;
         let was_confirmed = current
             .as_ref()
-            .is_some_and(|(_, source)| source == CONFIRMED_FOLDER_SOURCE);
+            .is_some_and(|(_, source)| is_folder_confirmation(source));
         let tx = self
             .connection
             .savepoint()
             .map_err(|error| db_error("failed to start unconfirm transaction", error))?;
         // The confirmed rows go first: only one row of a game is current.
         tx.execute(
-            "DELETE FROM platform_assignments WHERE archive_id = ?1 AND source = ?2",
-            params![archive_id, CONFIRMED_FOLDER_SOURCE],
+            "DELETE FROM platform_assignments WHERE archive_id = ?1 AND source IN (?2, ?3)",
+            params![archive_id, CONFIRMED_FOLDER_SOURCE, FOLDER_NAME_AUTO_SOURCE],
         )
         .map_err(|error| db_error("failed to remove a folder confirmation", error))?;
         if was_confirmed {
             let earlier: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM platform_assignments WHERE archive_id = ?1 \
-                     AND source NOT IN (?2, ?3) ORDER BY id DESC LIMIT 1",
-                    params![archive_id, MANUAL_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE],
+                     AND source NOT IN (?2, ?3, ?4) ORDER BY id DESC LIMIT 1",
+                    params![
+                        archive_id,
+                        MANUAL_PLATFORM_SOURCE,
+                        CONFIRMED_FOLDER_SOURCE,
+                        FOLDER_NAME_AUTO_SOURCE
+                    ],
                     |row| row.get(0),
                 )
                 .optional()
@@ -233,6 +424,16 @@ impl Database {
     }
 }
 
+/// Whether a confirmation from a folder's name (not the person's) may replace
+/// a game's current system: only a folder-name or path guess, or an earlier
+/// confirmation by name.
+pub(crate) fn name_may_replace(source: &str) -> bool {
+    source == "folder_alias"
+        || source == "heuristic-path-detector"
+        || source == crate::unsystemed_folders::GUESS_SOURCE
+        || source == FOLDER_NAME_AUTO_SOURCE
+}
+
 /// The one rule for a game that already has a system when its folder is
 /// confirmed (the preview and the confirmation both use it): a system read
 /// from the game's own content (a file inside an archive, a header, a
@@ -240,7 +441,7 @@ impl Database {
 /// A guess from the path or the folder's name, a source default, or another
 /// folder's confirmation does not: the confirmed folder replaces it.
 pub(crate) fn own_content_beats_folder(source: &str) -> bool {
-    source != CONFIRMED_FOLDER_SOURCE
+    !is_folder_confirmation(source)
         && (source == ARCHIVE_MEMBER_PLATFORM_SOURCE
             || provenance_priority(source) >= provenance_priority(CONFIRMED_FOLDER_SOURCE))
 }
@@ -264,6 +465,27 @@ fn path_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<PathBu
     }
 }
 
+/// Endings that hold games of any system (containers and plain disc or disk
+/// images): they say nothing about which system a file belongs to.
+const ANY_SYSTEM_ENDINGS: &[&str] = &[
+    "zip", "7z", "rar", "iso", "bin", "cue", "img", "chd", "rom", "dsk", "po", "do", "2mg", "woz",
+    "nib",
+];
+
+/// Whether a system other than `platform` claims `extension` (strongly, or
+/// weakly when the ending is not one every system uses): a `.nes` or a `.d64`
+/// clearly belongs to another system. The Apple IIGS shares its disk endings
+/// with the Apple II, so those do not count against it.
+fn another_system_owns_the_ending(platform: &str, extension: &str) -> bool {
+    crate::platform::PLATFORMS.iter().any(|other| {
+        other.id != platform
+            && !(platform == "Apple IIGS" && other.id == "Apple II")
+            && (other.strong_extensions.contains(&extension)
+                || (!ANY_SYSTEM_ENDINGS.contains(&extension)
+                    && other.weak_extensions.contains(&extension)))
+    })
+}
+
 /// Whether a file stored as it is uses a format the system's registry entry
 /// lists; games inside archives and systems the registry does not know are
 /// never second-guessed. The same rule as a source folder's default.
@@ -275,7 +497,27 @@ pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
         return false;
     };
     match crate::platform::platform_by_id(platform) {
+        // A system known only by its folder (no file ending of its own) takes
+        // whatever the folder holds: the folder is the only evidence there is.
+        // Files that clearly belong to another system (a `.nes`, a `.d64`)
+        // still do not: they stay out of this folder's system.
+        Some(known) if known.strong_extensions.is_empty() && known.weak_extensions.is_empty() => {
+            !another_system_owns_the_ending(platform, &extension.to_ascii_lowercase())
+        }
         Some(known) => known.accepts_extension(&extension.to_ascii_lowercase()),
         None => true,
+    }
+}
+
+/// No system, a path guess, or an earlier folder-name system the name now
+/// corrects (the alias list moved a system, as Apple IIGS left Apple II).
+/// Anything stronger stays.
+fn folder_name_may_set(previous: &Option<(String, String)>, platform: &str) -> bool {
+    match previous {
+        None => true,
+        Some((current, source)) => {
+            source == crate::unsystemed_folders::GUESS_SOURCE
+                || (source == "folder_alias" && current != platform)
+        }
     }
 }

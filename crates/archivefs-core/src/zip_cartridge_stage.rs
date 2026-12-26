@@ -55,9 +55,10 @@ const COMMODORE_64: &str = "Commodore 64";
 /// Prefix of the private folder a ZIP member is extracted to for one launch.
 pub const STAGE_PREFIX: &str = "emuwiz-zip-rom-";
 
-/// Whether `path` is directly inside such a folder.
+/// Whether `path` is inside such a folder: directly, or in the one folder
+/// [`StagedCartridge::in_folder_named`] makes there.
 pub(crate) fn is_staged_copy(path: &Path) -> bool {
-    path.parent().is_some_and(|folder| {
+    path.ancestors().skip(1).take(2).any(|folder| {
         folder.parent() == Some(std::env::temp_dir().as_path())
             && folder
                 .file_name()
@@ -339,6 +340,30 @@ impl StagedCartridge {
     /// launch's identity and preflight checks are held to.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The same copy in a folder called `name` inside its private folder. Only
+    /// a file that is there alone is moved (no disks, list or note beside it);
+    /// anything else, and a copy that cannot be moved, stays as it is.
+    pub(crate) fn in_folder_named(mut self, name: &str) -> Self {
+        let Backing::Copy(dir) = &self._backing else {
+            return self;
+        };
+        let alone = std::fs::read_dir(dir.path()).is_ok_and(|files| files.count() == 1)
+            && self.path.parent() == Some(dir.path());
+        let (Some(file), true) = (self.path.file_name(), alone && self.playlist.is_none()) else {
+            return self;
+        };
+        let folder = dir.path().join(name);
+        let target = folder.join(file);
+        if std::fs::create_dir(&folder).is_ok() {
+            if std::fs::rename(&self.path, &target).is_ok() {
+                self.path = target;
+            } else {
+                let _ = std::fs::remove_dir(&folder);
+            }
+        }
+        self
     }
 
     /// Whether [`Self::path`] is inside a read-only mount, not a copy.

@@ -1,4 +1,7 @@
-use super::{Action, How, SetupGame, emulator_panel, firmware_key, firmware_panel, rows};
+use super::{
+    Action, How, SetupGame, emulator_panel, firmware_key, firmware_panel, how_text,
+    launch_check_answer, rows,
+};
 use crate::gui_v2::tests::lifecycle_fixture;
 use archivefs_core::emulator_candidates::RetroArchCores;
 use archivefs_core::emulator_lifecycle::LifecycleState::InstalledCurrent;
@@ -29,6 +32,16 @@ fn an_emulator_emuwiz_downloads_itself_points_to_the_download_section() {
     let found = rows("PS2", &[], &RetroArchCores::default());
     assert_eq!(found[0].name, "PCSX2");
     assert_eq!(found[0].how, How::DownloadBelow);
+    // The panel has a button that starts that download; it carries the
+    // managed id, so the emulator is already picked.
+    assert_eq!(found[0].download, Some("pcsx2"));
+}
+
+#[test]
+fn an_emulator_only_installed_by_hand_gets_no_download_button() {
+    let found = rows("Game Boy", &[], &RetroArchCores::default());
+    assert_eq!(found[0].name, "mGBA");
+    assert!(found.iter().all(|row| row.download.is_none()));
 }
 
 #[test]
@@ -41,6 +54,26 @@ fn with_retroarch_installed_a_missing_core_comes_from_the_core_downloader() {
         by_name("RetroArch with the mgba core").how,
         How::CoreDownloader
     );
+}
+
+/// Wii U has no written order of preference, but EmuWiz starts Cemu for it.
+#[test]
+fn a_system_emuwiz_can_start_is_never_called_unknown() {
+    let found = rows("WiiU", &[], &RetroArchCores::default());
+    assert_eq!(found[0].name, "Cemu");
+    assert!(matches!(found[0].how, How::Official { url } if url.contains("cemu")));
+    let installed = [lifecycle_fixture("Cemu", InstalledCurrent, 1)];
+    let found = rows("WiiU", &installed, &RetroArchCores::default());
+    assert_eq!(found[0].how, How::Ready);
+    for system in archivefs_core::launch::LAUNCH_COMPATIBILITY {
+        let found = rows(system.platform_id, &[], &RetroArchCores::default());
+        assert!(!found.is_empty(), "{}", system.platform_id);
+        assert!(
+            found.iter().all(|row| row.name != "Supported emulator"),
+            "{}",
+            system.platform_id
+        );
+    }
 }
 
 #[test]
@@ -161,4 +194,25 @@ fn a_core_only_in_the_other_retroarch_is_named_instead_of_sent_to_download() {
             name: "the Flatpak RetroArch"
         }
     );
+}
+
+#[test]
+fn a_row_the_launch_check_cannot_start_is_never_called_installed() {
+    let text = how_text(&How::FoundNotStartable);
+    assert!(!text.starts_with("Installed"), "{text}");
+    assert!(text.contains("can't start it for this game"), "{text}");
+    // A system with no launch check of its own is never held back by it.
+    let context = egui::Context::default();
+    assert_eq!(launch_check_answer(&context, "PS2"), Some(true));
+}
+
+#[test]
+fn the_setting_up_panel_and_the_game_cards_name_the_same_bios_kind() {
+    use archivefs_core::bios_projection::usual_bios_file_kind_for_platform;
+    assert_eq!(
+        usual_bios_file_kind_for_platform("PS2").as_deref(),
+        Some("PS2 BIOS")
+    );
+    // A system whose emulators differ or need nothing of the kind says none.
+    assert_eq!(usual_bios_file_kind_for_platform("NES"), None);
 }

@@ -46,7 +46,9 @@ impl PreflightFailure {
                 "the source has been replaced by a symlink; a symlink is never renamed".to_string()
             }
             Self::SourceIdentityChanged => {
-                "the source file is no longer the same object that was reviewed".to_string()
+                "the source file is no longer the same object that was reviewed, or its drive has \
+                 another number now. Make a new preview to rename it"
+                    .to_string()
             }
             Self::SourceBasenameChanged => {
                 "the source file has been renamed since review".to_string()

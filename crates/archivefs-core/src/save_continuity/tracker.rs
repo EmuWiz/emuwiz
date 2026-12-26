@@ -35,6 +35,35 @@ const NATIVE_NAMES: [(&str, &str); 6] = [
     ("ppsspp", "PPSSPP"),
 ];
 
+/// Remembers which installation of a known emulator this start was, so that
+/// with no saved choice Play can use the copy the player last played with.
+/// Only a recognised emulator is noted; a program EmuWiz does not recognise
+/// (a custom emulator, a launcher) never is.
+fn note_last_started(launch: &SessionLaunch, process: &StartedProcess) {
+    let known = FLATPAK_IDS
+        .iter()
+        .any(|(_, emulator)| *emulator == launch.emulator)
+        || NATIVE_NAMES
+            .iter()
+            .any(|(_, emulator)| *emulator == launch.emulator);
+    if !known || launch.through_launcher && launch.profile != "flatpak" {
+        return;
+    }
+    let app_id = FLATPAK_IDS
+        .iter()
+        .find(|(id, emulator)| {
+            *emulator == launch.emulator && process.arguments.iter().any(|text| text.contains(id))
+        })
+        .map(|(id, _)| *id);
+    if launch.profile == "flatpak" && app_id.is_none() {
+        return;
+    }
+    crate::emulator_last_started::note_started(
+        &launch.emulator,
+        crate::emulator_last_started::started_as(&process.executable, &process.arguments, app_id),
+    );
+}
+
 /// What a started process is, from its executable and first arguments.
 /// `through_launcher` is true when the process EmuWiz holds is not the
 /// emulator itself, so its exit status is not the emulator's.
@@ -651,6 +680,7 @@ impl LaunchTracker {
         processes: &dyn ProcessTable,
     ) -> Result<SessionRecord, ContinuityError> {
         let launch = classify_started(&process.executable, &process.arguments);
+        note_last_started(&launch, process);
         self.journal.mark_started_as(
             session_id,
             process.pid,
@@ -772,6 +802,7 @@ impl LaunchTracker {
         launch_start_unix: Option<i64>,
     ) -> Result<SessionRecord, ContinuityError> {
         let launch = classify_started(&process.executable, &process.arguments);
+        note_last_started(&launch, process);
         // First, and quickly, note the process itself; only then the slower
         // look at the saves.
         self.journal.mark_started_as(

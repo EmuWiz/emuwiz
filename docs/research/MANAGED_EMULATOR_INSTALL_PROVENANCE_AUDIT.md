@@ -2,7 +2,7 @@
 
 **Status:** research only; no production implementation is included.
 
-**Repository inspected:** `/home/davedap/emuwiz-main-release-fix`
+**Repository inspected:** `/home/user/emuwiz-main-release-fix`
 
 **Inspection date:** 2026-09-14
 

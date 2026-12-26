@@ -25,6 +25,7 @@ fn ready(context: &egui::Context, section: Section, simple: bool, scale: f32) ->
     let empty = || ResolutionView {
         mode: EmulatorSelectionMode::Auto,
         selection_note: None,
+        choice_unreadable: false,
         outcome: ResolutionOutcome::NoInstallation {
             assessments: vec![],
         },
@@ -146,8 +147,8 @@ fn targets(section: Section) -> Vec<&'static str> {
         Section::Emulators => vec!["Check Emulators"],
         Section::Sources => vec!["Add source", "ROM hack identification (HackHash)"],
         Section::Dat => vec![
-            "Import DAT…",
-            "No-Intro pack import",
+            "Add catalogues…",
+            "Your No-Intro packs",
             "Compare two DAT files (DAT Duel)",
         ],
         // Identify Games lists one card per system (title, counts, Identify).
@@ -247,7 +248,7 @@ fn native_primary_actions_receive_visible_tab_and_reverse_tab_focus() {
                     let target = match section {
                         Section::Emulators => "Check Emulators",
                         Section::Sources => "Add source",
-                        Section::Dat => "Import DAT…",
+                        Section::Dat => "Add catalogues…",
                         // One Identify button per system card.
                         Section::Check => "Identify these games",
                         _ => unreachable!(),
@@ -323,16 +324,14 @@ fn assert_card_reachable_with_deferred_placement(title: &str) {
 
 #[test]
 fn ppsspp_card_remains_reachable_with_deferred_placement() {
-    assert_card_reachable_with_deferred_placement(
-        "PPSSPP: shared resolver recommendation (preview)",
-    );
+    assert_card_reachable_with_deferred_placement("PPSSPP: copies EmuWiz looked at");
 }
 
 // DuckStation's card now sits below the candidate grid too (so the page's
 // primary action stays visible at 1024x600); it is reached the same way.
 #[test]
 fn duckstation_card_remains_reachable_with_deferred_placement() {
-    assert_card_reachable_with_deferred_placement("DuckStation: shared resolver selection");
+    assert_card_reachable_with_deferred_placement("DuckStation: copies EmuWiz looked at");
 }
 
 /// Every text that is fully inside its clip rectangle (what a user can read).

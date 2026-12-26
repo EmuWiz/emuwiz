@@ -8,7 +8,7 @@
 > pseudocode, never a real type in this repository.
 
 **Scope:** EmuWiz, `feature/archivefs-unified-platform`, worktree
-`/home/davedap/emuwiz-main-release-fix`. **Method:** direct reading of this repository's own
+`/home/user/emuwiz-main-release-fix`. **Method:** direct reading of this repository's own
 source (`file:line` citations, tagged **CONCLUSION FROM SOURCE**), plus external web research
 on SDL/evdev/Steam Input/RetroArch/per-emulator controller config formats and MAME's
 `-listxml` input metadata (tagged **DOCUMENTED FACT** where a specific external source was

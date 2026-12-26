@@ -181,7 +181,7 @@ fn the_libretro_route_is_a_labelled_browser_download_never_an_automatic_source()
 fn recommended_setup_never_adds_the_optional_libretro_lists() {
     let temp = tempfile::tempdir().unwrap();
     let mut page = page(temp.path());
-    page.set_up_recommended();
+    page.set_up_recommended(None);
     let managed = format!("{:?}", page.managed_sources.descriptors().unwrap());
     assert!(!managed.to_lowercase().contains("libretro"), "{managed}");
     assert!(!temp.path().join("custom_dat_sources.json").exists());
@@ -249,9 +249,13 @@ fn a_catalogue_no_system_uses_is_never_counted_as_in_use() {
     ];
     let summary = validation_summary(&rows);
     assert_eq!(
-        summary.line(),
-        "1 in use \u{b7} 0 in use, with notes \u{b7} 0 need attention \u{b7} 0 not checked yet \
-         \u{b7} 3 imported, not used by any system yet \u{b7} 1 switched off \u{b7} 1 after you save"
+        (
+            summary.in_use,
+            summary.not_used,
+            summary.switched_off,
+            summary.unsaved
+        ),
+        (1, 3, 1, 1)
     );
     assert_eq!(summary.unused[0].name, "no system");
     assert!(summary.unused[0].reason.contains("Choose its system"));
@@ -260,6 +264,31 @@ fn a_catalogue_no_system_uses_is_never_counted_as_in_use() {
         "{:?}",
         summary.unused[1]
     );
+}
+
+/// Those without a system are counted at the top of Details. Listed here is
+/// only what cannot be used although it has one.
+#[test]
+fn only_catalogues_that_cannot_be_used_are_listed_with_their_reason() {
+    let row = |name: &str, catalogue_use: CatalogueUse| DatSourceRowView {
+        display_name: name.into(),
+        health_state: DatHealthState::Valid,
+        catalogue_use,
+        ..Default::default()
+    };
+    let headings = |rows: &[DatSourceRowView]| {
+        let summary = validation_summary(rows);
+        let output = egui::Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show_unused(ui, &summary));
+        });
+        super::super::tests::rendered_text_contains(&output, "cannot be used, and why")
+    };
+    let without = row("no system", CatalogueUse::NoSystem);
+    assert!(!headings(std::slice::from_ref(&without)));
+    assert!(headings(&[
+        without,
+        row("no checksums", CatalogueUse::NoChecksums)
+    ]));
 }
 
 fn coverage_text(page: &DatSourcesPageState) -> String {
@@ -604,6 +633,7 @@ fn an_import_that_cannot_be_noted_starts_only_when_asked() {
         reason: String::new(),
         interruptions: 1,
         pack_id: Some("pack".into()),
+        asked: true,
     };
     page.tosec_action_error = None;
     assert!(!page.import_again(Some(again)));

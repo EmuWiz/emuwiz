@@ -26,6 +26,7 @@ const JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_ENTRIES: usize = 32;
 const MAX_INI_BYTES: u64 = 1024 * 1024;
 const GS: &str = "EmuCore/GS";
+#[cfg(test)]
 const SPU2: &str = "SPU2/Output";
 
 /// The only settings APOLLO writes, with the section each lives in.
@@ -39,7 +40,6 @@ pub const TUNING_KEYS: &[(&str, &str)] = &[
     (GS, "CASSharpness"),
     (GS, "accurate_blending_unit"),
     (GS, "texture_preloading"),
-    (SPU2, "OutputLatencyMinimal"),
 ];
 
 // ---------------------------------------------------------------- hardware
@@ -186,7 +186,7 @@ impl Ps2Look {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Authentic => "Authentic",
+            Self::Authentic => "Original",
             Self::Balanced => "Balanced",
             Self::Sharp => "Sharp",
             Self::Smooth => "Smooth",
@@ -195,7 +195,7 @@ impl Ps2Look {
 
     pub fn summary(self) -> &'static str {
         match self {
-            Self::Authentic => "Close to the original console picture.",
+            Self::Authentic => "Sharp square pixels, close to the original console picture.",
             Self::Balanced => "Clean, sharper than the console, safe for most games.",
             Self::Sharp => "The sharpest picture this game can hold on your computer.",
             Self::Smooth => "Smoothest frame rate: lighter settings.",
@@ -219,15 +219,15 @@ fn change(section: &'static str, key: &'static str, value: impl ToString) -> Key
     }
 }
 
-/// The settings for `look` (and optionally low-latency audio), sized to the
-/// game and computer in `context`. Only keys in [`TUNING_KEYS`].
-pub fn plan(look: Option<Ps2Look>, low_latency_audio: bool, context: Ps2Context) -> Vec<KeyChange> {
+/// The picture settings for `look`, sized to the game and computer in
+/// `context`. Only keys in [`TUNING_KEYS`]; nothing about sound.
+pub fn plan(look: Option<Ps2Look>, context: Ps2Context) -> Vec<KeyChange> {
     let cap = context.upscale_cap();
     let heavy = context.weight == GameWeight::Heavy;
     let mut out = Vec::new();
     if let Some(look) = look {
-        // accurate_blending_unit: 0 minimum, 1 basic, 2 medium, 3 high, 4 full.
-        // filter: 2 = bilinear (PS2). TriFilter: -1 automatic, 2 forced trilinear.
+        // accurate_blending_unit: 0 minimum, 1 basic, 2 medium, 3 high, 4 full, 5 maximum.
+        // filter: 2 = BiFiltering::PS2 (the console's own filtering). TriFilter: -1 automatic, 2 forced.
         // CASMode: 0 off, 1 sharpen only. texture_preloading: 2 = full.
         let (upscale, aniso, fxaa, tri, cas, blending) = match look {
             Ps2Look::Authentic => (1, 0, false, -1, 0, if heavy { 3 } else { 4 }),
@@ -247,10 +247,37 @@ pub fn plan(look: Option<Ps2Look>, low_latency_audio: bool, context: Ps2Context)
         out.push(change(GS, "accurate_blending_unit", blending));
         out.push(change(GS, "texture_preloading", 2));
     }
-    if low_latency_audio {
-        out.push(change(SPU2, "OutputLatencyMinimal", "true"));
-    }
     out
+}
+
+/// The oldest PCSX2 whose source was read for these keys and values: all
+/// nine keys and their enum values are the same in 1.7.5000, 2.0.0 and the
+/// current master (`GSOptions::LoadSave`, `Config.h`).
+pub const FIRST_KNOWN_VERSION: controller::Version = (1, 7, 0);
+
+/// PCSX2 must have been started once: its own `inis/PCSX2.ini` exists.
+/// EmuWiz never makes an emulator's first folder, which could make it skip its
+/// first-time set-up or take another folder (portable or user).
+pub fn require_started(data_dir: &Path) -> Result<(), String> {
+    if fs::metadata(data_dir.join("inis/PCSX2.ini")).is_ok_and(|m| m.is_file()) {
+        Ok(())
+    } else {
+        Err("Start PCSX2 once, then choose a style. EmuWiz does not create PCSX2's first folders itself.".into())
+    }
+}
+
+/// Whether the installed PCSX2 is one these keys were read for. A version
+/// that cannot be read, or an older one, gets no style: a key the installed
+/// version may not know is never written.
+pub fn styles_supported(version: Option<controller::Version>) -> Result<(), String> {
+    match version {
+        None => Err("EmuWiz can't tell which PCSX2 version this is, so it does not write graphics settings it cannot confirm that version knows. PCSX2 keeps its own settings; check the installation in Emulator Setup.".into()),
+        Some(v) if v < FIRST_KNOWN_VERSION => Err(format!(
+            "This PCSX2 ({}.{}.{}) is older than the versions EmuWiz knows these graphics settings for (1.7 or newer). Update PCSX2 (or choose a newer one) in Emulator Setup; until then it plays with its own settings.",
+            v.0, v.1, v.2
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 /// A one-line reason for the sizing, in plain words. Says "Estimated"
@@ -284,6 +311,9 @@ pub fn explain(context: Ps2Context) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IniText {
     lines: Vec<String>,
+    /// Whether each line ended in CRLF, so a file that mixes line endings keeps
+    /// every line's own ending. A new line takes the ending of the line above.
+    crlf: Vec<bool>,
     newline: &'static str,
     trailing_newline: bool,
 }
@@ -291,6 +321,17 @@ pub struct IniText {
 fn header_of(line: &str) -> Option<&str> {
     let t = line.trim();
     t.strip_prefix('[')?.strip_suffix(']')
+}
+
+/// The name inside `[...]` for any line that opens a section, however it is
+/// written (`[pad1]`, `[Pad1] ; note`): used to refuse a file whose header
+/// EmuWiz would not match the way the emulator does, instead of adding a
+/// second section.
+fn loose_header(line: &str) -> Option<&str> {
+    let t = line.trim().trim_start_matches('\u{feff}');
+    let rest = t.strip_prefix('[')?;
+    let (inner, _) = rest.split_once(']')?;
+    Some(inner.trim())
 }
 
 fn key_of(line: &str) -> Option<(&str, &str)> {
@@ -306,26 +347,63 @@ impl IniText {
     pub fn parse(text: &str) -> Self {
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let trailing_newline = text.ends_with('\n');
-        let lines = text.lines().map(str::to_string).collect();
+        let mut lines = Vec::new();
+        let mut crlf = Vec::new();
+        for raw in text.split_inclusive('\n') {
+            let body = raw.strip_suffix('\n');
+            let ends_crlf = match body {
+                Some(b) => b.ends_with('\r'),
+                None => newline == "\r\n",
+            };
+            let b = body.unwrap_or(raw);
+            lines.push(b.strip_suffix('\r').unwrap_or(b).to_string());
+            crlf.push(ends_crlf);
+        }
         Self {
             lines,
+            crlf,
             newline,
             trailing_newline,
         }
     }
 
     pub fn text(&self) -> String {
-        let mut out = self.lines.join(self.newline);
-        if self.trailing_newline && !self.lines.is_empty() {
-            out.push_str(self.newline);
+        let mut out = String::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            out.push_str(line);
+            if i + 1 < self.lines.len() || self.trailing_newline {
+                out.push_str(if self.crlf[i] { "\r\n" } else { "\n" });
+            }
         }
         out
+    }
+
+    fn ins(&mut self, at: usize, line: String) {
+        let crlf = if at > 0 {
+            self.crlf[at - 1]
+        } else {
+            self.newline == "\r\n"
+        };
+        self.lines.insert(at, line);
+        self.crlf.insert(at, crlf);
+    }
+
+    fn del(&mut self, at: usize) {
+        self.lines.remove(at);
+        self.crlf.remove(at);
     }
 
     /// The `[section]` line range `(header, end)`, `end` exclusive.
     fn section(&self, name: &str) -> Result<Option<(usize, usize)>, String> {
         let mut found = None;
         for (i, line) in self.lines.iter().enumerate() {
+            if header_of(line) != Some(name)
+                && loose_header(line).is_some_and(|n| n.eq_ignore_ascii_case(name))
+            {
+                return Err(format!(
+                    "the [{name}] header is written in a way EmuWiz can't match safely (case or a comment after the bracket)"
+                ));
+            }
             if header_of(line) == Some(name) {
                 if found.is_some() {
                     return Err(format!("the file has two [{name}] sections"));
@@ -336,7 +414,7 @@ impl IniText {
         Ok(found.map(|start| {
             let end = self.lines[start + 1..]
                 .iter()
-                .position(|l| header_of(l).is_some())
+                .position(|l| header_of(l).is_some() || loose_header(l).is_some())
                 .map_or(self.lines.len(), |p| start + 1 + p);
             (start, end)
         }))
@@ -346,6 +424,7 @@ impl IniText {
         let Some((start, end)) = self.section(section)? else {
             return Ok(None);
         };
+        self.refuse_key_in_another_case(start, end, key)?;
         let hits: Vec<usize> = (start + 1..end)
             .filter(|&i| key_of(&self.lines[i]).is_some_and(|(k, _)| k == key))
             .collect();
@@ -354,6 +433,25 @@ impl IniText {
             [one] => Ok(Some(*one)),
             _ => Err(format!("[{section}] sets {key} more than once")),
         }
+    }
+
+    /// A key written in another case (`cross =`) would be read by the emulator
+    /// as the same button: refuse rather than write a second, different line.
+    fn refuse_key_in_another_case(
+        &self,
+        start: usize,
+        end: usize,
+        key: &str,
+    ) -> Result<(), String> {
+        let odd = (start + 1..end).any(|i| {
+            key_of(&self.lines[i]).is_some_and(|(k, _)| k != key && k.eq_ignore_ascii_case(key))
+        });
+        if odd {
+            return Err(format!(
+                "{key} is written in another letter case in the settings file, which EmuWiz can't match safely"
+            ));
+        }
+        Ok(())
     }
 
     pub fn get(&self, section: &str, key: &str) -> Result<Option<String>, String> {
@@ -371,13 +469,13 @@ impl IniText {
             while at > start + 1 && self.lines[at - 1].trim().is_empty() {
                 at -= 1;
             }
-            self.lines.insert(at, line);
+            self.ins(at, line);
         } else {
             if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                self.lines.push(String::new());
+                self.ins(self.lines.len(), String::new());
             }
-            self.lines.push(format!("[{section}]"));
-            self.lines.push(line);
+            self.ins(self.lines.len(), format!("[{section}]"));
+            self.ins(self.lines.len(), line);
         }
         self.trailing_newline = true;
         Ok(())
@@ -388,6 +486,7 @@ impl IniText {
         let Some((start, end)) = self.section(section)? else {
             return Ok(Vec::new());
         };
+        self.refuse_key_in_another_case(start, end, key)?;
         Ok((start + 1..end)
             .filter_map(|i| key_of(&self.lines[i]))
             .filter(|(k, _)| *k == key)
@@ -409,15 +508,15 @@ impl IniText {
             while after_last.is_none() && at > start + 1 && self.lines[at - 1].trim().is_empty() {
                 at -= 1;
             }
-            self.lines.insert(at, line);
+            self.ins(at, line);
             self.trailing_newline = true;
             return Ok(false);
         }
         if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
-            self.lines.push(String::new());
+            self.ins(self.lines.len(), String::new());
         }
-        self.lines.push(format!("[{section}]"));
-        self.lines.push(line);
+        self.ins(self.lines.len(), format!("[{section}]"));
+        self.ins(self.lines.len(), line);
         self.trailing_newline = true;
         Ok(true)
     }
@@ -430,7 +529,7 @@ impl IniText {
         let hit = (start + 1..end)
             .rev()
             .find(|&i| key_of(&self.lines[i]).is_some_and(|(k, v)| k == key && v == value));
-        Ok(hit.map(|i| self.lines.remove(i)).is_some())
+        Ok(hit.map(|i| self.del(i)).is_some())
     }
 
     /// Removes a section that has nothing but blank lines left in it, with
@@ -442,8 +541,10 @@ impl IniText {
                 .all(|l| l.trim().is_empty())
         {
             self.lines.drain(start..end);
+            self.crlf.drain(start..end);
             while self.lines.last().is_some_and(|l| l.trim().is_empty()) {
                 self.lines.pop();
+                self.crlf.pop();
             }
         }
         Ok(())
@@ -451,7 +552,7 @@ impl IniText {
 
     pub fn remove(&mut self, section: &str, key: &str) -> Result<(), String> {
         if let Some(i) = self.key_line(section, key)? {
-            self.lines.remove(i);
+            self.del(i);
         }
         Ok(())
     }
@@ -514,7 +615,7 @@ pub fn game_ini_path(data_dir: &Path, serial: &str, crc: &str) -> Result<PathBuf
             .all(|c| c.is_ascii_alphanumeric() || c == '-');
     let crc_ok = crc.len() == 8 && crc.chars().all(|c| c.is_ascii_hexdigit());
     if !serial_ok || !crc_ok {
-        return Err("the game's PlayStation 2 serial and checksum are not verified".into());
+        return Err("EmuWiz could not verify this game's PlayStation 2 serial and checksum, so it cannot pick PCSX2's settings file for it. The game plays with PCSX2's own settings.".into());
     }
     Ok(data_dir
         .join("gamesettings")
@@ -531,7 +632,7 @@ pub fn recorded_adapter(data_dir: &Path) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
@@ -543,7 +644,7 @@ fn read_text(path: &Path) -> Result<String, String> {
         .map_err(|_| format!("{} is not valid text", path.display()))
 }
 
-fn current_text(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn current_text(path: &Path) -> Result<Option<String>, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => read_text(path).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -551,7 +652,7 @@ fn current_text(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().ok_or("no folder")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -578,7 +679,20 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
                 .map(|f| (tmp, f))
         })
         .ok_or("could not create a private temporary file")?;
+    // A file that already exists keeps its permissions (a settings file the
+    // player made readable for others stays so); a new one stays private.
+    let keep_mode = fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o7777
+        });
     let result = (|| {
+        if let Some(mode) = keep_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -605,16 +719,22 @@ pub struct PreviewRow {
 }
 
 /// Compares `plan` with the game's file. Read-only.
-pub fn preview(game_ini: &Path, plan: &[KeyChange]) -> Result<Vec<PreviewRow>, String> {
+pub fn preview(
+    stores: &Pcsx2Stores,
+    game_ini: &Path,
+    plan: &[KeyChange],
+) -> Result<Vec<PreviewRow>, String> {
     let ini = IniText::parse(&current_text(game_ini)?.unwrap_or_default());
+    let ours = values_we_wrote(stores, game_ini);
     plan.iter()
         .map(|c| {
             let current = ini.get(c.section, c.key)?;
             let unchanged = current.as_deref() == Some(c.value.as_str());
+            let ours = is_ours(&ours, c, current.as_deref());
             Ok(PreviewRow {
                 section: c.section,
                 key: c.key,
-                overrides_yours: current.is_some() && !unchanged,
+                overrides_yours: current.is_some() && !unchanged && !ours,
                 unchanged,
                 current,
                 new: c.value.clone(),
@@ -624,6 +744,37 @@ pub fn preview(game_ini: &Path, plan: &[KeyChange]) -> Result<Vec<PreviewRow>, S
 }
 
 // ---------------------------------------------------------------- journal
+
+/// The value EmuWiz last wrote for each key of this game file, from the
+/// journal (empty when it cannot be read: then nothing counts as ours).
+fn values_we_wrote(
+    stores: &Pcsx2Stores,
+    game_ini: &Path,
+) -> std::collections::HashMap<(String, String), String> {
+    let mut wrote = std::collections::HashMap::new();
+    if let Ok(journal) = load_journal(&stores.journal) {
+        for entry in journal.entries.iter().filter(|e| e.ini_path == game_ini) {
+            for k in &entry.keys {
+                wrote.insert((k.section.clone(), k.key.clone()), k.written.clone());
+            }
+        }
+    }
+    wrote
+}
+
+/// A value still exactly as EmuWiz wrote it is EmuWiz's, not the player's:
+/// a later style may replace it even when "keep my own settings" is on.
+fn is_ours(
+    wrote: &std::collections::HashMap<(String, String), String>,
+    c: &KeyChange,
+    current: Option<&str>,
+) -> bool {
+    current.is_some()
+        && wrote
+            .get(&(c.section.to_string(), c.key.to_string()))
+            .map(String::as_str)
+            == current
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct KeyRecord {
@@ -675,7 +826,7 @@ fn save_journal(path: &Path, journal: &Journal) -> Result<(), String> {
     write_atomic(path, &text)
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -693,6 +844,8 @@ pub struct Pcsx2Stores {
 pub struct ApplyReport {
     pub written: usize,
     pub already_set: usize,
+    /// Keys left alone because the player's own value is there.
+    pub kept_yours: Vec<&'static str>,
     pub backup: Option<PathBuf>,
 }
 
@@ -706,6 +859,7 @@ pub fn apply(
     look: Option<Ps2Look>,
     plan: &[KeyChange],
     keep_existing: bool,
+    run_state: &dyn Fn() -> controller::RunState,
 ) -> Result<ApplyReport, String> {
     if let Some(bad) = plan
         .iter()
@@ -713,17 +867,21 @@ pub fn apply(
     {
         return Err(format!("{} is not a setting APOLLO may change", bad.key));
     }
+    require_closed(run_state())?;
     let original = current_text(game_ini)?;
     let mut ini = IniText::parse(original.as_deref().unwrap_or_default());
     let mut records = Vec::new();
     let mut already = 0;
+    let mut kept: Vec<&'static str> = Vec::new();
+    let ours = values_we_wrote(stores, game_ini);
     for c in plan {
         let previous = ini.get(c.section, c.key)?;
         if previous.as_deref() == Some(c.value.as_str()) {
             already += 1;
             continue;
         }
-        if keep_existing && previous.is_some() {
+        if keep_existing && previous.is_some() && !is_ours(&ours, c, previous.as_deref()) {
+            kept.push(c.key);
             continue;
         }
         ini.set(c.section, c.key, &c.value)?;
@@ -738,23 +896,46 @@ pub fn apply(
         return Ok(ApplyReport {
             written: 0,
             already_set: already,
+            kept_yours: kept,
             backup: None,
         });
     }
     let mut journal = load_journal(&stores.journal)?;
     let backup = match &original {
         Some(text) => {
+            // The backup never holds an [Achievements] section (it can hold a
+            // RetroAchievements login); the file itself keeps it untouched.
+            let (without_private, _) =
+                super::private_section::split_private("PCSX2", "Achievements", text)?;
             fs::create_dir_all(&stores.backups).map_err(|e| e.to_string())?;
             let name = game_ini
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("bad file name")?;
             let path = stores.backups.join(format!("{name}.{}", now()));
-            write_atomic(&path, text)?;
+            write_atomic(&path, &without_private)?;
             Some(path)
         }
         None => None,
     };
+    // Ask again just before the write, and read the file again: PCSX2 may
+    // have started and saved in between.
+    let recheck = require_closed(run_state()).and_then(|()| {
+        if current_text(game_ini)? == original {
+            Ok(())
+        } else {
+            Err(
+                "PCSX2's settings for this game changed while EmuWiz was preparing. Try again."
+                    .to_string(),
+            )
+        }
+    });
+    if let Err(e) = recheck {
+        if let Some(b) = &backup {
+            let _ = fs::remove_file(b);
+        }
+        return Err(e);
+    }
     write_atomic(game_ini, &ini.text())?;
     journal.entries.push(JournalEntry {
         game_file: game_ini
@@ -788,8 +969,18 @@ pub fn apply(
     Ok(ApplyReport {
         written: records.len(),
         already_set: already,
+        kept_yours: kept,
         backup,
     })
+}
+
+fn require_closed(state: controller::RunState) -> Result<(), String> {
+    use controller::RunState;
+    match state {
+        RunState::Stopped => Ok(()),
+        RunState::Running => Err("PCSX2 is running. Close it and try again.".into()),
+        RunState::Unknown => Err("EmuWiz couldn't check whether PCSX2 is running, so it won't change its settings. Make sure PCSX2 is closed, then try again.".into()),
+    }
 }
 
 /// What Undo did.
@@ -808,12 +999,39 @@ pub fn can_undo(stores: &Pcsx2Stores, game_ini: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The settings file Undo should act on for this game: the one in the
+/// journal, which may be in a different PCSX2 than today's lookup finds (a
+/// change made before the installation answer was unified). `None` when the
+/// journal holds nothing for this game.
+pub fn undo_target(stores: &Pcsx2Stores, game_ini: &Path) -> Option<PathBuf> {
+    let journal = load_journal(&stores.journal).ok()?;
+    let name = game_ini.file_name()?;
+    journal
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.ini_path == game_ini)
+        .or_else(|| {
+            journal
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.ini_path.file_name() == Some(name))
+        })
+        .map(|e| e.ini_path.clone())
+}
+
 /// Undoes the latest Apply for this game, key by key.
-pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>, String> {
+pub fn undo(
+    stores: &Pcsx2Stores,
+    game_ini: &Path,
+    run_state: &dyn Fn() -> controller::RunState,
+) -> Result<Option<UndoReport>, String> {
     let mut journal = load_journal(&stores.journal)?;
     let Some(index) = journal.entries.iter().rposition(|e| e.ini_path == game_ini) else {
         return Ok(None);
     };
+    require_closed(run_state())?;
     let entry = journal.entries[index].clone();
     let text = current_text(game_ini)?;
     let mut ini = IniText::parse(text.as_deref().unwrap_or_default());
@@ -832,6 +1050,7 @@ pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>,
         restored += 1;
     }
     let remove_file = entry.created_file && ini.is_effectively_empty();
+    require_closed(run_state())?;
     if remove_file {
         fs::remove_file(game_ini).map_err(|e| e.to_string())?;
     } else if text.is_some() {
@@ -846,6 +1065,8 @@ pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>,
     }))
 }
 
+pub mod controller;
+pub mod installation;
 pub mod patches;
 
 #[cfg(test)]

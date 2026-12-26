@@ -49,6 +49,19 @@ pub struct RunningCheck {
     /// `None` for `Closed`.
     pub message: Option<String>,
 }
+impl RunningCheck {
+    /// Nothing was looked at, because another scan had not ended yet: worth
+    /// asking again after a moment. Until then it is as unknown as any other.
+    pub(crate) fn another_scan_was_running(&self) -> bool {
+        self.state == EmulatorQuiescence::Unknown
+            && self
+                .message
+                .as_ref()
+                .is_some_and(|message| message.starts_with(EARLIER_CHECK))
+    }
+}
+
+const EARLIER_CHECK: &str = "An earlier check is still waiting for a program";
 
 /// The longest the running check waits for its scan (see
 /// [`ProcScanQuiescence::running_check`]).
@@ -91,6 +104,12 @@ impl Drop for ScanSlot {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|r| r != &self.0);
     }
+}
+
+/// As if a scan of `root` were in progress, until the answer is dropped.
+#[cfg(test)]
+pub(crate) fn scan_in_progress(root: &Path) -> impl Send + use<> {
+    ScanSlot::take(root).expect("no scan is in progress")
 }
 
 /// A binding naming only the emulator: no file, no game.
@@ -239,7 +258,7 @@ impl ProcScanQuiescence {
         // never pile up), and the answer is Unknown.
         let Some(slot) = ScanSlot::take(&self.proc_root) else {
             return unknown(format!(
-                "An earlier check is still waiting for a program on this computer that is not responding, so EmuWiz cannot tell whether {emulator} is running. Try again in a moment."
+                "{EARLIER_CHECK} on this computer that is not responding, so EmuWiz cannot tell whether {emulator} is running. Try again in a moment."
             ));
         };
         let scanner = Self {

@@ -47,7 +47,7 @@ and virtualized vertical rows remain independent and usable.
 4. Open Cheats & Mods. Confirm the route is Dolphin, platform is GameCube,
    game ID is `GAFE01`, and revision is `0`.
 5. If no eligible profile is found, enter
-   `/home/davedap/Applications/Dolphin/User` as the additional Dolphin
+   `/home/user/Applications/Dolphin/User` as the additional Dolphin
    directory.
 6. Select **Rescan Dolphin profiles**. Confirm the profile configuration path
    and its `GameSettings` directory are displayed.

@@ -234,6 +234,8 @@ impl RommVerifiedContent {
         };
         let verified_titles: Vec<String> = verified
             .into_iter()
+            // The short codes of a MAME software list are no titles.
+            .filter(|row| !crate::database::names_games_by_short_code(row.source.ecosystem))
             .filter_map(|row| row.canonical.canonical_dat_name)
             .collect();
         Ok(RommContentLookup::Searched {

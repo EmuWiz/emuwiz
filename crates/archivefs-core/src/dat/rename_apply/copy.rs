@@ -217,11 +217,14 @@ fn verify_directory(receipt: &Receipt, root: &Path) -> Result<(), String> {
             || meta.ino() != receipt.directory_inode
             || meta.mode() & 0o077 != 0
         {
-            return Err("private copy directory changed".into());
+            return Err(NOT_THE_COPY.into());
         }
     }
     Ok(())
 }
+const NOT_THE_COPY: &str = "the copy or its private folder has changed, or its drive has another \
+    number now, so Undo is refused. The copy stays where it is and can be used; if you no longer \
+    want it, check it and remove it yourself";
 /// Identity proof for History, Undo and interrupted Apply reconciliation.
 pub fn destination_matches(entry: &TransactionEntry, actual: &ObjectIdentity) -> bool {
     receipt(entry).is_ok_and(|r| identity_matches(&r.identity, actual))
@@ -236,7 +239,7 @@ pub(crate) fn undo(entry: &TransactionEntry, root: &Path) -> Result<(), String> 
         &receipt.identity,
         &capture_identity(&dirs.source_entry()).map_err(|e| e.to_string())?,
     ) {
-        return Err("copied destination identity changed; Undo refused".into());
+        return Err(NOT_THE_COPY.into());
     }
     dirs.rename_noreplace(false).map_err(|e| e.to_string())?;
     let in_flight = |reason: String| format!("{}{reason}", super::rollback::IN_FLIGHT_MARK);

@@ -269,7 +269,7 @@ pub(crate) enum SourceCapture<'a> {
 
 /// Why an evidence-first preview holds back an otherwise ready rename.
 pub const NEEDS_VERIFICATION_REASON: &str = "Needs verification: no current catalogue check \
-     records this exact file. Check it again in DAT Management, then preview again.";
+     records this exact file. Check it again in DAT Catalogues, then preview again.";
 
 /// Standard Bulk Rename preview from saved evidence: [`build_organisation_plan_reporting`]
 /// for `RenameInPlace`, except that no file is read. Each source is recorded
@@ -545,6 +545,13 @@ fn plan_entry_from(
     };
     if !is_safe_basename(&proposed_basename) {
         return blocked("the canonical filename is not a safe single path component");
+    }
+    // A 7z or RAR keeps the file name it has (owner decision 26 Nov 2026):
+    // moving it between folders is fine, giving it another name is not.
+    if proposed_basename != source_basename
+        && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&candidate.source_path)
+    {
+        return unsupported(why, Some(platform), &display_name, &platform_source);
     }
 
     // Destination derivation. Rename-in-place stays in the source directory;

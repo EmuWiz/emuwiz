@@ -123,7 +123,7 @@ remain unchanged. PROFILE lifetimes include Rust row processing and may overlap
 across background connections, so they must not be summed as exclusive UI stalls.
 
 Raw logs, SQL shapes, pre-fix regression failures and review/promotion evidence
-are retained in `/home/davedap/emuwiz-audit-ledger/2026-10-18-large-library/`:
+are retained in `/home/user/emuwiz-audit-ledger/2026-10-18-large-library/`:
 `baseline-controlled.log`, `final-controlled.log`, `final-tests.log`,
 `focused-corrections.log` and `async-before-red.log`.
 

@@ -43,7 +43,7 @@ impl App {
         let all = self
             .environment
             .as_ref()
-            .map(|environment| tiles(&environment.lifecycle))
+            .map(|environment| tiles(&environment.lifecycle, &environment.play_states))
             .unwrap_or_default();
         ui.label(
             egui::RichText::new(

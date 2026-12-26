@@ -75,6 +75,7 @@ impl App {
         let card = ((inner - GAP * (count - 1.0)) / count).min(260.0);
         let mut chosen = None;
         for (index, (platform, games)) in systems.iter().enumerate() {
+            let shown = archivefs_core::platform::display_name_for(platform);
             let rect = Rect::from_min_size(
                 panel.min + vec2(GAP + index as f32 * (card + GAP), GAP),
                 vec2(card, SYSTEM_HEIGHT),
@@ -93,7 +94,7 @@ impl App {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
                     true,
-                    format!("{platform}, {total}"),
+                    format!("{shown}, {total}"),
                 )
             });
             if !ui.is_rect_visible(rect) {
@@ -122,11 +123,13 @@ impl App {
             self.imagery
                 .paint_platform(ui, plate, platform, Color32::WHITE);
             let painter = ui.painter().with_clip_rect(rect.shrink(8.0));
-            let name = painter.layout_no_wrap(
-                platform.clone(),
+            let mut name = egui::text::LayoutJob::simple_singleline(
+                shown.to_owned(),
                 egui::FontId::proportional(17.0),
                 blue::PRIMARY_TEXT,
             );
+            name.wrap = egui::text::TextWrapping::truncate_at_width(card - 20.0);
+            let name = painter.layout_job(name);
             let left = |size: f32| (rect.center().x - size / 2.0).max(rect.left() + 10.0);
             painter.galley(
                 pos2(left(name.size().x), plate.bottom() + 8.0),
@@ -142,7 +145,7 @@ impl App {
             );
             lit_edge(ui, &response, f32::from(neon::RADIUS), accent);
             if response
-                .on_hover_text(format!("Browse {platform} games"))
+                .on_hover_text(format!("Browse {shown} games"))
                 .clicked()
             {
                 chosen = Some(platform.clone());

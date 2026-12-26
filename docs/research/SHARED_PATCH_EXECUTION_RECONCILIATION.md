@@ -1,12 +1,12 @@
 # Shared patch execution reconciliation
 
 Base: `cf603f3ee68bcbb0bee7b9c999967ff997221461`, authoritative main at
-`/home/davedap/emuwiz-main-release-fix`, matching local origin/main and clean
+`/home/user/emuwiz-main-release-fix`, matching local origin/main and clean
 tracked files. Work is isolated on `integration/shared-patch-execution-current-main`.
 
 ## Conflict evidence (read only)
 
-`/home/davedap/emuwiz-xdelta-live-integration-2`, branch
+`/home/user/emuwiz-xdelta-live-integration-2`, branch
 `integration/xdelta-live-validated-2`, HEAD
 `55dab4495a456a0e73149a88fb7407bc8761d73e`, has an unmerged index entry for
 `crates/archivefs-core/src/standalone_patch.rs`:

@@ -175,6 +175,37 @@ fn the_summary_groups_every_kind_of_catalogue() {
 }
 
 #[test]
+fn a_page_that_looks_at_the_files_elsewhere_shows_the_same_recognition() {
+    let setup = Setup::new(&[
+        ("safe", "a.dat", "Nintendo - Game Boy Color"),
+        ("twin", "b.dat", "Nintendo - Game Boy Color"),
+        ("extra", "c.dat", "Nintendo - Game Boy Advance (e-Reader)"),
+        ("changed", "d.dat", "Sega - Game Gear"),
+        ("gone", "e.dat", "Nintendo - Virtual Boy"),
+    ]);
+    let registry = setup.registry();
+    let before = (recognition_rows(&registry), safe_matches(&registry));
+    touch(&setup.path("d.dat"));
+    std::fs::remove_file(setup.path("e.dat")).unwrap();
+
+    let mut recogniser = Recogniser::default();
+    // Twice: the second time every header name is known already.
+    for _ in 0..2 {
+        let seen = recogniser.recognise(&registry, |entry| {
+            let (size, seconds, nanos) = super::super::validation::observe_file(&entry.path);
+            size.map_or(FileNow::Gone, |size| {
+                FileNow::Seen(size, seconds.zip(nanos))
+            })
+        });
+        assert_eq!(seen.rows, recognition_rows(&registry));
+        assert_eq!(seen.safe, safe_matches(&registry));
+        assert_eq!(seen.safe.len(), 2, "not the changed one or the missing one");
+    }
+    let unseen = recogniser.recognise(&registry, |_| FileNow::NotLookedAt);
+    assert_eq!((unseen.rows, unseen.safe), before);
+}
+
+#[test]
 fn apply_sets_only_the_previewed_safe_matches() {
     let setup = Setup::new(&[
         ("gbc", "gbc.dat", "Nintendo - Game Boy Color"),
@@ -1504,7 +1535,17 @@ fn automatic_matches_set_the_certain_systems_only_and_settle() {
             .unwrap()
             .set_platform_by_person(Some("MasterSystem".into()));
     });
-    let applied = apply_automatic_matches(&setup.config).unwrap().unwrap();
+    // Switched off while the files were being looked at.
+    let before = std::fs::read(&setup.config).unwrap();
+    assert!(
+        apply_automatic_matches(&setup.config, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&setup.config).unwrap(), before);
+    let applied = apply_automatic_matches(&setup.config, &|| true)
+        .unwrap()
+        .unwrap();
     assert_eq!(applied.applied.len(), 1);
     let after = setup.registry();
     assert_eq!(
@@ -1522,19 +1563,29 @@ fn automatic_matches_set_the_certain_systems_only_and_settle() {
     );
     // Nothing left to set: a second run writes nothing.
     let saved = std::fs::read(&setup.config).unwrap();
-    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert!(
+        apply_automatic_matches(&setup.config, &|| true)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
 }
 
 #[test]
 fn an_undone_automatic_system_is_never_set_by_itself_again() {
     let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);
-    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    apply_automatic_matches(&setup.config, &|| true)
+        .unwrap()
+        .unwrap();
     // As after a restart: everything is read back from the settings.
     let last = last_undoable_apply(&setup.registry()).unwrap();
     undo_apply(&setup.config, &setup.revision(), &last.batch).unwrap();
     assert_eq!(platforms(&setup.registry())[0].1, None);
-    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert!(
+        apply_automatic_matches(&setup.config, &|| true)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(platforms(&setup.registry())[0].1, None);
     // The person can still apply it themselves, which takes the "no" back.
     let preview = safe_matches(&setup.registry());
@@ -1571,7 +1622,9 @@ fn a_system_the_person_cleared_is_not_set_by_itself() {
             .unwrap()
             .set_platform_by_person(None);
     });
-    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    apply_automatic_matches(&setup.config, &|| true)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         platforms(&setup.registry()),
         vec![
@@ -1581,13 +1634,78 @@ fn a_system_the_person_cleared_is_not_set_by_itself() {
     );
 }
 
+/// One catalogue that proved itself on a game: only its own system, only as
+/// EmuWiz's finding, and never against what the person did.
+#[test]
+fn a_catalogue_that_verified_a_game_gets_its_system_unless_the_person_decided() {
+    let setup = Setup::new(&[
+        ("gbc", "gbc.dat", "Nintendo - Game Boy Color"),
+        ("gba", "gba.dat", "Nintendo - Game Boy Advance"),
+        ("cleared", "c.dat", "Nintendo - Game Boy Color"),
+        ("mine", "mine.dat", "Nintendo - Game Boy Color"),
+    ]);
+    setup.edit(|registry| {
+        let cleared = registry.get_mut("cleared").unwrap();
+        cleared.set_platform_by_person(Some("Game Boy Color".into()));
+        cleared.set_platform_by_person(None);
+        registry
+            .get_mut("mine")
+            .unwrap()
+            .set_platform_by_person(Some("Game Boy".into()));
+    });
+    let known = setup.registry();
+    let saved = std::fs::read(&setup.config).unwrap();
+    for (id, platform) in [
+        ("cleared", "Game Boy Color"),
+        ("mine", "Game Boy Color"),
+        ("gba", "Game Boy Color"),
+        ("gone", "Game Boy Color"),
+    ] {
+        let set = apply_automatic_match_for(&setup.config, id, platform).unwrap();
+        assert!(set.is_none(), "{id}");
+    }
+    assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
+
+    let change = apply_automatic_match_for(&setup.config, "gbc", "Game Boy Color")
+        .unwrap()
+        .unwrap();
+    let after = setup.registry();
+    let entry = after.get("gbc").unwrap();
+    assert_eq!(entry.platform.as_deref(), Some("Game Boy Color"));
+    assert_eq!(
+        entry.platform_provenance(),
+        PlatformProvenance::AppliedFromRecognition
+    );
+    assert!(last_undoable_apply(&after).is_some(), "it can be undone");
+    assert_eq!(after.get("gba").unwrap().platform, None);
+
+    // A page with the list open takes it up, except where the person chose.
+    let mut page = known.clone();
+    page.take_up(&change);
+    assert_eq!(page.get("gbc"), Some(entry));
+    let mut edited = known;
+    edited
+        .get_mut("gbc")
+        .unwrap()
+        .set_platform_by_person(Some("Game Boy".into()));
+    edited.take_up(&change);
+    assert_eq!(
+        edited.get("gbc").unwrap().platform.as_deref(),
+        Some("Game Boy")
+    );
+}
+
 #[test]
 fn a_catalogue_changed_since_its_check_is_not_set_by_itself() {
     let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);
     std::thread::sleep(std::time::Duration::from_millis(20));
     touch(&setup.path("gbc.dat"));
     let saved = std::fs::read(&setup.config).unwrap();
-    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert!(
+        apply_automatic_matches(&setup.config, &|| true)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
 }
 
@@ -1638,5 +1756,79 @@ fn a_list_without_comparable_checksums_is_not_in_use() {
             expected,
             "{rom}"
         );
+    }
+}
+
+mod refiling {
+    use super::*;
+
+    /// What an older build left: the header is the one the system was applied
+    /// from, but its mapping then gave another system (Game Boy).
+    fn filed_by_an_older_reading() -> Setup {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            let entry = registry.get_mut("gb").unwrap();
+            entry.platform = Some("Game Boy".into());
+            entry.platform_recognised_from = Some("Nintendo - Game Boy Color".into());
+        });
+        setup
+    }
+
+    #[test]
+    fn a_system_set_from_an_older_reading_is_filed_again_when_the_header_names_another() {
+        // Filed under Game Boy by EmuWiz; the header now says Game Boy Color
+        // for certain (an older version filed Apple IIGS lists under Apple II).
+        let setup = filed_by_an_older_reading();
+        let registry = setup.registry();
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::Conflict);
+        let preview = safe_matches(&registry);
+        assert_eq!(preview.len(), 1, "{preview:?}");
+        assert_eq!(preview[0].platform, "Game Boy Color");
+        apply_safe_matches(&setup.config, &setup.revision(), &registry, &preview).unwrap();
+        let registry = setup.registry();
+        assert_eq!(platforms(&registry)[0].1.as_deref(), Some("Game Boy Color"));
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::AlreadySet);
+        // Undo is offered for it, like any other apply.
+        assert!(last_undoable_apply(&registry).is_some());
+    }
+
+    #[test]
+    fn a_system_a_person_chose_is_never_filed_again() {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            let entry = registry.get_mut("gb").unwrap();
+            entry.platform = Some("Game Boy".into());
+            entry.platform_chosen_by_person = true;
+        });
+        let registry = setup.registry();
+        assert_eq!(group_of(&registry, "gb"), RecognitionGroup::Conflict);
+        assert!(safe_matches(&registry).is_empty());
+    }
+
+    #[test]
+    fn a_system_saved_without_a_record_of_who_set_it_is_not_filed_again() {
+        let setup = Setup::new(&[("gb", "gb.dat", "Nintendo - Game Boy Color")]);
+        setup.edit(|registry| {
+            registry.get_mut("gb").unwrap().platform = Some("Game Boy".into());
+        });
+        assert!(safe_matches(&setup.registry()).is_empty());
+    }
+
+    #[test]
+    fn a_persons_undo_of_a_refile_is_not_applied_again_at_the_next_start() {
+        let setup = filed_by_an_older_reading();
+        let registry = setup.registry();
+        let preview = safe_matches(&registry);
+        apply_safe_matches(&setup.config, &setup.revision(), &registry, &preview).unwrap();
+        let batch = last_undoable_apply(&setup.registry()).unwrap().batch;
+        undo_apply(&setup.config, &setup.revision(), &batch).unwrap();
+        assert_eq!(platforms(&setup.registry())[0].1, None);
+        // The start-up apply leaves it alone: the person's Undo sticks.
+        assert!(
+            apply_automatic_matches(&setup.config, &|| true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(platforms(&setup.registry())[0].1, None);
     }
 }

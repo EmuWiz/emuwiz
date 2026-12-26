@@ -130,7 +130,7 @@ managed-DAT candidate and selected-evidence owner's worktrees/refs remain untouc
 ## Recovery and preservation
 
 The complete, independently restore-tested USB bundle remains unchanged:
-`/mnt/usbdrive/emuwiz-git-preservation/20261016-full-history/emuwiz-archivefs-all-refs-20261016.bundle`.
+`/media/games/emuwiz-git-preservation/20261016-full-history/emuwiz-archivefs-all-refs-20261016.bundle`.
 SHA-256: `9d44a755bbfcfb5f73f534ba1f3d66c0b7e0e8371b17beae594aa4db63144285`.
 The original `MANIFEST.tsv` SHA-256 remains
 `29826d9b75c6944564836218ce94fee3b0960aa9d155df120ac94c18815085b4`.
@@ -154,7 +154,7 @@ Recorded closure-evidence digests (source reports remain in the audit ledger):
 
 Exact deletion manifest, independent review, per-item receipts, ref snapshots and
 worktree/Cargo HOLD reasons live in
-`/home/davedap/emuwiz-audit-ledger/2026-10-18-retire-six-historical/`.
+`/home/user/emuwiz-audit-ledger/2026-10-18-retire-six-historical/`.
 The original preservation manifest and closure reports remain intact; the new deletion
 manifest records their hashes. The original upstream GameHacking branch and its local
 remote-tracking ref are outside the local-head/archive-ref retirement scope.
@@ -208,7 +208,7 @@ Completed evidence used, without repeating tests:
   exact resume differs from Undo and is intentionally not restored without current authority.
 
 The exact new manifest and focused independent safety review are retained under
-`/home/davedap/emuwiz-audit-ledger/2026-10-18-retire-newly-closed/`. Its actions delete
+`/home/user/emuwiz-audit-ledger/2026-10-18-retire-newly-closed/`. Its actions delete
 only these four archive refs and one original local head with expected-old SHA checks:
 
 - `refs/archive/emuwiz/2026-10-16/feature/arcade-version-live-data`
@@ -249,4 +249,4 @@ Pinned new closure evidence (paths relative to the external audit ledger):
 | `2026-10-18-disk-only-set-emission/INDEPENDENT_REVIEW.txt` | `d24cd7f856d2db1307b117a2547d80c9044d66586bc98d888f3cc79895947065` |
 | `2026-10-17-blue-history-recovery/validation.txt` | `98adfa950a33a95df696585b208cc6800d27ee1425bc4167c25d813283171510` |
 | `2026-10-17-blue-history-recovery/promotion.txt` | `78a17eceb9f50cc84615b764459eb8b19fd175b10c3800adb2865afd35a29c71` |
-| `/home/davedap/emuwiz-blue-history-recovery-20261017/docs/design/blue-history-recovery-comparison.md` | `d0cbf7d6175ee1e660fafa2ef97f62904aed6d81260e6e6eb44efd4bc381ad79` |
+| `/home/user/emuwiz-blue-history-recovery-20261017/docs/design/blue-history-recovery-comparison.md` | `d0cbf7d6175ee1e660fafa2ef97f62904aed6d81260e6e6eb44efd4bc381ad79` |

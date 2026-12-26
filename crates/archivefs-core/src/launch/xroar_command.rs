@@ -128,7 +128,7 @@ pub fn build_xroar_command_plan(
             LaunchBlockerKind::XRoarFirmwareMissing,
             "required XRoar machine firmware is missing",
         )),
-        FirmwareReadiness::Unknown => blockers.push(blocker(
+        FirmwareReadiness::Unknown | FirmwareReadiness::EmulatorChooses => blockers.push(blocker(
             LaunchBlockerKind::XRoarFirmwareUnavailable,
             "XRoar machine firmware readiness is unknown",
         )),

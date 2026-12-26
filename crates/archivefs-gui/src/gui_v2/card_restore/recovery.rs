@@ -211,6 +211,18 @@ pub(in super::super) fn recover(
 /// Worker: Core's recovery for every unfinished record. Never writes a card;
 /// refused unless PCSX2 is proven closed so the card is judged at rest.
 /// Also says whether anything needs attention.
+/// The cards a recovery can write: those of unfinished restores only. A
+/// finished record's card is not touched, so its drive is not asked (an
+/// unrelated share that does not answer never blocks a recovery).
+fn cards_recovery_may_write(report: &RecordsReport) -> Vec<PathBuf> {
+    report
+        .rows
+        .iter()
+        .filter(|row| matches!(row.kind, RecordKind::Unfinished))
+        .filter_map(|row| row.card_path.clone())
+        .collect()
+}
+
 pub(in super::super) fn recover_run(
     journal_dir: &Path,
     observer: &dyn QuiescenceProvider,
@@ -231,6 +243,11 @@ pub(in super::super) fn recover_run(
         EmulatorQuiescence::Unknown => {
             return Err("EmuWiz could not confirm PCSX2 is closed, so interrupted restores were not checked. Nothing was changed.".into());
         }
+    }
+    // Each card a recovery could write: one fresh look with a time limit
+    // first; a drive that does not answer is refused, never waited on.
+    for card in cards_recovery_may_write(&load_records(journal_dir)) {
+        archivefs_core::bounded_paths::refuse_unless_answering(&card)?;
     }
     let run = recover_all_interrupted_ps2_restores(journal_dir, now_unix_seconds);
     let attention = !run.problems.is_empty()
@@ -424,4 +441,39 @@ pub(in super::super) fn concerns_card(journal_path: &Path, card: &Path) -> bool 
     .flatten()
     .any(|identity| identity.device == live.dev() && identity.inode == live.ino());
     same_path || same_file
+}
+
+#[cfg(test)]
+mod recovery_drive_tests {
+    use super::*;
+
+    fn row(kind: RecordKind, card: &str) -> RecordRow {
+        RecordRow {
+            path: PathBuf::from(format!("/journals/{card}.json")),
+            kind,
+            card_path: Some(PathBuf::from(card)),
+            folder: None,
+            detail: None,
+            review: None,
+        }
+    }
+
+    /// Review C1: only an unfinished restore's card is looked at before a
+    /// recovery; finished, reviewed or undoable records' cards are not.
+    #[test]
+    fn only_unfinished_restores_have_their_card_checked_before_recovery() {
+        let report = RecordsReport {
+            rows: vec![
+                row(RecordKind::Finished, "/net-dead/old.ps2"),
+                row(RecordKind::UndoAvailable, "/net-dead/done.ps2"),
+                row(RecordKind::NeedsReview, "/net-dead/parked.ps2"),
+                row(RecordKind::Unfinished, "/home/me/card.ps2"),
+            ],
+            problems: Vec::new(),
+        };
+        assert_eq!(
+            cards_recovery_may_write(&report),
+            [PathBuf::from("/home/me/card.ps2")]
+        );
+    }
 }

@@ -39,6 +39,18 @@ impl FailureNotice {
         })
     }
 
+    /// The notice as one plain sentence for Game Details: the headline, then
+    /// what was found. Daedalus words it; it holds no raw program output.
+    pub(crate) fn plain_sentence(&self) -> String {
+        std::iter::once(self.headline.as_str())
+            .chain(self.lines.iter().map(String::as_str))
+            .map(|part| part.trim().trim_end_matches('.'))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(". ")
+            + "."
+    }
+
     /// Draws the notice. It owns no button and changes nothing.
     pub(super) fn show(&self, ui: &mut egui::Ui, tone: widgets::StatusTone) {
         widgets::banner(ui, &self.headline, &self.lines.join("\n"), tone);

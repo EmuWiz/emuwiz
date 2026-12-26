@@ -610,12 +610,12 @@ Example:
 
 Instead of:
 
-> Failed — config error: /mnt/usbdrive/games is already configured
+> Failed — config error: /media/games is already configured
 
 show:
 
 > **Folder already added**
-> `/mnt/usbdrive/games` is already part of your library. Nothing changed.
+> `/media/games` is already part of your library. Nothing changed.
 
 ---
 

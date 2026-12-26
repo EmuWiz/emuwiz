@@ -412,6 +412,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Test-only: whether this thread pretends filesystems (then looks through
+/// a gate run on this thread, where the pretence is).
+#[cfg(test)]
+pub(crate) fn filesystem_pretended() -> bool {
+    FILESYSTEM_OVERRIDE.with(|hook| hook.borrow().is_some())
+}
+
 #[cfg(test)]
 fn pretended_filesystem(path: &Path) -> Option<Filesystem> {
     FILESYSTEM_OVERRIDE.with(|hook| hook.borrow().as_ref().and_then(|hook| hook(path)))

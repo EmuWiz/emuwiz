@@ -98,6 +98,44 @@ pub(crate) fn has_ps2_cheats_on(request: &Pcsx2LaunchRequest) -> bool {
     })
 }
 
+/// Whether a PlayStation 2 disc of exactly `size` bytes may have cheats turned
+/// on in Game Details: a game with saved cheats has exactly that size. Known
+/// before a disc in a ZIP is unpacked (the size is in the ZIP's directory); a
+/// size that matches is treated as "may", and the exact check follows unpacking.
+pub(crate) fn ps2_cheats_may_be_on_for_size(size: u64) -> bool {
+    let Ok(root) = CheatStore::default_root() else {
+        return false;
+    };
+    let Ok(store) = CheatStore::open(&root) else {
+        return false;
+    };
+    store
+        .all_games()
+        .is_ok_and(|games| cheat_size_matches(games.iter().map(|(key, _)| key.size), size))
+}
+
+/// The decision, without a store: a disc of `size` bytes may have cheats when a
+/// game with saved cheats has exactly that size.
+pub(crate) fn cheat_size_matches(
+    sizes_with_cheats: impl IntoIterator<Item = u64>,
+    size: u64,
+) -> bool {
+    sizes_with_cheats.into_iter().any(|have| have == size)
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::cheat_size_matches;
+
+    #[test]
+    fn a_disc_is_refused_only_when_a_game_with_cheats_has_its_size() {
+        let sizes = [4_700_000_000_u64, 1_000_000_000];
+        assert!(cheat_size_matches(sizes, 4_700_000_000));
+        assert!(!cheat_size_matches(sizes, 4_700_000_001));
+        assert!(!cheat_size_matches([], 4_700_000_000));
+    }
+}
+
 /// Start the same game again without one cheat (owner 2026-12-13: an Off
 /// that cannot be live is a controlled restart).
 #[derive(Debug, Clone, PartialEq, Eq)]

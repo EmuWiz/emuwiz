@@ -314,19 +314,54 @@ fn portable_installs(around: &Surroundings, guard: &Guard) -> BTreeSet<(StateEmu
     found
 }
 
+/// Whether the storage under `path` answers, looked at through the reading
+/// check's gate (directly outside a check). Not answering or disconnected is
+/// noted for the check, which names the place and keeps its saves.
+fn answers(path: &Path) -> bool {
+    use crate::bounded_paths::{Storage as Answer, note_unreachable, storage_of};
+    match storage_of(path) {
+        why @ (Answer::NotAnswering | Answer::Disconnected) => {
+            note_unreachable(path, why);
+            false
+        }
+        _ => true,
+    }
+}
+
+/// [`answers`] for a path the mount table (by its spelling, no look) calls
+/// local; other storage is left to the guard's own rules (it is not read),
+/// so a silent share is never touched here.
+fn answers_where_local(guard: &Guard, path: &Path) -> bool {
+    guard.mounts().storage_as_spelt(path) != Storage::Local || answers(path)
+}
+
+/// What is in `folder`, listed through the reading check's gate.
+fn entries_of(folder: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
+    match crate::bounded_paths::list_folder(folder) {
+        crate::bounded_paths::Looked::Answered(listed) => listed,
+        crate::bounded_paths::Looked::NotAnswering => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "its drive did not answer in time",
+        )),
+    }
+}
+
 /// Lower-case names and paths of what is in a folder on local storage.
 fn listed(folder: &Path, guard: &Guard) -> Vec<(String, PathBuf)> {
-    if !guard.is_local(folder) {
+    // Through the check's gate before is_local looks at it (review X2).
+    if !answers_where_local(guard, folder) || !guard.is_local(folder) {
         return Vec::new();
     }
-    fs::read_dir(folder)
+    entries_of(folder)
         .into_iter()
         .flatten()
-        .flatten()
         .take(512)
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            (name, entry.path())
+        .map(|(path, _)| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            (name, path)
         })
         .collect()
 }
@@ -335,13 +370,17 @@ fn listed(folder: &Path, guard: &Guard) -> Vec<(String, PathBuf)> {
 /// (a portable install). Follows the link a launcher name usually is, on
 /// local storage only.
 fn portable_folder(executable: &Path, marker: &str, guard: &Guard) -> Option<PathBuf> {
-    if !guard.is_local(executable) {
+    // Through the check's gate first (review X2): a launcher that is a link
+    // to a local drive that does not answer holds up nothing.
+    if !answers_where_local(guard, executable) || !guard.is_local(executable) {
         return None;
     }
     let real = fs::canonicalize(executable).ok()?;
     let folder = real.parent()?;
     let marker = folder.join(marker);
-    (fs::metadata(&real).is_ok_and(|meta| meta.is_file())
+    (answers_where_local(guard, &real)
+        && fs::metadata(&real).is_ok_and(|meta| meta.is_file())
+        && answers_where_local(guard, &marker)
         && guard.is_local(&marker)
         && fs::metadata(&marker).is_ok_and(|meta| meta.is_file()))
     .then(|| folder.to_path_buf())
@@ -444,6 +483,37 @@ pub fn plain_code(code: &str) -> String {
         .collect()
 }
 
+/// Why a folder was skipped: its drive did not answer in time.
+pub const DID_NOT_ANSWER_NOW: &str =
+    "its drive did not answer in time, so it was not read now; nothing was changed";
+/// Why a folder was skipped: its drive is disconnected.
+pub const DISCONNECTED_NOW: &str =
+    "its drive is disconnected, so it was not read now; nothing was changed";
+
+/// The folders a reading under `gate` left unread because their drive did
+/// not answer or is disconnected, as skipped folders (each once).
+pub fn note_unreachable_as_skipped(
+    gate: &crate::bounded_paths::PathGate,
+    guard: &Guard,
+    skipped: &mut Vec<SkippedFolder>,
+) {
+    for (path, why) in gate.not_answering() {
+        if skipped.iter().any(|known| known.path == path) {
+            continue;
+        }
+        skipped.push(SkippedFolder {
+            storage: guard.mounts().storage_as_spelt(&path),
+            what: "Save or save folder".into(),
+            because: if why == crate::bounded_paths::Storage::Disconnected {
+                DISCONNECTED_NOW
+            } else {
+                DID_NOT_ANSWER_NOW
+            },
+            path,
+        });
+    }
+}
+
 /// A save folder that was not looked into.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct SkippedFolder {
@@ -459,6 +529,12 @@ impl SaveLibrary {
     /// [`Self::skipped`], except that an unset folder that is simply not
     /// there (`chosen` false, and no link leads there) is not worth a word.
     fn may_read(&mut self, guard: &Guard, path: &Path, what: &str, chosen: bool) -> bool {
+        // Local drives can hang too: looked at through the reading check's
+        // gate before place() looks at every folder on the way; one not
+        // answering is named and kept.
+        if !answers_where_local(guard, path) {
+            return false;
+        }
         let place = guard.place(path);
         if place.storage == Storage::Local {
             return true;
@@ -483,6 +559,11 @@ type Refused = std::cell::RefCell<BTreeSet<(PathBuf, Storage, &'static str)>>;
 /// Whether a path may be read, noting in `refused` each one that may not.
 fn allowed_by<'a>(guard: &'a Guard, refused: &'a Refused) -> impl Fn(&Path) -> bool + 'a {
     move |path: &Path| {
+        // Through the check's gate first: place() looks at every folder on
+        // the way, and a local drive can hang too.
+        if !answers_where_local(guard, path) {
+            return false;
+        }
         let place = guard.place(path);
         if place.storage != Storage::Local && (!place.absent || place.through_link) {
             refused
@@ -568,7 +649,11 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
             library.save_folders.push(profile.root.clone());
             continue;
         }
-        if !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir()) {
+        let root = profile.root.clone();
+        let is_folder = crate::bounded_paths::look(&profile.root, move || {
+            fs::metadata(root).is_ok_and(|meta| meta.is_dir())
+        });
+        if is_folder != crate::bounded_paths::Looked::Answered(true) {
             continue;
         }
         match profile_folders(profile, &mut *library, guard) {
@@ -649,6 +734,9 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
         }
         // RetroArch's states are not read: named, never taken for "none".
         for folder in states_folders {
+            if !answers_where_local(guard, &folder) {
+                continue;
+            }
             let place = guard.place(&folder);
             if !place.absent && !library.not_read.iter().any(|known| known.path == folder) {
                 library.not_read.push(SkippedFolder {
@@ -671,15 +759,10 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
             &allowed,
         ));
         // Saves sorted into a folder per core, as in the usual place.
-        for sub_folder in fs::read_dir(&folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .take(512)
-        {
-            if sub_folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+        for (sub_folder, is_folder) in entries_of(&folder).into_iter().flatten().take(512) {
+            if is_folder {
                 found.extend(discovery::find_cards_in_where(
-                    &sub_folder.path(),
+                    &sub_folder,
                     Some("RetroArch"),
                     &allowed,
                 ));
@@ -772,6 +855,9 @@ fn profile_folders(
             let named = setting(&text, "MemoryCards", "Directory")?;
             let folder = profile.root.join(named.as_deref().unwrap_or("memcards"));
             library.save_folders.push(folder.clone());
+            if !answers_where_local(guard, &folder) {
+                return Ok(folders);
+            }
             let place = guard.place(&folder);
             // Looked at by the shared rules below, so only on local storage.
             if place.storage == Storage::Local || (place.absent && !place.through_link) {
@@ -881,9 +967,11 @@ fn read_states(
     library: &mut SaveLibrary,
     allowed: &dyn Fn(&Path) -> bool,
 ) {
-    let entries = match fs::read_dir(folder) {
+    let entries = match entries_of(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        // Not answering: already noted for the check, which names it.
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return,
         Err(error) => {
             library
                 .problems
@@ -891,7 +979,7 @@ fn read_states(
             return;
         }
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let mut paths: Vec<PathBuf> = entries.into_iter().map(|(path, _)| path).collect();
     paths.sort();
     if paths.len() > MAX_STATES {
         library.problems.push(format!(

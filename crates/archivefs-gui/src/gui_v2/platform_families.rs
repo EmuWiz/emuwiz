@@ -188,6 +188,8 @@ pub(super) const FAMILIES: &[Family] = &[
         members: &[
             "Philips CD-i",
             "Videopac",
+            "VC 4000",
+            "Sega Beena",
             "ColecoVision",
             "Intellivision",
             "Vectrex",

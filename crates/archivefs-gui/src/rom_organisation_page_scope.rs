@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use archivefs_core::Database;
 use archivefs_core::dat::rom_organisation::{OrganisationCandidate, OrganisationMode};
 use archivefs_core::job_progress::ProgressReporter;
+use archivefs_core::platform::display_name_for;
 use archivefs_core::platform::identity::{PlatformIdentityResolution, resolve_platform_identity};
 
 use super::{NameChoice, RommTitles, choose_name, hint_gate};
@@ -53,6 +54,12 @@ pub(crate) enum OrganisationScope {
     Folders(Vec<PathBuf>),
 }
 
+/// The systems as people know them; `names` holds the stored ids.
+fn shown_names(names: &BTreeSet<String>) -> String {
+    let names: Vec<_> = names.iter().map(|name| display_name_for(name)).collect();
+    names.join(", ")
+}
+
 impl OrganisationScope {
     /// Stage B (owner 2026-11-26): "Make the active platform, folder and
     /// rename scope unmistakable." One line naming what kind of scope is
@@ -65,7 +72,7 @@ impl OrganisationScope {
             Some(Self::Platforms { names, games }) => format!(
                 "Renaming platform{} {} ({} game{}). {KEEP}",
                 if names.len() == 1 { "" } else { "s" },
-                names.iter().cloned().collect::<Vec<_>>().join(", "),
+                shown_names(names),
                 games.len(),
                 if games.len() == 1 { "" } else { "s" },
             ),
@@ -98,7 +105,7 @@ impl OrganisationScope {
             ),
             Self::Platforms { names, games } => format!(
                 "{} ({})",
-                names.iter().cloned().collect::<Vec<_>>().join(", "),
+                shown_names(names),
                 plural(games.len(), "game", "games")
             ),
             Self::Folders(folders) => match folders.as_slice() {
@@ -155,15 +162,47 @@ pub(crate) struct ScopeEnumeration {
 }
 
 /// The device a path's own object is on (`lstat`, never following a link).
-/// A test may pretend another device for a path.
+/// The device of `path` from metadata already in hand (a test may pretend
+/// another device for a path): no second look that could fail.
+fn device_from(path: &Path, metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(test)]
+    if let Some(device) = DEVICE_OVERRIDE.with(|hook| hook.borrow().as_ref().and_then(|f| f(path)))
+    {
+        return device;
+    }
+    // Only a test looks at the path itself.
+    let _ = path;
+    use std::os::unix::fs::MetadataExt;
+    metadata.dev()
+}
+
+/// A test may pretend another device for a path, or a look that fails.
 fn device_of(path: &Path) -> std::io::Result<u64> {
+    #[cfg(test)]
+    if DEVICE_LOOK_FAILS.with(|fails| {
+        fails
+            .borrow()
+            .as_ref()
+            .is_some_and(|under| path.starts_with(under))
+    }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "its drive did not answer",
+        ));
+    }
     #[cfg(test)]
     if let Some(device) = DEVICE_OVERRIDE.with(|hook| hook.borrow().as_ref().and_then(|f| f(path)))
     {
         return Ok(device);
     }
     use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::symlink_metadata(path)?.dev())
+    match super::gated_symlink_metadata(path) {
+        Some(found) => Ok(found?.dev()),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "its drive did not answer",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +211,10 @@ type DeviceOverride = Option<Box<dyn Fn(&Path) -> Option<u64>>>;
 #[cfg(test)]
 thread_local! {
     pub(crate) static DEVICE_OVERRIDE: std::cell::RefCell<DeviceOverride> =
+        const { std::cell::RefCell::new(None) };
+    /// Separate device looks under this path fail (a drive that stopped
+    /// answering after the entry itself was looked at).
+    pub(crate) static DEVICE_LOOK_FAILS: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -185,10 +228,21 @@ fn containing_source<'a>(path: &Path, sources: &'a [(PathBuf, PathBuf)]) -> Opti
         .map(|(_, canonical)| canonical.as_path())
 }
 
+/// `canonicalize` through this thread's storage gate (`None`: the drive did
+/// not answer).
+fn gated_canonicalize(path: &Path) -> Option<std::io::Result<PathBuf>> {
+    use archivefs_core::bounded_paths::{Looked, look};
+    let asked = path.to_path_buf();
+    match look(path, move || std::fs::canonicalize(&asked)) {
+        Looked::Answered(found) => Some(found),
+        Looked::NotAnswering => None,
+    }
+}
+
 fn canonical_sources(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
     sources
         .iter()
-        .filter_map(|source| Some((source.clone(), std::fs::canonicalize(source).ok()?)))
+        .filter_map(|source| Some((source.clone(), gated_canonicalize(source)?.ok()?)))
         .collect()
 }
 
@@ -238,7 +292,11 @@ fn check_listed(
             }
             progress.tick(position as u64);
         }
-        let metadata = match std::fs::symlink_metadata(&game.path) {
+        let Some(looked) = super::gated_symlink_metadata(&game.path) else {
+            found.incomplete.push(super::did_not_answer(&game.path));
+            continue;
+        };
+        let metadata = match looked {
             Ok(metadata) => metadata,
             Err(_) if !strict && game.known_missing => {
                 found.not_on_disk.push(game.path.clone());
@@ -260,10 +318,16 @@ fn check_listed(
         }
         // The parent is canonicalised, never the file: a file that is itself
         // a link is refused above.
-        let parent = game
-            .path
-            .parent()
-            .and_then(|p| std::fs::canonicalize(p).ok());
+        let parent = match game.path.parent().map(gated_canonicalize) {
+            Some(None) => {
+                // Its folder's drive did not answer: that says nothing about
+                // where the game is, so it is named as such.
+                found.incomplete.push(super::did_not_answer(&game.path));
+                continue;
+            }
+            Some(Some(resolved)) => resolved.ok(),
+            None => None,
+        };
         let Some(source) = parent
             .as_deref()
             .and_then(|parent| containing_source(parent, sources))
@@ -274,10 +338,20 @@ fn check_listed(
             ));
             continue;
         };
-        let source_device = *source_devices
+        let Some(source_device) = *source_devices
             .entry(source.to_path_buf())
-            .or_insert_with(|| device_of(source).ok());
-        if device_of(&game.path).ok() != source_device || source_device.is_none() {
+            .or_insert_with(|| device_of(source).ok())
+        else {
+            // The source folder itself could not be looked at: incomplete,
+            // never "another filesystem" (which would not block Apply).
+            found.incomplete.push(format!(
+                "{} could not be checked: its source folder {} did not answer or could not be read",
+                game.path.display(),
+                source.display()
+            ));
+            continue;
+        };
+        if device_from(&game.path, &metadata) != source_device {
             found.other_filesystems.push(game.path.clone());
             continue;
         }
@@ -307,7 +381,11 @@ fn walk_folders(
     let mut seen = 0_u64;
     let mut roots = Vec::new();
     for folder in folders {
-        let canonical = match std::fs::canonicalize(folder) {
+        let Some(resolved) = gated_canonicalize(folder) else {
+            found.incomplete.push(super::did_not_answer(folder));
+            continue;
+        };
+        let canonical = match resolved {
             Ok(canonical) => canonical,
             Err(error) => {
                 found.incomplete.push(format!(
@@ -346,24 +424,28 @@ fn walk_folders(
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return None;
             }
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) => {
+            let entries = match super::gated_listing(&dir, None, cancel) {
+                super::Listed::Entries(entries) | super::Listed::Cut(entries) => entries,
+                super::Listed::Cancelled => return None,
+                super::Listed::Failed(error) => {
                     found
                         .incomplete
                         .push(format!("could not read {}: {error}", dir.display()));
                     continue;
                 }
+                super::Listed::NotAnswering => {
+                    found.incomplete.push(super::did_not_answer(&dir));
+                    continue;
+                }
             };
             for entry in entries {
-                let Ok(entry) = entry else {
+                let Some((path, metadata)) = entry else {
                     found
                         .incomplete
                         .push(format!("could not read an entry in {}", dir.display()));
                     continue;
                 };
-                let path = entry.path();
-                let metadata = match std::fs::symlink_metadata(&path) {
+                let metadata = match metadata {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         found
@@ -384,7 +466,7 @@ fn walk_folders(
                         archive_id: None,
                     });
                 } else if metadata.is_dir() {
-                    if device_of(&path).ok() != Some(root_device) {
+                    if device_from(&path, &metadata) != root_device {
                         found.other_filesystems.push(path);
                     } else if depth < MAX_FOLDER_DEPTH {
                         queue.push((path, depth + 1));
@@ -585,7 +667,7 @@ impl RenameGroup {
 
 /// The group of one row. "Needs verification" is not a failure: the game has
 /// no current check (never checked, or its check went stale), and checking it
-/// again in DAT Management can make it ready.
+/// again in DAT Catalogues can make it ready.
 /// The evidence-first planner holds back every ready rename that has no raw
 /// SHA-1 from a current catalogue check as "Needs verification". When the
 /// name is not a verified catalogue name at all (a RomM title, or a name the
@@ -702,15 +784,31 @@ pub(crate) struct ScopePicker {
 impl ScopePicker {
     /// Adds the typed folder when it is inside a configured source folder.
     pub(crate) fn add_folder(&mut self, configured_sources: &[PathBuf]) {
+        // Pressed on the GUI thread: every look goes through a storage gate,
+        // so a source on a drive that does not answer costs one short wait,
+        // never the whole window.
+        let gate = super::walk_gate();
+        archivefs_core::bounded_paths::with_gate(&gate, || {
+            self.add_folder_gated(configured_sources)
+        });
+    }
+
+    fn add_folder_gated(&mut self, configured_sources: &[PathBuf]) {
         let typed = PathBuf::from(self.folder_draft.trim());
         let sources = canonical_sources(configured_sources);
-        self.folder_error = match std::fs::canonicalize(&typed) {
-            Err(error) => Some(format!("{} could not be opened ({error})", typed.display())),
-            Ok(canonical) if containing_source(&canonical, &sources).is_none() => Some(format!(
-                "{} is not inside one of your configured source folders",
+        self.folder_error = match gated_canonicalize(&typed) {
+            None => Some(format!(
+                "The drive with {} did not answer, so it was not added. Try again once it answers.",
                 typed.display()
             )),
-            Ok(_) => {
+            Some(Err(error)) => Some(format!("{} could not be opened ({error})", typed.display())),
+            Some(Ok(canonical)) if containing_source(&canonical, &sources).is_none() => {
+                Some(format!(
+                    "{} is not inside one of your configured source folders",
+                    typed.display()
+                ))
+            }
+            Some(Ok(_)) => {
                 if !self.folders.contains(&typed) {
                     self.folders.push(typed);
                 }

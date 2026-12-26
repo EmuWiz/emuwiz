@@ -294,7 +294,9 @@ pub fn preflight_ppsspp_launch(
         .ok_or_else(|| {
             preflight_error(
                 PpssppLaunchPreflightErrorKind::ProfileNotFound,
-                "no freshly discovered PPSSPP profile matches the requested profile id",
+                crate::managed_emulator_install::beside::first_start_sentence("ppsspp").unwrap_or(
+                    "no freshly discovered PPSSPP profile matches the requested profile id",
+                ),
             )
         })?;
 
@@ -640,6 +642,22 @@ pub struct LaunchedPpssppProcess {
     pub pid: u32,
     pub command_facts: PpssppLaunchCommandFacts,
     watched: WatchedProcess,
+    /// A disc unpacked from a ZIP for this play: held while PPSSPP runs and
+    /// removed when its exit is seen.
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl Drop for LaunchedPpssppProcess {
+    /// Closing EmuWiz while PPSSPP still plays from an unpacked copy must not
+    /// take the disc away: the copy stays, and a later sweep removes it once no
+    /// process has it open.
+    fn drop(&mut self) {
+        if self.watched.is_running()
+            && let Some(copy) = self.staged.take()
+        {
+            std::mem::forget(copy);
+        }
+    }
 }
 
 impl LaunchedPpssppProcess {
@@ -647,6 +665,9 @@ impl LaunchedPpssppProcess {
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
+        if self.watched.poll().is_some() {
+            self.staged = None;
+        }
         self.watched.poll()
     }
 
@@ -672,6 +693,66 @@ pub fn spawn_ppsspp(
         pid: watched.pid,
         command_facts: facts,
         watched,
+        staged: None,
+    })
+}
+
+/// Starts PPSSPP on a disc image unpacked from a ZIP (see
+/// [`crate::disc_zip_stage`]), through exactly the checks of a loose `.iso`.
+/// The disc ID is read from the unpacked image (a ZIP cannot give it); when the
+/// library knows the game's ID, the two must agree, or nothing is started. PPSSPP
+/// keeps saves and save states by the game's disc ID in its own memory-stick
+/// folder, never by the file's path or name, so the copy's name and place do
+/// not matter to them. The copy is held by the returned process and removed
+/// when it exits.
+pub fn launch_ppsspp_from_zip(
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    profile: &crate::patch_manager::PpssppProfile,
+    roots: &PpssppProfileDiscoveryRoots,
+    known_disc_id: Option<&str>,
+) -> Result<LaunchedPpssppProcess, String> {
+    let request = ppsspp_zip_request(staged.path(), profile)?;
+    crate::launch::duckstation_execution::check_known_serial(
+        known_disc_id,
+        &request.expected_psp_disc_id,
+    )?;
+    let mut process =
+        preflight_and_launch_ppsspp(&request, roots).map_err(|error| format!("{error:?}"))?;
+    process.staged = Some(staged);
+    Ok(process)
+}
+
+/// The launch request for the disc unpacked from a ZIP. Starts nothing.
+pub fn ppsspp_zip_request(
+    iso: &Path,
+    profile: &crate::patch_manager::PpssppProfile,
+) -> Result<PpssppLaunchRequest, String> {
+    let report = crate::launch::linked_content::inspect_row_identity(
+        iso,
+        Some(PPSSPP_SUPPORTED_PLATFORM_ID),
+    );
+    let (status, facts) = canonical_identity_from_game_report(&report);
+    let CanonicalIdentityStatus::Resolved(identity) = status else {
+        return Err("the disc in this ZIP could not be identified as a PSP game".into());
+    };
+    let disc_id = facts
+        .iter()
+        .find_map(|fact| match fact {
+            VerifiedIdentityFact::PspDiscId(value) => Some(value.clone()),
+            _ => None,
+        })
+        .ok_or("the disc in this ZIP has no readable PSP disc ID")?;
+    let binding = resolve_ppsspp_native_launch_binding(profile)
+        .map_err(|error| format!("{:?}: {}", error.kind, error.detail))?;
+    Ok(PpssppLaunchRequest {
+        selected_content_path: iso.to_path_buf(),
+        expected_platform_id: identity.platform_id.clone(),
+        expected_game_key: identity.game_key.clone(),
+        expected_psp_disc_id: disc_id,
+        expected_standalone_pbp_sha256: None,
+        profile_id: profile.profile_id.clone(),
+        expected_executable: binding.executable,
+        expected_installation: binding.installation,
     })
 }
 

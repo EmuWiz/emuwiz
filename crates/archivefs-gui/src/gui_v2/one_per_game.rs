@@ -513,15 +513,18 @@ fn inputs(library: &Library, sources: &Sources) -> Vec<GameInput> {
 /// The MAME EmuWiz launches, or the one on the search path.
 pub(crate) fn mame_program() -> Option<PathBuf> {
     use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
-    EmulatorPathOverrides::load()
-        .executable(OverridableEmulator::Mame)
-        .map(std::path::Path::to_path_buf)
-        .or_else(|| {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .filter(|folder| folder.is_absolute())
-                .map(|folder| folder.join("mame"))
-                .find(|file| file.is_file())
-        })
+    let overrides = EmulatorPathOverrides::load();
+    // A program the player chose (or two different ones, still to be settled)
+    // is never replaced by whatever the search path holds.
+    match overrides.program(OverridableEmulator::Mame) {
+        crate::emulator_setup_overrides::ProgramState::Use(Some(path)) => return Some(path),
+        crate::emulator_setup_overrides::ProgramState::Use(None) => {}
+        _ => return None,
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join("mame"))
+        .find(|file| file.is_file())
 }
 
 /// The folders that hold the library's arcade sets, and the MAME to ask.
@@ -1256,7 +1259,10 @@ impl App {
         let index = self.one_per_game.index()?.clone();
         if let Some((group, member)) = self.one_per_game.group_member_row(game) {
             let member = &group.members[member];
-            let text = format!("Also on {}", member.platform);
+            let text = format!(
+                "Also on {}",
+                archivefs_core::platform::display_name_for(&member.platform)
+            );
             ui.add(
                 egui::Label::new(
                     RichText::new(text)

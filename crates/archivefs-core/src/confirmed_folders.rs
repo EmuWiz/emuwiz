@@ -31,7 +31,7 @@ use crate::catalogue_health::SourceRootBinding;
 use crate::database::confirmed_folders::{
     BATCH_PAUSE, ConfirmOutcome, FolderGame, WRITE_BATCH, format_fits,
 };
-use crate::database::{CONFIRMED_FOLDER_SOURCE, Database};
+use crate::database::{CONFIRMED_FOLDER_SOURCE, Database, FOLDER_NAME_AUTO_SOURCE};
 
 pub const FILE_NAME: &str = "confirmed-platform-folders.json";
 /// The version before the last change.
@@ -44,6 +44,10 @@ pub struct Rule {
     /// The folder's storage when it was confirmed.
     pub binding: Option<SourceRootBinding>,
     pub confirmed_at_unix: u64,
+    /// Set by EmuWiz from the folder's own name, not by the person.
+    /// Kept in its own file ([`AUTO_FILE_NAME`]), never in the person's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_name: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +71,35 @@ pub fn store_path(database_path: &Path) -> PathBuf {
     database_path.with_file_name(FILE_NAME)
 }
 
+/// The folders EmuWiz confirmed by itself from their own name. A separate
+/// file, so an older version that reads only the person's file never mistakes
+/// them for the person's choices.
+pub const AUTO_FILE_NAME: &str = "folder-name-rules.json";
+
+fn auto_path(store: &Path) -> PathBuf {
+    store.with_file_name(AUTO_FILE_NAME)
+}
+
+/// The person's rules and, after them, the automatic ones.
 pub fn load(store: &Path) -> crate::Result<Rules> {
+    let mut rules = load_file(store)?;
+    let auto = load_file(&auto_path(store))?;
+    // A folder in the person's file is theirs: an automatic rule for it (left
+    // by going back to an older version and returning) is not read.
+    let persons: Vec<PathBuf> = rules.rules.iter().map(|rule| rule.folder.clone()).collect();
+    rules.rules.extend(
+        auto.rules
+            .into_iter()
+            .filter(|rule| !persons.contains(&rule.folder))
+            .map(|mut rule| {
+                rule.by_name = true;
+                rule
+            }),
+    );
+    Ok(rules)
+}
+
+fn load_file(store: &Path) -> crate::Result<Rules> {
     match std::fs::read_to_string(store) {
         Ok(text) => serde_json::from_str(&text).map_err(|error| {
             crate::ArchiveFsError::Database(format!(
@@ -88,10 +120,37 @@ pub fn load(store: &Path) -> crate::Result<Rules> {
 
 /// Writes the rules atomically, keeping the version before as a backup.
 fn save(store: &Path, rules: &Rules) -> crate::Result<()> {
+    let (auto, person): (Vec<Rule>, Vec<Rule>) =
+        rules.rules.iter().cloned().partition(|rule| rule.by_name);
+    save_file(
+        store,
+        &Rules {
+            version: rules.version,
+            rules: person,
+        },
+    )?;
+    let auto_store = auto_path(store);
+    if auto.is_empty() && !auto_store.exists() {
+        return Ok(());
+    }
+    save_file(
+        &auto_store,
+        &Rules {
+            version: rules.version,
+            rules: auto,
+        },
+    )
+}
+
+fn save_file(store: &Path, rules: &Rules) -> crate::Result<()> {
     let text = serde_json::to_string_pretty(rules)
         .map_err(|error| crate::ArchiveFsError::Database(error.to_string()))?;
     if let Ok(previous) = std::fs::read_to_string(store) {
-        let backup = store.with_file_name(format!("{FILE_NAME}{BACKUP_SUFFIX}"));
+        let name = store.file_name().map_or_else(
+            || FILE_NAME.to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let backup = store.with_file_name(format!("{name}{BACKUP_SUFFIX}"));
         crate::atomic_write_text(&backup, &previous)?;
     }
     crate::atomic_write_text(store, &text)
@@ -173,8 +232,46 @@ pub fn confirm(
     store: &Path,
     folders: &[(PathBuf, String)],
 ) -> crate::Result<Applied> {
-    let rules = save_rules_for(store, folders)?;
+    let rules = save_rules_for(store, folders, false)?;
     apply_rules(database, &rules.rules)
+}
+
+/// [`confirm`] for folders whose own name is the system's: stored as a
+/// confirmation by name, which lets shared-format files start but is never
+/// the person's choice and never vouches for a disc's identity.
+pub fn confirm_by_name(
+    database: &mut Database,
+    store: &Path,
+    folders: &[(PathBuf, String)],
+) -> crate::Result<Applied> {
+    let rules = save_rules_for(store, folders, true)?;
+    apply_rules(database, &rules.rules)
+}
+
+/// [`confirm_by_name`] that stops between two write steps when `stop` is set:
+/// what was written stays, and the result has `cancelled` set.
+pub fn confirm_by_name_stoppable(
+    database: &mut Database,
+    store: &Path,
+    folders: &[(PathBuf, String)],
+    stop: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(ConfirmProgress),
+) -> crate::Result<Applied> {
+    let rules = save_rules_for(store, folders, true)?;
+    apply_rules_with(database, &rules.rules, Some((stop, progress)))
+}
+
+/// [`apply`] that stops between two write steps when `stop` is set.
+pub fn apply_stoppable(
+    database: &mut Database,
+    store: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> crate::Result<Applied> {
+    let rules = load(store)?;
+    if rules.rules.is_empty() {
+        return Ok(Applied::default());
+    }
+    apply_rules_with(database, &rules.rules, Some((stop, &mut |_| {})))
 }
 
 /// How far a bulk confirmation has got, for a progress bar.
@@ -201,7 +298,7 @@ pub fn confirm_with_progress(
     progress: &mut dyn FnMut(ConfirmProgress),
 ) -> crate::Result<Applied> {
     let before = load(store)?;
-    let rules = save_rules_for(store, folders)?;
+    let rules = save_rules_for(store, folders, false)?;
     let mut applied = apply_rules_with(database, &rules.rules, Some((cancel, progress)))?;
     if applied.cancelled {
         let touched: Vec<PathBuf> = folders.iter().map(|(folder, _)| folder.clone()).collect();
@@ -222,7 +319,11 @@ pub fn confirm_with_progress(
     Ok(applied)
 }
 
-fn save_rules_for(store: &Path, folders: &[(PathBuf, String)]) -> crate::Result<Rules> {
+fn save_rules_for(
+    store: &Path,
+    folders: &[(PathBuf, String)],
+    by_name: bool,
+) -> crate::Result<Rules> {
     let mut rules = load(store)?;
     let now = crate::dat::sources::now_unix();
     for (folder, platform) in folders {
@@ -244,6 +345,7 @@ fn save_rules_for(store: &Path, folders: &[(PathBuf, String)]) -> crate::Result<
             platform: platform.clone(),
             binding: Some(binding),
             confirmed_at_unix: now,
+            by_name,
         });
     }
     rules.version = 1;
@@ -360,7 +462,13 @@ fn apply_rules_with(
             let outcomes = database.write_batch(|database| {
                 batch
                     .iter()
-                    .map(|game| database.confirm_folder_platform(game.archive_id, &rule.platform))
+                    .map(|game| {
+                        database.confirm_folder_platform(
+                            game.archive_id,
+                            &rule.platform,
+                            rule.by_name,
+                        )
+                    })
                     .collect::<crate::Result<Vec<_>>>()
             })?;
             for (game, outcome) in batch.iter().zip(outcomes) {
@@ -427,6 +535,9 @@ pub struct Candidate {
     /// Games in it whose folder suggests a different system: the folder is
     /// mixed and is not offered.
     pub mixed: usize,
+    /// Games in it that belong to a folder further in, named for another
+    /// system (`amiga/Arcade/Game.zip`): the folder holds two systems.
+    pub own_folder: usize,
     /// Games whose system was only a guess from the path (or another
     /// folder's confirmation): confirming this folder changes them to this
     /// system. Their own content would not change.
@@ -648,6 +759,7 @@ pub fn preview_with(
                     | crate::database::CUSTOM_FOLDER_ALIAS_SOURCE
                     | crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
                     | CONFIRMED_FOLDER_SOURCE
+                    | FOLDER_NAME_AUTO_SOURCE
             )
         })
     }) {
@@ -656,10 +768,12 @@ pub fn preview_with(
         };
         let folder = match source.as_str() {
             crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE => game.source_root.clone(),
-            CONFIRMED_FOLDER_SOURCE => match nearest(&rules, &game.path) {
-                Some(rule) => rule.folder.clone(),
-                None => continue,
-            },
+            CONFIRMED_FOLDER_SOURCE | FOLDER_NAME_AUTO_SOURCE => {
+                match nearest(&rules, &game.path) {
+                    Some(rule) => rule.folder.clone(),
+                    None => continue,
+                }
+            }
             _ => platform_folder(game, platform),
         };
         let entry = found
@@ -674,6 +788,7 @@ pub fn preview_with(
                 left_out: 0,
                 conflicts: 0,
                 mixed: 0,
+                own_folder: 0,
                 replaced: 0,
                 reach: Reach::NotAnswering,
             });
@@ -699,6 +814,7 @@ pub fn preview_with(
                 platform: platform.clone(),
                 binding: None,
                 confirmed_at_unix: 0,
+                by_name: false,
             });
         }
         let mut count = Candidate {
@@ -706,6 +822,7 @@ pub fn preview_with(
             left_out: 0,
             conflicts: 0,
             mixed: 0,
+            own_folder: 0,
             replaced: 0,
             ..found[&(folder.clone(), platform.clone())].clone()
         };
@@ -716,7 +833,7 @@ pub fn preview_with(
             // The one decision confirming makes for this game.
             match fate(game, &after, &folder, &platform) {
                 Fate::NotCovered | Fate::Already => {}
-                Fate::OwnFolder => {}
+                Fate::OwnFolder => count.own_folder += 1,
                 Fate::LeftOut => count.left_out += 1,
                 Fate::Kept => count.conflicts += 1,
                 Fate::Change { guess } => {
@@ -741,6 +858,7 @@ pub fn preview_with(
             candidate.left_out = count.left_out;
             candidate.conflicts = count.conflicts;
             candidate.mixed = count.mixed;
+            candidate.own_folder = count.own_folder;
             candidate.replaced = count.replaced;
             candidate.reach = reach(prober, &candidate.folder);
         }
@@ -907,7 +1025,23 @@ pub(crate) fn fate(game: &FolderGame, rules: &[Rule], folder: &Path, platform: &
     if source == crate::database::MANUAL_PLATFORM_SOURCE {
         return Fate::Kept;
     }
+    // A rule made from a folder's name never replaces what a person set.
+    if nearest(rules, &game.path).is_some_and(|rule| rule.by_name)
+        && !crate::database::confirmed_folders::name_may_replace(source)
+    {
+        return if current == platform {
+            Fate::Already
+        } else {
+            Fate::Kept
+        };
+    }
     if source == CONFIRMED_FOLDER_SOURCE && current == platform {
+        return Fate::Already;
+    }
+    if source == FOLDER_NAME_AUTO_SOURCE
+        && current == platform
+        && nearest(rules, &game.path).is_some_and(|rule| rule.by_name)
+    {
         return Fate::Already;
     }
     if crate::database::confirmed_folders::own_content_beats_folder(source) {

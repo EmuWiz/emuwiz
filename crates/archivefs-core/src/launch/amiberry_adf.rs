@@ -727,7 +727,7 @@ fn select_for_key(
     let configs = profile_configs(profile);
     if configs.is_empty() {
         return Err(AmiberryAdfRefusal::Profile(
-            "No Amiberry .uae profile was found. Save one for an ordinary Amiga with your Kickstart, then check again.".into(),
+            "No Amiberry .uae profile was found. In Amiberry, set up an ordinary Amiga with your Kickstart and save it as a configuration, then check again.".into(),
         ));
     }
     let mut reviewed = Vec::new();
@@ -747,7 +747,7 @@ fn select_for_key(
     }
     if !reviewed.is_empty() {
         return Err(AmiberryAdfRefusal::Profile(
-            "Several Amiberry profiles could run this disk; keep one, or set floppy0 to this game in the one to use.".into(),
+            "Several Amiberry profiles could run this disk; keep one, or set floppy0 to this game in the one to use, then check again.".into(),
         ));
     }
     // A Kickstart step is reported as such, so it shows as a firmware blocker.

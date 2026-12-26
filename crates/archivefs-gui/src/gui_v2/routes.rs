@@ -109,7 +109,7 @@ impl Section {
             Self::Artwork => "Artwork, Manuals & Extras",
             Self::Sources => "Sources",
             Self::Romm => "RomM Library",
-            Self::Dat => "DAT Management",
+            Self::Dat => "DAT Catalogues",
             Self::Activity => "Activity",
             Self::History => "History",
             Self::Settings => "Settings",
@@ -432,7 +432,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
             ),
             action(
                 "dat-management",
-                "DAT Management",
+                "DAT Catalogues",
                 "Manage trusted identification data.",
                 Route::Section(Section::Dat),
                 Normal,

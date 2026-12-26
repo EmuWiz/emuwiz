@@ -6,9 +6,9 @@ The synthetic Linux GUI journey **passes** on source candidate
 any authorised promotion are tracked by the candidate pull request; this report
 does not claim that main has been changed.
 
-Worktree: `/home/davedap/emuwiz-job36-artwork`, branch
+Worktree: `/home/user/emuwiz-job36-artwork`, branch
 `qa/job36-artwork-metadata`. Evidence root:
-`/home/davedap/emuwiz-qa-artifacts/job36-artwork/evidence/`.
+`/home/user/emuwiz-qa-artifacts/job36-artwork/evidence/`.
 The disposable profile is in the sibling `profile/` directory. No external
 provider account, copyrighted download or playable commercial game was used.
 

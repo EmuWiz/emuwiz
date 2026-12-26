@@ -316,7 +316,7 @@ pub(crate) fn show_pages(
                     .as_ref()
                     .filter(|(path, _)| Some(path) == focused_archive.as_ref())
                     .map(|(_, result)| result);
-                let gamer_launch_input = app.build_launch_readiness_input(data);
+                let gamer_launch_input = app.build_shown_launch_readiness_input(data);
                 let gamer_play_action =
                     launch_readiness_page::gamer_play_action(&gamer_launch_input);
                 let gamer_resolver_notice = launch_readiness_page::gamer_resolver_notice(
@@ -410,12 +410,17 @@ pub(crate) fn show_pages(
                         );
                     }
                     Some(GamerViewAction::Play(request)) => {
+                        let claim = crate::launch_readiness_page::use_claim(
+                            &gamer_launch_input,
+                            app.emulator_readiness.launch_choices.once.as_ref(),
+                        );
                         request.start(
                             &mut app.launch_retroarch,
                             &mut app.launch_dolphin,
                             &mut app.launch_pcsx2,
                             &mut app.launch_standalone,
                             &mut app.launch_amiga_whdload,
+                            claim,
                         );
                     }
                     Some(GamerViewAction::Operation(request)) => {
@@ -605,7 +610,11 @@ pub(crate) fn show_pages(
             }
 
             if app.view == MainView::CheckGames {
-                app.show_dat_sources_page_mode(ui, false);
+                app.show_dat_sources_page_mode(
+                    ui,
+                    false,
+                    crate::dat_sources_page::front::DatPagePart::All,
+                );
                 return;
             }
             if app.view == MainView::Home && app.ui_mode == GuiMode::Simple {
@@ -740,7 +749,7 @@ pub(crate) fn show_pages(
                         LoadState::Error(_) => None,
                     };
                     match launch_readiness_page::gamer_play_action(
-                        &app.build_launch_readiness_input(live_for_play_target),
+                        &app.build_shown_launch_readiness_input(live_for_play_target),
                     ) {
                         launch_readiness_page::GamerPlayAction::Launch(request) => {
                             Some(request.adapter_name())
@@ -1603,7 +1612,7 @@ pub(crate) fn show_pages(
                 };
                 let results = selected_identity
                     .map(|identity| {
-                        let input = app.build_launch_readiness_input(live);
+                        let input = app.build_shown_launch_readiness_input(live);
                         launch_readiness_page::ready_to_play_result(&input, identity)
                     })
                     .into_iter()

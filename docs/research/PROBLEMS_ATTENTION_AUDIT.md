@@ -85,7 +85,7 @@ artwork) **do not feed "Needs attention" at all** in the current code. They live
 ### Why B exists
 Scan #197 (2026-09-22 16:06) reported `archives_seen = 28,899` against 69,675 in scan #196 and stamped **69,675 rows
 missing in one pass**. Every scan since (#198-#206, through 2026-09-27) sees the same 28,899, all Arcade, although the
-other folders under `/mnt/usbdrive/games` (zxs, snes, gb, gba, ...) exist and are readable (checked with stat). Earlier
+other folders under `/media/games` (zxs, snes, gb, gba, ...) exist and are readable (checked with stat). Earlier
 scans (2026-08-26, 09-02, 09-03, 09-06) stamped a further ~20,000 rows when folders were renamed. **Why scans stopped
 seeing the other systems is not determined here**: reproducing it needs a scan, which writes to the database. It is
 a scanner/scope question, separate from the GUI.

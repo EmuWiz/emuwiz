@@ -36,18 +36,18 @@ Native executable candidates discovered without launching them:
 
 | Adapter | Selected native path | Result |
 |---|---|---|
-| RetroArch | `/home/davedap/.local/bin/retroarch` | installed candidate; no game launch attempted |
-| DuckStation | `/home/davedap/.local/bin/duckstation` | installed candidate; no game launch attempted |
-| RPCS3 | `/home/davedap/.local/bin/rpcs3` | installed candidate; no game launch attempted |
+| RetroArch | `/home/user/.local/bin/retroarch` | installed candidate; no game launch attempted |
+| DuckStation | `/home/user/.local/bin/duckstation` | installed candidate; no game launch attempted |
+| RPCS3 | `/home/user/.local/bin/rpcs3` | installed candidate; no game launch attempted |
 | Dolphin | `/usr/bin/dolphin` | installed candidate; no game launch attempted |
-| MAME | `/home/davedap/.local/bin/mame` | installed candidate; no game launch attempted |
+| MAME | `/home/user/.local/bin/mame` | installed candidate; no game launch attempted |
 | Hatari | `/usr/bin/hatari` | installed candidate; no game launch attempted |
 | FS-UAE | `/usr/bin/fs-uae` | installed candidate; no game launch attempted |
-| xemu | `/home/davedap/.local/bin/xemu` | installed candidate; no game launch attempted |
+| xemu | `/home/user/.local/bin/xemu` | installed candidate; no game launch attempted |
 | ScummVM | `/usr/games/scummvm` | installed candidate; no game launch attempted |
 | DOSBox | `/usr/bin/dosbox` | installed candidate; no game launch attempted |
 | VICE x64 | `/usr/bin/x64` | installed candidate; no game launch attempted |
-| VICE x64sc | `/home/davedap/.local/bin/x64sc` | installed candidate; no game launch attempted |
+| VICE x64sc | `/home/user/.local/bin/x64sc` | installed candidate; no game launch attempted |
 
 Flatpak candidates discovered:
 

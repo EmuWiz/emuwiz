@@ -1246,9 +1246,23 @@ fn artwork_mode_hides_every_favourites_and_collections_control_until_it_ends() {
         app.collections.pending = 0;
         app.collections.scope = Some(5);
         app.router.current = route.clone();
+        // A tall window: in a short panel Play comes first and Favourite
+        // is reached by scrolling, so it is not drawn until it scrolls in.
+        let tall = |app: &mut super::super::App| {
+            context.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(1400.0, 1600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            )
+        };
         let shown = |app: &mut super::super::App| {
-            frame(&context, app, vec![]);
-            let drawn = frame(&context, app, vec![]);
+            tall(app);
+            let drawn = tall(app);
             (super::super::tests::text(&drawn), stars(&drawn).len())
         };
         let (normal, _) = shown(&mut app);
@@ -1257,6 +1271,11 @@ fn artwork_mode_hides_every_favourites_and_collections_control_until_it_ends() {
         app.collections.dialog = super::Dialog::Gone { collection: 5 };
         let (artwork, star_count) = shown(&mut app);
         for label in editing {
+            // The panel's own "Rename" button renames the game's file, not a
+            // collection; a tall window shows it.
+            if label == "Rename" && route == super::super::routes::Route::BrowsePlayGame(2) {
+                continue;
+            }
             assert!(
                 !artwork.iter().any(|s| s == label),
                 "{route:?}: {label} offered while selecting for artwork: {artwork:?}"
@@ -1525,8 +1544,8 @@ fn a_busy_library_says_nothing_changed_only_for_a_change_saved_in_one_step() {
     assert!(add.saved_whole());
     let (shown, details) = super::not_saved(LIBRARY_BUSY, add.saved_whole());
     assert!(shown.starts_with(
-        "EmuWiz could not save this because the library is busy with another task. Nothing \
-         was changed, so your change was not saved."
+        "EmuWiz is saving something else in your library right now. Nothing was changed, so \
+         your change was not saved. Try again in a moment."
     ));
     assert!(!shown.contains("database is locked"));
     assert_eq!(details.as_deref(), Some(LIBRARY_BUSY));
@@ -1548,6 +1567,72 @@ fn a_busy_library_says_nothing_changed_only_for_a_change_saved_in_one_step() {
         assert!(shown.contains("What was saved before this stays; the rest was not saved."));
         assert!(!shown.contains("Nothing was changed"));
     }
+}
+
+#[test]
+fn a_change_refused_while_this_emuwiz_scans_says_the_scan_is_why_and_names_no_other_window() {
+    let (shown, details) = super::not_saved_while(LIBRARY_BUSY, true, Some(12_831));
+    assert_eq!(
+        shown,
+        "EmuWiz is scanning your game folders and can't save this yet. It will work when the \
+         scan finishes (12,831 files looked at so far); you can also Cancel the scan."
+    );
+    assert!(!shown.contains("close any other EmuWiz window"));
+    // The database's own words stay available as the details.
+    assert_eq!(details.as_deref(), Some(LIBRARY_BUSY));
+    assert!(crate::library_busy::is_plain(&shown));
+
+    // A change saved in steps also says what stayed.
+    let (stepped, _) = super::not_saved_while(LIBRARY_BUSY, false, Some(1));
+    assert!(stepped.starts_with(
+        "EmuWiz is scanning your game folders and can't save this yet. It will work when the \
+         scan finishes (1 file looked at so far); you can also Cancel the scan."
+    ));
+    assert!(stepped.ends_with("What was saved before this stays; the rest was not saved."));
+
+    // With no scan running the general sentence stays as it is.
+    let (general, _) = super::not_saved_while(LIBRARY_BUSY, true, None);
+    assert_eq!(general, super::not_saved(LIBRARY_BUSY, true).0);
+    assert!(general.starts_with("EmuWiz is saving something else in your library right now."));
+    assert!(general.contains("close any other EmuWiz window"));
+
+    // An error that is not a busy library is never put down to the scan.
+    let raw = "database error: failed to add the game: FOREIGN KEY constraint failed";
+    assert_eq!(
+        super::not_saved_while(raw, true, Some(12_831)),
+        (format!("That change was not saved: {raw}"), None)
+    );
+}
+
+#[test]
+fn the_sentence_about_a_scan_goes_when_no_scan_runs_any_more() {
+    let library = Arc::new(library());
+    let mut state = State::default();
+    let (shown, details) = super::not_saved_while(LIBRARY_BUSY, true, Some(12_831));
+    state.message = Some(shown.clone());
+    state.details = details;
+
+    // While the scan runs the sentence stays, frame after frame.
+    state.scanning = Some(12_900);
+    state.poll(&library);
+    assert_eq!(state.message.as_deref(), Some(shown.as_str()));
+    assert_eq!(state.details.as_deref(), Some(LIBRARY_BUSY));
+
+    // The scan is over (finished or stopped): nothing on the page still
+    // tells the person to cancel it.
+    state.scanning = None;
+    state.poll(&library);
+    assert_eq!(state.message, None);
+    assert_eq!(state.details, None);
+
+    // The sentence for a library that is busy for another reason names no
+    // scan, so it stays until the person acts.
+    let (general, details) = super::not_saved(LIBRARY_BUSY, true);
+    state.message = Some(general.clone());
+    state.details = details;
+    state.poll(&library);
+    assert_eq!(state.message.as_deref(), Some(general.as_str()));
+    assert_eq!(state.details.as_deref(), Some(LIBRARY_BUSY));
 }
 
 #[test]

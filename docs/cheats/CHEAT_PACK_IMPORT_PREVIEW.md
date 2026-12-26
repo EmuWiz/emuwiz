@@ -5,7 +5,7 @@
 Base: `a5e604e7456c183c9835ac6a3081a981b91a2c03`, verified equal to
 `origin/main` after fetch. Tracked main was clean; existing untracked research
 files in its worktree were left alone. Branch `feature/cheat-pack-import-preview`,
-worktree `/home/davedap/emuwiz-cheat-pack-preview`. Batches 1–4 were inspected
+worktree `/home/user/emuwiz-cheat-pack-preview`. Batches 1–4 were inspected
 read-only for their seams; none were cherry-picked. No provider/network or GUI
 workflow is added.
 

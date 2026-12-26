@@ -67,36 +67,37 @@ pub(super) fn read_members(
                 for info in source.member_infos() {
                     *names.entry(info.path.to_owned()).or_insert(0usize) += 1;
                 }
+                let mut empty = Vec::new();
                 for info in source
                     .member_infos()
                     .filter(|m| m.logical_size == 0 && m.kind.is_regular())
                 {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err("Cancelled while validating empty WHDLoad resources.".into());
-                    }
                     if names.get(info.path) != Some(&1) {
                         return Err(format!(
                             "Ambiguous duplicate empty archive-member path: {}.",
                             info.path
                         ));
                     }
-                    // The audit reader intentionally does not call an empty
-                    // file a game. For an established WHDLoad package, reuse
-                    // its exact bounded decoder and CRC check for resources.
-                    let bytes = source.read_member(info.path, 0, cancel).map_err(|e| {
-                        format!(
-                            "Empty WHDLoad resource {} was not verified: {e}.",
-                            info.path
-                        )
+                    empty.push(info.path);
+                }
+                // The audit reader intentionally does not call an empty file
+                // a game. For an established WHDLoad package, reuse its exact
+                // bounded decoder and CRC check for resources.
+                source.read_members(&empty, 0, cancel, &mut |path, read| {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(
+                            "Cancelled while validating empty WHDLoad resources.".to_string()
+                        );
+                    }
+                    let bytes = read.map_err(|e| {
+                        format!("Empty WHDLoad resource {path} was not verified: {e}.")
                     })?;
                     if !bytes.is_empty() {
-                        return Err(format!(
-                            "Empty WHDLoad resource {} changed size.",
-                            info.path
-                        ));
+                        return Err(format!("Empty WHDLoad resource {path} changed size."));
                     }
-                    verified_empty.insert(info.path.to_owned());
-                }
+                    verified_empty.insert(path.to_owned());
+                    Ok(())
+                })?;
             }
             Box::new(source)
         }

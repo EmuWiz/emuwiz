@@ -44,7 +44,7 @@ class Helpers(M.MaintBase):
             with open(path, "w") as h:
                 h.write("# coordination\n\n| Task | Sole owner | Worktree | PR | Status / dependency |\n|---|---|---|---|---|\n")
         with open(path, "a") as h:
-            h.write(f"| task {os.path.basename(wt)} | davedap-xx | {os.path.basename(wt)} (branch b) | #1 | {status} |\n")
+            h.write(f"| task {os.path.basename(wt)} | agent-xx | {os.path.basename(wt)} (branch b) | #1 | {status} |\n")
 
     def skipped_reasons(self, t):
         policy = self.m.load_policy()[1]
@@ -95,7 +95,7 @@ class RoutineRelease(Helpers):
 
     def test_waiting_hold_unlisted_or_mixed_ownership_is_not_released(self):
         cases = {"rr-wait": "Merged; waiting for owner", "rr-hold": "Merged; worktree HOLD",
-                 "rr-active": "Active", "rr-handed": "Merged; handed to davedap-9d"}
+                 "rr-active": "Active", "rr-handed": "Merged; handed to agent-9d"}
         cases["rr-wip"] = "Not merged; agent running review (WIP)"
         made = {n: self.forgotten(n, status=st) for n, st in cases.items()}
         wt_dot, t_dot = self.forgotten("rr-dot", status=None)      # only a sibling `rr-dot.v1` has a row
@@ -105,8 +105,8 @@ class RoutineRelease(Helpers):
         wt_none, t_none = self.forgotten("rr-unlisted", status=None)
         wt_note, t_note = self.forgotten("rr-note")             # row says Merged, a later note says HOLD
         with open(os.path.join(self.home, "emuwiz-audit-ledger", "coord", "COORDINATION.md"), "a") as h:
-            h.write(f"- 2026-11-12 davedap-xx: merged. Worktree {wt_note} HOLD.\n"
-                    "| task later | davedap-yy | elsewhere | #2 | Done |\n")
+            h.write(f"- 2026-11-12 agent-xx: merged. Worktree {wt_note} HOLD.\n"
+                    "| task later | agent-yy | elsewhere | #2 | Done |\n")
         made["rr-note"] = (wt_note, t_note)
         self.approve()
         for n, (wt, t) in made.items():
@@ -339,7 +339,7 @@ class HoldList(Helpers):
         d = os.path.join(self.home, "emuwiz-audit-ledger", "coord")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "COORDINATION.md"), "w") as h:
-            h.write(f"- 2026-11-12 davedap-xx: #1 merged. Worktree ~/{os.path.basename(wt1)} HOLD.\n")
+            h.write(f"- 2026-11-12 agent-xx: #1 merged. Worktree ~/{os.path.basename(wt1)} HOLD.\n")
         # 2) an UNRESOLVED PR (folder unknown): protected by its branch
         wt2, t2 = self.ready_released("hl-branch")
         # 3) an UNRESOLVED PR whose checkout is gone: its cache is protected by the recorded HEAD

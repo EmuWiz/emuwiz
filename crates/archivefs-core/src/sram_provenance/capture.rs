@@ -1082,6 +1082,136 @@ pub(super) fn game_source(selection: &crate::launch::RetroArchCommandSelection) 
     }
 }
 
+/// The observer folder's name starts with this.
+const OBSERVER_DIR_PREFIX: &str = "emuwiz-sram-observer-";
+
+/// Observer folders an EmuWiz that was closed mid-play left in `tmp`. The
+/// folder holds only EmuWiz's own copy of the observer library (the
+/// emulator talks to EmuWiz over a descriptor, never through files here), so
+/// nothing of the player's can lie in it: a folder with anything else in it
+/// is never removed, only named in the log. The folder does not record which
+/// EmuWiz made it, so only this user's own real folders older than `min_age`
+/// (pass something no play session reaches) that no running process has
+/// mapped go; when this user's own process list cannot be read, nothing
+/// goes. Off the window thread, once per start. Returns how many went.
+pub fn sweep_stale_observer_folders(tmp: &Path, min_age: std::time::Duration) -> usize {
+    sweep_stale_observer_folders_with(tmp, min_age, Path::new("/proc"))
+}
+
+/// [`sweep_stale_observer_folders`] with the process list read from
+/// `proc_root` (the system's `/proc`; tests pass a made-up one, so the result
+/// does not depend on what else runs on the machine).
+pub(crate) fn sweep_stale_observer_folders_with(
+    tmp: &Path,
+    min_age: std::time::Duration,
+    proc_root: &Path,
+) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::geteuid() };
+    let Ok(entries) = fs::read_dir(tmp) else {
+        return 0;
+    };
+    let candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(OBSERVER_DIR_PREFIX))
+        })
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return false;
+            };
+            meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == me
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age >= min_age)
+        })
+        .filter(|path| {
+            // Only what EmuWiz put there: the one library file.
+            let names: Vec<_> = fs::read_dir(path)
+                .map(|it| it.filter_map(Result::ok).map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+            let ours = names.len() == 1 && names[0] == "observer.so";
+            if !ours {
+                log::warn!(
+                    "An old observer folder holds more than EmuWiz's library and is left as it is: {}",
+                    path.display()
+                );
+            }
+            ours
+        })
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+    let Some(maps) = running_maps(proc_root, me) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for path in candidates {
+        let in_use = maps.contains(path.to_string_lossy().as_ref());
+        if !in_use && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Every running process's map under `proc_root`, or none when one of this
+/// user's live processes cannot be read: a mapped observer means a running
+/// emulator uses it, and one that cannot be looked at is unknown, so then
+/// nothing goes (other users' processes cannot open this user's private
+/// folder). A process that has ended (gone, or a zombie waiting to be
+/// reaped) uses no file and is passed over.
+fn running_maps(proc_root: &Path, me: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let procs = fs::read_dir(proc_root).ok()?;
+    let mut maps = String::new();
+    for proc in procs.filter_map(Result::ok) {
+        let numeric = proc
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        if !numeric {
+            continue;
+        }
+        match fs::read_to_string(proc.path().join("maps")) {
+            Ok(text) => maps.push_str(&text),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH)
+                    || has_ended(&proc.path()) => {}
+            Err(_) => {
+                if fs::metadata(proc.path()).is_ok_and(|meta| meta.uid() == me) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(maps)
+}
+
+/// Whether the process at `proc` (a `/proc/<pid>` folder) has ended: its
+/// state is Z (zombie) or X (dead), or it is gone.
+fn has_ended(proc: &Path) -> bool {
+    match fs::read_to_string(proc.join("stat")) {
+        // The state is the first field after the name, which ends at the
+        // last ")" (a name may hold spaces and brackets).
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X"),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Whether save observation exists for this launch at all (owner scope):
 /// see [`observation_applies`]. Everything else is unsupported, not failed.
 #[must_use]

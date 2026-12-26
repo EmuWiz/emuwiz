@@ -251,8 +251,12 @@ pub(crate) fn read_card_bytes(path: &Path) -> Result<Vec<u8>, CardError> {
     fs::read(path).map_err(|error| io_error("cannot read", path, error))
 }
 
-/// The pictures of the saves on a PS1 or Dreamcast card. Read-only.
+/// The pictures of the saves on a PS1, PS2 or Dreamcast card (a PCSX2 folder
+/// card too). Read-only.
 pub fn read_icons(path: &Path, format: CardFormat) -> Result<Vec<vmu::VmuIcon>, CardError> {
+    if format == CardFormat::Pcsx2Folder {
+        return Ok(ps2::folder_icons(path));
+    }
     let bytes = read_card_bytes(path)?;
     Ok(match format {
         CardFormat::DreamcastVmu => vmu::icons(&bytes),

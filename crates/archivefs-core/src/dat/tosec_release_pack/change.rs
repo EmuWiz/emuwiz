@@ -7,7 +7,7 @@ use super::{TosecPackDat, strip_tosec_version_marker};
 use crate::dat::sources::{DatSourceEntry, DatSourceOwnership};
 use crate::dat::tosec_system_projection::{PlatformForTosecSystem, platform_for_tosec_system};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackChange {
     /// Catalogues that come to the list and replace nothing.
     pub added: usize,
@@ -21,6 +21,8 @@ pub struct PackChange {
     pub beside_others: usize,
     /// The list holds catalogues of an imported pack.
     pub pack_in_list: bool,
+    /// The systems of the added ones, each once, where they are certain.
+    pub systems: Vec<&'static str>,
 }
 
 impl PackChange {
@@ -205,10 +207,16 @@ pub fn pack_change<'a>(
             continue;
         }
         change.added += 1;
+        let of = platform_for_tosec_system(&dat.system);
         let alone = matches!(
-            platform_for_tosec_system(&dat.system),
+            of,
             PlatformForTosecSystem::Platform(system) if !systems.contains(&system)
         );
+        if let PlatformForTosecSystem::Platform(system) = of
+            && !change.systems.contains(&system)
+        {
+            change.systems.push(system);
+        }
         change.beside_others += usize::from(!alone);
     }
     change
@@ -275,6 +283,7 @@ mod tests {
         };
         let change = |list: &[DatSourceEntry]| pack_change("pack", [&dat].into_iter(), list);
         assert!(change(&[]).only_adds());
+        assert_eq!(change(&[]).systems, [system]);
         let mut off = DatSourceEntry::new(
             "own".into(),
             "Own".into(),
@@ -294,11 +303,17 @@ mod tests {
         };
         assert!(sure.only_adds());
         for unsure in [
-            PackChange { newer: 1, ..sure },
-            PackChange { same: 1, ..sure },
+            PackChange {
+                newer: 1,
+                ..sure.clone()
+            },
+            PackChange {
+                same: 1,
+                ..sure.clone()
+            },
             PackChange {
                 beside_others: 1,
-                ..sure
+                ..sure.clone()
             },
             PackChange {
                 pack_in_list: true,

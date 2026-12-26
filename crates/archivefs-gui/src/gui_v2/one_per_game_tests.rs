@@ -952,7 +952,7 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
     assert!(ids.contains(&7) && ids.contains(&2), "{ids:?}");
     let layout = frame(&context, &mut app, SIZE);
     assert!(
-        text_pos(&layout, "Also on MegaDrive").is_some(),
+        text_pos(&layout, "Also on Sega Mega Drive / Genesis").is_some(),
         "{:?}",
         text(&layout)
     );

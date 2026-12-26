@@ -650,7 +650,7 @@ fn default_view_with_only_unassigned_sources_shows_the_hint_not_a_wall() {
     }
     assert!(rendered_text_contains(
         &output,
-        "No assigned catalogues are in the main view"
+        "No catalogue here has a system"
     ));
 }
 

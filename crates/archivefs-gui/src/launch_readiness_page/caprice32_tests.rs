@@ -370,7 +370,10 @@ fn a_blue_request_runs_reports_exit_cleans_up_relaunches_and_never_writes_the_ga
                 assert!(!launched.workspace.exists());
             } else {
                 let detail = exit_failure(&launched).unwrap();
-                assert!(detail.contains("Caprice32 failed"), "{detail}");
+                assert!(
+                    detail.contains("Caprice32 started, then stopped with an error"),
+                    "{detail}"
+                );
             }
         }
         assert_eq!(std::fs::read(&fixture.game).unwrap(), before);

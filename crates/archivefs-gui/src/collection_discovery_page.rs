@@ -1161,6 +1161,7 @@ mod tests {
         };
 
         let summary = ScanPersistSummary {
+            arcade_check_note: None,
             scummvm: Default::default(),
             scan_run_id: 1,
             counts: archivefs_core::ScanRunCounts::default(),
@@ -1274,6 +1275,7 @@ mod tests {
             ..Default::default()
         };
         ScanPersistSummary {
+            arcade_check_note: None,
             scummvm: Default::default(),
             scan_run_id,
             counts: archivefs_core::ScanRunCounts::default(),

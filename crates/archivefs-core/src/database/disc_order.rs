@@ -125,15 +125,20 @@ impl Database {
                     && content_evidence(&summary.verification_state)
                 {
                     ambiguous |= summary.is_ambiguous();
-                    named.extend(summary.canonical.canonical_dat_name.clone());
+                    named.extend(summary.title_name().map(str::to_string));
                 }
                 let strong = matches!(&summary.verification_state,
                     DatVerificationState::VerifiedSingleMatch { algorithm }
                         if STRONG_HASHES.contains(&algorithm.as_str()));
+                // A title the person chose from several that fit the same bytes
+                // is theirs, not the bytes': it never orders a set or gives it
+                // a total (which entry the disk belongs to is the very thing
+                // that is open).
                 if strong
+                    && persisted.person_choice.is_none()
                     && summary.provenance_freshness == DatProvenanceFreshness::Current
                     && persisted.archive_member.is_none()
-                    && let Some(name) = summary.canonical.canonical_dat_name.clone()
+                    && let Some(name) = summary.title_name().map(str::to_string)
                     && let Some(revision) = summary.source.source_revision.clone()
                 {
                     claims.push((summary, name, revision));

@@ -587,7 +587,7 @@ fn a_failing_batch_is_rolled_back_whole() {
     let mut lib = Lib::new();
     let id = lib.game("C64/One.tap", Some((C64, "folder_alias")));
     let result: crate::Result<()> = lib.db.write_batch(|db| {
-        db.confirm_folder_platform(id, C64)?;
+        db.confirm_folder_platform(id, C64, false)?;
         Err(crate::ArchiveFsError::Database("stop".into()))
     });
     assert!(result.is_err());
@@ -598,7 +598,7 @@ fn a_failing_batch_is_rolled_back_whole() {
     );
     // And the database is usable afterwards.
     assert_eq!(
-        lib.db.confirm_folder_platform(id, C64).unwrap(),
+        lib.db.confirm_folder_platform(id, C64, false).unwrap(),
         ConfirmOutcome::Confirmed
     );
 }

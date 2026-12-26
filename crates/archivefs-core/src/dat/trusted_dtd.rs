@@ -63,16 +63,23 @@ pub struct TrustedDtd {
     pub bundled_filename: Option<&'static str>,
 }
 
-/// The whole trusted-DTD registry. Logiqx only, per the milestone's scope -
-/// a second entry (e.g. for a different DAT dialect with its own DOCTYPE)
-/// is a one-line addition here, never a reason to touch the resolution
-/// logic below.
-pub const TRUSTED_DTDS: &[TrustedDtd] = &[TrustedDtd {
-    name: "Logiqx",
-    allowed_basename: "logiqx.dtd",
-    public_ids: &["-//Logiqx//DTD ROM Management Datafile//EN"],
-    bundled_filename: None,
-}];
+/// The whole trusted-DTD registry: the Logiqx one, and the one every MAME
+/// software list names in its first lines. Without the second, each of those
+/// lists was reported as having a problem that nobody could or need solve.
+pub const TRUSTED_DTDS: &[TrustedDtd] = &[
+    TrustedDtd {
+        name: "Logiqx",
+        allowed_basename: "logiqx.dtd",
+        public_ids: &["-//Logiqx//DTD ROM Management Datafile//EN"],
+        bundled_filename: None,
+    },
+    TrustedDtd {
+        name: "MAME software list",
+        allowed_basename: "softwarelist.dtd",
+        public_ids: &[],
+        bundled_filename: None,
+    },
+];
 
 /// Where a bundled/installed trusted DTD would live:
 /// `<EmuWiz data dir>/dtds`. Never a source-controlled path, never anything
@@ -464,6 +471,34 @@ mod tests {
             outcome,
             DoctypeOutcome::TrustedDtdUnavailable { name: "Logiqx" }
         );
+    }
+
+    #[test]
+    fn a_mame_software_list_names_a_known_dtd_but_never_by_address() {
+        let dir = test_dir("softwarelist");
+        let dat_path = dir.join("list.xml");
+        assert_eq!(
+            classify_doctype(br#"softwarelist SYSTEM "softwarelist.dtd""#, &dat_path),
+            DoctypeOutcome::TrustedDtdUnavailable {
+                name: "MAME software list"
+            }
+        );
+        for elsewhere in [
+            "https://example.com/softwarelist.dtd",
+            "../softwarelist.dtd",
+        ] {
+            assert!(
+                matches!(
+                    classify_doctype(
+                        format!("softwarelist SYSTEM \"{elsewhere}\"").as_bytes(),
+                        &dat_path
+                    ),
+                    DoctypeOutcome::UnsafeOrUnknownDoctypeIgnored { .. }
+                ),
+                "{elsewhere}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

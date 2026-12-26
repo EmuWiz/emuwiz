@@ -85,6 +85,8 @@ pub fn classify_recovery_cleanup(transaction: &RenameTransaction) -> RecoveryCle
     if super::journal::verify_applied_containment(transaction).is_err() {
         return RecoveryCleanupClassification::Uncertain;
     }
+    #[cfg(unix)]
+    let transaction = &*super::drive_number::with_numbers_now(transaction);
     let has_applied = transaction
         .entries
         .iter()

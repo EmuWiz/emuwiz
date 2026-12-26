@@ -411,6 +411,11 @@ impl RepairHistoryPageState {
         let cancel = AtomicBool::new(false);
 
         std::thread::spawn(move || {
+            // Its journal writes pause for a closed writer gate as Rename
+            // Games' do (bounded at two minutes; this page has no Cancel).
+            let _paused = archivefs_core::dat::rename_apply::gate_pause::install(
+                archivefs_core::dat::rename_apply::gate_pause::GatePause::default(),
+            );
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             // Playlists, artwork and gamelists then match what is on disk,
             // for every step (History records what they did).

@@ -24,6 +24,31 @@ pub const MAX_MEMBER_LOGICAL_BYTES: u64 = MAX_AUTOMATIC_HASH_BYTES;
 /// item for a later slice, not for this experimental scaffold.
 pub const MAX_MEMBERS_PER_ARCHIVE: usize = MAX_ARCHIVE_MEMBERS;
 
+/// The [`RefusedLimits`](super::ArchiveMemberSourceError::RefusedLimits)
+/// reason every reader gives for an archive above that number.
+pub const MEMBER_COUNT: &str = "member count";
+
+/// What a person reads when a check stops at that number.
+pub(crate) fn too_many_files() -> String {
+    format!(
+        "The archive holds more files than EmuWiz can check. The most it can check is {}.",
+        with_commas(MAX_MEMBERS_PER_ARCHIVE)
+    )
+}
+
+/// `4096` as `4,096`.
+pub(crate) fn with_commas(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// Largest total logical bytes decoded across all members of one archive.
 ///
 /// NEW. Guards the sum of members hashed in a single archive, independent of
@@ -168,6 +193,19 @@ impl Default for ArchiveLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_is_written_the_way_a_person_writes_it() {
+        for (number, text) in [
+            (7, "7"),
+            (512, "512"),
+            (4_096, "4,096"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(with_commas(number), text);
+        }
+        assert!(too_many_files().contains("4,096"));
+    }
 
     #[test]
     fn defaults_reuse_the_documented_constants() {

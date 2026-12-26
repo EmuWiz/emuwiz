@@ -635,7 +635,7 @@ pub fn refresh_pack(pack: &super::PersistedTosecPack) -> Result<PackRefresh, Tos
     refresh_from(pack, inventory)
 }
 
-const WHAT_TO_DO: &str = "Nothing was changed. Check that the drive is connected and that you may read those files, then press Refresh catalogues";
+const WHAT_TO_DO: &str = "Nothing was changed. Check that the drive is connected and that you may read those files, then press \u{201c}Read my pack folders again\u{201d} under Details in DAT Catalogues";
 
 fn refresh_from(
     pack: &super::PersistedTosecPack,
@@ -662,7 +662,7 @@ fn refresh_from(
         .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     if inventory.dats.is_empty() && !pack.dats.is_empty() {
         return Err(TosecPackError::Unreadable(format!(
-            "The pack's folder is unavailable: {} has no catalogues in it now. Nothing was changed. Connect the drive the pack is on, then press Refresh catalogues",
+            "The pack's folder is unavailable: {} has no catalogues in it now. Nothing was changed. Connect the drive the pack is on, then press \u{201c}Read my pack folders again\u{201d} under Details in DAT Catalogues",
             pack.root_path.display()
         )));
     }

@@ -39,6 +39,7 @@ pub use adopt::{
 };
 mod store;
 pub(crate) use capture::prepare_attested;
+pub use capture::sweep_stale_observer_folders;
 pub(crate) use capture::{not_observed, observation_supported};
 pub use inventory::{
     discovered_native_save_root, inventory_with_sram_origins, with_native_save_root,
@@ -439,8 +440,44 @@ fn game_object(path: &Path) -> Result<(Object, File), String> {
     object_file(path, open_object_with(path, true)?)
 }
 /// [`current`] for the game file (see [`game_object`]).
+/// Why a recorded game, core, RetroArch or save could not be compared now:
+/// its drive did not answer in time. Never "changed since": nothing is
+/// known to have changed, and a Refresh checks again.
+pub const EVIDENCE_NOT_ANSWERING: &str = "The drive with this game, its core, RetroArch or this save did not answer in time, so this was not checked now. Nothing was changed; Refresh checks again.";
+
+/// As [`EVIDENCE_NOT_ANSWERING`], for a drive that is disconnected.
+pub const EVIDENCE_DISCONNECTED: &str = "The drive with this game, its core, RetroArch or this save is disconnected, so this was not checked now. Nothing was changed; connect it and Refresh.";
+
+/// Whether `why` says a recorded file was not compared now because its
+/// drive was not there to answer (never that it changed).
+pub fn evidence_unreachable(why: &str) -> bool {
+    why == EVIDENCE_NOT_ANSWERING || why == EVIDENCE_DISCONNECTED
+}
+
+/// `read` (a look at the recorded file `path`) through the reading check's
+/// gate; [`EVIDENCE_NOT_ANSWERING`] when its drive does not answer.
+fn evidence_look<T: Send + 'static>(
+    path: &Path,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match crate::bounded_paths::look_while_progressing(path, read) {
+        // An error may be a drive whose connection ended: looked at once
+        // more, so that is never taken for a changed file.
+        crate::bounded_paths::Looked::Answered(Err(why)) => {
+            match crate::bounded_paths::storage_of(path) {
+                crate::bounded_paths::Storage::Disconnected => Err(EVIDENCE_DISCONNECTED.into()),
+                crate::bounded_paths::Storage::NotAnswering => Err(EVIDENCE_NOT_ANSWERING.into()),
+                _ => Err(why),
+            }
+        }
+        crate::bounded_paths::Looked::Answered(found) => found,
+        crate::bounded_paths::Looked::NotAnswering => Err(EVIDENCE_NOT_ANSWERING.into()),
+    }
+}
+
 fn current_game(object_expected: &Object) -> Result<(), String> {
-    let (now, _) = game_object(&object_expected.path)?;
+    let path = object_expected.path.clone();
+    let (now, _) = evidence_look(&object_expected.path, move || game_object(&path))?;
     if &now != object_expected {
         return Err(format!(
             "Evidence changed: {}",
@@ -553,10 +590,17 @@ fn object_file_with(path: &Path, mut file: File, links: u64) -> Result<(Object, 
         return Err("Unbounded or hard-linked observation file refused".into());
     }
     let mut bytes = Vec::new();
-    file.by_ref()
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    // Block by block: a slow but healthy drive is still getting on.
+    let mut block = vec![0u8; 1 << 20];
+    let mut limited = file.by_ref().take(MAX_FILE + 1);
+    loop {
+        crate::bounded_paths::still_going();
+        let read = limited.read(&mut block).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&block[..read]);
+    }
     let after = Stamp::from_metadata(&file.metadata().map_err(|e| e.to_string())?);
     if before != after || bytes.len() as u64 != before.size {
         return Err("File changed while its evidence was read".into());
@@ -685,10 +729,17 @@ pub(super) fn core_identity(library: &Path, launch_stem: &str) -> String {
 /// tracking (C2 acceptance 2026-12-05). Different bytes, bytes no restore
 /// record names there, a hard link or anything but a plain file are not
 /// the recorded save.
+/// The recorded file at `path` as it is now, through the check's gate.
+fn now_through_gate(path: &Path) -> Result<(Object, File), String> {
+    let asked = path.to_path_buf();
+    evidence_look(path, move || object(&asked))
+}
+
 pub(super) fn as_now(object_expected: &Object, put_back: &PutBack) -> Result<Object, String> {
     match current(object_expected) {
         Ok(()) => Ok(object_expected.clone()),
-        Err(changed) => match object(&object_expected.path) {
+        Err(changed) if evidence_unreachable(&changed) => Err(changed),
+        Err(changed) => match now_through_gate(&object_expected.path) {
             Ok((now, _))
                 if now.sha256 == object_expected.sha256
                     && now.stamp.size == object_expected.stamp.size
@@ -706,11 +757,10 @@ fn current(object_expected: &Object) -> Result<(), String> {
     // Only a Flatpak RetroArch program is ever recorded with more than one
     // name; everything else is held to one, as when it was recorded.
     let links = object_expected.stamp.links.clamp(1, FLATPAK_PROGRAM_LINKS);
-    let (now, _) = object_file_with(
-        &object_expected.path,
-        open_object(&object_expected.path)?,
-        links,
-    )?;
+    let path = object_expected.path.clone();
+    let (now, _) = evidence_look(&object_expected.path, move || {
+        object_file_with(&path, open_object(&path)?, links)
+    })?;
     if &now != object_expected {
         return Err(format!(
             "Evidence changed: {}",
@@ -796,9 +846,30 @@ fn discover_save_root_in(
 ) -> Result<PathBuf, String> {
     let p = selected_profile(env, profile)?;
     let saves = explicit_saves(&p)?;
-    open_directory(&saves, false)?;
-    check_components(&saves)?;
-    fs::canonicalize(&saves).map_err(|e| e.to_string())
+    at_save_folder(&saves, |saves| {
+        open_directory(saves, false)?;
+        check_components(saves)?;
+        fs::canonicalize(saves).map_err(|e| e.to_string())
+    })
+}
+
+/// Why RetroArch's save folder was not looked at: its storage did not answer
+/// (never that it is missing or empty).
+pub const SAVE_FOLDER_NOT_ANSWERING: &str =
+    "RetroArch's save folder did not answer in time, so it was not read";
+
+/// `look` at RetroArch's save folder `path` through the reading check's gate
+/// (directly outside a check): a folder whose storage does not answer holds
+/// up nothing and says so.
+fn at_save_folder<T: Send + 'static>(
+    path: &Path,
+    look: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let asked = path.to_path_buf();
+    match crate::bounded_paths::look(path, move || look(&asked)) {
+        crate::bounded_paths::Looked::Answered(answer) => answer,
+        crate::bounded_paths::Looked::NotAnswering => Err(SAVE_FOLDER_NOT_ANSWERING.into()),
+    }
 }
 fn selected_profile(
     env: &crate::emulator_environment::retroarch::DiscoveryEnvironment,
@@ -943,8 +1014,12 @@ fn discover_scope_in(
         return Err("Lossy configuration path refused".into());
     }
     let save_path = explicit_saves(&p)?;
-    let save_directory = open_directory(&save_path, false)?;
-    let stamp = Stamp::from_metadata(&save_directory.metadata().map_err(|e| e.to_string())?);
+    let stamp = at_save_folder(&save_path, |save_path| {
+        let save_directory = open_directory(save_path, false)?;
+        Ok(Stamp::from_metadata(
+            &save_directory.metadata().map_err(|e| e.to_string())?,
+        ))
+    })?;
     // The program that runs: a native RetroArch's own executable, or the
     // installed program of the user's Flatpak RetroArch (what its sandbox
     // runs as `/app/bin/retroarch`), never the `flatpak` program.
@@ -1013,11 +1088,11 @@ fn discover_scope_in(
         profile: format!("{:?}/{:?}", profile.profile_kind, profile.scope),
     };
     check_components(&scope.configuration.path)?;
-    check_components(&scope.saves)?;
-    Ok(Scope {
-        saves: fs::canonicalize(&scope.saves).map_err(|e| e.to_string())?,
-        ..scope
-    })
+    let saves = at_save_folder(&scope.saves, |saves| {
+        check_components(saves)?;
+        fs::canonicalize(saves).map_err(|e| e.to_string())
+    })?;
+    Ok(Scope { saves, ..scope })
 }
 #[cfg(test)]
 mod tests;

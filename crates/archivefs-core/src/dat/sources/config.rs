@@ -206,7 +206,7 @@ impl DatSourceConfigEntry {
     /// correction is visible because the file is rewritten with the clamped
     /// value on the next save.
     pub(super) fn into_entry(self, id: String) -> DatSourceEntry {
-        DatSourceEntry {
+        let mut entry = DatSourceEntry {
             id,
             display_name: self.display_name,
             path: PathBuf::from(self.path),
@@ -261,10 +261,12 @@ impl DatSourceConfigEntry {
                 comparable_checksums: self.health_comparable_checksums,
             },
             unknown_fields: self.unknown_fields,
-        }
+        };
+        entry.name_if_nameless();
+        entry
     }
 
-    pub(super) fn from_entry(entry: &DatSourceEntry) -> Self {
+    pub(crate) fn from_entry(entry: &DatSourceEntry) -> Self {
         Self {
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
@@ -417,12 +419,12 @@ impl std::fmt::Display for DatSourcesSaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ChangedElsewhere => f.write_str(
-                "your DAT setup was changed somewhere else after this page read it \
-                 (for example in another EmuWiz window). Nothing was saved. Reload the \
-                 setup to see the latest version, then try again",
+                "your catalogue list was changed somewhere else after this page read it \
+                 (for example in another EmuWiz window). Nothing was saved. Read the list \
+                 again, then make your changes once more",
             ),
             Self::Busy => f.write_str(
-                "another save of your DAT setup is still in progress. Nothing was saved. \
+                "another save of your catalogue list is still in progress. Nothing was saved. \
                  Try again in a moment",
             ),
             Self::Failed(error) => write!(f, "{error}"),

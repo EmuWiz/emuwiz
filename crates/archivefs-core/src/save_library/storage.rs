@@ -59,6 +59,47 @@ pub struct Place {
     pub through_link: bool,
 }
 
+impl Place {
+    /// Whether a look at this place is made directly, as on the disks of the
+    /// system and the home folder. False for anything on a mount of its own
+    /// (a network share, a mounted archive, a second or removable disk that
+    /// [`OwnDisks`] named): that is asked off the calling thread.
+    pub fn reads_in_place(&self) -> bool {
+        self.storage == Storage::Local && self.mount_id.is_none()
+    }
+}
+
+/// The disks of this computer that are neither the system's nor the home
+/// folder's: a second internal disk, a USB drive. They can be asleep, so a
+/// look at one must not be made by the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnDisks {
+    system: Option<u64>,
+    home: Option<u64>,
+}
+
+impl Mounts {
+    /// Which local mounts count as the system's and the home folder's, by the
+    /// spelling of `/` and of `home` alone: nothing is asked of any drive.
+    pub fn own_disks(&self, home: Option<&Path>) -> OwnDisks {
+        let id_of = |path: &Path| self.on(path).map(|mount| mount.id);
+        OwnDisks {
+            system: id_of(Path::new("/")),
+            home: home.and_then(id_of),
+        }
+    }
+}
+
+impl OwnDisks {
+    fn is_own(&self, mount: &Mount) -> bool {
+        mount.storage == Storage::Local
+            && Some(mount.id) != self.system
+            && Some(mount.id) != self.home
+            // Without a known system mount nothing can be called a second disk.
+            && self.system.is_some()
+    }
+}
+
 /// Notices any mount or unmount since it was started. Mount ids are reused,
 /// so nothing else tells that a mount is still the one that was looked at.
 /// Asks the kernel about its mount table only, never any storage.
@@ -132,9 +173,37 @@ pub struct Mounts {
     mounts: Vec<Mount>,
 }
 
+/// A place, the path as resolved so far, and how many links were followed.
+type Followed = (Place, PathBuf, usize);
+
+const UNKNOWN_PLACE: Place = Place {
+    storage: Storage::Unknown,
+    mount_id: None,
+    absent: false,
+    through_link: false,
+};
+
+/// What folders resolved to, for [`Mounts::place_remembering`]. Keep one
+/// only as long as the mount table it was filled from.
+#[derive(Debug, Default)]
+pub struct FolderMemo(std::collections::HashMap<PathBuf, Followed>);
+
+impl FolderMemo {
+    /// How many folders are remembered (tests).
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl Mounts {
     /// An unreadable table knows no mounts: everything is then unknown.
     pub fn live() -> Self {
+        #[cfg(test)]
+        LIVE_READS.with(|reads| reads.set(reads.get() + 1));
         fs::read("/proc/self/mountinfo")
             .map(|table| Self::parse(&table))
             .unwrap_or_default()
@@ -201,6 +270,19 @@ impl Mounts {
             .map(|mount| mount.point.clone())
     }
 
+    /// [`Self::mount_point`] by the spelling of `path` alone: links are not
+    /// followed and nothing is asked of any drive, so it never waits.
+    pub fn mount_point_as_spelt(&self, path: &Path) -> Option<PathBuf> {
+        self.on(path).map(|mount| mount.point.clone())
+    }
+
+    /// The kind of storage of the mount `path` is on by its spelling alone:
+    /// nothing is asked of any drive, so it never waits.
+    pub fn storage_as_spelt(&self, path: &Path) -> Storage {
+        self.on(path)
+            .map_or(Storage::Unknown, |mount| mount.storage)
+    }
+
     /// Whether anything but local storage is mounted somewhere inside.
     pub fn other_inside(&self, path: &Path) -> bool {
         let (_, path) = self.follow(path);
@@ -210,18 +292,114 @@ impl Mounts {
     }
 
     fn follow(&self, path: &Path) -> (Place, PathBuf) {
-        let mut place = Place {
-            storage: Storage::Unknown,
-            mount_id: None,
-            absent: false,
-            through_link: false,
+        if !path.is_absolute() {
+            return (UNKNOWN_PLACE, path.to_path_buf());
+        }
+        let (place, resolved, _) = self.walk(PathBuf::from("/"), names(path), 0, None);
+        (place, resolved)
+    }
+
+    /// As [`place`](Self::place), remembering in `folders` what each folder
+    /// resolved to, so the games of one folder cost one look at their own
+    /// file instead of one at every folder above it. Only for a look that
+    /// decides nothing about writing: [`Guard`] always asks afresh.
+    pub fn place_remembering(&self, path: &Path, folders: &mut FolderMemo) -> Place {
+        self.follow_remembering(path, folders).0
+    }
+
+    fn follow_remembering(&self, path: &Path, folders: &mut FolderMemo) -> Followed {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            let (place, resolved) = self.follow(path);
+            return (place, resolved, 0);
         };
         if !path.is_absolute() {
-            return (place, path.to_path_buf());
+            return (UNKNOWN_PLACE, path.to_path_buf(), 0);
         }
-        let mut at = PathBuf::from("/");
-        let mut left: Vec<OsString> = names(path);
-        let mut links = 0;
+        let (above, resolved, links) = match folders.0.get(parent) {
+            Some(known) => known.clone(),
+            None => {
+                let found = self.follow_remembering(parent, folders);
+                folders.0.insert(parent.to_path_buf(), found.clone());
+                found
+            }
+        };
+        // Only a folder that resolved to local storage all the way is walked
+        // on from; for any other the walk had already stopped above, at the
+        // same place, with the rest of the path spelt as it is.
+        if above.storage == Storage::Local {
+            self.walk(resolved, vec![name.to_os_string()], links, None)
+        } else {
+            (above, resolved.join(name), links)
+        }
+    }
+
+    /// As [`place_remembering`](Self::place_remembering) for a memo that
+    /// several threads share. The memo is locked only to read or to store one
+    /// folder, never while a drive is being looked at, so a drive that is slow
+    /// to answer holds up the thread that asked about it and nobody else.
+    ///
+    /// With `own`, the walk stops at a mount of [`OwnDisks`] without looking at
+    /// any name on it: the place then says `Local` with that mount's id, so
+    /// [`Place::reads_in_place`] is false and the answer is asked off the
+    /// calling thread.
+    pub fn place_remembering_shared(
+        &self,
+        path: &Path,
+        folders: &std::sync::Mutex<FolderMemo>,
+        own: Option<&OwnDisks>,
+    ) -> Place {
+        self.follow_remembering_shared(path, folders, own).0
+    }
+
+    fn follow_remembering_shared(
+        &self,
+        path: &Path,
+        folders: &std::sync::Mutex<FolderMemo>,
+        own: Option<&OwnDisks>,
+    ) -> Followed {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            let (place, resolved, links) = self.walk(PathBuf::from("/"), names(path), 0, own);
+            return (place, resolved, links);
+        };
+        if !path.is_absolute() {
+            return (UNKNOWN_PLACE, path.to_path_buf(), 0);
+        }
+        let known = folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .get(parent)
+            .cloned();
+        let (above, resolved, links) = match known {
+            Some(known) => known,
+            None => {
+                let found = self.follow_remembering_shared(parent, folders, own);
+                folders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .insert(parent.to_path_buf(), found.clone());
+                found
+            }
+        };
+        // A folder that stopped at a mount of its own is not walked on from.
+        if above.storage == Storage::Local && above.mount_id.is_none() {
+            self.walk(resolved, vec![name.to_os_string()], links, own)
+        } else {
+            (above, resolved.join(name), links)
+        }
+    }
+
+    /// The walk from `at` through `left` (names in reverse order), with
+    /// `links` links followed already.
+    fn walk(
+        &self,
+        mut at: PathBuf,
+        mut left: Vec<OsString>,
+        mut links: usize,
+        own: Option<&OwnDisks>,
+    ) -> Followed {
+        let mut place = UNKNOWN_PLACE;
         // How many of the names left are from a link's target.
         let mut from_link = 0;
         let whole = |at: &Path, left: &[OsString]| {
@@ -231,11 +409,17 @@ impl Mounts {
         };
         loop {
             match self.on(&at) {
-                None => return (place, whole(&at, &left)),
+                None => return (place, whole(&at, &left), links),
                 Some(mount) if mount.storage != Storage::Local => {
                     place.storage = mount.storage;
                     place.mount_id = Some(mount.id);
-                    return (place, whole(&at, &left));
+                    return (place, whole(&at, &left), links);
+                }
+                // A disk of its own: nothing on it is looked at from here.
+                Some(mount) if own.is_some_and(|own| own.is_own(mount)) => {
+                    place.storage = Storage::Local;
+                    place.mount_id = Some(mount.id);
+                    return (place, whole(&at, &left), links);
                 }
                 Some(_) => {}
             }
@@ -248,10 +432,9 @@ impl Mounts {
             }
             let next = at.join(&name);
             // A mount on this very folder decides before it is looked at.
-            if self
-                .on(&next)
-                .is_some_and(|mount| mount.storage != Storage::Local)
-            {
+            if self.on(&next).is_some_and(|mount| {
+                mount.storage != Storage::Local || own.is_some_and(|own| own.is_own(mount))
+            }) {
                 at = next;
                 continue;
             }
@@ -272,21 +455,80 @@ impl Mounts {
                     from_link += target.len();
                     left.extend(target);
                 }
-                Ok(Some(_)) => return (place, whole(&next, &left)),
+                Ok(Some(_)) => return (place, whole(&next, &left), links),
                 Err(error) => {
                     place.absent = error.kind() == std::io::ErrorKind::NotFound;
                     place.through_link = place.absent && led_here;
-                    return (place, whole(&next, &left));
+                    return (place, whole(&next, &left), links);
                 }
             }
         }
         place.storage = Storage::Local;
-        (place, at)
+        (place, at, links)
     }
 }
 
+/// How long the mount table read during [one search](for_one_search) is
+/// used again.
+pub const SEARCH_TABLE_FOR: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read the kernel's mount table.
+    pub(crate) static LIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A mount table and when it was read.
+type ReadTable = (std::time::Instant, Arc<Mounts>);
+
+thread_local! {
+    /// Inside [`for_one_search`] on this thread: the table last read and
+    /// when (`Some(None)` before the first read).
+    static SEARCH_TABLE: std::cell::RefCell<Option<Option<ReadTable>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs one read-only search of many files (the memory-card search of the
+/// Save Centre read the table ~6,000 times, 10 s on a large library) with
+/// the live guards on this thread reading the mount table again only once
+/// it is older than [`SEARCH_TABLE_FOR`]: a drive mounted or gone during the
+/// search is still noticed within that time, as it is between any look and
+/// the read after it. Never around a save the person acts on: everywhere
+/// else a guard reads the table as it is at that moment.
+pub fn for_one_search<T>(search: impl FnOnce() -> T) -> T {
+    struct Leave(Option<Option<ReadTable>>);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SEARCH_TABLE.with(|table| *table.borrow_mut() = before);
+        }
+    }
+    let _leave = Leave(SEARCH_TABLE.with(|table| table.borrow_mut().replace(None)));
+    search()
+}
+
+/// The kernel's mount table: as it is now, or within one search as read at
+/// most [`SEARCH_TABLE_FOR`] ago.
+fn live_table() -> Arc<Mounts> {
+    SEARCH_TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let Some(recent) = table.as_mut() else {
+            return Arc::new(Mounts::live());
+        };
+        match recent {
+            Some((read, mounts)) if read.elapsed() < SEARCH_TABLE_FOR => mounts.clone(),
+            _ => {
+                let mounts = Arc::new(Mounts::live());
+                *recent = Some((std::time::Instant::now(), mounts.clone()));
+                mounts
+            }
+        }
+    })
+}
+
 /// Decides what may be read without being asked: local storage only. The
-/// mount table is read again for every question.
+/// mount table is read again for every question (within
+/// [`for_one_search`], at most every [`SEARCH_TABLE_FOR`]).
 #[derive(Debug, Clone, Default)]
 pub struct Guard {
     /// A fixed table (tests); otherwise the kernel's, as it is now.
@@ -295,16 +537,18 @@ pub struct Guard {
 
 impl Guard {
     pub fn mounts(&self) -> Mounts {
-        self.fixed.clone().unwrap_or_else(Mounts::live)
+        match &self.fixed {
+            Some(mounts) => mounts.clone(),
+            None => (*live_table()).clone(),
+        }
     }
 
     pub fn place(&self, path: &Path) -> Place {
         match &self.fixed {
             Some(mounts) => mounts.place(path),
-            None => Mounts::live().place(path),
+            None => live_table().place(path),
         }
     }
-
     pub fn is_local(&self, path: &Path) -> bool {
         self.place(path).storage == Storage::Local
     }
@@ -392,6 +636,60 @@ fn classify(kind: &str, source: &str) -> Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Save Centre's card search asked the kernel for the mount table
+    /// for every file (~6,000 times, 10 s on a large library). A
+    /// guard for one search answers exactly as a fresh one does, reading the
+    /// table once per quarter second.
+    #[test]
+    fn a_guard_for_one_search_answers_alike_and_reads_the_table_seldom() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut paths = vec![
+            folder.path().to_path_buf(),
+            PathBuf::from("/proc/self"),
+            PathBuf::from("/"),
+            folder.path().join("missing"),
+        ];
+        for index in 0..50 {
+            let file = folder.path().join(format!("save-{index}.srm"));
+            fs::write(&file, b"x").unwrap();
+            paths.push(file);
+        }
+        let guard = Guard::default();
+        let fresh: Vec<Place> = paths.iter().map(|path| guard.place(path)).collect();
+        let (alike, reads) = for_one_search(|| {
+            let alike: Vec<Place> = paths.iter().map(|path| guard.place(path)).collect();
+            let before = LIVE_READS.with(std::cell::Cell::get);
+            for path in &paths {
+                let _ = guard.place(path);
+                let _ = guard.mounts();
+            }
+            (alike, LIVE_READS.with(std::cell::Cell::get) - before)
+        });
+        assert_eq!(alike, fresh);
+        let questions = paths.len() * 2;
+        // However slow the machine: far fewer reads than questions.
+        assert!(
+            reads * 10 < questions,
+            "{reads} table reads for {questions} questions"
+        );
+        // Older than a quarter second: read again, so a drive that came or
+        // went is noticed.
+        let again = for_one_search(|| {
+            let _ = guard.place(folder.path());
+            std::thread::sleep(SEARCH_TABLE_FOR + std::time::Duration::from_millis(20));
+            let before = LIVE_READS.with(std::cell::Cell::get);
+            let _ = guard.place(folder.path());
+            LIVE_READS.with(std::cell::Cell::get) - before
+        });
+        assert_eq!(again, 1);
+        // Outside a search (a save the person acts on): read every time.
+        let before = LIVE_READS.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            let _ = guard.place(folder.path());
+        }
+        assert_eq!(LIVE_READS.with(std::cell::Cell::get) - before, 5);
+    }
     use std::os::unix::fs::symlink;
 
     fn line(id: u64, parent: u64, point: &Path, kind: &str, source: &str) -> String {
@@ -468,6 +766,15 @@ mod tests {
             }
         );
         assert_eq!(of("link.chd").storage, Storage::Remote);
+        // By spelling alone, also for names that are not there.
+        assert_eq!(
+            mounts.mount_point_as_spelt(&root.join("plain name/no such/x.chd")),
+            Some(root.join("plain name"))
+        );
+        assert_eq!(
+            mounts.mount_point_as_spelt(&root.join("link.chd")),
+            Some(PathBuf::from("/"))
+        );
         assert_eq!(
             of("ratarmount/../plain name/x.chd").storage,
             Storage::Remote
@@ -530,6 +837,80 @@ mod tests {
                 .place(&root.join("plain name/x.chd"))
                 .storage,
             Storage::Local
+        );
+    }
+}
+
+#[cfg(test)]
+mod folder_memo_tests {
+    use super::*;
+
+    /// Remembering what folders resolved to gives every path exactly the
+    /// place and resolution the full walk gives: local files, a missing file,
+    /// a missing folder, a folder reached through a link, a link to a file,
+    /// and files on a mount that is not local. Each folder is walked once.
+    #[test]
+    fn remembered_folders_give_the_same_places_as_walking_each_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let games = root.join("games");
+        fs::create_dir_all(games.join("nes")).unwrap();
+        fs::create_dir_all(games.join("snes")).unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        fs::write(root.join("elsewhere/real.sfc"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), games.join("linked")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/real.sfc"), games.join("snes/link.sfc"))
+            .unwrap();
+        let remote = root.join("remote");
+        fs::create_dir_all(&remote).unwrap();
+        let mut paths = Vec::new();
+        for n in 0..50 {
+            let file = games.join("nes").join(format!("game {n}.nes"));
+            fs::write(&file, b"x").unwrap();
+            paths.push(file);
+            paths.push(remote.join("sub").join(format!("game {n}.iso")));
+        }
+        paths.extend([
+            games.join("nes/not here.nes"),
+            games.join("gone/folder/game.nes"),
+            games.join("linked/real.sfc"),
+            games.join("linked/not here.sfc"),
+            games.join("snes/link.sfc"),
+            games.clone(),
+        ]);
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {} rw - fuse.rclone remote:x rw\n",
+            remote.display()
+        );
+        let mounts = Mounts::parse(table.as_bytes());
+        let mut folders = FolderMemo::default();
+        for path in &paths {
+            let walked = mounts.follow(path);
+            let remembered = mounts.follow_remembering(path, &mut folders);
+            assert_eq!(
+                (walked.0, walked.1.clone()),
+                (remembered.0, remembered.1),
+                "{}",
+                path.display()
+            );
+        }
+        let remote_place = mounts.place_remembering(&remote.join("sub/game 1.iso"), &mut folders);
+        assert_ne!(remote_place.storage, Storage::Local);
+        assert!(
+            mounts
+                .place_remembering(&games.join("nes/not here.nes"), &mut folders)
+                .absent
+        );
+        // Every folder once, not once per game.
+        let distinct: std::collections::HashSet<&Path> = paths
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1))
+            .collect();
+        assert!(
+            folders.len() <= distinct.len(),
+            "{} > {}",
+            folders.len(),
+            distinct.len()
         );
     }
 }

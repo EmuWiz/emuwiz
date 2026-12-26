@@ -253,14 +253,16 @@ fn live_gate(context: &egui::Context) -> Gate {
     }
 }
 
-/// Any other open window (the classic Sources dialogs are hosted in Blue too).
+/// Any other open window (the classic Sources dialogs are hosted in Blue too)
+/// or dialog, which closes itself on this same Escape.
 fn other_window_open(context: &egui::Context) -> bool {
     context.memory(|memory| {
-        memory
-            .areas()
-            .visible_layer_ids()
-            .iter()
-            .any(|layer| layer.order == egui::Order::Middle)
+        memory.top_modal_layer().is_some()
+            || memory
+                .areas()
+                .visible_layer_ids()
+                .iter()
+                .any(|layer| layer.order == egui::Order::Middle)
     })
 }
 

@@ -171,6 +171,7 @@ mod launch_memory;
 mod scummvm_trainer;
 mod shared_preview;
 mod shared_transaction;
+mod snes9x_cht;
 mod snes9x_local;
 mod staging_job;
 mod stella_local;
@@ -237,8 +238,9 @@ pub use amiga_whdload_local::{
     AmigaHdfInspection, AmigaHdfPartitionInspection, AmigaHealth, AmigaInstallationType,
     AmigaKickstart, AmigaKickstartState, AmigaMachineProfile, AmigaProfile, AmigaProfileDiscovery,
     AmigaProfileDiscoveryRoots, AmigaProfileScope, AmigaSlaveCandidate, AmigaWarning,
-    AmigaWarningKind, discover_amiga_profiles, inspect_amiga_hdf, inspect_amiga_whdload_game,
-    parse_amiga_version,
+    AmigaWarningKind, PLACE_UNAVAILABLE, SearchPathForTest, chosen_program_problem,
+    discover_amiga_profiles, inspect_amiga_hdf, inspect_amiga_whdload_game, parse_amiga_version,
+    search_path_for_test,
 };
 pub use bsfree::{
     BSFREE_DATABASE_FILE, BSFREE_DATABASE_URL, BSFREE_DOWNLOAD_HOST, BSFREE_EXPECTED_SHA256,
@@ -566,10 +568,10 @@ pub use dolphin_local::{
     DolphinProfileBlockerKind, DolphinProfileDiscovery, DolphinProfileDiscoveryRoots,
     DolphinProfileScope, DolphinSaveInventory, DolphinSettings, DolphinSettingsDirectoryState,
     DolphinTargetPlatform, DolphinTextureInventory, DolphinUserDirectoryMode,
-    discover_dolphin_local_profiles, discover_dolphin_profiles, dolphin_user_path,
-    inspect_dolphin_local_game, inspect_dolphin_profile, inspect_dolphin_profile_with_activation,
-    match_dolphin_inventory, parse_dolphin_version, resolve_dolphin_each_copy,
-    resolve_dolphin_native_launch_binding, select_dolphin_profile,
+    discover_dolphin_local_profiles, discover_dolphin_profiles, dolphin_appimages_started_so_far,
+    dolphin_user_path, inspect_dolphin_local_game, inspect_dolphin_profile,
+    inspect_dolphin_profile_with_activation, match_dolphin_inventory, parse_dolphin_version,
+    resolve_dolphin_each_copy, resolve_dolphin_native_launch_binding, select_dolphin_profile,
 };
 pub use dolphin_onframe_install_plan::{
     DolphinOnFrameInstallPlan, DolphinOnFrameInstallPlanError, DolphinOnFrameInstallPreview,
@@ -899,9 +901,13 @@ pub use pcsx2::{
     Pcsx2InstallationCandidate, ReadOnlyFilesystem, ReadOnlyPcsx2Adapter,
 };
 pub use pcsx2_firmware::{
+    FlatpakAccess, PCSX2_CHOOSES_WORDS, Pcsx2BiosAnswer, Pcsx2BiosFinding, Pcsx2BiosSelection,
     Pcsx2BiosVerificationOutcome, Pcsx2GameInspectionWithFirmware, Pcsx2VerifiedBios,
-    inspect_pcsx2_game_with_firmware_evidence, pcsx2_profile_bios_inputs,
-    pcsx2_profile_bios_verification, resolve_pcsx2_bios,
+    bounded::BoundedGate as BoundedPathGate, flatpak_app_id_of, flatpak_existing_access,
+    flatpak_own_folder, inspect_pcsx2_game_with_firmware_evidence, lexical_normal,
+    pcsx2_bios_read_grants, pcsx2_bios_read_only_note, pcsx2_profile_bios_answer,
+    pcsx2_profile_bios_inputs, pcsx2_profile_bios_selection, pcsx2_profile_bios_verification,
+    resolve_pcsx2_bios, select_pcsx2_bios,
 };
 pub use pcsx2_identity::{
     Pcsx2GameIdentity, Pcsx2IdentityState, Pcsx2ProfileChoiceError, confirmed_pcsx2_profile,
@@ -931,7 +937,8 @@ pub use pcsx2_local::{
     Pcsx2SerialMapping, Pcsx2Settings, Pcsx2TextureInventory, Pcsx2UserDirectoryMode,
     discover_pcsx2_profiles, inspect_pcsx2_game, inspect_pcsx2_profile,
     inspect_pcsx2_profile_with_activation, match_pcsx2_inventory, parse_pcsx2_version,
-    pcsx2_old_portable_id_names, resolve_pcsx2_memcard_slots, resolve_pcsx2_native_launch_binding,
+    pcsx2_bios_folder, pcsx2_configured_folder, pcsx2_old_portable_id_names, pcsx2_profile_folder,
+    resolve_pcsx2_memcard_slots, resolve_pcsx2_native_launch_binding,
 };
 pub use pcsx2_pnach::{
     MAX_MANAGED_PNACH_BLOCKS, MAX_MANAGED_PNACH_BYTES, ManagedPnachCheat, PnachDocument,
@@ -1233,11 +1240,11 @@ pub use xemu_local::set_flatpak_launcher_for_test as set_xemu_flatpak_launcher_f
 pub use xemu_local::{
     XEMU_MAX_CONFIG_BYTES, XEMU_MAX_PROFILES, XemuConfig, XemuDiscoveryError, XemuExecutable,
     XemuGameIdMapping, XemuGameInspection, XemuGameRequest, XemuHealth, XemuInstallationType,
-    XemuLaunchBlocker, XemuLaunchBlockerKind, XemuNativeLaunchBinding, XemuProfile,
+    XemuLaunchBlocker, XemuLaunchBlockerKind, XemuNativeLaunchBinding, XemuOnce, XemuProfile,
     XemuProfileBlocker, XemuProfileBlockerKind, XemuProfileDiscovery, XemuProfileDiscoveryRoots,
     XemuProfileScope, XemuSystemFile, XemuSystemFileKind, XemuSystemFileState, XemuWarning,
     XemuWarningKind, discover_xemu_profiles, inspect_xemu_game, parse_xemu_version,
-    resolve_xemu_native_launch_binding,
+    resolve_xemu_native_launch_binding, xemu_programs_found,
 };
 pub use xenia_install_plan::{
     LoadedXeniaDestination, MAX_EXISTING_XENIA_PATCH_BYTES, MAX_STAGED_XENIA_PATCH_BYTES,

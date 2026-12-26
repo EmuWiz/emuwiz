@@ -76,6 +76,7 @@ use archivefs_core::dat::rename_plan::{
     PortabilityAssessment, PortabilityTarget, ProposalState, RenamePlan, RenamePlanContext,
     ReviewDecision, assess_component, build_rename_plan,
 };
+use archivefs_core::dat::rom_organisation::{game_rename::ReservedWatch, rename_guard};
 use archivefs_core::dat::sources::audit_run::{
     CombinedDatAuditRequest, CombinedDatAuditSource, DatAuditOutcome, DatAuditProgress,
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
@@ -84,14 +85,14 @@ use archivefs_core::dat::sources::audit_targets::RemoteCount;
 use archivefs_core::dat::sources::recognition::CatalogueUse;
 use archivefs_core::dat::sources::{
     DatFileOutcome, DatHealthState, DatSourceEntry, DatSourceHealth, DatSourceKind,
-    DatSourceRegistry, DatSourcesRevision, DatValidationReport, UnresolvedDatSetting,
-    load_dat_sources_config_with_revision, save_dat_sources_config_if_unchanged,
-    suggest_display_name, validate_dat_source,
+    DatSourceRegistry, DatSourcesRevision, DatSourcesSaveError, DatValidationReport,
+    UnresolvedDatSetting, load_dat_sources_config_with_revision,
+    save_dat_sources_config_if_unchanged, suggest_display_name, validate_dat_source,
 };
 use archivefs_core::dat::tosec_release_pack::{
-    PackAvailability, PersistedTosecPack, TOSEC_OFFICIAL_DOWNLOADS_PAGE, TosecManagedCandidate,
-    TosecManagedSnapshotStore, TosecPackDat, TosecRevisionComparison, TosecSelectionKey,
-    default_tosec_packs_path, load_tosec_packs, save_tosec_packs,
+    PackAvailability, PersistedTosecPack, TosecManagedCandidate, TosecManagedSnapshotStore,
+    TosecPackDat, TosecRevisionComparison, TosecSelectionKey, default_tosec_packs_path,
+    load_tosec_packs, save_tosec_packs,
 };
 use archivefs_core::dat::updates::{
     HttpsManagedDatTransport, ManagedDatProvider, ManagedDatReadOnlySource,
@@ -101,13 +102,13 @@ use archivefs_core::dat::updates::{
     rollback_managed_dat_to_previous, update_managed_dat,
 };
 use archivefs_core::identity_source::no_intro::{
-    NO_INTRO_DATOMATIC_DOWNLOAD_PAGE, NoIntroPackActivationReport, NoIntroPackClassification,
-    NoIntroPackComparison, NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus,
-    NoIntroPackInspection, activate_staged_no_intro_pack_at, compare_no_intro_sources,
-    compare_staged_no_intro_pack_at, inspect_no_intro_pack, load_current_no_intro_pack,
-    load_current_no_intro_pack_summary, load_no_intro_snapshots_in_use_at,
-    load_staged_no_intro_pack_at, load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle,
-    rollback_no_intro_pack_at, stage_no_intro_pack,
+    NoIntroPackActivationReport, NoIntroPackClassification, NoIntroPackComparison,
+    NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus, NoIntroPackInspection,
+    activate_staged_no_intro_pack_at, compare_no_intro_sources, compare_staged_no_intro_pack_at,
+    load_current_no_intro_pack, load_current_no_intro_pack_summary,
+    load_no_intro_snapshots_in_use_at, load_staged_no_intro_pack_at,
+    load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle, rollback_no_intro_pack_at,
+    stage_no_intro_pack,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::source_availability::Bounded;
@@ -131,11 +132,17 @@ use crate::{
     database_state_path,
 };
 
+mod add_any;
 mod auto_adopt;
 mod auto_card;
 mod custom;
 mod family_status_panel;
+mod file_looks;
+pub(crate) mod front;
+pub(crate) mod in_place;
+mod kept;
 mod libretro_card;
+pub(crate) mod long_list;
 mod native_verification;
 mod no_intro_check;
 mod pack_autodetect;
@@ -144,6 +151,7 @@ mod platform_corrections_panel;
 mod put_back;
 mod save_result;
 mod status;
+mod suggested;
 mod tosec_job;
 mod tosec_packs;
 #[cfg(test)]
@@ -278,9 +286,27 @@ pub(crate) struct DatSourceRowView {
     pub(crate) mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Whether the library's games are checked against it, and why not.
     pub(crate) catalogue_use: CatalogueUse,
+    /// For one whose header rules its system out: the system it names.
+    pub(crate) named_system: Option<&'static str>,
+    /// What tells it from the others of its name.
+    pub(crate) told_apart: Option<String>,
+    /// For one that is not an ordinary game list: what part it covers.
+    pub(crate) covers: Option<suggested::Covers>,
     /// `catalogue_use` is what it will be after Save: the list, its file, its
     /// system or its switch has an unsaved change.
     pub(crate) use_unsaved: bool,
+    /// The person chose its system, so that choice can be taken back.
+    pub(crate) system_by_person: bool,
+}
+
+impl DatSourceRowView {
+    /// Its name, with what tells it from others of that name.
+    pub(crate) fn name_told_apart(&self) -> String {
+        match &self.told_apart {
+            Some(apart) => format!("{} \u{b7} {apart}", self.display_name),
+            None => self.display_name.clone(),
+        }
+    }
 }
 
 impl Default for DatSourceRowView {
@@ -316,7 +342,11 @@ impl Default for DatSourceRowView {
             mame_replacement_checking: false,
             mame_replacement_candidate: None,
             catalogue_use: CatalogueUse::default(),
+            named_system: None,
+            told_apart: None,
+            covers: None,
             use_unsaved: false,
+            system_by_person: false,
         }
     }
 }
@@ -556,6 +586,18 @@ fn sha256_and_prefix(path: &Path) -> std::io::Result<(String, Vec<u8>)> {
 }
 
 impl DatSourceRowView {
+    /// A list games are checked against, as it was last checked. What that
+    /// check noted about it does not stop it; see [`noted_in_plain_words`].
+    pub(crate) fn in_use_as_checked(&self) -> bool {
+        matches!(
+            self.health_state,
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings
+        ) && !self.health_stale
+            && !self.incomplete_load
+            && !self.use_unsaved
+            && self.catalogue_use == CatalogueUse::InUse
+    }
+
     /// Its last check passed, but no system's games are checked against it.
     pub(crate) fn readable_but_unused(&self) -> bool {
         matches!(
@@ -986,7 +1028,10 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) tosec_last_apply: Option<TosecApplyView>,
     pub(crate) tosec_managed: TosecManagedLifecycleView,
     pub(crate) no_intro_selected_pack: Option<(String, u64)>,
-    pub(crate) no_intro_inspection: Option<NoIntroPackInspection>,
+    /// Why the pack just read is not used without asking.
+    pub(crate) no_intro_question: Option<String>,
+    /// The pack in use has just replaced another one.
+    pub(crate) no_intro_replaced: bool,
     pub(crate) no_intro_staged: Option<NoIntroPackInspection>,
     pub(crate) no_intro_staged_comparison: Option<NoIntroPackComparison>,
     pub(crate) no_intro_delta: Option<NoIntroPackDelta>,
@@ -1012,10 +1057,16 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) save_state: DatSaveState,
     /// The catalogue imported by hand last in this session.
     pub(crate) last_import: Option<String>,
+    pub(crate) added_lists: Vec<String>,
     /// What the last saved change took out of use and can be put back.
     pub(crate) put_back: Vec<String>,
     /// Outcome of the last explicit platform assignment (`Ok` = saved).
     pub(crate) platform_assignment: Option<Result<String, String>>,
+    pub(crate) suggested: suggested::SuggestedView,
+    /// An imported TOSEC pack that is not in use.
+    pub(crate) ready_pack: Option<archivefs_core::dat::workflow_status::ReadyPack>,
+    /// How many of the changes that wait for Save remove a catalogue.
+    pub(crate) removals_wait: usize,
     /// Which system each catalogue's header names, from its last check.
     pub(crate) recognition: RecognitionView,
     pub(crate) save_results: Vec<DatSaveResult>,
@@ -1162,6 +1213,8 @@ pub(crate) struct TosecManagedLifecycleView {
     last_use: Option<(String, archivefs_core::dat::tosec_release_pack::PackUse)>,
     pub(crate) staged_preview: Option<TosecManagedPreviewView>,
     pub(crate) history_sha256: Vec<String>,
+    /// It is being read again: what is said here can be out of date.
+    pub(crate) being_read: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -1176,6 +1229,8 @@ pub(crate) struct TosecManagedPreviewView {
     pub(crate) revision_comparison: TosecRevisionComparison,
     /// Ticked catalogues left out because they are not usable DATs, with why.
     pub(crate) unusable: String,
+    /// Ticked catalogues recognised only by the release they came with.
+    pub(crate) by_release: Vec<PathBuf>,
 }
 
 impl TosecManagedLifecycleView {
@@ -1191,6 +1246,7 @@ impl TosecManagedLifecycleView {
             active_source_path: None,
             staged_preview: None,
             history_sha256: Vec::new(),
+            being_read: false,
             error: None,
         }
     }
@@ -1277,6 +1333,18 @@ fn managed_dat_status_from_outcome(outcome: ManagedDatUpdateOutcome) -> ManagedD
             detail: managed_dat_failure_message(kind, &detail),
         },
     }
+}
+
+fn results_stale_for(database_path: &std::path::Path, source_ids: &[String]) -> Result<(), String> {
+    let mut database =
+        archivefs_core::Database::open_or_create(database_path).map_err(|e| e.to_string())?;
+    for source_id in source_ids {
+        database
+            .mark_library_dat_identities_stale_for_source(source_id)
+            .and_then(|_| database.mark_dat_set_results_stale_for_source(source_id))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn source_requires_dat_identity_stale_mark(
@@ -1489,6 +1557,13 @@ pub(crate) struct RenamePlanView {
     pub(crate) error: Option<String>,
 }
 
+impl RenamePlanView {
+    /// Only the reason is shown: there is no plan behind it.
+    fn not_produced(&self) -> bool {
+        self.error.is_some() && self.scan_root.is_empty()
+    }
+}
+
 fn portability_target_label(target: PortabilityTarget) -> &'static str {
     match target {
         PortabilityTarget::Linux => "Linux",
@@ -1592,6 +1667,10 @@ pub(crate) struct ApplyReviewView {
     pub(crate) transaction: archivefs_core::dat::rename_apply::RenameTransaction,
     /// The exact old → new pairs, in plan order.
     pub(crate) rows: Vec<ApplyReviewRow>,
+    /// Approved files that keep their file name (7z and RAR, or a file that
+    /// cannot be read right now): their name and the reason. Not renames, so
+    /// never counted in `rows`.
+    pub(crate) kept: Vec<(String, &'static str)>,
     /// The trusted root the renames must stay inside, when configured.
     pub(crate) trusted_root: Option<String>,
     /// The exact phrase that must be typed to confirm, when required
@@ -1845,6 +1924,15 @@ fn journal_dir_stamp(dir: &Path) -> u64 {
         Ok(read) => read
             .flatten()
             .filter_map(|entry| {
+                // A running change's lock file is not a journal: making or
+                // locking it must not make the page read the folder again.
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(archivefs_core::dat::rename_apply::journal::LIVE_LOCK_SUFFIX)
+                {
+                    return None;
+                }
                 let meta = entry.metadata().ok()?;
                 #[cfg(unix)]
                 let (ino, ctime, ctime_ns) = {
@@ -2546,6 +2634,15 @@ pub(crate) enum DatSourcesPageAction {
     ImportCatalogueFile {
         path: PathBuf,
     },
+    /// A pack, a file or a folder of any provider: what it is, EmuWiz finds
+    /// out itself.
+    AddCatalogues {
+        path: PathBuf,
+    },
+    /// Reads the chosen No-Intro pack and uses it when it is the newer one.
+    UseChosenNoIntroPack,
+    /// Leaves the No-Intro pack in use that is.
+    KeepNoIntroPack,
     /// Starts a bounded, read-only inspection of a possible replacement for
     /// an existing local MAME source. No registry state changes here.
     ChooseMameReplacement {
@@ -2559,18 +2656,9 @@ pub(crate) enum DatSourcesPageAction {
     CancelMameReplacement {
         id: String,
     },
-    /// A deliberately narrow local import for the public Retroplay-derived
-    /// WHDLoad catalogue.  It remains a user-selected local DAT: no Retroplay
-    /// package infrastructure is downloaded or scraped by EmuWiz.
-    AddWHDLoadDat {
-        path: PathBuf,
-    },
-    OpenNoIntroDownloadPage,
     ChooseNoIntroPack {
         path: PathBuf,
     },
-    InspectNoIntroPack,
-    StageNoIntroPack,
     ActivateNoIntroPack,
     RollbackNoIntroPack,
     AddFolder {
@@ -2592,6 +2680,17 @@ pub(crate) enum DatSourcesPageAction {
         id: String,
         platform: String,
     },
+    /// The person agreed that a catalogue whose header rules its system out is
+    /// used for the one it names. Saved at once, unless other edits wait.
+    UseNamedSystem {
+        id: String,
+        platform: String,
+    },
+    /// The person agreed to the one system that the header of each of these
+    /// catalogues names: its id and that system. Saved at once.
+    UseSuggestedSystems(Vec<(String, String)>),
+    /// Takes all of those back that were not changed since.
+    UndoSuggestedSystems,
     /// Undoes the last saved change that stopped catalogues being used as
     /// they were (see `put_back.rs`), saved at once and alone.
     PutBackCatalogues,
@@ -2645,6 +2744,10 @@ pub(crate) enum DatSourcesPageAction {
     AddManagedMameSoftwareList {
         authoritative_name: String,
     },
+    /// Start using the ticked catalogues of an imported TOSEC pack.
+    UseImportedPack {
+        pack_id: String,
+    },
     /// One click: sets up an automatic catalogue family (the default MAME
     /// software lists, or the Redump BIOS lists) as automatic sources.
     SetUpCatalogueFamily {
@@ -2688,6 +2791,10 @@ pub(crate) enum DatSourcesPageAction {
     PreviewRecommendedCatalogues,
     /// Confirmed: add and download them.
     SetUpRecommendedCatalogues,
+    /// Adds and downloads the catalogue EmuWiz can fetch for one system.
+    SetUpSystemCatalogue {
+        platform: String,
+    },
     CancelRecommendedCatalogues,
     /// A TOSEC pack ZIP or extracted folder in one step, with the groups for
     /// the person's own systems ticked.
@@ -2716,10 +2823,6 @@ pub(crate) enum DatSourcesPageAction {
     RollbackManagedDat {
         source_id: ManagedDatSourceId,
     },
-    ImportTosecReleasePack {
-        root: PathBuf,
-    },
-    OpenTosecDownloads,
     RemoveTosecReleasePack {
         pack_id: String,
     },
@@ -2727,6 +2830,11 @@ pub(crate) enum DatSourcesPageAction {
         pack_id: String,
         key: TosecSelectionKey,
         enabled: bool,
+    },
+    /// Turn one catalogue off, not the rest of its group.
+    LeaveOutTosecCatalogue {
+        pack_id: String,
+        relative_path: PathBuf,
     },
     /// Enable or disable every group whose label matches `filter`, across the
     /// whole pack. The filter is the same text the list is narrowed by, so a
@@ -2944,6 +3052,8 @@ enum JobMessage {
         /// The read-only rename plan derived from the audit, when one could be
         /// built (and was not cancelled).
         plan: Option<Box<RenamePlan>>,
+        /// Said with the plan when a History record is damaged.
+        plan_notice: Option<String>,
     },
     Failed(String),
     /// An audit found only files on remote storage and read none of them.
@@ -3315,6 +3425,15 @@ fn authored_language_list(config: &DatPolicyConfig, scope: &Option<String>) -> V
     }
 }
 
+/// The list's entries by id: looking each one up in the list itself takes
+/// longer than drawing them when there are thousands.
+fn by_id(list: &DatSourceRegistry) -> std::collections::HashMap<&str, &DatSourceEntry> {
+    list.entries()
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect()
+}
+
 /// A preference list rendered as one line for the summary, or "Any" when the
 /// list is empty (an empty preference list means no preference - all regions
 /// or languages are treated as equal).
@@ -3681,6 +3800,9 @@ enum CoverageCoreOutcome {
     Arcade(Box<archivefs_core::dat::coverage::ArcadeDatSetCoverage>),
 }
 
+/// The catalogues whose results are being marked, and the answer to come.
+type MarkingStale = (Vec<String>, Receiver<Result<(), String>>);
+
 pub(crate) struct DatSourcesPageState {
     custom: custom::Controller,
     libretro: libretro_card::Controller,
@@ -3693,7 +3815,7 @@ pub(crate) struct DatSourcesPageState {
     managed_sources: ManagedDatSources,
     managed_load_error: Option<String>,
     managed_action_error: Option<String>,
-    managed_statuses: BTreeMap<String, ManagedDatStatusView>,
+    managed_statuses: kept::Counted<BTreeMap<String, ManagedDatStatusView>>,
     managed_job: Option<RunningManagedDatJob>,
     update_all: update_all::Coordinator,
     status_counts: status::Counter,
@@ -3718,7 +3840,10 @@ pub(crate) struct DatSourcesPageState {
     /// The view above is being read again.
     tosec_managed_reading: Option<Receiver<TosecManagedLifecycleView>>,
     no_intro_selected_pack: Option<PathBuf>,
-    no_intro_inspection: Option<NoIntroPackInspection>,
+    /// The pack being read is used straight away when that is certain.
+    no_intro_one_press: bool,
+    no_intro_question: Option<String>,
+    no_intro_replaced: bool,
     no_intro_staged: Option<NoIntroPackInspection>,
     no_intro_staged_comparison: Option<NoIntroPackComparison>,
     no_intro_delta: Option<NoIntroPackDelta>,
@@ -3746,9 +3871,17 @@ pub(crate) struct DatSourcesPageState {
     /// The catalogue imported by hand last, so the page can say which system
     /// it was given, or ask for one.
     last_import: Option<String>,
+    /// Lists EmuWiz added by itself for the library, and what became of them.
+    added_lists: Vec<String>,
     put_back: Vec<put_back::PutBack>,
     /// The last background-check count this page has taken up.
     seen_check_generation: u64,
+    /// Changes workers made to the saved list, not taken up yet.
+    list_changes: Vec<archivefs_core::dat::sources::ListChange>,
+    /// The worker that makes them is not done.
+    more_list_changes: bool,
+    /// Some were taken up, and identification has not been told.
+    list_changed: bool,
     /// The exact file `saved` was read from or written as. Every save is
     /// refused unless the file still holds it, so an edit made elsewhere is
     /// never silently overwritten. `None` when the file could not be read.
@@ -3763,23 +3896,30 @@ pub(crate) struct DatSourcesPageState {
     load_problems: Vec<String>,
     save_state: DatSaveState,
     platform_assignment: Option<Result<String, String>>,
+    /// The systems last set for many catalogues at once, with their Undo.
+    suggested: suggested::Suggested,
+    /// Results of catalogues taken back, being marked for another check.
+    marking_stale: Vec<MarkingStale>,
+    /// Whether EmuWiz was told not to set a system by itself, for each
+    /// catalogue the person chose one for. Undo puts it back.
+    declined_before_choice: BTreeMap<String, bool>,
     save_results: BTreeMap<(DatSaveOperation, String), DatSaveResult>,
     /// Sources validated this session whose next step, an Audit, has not run
     /// yet. Only used to point at that step; nothing runs automatically.
-    validated_awaiting_audit: BTreeSet<String>,
+    validated_awaiting_audit: kept::Counted<BTreeSet<String>>,
     action_error: Option<String>,
     /// The last validation report for each source, this session.
-    validations: BTreeMap<String, DatValidationReport>,
+    validations: kept::Counted<BTreeMap<String, DatValidationReport>>,
     /// On-demand DAT coverage reads, keyed by source id. Populated only
     /// when the user expands a source's coverage panel; each value is one
     /// bounded read of the authoritative core aggregation plus the pages
     /// of missing identities the user has scrolled to. Never recomputed
     /// here, never involves a DAT parse / ROM / hash / audit.
-    coverage_cache: BTreeMap<String, CoverageCacheEntry>,
+    coverage_cache: kept::Counted<BTreeMap<String, CoverageCacheEntry>>,
     /// The grouped diagnostics for each validated source, derived once when the
     /// report lands and cached so the per-frame view rebuild does not re-group
     /// thousands of diagnostics. Kept in lockstep with `validations`.
-    diagnostic_groups: BTreeMap<String, Vec<DiagnosticGroupView>>,
+    diagnostic_groups: kept::Counted<BTreeMap<String, Vec<DiagnosticGroupView>>>,
     /// The final tally of the last completed (or cancelled) "Validate all"
     /// run, this session. `None` until one has run at least once, and reset
     /// to `None` at the start of the next run and on Revert.
@@ -3799,9 +3939,16 @@ pub(crate) struct DatSourcesPageState {
     tosec_job: Option<tosec_job::RunningTosecJob>,
     /// Asks whether a pack's drive answers; only the import worker waits.
     storage: archivefs_core::source_availability::StorageWatch,
+    /// Size and time of the catalogue files, for the page to show.
+    file_looks: file_looks::FileLooks,
+    keeper: std::cell::RefCell<kept::Keeper>,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
+    /// Automatic catalogues were just switched on, so the look is due again.
+    pack_look_wanted: Option<egui::Context>,
+    /// The same for the lists EmuWiz downloads itself.
+    automatic_turned_on: bool,
     /// The library change the left-off catalogues were last reconciled for.
     pack_reconcile_seen: u64,
     pack_reconcile: Option<Receiver<pack_autodetect::Reconciled>>,
@@ -3847,6 +3994,9 @@ pub(crate) struct DatSourcesPageState {
     journal_dir_unavailable: Option<String>,
     /// The transaction built at review time, awaiting confirmation.
     apply_review: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
+    /// 7z and RAR archives among the approved rows: they keep their file name,
+    /// so they are not in the review's transaction; shown as rows saying so.
+    apply_kept: Vec<(String, &'static str)>,
     /// The approved source paths the review was built from.
     apply_approved: std::collections::BTreeSet<String>,
     /// The last apply outcome (worker result).
@@ -4034,6 +4184,7 @@ impl DatSourcesPageState {
                 DatSourceRegistry::new()
             }
         };
+        let suggested = suggested::Suggested::load(&config_path);
         let draft = saved.clone();
         let (managed_sources, managed_load_error) =
             match load_managed_dat_sources_from(&managed_config_path) {
@@ -4096,7 +4247,7 @@ impl DatSourcesPageState {
             managed_sources,
             managed_load_error,
             managed_action_error: None,
-            managed_statuses: BTreeMap::new(),
+            managed_statuses: Default::default(),
             managed_job: None,
             status_counts: Default::default(),
             update_all: update_all::Coordinator {
@@ -4122,7 +4273,9 @@ impl DatSourcesPageState {
             tosec_managed_view: TosecManagedLifecycleView::empty(),
             tosec_managed_reading: None,
             no_intro_selected_pack: None,
-            no_intro_inspection: None,
+            no_intro_one_press: false,
+            no_intro_question: None,
+            no_intro_replaced: false,
             no_intro_staged: None,
             no_intro_staged_comparison: None,
             no_intro_delta: None,
@@ -4134,7 +4287,7 @@ impl DatSourcesPageState {
             no_intro_import_status: None,
             database_path: None,
             native_verification_busy: false,
-            coverage_cache: BTreeMap::new(),
+            coverage_cache: Default::default(),
             saved,
             saved_revision,
             recognition_message: None,
@@ -4145,17 +4298,24 @@ impl DatSourcesPageState {
             load_problems,
             save_state: DatSaveState::Idle,
             platform_assignment: None,
+            declined_before_choice: BTreeMap::new(),
+            suggested,
+            marking_stale: Vec::new(),
             save_results: BTreeMap::new(),
-            validated_awaiting_audit: BTreeSet::new(),
+            validated_awaiting_audit: Default::default(),
             action_error: None,
-            validations: BTreeMap::new(),
-            diagnostic_groups: BTreeMap::new(),
+            validations: Default::default(),
+            diagnostic_groups: Default::default(),
             last_validate_all_summary: None,
             catalogue_check: None,
             import_autosave: None,
             last_import: None,
+            added_lists: Vec::new(),
             put_back: Vec::new(),
             seen_check_generation: 0,
+            list_changes: Vec::new(),
+            more_list_changes: false,
+            list_changed: false,
             audit: None,
             audit_error: None,
             remote_offer: None,
@@ -4165,8 +4325,12 @@ impl DatSourcesPageState {
             mame_replacement_job: None,
             tosec_job: None,
             storage: archivefs_core::source_availability::StorageWatch::shared().clone(),
+            file_looks: Default::default(),
+            keeper: Default::default(),
             pack_detect: None,
             pack_detect_started: false,
+            pack_look_wanted: None,
+            automatic_turned_on: false,
             pack_reconcile_seen: 0,
             pack_reconcile: None,
             pack_checks_autosave: false,
@@ -4187,6 +4351,7 @@ impl DatSourcesPageState {
             transaction_dir,
             journal_dir_unavailable: journal_dir_unavailable.clone(),
             apply_review: None,
+            apply_kept: Vec::new(),
             apply_approved: std::collections::BTreeSet::new(),
             apply_outcome: None,
             // Shown as soon as the page opens, not only when an action is
@@ -4219,6 +4384,11 @@ impl DatSourcesPageState {
 
     pub(crate) fn with_database_path(mut self, database_path: Option<PathBuf>) -> Self {
         self.database_path = database_path.filter(|path| path.is_file());
+        // What EmuWiz was closed over the last time.
+        let left = self.suggested.still_to_mark();
+        if !left.is_empty() {
+            self.mark_results_stale_in_background(left);
+        }
         self
     }
 
@@ -4357,7 +4527,10 @@ impl DatSourcesPageState {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        self.draft.to_config() != self.saved.to_config()
+        // Equal lists, the usual case, need no copy of either.
+        self.draft.revision() != self.saved.revision()
+            && self.draft != self.saved
+            && self.draft.to_config() != self.saved.to_config()
     }
 
     /// Whether a background job is running.
@@ -4369,8 +4542,10 @@ impl DatSourcesPageState {
     /// Asks for the next frame after a `poll`. A running job, which can take
     /// half an hour, is looked at ten times a second, not at the screen's rate.
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
-        let reading = self.catalogue_check.is_some() || self.tosec_managed_reading.is_some();
-        if self.is_busy() || reading {
+        let reading = self.catalogue_check.is_some()
+            || self.tosec_managed_reading.is_some()
+            || !self.marking_stale.is_empty();
+        if self.is_busy() || reading || self.file_looks.is_looking() {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if changed {
             context.request_repaint();
@@ -4779,19 +4954,22 @@ impl DatSourcesPageState {
     /// read the list, takes up what it saved, unless the page has unsaved
     /// edits of its own. Cheap: a counter compare unless something changed.
     pub(crate) fn take_up_background_check(&mut self) -> bool {
+        let changed = self.take_up_list_changes();
         let now = crate::dat_catalogue_picker::checks_finished_for(&self.config_path);
         if now == self.seen_check_generation {
-            return false;
+            return changed;
         }
         if self.is_dirty() || self.is_busy() {
-            return false;
+            return changed;
         }
         self.seen_check_generation = now;
-        let read = |list: &DatSourceRegistry| {
+        let read = |list: &DatSourceRegistry| -> Vec<_> {
             let entries = list.entries().iter();
             entries
-                .filter(|entry| entry.health.current_header().is_some())
-                .count()
+                .filter_map(|entry| {
+                    Some((entry.id.clone(), entry.health.current_header()?.clone()))
+                })
+                .collect()
         };
         let (before, signalled) = (read(&self.saved), self.identity_enrichment_generation);
         self.reload_setup();
@@ -4806,6 +4984,11 @@ impl DatSourcesPageState {
     pub(crate) fn poll(&mut self) -> bool {
         let working = self.is_busy();
         let changed = self.poll_work();
+        // Here and not where the page is drawn: other pages tell about the
+        // same files.
+        let also = self.managed_state_files();
+        self.file_looks
+            .poll(&self.storage, &self.draft, also, changed);
         if working && !self.is_busy() {
             self.read_downloads_again();
         }
@@ -4815,6 +4998,14 @@ impl DatSourcesPageState {
     fn poll_work(&mut self) -> bool {
         let mut changed = self.poll_apply();
         changed |= self.recovery_cleanup.take_finished();
+        if let Some(turned) = self.auto_card.take_turned() {
+            self.automatic_catalogues_turned(turned);
+        }
+        if let Some(change) = self.auto_card.poll() {
+            self.hand_over_change(change);
+            self.list_changes_over();
+            changed = true;
+        }
         changed |= self.take_up_background_check();
         let (corrections_changed, library_changed) = self
             .platform_corrections
@@ -4827,6 +5018,7 @@ impl DatSourcesPageState {
         }
         changed |= self.poll_managed_dat_job();
         changed |= self.poll_catalogue_check();
+        changed |= self.poll_marking_stale();
         changed |= self.poll_status_counts();
         changed |= self.poll_no_intro_check();
         changed |= self.poll_health_checks();
@@ -4927,7 +5119,7 @@ impl DatSourcesPageState {
                         if let Some(entry) = self.draft.get_mut(&id) {
                             let health = report.to_health(&entry.path.clone(), entry.kind);
                             new_health = Some(health.clone());
-                            entry.health = health;
+                            entry.set_health(health);
                         }
                         // The grouped diagnostics are derived once here, when
                         // the report lands, and cached: the view is rebuilt
@@ -5016,6 +5208,7 @@ impl DatSourcesPageState {
                     enrichment,
                     corrections,
                     plan,
+                    plan_notice,
                 }) => {
                     if job.cancel_requested {
                         // A cancelled audit never appears complete - even when
@@ -5050,7 +5243,7 @@ impl DatSourcesPageState {
                         match plan {
                             Some(plan) => {
                                 self.rename_plan = Some(*plan);
-                                self.rename_plan_error = None;
+                                self.rename_plan_error = plan_notice;
                             }
                             None => {
                                 self.rename_plan = None;
@@ -5153,6 +5346,25 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Drops what the page holds about a catalogue that left the list.
+    fn forget_source(&mut self, id: &str) {
+        self.validations.remove(id);
+        self.diagnostic_groups.remove(id);
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|outcome| outcome.source_id == id)
+        {
+            // A result attributed to a source that is no longer
+            // registered would have nothing to point at.
+            self.audit = None;
+            self.rename_plan = None;
+            self.rename_plan_error = None;
+            self.review_decisions.clear();
+            self.abandon_apply_work();
+        }
+    }
+
     /// Applies one action.
     pub(crate) fn apply(&mut self, action: DatSourcesPageAction) {
         let revision = self.saved_revision.clone();
@@ -5178,6 +5390,7 @@ impl DatSourcesPageState {
         if !matches!(action, DatSourcesPageAction::AssignPlatformNow { .. }) {
             self.platform_assignment = None;
         }
+        self.suggested.forget_said();
         match action {
             DatSourcesPageAction::PlatformCorrections(action) => {
                 self.platform_corrections
@@ -5210,18 +5423,18 @@ impl DatSourcesPageState {
                 self.review_decisions.clear();
                 self.abandon_apply_work();
             }
-            DatSourcesPageAction::AddWHDLoadDat { path } => self.add_whdload_catalogue(path),
-            DatSourcesPageAction::OpenNoIntroDownloadPage => {
-                self.no_intro_action_error = open_no_intro_download_page();
-            }
             DatSourcesPageAction::ChooseNoIntroPack { path } => {
                 self.no_intro_selected_pack = Some(path);
-                self.no_intro_inspection = None;
                 self.no_intro_action_error = None;
                 self.no_intro_import_status = None;
             }
-            DatSourcesPageAction::InspectNoIntroPack => self.inspect_no_intro_pack(),
-            DatSourcesPageAction::StageNoIntroPack => self.stage_no_intro_pack(),
+            DatSourcesPageAction::AddCatalogues { path } => self.add_catalogues(path),
+            DatSourcesPageAction::UseChosenNoIntroPack => self.use_chosen_no_intro_pack(),
+            DatSourcesPageAction::KeepNoIntroPack => {
+                self.no_intro_question = None;
+                self.no_intro_staged = None;
+                self.no_intro_staged_comparison = None;
+            }
             DatSourcesPageAction::ActivateNoIntroPack => self.activate_no_intro_pack(),
             DatSourcesPageAction::RollbackNoIntroPack => self.rollback_no_intro_pack(),
             DatSourcesPageAction::AddFolder { path } => self.add(path, DatSourceKind::Folder),
@@ -5231,6 +5444,7 @@ impl DatSourcesPageState {
                 }
             }
             DatSourcesPageAction::SetPlatform { id, platform } => {
+                self.note_before_choice(&id);
                 if let Some(entry) = self.draft.get_mut(&id) {
                     // A system set by hand is the person's own choice.
                     entry.set_platform_by_person(platform.filter(|value| !value.trim().is_empty()));
@@ -5242,8 +5456,21 @@ impl DatSourcesPageState {
             DatSourcesPageAction::UndoRecognisedSystems => self.undo_recognised(),
             DatSourcesPageAction::ReloadSetup => self.reload_setup(),
             DatSourcesPageAction::AssignPlatformNow { id, platform } => {
-                self.platform_assignment = Some(self.assign_platform_now(&id, &platform));
+                self.platform_assignment = Some(self.assign_platform_now(&id, &platform, false));
             }
+            DatSourcesPageAction::UseNamedSystem { id, platform } => {
+                if self.is_dirty() {
+                    if let Some(entry) = self.draft.get_mut(&id) {
+                        entry.set_platform_by_person(Some(platform));
+                    }
+                } else if let Err(error) = self.assign_platform_now(&id, &platform, true) {
+                    self.action_error = Some(error);
+                }
+            }
+            DatSourcesPageAction::UseSuggestedSystems(choices) => {
+                self.use_suggested_systems(&choices);
+            }
+            DatSourcesPageAction::UndoSuggestedSystems => self.undo_suggested_systems(),
             DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
                 self.action_error = None;
@@ -5258,21 +5485,7 @@ impl DatSourcesPageState {
                 // Registry only. The DAT file, the folder, and everything in it
                 // are untouched - see `DatSourceRegistry::remove`.
                 if self.remove_by_hand(&id) {
-                    self.validations.remove(&id);
-                    self.diagnostic_groups.remove(&id);
-                    if self
-                        .audit
-                        .as_ref()
-                        .is_some_and(|outcome| outcome.source_id == id)
-                    {
-                        // A result attributed to a source that is no longer
-                        // registered would have nothing to point at.
-                        self.audit = None;
-                        self.rename_plan = None;
-                        self.rename_plan_error = None;
-                        self.review_decisions.clear();
-                        self.abandon_apply_work();
-                    }
+                    self.forget_source(&id);
                 }
             }
             DatSourcesPageAction::Validate { id } => self.start_validate(id),
@@ -5299,6 +5512,12 @@ impl DatSourcesPageState {
             | DatSourcesPageAction::OpenAdvancedIdentifyRename => {}
             DatSourcesPageAction::AddManagedMameSoftwareList { authoritative_name } => {
                 self.add_managed_mame_software_list(authoritative_name);
+            }
+            DatSourcesPageAction::UseImportedPack { pack_id } => {
+                self.use_imported(&pack_id);
+                if self.tosec_job.is_none() {
+                    self.status_counts.said = self.tosec_action_error.clone();
+                }
             }
             DatSourcesPageAction::SetUpCatalogueFamily { family } => {
                 self.set_up_catalogue_family(family);
@@ -5333,7 +5552,10 @@ impl DatSourcesPageState {
             DatSourcesPageAction::CancelRecommendedCatalogues => {
                 self.update_all.confirm_recommended = false;
             }
-            DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(),
+            DatSourcesPageAction::SetUpRecommendedCatalogues => self.set_up_recommended(None),
+            DatSourcesPageAction::SetUpSystemCatalogue { platform } => {
+                self.set_up_recommended(Some(&platform));
+            }
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
                 self.start_pack_import(path);
             }
@@ -5359,14 +5581,6 @@ impl DatSourcesPageState {
             DatSourcesPageAction::RollbackManagedDat { source_id } => {
                 self.rollback_managed_dat(source_id);
             }
-            DatSourcesPageAction::ImportTosecReleasePack { root } => {
-                self.start_pack_folder_import(root);
-            }
-            DatSourcesPageAction::OpenTosecDownloads => {
-                if let Some(error) = open_tosec_downloads_page() {
-                    self.tosec_action_error = Some(error);
-                }
-            }
             DatSourcesPageAction::RemoveTosecReleasePack { pack_id } => {
                 self.remove_tosec_pack(&pack_id);
             }
@@ -5375,6 +5589,10 @@ impl DatSourcesPageState {
                 key,
                 enabled,
             } => self.set_tosec_selection(&pack_id, key, enabled),
+            DatSourcesPageAction::LeaveOutTosecCatalogue {
+                pack_id,
+                relative_path,
+            } => self.leave_out_tosec_catalogue(&pack_id, &relative_path),
             DatSourcesPageAction::SetTosecSelectionMatching {
                 pack_id,
                 filter,
@@ -5388,7 +5606,7 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::UndoTosecPackUpdate => self.undo_tosec_pack_update(),
             DatSourcesPageAction::RollbackTosecSnapshot { hash } => {
-                self.rollback_tosec_snapshot(&hash);
+                self.start_tosec_rollback(&hash);
             }
             DatSourcesPageAction::CancelJob => {
                 if let Some(job) = self.job.as_mut() {
@@ -5657,10 +5875,27 @@ impl DatSourcesPageState {
             );
             return;
         }
-        match archivefs_core::dat::rename_apply::build_transaction(plan, &approved, plan.generation)
-        {
-            Ok(transaction) => {
+        match archivefs_core::dat::rename_apply::build_transaction_reporting_kept(
+            plan,
+            &approved,
+            plan.generation,
+        ) {
+            Ok((transaction, kept)) => {
                 self.apply_approved = approved;
+                // The reason per file is read here, once, with the build: the
+                // window never opens a file to say why while drawing.
+                self.apply_kept = kept
+                    .iter()
+                    .map(|path| {
+                        (
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            archivefs_core::dat::rename_policy::keeps_its_name(path)
+                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY),
+                        )
+                    })
+                    .collect();
                 self.apply_review = Some(transaction);
                 self.apply_error = None;
                 self.subset_available = false;
@@ -5710,6 +5945,19 @@ impl DatSourcesPageState {
         let apply_sender = sender.clone();
 
         std::thread::spawn(move || {
+            // Read fresh, directly before the writes: a game that would take
+            // a name an unfinished Undo still needs is held back.
+            let watch = match ReservedWatch::open(&journal_dir, &transaction.transaction_id, false)
+            {
+                Ok(watch) => watch,
+                Err(why) => {
+                    let _ = apply_sender.send(ApplyJobMessage::Failed(why));
+                    return;
+                }
+            };
+            let _hold_back = archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+                rename_guard::reserved_names_gate(watch, &transaction.entries, None),
+            );
             let result = apply_transaction(&mut ApplyExecution {
                 transaction: &mut transaction,
                 approved_paths: approved,
@@ -6100,28 +6348,12 @@ impl DatSourcesPageState {
                         .and_then(|_| database.mark_dat_set_results_stale_for_source(id))
                 {
                     self.action_error = Some(format!(
-                        "The DAT source was saved, but prior identity results could not be marked stale: {error}"
+                        "The catalogue was saved, but the results found with it could not be marked for another check: {error}. Until they are checked again, such games may still be shown as verified."
                     ));
                 }
             }
             Err(error) => self.save_state = DatSaveState::Failed(error.to_string()),
         }
-    }
-
-    fn inspect_no_intro_pack(&mut self) {
-        self.no_intro_action_error = None;
-        let Some(path) = self.no_intro_selected_pack.clone() else {
-            self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
-            return;
-        };
-        self.start_tosec_worker(
-            "Reading the No-Intro pack. The window stays usable.",
-            move || {
-                tosec_job::TosecJobResult::NoIntroInspected(Box::new(
-                    inspect_no_intro_pack(&path).map_err(|error| error.to_string()),
-                ))
-            },
-        );
     }
 
     fn stage_no_intro_pack(&mut self) {
@@ -6175,6 +6407,7 @@ impl DatSourcesPageState {
 
     fn activate_no_intro_pack(&mut self) {
         self.no_intro_action_error = None;
+        self.no_intro_question = None;
         let root = match archivefs_core::app_dirs::data_path("no_intro_pack") {
             Ok(root) => root,
             Err(error) => {
@@ -6182,25 +6415,34 @@ impl DatSourcesPageState {
                 return;
             }
         };
+        let database_path = self.database_path.clone();
         self.start_tosec_worker(
             "Activating the No-Intro pack. The window stays usable.",
             move || {
                 tosec_job::TosecJobResult::NoIntroActivated(Box::new(
-                    activate_staged_no_intro_pack_at(&root).map_err(|error| error.to_string()),
+                    activate_staged_no_intro_pack_at(&root)
+                        .map(|report| {
+                            let owned = update_all::owned_platforms(database_path.as_deref());
+                            (report, owned)
+                        })
+                        .map_err(|error| error.to_string()),
                 ))
             },
         );
     }
 
-    fn finish_no_intro_activation(&mut self, result: Result<NoIntroPackActivationReport, String>) {
+    fn finish_no_intro_activation(
+        &mut self,
+        result: Result<(NoIntroPackActivationReport, BTreeSet<String>), String>,
+    ) {
         match result {
-            Ok(report) => {
+            Ok((report, owned)) => {
                 self.no_intro_import_status = Some(report.import.status);
+                self.no_intro_replaced = self.no_intro_installed.is_some();
                 self.no_intro_staged = None;
                 self.no_intro_staged_comparison = None;
                 self.no_intro_delta = None;
                 self.start_no_intro_check();
-                self.no_intro_inspection = None;
                 let (replaced, left_off_before) = self.take_no_intro_pack_entries();
                 let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
                 for source in &report.import.accepted {
@@ -6209,7 +6451,6 @@ impl DatSourcesPageState {
                 // Catalogues for systems the library does not hold yet stay
                 // registered but off; they switch on by themselves once the
                 // library holds that system (see pack_autodetect).
-                let owned = update_all::owned_platforms(self.database_path.as_deref());
                 let mut left_off: Vec<String> = Vec::new();
                 for source in report.import.accepted {
                     if self
@@ -6310,6 +6551,7 @@ impl DatSourcesPageState {
     fn finish_no_intro_rollback(&mut self, result: Result<NoIntroPackActivationReport, String>) {
         match result {
             Ok(report) => {
+                self.no_intro_replaced = false;
                 self.no_intro_import_status = Some(report.import.status);
                 self.start_no_intro_check();
                 let (replaced, left_off_before) = self.take_no_intro_pack_entries();
@@ -6398,6 +6640,35 @@ impl DatSourcesPageState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn added_lists(&self) -> &[String] {
+        &self.added_lists
+    }
+
+    /// Takes up what a background step says about the lists it added, and
+    /// reads the managed sources again: they are in the file, not yet here.
+    pub(crate) fn show_added_lists(&mut self, lines: &[String]) {
+        if self.added_lists == lines {
+            return;
+        }
+        self.added_lists = lines.to_vec();
+        self.managed_sources_from_disk();
+        self.managed_statuses.look_again();
+        self.start_catalogue_check();
+    }
+
+    /// The managed sources as the file has them now: a background step (the
+    /// per-system lists added for the library) may have written to it while
+    /// this page was open, and saving the page's older copy would write
+    /// that back out. Falls back to the page's copy when the file cannot be
+    /// read (the caller's own save then reports the problem).
+    fn managed_sources_from_disk(&mut self) -> ManagedDatSources {
+        if let Ok(fresh) = load_managed_dat_sources_from(&self.managed_config_path) {
+            self.managed_sources = fresh;
+        }
+        self.managed_sources.clone()
+    }
+
     /// Persists a new managed source immediately. Unlike local DAT sources,
     /// this configuration is not a draft: it grants only the fixed typed MAME
     /// descriptor authority, and must survive a restart before any download.
@@ -6410,7 +6681,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) =
             next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Automatic)
         {
@@ -6437,7 +6708,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_mame_software_list(authoritative_name).is_none() {
             return;
         }
@@ -6461,7 +6732,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         match next.set_update_policy(source_id, policy) {
             Ok(true) => self.save_managed_sources(next),
             Ok(false) => {}
@@ -6495,7 +6766,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         let result = match family {
             Family::MameLists => next.add_default_mame_software_lists().map(|_| ()),
             Family::RedumpBios => [
@@ -6528,7 +6799,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -6540,7 +6811,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_redump_bios(system).is_none() {
             return;
         }
@@ -6554,7 +6825,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -6566,7 +6837,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_redump_games(system).is_none() {
             return;
         }
@@ -6580,7 +6851,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) = next.add_fbneo(ManagedDatUpdatePolicy::Manual) {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -6592,7 +6863,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_fbneo().is_none() {
             return;
         }
@@ -6870,6 +7141,22 @@ impl DatSourcesPageState {
         }
     }
 
+    fn leave_out_tosec_catalogue(&mut self, pack_id: &str, relative_path: &Path) {
+        self.tosec_action_error = None;
+        let mut next = self.tosec_packs.to_vec();
+        let Some(pack) = next.iter_mut().find(|pack| pack.pack_id == pack_id) else {
+            return;
+        };
+        pack.leave_out(relative_path);
+        match save_tosec_packs(&self.tosec_packs_path, &next) {
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.ticks_changed = true;
+            }
+            Err(error) => self.tosec_action_error = Some(error.to_string()),
+        }
+    }
+
     /// Bulk selection over every group of the pack whose label matches
     /// `filter`. One validated write; groups TOSEC support defers are never
     /// enabled. Changes the pending selection only.
@@ -7053,6 +7340,7 @@ impl DatSourcesPageState {
                     differs_from_active: preview.differs_from_active,
                     revision_comparison: preview.revision_comparison,
                     unusable: candidate.unusable_text(),
+                    by_release: candidate.by_release.clone(),
                 });
                 self.tosec_managed_staged = Some(candidate);
                 self.ticks_changed = false;
@@ -7067,32 +7355,6 @@ impl DatSourcesPageState {
 
     fn activate_tosec_snapshot(&mut self, pack_id: &str) {
         self.start_tosec_activation(pack_id);
-    }
-
-    fn rollback_tosec_snapshot(&mut self, hash: &str) {
-        self.tosec_action_error = None;
-        self.tosec_managed_error = None;
-        if self.has_unsaved_edits() {
-            return;
-        }
-        let result = self.tosec_managed_store().and_then(|store| {
-            store.rollback(hash).map_err(|error| error.to_string())?;
-            store
-                .register_active_snapshot_to_registry(&self.config_path, now_unix_seconds())
-                .map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(outcome) => {
-                self.reload_registry_after_tosec_activation(outcome, "rollback");
-                self.tosec_managed_staged = None;
-                self.tosec_managed_preview = None;
-            }
-            Err(error) => {
-                self.tosec_managed_error = Some(error.clone());
-                self.tosec_action_error = Some(error);
-            }
-        }
-        self.refresh_tosec_managed_view();
     }
 
     fn reload_registry_after_tosec_activation(
@@ -7495,10 +7757,33 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Remembers, before a system is chosen for a catalogue without one,
+    /// whether EmuWiz may still set it by itself.
+    fn note_before_choice(&mut self, id: &str) {
+        // One only cleared here, and not saved, still has the earlier note.
+        let still_saved = self
+            .saved
+            .get(id)
+            .is_some_and(|entry| entry.platform.is_some());
+        if let Some(entry) = self.draft.get(id)
+            && entry.platform.is_none()
+            && !still_saved
+        {
+            self.declined_before_choice
+                .insert(id.to_string(), entry.automatic_system_declined);
+        }
+    }
+
     /// Saves only `id`'s system assignment, through the same registry writer
     /// as Save. Refuses an unknown system, a catalogue not yet saved, or one
-    /// already assigned to another system; on any failure nothing changes.
-    fn assign_platform_now(&mut self, id: &str, platform: &str) -> Result<String, String> {
+    /// already assigned to another system unless `replaces`; on any failure
+    /// nothing changes.
+    fn assign_platform_now(
+        &mut self,
+        id: &str,
+        platform: &str,
+        replaces: bool,
+    ) -> Result<String, String> {
         if self.load_error.is_some() {
             return Err("Not saved: the existing catalogue list could not be read.".into());
         }
@@ -7516,31 +7801,59 @@ impl DatSourcesPageState {
             );
         };
         if clearing {
+            let declined = self.declined_before_choice.get(id).copied();
+            let take_back = |entry: &mut DatSourceEntry| {
+                entry.set_platform_by_person(None);
+                // Undo is no "no" to a system that proves itself later.
+                if let Some(declined) = declined {
+                    entry.automatic_system_declined = declined;
+                }
+            };
             if !entry.platform_chosen_by_person {
+                // Chosen beside other changes, and not saved yet.
+                if entry.platform.is_none()
+                    && let Some(draft) = self.draft.get_mut(id)
+                    && draft.platform_chosen_by_person
+                {
+                    take_back(draft);
+                    let name = draft.display_name.clone();
+                    self.declined_before_choice.remove(id);
+                    return Ok(format!("{name} is without a system again."));
+                }
                 return Err(
                     "Nothing to undo: you did not choose a system for this catalogue.".into(),
                 );
             }
-            entry.set_platform_by_person(None);
+            take_back(entry);
             let name = entry.display_name.clone();
             self.save_checked(&next)
-                .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+                .map_err(|error| format!("{} Nothing was changed.", not_saved(&error)))?;
             self.take_saved(next);
             if let Some(draft) = self.draft.get_mut(id) {
-                draft.set_platform_by_person(None);
+                take_back(draft);
             }
+            self.declined_before_choice.remove(id);
+            // What was saved with it meanwhile rested on the choice.
+            self.mark_results_stale_in_background(vec![id.to_string()]);
             return Ok(format!("Saved: {name} is no longer used for a system."));
         }
-        if entry.platform.as_deref().is_some_and(|current| {
-            archivefs_core::canonical_platform_for_alias(current) != Some(platform)
-        }) {
+        if !replaces
+            && entry.platform.as_deref().is_some_and(|current| {
+                archivefs_core::canonical_platform_for_alias(current) != Some(platform)
+            })
+        {
             return Err("Not saved: this catalogue is already assigned to another system.".into());
         }
+        let was_without = entry.platform.is_none();
+        let declined = entry.automatic_system_declined;
         entry.set_platform_by_person(Some(platform.to_string()));
         let name = entry.display_name.clone();
         self.save_checked(&next)
-            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+            .map_err(|error| format!("{} Nothing was changed.", not_saved(&error)))?;
         self.take_saved(next);
+        if was_without {
+            self.declined_before_choice.insert(id.to_string(), declined);
+        }
         if let Some(draft) = self.draft.get_mut(id) {
             draft.set_platform_by_person(Some(platform.to_string()));
         }
@@ -7586,30 +7899,81 @@ impl DatSourcesPageState {
                     // The same list with new contents.
                     self.signal_identification_since(signalled);
                 }
-                if let Some(database_path) = self.database_path.clone()
-                    && !stale_sources.is_empty()
-                {
-                    let result = archivefs_core::Database::open_or_create(database_path).and_then(
-                        |mut database| {
-                            for source_id in &stale_sources {
-                                database.mark_library_dat_identities_stale_for_source(source_id)?;
-                                database.mark_dat_set_results_stale_for_source(source_id)?;
-                            }
-                            Ok(())
-                        },
-                    );
-                    if let Err(error) = result {
-                        self.action_error = Some(format!(
-                            "DAT sources were saved, but prior audit results could not be marked stale: {error}"
-                        ));
-                    }
-                }
+                self.mark_results_stale(&stale_sources);
                 true
             }
             Err(error) => {
                 self.save_state = DatSaveState::Failed(error);
                 false
             }
+        }
+    }
+
+    /// Lets every game whose saved result came from one of these catalogues be
+    /// checked again. Other results are not touched.
+    fn mark_results_stale(&mut self, source_ids: &[String]) {
+        let Some(database_path) = self.database_path.clone() else {
+            return;
+        };
+        if source_ids.is_empty() {
+            return;
+        }
+        let result = results_stale_for(&database_path, source_ids);
+        self.results_marked(result);
+    }
+
+    /// The same on a worker: the library may be busy with a check, and the
+    /// window must not wait for it. Identification looks again afterwards.
+    fn mark_results_stale_in_background(&mut self, source_ids: Vec<String>) {
+        let Some(database_path) = self.database_path.clone() else {
+            return;
+        };
+        // If EmuWiz is closed meanwhile, the next start finishes it.
+        self.suggested.marking(&self.config_path, &source_ids);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ids = source_ids.clone();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-results-stale".to_string())
+            .spawn(move || {
+                let _ = sender.send(results_stale_for(&database_path, &ids));
+            });
+        match spawned {
+            Ok(_) => self.marking_stale.push((source_ids, receiver)),
+            // Left for the next start.
+            Err(error) => self.results_marked(Err(error.to_string())),
+        }
+    }
+
+    fn poll_marking_stale(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut answers = Vec::new();
+        self.marking_stale.retain_mut(|(ids, receiver)| {
+            let answer = match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(answer) => answer,
+                Err(TryRecvError::Disconnected) => Err("the work stopped early".to_string()),
+            };
+            answers.push((std::mem::take(ids), answer));
+            false
+        });
+        let changed = !answers.is_empty();
+        for (ids, answer) in answers {
+            if answer.is_ok() {
+                let running = &self.marking_stale;
+                let done = |id: &String| {
+                    ids.contains(id) && !running.iter().any(|(more, _)| more.contains(id))
+                };
+                self.suggested.marked(&self.config_path, done);
+            }
+            self.results_marked(answer);
+            self.identity_enrichment_generation += 1;
+        }
+        changed
+    }
+
+    fn results_marked(&mut self, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.action_error = Some(self.suggested.not_marked(&error));
         }
     }
 
@@ -7663,6 +8027,7 @@ impl DatSourcesPageState {
                 let (registry, problems) = DatSourceRegistry::from_config(&config);
                 self.take_saved(registry.clone());
                 self.saved_revision = Some(revision);
+                self.list_changes_read();
                 self.draft = registry;
                 self.load_problems = problems;
                 self.load_error = None;
@@ -7677,12 +8042,11 @@ impl DatSourcesPageState {
 
     /// The recognition summary for the catalogues as they are on this page.
     fn recognition_view(&self) -> RecognitionView {
-        use archivefs_core::dat::sources::recognition::{
-            last_undoable_apply, recognition_rows, safe_matches,
-        };
+        use archivefs_core::dat::sources::recognition::last_undoable_apply;
+        let recognition = self.file_looks.recognition(&self.storage, &self.draft);
         RecognitionView {
-            rows: recognition_rows(&self.draft),
-            safe: safe_matches(&self.draft),
+            rows: recognition.rows,
+            safe: recognition.safe,
             undo: last_undoable_apply(&self.saved),
             message: self.recognition_message.clone(),
             checks_finished: self.recognition_checks_finished,
@@ -7822,6 +8186,11 @@ impl DatSourcesPageState {
     /// passes. The save is only automatic when the page had no other unsaved
     /// edits, so nothing unrelated is ever written along with it.
     fn import_catalogue_file(&mut self, path: PathBuf) {
+        self.import_under_name(path, None);
+    }
+
+    /// `name`: what the person called it, when the file's name says nothing.
+    fn import_under_name(&mut self, path: PathBuf, name: Option<String>) {
         if self.is_busy() {
             return;
         }
@@ -7830,6 +8199,9 @@ impl DatSourcesPageState {
         self.add(path, DatSourceKind::File);
         if self.action_error.is_some() {
             return;
+        }
+        if let (Some(name), Some(entry)) = (name, self.draft.get_mut(&id)) {
+            entry.display_name = name;
         }
         self.start_validate(id.clone());
         if was_clean && self.job.is_some() {
@@ -8183,6 +8555,7 @@ impl DatSourcesPageState {
         let worker_cancel = cancel.clone();
         let trusted = self.trusted.clone();
         let database_path = self.database_path.clone();
+        let history = self.transaction_dir.clone();
         std::thread::spawn(move || {
             let report_sender = sender.clone();
             let targets = audit_targets_for(
@@ -8233,19 +8606,24 @@ impl DatSourcesPageState {
                         &sender,
                         JobMessage::Progress("Building rename plan…".to_string()),
                     );
+                    let mut plan_notice = None;
                     let plan = build_rename_plan(
                         &outcome,
                         &RenamePlanContext { generation },
                         &worker_cancel,
                     )
                     .ok()
-                    .map(Box::new);
+                    .map(|mut plan| {
+                        plan_notice = rename_guard::block_reserved_proposals(&mut plan, &history);
+                        Box::new(plan)
+                    });
                     sender.send(JobMessage::Audited {
                         generation,
                         outcome: Box::new(outcome),
                         enrichment,
                         corrections,
                         plan,
+                        plan_notice,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
@@ -8328,6 +8706,7 @@ impl DatSourcesPageState {
             limits: self.limits,
         };
 
+        let history = self.transaction_dir.clone();
         std::thread::spawn(move || {
             let report_sender = sender.clone();
             let outcome = run_combined_dat_audit_with_targets(
@@ -8357,19 +8736,24 @@ impl DatSourcesPageState {
                         &sender,
                         JobMessage::Progress("Building combined rename plan…".to_string()),
                     );
+                    let mut plan_notice = None;
                     let plan = build_rename_plan(
                         &outcome,
                         &RenamePlanContext { generation },
                         &worker_cancel,
                     )
                     .ok()
-                    .map(Box::new);
+                    .map(|mut plan| {
+                        plan_notice = rename_guard::block_reserved_proposals(&mut plan, &history);
+                        Box::new(plan)
+                    });
                     sender.send(JobMessage::Audited {
                         generation,
                         outcome: Box::new(outcome),
                         enrichment: None,
                         corrections: None,
                         plan,
+                        plan_notice,
                     })
                 }
                 Err(archivefs_core::dat::sources::audit_run::DatAuditError::Cancelled) => {
@@ -8467,33 +8851,32 @@ impl DatSourcesPageState {
     /// staleness, no clock beyond formatting a stored timestamp (and the
     /// running job's elapsed time, read from the instant the job started).
     pub(crate) fn view(&self) -> DatSourcesPageView {
-        self.view_with_romm_summary(None)
+        let kept = self.take_kept();
+        self.keep(kept.clone());
+        self.view_of(kept, None)
     }
 
-    pub(crate) fn view_with_romm_summary(
+    fn view_of(
         &self,
+        kept: kept::Kept,
         romm_summary: Option<crate::romm_source::VerifyRommSummary>,
     ) -> DatSourcesPageView {
-        let recognition = self.recognition_view();
-        let mut uses: std::collections::HashMap<&str, CatalogueUse> = recognition
-            .rows
-            .iter()
-            .map(|row| (row.source_id.as_str(), row.catalogue_use()))
-            .collect();
-        let rows: Vec<DatSourceRowView> = self
-            .draft
-            .sorted_all()
-            .into_iter()
-            .map(|entry| DatSourceRowView {
-                catalogue_use: uses.remove(entry.id.as_str()).unwrap_or_default(),
-                ..self.row_view(entry)
-            })
-            .collect();
-
-        let managed_rows = self.managed_rows_view();
-        let redump_bios_rows = self.redump_bios_rows_view();
-        let redump_game_rows = self.redump_game_rows_view();
-        let fbneo_rows = self.fbneo_rows_view();
+        let kept::Kept {
+            rows,
+            recognition,
+            managed_rows,
+            redump_bios_rows,
+            redump_game_rows,
+            fbneo_rows,
+            update_health,
+            authority_rows,
+            coverage_sources,
+            unresolved,
+            pending_consequences,
+            removals_wait,
+            policy,
+            dirty,
+        } = kept;
         DatSourcesPageView {
             update_all_report: self.update_all.report.clone(),
             update_all_running: self.update_all.job.is_some(),
@@ -8504,13 +8887,8 @@ impl DatSourcesPageState {
             unfinished_imports: self.unfinished_imports(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
-            update_health: self.health_rows(
-                &managed_rows,
-                &redump_bios_rows,
-                &redump_game_rows,
-                &fbneo_rows,
-            ),
-            authority_rows: self.authority_projection_view(&redump_game_rows, &fbneo_rows),
+            update_health,
+            authority_rows,
             managed_rows,
             redump_bios_rows,
             redump_game_rows,
@@ -8523,8 +8901,11 @@ impl DatSourcesPageState {
             tosec_last_apply: self.tosec_last_apply.clone(),
             tosec_managed: TosecManagedLifecycleView {
                 staged_preview: self.shown_preview(),
+                being_read: self.tosec_managed_reading.is_some(),
                 ..self.tosec_managed_view.clone()
             },
+            no_intro_question: self.no_intro_question.clone(),
+            no_intro_replaced: self.no_intro_replaced,
             no_intro_selected_pack: self.no_intro_selected_pack.as_ref().and_then(|path| {
                 self.storage
                     .stat(path, true)
@@ -8539,7 +8920,6 @@ impl DatSourcesPageState {
                         )
                     })
             }),
-            no_intro_inspection: self.no_intro_inspection.clone(),
             no_intro_staged: self.no_intro_staged.clone(),
             no_intro_staged_comparison: self.no_intro_staged_comparison,
             no_intro_delta: self.no_intro_delta.clone(),
@@ -8550,26 +8930,23 @@ impl DatSourcesPageState {
             no_intro_checking: self.no_intro_checking(),
             no_intro_action_error: self.no_intro_action_error.clone(),
             no_intro_import_status: self.no_intro_import_status,
-            unresolved: self
-                .draft
-                .unresolved_settings()
-                .iter()
-                .map(|setting: &UnresolvedDatSetting| UnresolvedDatRowView {
-                    explanation: setting.describe(),
-                })
-                .collect(),
+            unresolved,
             load_problems: self.load_problems.clone(),
-            dirty: self.is_dirty(),
+            dirty,
             config_path: self.config_path.clone(),
             save_state: self.save_state.clone(),
             platform_assignment: self.platform_assignment.clone(),
+            suggested: self.suggested_view(),
+            ready_pack: self.ready_pack(),
+            removals_wait,
             recognition,
             last_import: self.last_import.clone(),
+            added_lists: self.added_lists.clone(),
             put_back: self.put_back_lines(),
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),
             action_error: self.action_error.clone(),
-            pending_consequences: self.pending_consequences(&rows),
+            pending_consequences,
             background_busy: self.is_busy(),
             last_validate_all_summary: self.last_validate_all_summary,
             running: self.job.as_ref().map(|job| RunningJobView {
@@ -8625,10 +9002,10 @@ impl DatSourcesPageState {
             remote_offer: self.remote_offer,
             identity_enrichment: self.identity_enrichment.clone(),
             platform_corrections: self.platform_corrections.view(),
-            policy: self.policy_view(),
+            policy,
             rename_plan: self.rename_plan_view(),
             rename_apply: self.rename_apply_view(),
-            coverage_sources: self.coverage_sources_view(),
+            coverage_sources,
             romm_summary,
             rows,
         }
@@ -9133,6 +9510,7 @@ impl DatSourcesPageState {
                         proposed_basename: entry.proposed_basename.clone(),
                     })
                     .collect(),
+                kept: self.apply_kept.clone(),
                 trusted_root: self
                     .trusted
                     .roots()
@@ -9453,8 +9831,7 @@ impl DatSourcesPageState {
         options
     }
 
-    fn row_view(&self, entry: &DatSourceEntry) -> DatSourceRowView {
-        let saved = self.saved.get(&entry.id);
+    fn row_view(&self, entry: &DatSourceEntry, saved: Option<&DatSourceEntry>) -> DatSourceRowView {
         let changed = match saved {
             None => true,
             Some(saved) => saved != entry,
@@ -9483,7 +9860,9 @@ impl DatSourcesPageState {
             .flatten();
         let mame_replacement_available = mame_replacement_contract(entry).is_some();
         // Never waits: a drive that has not answered says nothing yet.
-        let look = self.storage.stat_shown(&entry.path, true).known();
+        let look = self.file_looks.look(&self.storage, &self.draft, entry);
+        // Until it is looked at, it is as it was last checked.
+        let there = matches!(look, None | Some(Bounded::Answered(_)));
         let is_no_file = match &look {
             Some(Bounded::Answered(facts)) => !facts.is_file(),
             Some(Bounded::Absent) => true,
@@ -9495,11 +9874,20 @@ impl DatSourcesPageState {
                 .health
                 .is_stale_now(entry.kind, facts.size, facts.modified)
         });
+        let without_discs = entry
+            .platform
+            .as_deref()
+            .and_then(archivefs_core::canonical_platform_for_alias)
+            .is_some_and(archivefs_core::platform::comes_without_discs);
         let audit_readiness = if health_stale {
             Some("This DAT has changed since it was validated. Validate it again to refresh source health, or Audit to check games against its current bytes.".to_string())
         } else if entry.health.last_validated_unix_seconds.is_none() {
-            Some("Not validated yet. Validate to inspect the catalogue, or Audit to check games and save verified disc order.".to_string())
-        } else if self.validated_awaiting_audit.contains(&entry.id) {
+            Some(if without_discs {
+                "Not validated yet. Validate to inspect the catalogue, or Audit to check games."
+            } else {
+                "Not validated yet. Validate to inspect the catalogue, or Audit to check games and save verified disc order."
+            }.to_string())
+        } else if !without_discs && self.validated_awaiting_audit.contains(&entry.id) {
             Some("Validated. Next: Audit your library against this catalogue to save verified disc order.".to_string())
         } else {
             None
@@ -9511,10 +9899,7 @@ impl DatSourcesPageState {
             ) || is_no_file
                 || health_stale);
         DatSourceRowView {
-            arcade_verification: simple::arcade_label(
-                entry,
-                file.is_some() && !is_no_file && !health_stale,
-            ),
+            arcade_verification: simple::arcade_label(entry, there && !is_no_file && !health_stale),
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
             path: entry.path.to_string_lossy().into_owned(),
@@ -9560,6 +9945,10 @@ impl DatSourcesPageState {
                 .cloned(),
             // Filled in by the page view, from the recognition it shows.
             catalogue_use: CatalogueUse::default(),
+            named_system: None,
+            told_apart: None,
+            covers: None,
+            system_by_person: entry.platform_chosen_by_person,
             use_unsaved: saved.is_none_or(|saved| {
                 (saved.enabled, &saved.path, &saved.platform)
                     != (entry.enabled, &entry.path, &entry.platform)
@@ -9573,8 +9962,9 @@ impl DatSourcesPageState {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let (listed, drafted) = (by_id(&self.saved), by_id(&self.draft));
         for row in rows.iter().filter(|row| row.changed) {
-            match self.saved.get(&row.id) {
+            match listed.get(row.id.as_str()) {
                 None => out.push(format!(
                     "'{}' will be added to EmuWiz, using {}.",
                     row.display_name, row.path
@@ -9620,7 +10010,7 @@ impl DatSourcesPageState {
         }
         // Removals: named from the saved side, since they are gone from the draft.
         for saved in self.saved.sorted_all() {
-            if self.draft.get(&saved.id).is_none() {
+            if !drafted.contains_key(saved.id.as_str()) {
                 out.push(format!(
                     "'{}' will be removed from EmuWiz. The file at {} is not deleted.",
                     saved.display_name,
@@ -10324,6 +10714,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub(crate) struct DatSourcesPageUi {
     /// `None`: the Advanced catalogue section starts closed (open in tests).
     pub(crate) advanced_open: Option<bool>,
+    /// "Details" on the one-line outcome of the last folder check asked for
+    /// the Advanced section to be opened at once.
+    pub(crate) open_advanced_now: bool,
     pub(crate) simple: simple::SimpleCheckUi,
     /// Session-local destination naming profile for rename previews. Linux is
     /// the implicit default so existing users retain their current behaviour.
@@ -10335,6 +10728,9 @@ pub(crate) struct DatSourcesPageUi {
     /// `None` leaves individual card state alone; explicit actions set the
     /// whole list to compact or expanded browsing.
     pub(crate) local_sources_expanded: Option<bool>,
+    /// Counts "Expand all" and "Collapse all". Each starts every row anew, the
+    /// rows out of view too, which are not drawn to be told.
+    local_sources_all_changed: u32,
     pub(crate) managed_sources_expanded: Option<bool>,
     /// Large local DAT registries are platform-first by default. These are
     /// session-only disclosure choices; the registry itself is unchanged.
@@ -10342,7 +10738,31 @@ pub(crate) struct DatSourcesPageUi {
     pub(crate) show_unassigned_local_dat_sources: bool,
     /// Session-only practical navigation for long local DAT registries.
     pub(crate) local_source_query: String,
+    /// Scroll to the list once, as if its matches were asked for.
+    pub(crate) go_to_local_source: bool,
+    /// The system of the game the page was opened for.
+    pub(crate) for_system: Option<String>,
+    /// The page still goes down to the list, which is sliding open.
+    goes_to_list: bool,
+    /// When the page last jumped to the list; see [`keep_jump`].
+    jumped_at: Option<f64>,
     pub(crate) local_source_status: LocalDatStatusFilter,
+    /// The catalogues the status asks a system for, by id, with the systems
+    /// their headers name. `None` before they are counted.
+    pub(crate) needs_system: Option<BTreeMap<String, Vec<String>>>,
+    /// They are being counted anew; until then the last ones are shown.
+    pub(crate) counting_again: bool,
+    /// The catalogue a system was last chosen for in that list. What became of
+    /// the choice, and Undo, are shown in its place there.
+    pub(crate) system_chosen_for: Option<String>,
+    /// The systems it was offered: after Undo it is back at once, before the
+    /// catalogues are counted again.
+    systems_offered: Vec<String>,
+    /// What is under the pointer stays there; see [`in_place`].
+    in_place: in_place::InPlace,
+    /// Those that one button sets together are listed too; see
+    /// [`suggested::folded`].
+    pub(crate) one_by_one: bool,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
     /// Which source's platform picker is open.
@@ -10402,6 +10822,67 @@ pub(crate) struct DatSourcesPageUi {
 }
 
 impl DatSourcesPageUi {
+    /// Whether the list of installed catalogues shows `row` now.
+    fn lists(&self, row: &DatSourceRowView) -> bool {
+        // "Only those with a system" would hide exactly those
+        // that need a system.
+        let needs_system = self.local_source_status == LocalDatStatusFilter::NeedsSystem;
+        local_dat_row_listed(
+            row,
+            self.show_all_local_dat_sources || needs_system,
+            self.show_unassigned_local_dat_sources,
+            &self.local_source_query,
+            self.local_source_status,
+        ) && (!needs_system || self.needs_a_system(row))
+    }
+
+    /// Whether the status asks a system for `row` and none is chosen yet.
+    fn needs_a_system(&self, row: &DatSourceRowView) -> bool {
+        row.platform_display.is_none() && self.systems_for(&row.id).is_some()
+    }
+
+    /// The systems the status offers for a catalogue it asks one for.
+    fn systems_for(&self, id: &str) -> Option<&Vec<String>> {
+        let asked = self.needs_system.as_ref()?;
+        asked.get(id).or_else(|| {
+            (self.system_chosen_for.as_deref() == Some(id) && !self.systems_offered.is_empty())
+                .then_some(&self.systems_offered)
+        })
+    }
+
+    /// Remembers that a system was just chosen for `id` in the list.
+    fn chose_a_system_for(&mut self, id: &str) {
+        self.systems_offered = self.systems_for(id).cloned().unwrap_or_default();
+        self.system_chosen_for = Some(id.to_string());
+    }
+
+    /// Whether `row` has the system that was last chosen in the list: what
+    /// became of it is shown where the row was.
+    fn shows_choice(&self, row: &DatSourceRowView) -> bool {
+        self.local_source_status == LocalDatStatusFilter::NeedsSystem
+            && self.system_chosen_for.as_ref() == Some(&row.id)
+            && row.platform_id.is_some()
+            && row.system_by_person
+    }
+
+    /// Shows the catalogues the status asks a system for, and only those.
+    pub(crate) fn show_needs_system(&mut self) {
+        self.local_source_query.clear();
+        self.local_source_status = LocalDatStatusFilter::NeedsSystem;
+        self.one_by_one = false;
+        self.system_chosen_for = None;
+        self.show_unassigned_local_dat_sources = true;
+        self.go_to_local_source = true;
+    }
+
+    /// Shows this one catalogue of the list, open and marked, and scrolls to
+    /// it. Details must be open for it to be seen.
+    pub(crate) fn show_entry(&mut self, id: &str) {
+        self.local_source_query = id.to_string();
+        self.local_source_status = LocalDatStatusFilter::All;
+        self.go_to_local_source = true;
+    }
+
     /// Forgets every unsubmitted choice.
     pub(crate) fn clear(&mut self) {
         self.simple = simple::SimpleCheckUi::default();
@@ -10413,6 +10894,7 @@ impl DatSourcesPageUi {
         self.open_platform_picker = None;
         self.platform_query.clear();
         self.local_source_query.clear();
+        self.go_to_local_source = false;
         self.local_source_status = LocalDatStatusFilter::All;
         self.open_audit_picker = None;
         self.open_combined_audit_picker = false;
@@ -10492,6 +10974,33 @@ fn local_dat_search_opens_list(ui: &egui::Ui, query: &str, show_matches: bool) -
     (show_matches || changed && !query.is_empty()).then_some(true)
 }
 
+/// Lets a jump win over a wheel that was turned before it. The wheel rolls on
+/// for a moment, and what is left of it would end the jump on the way: whoever
+/// scrolls and clicks at once would not see the list. After the jump itself a
+/// new turn of the wheel counts again.
+fn keep_jump(ui: &egui::Ui, jumped_at: &mut Option<f64>, jumps_now: bool) {
+    const JUMP: f64 = 0.3;
+    const ROLLS_ON: f64 = 1.0;
+    ui.input_mut(|input| {
+        if jumps_now {
+            *jumped_at = Some(input.time);
+        }
+        let Some(at) = *jumped_at else {
+            return;
+        };
+        let since = input.time - at;
+        let turned = input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::MouseWheel { .. }));
+        if since > ROLLS_ON || since > JUMP && turned {
+            *jumped_at = None;
+        } else {
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+    });
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LocalDatStatusFilter {
     #[default]
@@ -10499,6 +11008,8 @@ pub(crate) enum LocalDatStatusFilter {
     Ready,
     NeedsAttention,
     Unassigned,
+    /// Those of [`DatSourcesPageUi::needs_system`].
+    NeedsSystem,
 }
 
 pub(crate) fn local_dat_row_matches_filter(
@@ -10536,16 +11047,30 @@ pub(crate) fn local_dat_row_matches_filter(
                     DatHealthState::Invalid | DatHealthState::Unreadable
                 )
         }
-        LocalDatStatusFilter::Unassigned => row.platform_display.is_none(),
+        LocalDatStatusFilter::Unassigned | LocalDatStatusFilter::NeedsSystem => {
+            row.platform_display.is_none()
+        }
     };
     text_matches && status_matches
 }
 
-/// The one working No-Intro pack chooser; other pages point at it by name.
-pub(crate) const NO_INTRO_CHOOSER: &str = "Choose downloaded ZIP…";
+/// The parts of the page's one "Technical details".
+const IDENTITY_PROGRAMS: &str = "Game lists from your MAME and ScummVM programs";
+const OWNED_AND_MISSING: &str = "What you have and what is missing, by system";
 
-/// Draws the page and returns at most one requested action.
+/// Draws the whole page and returns at most one requested action.
 pub(crate) fn show_dat_sources_page(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let front = front::show(ui, view, ui_state);
+    let front = front.or(front::show_list(ui, view, ui_state));
+    front.or(show_dat_details(ui, view, ui_state))
+}
+
+/// What few people need: behind Details.
+fn show_dat_details(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
     ui_state: &mut DatSourcesPageUi,
@@ -10555,331 +11080,61 @@ pub(crate) fn show_dat_sources_page(
     if let Some(all_action) = update_all::show(ui, view) {
         action = Some(all_action);
     }
-    if let Some(family_action) = family_status_panel::show(ui, view) {
-        action = Some(family_action);
-    }
     if let Some(health_action) = update_health::show(ui, view) {
         action = Some(health_action);
     }
-    if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
-        action = Some(verify_action);
-    }
-    ui.add_space(theme::SPACE_MD);
-    if let Some(import_action) = show_toolbar(ui, view, ui_state) {
-        action = Some(import_action);
-    }
-
-    if let Some(error) = &view.load_error {
-        widgets::banner(
-            ui,
-            "Catalogue list could not be loaded",
-            &format!(
-                "{error}\nShowing an empty list. Saving is disabled so the existing file is not \
-                 overwritten."
-            ),
-            widgets::StatusTone::Blocked,
-        );
-        ui.add_space(8.0);
-    }
-
-    ui.label("Checking a catalogue only reads your games. Changes always require a separate preview and approval.");
-    widgets::technical_details(ui, "dat_source_safety_and_formats", |ui| {
-        ui.label(SAFE_PROMISE);
-        ui.label(READ_ONLY_PROMISE);
-        ui.label(format!("Supported catalogue formats: {SUPPORTED_FORMATS}"));
-    });
-    ui.add_space(10.0);
-
-    // The front of Verify is a compact health summary. Detailed source
-    // management remains below, so a large DAT registry cannot dominate the
-    // first screen.
     verify_summary::show(ui, view);
-    ui.add_space(12.0);
-    widgets::full_width_card(ui, |ui| {
-        ui.strong("Last verification — match summary");
-        if let Some(audit) = &view.audit {
-            ui.label(format!(
-                "{} · {}",
-                audit.source_display_name, audit.scan_root_short
-            ));
-            ui.horizontal_wrapped(|ui| {
-                for category in &audit.categories {
-                    let label = if category.label == "Not in catalogue" {
-                        "No match"
-                    } else {
-                        category.label
-                    };
-                    ui.label(format!("{label}: {}", category.count))
-                        .on_hover_text(category.meaning);
-                }
-            });
-            ui.weak("Needs re-check: freshness is not assessed here. These are results from the last selected audit, not a new scan.");
-        } else {
-            ui.label("Exact · Probable · Ambiguous · No match — not checked yet");
-            ui.weak("Needs re-check: not assessed. Choose Verify Games to check a folder against a DAT.");
-        }
-    });
-
-    // Shared page-level visibility toggle: governs both the coverage
-    // section below and the "Local DAT Sources" list further down, so a
-    // library with a large local registry does not open on a wall of
-    // catalogues with no platform assigned - the same regression the
-    // physical screenshot in PHYSICAL RUNTIME UX REPAIR V2 reported.
-    ui.horizontal(|ui| {
-        if ui
-            .button(if ui_state.show_all_local_dat_sources {
-                "Show relevant DATs"
-            } else {
-                "Show all DATs"
-            })
-            .clicked()
-        {
-            ui_state.show_all_local_dat_sources = !ui_state.show_all_local_dat_sources;
-        }
-        if ui
-            .button(if ui_state.show_unassigned_local_dat_sources {
-                "Hide unassigned"
-            } else {
-                "Show unassigned"
-            })
-            .clicked()
-        {
-            ui_state.show_unassigned_local_dat_sources =
-                !ui_state.show_unassigned_local_dat_sources;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Find a DAT");
-        ui.text_edit_singleline(&mut ui_state.local_source_query);
-        ui.label("Status");
-        egui::ComboBox::from_id_salt("local_dat_status_filter")
-            .selected_text(match ui_state.local_source_status {
-                LocalDatStatusFilter::All => "All",
-                LocalDatStatusFilter::Ready => "Ready",
-                LocalDatStatusFilter::NeedsAttention => "Needs attention",
-                LocalDatStatusFilter::Unassigned => "Not configured",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::All,
-                    "All",
-                );
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::Ready,
-                    "Ready",
-                );
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::NeedsAttention,
-                    "Needs attention",
-                );
-                ui.selectable_value(
-                    &mut ui_state.local_source_status,
-                    LocalDatStatusFilter::Unassigned,
-                    "Not configured",
-                );
-            });
-        ui.label("Searches name, path, platform and catalogue id.");
-    });
-    let searching = !ui_state.local_source_query.trim().is_empty();
-    let mut show_matches = false;
-    if searching {
-        let matches = view
-            .rows
-            .iter()
-            .filter(|row| {
-                local_dat_row_listed(
-                    row,
-                    ui_state.show_all_local_dat_sources,
-                    ui_state.show_unassigned_local_dat_sources,
-                    &ui_state.local_source_query,
-                    ui_state.local_source_status,
-                )
-            })
-            .count();
+    // What a check the person just ran found stays in sight; the full block is
+    // under Advanced.
+    if let Some(audit) = &view.audit {
         ui.horizontal_wrapped(|ui| {
-            ui.strong(if matches == 0 {
-                "No installed catalogue matches this search.".to_string()
-            } else {
-                format!("{matches} matching catalogue(s), including unassigned ones.")
-            });
-            show_matches = matches > 0 && ui.button("Show matches").clicked();
-        });
-    }
-    ui.add_space(6.0);
-
-    if action.is_none()
-        && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
-    {
-        action = Some(coverage_action);
-    }
-    show_authority_projection_section(ui, &view.authority_rows, view.no_intro_checking);
-    ui.add_space(12.0);
-
-    egui::CollapsingHeader::new("Catalogue setup and verification")
-        .default_open(view.rows.is_empty())
-        .show(ui, |ui| {
-            if let Some(acquisition_action) = show_evidence_acquisition_section(ui, view) {
-                action = Some(acquisition_action);
+            ui.label(last_check_line(audit));
+            if ui.small_button("Details").clicked() {
+                ui_state.open_advanced_now = true;
             }
-            ui.add_space(10.0);
         });
-    if action.is_some() {
-        ui.ctx().request_repaint();
     }
-    ui.add_space(10.0);
-
-    save_result::show(ui, &view.save_results);
-
     if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
         && let Some(job_action) = show_running_job(ui, running)
     {
         action = Some(job_action);
     }
 
-    if let Some(error) = &view.action_error {
-        widgets::banner(
-            ui,
-            "That could not be done",
-            error,
-            widgets::StatusTone::Blocked,
-        );
-        ui.add_space(8.0);
-    }
-
-    let has_mame_recovery = view
-        .rows
-        .iter()
-        .any(|row| row.mame_replacement_available && row.current_file_missing_or_invalid);
-    let installed = egui::CollapsingHeader::new("Installed DATs — local files")
-        // Keep the established small-source workflow expanded; the wall of
-        // rows is the large-registry case this wrapper is meant to contain.
-        // A broken MAME source is different: its recovery action must be
-        // visible without making the user discover two disclosure controls.
-        .default_open(view.rows.len() < 10 || has_mame_recovery)
-        // A new search opens the list its matches are in; the person can
-        // still close it again without the search reopening it every frame.
-        .open(local_dat_search_opens_list(
-            ui,
-            &ui_state.local_source_query,
-            show_matches,
-        ))
-        .show(ui, |ui| {
-    ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{} source(s)", view.rows.len())).strong());
-        // "Show all DATs"/"Show unassigned" live once, near the top of the
-        // page (above "Collection coverage"), and this list reads the same
-        // shared flags - a second identical button pair here would collide
-        // in the widget ID space and diverge visually from the coverage
-        // section it must stay consistent with.
-        if ui.button("Expand all").clicked() {
-            ui_state.local_sources_expanded = Some(true);
-        }
-        if ui.button("Collapse all").clicked() {
-            ui_state.local_sources_expanded = Some(false);
-        }
-    });
-    if !view.rows.is_empty() {
-        ui.horizontal(|ui| {
-            if action.is_none()
-                && widgets::action_button(
-                    ui,
-                    "Validate all",
-                    widgets::ActionStyle::Secondary,
-                    !view.background_busy,
-                )
-                .clicked()
-            {
-                action = Some(DatSourcesPageAction::ValidateAll);
-            }
-        });
-        ui.add_space(6.0);
-    }
-    if let Some(summary) = &view.last_validate_all_summary {
-        show_validate_all_summary(ui, summary);
-        ui.add_space(8.0);
-    }
-    if view.is_empty() {
-        widgets::empty_state(
-            ui,
-            &crate::ui::icons::with_icon(crate::ui::icons::VERIFY, "No DATs added"),
-            "Add a DAT catalogue to verify your games. Nothing is downloaded and nothing is \
-             changed.",
-            None,
-        );
-    } else {
-        let visible_rows = view
-            .rows
-            .iter()
-            .filter(|row| {
-                local_dat_row_listed(
-                    row,
-                    ui_state.show_all_local_dat_sources,
-                    ui_state.show_unassigned_local_dat_sources,
-                    &ui_state.local_source_query,
-                    ui_state.local_source_status,
-                )
-            })
-            .collect::<Vec<_>>();
-        if visible_rows.is_empty() {
-            ui.label(
-                egui::RichText::new(if searching {
-                    "No installed catalogue matches this search."
-                } else {
-                    "No assigned DATs are in the main view. Use Show unassigned or Show all DATs to browse the rest."
-                })
-                .color(theme::muted(ui))
-                .small(),
-            );
-        }
-        // Catalogues that share a name are told apart by their id.
-        let mut names = std::collections::HashSet::new();
-        let shared_names: std::collections::HashSet<&str> = view
-            .rows
-            .iter()
-            .map(|row| row.display_name.as_str())
-            .filter(|name| !names.insert(*name))
-            .collect();
-        for row in visible_rows {
-            let open = ui_state
-                .local_sources_expanded
-                .unwrap_or(view.rows.len() < 10 || row.current_file_missing_or_invalid);
-            let title = if shared_names.contains(row.display_name.as_str()) {
-                format!("{} · {} · id {}", row.display_name, row.kind_label, row.id)
-            } else {
-                format!("{} · {}", row.display_name, row.kind_label)
-            };
-            egui::CollapsingHeader::new(title)
-                .id_salt(("local-dat-source", row.id.as_str()))
-                .default_open(open)
-                .show(ui, |ui| {
-                    if action.is_none()
-                        && let Some(row_action) = show_source_row(ui, row, view, ui_state)
-                    {
-                        action = Some(row_action);
-                    }
-                });
-            ui.add_space(8.0);
-        }
-    }
-    });
-    if show_matches {
-        installed
-            .header_response
-            .scroll_to_me(Some(egui::Align::TOP));
-    }
-
-    ui.add_space(12.0);
     // Everyday use is the Catalogues card above; per-source management, TOSEC
     // pack groups and policy are detail, kept one click away. (Page tests
     // render it open unless they say otherwise.)
     egui::CollapsingHeader::new("Advanced catalogue management")
         .id_salt("advanced-catalogue-management")
         .default_open(ui_state.advanced_open.unwrap_or(cfg!(test)))
+        .open(std::mem::take(&mut ui_state.open_advanced_now).then_some(true))
         .show(ui, |ui| {
+            ui.add_space(12.0);
+            // Specialist checks and per-pack detail: not needed to get
+            // catalogues, use them and see what was identified.
+            if let Some(verify_action) = show_single_catalogue_verify_section(ui, view, ui_state) {
+                action = Some(verify_action);
+            }
+            if view.audit.is_some() {
+                show_last_folder(ui, view);
+                ui.add_space(12.0);
+            }
+            if action.is_none()
+                && let Some(coverage_action) = show_dat_coverage_section(ui, view, ui_state)
+            {
+                action = Some(coverage_action);
+            }
+            egui::CollapsingHeader::new("Your No-Intro packs")
+                .default_open(cfg!(test))
+                .show(ui, |ui| {
+                    verify_summary::show_no_intro(ui, view);
+                    if let Some(asked) = show_no_intro_details(ui, view) {
+                        action = Some(asked);
+                    }
+                    ui.add_space(10.0);
+                });
+            if action.is_some() {
+                ui.ctx().request_repaint();
+            }
             ui.add_space(12.0);
             if action.is_none()
                 && let Some(managed_action) = show_managed_dat_sources_section(ui, view, ui_state)
@@ -10999,6 +11254,318 @@ pub(crate) fn show_dat_sources_page(
     action
 }
 
+/// The list of catalogues, with its search inside.
+fn show_catalogue_list(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let mut action = None;
+    let searching = !ui_state.local_source_query.trim().is_empty();
+    let show_matches = std::mem::take(&mut ui_state.go_to_local_source);
+    keep_jump(ui, &mut ui_state.jumped_at, show_matches);
+    ui.add_space(6.0);
+
+    let has_mame_recovery = view
+        .rows
+        .iter()
+        .any(|row| row.mame_replacement_available && row.current_file_missing_or_invalid);
+    let installed = egui::CollapsingHeader::new("The list of catalogues")
+        // Keep the established small-source workflow expanded; the wall of
+        // rows is the large-registry case this wrapper is meant to contain.
+        // A broken MAME source is different: its recovery action must be
+        // visible without making the user discover two disclosure controls.
+        .default_open(view.rows.len() < 10 || has_mame_recovery)
+        // A new search opens the list its matches are in; the person can
+        // still close it again without the search reopening it every frame.
+        .open(local_dat_search_opens_list(
+            ui,
+            &ui_state.local_source_query,
+            show_matches,
+        ))
+        .show(ui, |ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Find a catalogue");
+        ui.text_edit_singleline(&mut ui_state.local_source_query)
+            .on_hover_text("Searches the name, the place, the system and the catalogue's id.");
+        ui.label("Show");
+        egui::ComboBox::from_id_salt("local_dat_status_filter")
+            .selected_text(match ui_state.local_source_status {
+                LocalDatStatusFilter::All => "All",
+                LocalDatStatusFilter::Ready => "Ready",
+                LocalDatStatusFilter::NeedsAttention => "Needs attention",
+                LocalDatStatusFilter::Unassigned => "Without a system",
+                LocalDatStatusFilter::NeedsSystem => "Needs a system",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::All,
+                    "All",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::Ready,
+                    "Ready",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::NeedsAttention,
+                    "Needs attention",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::Unassigned,
+                    "Without a system",
+                );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::NeedsSystem,
+                    "Needs a system",
+                );
+            });
+    });
+    if searching {
+        let matches = view.rows.iter().filter(|row| ui_state.lists(row)).count();
+        if matches > 0 {
+            ui.strong(if matches == 1 {
+                "1 catalogue matches, with or without a system.".to_string()
+            } else {
+                format!("{matches} catalogues match, with or without a system.")
+            });
+        }
+    }
+    let needs_system = ui_state.local_source_status == LocalDatStatusFilter::NeedsSystem;
+    // Moves on only after the parts are drawn, so it is taken out meanwhile.
+    let mut in_place = std::mem::take(&mut ui_state.in_place);
+    in_place.begin(ui, show_matches || ui_state.jumped_at.is_some());
+    if needs_system
+        && let Some(undo) = in_place.part(
+            ui,
+            "needs a system",
+            |ui| show_needs_system_line(ui, view, ui_state),
+            Option::is_some,
+        )
+        && action.is_none()
+    {
+        action = Some(undo);
+    }
+    if in_place.part(
+        ui,
+        "undo for all",
+        |ui| suggested::show_undo(ui, view),
+        |undo| *undo,
+    ) && action.is_none()
+    {
+        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+    }
+    // They are about the whole list, and would push the few that are asked
+    // about out of the window. "Show all" brings them back.
+    if !needs_system {
+    ui.label(egui::RichText::new("Catalogues you added. They stay on this computer, and EmuWiz does not update them by itself.").color(theme::muted(ui)).small());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(if view.rows.len() == 1 { "1 catalogue".to_string() } else { format!("{} catalogues", view.rows.len()) }).strong());
+        // A long list opens without the catalogues that have no system. These
+        // two also decide what the ownership part of Details lists.
+        if ui
+            .button(if ui_state.show_all_local_dat_sources {
+                "Only those with a system"
+            } else {
+                "Show all catalogues"
+            })
+            .clicked()
+        {
+            ui_state.show_all_local_dat_sources = !ui_state.show_all_local_dat_sources;
+        }
+        if ui
+            .button(if ui_state.show_unassigned_local_dat_sources {
+                "Hide those without a system"
+            } else {
+                "Show those without a system"
+            })
+            .clicked()
+        {
+            ui_state.show_unassigned_local_dat_sources =
+                !ui_state.show_unassigned_local_dat_sources;
+        }
+        if ui.button("Expand all").clicked() {
+            ui_state.local_sources_expanded = Some(true);
+            ui_state.local_sources_all_changed += 1;
+        }
+        if ui.button("Collapse all").clicked() {
+            ui_state.local_sources_expanded = Some(false);
+            ui_state.local_sources_all_changed += 1;
+        }
+    });
+    if !view.rows.is_empty() {
+        ui.horizontal(|ui| {
+            if action.is_none()
+                && widgets::action_button(
+                    ui,
+                    "Validate all",
+                    widgets::ActionStyle::Secondary,
+                    !view.background_busy,
+                )
+                .clicked()
+            {
+                action = Some(DatSourcesPageAction::ValidateAll);
+            }
+        });
+        ui.add_space(6.0);
+    }
+    }
+    if let Some(summary) = &view.last_validate_all_summary {
+        show_validate_all_summary(ui, summary);
+        ui.add_space(8.0);
+    }
+    if view.is_empty() {
+        widgets::empty_state(
+            ui,
+            &crate::ui::icons::with_icon(crate::ui::icons::VERIFY, "No catalogues yet"),
+            "Catalogues are optional: your games can be played without one. Add a catalogue \
+             only if you want EmuWiz to confirm exactly which release each file is. Nothing is \
+             downloaded and nothing is changed.",
+            None,
+        );
+    } else {
+        let folded = suggested::folded(view, ui_state);
+        let visible_rows = view
+            .rows
+            .iter()
+            .filter(|row| {
+                ui_state.lists(row) && !folded.contains(&row.id) || ui_state.shows_choice(row)
+            })
+            .collect::<Vec<_>>();
+        // The line above the list says it when none needs a system.
+        if visible_rows.is_empty() && !(needs_system && !searching) {
+            ui.label(
+                egui::RichText::new(if searching {
+                    "No installed catalogue matches this search."
+                } else {
+                    "No catalogue here has a system. Press Show all catalogues to see the rest."
+                })
+                .color(theme::muted(ui))
+                .small(),
+            );
+        }
+        // Catalogues that share a name are told apart by their id.
+        let mut names = std::collections::HashSet::new();
+        let shared_names: std::collections::HashSet<&str> = view
+            .rows
+            .iter()
+            .map(|row| row.display_name.as_str())
+            .filter(|name| !names.insert(*name))
+            .collect();
+        let listed = visible_rows.len();
+        for row in visible_rows {
+            let open = ui_state
+                .local_sources_expanded
+                .unwrap_or(view.rows.len() < 10 || row.current_file_missing_or_invalid);
+            let title = if let Some(apart) = &row.told_apart {
+                format!("{} · {} · {apart}", row.display_name, row.kind_label)
+            } else if shared_names.contains(row.display_name.as_str()) {
+                format!("{} · {} · id {}", row.display_name, row.kind_label, row.id)
+            } else {
+                format!("{} · {}", row.display_name, row.kind_label)
+            };
+            let title = if needs_system {
+                format!("{title} · no system set yet")
+            } else {
+                title
+            };
+            // The one the page was opened for stands out and is open.
+            let asked_for = row.id == ui_state.local_source_query;
+            let mut frame = egui::Frame::NONE;
+            if asked_for {
+                frame = frame
+                    .stroke(ui.visuals().selection.stroke)
+                    .inner_margin(6.0);
+            }
+            // With the buttons for its system a row is higher.
+            let name = (
+                row.id.as_str(),
+                ui_state.local_sources_all_changed,
+                needs_system,
+            );
+            let waiting = action.is_none();
+            let draw = |ui: &mut egui::Ui| {
+                long_list::row(ui, listed, name, |ui| {
+                if ui_state.shows_choice(row) {
+                    if let Some(pressed) = show_chosen_system(ui, view, row) {
+                        action.get_or_insert(pressed);
+                    }
+                    ui.add_space(8.0);
+                    return;
+                }
+                frame.show(ui, |ui| {
+                    egui::CollapsingHeader::new(title)
+                        .id_salt(("local-dat-source", row.id.as_str()))
+                        .default_open(open)
+                        .open((asked_for && show_matches).then_some(true))
+                        .show(ui, |ui| {
+                            if action.is_none()
+                                && let Some(row_action) = show_source_row(ui, row, view, ui_state)
+                            {
+                                action = Some(if needs_system {
+                                    if matches!(row_action, DatSourcesPageAction::SetPlatform { .. })
+                                    {
+                                        ui_state.chose_a_system_for(&row.id);
+                                    }
+                                    save_chosen_system_now(view, row, row_action)
+                                } else {
+                                    row_action
+                                });
+                            }
+                        });
+                    if needs_system
+                        && action.is_none()
+                        && let Some(systems) = ui_state.systems_for(&row.id)
+                        && let Some(platform) = show_named_systems(ui, &row.id, systems)
+                    {
+                        let chosen = DatSourcesPageAction::SetPlatform {
+                            id: row.id.clone(),
+                            platform: Some(platform),
+                        };
+                        ui_state.chose_a_system_for(&row.id);
+                        action = Some(save_chosen_system_now(view, row, chosen));
+                    }
+                    if needs_system
+                        && ui_state.system_chosen_for.as_ref() == Some(&row.id)
+                        && let Some(again) = show_choice_answer(ui, view)
+                    {
+                        action.get_or_insert(again);
+                    }
+                });
+                ui.add_space(8.0);
+                });
+                waiting && action.is_some()
+            };
+            in_place.part(ui, &row.id, draw, |pressed| *pressed);
+        }
+    }
+    in_place.end(ui);
+    ui_state.in_place = in_place;
+    });
+    // While the list slides open the page is too short to go all the way.
+    ui_state.goes_to_list |= show_matches;
+    if ui_state.goes_to_list {
+        installed
+            .header_response
+            .scroll_to_me(Some(egui::Align::TOP));
+        ui_state.goes_to_list = installed.openness < 1.0 && !installed.header_response.clicked();
+    }
+    // The way back is not hidden in a closed list, also after a new start.
+    if installed.body_returned.is_none()
+        && !view.suggested.said_above
+        && suggested::show_undo(ui, view)
+        && action.is_none()
+    {
+        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+    }
+
+    action
+}
+
 /// The "Collection coverage" section: how much of each platform's catalogue
 /// the library covers, per source. Every number comes from the authoritative
 /// core aggregation via [`DatSourcesPageState::load_coverage`]; this function
@@ -11037,7 +11604,7 @@ fn show_authority_projection_section(
     rows: &[AuthorityProjectionRow],
     no_intro_checking: bool,
 ) {
-    egui::CollapsingHeader::new("Expected authority and freshness")
+    egui::CollapsingHeader::new("Which catalogue each system should have")
         // Keep the existing DAT management cards visible in the initial
         // viewport; the projection is available on demand without changing
         // the established page hierarchy.
@@ -11045,7 +11612,7 @@ fn show_authority_projection_section(
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Coverage and freshness are separate: an active source is not automatically Current.",
+                    "What EmuWiz expects for each system. A catalogue can be in use and still be out of date.",
                 )
                 .color(theme::muted(ui))
                 .small(),
@@ -11112,6 +11679,45 @@ fn authority_coverage_presentation(
     }
 }
 
+/// What the last check of a folder against a catalogue found.
+/// One line: which folder was last checked and how many files matched.
+fn last_check_line(audit: &AuditResultView) -> String {
+    let matched: usize = audit
+        .categories
+        .iter()
+        .filter(|category| category.label != "Not in catalogue")
+        .map(|category| category.count)
+        .sum();
+    format!(
+        "Last folder check: {} · {matched} matched a catalogue.",
+        audit.source_display_name
+    )
+}
+
+fn show_last_folder(ui: &mut egui::Ui, view: &DatSourcesPageView) {
+    ui.strong("The last folder you checked");
+    let Some(audit) = &view.audit else {
+        ui.label("You have not checked a folder since EmuWiz was started. To compare one with a catalogue, choose Verify Games below.");
+        return;
+    };
+    ui.label(format!(
+        "{} · {}",
+        audit.source_display_name, audit.scan_root_short
+    ));
+    ui.horizontal_wrapped(|ui| {
+        for category in &audit.categories {
+            let label = if category.label == "Not in catalogue" {
+                "No match"
+            } else {
+                category.label
+            };
+            ui.label(format!("{label}: {}", category.count))
+                .on_hover_text(category.meaning);
+        }
+    });
+    ui.weak("These are the results from that check. Files changed since then are not in it; check the folder again to include them.");
+}
+
 /// Explicit one-catalogue Verify entry point. The existing all-enabled
 /// combined audit below is deliberately untouched. Aggregate folders take
 /// the legacy folder-audit action because the shared resolver refuses to
@@ -11122,14 +11728,12 @@ fn show_single_catalogue_verify_section(
     ui_state: &mut DatSourcesPageUi,
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
-    widgets::full_width_card(ui, |ui| {
-        widgets::section_header(
-            ui,
-            "Verify with one catalogue",
-            Some(
-                "Pick one installed catalogue, then the game folder to check. Originals are not changed.",
-            ),
-        );
+    let folded = egui::CollapsingHeader::new("Verify with one catalogue").default_open(cfg!(test));
+    folded.show(ui, |ui| {
+        ui.label("Pick one installed catalogue, then the game folder to check. Checking only reads your games; changes always need a separate preview and your approval.");
+        if view.audit.is_none() {
+            show_last_folder(ui, view);
+        }
         if widgets::action_button(
             ui,
             if ui_state.open_catalogue_picker {
@@ -11234,335 +11838,37 @@ fn aggregate_source_id(ui_state: &DatSourcesPageUi, reference: &CatalogueRef) ->
         .map(|_| source_id.clone())
 }
 
-/// A small, task-oriented entry point into the existing DAT-source flows.
-///
-/// This deliberately does not manufacture a generic downloader. No-Intro's
-/// DAT-o-MATIC flow is request/form driven and does not expose a stable
-/// anonymous download contract; TOSEC's official site exposes release pages
-/// and generated pack downloads, but no durable machine-readable resolver.
-/// Both therefore remain explicit local-import workflows. The controls here
-/// make those authority models discoverable without requiring a user to
-/// understand raw DAT filenames.
-fn show_evidence_acquisition_section(
+/// What EmuWiz knows of the imported No-Intro packs, and the way back to an
+/// earlier one. Packs are added at the top of the page.
+fn show_no_intro_details(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
 ) -> Option<DatSourcesPageAction> {
-    let mut action = None;
-    let managed_configured = view
-        .managed_rows
-        .iter()
-        .chain(view.redump_bios_rows.iter())
-        .chain(view.redump_game_rows.iter())
-        .filter(|row| row.configured)
-        .count();
-    let managed_installed = view
-        .managed_rows
-        .iter()
-        .chain(view.redump_bios_rows.iter())
-        .chain(view.redump_game_rows.iter())
-        .filter(|row| row.installed)
-        .count();
-    let available_tosec_packs = view
-        .tosec_packs
-        .iter()
-        .filter(|pack| pack.availability == PackAvailability::Available)
-        .count();
-    let selected_tosec_dats: usize = view
-        .tosec_packs
-        .iter()
-        .map(|pack| pack.selected_dat_count)
-        .sum();
-
-    widgets::section_header(
-        ui,
-        "Get evidence for your library",
-        Some(
-            "Choose the source that fits your games. Importing or configuring a catalogue never changes game files.",
-        ),
-    );
-
-    ui.columns(2, |columns| {
-        widgets::card(&mut columns[0], |ui| {
-            ui.label(egui::RichText::new("No-Intro — cartridge ROMs").strong());
-            let status = if view.background_busy {
-                "Download/import in progress"
-            } else if view.no_intro_action_error.is_some() {
-                "Update failed"
-            } else if let Some(comparison) = view.no_intro_staged_comparison {
-                match comparison {
-                    NoIntroPackComparison::NoActiveSnapshot => "Ready to activate",
-                    NoIntroPackComparison::NewerRevision => "Update available",
-                    NoIntroPackComparison::SameSnapshot | NoIntroPackComparison::SameRevision => {
-                        "Same as installed revision"
-                    }
-                    NoIntroPackComparison::OlderRevision => "Older downloaded revision",
-                    NoIntroPackComparison::RevisionUnknown
-                    | NoIntroPackComparison::DifferentSnapshot => "Ready to activate · review revision",
-                }
-            } else if view.no_intro_inspection.is_some() {
-                "Validated · ready to stage"
-            } else if view.no_intro_checking {
-                no_intro_check::CHECKING
-            } else if view.no_intro_installed.is_some() {
-                "Installed · update status unknown"
-            } else {
-                "Not installed"
-            };
-            ui.label(egui::RichText::new(format!("Status: {status}" )).strong());
-            ui.label(
-                egui::RichText::new(
-                    "No-Intro's official DAT-o-MATIC site is recommended, but EmuWiz does not automate downloads from it because its download service is browser-based and automation can be blocked. Download the pack there, then import and validate it here.",
-                )
-                .color(theme::muted(ui))
-                .small(),
-            );
-            if widgets::action_button(
-                ui,
-                "Open DAT-o-MATIC (official)",
-                widgets::ActionStyle::Secondary,
-                !view.background_busy,
-            )
-            .clicked()
-            {
-                action = Some(DatSourcesPageAction::OpenNoIntroDownloadPage);
-            }
-            let clicked = widgets::action_button(
-                ui,
-                NO_INTRO_CHOOSER,
-                widgets::ActionStyle::Primary,
-                !view.background_busy,
-            )
-            .clicked();
-            if action.is_none() && let Some(path) = choose_no_intro_pack(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::ChooseNoIntroPack { path });
-            }
-            if let Some((path, bytes)) = &view.no_intro_selected_pack {
-                ui.label(format!("Selected: {path} ({})", format_bytes(*bytes)));
-                if widgets::action_button(
-                    ui,
-                    "Inspect / validate pack",
-                    widgets::ActionStyle::Quiet,
-                    !view.background_busy,
-                )
-                .clicked()
-                    && action.is_none()
-                {
-                    action = Some(DatSourcesPageAction::InspectNoIntroPack);
-                }
-            }
-            if let Some(lifecycle_action) = show_no_intro_lifecycle_status(ui, view) {
-                action = Some(lifecycle_action);
-            }
-        });
-
-        widgets::card(&mut columns[1], |ui| {
-            ui.label(egui::RichText::new("TOSEC — vintage systems").strong());
-            ui.label(
-                egui::RichText::new(format!(
-                    "Official release packs. EmuWiz opens the official downloads page; you choose and download a pack, then EmuWiz validates and manages the imported snapshot. {available_tosec_packs} imported pack(s) · {selected_tosec_dats} selected DAT(s)."
-                ))
-                .color(theme::muted(ui))
-                .small(),
-            );
-            if widgets::action_button(
-                ui,
-                "Open TOSEC downloads (official)",
-                widgets::ActionStyle::Secondary,
-                !view.background_busy,
-            )
-            .clicked()
-                && action.is_none()
-            {
-                action = Some(DatSourcesPageAction::OpenTosecDownloads);
-            }
-            let clicked = widgets::action_button(
-                ui,
-                "Import downloaded TOSEC pack…",
-                widgets::ActionStyle::Primary,
-                !view.background_busy && view.tosec_load_error.is_none(),
-            )
-            .clicked();
-            if action.is_none() && let Some(root) = choose_tosec_release_pack(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::ImportTosecReleasePack { root });
-            }
-        });
-    });
-    ui.add_space(8.0);
-    ui.columns(2, |columns| {
-        widgets::card(&mut columns[0], |ui| {
-            ui.label(egui::RichText::new("WHDLoad — Amiga packages").strong());
-            ui.label(
-                egui::RichText::new(
-                    "Import the public Commodore - Amiga - WHDLoad DAT. It records complete Retroplay-derived LHA package checksums; EmuWiz never identifies a package from its filename.",
-                )
-                .color(theme::muted(ui))
-                .small(),
-            );
-            let clicked = widgets::action_button(
-                ui,
-                "Choose WHDLoad DAT…",
-                widgets::ActionStyle::Primary,
-                !view.background_busy,
-            )
-            .clicked();
-            if action.is_none() && let Some(path) = choose_whdload_dat_file(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::AddWHDLoadDat { path });
-            }
-        });
-        widgets::card(&mut columns[1], |ui| {
-            ui.label(egui::RichText::new("Redump — disc and BIOS metadata").strong());
-            ui.label(
-                egui::RichText::new(format!(
-                    "{managed_configured} managed source(s) configured · {managed_installed} installed. Fixed PlayStation, PlayStation 2, and Xbox sources are configured below, then checked or updated only when you click an action."
-                ))
-                .color(theme::muted(ui))
-                .small(),
-            );
-        });
-        widgets::card(&mut columns[1], |ui| {
-            ui.label(egui::RichText::new("MAME and other local DATs").strong());
-            ui.label(
-                egui::RichText::new(
-                    "Add a fixed MAME software-list by its authoritative name below, or import any local Logiqx / ClrMamePro DAT using the Local DAT Sources controls.",
-                )
-                .color(theme::muted(ui))
-                .small(),
-            );
-            let clicked = widgets::action_button(
-                ui,
-                "Choose local DAT…",
-                widgets::ActionStyle::Secondary,
-                !view.background_busy,
-            )
-            .clicked();
-            if action.is_none() && let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose a local DAT")
-            {
-                action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
-            }
-        });
-    });
-    if let Some(error) = &view.no_intro_action_error {
-        widgets::banner(
-            ui,
-            "No-Intro pack action failed",
-            error,
-            widgets::StatusTone::Blocked,
-        );
-    }
-    if let Some(inspection) = &view.no_intro_inspection {
-        ui.add_space(8.0);
-        widgets::card(ui, |ui| {
-            ui.label(egui::RichText::new("No-Intro pack inspection").strong());
-            ui.label(format!(
-                "Validated as {} from DAT metadata. {} valid DAT(s), {} rejected member(s).",
-                no_intro_classification_label(inspection.classification),
-                inspection.accepted.len(),
-                inspection.rejected.len()
-            ));
-            for member in &inspection.accepted {
-                ui.label(format!(
-                    "• {} · {:?} · version {}",
-                    member.system_name,
-                    member.variant,
-                    member.upstream_version.as_deref().unwrap_or("unknown")
-                ));
-            }
-            if !inspection.rejected.is_empty() {
-                ui.collapsing("Rejected or unsupported members", |ui| {
-                    for member in &inspection.rejected {
-                        ui.label(format!("{} — {}", member.member, member.reason));
-                    }
-                });
-            }
-            ui.label(egui::RichText::new(
-                "Inspection is read-only. Stage this validated pack first; activation is a separate explicit step.",
-            ).color(theme::muted(ui)).small());
-            if widgets::action_button(
-                ui,
-                "Stage validated pack",
-                widgets::ActionStyle::Primary,
-                !view.background_busy,
-            )
-            .clicked()
-                && action.is_none()
-            {
-                action = Some(DatSourcesPageAction::StageNoIntroPack);
-            }
-        });
-    }
+    let action = show_no_intro_lifecycle_status(ui, view);
     if let Some(staged) = &view.no_intro_staged {
         ui.add_space(8.0);
         widgets::card(ui, |ui| {
-            ui.label(egui::RichText::new("Staged No-Intro update").strong());
+            ui.strong("The pack that was read, but is not used");
             ui.label(format!(
-                "{} · {} valid DAT(s) · version signals retained. The active source has not changed.",
+                "{} · {} catalogue(s)",
                 no_intro_classification_label(staged.classification),
                 staged.accepted.len()
             ));
-            let comparison = match view.no_intro_staged_comparison {
-                Some(NoIntroPackComparison::NoActiveSnapshot) => "No active snapshot exists yet.",
-                Some(NoIntroPackComparison::SameSnapshot) => {
-                    "This staged content matches the active snapshot."
-                }
-                Some(NoIntroPackComparison::NewerRevision) => {
-                    "Update available: the staged DAT revision is newer than the installed revision."
-                }
-                Some(NoIntroPackComparison::SameRevision) => {
-                    "This pack has the same DAT revision as the installed source."
-                }
-                Some(NoIntroPackComparison::OlderRevision) => {
-                    "This pack is older than the installed revision; activation is blocked."
-                }
-                Some(NoIntroPackComparison::RevisionUnknown) => {
-                    "Revision comparison is inconclusive; review the staged pack before activation."
-                }
-                Some(NoIntroPackComparison::DifferentSnapshot) => {
-                    "This staged content differs from the active snapshot; its revision is not known."
-                }
-                None => "The staged content has not been compared with an active snapshot.",
-            };
-            ui.label(comparison);
             if let Some(delta) = &view.no_intro_delta {
                 ui.label(format!(
-                    "Delta: +{} added · -{} removed · {} changed · {} hash changes · {} renamed · {} metadata change(s)",
+                    "Compared with the one you use: {} games added, {} removed, {} changed, {} renamed.",
                     delta.entries_added,
                     delta.entries_removed,
                     delta.entries_changed,
-                    delta.hash_changes,
                     delta.renamed_canonical_entries,
-                    delta.metadata_changes.len(),
                 ));
-                if !delta.metadata_changes.is_empty() {
-                    ui.label(format!(
-                        "Metadata changed for: {}",
-                        delta.metadata_changes.join(", ")
-                    ));
-                }
             }
-            ui.label(egui::RichText::new(
-                "Review the staged release, then activate it explicitly. Activation marks existing verification for re-check.",
-            ).color(theme::muted(ui)).small());
-            let activation_allowed = !matches!(
-                view.no_intro_staged_comparison,
-                Some(
-                    NoIntroPackComparison::SameSnapshot
-                        | NoIntroPackComparison::SameRevision
-                        | NoIntroPackComparison::OlderRevision
-                )
-            );
-            if widgets::action_button(
-                ui,
-                "Activate staged pack",
-                widgets::ActionStyle::Primary,
-                !view.background_busy && activation_allowed,
-            )
-            .clicked()
-                && action.is_none()
-            {
-                action = Some(DatSourcesPageAction::ActivateNoIntroPack);
+            if !staged.rejected.is_empty() {
+                ui.collapsing("Files in the pack that could not be used", |ui| {
+                    for member in &staged.rejected {
+                        ui.label(format!("{}: {}", member.member, member.reason));
+                    }
+                });
             }
         });
     }
@@ -11705,13 +12011,6 @@ fn show_no_intro_lifecycle_status(
     action
 }
 
-fn choose_no_intro_pack(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
-    crate::ui::picker::Dialog::new()
-        .set_title("Choose downloaded No-Intro pack ZIP")
-        .add_filter("No-Intro pack ZIP", &["zip"])
-        .pick_file_if(context, clicked)
-}
-
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
@@ -11759,47 +12058,12 @@ fn inspection_from_import_report(
     }
 }
 
-fn open_no_intro_download_page() -> Option<String> {
-    match std::process::Command::new("xdg-open")
-        .arg(NO_INTRO_DATOMATIC_DOWNLOAD_PAGE)
-        .status()
-    {
-        Ok(status) if status.success() => None,
-        Ok(status) => Some(format!("Could not open DAT-o-MATIC (status {status}).")),
-        Err(error) => Some(format!("Could not open DAT-o-MATIC: {error}")),
-    }
-}
-
-fn open_tosec_downloads_page() -> Option<String> {
-    match std::process::Command::new("xdg-open")
-        .arg(TOSEC_OFFICIAL_DOWNLOADS_PAGE)
-        .status()
-    {
-        Ok(status) if status.success() => None,
-        Ok(status) => Some(format!("Could not open TOSEC downloads (status {status}).")),
-        Err(error) => Some(format!("Could not open TOSEC downloads: {error}")),
-    }
-}
-
 fn choose_local_dat_file(context: &egui::Context, clicked: bool, title: &str) -> Option<PathBuf> {
     crate::ui::picker::Dialog::new()
         .of(title)
         .set_title(title)
         .add_filter("DAT catalogues", &["dat", "xml"])
         .pick_file_if(context, clicked)
-}
-
-fn choose_whdload_dat_file(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
-    crate::ui::picker::Dialog::new()
-        .set_title("Choose Commodore - Amiga - WHDLoad DAT")
-        .add_filter("WHDLoad DAT", &["dat"])
-        .pick_file_if(context, clicked)
-}
-
-fn choose_tosec_release_pack(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
-    crate::ui::picker::Dialog::new()
-        .set_title("Choose an extracted TOSEC release pack")
-        .pick_folder_if(context, clicked)
 }
 
 /// One line of the compact evidence-readiness list: a Ready/Missing badge
@@ -12347,6 +12611,9 @@ pub(crate) fn show_quick_rename_page(
                         .small(),
                     );
                 }
+                if let Some(notice) = &plan.error {
+                    ui.colored_label(theme::WARNING, notice);
+                }
                 if conflicts > 0 {
                     ui.label(
                         egui::RichText::new(QUICK_RENAME_CONFLICT_EXPLANATION)
@@ -12780,19 +13047,6 @@ fn show_managed_dat_source_row(
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let clicked = row.provider == ManagedDatProvider::Fbneo
-                && widgets::action_button(
-                    ui,
-                    "Import FBNeo DAT…",
-                    widgets::ActionStyle::Primary,
-                    !busy,
-                )
-                .clicked();
-            if action.is_none()
-                && let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose an FBNeo DAT")
-            {
-                action = Some(DatSourcesPageAction::ImportManagedFbneo { path });
-            }
             if widgets::action_button(
                 ui,
                 "Check",
@@ -13212,7 +13466,11 @@ fn show_tosec_release_packs_section(
                 );
             }
         } else {
-            ui.label("No active managed TOSEC snapshot.");
+            ui.label(if view.tosec_managed.being_read {
+                "The pack in use is being read\u{2026}"
+            } else {
+                "No active managed TOSEC snapshot."
+            });
         }
         if let Some(preview) = &view.tosec_managed.staged_preview {
             ui.separator();
@@ -13240,6 +13498,9 @@ fn show_tosec_release_packs_section(
             widgets::status_badge(ui, comparison, tone);
             if !preview.unusable.is_empty() {
                 ui.label(&preview.unusable);
+            }
+            if let Some(chosen) = show_recognised_by_release(ui, preview, view.background_busy) {
+                action = Some(chosen);
             }
             ui.label(format!(
                 "Ready to use: {} · {} catalogue(s) · {} selected group(s) · {} bytes",
@@ -13317,20 +13578,6 @@ fn show_tosec_release_packs_section(
             },
         );
     }
-    widgets::card(ui, |ui| {
-        ui.label(egui::RichText::new("Add extracted release pack").strong());
-        ui.label(egui::RichText::new("After downloading the official ZIP, extract it and choose the release folder. EmuWiz inventories it read-only and starts with no DAT groups enabled.").color(theme::muted(ui)).small());
-        let clicked = widgets::action_button(
-            ui,
-            "Choose extracted release folder",
-            widgets::ActionStyle::Primary,
-            !view.background_busy && view.tosec_load_error.is_none(),
-        )
-        .clicked();
-        if let Some(path) = choose_tosec_release_pack(ui.ctx(), clicked) {
-            action = Some(DatSourcesPageAction::ImportTosecReleasePack { root: path });
-        }
-    });
     for pack in &view.tosec_packs {
         ui.add_space(8.0);
         widgets::card(ui, |ui| {
@@ -13734,133 +13981,283 @@ fn managed_dat_status_presentation(status: &ManagedDatStatusView) -> (&str, widg
     }
 }
 
-fn show_toolbar(
+/// What became of the catalogue just imported: in use for its system, or the
+/// question which system it is for, on the page where it was imported.
+fn show_last_import(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
     ui_state: &mut DatSourcesPageUi,
 ) -> Option<DatSourcesPageAction> {
-    let mut action = None;
-    let busy = view.background_busy;
-    widgets::full_width_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            let clicked =
-                widgets::action_button(ui, "Import DAT…", widgets::ActionStyle::Secondary, !busy)
-                    .clicked();
-            if let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Choose a DAT file") {
-                action = Some(DatSourcesPageAction::ImportCatalogueFile { path });
-            }
-            let clicked = widgets::action_button(
-                ui,
-                "Add DAT folder…",
-                widgets::ActionStyle::Secondary,
-                !busy,
-            )
-            .clicked();
-            if let Some(path) = crate::ui::picker::Dialog::new()
-                .set_title("Choose a folder of DAT files")
-                .pick_folder_if(ui.ctx(), clicked)
-            {
-                action = Some(DatSourcesPageAction::AddFolder { path });
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if view.dirty {
-                widgets::status_badge(ui, "Unsaved changes", widgets::StatusTone::Warning);
-            } else {
-                widgets::status_badge(ui, "No unsaved changes", widgets::StatusTone::Success);
-            }
-            ui.add_space(8.0);
-            let savable = view.dirty && view.load_error.is_none();
-            if widgets::action_button(ui, "Save", widgets::ActionStyle::Primary, savable).clicked()
-            {
-                action = Some(DatSourcesPageAction::Save);
-            }
-            if widgets::action_button(
-                ui,
-                "Discard changes",
-                widgets::ActionStyle::Secondary,
-                view.dirty,
-            )
-            .clicked()
-            {
-                action = Some(DatSourcesPageAction::Revert);
-            }
-        });
-
-        if view.dirty {
-            ui.add_space(6.0);
-            ui.label("Saving will:");
-            for line in &view.pending_consequences {
-                ui.label(format!("  • {line}"));
-            }
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Nothing is written until you save.").color(theme::muted(ui)),
-            );
-        }
-
-        match &view.save_state {
-            DatSaveState::Idle => {}
-            DatSaveState::Saved => {
-                ui.add_space(6.0);
-                widgets::status_badge(ui, "Catalogue sources saved", widgets::StatusTone::Success);
-            }
-            DatSaveState::Failed(message) => {
-                ui.add_space(6.0);
-                widgets::banner(ui, "Save failed", message, widgets::StatusTone::Blocked);
-            }
-        }
-
-        if let Some(row) = view
-            .last_import
-            .as_deref()
-            .and_then(|id| view.rows.iter().find(|row| row.id == id))
-        {
-            ui.add_space(6.0);
-            ui.push_id("last_import", |ui| {
-                if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
-                    ui.label(format!(
-                        "\u{201c}{}\u{201d} is now used for {}.",
-                        row.display_name,
-                        row.platform_display.as_deref().unwrap_or("its system"),
-                    ));
-                    return;
-                }
-                ui.label(format!(
-                    "\u{201c}{}\u{201d} was imported.",
-                    row.display_name
-                ));
-                if let Some(Err(error)) = &view.platform_assignment {
-                    ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
-                }
-                // Saved in the same press: nothing else is waiting for Save.
-                if let Some(chosen) = show_platform_control(ui, row, ui_state) {
-                    action = Some(match chosen {
-                        DatSourcesPageAction::SetPlatform {
-                            id,
-                            platform: Some(platform),
-                        } if !view.dirty && row.platform_id.is_none() => {
-                            DatSourcesPageAction::AssignPlatformNow { id, platform }
-                        }
-                        other => other,
-                    });
-                }
-            });
-        }
-
-        if let Some(chosen) = put_back::show_put_back(ui, view) {
-            action = Some(chosen);
-        }
-
-        widgets::technical_details(ui, "dat_sources_config_path", |ui| {
+    let row = view
+        .last_import
+        .as_deref()
+        .and_then(|id| view.rows.iter().find(|row| row.id == id))?;
+    ui.add_space(6.0);
+    ui.push_id("last_import", |ui| {
+        if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
             ui.label(format!(
-                "Catalogue settings file: {}",
-                view.config_path.display()
+                "\u{201c}{}\u{201d} is now used for {}.",
+                row.display_name,
+                row.platform_display.as_deref().unwrap_or("its system"),
             ));
+            return None;
+        }
+        ui.label(format!(
+            "\u{201c}{}\u{201d} was imported.",
+            row.display_name
+        ));
+        if let Some(Err(error)) = &view.platform_assignment {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+        }
+        // Saved in the same press: nothing else is waiting for Save.
+        show_platform_control(ui, row, ui_state)
+            .map(|chosen| save_chosen_system_now(view, row, chosen))
+    })
+    .inner
+}
+
+/// A system chosen for a catalogue without one is saved in the same press,
+/// unless other edits wait for Save.
+fn save_chosen_system_now(
+    view: &DatSourcesPageView,
+    row: &DatSourceRowView,
+    chosen: DatSourcesPageAction,
+) -> DatSourcesPageAction {
+    match chosen {
+        DatSourcesPageAction::SetPlatform {
+            id,
+            platform: Some(platform),
+        } if !view.dirty && row.platform_id.is_none() => {
+            DatSourcesPageAction::AssignPlatformNow { id, platform }
+        }
+        other => other,
+    }
+}
+
+/// Which catalogues the list shows after "Choose the system", what waits for
+/// Save, and the way back to all of them.
+fn show_needs_system_line(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let count = |listed: &dyn Fn(&DatSourceRowView) -> bool| {
+        view.rows.iter().filter(|row| listed(row)).count()
+    };
+    let shown = count(&|row| ui_state.lists(row));
+    let all = count(&|row| ui_state.needs_a_system(row));
+    let folded = !suggested::folded(view, ui_state).is_empty();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(match all {
+            _ if view.load_error.is_some() => {
+                "Your catalogue list could not be read. Nothing was changed.".to_string()
+            }
+            0 if ui_state.needs_system.is_none() => {
+                "EmuWiz is still counting which catalogues need a system.".to_string()
+            }
+            0 if ui_state
+                .needs_system
+                .as_ref()
+                .is_some_and(BTreeMap::is_empty) =>
+            {
+                "No catalogue needs a system any more.".to_string()
+            }
+            // The rest were given one here; the count follows.
+            0 => "No other catalogue needs a system.".to_string(),
+            _ if shown < all => {
+                format!("Showing {shown} of the {all} catalogues that need a system.")
+            }
+            1 => "Showing the 1 catalogue that needs a system.".to_string(),
+            n if folded => format!("{n} catalogues need a system."),
+            n => format!("Showing the {n} catalogues that need a system."),
+        });
+        if ui_state.counting_again && ui_state.needs_system.is_some() {
+            ui.weak("Counting again\u{2026}");
+        }
+        if ui.button("Show all").clicked() {
+            ui_state.local_source_query.clear();
+            ui_state.local_source_status = LocalDatStatusFilter::All;
+            ui_state.show_all_local_dat_sources = true;
+        }
+    });
+    // Said at its row, when that is in the list.
+    let at_its_row = view.rows.iter().any(|row| {
+        ui_state.system_chosen_for.as_ref() == Some(&row.id)
+            && (ui_state.lists(row) || ui_state.shows_choice(row))
+    });
+    if !at_its_row && let Some(again) = show_choice_answer(ui, view) {
+        return Some(again);
+    }
+    if view.dirty {
+        let changed = view.rows.iter().filter(|row| row.changed).count() + view.removals_wait;
+        let mut waits = match changed {
+            0 | 1 => "Another change waits for Save".to_string(),
+            n => format!("{n} changes wait for Save"),
+        };
+        match view.removals_wait {
+            0 => {}
+            1 if changed == 1 => waits.push_str(", a removal"),
+            n => waits.push_str(&format!(", {n} of them a removal")),
+        }
+        let save = ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{waits}. A system chosen here is saved together with that."
+            ));
+            ui.button("Save now").clicked()
+        });
+        if save.inner {
+            return Some(DatSourcesPageAction::Save);
+        }
+        if let DatSaveState::Failed(error) = &view.save_state {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), not_saved(error));
+            if let Some(again) = show_read_again(ui, view, error) {
+                return Some(again);
+            }
+        }
+    }
+    suggested::show(ui, view, ui_state)
+}
+
+/// Why a save was refused, as one sentence.
+fn not_saved(error: &str) -> String {
+    let why = error.strip_prefix("Not saving: ").unwrap_or(error);
+    format!("Not saved: {}.", why.trim_end_matches('.'))
+}
+
+/// The way out when the list on disk is not the one this page read. Any other
+/// refusal passes by itself or is not helped by reading: no button that would
+/// throw the waiting changes away for nothing.
+fn show_read_again(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    error: &str,
+) -> Option<DatSourcesPageAction> {
+    if !error.contains(&DatSourcesSaveError::ChangedElsewhere.to_string()) {
+        return None;
+    }
+    let label = if view.dirty {
+        "Read the list again, without these changes"
+    } else {
+        "Read the list again"
+    };
+    ui.horizontal_wrapped(|ui| {
+        let again = ui.add_enabled(!view.background_busy, egui::Button::new(label));
+        if view.background_busy {
+            ui.weak("Possible when the work on the catalogues that runs now is done.");
+        }
+        again.clicked()
+    })
+    .inner
+    .then_some(DatSourcesPageAction::ReloadSetup)
+}
+
+/// What became of the last choice or its Undo: refused, with a way on, or done.
+fn show_choice_answer(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    match view.platform_assignment.as_ref()? {
+        Ok(done) => {
+            ui.label(done);
+            None
+        }
+        Err(error) => {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+            show_read_again(ui, view, error)
+        }
+    }
+}
+
+/// In place of a row: which system was chosen for it, with Undo.
+fn show_chosen_system(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    row: &DatSourceRowView,
+) -> Option<DatSourcesPageAction> {
+    if let Some(Err(_)) = &view.platform_assignment
+        && let Some(again) = show_choice_answer(ui, view)
+    {
+        return Some(again);
+    }
+    let undo = ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "\u{201c}{}\u{201d}{} {} for {}.",
+            row.display_name,
+            row.told_apart
+                .as_ref()
+                .map(|apart| format!(" ({apart})"))
+                .unwrap_or_default(),
+            if row.use_unsaved {
+                "is used after Save"
+            } else {
+                "is now used"
+            },
+            row.platform_display.as_deref().unwrap_or("its system"),
+        ));
+        ui.button("Undo").clicked()
+    });
+    undo.inner.then(|| {
+        // No system: only this choice is taken back, saved at once if it was
+        // saved. Other changes stay as they are.
+        DatSourcesPageAction::AssignPlatformNow {
+            id: row.id.clone(),
+            platform: String::new(),
+        }
+    })
+}
+
+/// One button for each system the catalogue's header names.
+fn show_named_systems(ui: &mut egui::Ui, id: &str, systems: &[String]) -> Option<String> {
+    let mut chosen = None;
+    ui.push_id(("named-systems", id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for system in systems {
+                let name = archivefs_core::platform::display_name_for(system);
+                if ui.button(format!("Use it for {name}")).clicked() {
+                    chosen = Some(system.clone());
+                }
+            }
         });
     });
+    chosen
+}
+
+/// The catalogues whose own header does not name TOSEC, each of which the
+/// person can leave out.
+fn show_recognised_by_release(
+    ui: &mut egui::Ui,
+    preview: &TosecManagedPreviewView,
+    busy: bool,
+) -> Option<DatSourcesPageAction> {
+    if preview.by_release.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    ui.label(format!(
+        "{} catalogue(s) were recognised by the release they came with: they don't say themselves that they are from TOSEC. If you don't trust one, leave it out.",
+        preview.by_release.len()
+    ));
+    egui::CollapsingHeader::new("Recognised by the release they came with")
+        .id_salt("tosec-recognised-by-release")
+        .default_open(cfg!(test))
+        .show(ui, |ui| {
+            for path in &preview.by_release {
+                ui.push_id(path, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Leave out"))
+                            .clicked()
+                        {
+                            action = Some(DatSourcesPageAction::LeaveOutTosecCatalogue {
+                                pack_id: preview.release_identifier.clone(),
+                                relative_path: path.clone(),
+                            });
+                        }
+                        ui.label(path.file_stem().unwrap_or_default().to_string_lossy());
+                    });
+                });
+            }
+        });
     action
 }
 
@@ -13977,7 +14374,7 @@ fn show_source_row(
             if !row.enabled {
                 widgets::status_badge(ui, "Disabled", widgets::StatusTone::Pending);
             }
-            widgets::status_badge(ui, health_label(row), health_tone(row.health_state));
+            widgets::status_badge(ui, health_label(row), row_health_tone(row));
             if row.changed {
                 widgets::status_badge(ui, "Changed", widgets::StatusTone::Warning);
             }
@@ -14073,8 +14470,14 @@ fn show_source_row(
 
         show_diagnostics_summary(ui, row, ui_state);
 
-        // Points at the existing Validate button below; never validates by itself.
-        if let Some(readiness) = &row.audit_readiness {
+        // Points at the existing Validate button below; never validates by
+        // itself. A list in use needs no step: EmuWiz checks games against it
+        // by itself, and saves the disc order while it does.
+        if let Some(readiness) = row
+            .audit_readiness
+            .as_ref()
+            .filter(|_| !row.in_use_as_checked())
+        {
             ui.add_space(4.0);
             ui.colored_label(ui.visuals().warn_fg_color, readiness);
         }
@@ -14306,7 +14709,67 @@ pub(crate) fn not_used_yet_label(state: DatHealthState) -> &'static str {
 const NO_CHECKSUMS: &str =
     "EmuWiz can\u{2019}t check games against it: it has no MD5 or SHA-1 checksums for game files.";
 
+const NOTED_EARLIER: &str =
+    "The last check noted something in this catalogue. Validate shows what it was.";
+
+/// The file ends too early: games are missing from it, so it does matter.
+const CUT_OFF: &str = "document_truncated";
+
+/// What the last check noted about a list that is in use, one short sentence
+/// for each kind. `None` for a note this build has no plain words for.
+fn noted_in_plain_words(code: &str) -> Option<&'static str> {
+    Some(match code {
+        CUT_OFF => "The file ends too early, so games may be missing from it. Download it again.",
+        "checksum_dropped" => {
+            "Some checksums in it are damaged. EmuWiz leaves those out and uses the rest."
+        }
+        "nodump_with_hash" => {
+            "Some entries are marked as never copied properly. EmuWiz does not use those."
+        }
+        "rom_missing_name" => "Some entries have no file name.",
+        "description_truncated" | "game_description_truncated" => {
+            "Some descriptions in it are very long and were shortened."
+        }
+        "entity_unresolved_text" | "entity_unrecognized" | "entity_unresolved_attribute" => {
+            "Some names in it contain characters EmuWiz can\u{2019}t read."
+        }
+        "unsafe_or_unknown_doctype_ignored" => {
+            "It names a description file EmuWiz does not know. That is not needed."
+        }
+        _ => return None,
+    })
+}
+
+/// In use, and nothing is wrong with it that a person has to know at a glance.
+fn quietly_in_use(row: &DatSourceRowView) -> bool {
+    row.in_use_as_checked()
+        && row.groups_of(DiagnosticSeverity::Error).is_empty()
+        && !row.groups.iter().any(|group| group.code == CUT_OFF)
+}
+
+/// Green only when nothing was noted, or all of it is known and harmless.
+/// After a start only the verdict is known: the file may be cut off.
+fn row_health_tone(row: &DatSourceRowView) -> widgets::StatusTone {
+    if quietly_in_use(row) {
+        let noted = row.groups_of(DiagnosticSeverity::Warning);
+        let harmless = !noted.is_empty()
+            && noted
+                .iter()
+                .all(|group| noted_in_plain_words(group.code).is_some());
+        if row.health_state == DatHealthState::Valid || harmless {
+            widgets::StatusTone::Success
+        } else {
+            widgets::StatusTone::Pending
+        }
+    } else {
+        health_tone(row.health_state)
+    }
+}
+
 fn health_label(row: &DatSourceRowView) -> String {
+    if quietly_in_use(row) {
+        return "In use".to_string();
+    }
     if row.readable_but_unused() {
         return not_used_yet_label(row.health_state).to_string();
     }
@@ -14427,6 +14890,15 @@ fn show_diagnostics_summary(
     ui_state: &mut DatSourcesPageUi,
 ) {
     if row.groups.is_empty() {
+        // Only the verdict is kept from one start to the next, not what it was
+        // for, and that is not left out.
+        if row.in_use_as_checked() && row.health_state == DatHealthState::ValidWithWarnings {
+            ui.label(
+                egui::RichText::new(NOTED_EARLIER)
+                    .color(theme::muted(ui))
+                    .small(),
+            );
+        }
         return;
     }
 
@@ -14442,27 +14914,55 @@ fn show_diagnostics_summary(
         // so truthfully instead of reassuring the user past a real problem.
         let has_errors = error_issues > 0;
         ui.add_space(6.0);
-        widgets::status_badge(
-            ui,
-            format!(
-                "{attention_issues} catalogue issue{} found",
-                if attention_issues == 1 { "" } else { "s" }
-            ),
-            if has_errors {
-                widgets::StatusTone::Blocked
-            } else {
-                widgets::StatusTone::Warning
-            },
-        );
-        ui.label(
-            egui::RichText::new(if has_errors {
-                "Some files could not be used and need your attention."
-            } else {
-                "The catalogue still works. Files that could not be used were skipped."
-            })
-            .color(theme::muted(ui))
-            .small(),
-        );
+        if row.in_use_as_checked() && !has_errors {
+            // It works, so each thing noted is said in words instead of being
+            // counted; what has no plain words stays under the details.
+            let mut said: Vec<&str> = Vec::new();
+            for group in row.groups_of(DiagnosticSeverity::Warning) {
+                if let Some(words) = noted_in_plain_words(group.code)
+                    && !said.contains(&words)
+                {
+                    said.push(words);
+                    let color = if group.code == CUT_OFF {
+                        widgets::StatusTone::Warning.color(ui)
+                    } else {
+                        theme::muted(ui)
+                    };
+                    ui.label(egui::RichText::new(words).color(color).small());
+                }
+            }
+            if said.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "The catalogue works. What the check noted is under the details.",
+                    )
+                    .color(theme::muted(ui))
+                    .small(),
+                );
+            }
+        } else {
+            widgets::status_badge(
+                ui,
+                format!(
+                    "{attention_issues} catalogue issue{} found",
+                    if attention_issues == 1 { "" } else { "s" }
+                ),
+                if has_errors {
+                    widgets::StatusTone::Blocked
+                } else {
+                    widgets::StatusTone::Warning
+                },
+            );
+            ui.label(
+                egui::RichText::new(if has_errors {
+                    "Some files could not be used and need your attention."
+                } else {
+                    "The catalogue still works. Files that could not be used were skipped."
+                })
+                .color(theme::muted(ui))
+                .small(),
+            );
+        }
     }
 
     egui::CollapsingHeader::new("What happened?")
@@ -14606,6 +15106,15 @@ fn show_platform_control(
                 row.platform_display.as_deref().unwrap_or("this system"),
             ),
         );
+        if let Some(platform) = row.named_system {
+            let name = archivefs_core::platform::display_name_for(platform);
+            if ui.button(format!("Use it for {name}")).clicked() {
+                action = Some(DatSourcesPageAction::UseNamedSystem {
+                    id: row.id.clone(),
+                    platform: platform.to_string(),
+                });
+            }
+        }
     }
 
     if row.catalogue_use == CatalogueUse::NoChecksums {
@@ -16000,6 +16509,38 @@ fn show_rename_apply_section(
     action
 }
 
+/// "N kept their file name: <why> (names)": approved files that are not
+/// renamed, named and never counted as renames.
+fn kept_review_line(review: &ApplyReviewView) -> Option<String> {
+    if review.kept.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = review
+        .kept
+        .iter()
+        .take(3)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let more = review.kept.len().saturating_sub(names.len());
+    let mut reasons: Vec<&str> = review.kept.iter().map(|(_, why)| *why).collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(": {one}"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{} kept their file name{why} ({}{}).",
+        review.kept.len(),
+        names.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
 /// The review/confirm/outcome/rollback body of the apply section, without
 /// the recovery-transaction cards above it - split out so Quick Rename's
 /// simple path can show its own recovery split (see `show_quick_rename_page`)
@@ -16043,6 +16584,10 @@ fn show_rename_apply_review_and_outcome(
                         });
                     }
                 });
+            if let Some(line) = kept_review_line(review) {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(line).color(theme::muted(ui)));
+            }
             ui.add_space(6.0);
             if let Some(phrase) = &review.required_phrase {
                 ui.label(
@@ -16254,6 +16799,9 @@ fn show_quick_rename_confirmation(
             .strong(),
         );
         ui.add_space(4.0);
+        if let Some(line) = kept_review_line(review) {
+            ui.label(line);
+        }
         if unsupported > 0 {
             ui.label(format!(
                 "{unsupported} unsupported file{} will remain unchanged.",
@@ -16548,7 +17096,13 @@ fn show_rename_plan_section(
         }
         if let Some(error) = &plan.error {
             ui.add_space(4.0);
-            widgets::banner(ui, "Plan not produced", error, widgets::StatusTone::Warning);
+            // With a plan it is the notice about a damaged History record.
+            let title = if plan.not_produced() {
+                "Plan not produced"
+            } else {
+                "A History record needs a look"
+            };
+            widgets::banner(ui, title, error, widgets::StatusTone::Warning);
         }
 
         ui.add_space(6.0);
@@ -17376,7 +17930,7 @@ impl ArchiveFsApp {
     /// no folders are offered and no symlink may be followed, which are the
     /// safe answers rather than an error the user cannot act on from this page.
     pub(crate) fn show_dat_sources_page(&mut self, ui: &mut egui::Ui) {
-        self.show_dat_sources_page_mode(ui, false);
+        self.show_dat_sources_page_mode(ui, false, front::DatPagePart::All);
     }
 
     /// Land in the platform-first Check My Games flow already on `platform`.
@@ -17394,7 +17948,7 @@ impl ArchiveFsApp {
     /// Identify & Rename workflow. The two views deliberately use the same
     /// state and core actions; neither gets a private rename implementation.
     pub(crate) fn show_identify_rename_page(&mut self, ui: &mut egui::Ui) {
-        self.show_dat_sources_page_mode(ui, true);
+        self.show_dat_sources_page_mode(ui, true, front::DatPagePart::All);
     }
 
     /// Loads the DAT sources page state from the saved registry if it is not
@@ -17411,7 +17965,7 @@ impl ArchiveFsApp {
     }
 
     /// Loads the DAT sources page state from the registry at `path`.
-    fn load_dat_sources_page(&mut self, path: PathBuf) {
+    pub(crate) fn load_dat_sources_page(&mut self, path: PathBuf) {
         let config = Config::load_default().ok();
         let library_folders = config
             .as_ref()
@@ -17440,7 +17994,13 @@ impl ArchiveFsApp {
             })
     }
 
-    pub(crate) fn show_dat_sources_page_mode(&mut self, ui: &mut egui::Ui, identify_rename: bool) {
+    pub(crate) fn show_dat_sources_page_mode(
+        &mut self,
+        ui: &mut egui::Ui,
+        identify_rename: bool,
+        part: front::DatPagePart,
+    ) {
+        let with_details = matches!(part, front::DatPagePart::All | front::DatPagePart::Details);
         let simple_check = self.view == MainView::CheckGames;
         if self.sources_ui.dat_sources_page.is_none() {
             let path = match archivefs_core::dat::sources::default_dat_sources_config_path() {
@@ -17509,31 +18069,12 @@ impl ArchiveFsApp {
                     managed_root: page.managed_root.clone(),
                 });
         }
-        if !simple_check
-            && !identify_rename
-            && let Some(path) = page.custom.show(
-                ui,
-                page.config_path.with_file_name("custom_dat_sources.json"),
-                page.managed_root.join("custom"),
-            )
-        {
-            page.apply(DatSourcesPageAction::AddFile { path });
-        }
-        if !simple_check && !identify_rename {
-            let registry = page.config_path.with_file_name("custom_dat_sources.json");
-            let auto_registry = registry.clone();
-            for path in page
-                .libretro
-                .show(ui, registry, page.managed_root.join("custom"))
-            {
-                page.apply(DatSourcesPageAction::AddFile { path });
-            }
-            for path in page.auto_card.show(ui, auto_registry) {
-                page.drop_auto_added(&path);
-            }
-        }
-        let view = page.view_with_romm_summary(self.romm_ui.verify_summary);
-        let assignment_action = if simple_check {
+        let view = page.lend_view(self.romm_ui.verify_summary);
+        let assignment_action = if simple_check
+            || matches!(
+                part,
+                front::DatPagePart::Details | front::DatPagePart::System | front::DatPagePart::List
+            ) {
             None
         } else {
             simple::assignment_prompt(ui, &view, &mut self.sources_ui.dat_sources_ui.simple)
@@ -17561,17 +18102,51 @@ impl ArchiveFsApp {
                 )
             }
         } else {
-            dat_sources_page::show_dat_sources_page(ui, &view, &mut self.sources_ui.dat_sources_ui)
+            let ui_state = &mut self.sources_ui.dat_sources_ui;
+            match part {
+                front::DatPagePart::All => show_dat_sources_page(ui, &view, ui_state),
+                front::DatPagePart::Front => front::show(ui, &view, ui_state),
+                front::DatPagePart::List => front::show_list(ui, &view, ui_state),
+                front::DatPagePart::System => front::show_system(ui, &view, ui_state),
+                front::DatPagePart::Details => show_dat_details(ui, &view, ui_state),
+            }
         };
-        if !identify_rename && !simple_check {
-            widgets::technical_details(ui, "identity-provider-management", |ui| {
-                self.sources_ui.identity_providers.show(ui);
+        let mut added = None;
+        let mut lists = Vec::new();
+        if !identify_rename && !simple_check && with_details {
+            let registry = page.config_path.with_file_name("custom_dat_sources.json");
+            let custom = page.managed_root.join("custom");
+            let busy = page.is_busy();
+            added = page.custom.show(ui, registry.clone(), custom.clone(), busy);
+            lists = page.libretro.show(ui, registry, custom);
+            if let Some(state_path) = page.automatic_catalogues_path() {
+                page.auto_card.show(ui, &state_path, &page.config_path);
+            }
+            // One entry for everything technical, each part under its own name.
+            widgets::technical_details(ui, "dat-page-technical", |ui| {
+                show_authority_projection_section(ui, &view.authority_rows, view.no_intro_checking);
+                egui::CollapsingHeader::new(IDENTITY_PROGRAMS).show(ui, |ui| {
+                    self.sources_ui.identity_providers.show(ui);
+                });
+                egui::CollapsingHeader::new(OWNED_AND_MISSING).show(ui, |ui| {
+                    self.sources_ui
+                        .dat_authority
+                        .show(ui, database_state_path(&self.database_state));
+                });
+                ui.label(READ_ONLY_PROMISE);
+                ui.label(format!("Supported catalogue formats: {SUPPORTED_FORMATS}"));
+                ui.label(format!(
+                    "Catalogue settings file: {}",
+                    view.config_path.display()
+                ));
             });
-            widgets::technical_details(ui, "dat-authority-dashboard", |ui| {
-                self.sources_ui
-                    .dat_authority
-                    .show(ui, database_state_path(&self.database_state));
-            });
+        }
+        page.give_back(view);
+        if let Some(read) = added {
+            page.import_under_name(read.path, Some(read.name));
+        }
+        for path in lists {
+            page.apply(DatSourcesPageAction::AddFile { path });
         }
         let action = action.or(assignment_action);
         if let Some(action) = action {

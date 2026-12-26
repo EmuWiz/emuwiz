@@ -380,10 +380,11 @@ fn session_notice(title: &str, attempt: Option<&Attempt>) -> Notice {
             Tone::Error,
             format!("{title} could not start. {}", attempt.why()),
         ),
-        Some(Attempt::EndedQuickly { seconds }) => Notice::new(
-            Tone::Warning,
+        Some(Attempt::EndedQuickly { .. }) => Notice::new(
+            Tone::Info,
             format!(
-                "{title} closed after {seconds} seconds. Open it again to see what the launch check says."
+                "{} If you closed it yourself, there's nothing to do. Open it again to see what the launch check says.",
+                super::launch_readiness_summary::quick_close_headline(title)
             ),
         ),
         None => Notice::new(Tone::Info, format!("{title} has closed.")),
@@ -879,14 +880,10 @@ impl App {
         Some(Overlay::Platforms { grid, rows })
     }
 
-    fn platform_rows(&self) -> Vec<(String, usize)> {
-        let mut rows: Vec<(String, usize)> = self
+    pub(super) fn platform_rows(&self) -> Vec<(String, usize)> {
+        let mut rows = self
             .library
-            .platforms
-            .iter()
-            .map(|(name, count)| (name.clone(), *count))
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            .systems_to_choose(self.filter.shows_missing(), &self.filter.platform);
         let total = rows.iter().map(|(_, count)| count).sum();
         rows.insert(0, (String::new(), total));
         rows
@@ -1268,7 +1265,13 @@ impl App {
         library: &Arc<Library>,
     ) {
         if library.games.is_empty() {
-            let (title, body) = if self.loaded {
+            let failed = self.library_read_failed();
+            let (title, body) = if failed {
+                (
+                    "Your game library could not be loaded",
+                    "Open the Library in the desktop view to see why and what helps.",
+                )
+            } else if self.loaded {
                 (
                     "No games have been added yet",
                     "Add a game folder in the desktop view, then scan it into your library.",
@@ -1276,7 +1279,7 @@ impl App {
             } else {
                 ("Loading your game list…", "Nothing is being changed.")
             };
-            centred_message(ui, title, body, !self.loaded);
+            centred_message(ui, title, body, !self.loaded && !failed);
             return;
         }
         if library.games.len() > super::browse_play::IMMEDIATE_FILTER_LIMIT
@@ -1550,6 +1553,11 @@ impl App {
     /// The same read-only compact projection as the Library's selected-game
     /// panel. The Game step was opened on purpose, so it needs no settle delay.
     fn big_picture_readiness(&mut self, ui: &egui::Ui, game: &Game) -> CompactReadiness {
+        if game.checks_pending {
+            // Catalogue results still being read: "Checking", never Play yet.
+            use super::launch_readiness_summary as readiness;
+            return readiness::compact(&readiness::not_started_summary(), false);
+        }
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
@@ -1916,7 +1924,7 @@ mod tests {
             labels,
             [
                 "Choose emulator",
-                "Choose another",
+                "Fix DuckStation",
                 "Play once using PCSX2",
                 "Game details"
             ]
@@ -2095,7 +2103,15 @@ mod tests {
     fn a_session_ending_says_what_happened_without_claiming_more() {
         assert_eq!(session_notice("Doom", None).text, "Doom has closed.");
         let quick = session_notice("Doom", Some(&Attempt::EndedQuickly { seconds: 2 }));
-        assert_eq!(quick.tone, Tone::Warning);
-        assert!(quick.text.contains("closed after 2 seconds"));
+        // It must not sound like a fault: the player may have closed it.
+        assert_eq!(quick.tone, Tone::Info);
+        assert!(
+            quick
+                .text
+                .starts_with("Doom closed after a few seconds without reporting an error."),
+            "{}",
+            quick.text
+        );
+        assert!(quick.text.contains("nothing to do"), "{}", quick.text);
     }
 }

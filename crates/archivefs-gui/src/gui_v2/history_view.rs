@@ -34,6 +34,17 @@ use super::backend::DuplicateRepairRecord;
 use super::library::Library;
 use super::routes::{Route, Section};
 
+/// Until the rename history has answered once (it is read after the
+/// library, so a slow drive never holds the games back), History says so
+/// and offers no Undo from it.
+pub(super) const CHECKING_RENAME_HISTORY: &str =
+    "Checking rename history\u{2026} Undo for renames is offered once it has been checked.";
+
+/// The rename history could not be read: said with the reason, no Undo for
+/// renames is offered from it.
+pub(super) const RENAME_HISTORY_NOT_READ: &str =
+    "The rename history could not be read, so Undo for renames is not offered.";
+
 /// Entries examined per transaction for target/game evidence and for the
 /// preview's safety check. Larger receipts say how many were not examined.
 pub(super) const MAX_EVIDENCE_ENTRIES: usize = 200;
@@ -102,6 +113,13 @@ pub(super) enum Outcome {
         back: usize,
         still: usize,
     },
+    /// An Undo that did not finish and that games cannot describe (no game
+    /// back yet, every game back but other files left, or links and copies):
+    /// counted in files.
+    UndoUnfinished {
+        back: usize,
+        still: usize,
+    },
     /// Interrupted, or an undo that did not finish; recovery state is recorded.
     NeedsAttention,
 }
@@ -119,8 +137,11 @@ impl Outcome {
                 format!("Partly undone ({removed} removed, {kept} kept)")
             }
             Self::PartlyPutBack { back, still } => {
+                format!("Partly undone ({back} of {} games back)", back + still)
+            }
+            Self::UndoUnfinished { back, still } => {
                 format!(
-                    "Partly undone ({still} of {} still to put back)",
+                    "Undo did not finish ({still} of {} files still to put back)",
                     back + still
                 )
             }
@@ -259,22 +280,46 @@ fn partly_undone(transaction: &RenameTransaction) -> Option<Outcome> {
     (removed > 0 && kept > 0).then_some(Outcome::PartlyUndone { removed, kept })
 }
 
+/// Some games of a rename are back and some still renamed, from the journal.
+fn partly_put_back(transaction: &RenameTransaction) -> Option<Outcome> {
+    let (back, total) = games_back(transaction);
+    (back > 0 && back < total).then_some(Outcome::PartlyPutBack {
+        back,
+        still: total - back,
+    })
+}
+
+use archivefs_core::dat::rom_organisation::game_rename::games_back;
+
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
     match transaction.state {
+        // A rename an Undo put partly back (games held back) reads so from
+        // its journal, after a restart too; counted in games.
+        TransactionState::Applied if source == Source::CanonicalOrganisation => {
+            partly_put_back(transaction)
+                .or_else(|| partly_undone(transaction))
+                .unwrap_or(Outcome::Completed)
+        }
         TransactionState::Applied => partly_undone(transaction).unwrap_or(Outcome::Completed),
-        // A rename whose Undo left files behind says how many, and is retried.
+        // A rename whose Undo left games behind says how many, and is retried.
         TransactionState::RollbackFailed if source == Source::CanonicalOrganisation => {
-            let count = |wanted: &[EntryState]| {
-                transaction
-                    .entries
-                    .iter()
-                    .filter(|entry| wanted.contains(&entry.state))
-                    .count()
-            };
-            Outcome::PartlyPutBack {
-                back: count(&[EntryState::RolledBack]),
-                still: count(&[EntryState::Applied, EntryState::RollbackFailed]),
-            }
+            partly_put_back(transaction).unwrap_or_else(|| {
+                let count = |wanted: &[EntryState]| {
+                    transaction
+                        .entries
+                        .iter()
+                        .filter(|entry| wanted.contains(&entry.state))
+                        .count()
+                };
+                Outcome::UndoUnfinished {
+                    back: count(&[EntryState::RolledBack]),
+                    still: count(&[
+                        EntryState::Applied,
+                        EntryState::RollbackFailed,
+                        EntryState::RollingBack,
+                    ]),
+                }
+            })
         }
         TransactionState::Finalised => Outcome::Completed,
         TransactionState::RolledBack
@@ -470,10 +515,22 @@ pub(super) fn renamed_games_text(transaction: &RenameTransaction) -> Option<Stri
         .iter()
         .find_map(|entry| entry.unknown.get(APPROVAL_SURFACE_KEY))
         .and_then(|value| value.as_str());
+    // A rename that never finished never claims to have renamed: "Rename of
+    // 4 games" (CHRONOS J2 2026-12-25: "Renamed 4 games" for one that had
+    // changed nothing). Its outcome line says how it ended.
+    use archivefs_core::dat::rename_apply::model::TransactionState;
+    let verb = if matches!(
+        transaction.state,
+        TransactionState::Applying | TransactionState::RollingBack
+    ) {
+        "Rename of"
+    } else {
+        "Renamed"
+    };
     if with_folder == 0 && saves == 0 && disc_files == 0 && approver.is_none() {
-        return Some(format!("Renamed {}", plural(games.len(), "file", "files")));
+        return Some(format!("{verb} {}", plural(games.len(), "file", "files")));
     }
-    let mut text = format!("Renamed {}", plural(game_count, "game", "games"));
+    let mut text = format!("{verb} {}", plural(game_count, "game", "games"));
     if with_folder > 0 {
         text.push_str(&format!(
             " with {}",
@@ -1100,7 +1157,7 @@ fn undo_followers(record: Option<&Result<PlaylistRecord, String>>) -> Option<&'s
         .iter()
         .any(|event| event.target != Target::Romm)
         .then_some(
-            "The artwork, manuals, game lists (gamelist.xml and metadata.pegasus.txt) and playlist entries that followed the new names are put back too.",
+            "The saves, artwork, manuals, game lists (gamelist.xml and metadata.pegasus.txt) and playlist entries that followed the new names are put back too.",
         )
 }
 
@@ -1180,21 +1237,14 @@ impl<'a> BulkRenames<'a> {
             };
             let mut entry =
                 HistoryEntry::from_transaction(&whole, Source::CanonicalOrganisation, None);
-            let back = whole
-                .entries
-                .iter()
-                .filter(|item| item.state == EntryState::RolledBack)
-                .count();
-            // A file whose Undo failed is still under its new name.
-            let still = whole
-                .entries
-                .iter()
-                .filter(|item| {
-                    matches!(item.state, EntryState::Applied | EntryState::RollbackFailed)
-                })
-                .count();
-            if back > 0 && still > 0 {
-                entry.outcome = Outcome::PartlyPutBack { back, still };
+            // Games (a disc set once, saves not at all); a game whose Undo
+            // failed or was held is still under its new name.
+            let (back, total) = games_back(&whole);
+            if back > 0 && back < total {
+                entry.outcome = Outcome::PartlyPutBack {
+                    back,
+                    still: total - back,
+                };
             }
             entry.summary.push_str(" in one bulk rename");
             let journals = all
@@ -1313,6 +1363,18 @@ pub(super) struct HistoryViewState {
     built_library: Option<LibrarySnapshot>,
     /// Safety previews the person asked for, by transaction id.
     pub previews: BTreeMap<String, UndoPreview>,
+    /// What an Undo of a rename or move would do with each game and its
+    /// saves made since, by transaction id (owner 2026-12-22): read off the
+    /// window thread with the safety check.
+    pub save_outlooks: BTreeMap<String, Result<UndoSaveOutlook, String>>,
+    /// Checks to start off the window thread (sent by the app), numbered so
+    /// an older answer never replaces a newer one.
+    pub check_requests: Vec<(String, u64)>,
+    /// The check each transaction is waiting for ("Checking…" meanwhile).
+    pub pending_checks: BTreeMap<String, u64>,
+    pub next_check: u64,
+    /// Games the last Undo of a transaction left as they are, with why.
+    pub held: BTreeMap<String, HeldAfterUndo>,
     pub confirm_undo: Option<String>,
     /// For the export being confirmed: what Undo would do with ES-DE's game
     /// list, read once when the confirmation opens.
@@ -1326,6 +1388,54 @@ pub(super) struct HistoryViewState {
 }
 
 pub(super) const ORGANISATION_UNDO_CONFIRM: &str = "Undo now";
+
+/// What an Undo that held games back left: how many games are back, of how
+/// many, and each held game with why.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeldAfterUndo {
+    pub back: usize,
+    pub total: usize,
+    pub games: Vec<HeldGame>,
+}
+
+impl HistoryViewState {
+    /// Starts the safety check (and, for a rename or move, what happens to
+    /// saves made since) for `id` off the window thread.
+    pub(super) fn request_check(&mut self, id: &str) {
+        self.next_check += 1;
+        self.pending_checks.insert(id.to_string(), self.next_check);
+        self.check_requests.push((id.to_string(), self.next_check));
+    }
+
+    /// Takes a finished check; an older one than the latest asked for is
+    /// dropped.
+    pub(super) fn check_received(
+        &mut self,
+        id: String,
+        number: u64,
+        preview: UndoPreview,
+        outlook: Option<Result<UndoSaveOutlook, String>>,
+    ) {
+        if self.pending_checks.get(&id) != Some(&number) {
+            return;
+        }
+        self.pending_checks.remove(&id);
+        self.previews.insert(id.clone(), preview);
+        match outlook {
+            Some(outlook) => {
+                self.save_outlooks.insert(id, outlook);
+            }
+            None => {
+                self.save_outlooks.remove(&id);
+            }
+        }
+    }
+
+    /// The check could not be started or did not answer: stop "Checking…".
+    pub(super) fn check_failed(&mut self, id: &str) {
+        self.pending_checks.remove(id);
+    }
+}
 /// A linked-library export History may undo itself: one its own record
 /// marks with the front end it was for. "generic" and "romm" are links only.
 /// "es_de" may also have published game-list entries; those are recorded
@@ -1361,6 +1471,28 @@ fn is_retrodeck_export(transaction: &RenameTransaction) -> bool {
 const MAME_UNDO_NOT_NOW: &str = "Undo could not be opened: another arcade job is running, or nothing this rebuild made is left to reverse. Nothing was changed.";
 const ORGANISATION_UNDO_RECHECK: &str = "Each file is checked again before it is moved back; anything that changed since is left alone and reported.";
 const ORGANISATION_UNDO_BUSY: &str = "Another organise or rename job is still running. Undo can start when it has finished; nothing was changed.";
+
+pub(super) const NO_OPERATIONS_BUT_OTHERS: &str =
+    "No renames, repairs or organise operations yet. Other changes are listed below.";
+
+/// What the sections below the operations list say, known before the
+/// "nothing yet" card is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtherSections {
+    None,
+    HaveEntries,
+    NotKnownYet,
+}
+
+fn other_sections(versions_known: bool, versions: bool, titles: bool) -> OtherSections {
+    if titles || (versions_known && versions) {
+        OtherSections::HaveEntries
+    } else if !versions_known {
+        OtherSections::NotKnownYet
+    } else {
+        OtherSections::None
+    }
+}
 
 /// Why the row list is empty, so each cause gets its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1400,6 +1532,7 @@ pub(super) fn filter_entries<'a>(
                 Outcome::Failed
                     | Outcome::StoppedPartway { .. }
                     | Outcome::PartlyPutBack { .. }
+                    | Outcome::UndoUnfinished { .. }
                     | Outcome::NeedsAttention
             ),
         })
@@ -1458,6 +1591,8 @@ pub(super) fn empty_copy(cause: EmptyCause) -> (&'static str, &'static str) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Blocker {
     OutputChanged(String),
+    /// The drive has another number now, and nothing proves it is the same.
+    DriveUnproven(String, &'static str),
     OutputMissing(String),
     OriginalPathOccupied(String),
     WorkflowOwned(String),
@@ -1470,6 +1605,7 @@ impl Blocker {
             Self::OutputChanged(name) => {
                 format!("The output has changed since the operation: {name}.")
             }
+            Self::DriveUnproven(name, reason) => format!("{name}: {reason}."),
             Self::OutputMissing(name) => {
                 format!("The destination no longer exists: {name}.")
             }
@@ -1504,6 +1640,9 @@ impl UndoPreview {
             match first {
                 Blocker::WorkflowOwned(_) => "Undo requires the workflow that owns this operation.",
                 Blocker::OutputChanged(_) => "Undo is unavailable because the output has changed.",
+                Blocker::DriveUnproven(..) => {
+                    "Undo is unavailable because EmuWiz cannot prove that this is the same drive."
+                }
                 Blocker::OutputMissing(_) => {
                     "Undo is unavailable because the destination no longer exists."
                 }
@@ -1544,8 +1683,18 @@ fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
                 blockers.push(Blocker::OutputMissing(name));
                 return;
             }
-            if !identity_still_matches(&entry.identity, &entry.destination_path) {
-                blockers.push(Blocker::OutputChanged(name));
+            // A save that was played since goes back with its game or holds it;
+            // which one, the look at its saves says (`UndoSaveOutlook`).
+            let save = entry
+                .unknown
+                .contains_key(archivefs_core::dat::rom_organisation::game_rename::SAVE_ENTRY_KEY);
+            if !save && !identity_still_matches(&entry.identity, &entry.destination_path) {
+                blockers.push(
+                    match archivefs_core::dat::rename_apply::unproven_drive(entry) {
+                        Some(reason) => Blocker::DriveUnproven(name, reason),
+                        None => Blocker::OutputChanged(name),
+                    },
+                );
                 return;
             }
             if matches!(entry.operation, TransactionOperation::RenameMove)
@@ -1603,7 +1752,8 @@ const STAY_RENAMED: &str = "cannot be put back now and will stay renamed";
 /// and its refusal reason is shown if it declines.
 pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
     use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
-    let transaction = &entry.transaction;
+    // Undo itself starts with the numbers the drives have now.
+    let transaction = &*archivefs_core::dat::rename_apply::with_numbers_now(&entry.transaction);
     let mut blockers = Vec::new();
     let known_owned = transaction
         .unknown
@@ -1802,7 +1952,8 @@ impl super::App {
             .r2
             .show(ui, self.canonical_organisation.r2_selection(), true);
         if std::mem::take(&mut self.organisation.r2.refresh_list) {
-            self.canonical_organisation.scan_sources();
+            // Read again by the next Preview, on its worker: never here.
+            self.canonical_organisation.mark_sources_not_scanned();
         }
         self.refresh_history_model();
         let game_path = self
@@ -1891,6 +2042,27 @@ impl super::App {
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
+        if let Some(error) = self.repair_history_failed.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{RENAME_HISTORY_NOT_READ} ({error})"),
+                );
+                if ui.button("Try again").clicked() {
+                    self.repair_history_failed = None;
+                    if !self.send(0, super::Command::LoadRepairHistory) {
+                        self.repair_history_failed =
+                            Some("the rename history could not be asked for".into());
+                    }
+                }
+            });
+        } else if !self.repair_history_read {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(CHECKING_RENAME_HISTORY);
+            });
+        }
+        self.look_again_at_unanswered_journals();
 
         let mut go: Option<Route> = None;
         let mut select_organisation: Option<String> = None;
@@ -1914,6 +2086,15 @@ impl super::App {
         }
 
         let result = filter_entries(&view.entries, &view, scoped_game);
+        let other_sections_say = if scoped_game.is_some() {
+            OtherSections::None
+        } else {
+            let (known, versions) = self
+                .review
+                .history_emulator_versions
+                .known_entries(ui.ctx());
+            other_sections(known, versions, self.title_history.has_entries())
+        };
         match result {
             Err(EmptyCause::NoGameHistory) if has_trainer_history || has_bezel_history => {}
             Err(EmptyCause::NoHistory)
@@ -1931,6 +2112,15 @@ impl super::App {
                     || self.discovery_import_history.has_records()
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
+            // Not "no history" before the rename history has answered.
+            Err(EmptyCause::NoHistory)
+                if !self.repair_history_read || self.repair_history_failed.is_some() => {}
+            // The card only when no section has anything: another section's
+            // entries (installed versions, title changes) are listed below.
+            Err(EmptyCause::NoHistory) if other_sections_say == OtherSections::NotKnownYet => {}
+            Err(EmptyCause::NoHistory) if other_sections_say == OtherSections::HaveEntries => {
+                ui.label(NO_OPERATIONS_BUT_OTHERS);
+            }
             Err(cause) => {
                 let (title, body) = empty_copy(cause);
                 super::imagery::empty_state(
@@ -1985,11 +2175,13 @@ impl super::App {
                 if let Some(id) = preview_request
                     && let Some(entry) = view.entries.iter().find(|e| e.transaction_id == id)
                 {
-                    // The one place the filesystem is read: on the click,
-                    // read-only, bounded - never during paint.
-                    let preview = check_undo_safety(entry);
-                    view.previews.insert(id.clone(), preview);
+                    // Read off the window thread, read-only, bounded - never
+                    // during paint.
+                    let _ = entry;
+                    view.previews.remove(&id);
+                    view.save_outlooks.remove(&id);
                     view.confirm_undo = None;
+                    view.request_check(&id);
                 }
                 if let Some(id) = undo_request {
                     let mame = &mut self.organisation.mame_reconstruction;
@@ -1999,6 +2191,13 @@ impl super::App {
                         view.notice = Some(MAME_UNDO_NOT_NOW.into());
                     } else {
                         view.notice = None;
+                        // The confirm box says what happens now, not what the
+                        // preview found earlier: things may have changed since.
+                        if view.entries.iter().any(|e| {
+                            e.transaction_id == id && e.source == Source::CanonicalOrganisation
+                        }) {
+                            view.request_check(&id);
+                        }
                         view.confirm_undo = Some(id);
                     }
                 }
@@ -2037,6 +2236,9 @@ impl super::App {
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
+            if let Some(route) = super::history_emulator_versions::show(ui, self) {
+                go = Some(route);
+            }
             super::history_removed_catalogues::show(ui, self);
         }
 
@@ -2133,7 +2335,7 @@ impl super::App {
                 let mut cancelled = false;
                 let busy = self.storage.recompress.job.is_some()
                     || self.storage.recompress.undo_job.is_some();
-                egui::Window::new("Confirm undo")
+                crate::ui::components::centered_window("Confirm undo")
                     .collapsible(false)
                     .resizable(false)
                     .show(ui.ctx(), |ui| {
@@ -2327,6 +2529,7 @@ impl super::App {
             let busy = self.canonical_organisation_job.is_some();
             let mut confirmed = false;
             let mut cancelled = false;
+            let mut check_again = false;
             egui::Window::new("Confirm undo")
                 .collapsible(false)
                 .resizable(false)
@@ -2334,14 +2537,59 @@ impl super::App {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .default_width(560.0)
                 .show(ui.ctx(), |ui| {
-                    ui.label(crate::rom_organisation_page::undo_confirmation_heading(
-                        &transaction,
-                    ));
-                    for line in
-                        crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
-                    {
-                        ui.label(line);
+                    let checking = view.pending_checks.contains_key(&id);
+                    let outlook = view.save_outlooks.get(&id);
+                    if checking {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking what Undo would do now…");
+                        });
+                    } else {
+                        match outlook {
+                            // Only the games that really go back are named
+                            // and counted; each held one says why.
+                            Some(Ok(found)) => {
+                                // Links and other files with no game: the
+                                // check's own lines say what Undo does.
+                                let will_change = view
+                                    .previews
+                                    .get(&id)
+                                    .map(|preview| preview.will_change.clone())
+                                    .unwrap_or_default();
+                                for line in undo_outlook_lines(found, &will_change) {
+                                    ui.label(line);
+                                }
+                                for held in &found.held {
+                                    if let Some(older) = &held.in_the_way {
+                                        open_folder_of(ui, older);
+                                    }
+                                }
+                            }
+                            Some(Err(refused)) => {
+                                ui.label(format!("Undo would not run now: {refused}"));
+                            }
+                            None => {
+                                ui.label(crate::rom_organisation_page::undo_confirmation_heading(
+                                    &transaction,
+                                ));
+                            }
+                        }
                     }
+                    ui.collapsing("Details", |ui| {
+                        ui.label(crate::rom_organisation_page::undo_confirmation_heading(
+                            &transaction,
+                        ));
+                        for line in
+                            crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
+                        {
+                            ui.label(line);
+                        }
+                    });
+                    let confirm_label = if checking {
+                        Some(ORGANISATION_UNDO_CONFIRM.to_string())
+                    } else {
+                        confirm_button(outlook)
+                    };
                     if let Some(line) = undo_followers(
                         view.entries
                             .iter()
@@ -2364,17 +2612,34 @@ impl super::App {
                         ui.label(ORGANISATION_UNDO_BUSY);
                     }
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(ORGANISATION_UNDO_CONFIRM))
-                            .clicked()
-                        {
-                            confirmed = true;
+                        match &confirm_label {
+                            Some(label) => {
+                                if ui
+                                    .add_enabled(
+                                        !busy && !checking,
+                                        egui::Button::new(label.as_str()),
+                                    )
+                                    .clicked()
+                                {
+                                    confirmed = true;
+                                }
+                            }
+                            // Every game is held: nothing to undo until the
+                            // person deals with it and checks again.
+                            None => {
+                                if ui.button("Check again").clicked() {
+                                    check_again = true;
+                                }
+                            }
                         }
                         if ui.button("Keep it").clicked() {
                             cancelled = true;
                         }
                     });
                 });
+            if check_again {
+                view.request_check(&id);
+            }
             if confirmed || cancelled {
                 view.confirm_undo = None;
             }
@@ -2470,6 +2735,31 @@ impl super::App {
     pub(super) fn open_duckstation_undo(&mut self, route: Route) -> Route {
         self.mods.select_cheats();
         route
+    }
+
+    /// Journals held back because a drive they name did not answer are
+    /// looked at again while History is open, at most every half minute.
+    pub(super) fn look_again_at_unanswered_journals(&mut self) {
+        const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+        let unanswered = self.journal_evidence.iter().any(|item| {
+            matches!(
+                item.status,
+                archivefs_core::dat::rename_apply::seal::EvidenceStatus::Unavailable(_)
+            )
+        });
+        // Never while the last one has not answered; a look that still hangs
+        // also keeps its mount set aside (bounded_paths), so none piles up.
+        if !self.repair_history_read
+            || self.history_asked_again
+            || !unanswered
+            || self
+                .history_looked_again
+                .is_some_and(|at| at.elapsed() < AGAIN_AFTER)
+        {
+            return;
+        }
+        self.history_looked_again = Some(std::time::Instant::now());
+        self.history_asked_again = self.send(0, super::Command::LoadRepairHistory);
     }
 
     /// Rebuilds the cached model only when the receipts or library changed.
@@ -2629,7 +2919,7 @@ fn show_row(
             if let Some(game) = entry.games.first() {
                 let extra = entry.games.len().saturating_sub(1);
                 ui.label(if extra == 0 {
-                    format!("Game: {} · {}", game.title, game.platform)
+                    format!("Game: {} · {}", game.title, archivefs_core::platform::display_name_for(&game.platform))
                 } else {
                     format!("Game: {} and {extra} more", game.title)
                 });
@@ -2638,13 +2928,36 @@ fn show_row(
                 ui.label(format!("Where: {target}"));
             }
             if let Some(at) = entry.undone_when {
-                ui.label(format!("Undone {}", format_time(at)));
+                let carried = entry
+                    .transaction
+                    .entries
+                    .iter()
+                    .filter(|item| {
+                        archivefs_core::dat::rom_organisation::game_rename::is_carried_on_undo(item)
+                    })
+                    .count();
+                ui.label(if carried == 0 {
+                    format!("Undone {}", format_time(at))
+                } else {
+                    format!(
+                        "Undone {}; {} made since {} brought back with the game",
+                        format_time(at),
+                        plural(carried, "save", "saves"),
+                        if carried == 1 { "was" } else { "were" }
+                    )
+                });
             }
 
             // The receipt describes the original operation. A refused Undo can
             // leave it unchanged, so show the attempt separately using Activity's
             // actual outcome and reason rather than inferring success from it.
-            if (matches!(
+            if let Some(held) = view.held.get(&entry.transaction_id)
+                && matches!(entry.undo, UndoStatus::Available)
+            {
+                // The last Undo held games back: how many are back, then each
+                // held game with why (reviewer C B2), on every Undo route.
+                show_held(ui, held);
+            } else if (matches!(
                 entry.source,
                 Source::DuplicateQuarantine | Source::PlayingLibrary | Source::Recompression
             ) || entry.handoff.selects_organisation)
@@ -2673,7 +2986,14 @@ fn show_row(
                     );
                 }
                 (status @ UndoStatus::Available, _) => {
-                    ui.strong(status.label());
+                    if view.held.contains_key(&entry.transaction_id) {
+                        // Reads again what is in the way, then asks to confirm.
+                        if ui.button(RichText::new("Try Undo again").strong()).clicked() {
+                            *requests.undo = Some(entry.transaction_id.clone());
+                        }
+                    } else {
+                        ui.strong(status.label());
+                    }
                     if let Outcome::PartlyUndone { kept, .. } = entry.outcome {
                         ui.label(format!(
                             "{} kept by the last Undo: a game list still used {}, or could not be checked. Undo again checks afresh and removes whatever no list needs. A list that stays damaged keeps its links until it is repaired or removed.",
@@ -2708,6 +3028,12 @@ fn show_row(
 
             // One primary action per row.
             ui.horizontal_wrapped(|ui| match (&entry.undo, preview) {
+                (UndoStatus::Available, None)
+                    if view.pending_checks.contains_key(&entry.transaction_id) =>
+                {
+                    ui.spinner();
+                    ui.label("Checking what Undo would do…");
+                }
                 (UndoStatus::Available, None) => {
                     if ui.button(RichText::new("Preview undo").strong()).clicked() {
                         *requests.preview = Some(entry.transaction_id.clone());
@@ -2741,6 +3067,8 @@ fn show_row(
                     ui,
                     entry,
                     preview,
+                    view.save_outlooks.get(&entry.transaction_id),
+                    view.pending_checks.contains_key(&entry.transaction_id),
                     undo_busy,
                     requests.go,
                     requests.select_organisation,
@@ -3011,10 +3339,129 @@ fn organisation_note(entry: &HistoryEntry) -> Option<&'static str> {
     )
 }
 
+use archivefs_core::dat::rom_organisation::game_rename::{
+    HeldGame, UndoSaveOutlook, is_save_in_the_way,
+};
+
+/// How many game names the preview lists before "and N more".
+const NAMED_GAMES: usize = 5;
+
+/// The preview's plain lines for an Undo of a rename or move: each game that
+/// gets its old name back (with the newer saves that come along), then each
+/// game left as it is, with why. Held games are never in the first part.
+pub(super) fn undo_outlook_lines(found: &UndoSaveOutlook, will_change: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if found.in_flight > 0 {
+        lines.push(format!(
+            "EmuWiz was interrupted while it moved {}. Undo finishes that first.",
+            plural(found.in_flight, "file", "files")
+        ));
+    }
+    for (game, saves) in found.games.iter().take(NAMED_GAMES) {
+        lines.push(match saves {
+            0 => format!("{game} gets its old name back."),
+            1 => format!("{game} gets its old name back, and 1 newer save comes with it."),
+            n => format!("{game} gets its old name back, and {n} newer saves come with it."),
+        });
+    }
+    if found.games.len() > NAMED_GAMES {
+        lines.push(format!(
+            "And {} more games get their old names back.",
+            found.games.len() - NAMED_GAMES
+        ));
+    }
+    if found.games.is_empty() && found.held.is_empty() {
+        lines.extend(will_change.iter().map(|line| format!("Undo would: {line}")));
+    }
+    lines.extend(found.held.iter().map(|held| held.reason.clone()));
+    lines.extend(found.notice.map(str::to_string));
+    lines
+}
+
+/// The confirm box's button: "Undo now", "Undo 4 of 5 games" when some are
+/// held back, or `None` when every game is (then only Check again). "Finish
+/// Undo" while a file is still in flight: that is settled whatever is held.
+pub(super) fn confirm_button(outlook: Option<&Result<UndoSaveOutlook, String>>) -> Option<String> {
+    match outlook {
+        Some(Ok(found)) if found.in_flight > 0 => Some("Finish Undo".to_string()),
+        Some(Ok(found)) if !found.held.is_empty() => {
+            let total = found.games.len() + found.held.len();
+            (!found.games.is_empty())
+                .then(|| format!("Undo {} of {total} games", found.games.len()))
+        }
+        Some(Err(_)) => None,
+        _ => Some(ORGANISATION_UNDO_CONFIRM.to_string()),
+    }
+}
+
+/// The games an Undo left as they are: how many are back, then each held
+/// game with why, Open folder for a save in its way, and its path under
+/// Details.
+fn show_held(ui: &mut egui::Ui, held: &HeldAfterUndo) {
+    if held.back == 0 {
+        match held.games.as_slice() {
+            [one] if is_save_in_the_way(&one.reason) => {
+                let (head, rest) = one.reason.split_once(". ").unwrap_or((&one.reason, ""));
+                ui.strong(format!("{head}."));
+                ui.label(rest);
+                if let Some(older) = &one.in_the_way {
+                    open_folder_of(ui, older);
+                    ui.collapsing("Details", |ui| {
+                        ui.label(format!("In the way: {}", older.display()));
+                    });
+                }
+                return;
+            }
+            _ => {
+                ui.strong(format!(
+                    "Not undone yet: {} stay as they are.",
+                    plural(held.games.len(), "game", "games")
+                ));
+            }
+        }
+    } else {
+        ui.strong(format!(
+            "Partly undone: {} of {} games {} back.",
+            held.back,
+            held.total,
+            if held.back == 1 { "is" } else { "are" }
+        ));
+    }
+    for game in &held.games {
+        ui.label(&game.reason);
+        if let Some(older) = &game.in_the_way {
+            open_folder_of(ui, older);
+        }
+    }
+    ui.collapsing("Details", |ui| {
+        for game in &held.games {
+            ui.label(format!("Held: {}", game.game.display()));
+            if let Some(older) = &game.in_the_way {
+                ui.label(format!("In the way: {}", older.display()));
+            }
+        }
+    });
+}
+
+/// An "Open folder" button for the folder holding `file`.
+fn open_folder_of(ui: &mut egui::Ui, file: &std::path::Path) {
+    if let Some(folder) = file.parent()
+        && ui
+            .button("Open folder")
+            .on_hover_text(folder.display().to_string())
+            .clicked()
+    {
+        let _ = crate::open_folder_in_file_manager(folder);
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // each is one of the preview's own outputs
 fn show_preview(
     ui: &mut egui::Ui,
     entry: &HistoryEntry,
     preview: &UndoPreview,
+    outlook: Option<&Result<UndoSaveOutlook, String>>,
+    checking: bool,
     undo_busy: bool,
     go: &mut Option<Route>,
     select_organisation: &mut Option<String>,
@@ -3022,18 +3469,50 @@ fn show_preview(
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong("Undo preview - nothing has been changed");
-        ui.label(format!("Original operation: {}", preview.operation));
         if let Some(target) = &preview.target {
             ui.label(format!("Affected: {target}"));
         }
-        for line in &preview.will_change {
-            if entry.source == Source::PbpExport {
-                ui.label(format!("Recovery note: {line}"));
-            } else {
-                ui.label(format!("Undo would: {line}"));
+        match outlook {
+            // What really happens to each game and its saves made since,
+            // read off the window thread (owner 2026-12-22).
+            Some(Ok(found)) if !checking => {
+                for line in undo_outlook_lines(found, &preview.will_change) {
+                    ui.label(line);
+                }
+                for held in &found.held {
+                    if let Some(older) = &held.in_the_way {
+                        open_folder_of(ui, older);
+                    }
+                }
+            }
+            Some(Err(refused)) if !checking => {
+                ui.label(format!("Undo would not run now: {refused}"));
+            }
+            _ if checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking again what Undo would do…");
+                });
+            }
+            _ => {
+                for line in &preview.will_change {
+                    if entry.source == Source::PbpExport {
+                        ui.label(format!("Recovery note: {line}"));
+                    } else {
+                        ui.label(format!("Undo would: {line}"));
+                    }
+                }
             }
         }
-        ui.label(format!("Uses: {}", preview.receipt));
+        ui.collapsing("Details", |ui| {
+            ui.label(format!("Original operation: {}", preview.operation));
+            ui.label(format!("Uses: {}", preview.receipt));
+            if let Some(Ok(found)) = outlook {
+                for older in found.held.iter().filter_map(|held| held.in_the_way.as_ref()) {
+                    ui.label(format!("In the way: {}", older.display()));
+                }
+            }
+        });
         if preview.safe() && entry.source == Source::PbpExport {
             ui.label(format!("Recorded evidence: {} looked unchanged. This page does not offer PBP Undo.", plural(preview.checked, "item", "items")));
         } else if preview.safe() {
@@ -3108,3 +3587,29 @@ fn show_preview(
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod other_sections_tests {
+    use super::*;
+
+    #[test]
+    fn the_empty_card_waits_for_and_yields_to_the_other_sections() {
+        assert_eq!(other_sections(true, false, false), OtherSections::None);
+        assert_eq!(
+            other_sections(true, true, false),
+            OtherSections::HaveEntries
+        );
+        assert_eq!(
+            other_sections(true, false, true),
+            OtherSections::HaveEntries
+        );
+        assert_eq!(
+            other_sections(false, false, false),
+            OtherSections::NotKnownYet
+        );
+        assert_eq!(
+            other_sections(false, false, true),
+            OtherSections::HaveEntries
+        );
+    }
+}

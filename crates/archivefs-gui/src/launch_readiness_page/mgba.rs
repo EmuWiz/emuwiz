@@ -553,7 +553,7 @@ pub(super) fn exit_failure(
 ) -> Option<String> {
     match &report.status {
         Ok(status) if status.success() => None,
-        _ => Some(super::exit_line("mGBA", report)),
+        _ => super::exit_failure_text("mGBA", report),
     }
 }
 

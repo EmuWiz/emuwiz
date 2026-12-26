@@ -234,6 +234,17 @@ fn keep(
     Ok(StagedCartridge::kept(path))
 }
 
+/// Removes unpacked copies left by a crash (their EmuWiz is gone and no
+/// process has a file inside). Never touches a copy in use.
+pub(crate) fn sweep_abandoned(folder: &Path) {
+    sweep(folder, PREFIX);
+}
+
+/// A private folder for one play's unpacked copy; removed when dropped.
+pub(crate) fn private_play_folder(folder: &Path) -> Result<tempfile::TempDir, String> {
+    private_folder(folder, PREFIX)
+}
+
 fn private_folder(folder: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
     tempfile::Builder::new()
         .prefix(&format!("{prefix}{}-", std::process::id()))

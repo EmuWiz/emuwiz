@@ -83,7 +83,10 @@ are refused; local ones never are.
 
 Every copy is read back and compared, and the original is read again afterwards: if it changed
 meanwhile, nothing is kept. Nothing is overwritten. A destination inside an emulator's save
-folder is refused, also through a link. There is no import, rename or delete here.
+folder is refused, also through a link. There is no import or rename here, and no save, state
+or card is deleted. The one thing that can be deleted is a memory-card backup, in the Backups
+list: **Delete…** asks "Delete this backup for good?" first, and for a protected backup
+**Delete anyway…** shows what would be lost before it asks. The card itself is not changed.
 
 ### Restoring a whole card
 

@@ -639,7 +639,9 @@ pub(crate) fn gather_doctor_inputs(
     };
     let xenia_readiness = Gathered::Ready(assess_xenia_readiness_with(
         discovered.xenia.as_ref(),
-        emulator_overrides.executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
+        emulator_overrides
+            .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Xenia)
+            .as_deref(),
     ));
     let ppsspp_readiness = match &discovered.ppsspp {
         Ok(discovery) => Gathered::Ready(assess_ppsspp_readiness(Some(discovery))),

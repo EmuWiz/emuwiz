@@ -26,6 +26,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         held: None,
         backup_taken: None,
         plan_kept: false,
+        catalogues_changed: false,
     }
 }
 
@@ -205,8 +206,13 @@ fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
     });
     assert!(!state.take_saved());
     assert!(state.status_line().contains("an older EmuWiz is running"));
-    assert!(!state.tick(t0 + AFTER_OTHER_WORK, ready()));
-    assert!(state.tick(t0 + AFTER_REFUSAL, ready()));
+    // A closed gate is looked at again after 30 s, not 300 s: the owner's
+    // identification waited five minutes behind a test copy that was gone.
+    assert!(!state.tick(
+        t0 + AFTER_OTHER_WORK - std::time::Duration::from_secs(1),
+        ready()
+    ));
+    assert!(state.tick(t0 + AFTER_OTHER_WORK, ready()));
     run(&mut state, t0, |_, _, _| Err("no library yet".into()));
     assert!(!state.take_saved());
     assert!(state.status_line().contains("no library yet"));
@@ -527,6 +533,96 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     assert!(line.contains("2 old locations"), "{line}");
 }
 
+/// Special lists (updates, discs outside Redump) settle little: every text says
+/// so, and what a list EmuWiz keeps did is not told as the work of a new one.
+#[test]
+fn special_and_managed_lists_are_told_apart_in_the_counts() {
+    use archivefs_core::dat::catalogue_selection::ListsInUse;
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let part = Buckets {
+        current_games: 3,
+        checked_no_match: 1,
+        checked_unsettled: 2,
+        ..Default::default()
+    };
+    let all = Buckets {
+        current_games: 6,
+        checked_no_match: 2,
+        checked_unsettled: 4,
+        ..Default::default()
+    };
+    let special = ListsInUse::default();
+    let managed = ListsInUse {
+        normal: true,
+        managed: true,
+    };
+    let counts = CollectionCounts {
+        archive_records: 6,
+        all,
+        by_system: [
+            ("GameCube".to_string(), part.clone()),
+            ("Game Boy Advance".into(), part),
+        ]
+        .into(),
+        lists: [
+            ("GameCube".to_string(), special),
+            ("Game Boy Advance".into(), managed),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    for words in [
+        "1 checked, no catalogue entry",
+        "2 checked but not settled",
+        "3 checked with special lists only, no normal game list yet",
+    ] {
+        assert!(line.contains(words), "{line}");
+    }
+    let lines = system_lines(&counts);
+    let of = |system: &str| lines.iter().find(|line| line.starts_with(system)).unwrap();
+    assert!(of("GameCube:").contains("no normal game list is in use yet"));
+    assert!(!of("Game Boy Advance:").contains("no normal game list"));
+
+    let mut state = State::default();
+    state.start_counts(|_| Ok(counts));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts.is_none() {
+        assert!(Instant::now() < deadline, "the count never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    let shared = state.status_part().by_system.unwrap();
+    assert_eq!(shared.keys().collect::<Vec<_>>(), ["GameCube"]);
+}
+
+#[test]
+fn games_that_could_not_be_read_have_a_line_of_their_own() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let all = Buckets {
+        current_games: 10,
+        verified: 9,
+        tried_again_later: 1,
+        ..Default::default()
+    };
+    let counts = CollectionCounts {
+        all: all.clone(),
+        by_system: [("Amiga".to_string(), all)].into(),
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    assert!(
+        line.contains("1 not checked yet, tried again by itself"),
+        "{line}"
+    );
+    assert!(!line.contains("ready"), "{line}");
+    let lines = system_lines(&counts);
+    assert!(
+        lines[0].contains("1 not checked yet, tried again by itself"),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn the_collection_line_names_old_locations_whose_file_moved_and_points_to_clean_up() {
     use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
@@ -541,6 +637,7 @@ fn the_collection_line_names_old_locations_whose_file_moved_and_points_to_clean_
         ..Default::default()
     };
     let line = counts_text(&counts);
+    assert!(line.contains("6 current games: 6 verified."), "{line}");
     assert!(line.contains("4 old locations, file moved"), "{line}");
     assert!(line.contains("Clean Up Library"), "{line}");
     assert!(!line.contains("waiting"), "{line}");
@@ -581,6 +678,7 @@ fn primary_category(b: &archivefs_core::dat::collection_counts::Buckets) -> &'st
         (waiting(WaitingFor::Catalogue), "no_catalogue"),
         (b.checked_unsettled > 0, "unsettled"),
         (b.ready_to_check > 0, "ready"),
+        (b.tried_again_later > 0, "tried_again_later"),
         (waiting(WaitingFor::SystemKnown), "waiting_system_unknown"),
         (
             waiting(WaitingFor::NetworkStorage),
@@ -786,6 +884,464 @@ fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
 }
 
 #[test]
+fn an_update_of_the_catalogues_is_followed_up_without_being_asked() {
+    let changed = CollectionCounts {
+        catalogues_changed: true,
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state.start_counts(|_| Ok(changed));
+    assert!(!state.counts_stale);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts.is_none() {
+        assert!(Instant::now() < deadline, "the count never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(state.counts_stale, "counted again by itself");
+    assert!(state.counts_error.is_none());
+
+    let now = Instant::now();
+    let mut pass = State::default();
+    let report = AutoPassReport {
+        catalogues_changed: true,
+        ..Default::default()
+    };
+    pass.finish(now, Ok(report));
+    assert!(pass.due.is_some(), "another pass follows by itself");
+    assert!(pass.counts_stale && pass.problem.is_none());
+}
+
+/// Undo in the catalogue page, seen from here: the catalogues change at once,
+/// the count that fits them arrives late.
+#[test]
+fn a_count_begun_before_the_catalogues_changed_does_not_settle_them() {
+    let arrives = |state: &mut State| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.counts_receiver.is_some() {
+            assert!(Instant::now() < deadline, "the count never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll_counts();
+        }
+    };
+    let mut state = State::default();
+    let part = state.status_part();
+    assert!(part.lists_last_known, "nothing is counted yet");
+    assert!(!part.lists_outdated, "the catalogues are the same");
+    state.note_lists(Some(1));
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_outdated);
+    assert!(!state.status_part().lists_last_known);
+    // The same catalogues, or a page that has not counted them: no change.
+    state.note_lists(None);
+    state.note_lists(Some(1));
+    assert!(!state.status_part().lists_outdated && !state.counts_stale);
+
+    let (answer, late) = std::sync::mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = late.recv();
+        Ok(CollectionCounts::default())
+    });
+    state.note_lists(Some(2));
+    assert!(state.status_part().lists_outdated);
+    assert!(state.status_part().updating);
+    answer.send(()).unwrap();
+    arrives(&mut state);
+    assert!(
+        state.status_part().lists_outdated,
+        "that count began before the change"
+    );
+    assert!(state.counts_stale, "counted again by itself");
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_outdated);
+
+    // The library is loaded again, with the same catalogues.
+    let frame = |loading| Frame {
+        ready: true,
+        loading,
+        others_busy: false,
+        gaming: false,
+    };
+    let now = Instant::now();
+    for loading in [false, true, false] {
+        state.note_library(now, frame(loading));
+    }
+    let part = state.status_part();
+    assert!(part.lists_last_known && !part.lists_outdated);
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    arrives(&mut state);
+    assert!(!state.status_part().lists_last_known);
+}
+
+/// Counting and planning both look at every game: at a start only the count
+/// does, and the first pass follows by itself, whether the count worked or not.
+#[test]
+fn the_first_pass_waits_for_the_first_count() {
+    for fails in [false, true] {
+        let begun = Instant::now();
+        let mut state = State::default();
+        assert!(state.count_due(begun, ready()).is_some());
+        let later = begun + FIRST_DELAY;
+        let (release, held) = mpsc::channel::<()>();
+        state.start_counts(move |_| {
+            let _ = held.recv();
+            if fails {
+                return Err("could not be counted".into());
+            }
+            Ok(CollectionCounts::default())
+        });
+        assert!(!state.tick(later, ready()), "the count comes first");
+        assert!(state.status_line().starts_with("Counting your games first"));
+        assert!(state.wake_after(later).is_some(), "looked at again");
+        // The games on network storage are not in the count's plan.
+        state.include_remote = true;
+        assert!(state.tick(later, ready()));
+        state.include_remote = false;
+
+        release.send(()).unwrap();
+        while state.counts_receiver.is_some() {
+            assert!(begun.elapsed() < Duration::from_secs(30), "never counted");
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll_counts();
+        }
+        assert!(state.tick(later, ready()), "then the pass, by itself");
+    }
+}
+
+/// A count on storage that does not answer never ends, not even when it is
+/// paused. The first pass waits as long as the count gets on, however long that
+/// takes, and starts by itself once it has stood still.
+#[test]
+fn a_first_count_that_is_stuck_does_not_hold_the_first_pass_back() {
+    for paused in [false, true] {
+        let begun = Instant::now();
+        let mut state = State::default();
+        assert!(state.count_due(begun, ready()).is_some());
+        let (_never_sent, held) = mpsc::channel::<()>();
+        state.start_counts(move |_| {
+            let _ = held.recv();
+            Err("the storage answered after all".into())
+        });
+        let mut now = begun + FIRST_DELAY;
+        for _ in 0..5 {
+            assert!(!state.tick(now, ready()), "it gets on: worth waiting for");
+            state.counts_progress.fetch_add(1, Ordering::Relaxed);
+            now += COUNT_STANDS_STILL;
+        }
+        assert!(!state.tick(now, ready()));
+        if paused {
+            state.stop_for_session();
+            assert!(!state.tick(now, ready()));
+            state.resume(now);
+        }
+        let almost = now + COUNT_STANDS_STILL - Duration::from_millis(1);
+        assert!(!state.tick(almost, ready()));
+        assert!(state.wake_after(almost).is_some(), "looked at by itself");
+        assert_eq!(state.status_part().count_at, Some(CountAt::LookedAt(5)));
+        assert!(state.tick(now + COUNT_STANDS_STILL, ready()));
+        assert!(state.counts_receiver.is_some(), "still stuck");
+        assert_eq!(state.status_part().count_at, Some(CountAt::StandsStill));
+    }
+}
+
+/// One frame as the window does it: first the count, then the pass.
+fn frame_with_count(state: &mut State, now: Instant, frame: Frame, begun: &Arc<AtomicU64>) -> bool {
+    state.poll_counts();
+    if let Some(hand_over) = state.count_due(now, frame) {
+        begun.fetch_add(1, Ordering::Relaxed);
+        state.start_counts(move |_| {
+            if let Some((plans, generation)) = hand_over {
+                plans
+                    .lock()
+                    .unwrap()
+                    .offer(Some(PlannedGames::default()), generation);
+            }
+            Ok(CollectionCounts::default())
+        });
+    }
+    state.tick(now, frame)
+}
+
+/// Runs frames until the count under way has been taken in.
+fn until_counted(state: &mut State, now: Instant, begun: &Arc<AtomicU64>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "never counted");
+        std::thread::sleep(Duration::from_millis(5));
+        if frame_with_count(state, now, ready(), begun) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The library loads, is counted once, and the first pass uses that plan: the
+/// end of the first load is not a reload that makes the count out of date.
+#[test]
+fn a_start_counts_once_and_its_plan_reaches_the_first_pass() {
+    let loading = Frame {
+        loading: true,
+        ..Default::default()
+    };
+    let begun = Arc::new(AtomicU64::new(0));
+    let mut state = State::default();
+    let t0 = Instant::now();
+    frame_with_count(&mut state, t0, loading, &begun);
+    assert_eq!(begun.load(Ordering::Relaxed), 0);
+    assert!(!frame_with_count(&mut state, t0, ready(), &begun));
+    assert!(!state.counts_stale, "the count that just began is current");
+    assert!(!until_counted(&mut state, t0, &begun));
+    assert!(state.plans.lock().unwrap().counted.is_some());
+    let later = t0 + FIRST_DELAY;
+    assert!(frame_with_count(&mut state, later, ready(), &begun));
+    assert_eq!(begun.load(Ordering::Relaxed), 1, "one count");
+}
+
+/// The library is read again while the first count still waits to begin: the
+/// count reads the new library, and its plan holds.
+#[test]
+fn a_reload_before_the_first_count_does_not_make_its_plan_too_old() {
+    let begun = Arc::new(AtomicU64::new(0));
+    let mut state = State::default();
+    let t0 = Instant::now();
+    let busy = Frame {
+        others_busy: true,
+        ..ready()
+    };
+    frame_with_count(&mut state, t0, busy, &begun);
+    let reload = Frame {
+        loading: true,
+        ..busy
+    };
+    frame_with_count(&mut state, t0, reload, &begun);
+    assert_eq!(begun.load(Ordering::Relaxed), 0);
+    frame_with_count(&mut state, t0, ready(), &begun);
+    assert!(!until_counted(&mut state, t0, &begun));
+    assert!(state.plans.lock().unwrap().counted.is_some());
+    assert!(!state.counts_stale);
+    assert_eq!(begun.load(Ordering::Relaxed), 1);
+}
+
+/// Identification is off when the first count begins, so that count makes no
+/// plan: switched on meanwhile, the pass has nothing to wait for.
+#[test]
+fn a_count_that_makes_no_plan_is_not_waited_for() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.set_enabled(false, now);
+    let hand_over = state.count_due(now, ready());
+    assert!(matches!(hand_over, Some(None)));
+    let (_never_sent, held) = mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = held.recv();
+        Ok(CollectionCounts::default())
+    });
+    assert!(!state.tick(now, ready()));
+    state.set_enabled(true, now);
+    assert!(state.tick(now, ready()));
+    assert!(state.counts_receiver.is_some(), "still counting");
+}
+
+/// The library is read again during the first count: its plan does not hold,
+/// and the pass waits for the count which follows. Once: a library that is
+/// read again and again does not hold it back for good.
+#[test]
+fn a_reload_during_the_first_count_makes_the_pass_wait_for_the_next_one() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    let later = t0 + FIRST_DELAY * 2;
+    let reload = Frame {
+        loading: true,
+        ..ready()
+    };
+    let count = |state: &mut State, now: Instant| {
+        let hand_over = state.count_due(now, ready()).expect("a count is due");
+        let (release, held) = mpsc::channel::<()>();
+        let plans = hand_over.is_some();
+        state.start_counts(move |_| {
+            let _ = held.recv();
+            if let Some((plans, generation)) = hand_over {
+                plans
+                    .lock()
+                    .unwrap()
+                    .offer(Some(PlannedGames::default()), generation);
+            }
+            Ok(CollectionCounts::default())
+        });
+        (release, plans)
+    };
+    let end = |state: &mut State, release: mpsc::Sender<()>| {
+        release.send(()).unwrap();
+        while state.counts_receiver.is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "never counted");
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll_counts();
+        }
+    };
+    let (release, plans) = count(&mut state, t0);
+    assert!(plans);
+    state.tick(t0, reload);
+    assert!(!state.tick(later, ready()), "the count goes on");
+    end(&mut state, release);
+    assert!(state.plans.lock().unwrap().counted.is_none(), "too old");
+    assert!(state.counts_stale);
+
+    let (release, plans) = count(&mut state, later);
+    assert!(plans);
+    let due = later + FIRST_DELAY;
+    assert!(!state.tick(due, ready()), "its plan is waited for");
+    state.tick(due, reload);
+    state.tick(due, ready());
+    end(&mut state, release);
+
+    let (_never_sent, plans) = count(&mut state, due);
+    assert!(!plans, "not a third time");
+    assert!(state.tick(due + FIRST_DELAY, ready()));
+}
+
+/// Begins the count that is due; it ends when it is paused or released. Says
+/// whether it makes a plan.
+fn begin_count(state: &mut State, now: Instant) -> (mpsc::Sender<()>, bool) {
+    let hand_over = state.count_due(now, ready()).expect("a count is due");
+    let (release, held) = mpsc::channel::<()>();
+    let plans = hand_over.is_some();
+    state.start_counts(move |stop| {
+        while held.try_recv() == Err(mpsc::TryRecvError::Empty) {
+            if stop.load(Ordering::Relaxed) {
+                return Err("given up".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some((plans, generation)) = hand_over {
+            plans
+                .lock()
+                .unwrap()
+                .offer(Some(PlannedGames::default()), generation);
+        }
+        Ok(CollectionCounts::default())
+    });
+    (release, plans)
+}
+
+fn until_count_ended(state: &mut State) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never ended");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+}
+
+/// Every Pause gives the count up. The pass waits for the one that follows the
+/// first Resume, and for none after that.
+#[test]
+fn paused_and_resumed_twice_the_pass_no_longer_waits_for_a_count() {
+    let mut state = State::default();
+    let now = Instant::now();
+    for _ in 0..2 {
+        let (_release, plans) = begin_count(&mut state, now);
+        assert!(plans);
+        assert!(!state.tick(now + FIRST_DELAY, ready()));
+        state.stop_for_session();
+        until_count_ended(&mut state);
+        assert!(!state.tick(now + FIRST_DELAY, ready()), "paused");
+        state.resume(now);
+    }
+    let (_release, plans) = begin_count(&mut state, now);
+    assert!(!plans);
+    assert!(state.tick(now + FIRST_DELAY, ready()));
+}
+
+/// Switching network storage on and off again leaves the games as they were,
+/// but the plan was dropped: the pass uses that of the next count.
+#[test]
+fn network_storage_on_and_off_during_the_first_count_uses_the_next_plan() {
+    let mut state = State::default();
+    let now = Instant::now();
+    let (release, plans) = begin_count(&mut state, now);
+    assert!(plans);
+    state.set_include_remote(true, now);
+    state.set_include_remote(false, now);
+    assert!(!state.tick(now, ready()), "the count goes on");
+    release.send(()).unwrap();
+    until_count_ended(&mut state);
+    assert!(state.plans.lock().unwrap().counted.is_none(), "too old");
+
+    let (release, plans) = begin_count(&mut state, now);
+    assert!(plans);
+    assert!(!state.tick(now, ready()));
+    release.send(()).unwrap();
+    until_count_ended(&mut state);
+    assert!(state.plans.lock().unwrap().counted.is_some());
+    assert!(state.tick(now, ready()));
+}
+
+/// The plan of the second count does reach the pass when nothing else is read
+/// again, and the pass does not run beside that count.
+#[test]
+fn the_plan_of_the_second_count_reaches_the_first_pass() {
+    let begun = Arc::new(AtomicU64::new(0));
+    let mut state = State::default();
+    let t0 = Instant::now();
+    assert!(!frame_with_count(&mut state, t0, ready(), &begun));
+    let reload = Frame {
+        loading: true,
+        ..ready()
+    };
+    state.tick(t0, reload);
+    state.tick(t0, ready());
+    let later = t0 + FIRST_DELAY;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !frame_with_count(&mut state, later, ready(), &begun) {
+        assert!(Instant::now() < deadline, "no pass");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(begun.load(Ordering::Relaxed), 2);
+    assert!(state.counts_receiver.is_none(), "not beside a count");
+    assert!(state.plans.lock().unwrap().counted.is_some());
+}
+
+/// A plan that was made with other settings, or that no pass will use, is
+/// not kept.
+#[test]
+fn switching_off_or_moving_a_list_to_a_system_drops_the_plan_of_the_count() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let offer = |state: &State| {
+        let mut plans = state.plans.lock().unwrap();
+        let generation = plans.generation;
+        plans.offer(Some(PlannedGames::default()), generation);
+        plans.counted.is_some()
+    };
+    assert!(offer(&state));
+    state.note_extras_answer("list", "NES", Ok("Saved".into()));
+    assert!(state.plans.lock().unwrap().counted.is_none());
+    assert!(offer(&state));
+    state.set_enabled(false, now);
+    assert!(state.plans.lock().unwrap().counted.is_none());
+    assert!(!offer(&state), "nor one that arrives while it is off");
+    state.set_enabled(true, now);
+    assert!(offer(&state));
+}
+
+/// A count that ends after the pass began hands nothing over: the pass may
+/// have read those games already.
+#[test]
+fn a_late_plan_of_a_count_is_not_kept() {
+    let mut kept = KeptPlans::default();
+    let count_began = kept.generation;
+    kept.offer(Some(PlannedGames::default()), count_began);
+    assert!(kept.counted.is_some(), "in time for the first pass");
+    let (_, pass) = kept.take();
+    kept.offer(Some(PlannedGames::default()), count_began);
+    assert!(kept.counted.is_none(), "too late");
+    kept.put_back(Some(AutoPassPlans::default()), pass);
+    assert!(kept.is_kept(), "the pass itself still keeps its own");
+}
+
+#[test]
 fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     let now = Instant::now();
     let mut state = State::default();
@@ -919,4 +1475,36 @@ fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() 
         state.poll(now);
     }
     assert!(state.counts_wanted(ready()));
+}
+
+#[test]
+fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
+    use archivefs_core::dat::collection_counts::STILL_BEING_UPDATED;
+    let mut state = State::default();
+    state.start_counts(|_| Err(STILL_BEING_UPDATED.to_string()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(
+        state.counts_error.is_none(),
+        "not 'the library cannot be read'"
+    );
+    assert!(state.counts_stale, "counted again by itself");
+}
+
+#[test]
+fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
+    let hidden = "another copy of EmuWiz seems to be running (PID 4900061, \"emuwiz-gui\", command line unreadable) and EmuWiz cannot look inside it. Close that EmuWiz window or terminal copy, then try again. Organising, renaming and Undo are disabled until then. Nothing was changed";
+    let shown = gate_plain_text(hidden).unwrap();
+    assert!(shown.contains("(process 4900061"), "{shown}");
+    assert!(shown.starts_with("Another copy of EmuWiz seems to be running"));
+    assert!(!shown.contains("command line"));
+    let older = "an older EmuWiz is running: /home/user/emuwiz (PID 4900062). It does not seal its Undo records and could rewrite them, so organising, renaming and Undo are disabled here until it is closed. Nothing was changed";
+    assert!(gate_plain_text(older).unwrap().contains("(process 4900062"));
+    // Wording that names no process keeps the old plain sentence.
+    let none = "another copy of EmuWiz seems to be running";
+    assert!(!gate_plain_text(none).unwrap().contains("process "));
 }

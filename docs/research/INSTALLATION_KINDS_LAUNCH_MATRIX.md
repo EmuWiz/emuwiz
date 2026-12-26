@@ -73,7 +73,7 @@ configuration path; no unverified per-AppImage portable layout is assumed.
 | Emulator | Kind | Installed form | Resolver result | Safe probe | Readiness |
 |---|---|---|---|---|---|
 | Dolphin | Native | no native executable observed; PATH `dolphin-emu` is a Flatpak forwarding script | - | - | not installed |
-| Dolphin | AppImage | `/home/davedap/Applications/Dolphin/Dolphin.AppImage`; existing `User/` portable profile | AppImage, `User/Config/Dolphin.ini` | watched `--version`, `Dolphin 2606a`, exit 0 | ready |
+| Dolphin | AppImage | `/home/user/Applications/Dolphin/Dolphin.AppImage`; existing `User/` portable profile | AppImage, `User/Config/Dolphin.ini` | watched `--version`, `Dolphin 2606a`, exit 0 | ready |
 | Dolphin | Flatpak | `org.DolphinEmu.dolphin-emu` (user deployment, version `2606a`) | `/usr/bin/flatpak run org.DolphinEmu.dolphin-emu`; profile `.var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu` | watched `--version`, `Dolphin 2606a`, exit 0 | ready |
 | RPCS3 | Native | PATH `rpcs3` is a Flatpak forwarding script; no native binary observed | - | - | not installed |
 | RPCS3 | AppImage | none found in bounded known locations | - | - | not installed |

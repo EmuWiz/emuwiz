@@ -3489,6 +3489,78 @@ fn directory_listing(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     rows
 }
 
+/// The scan makes a library in an empty file. There is nothing to back up or
+/// to upgrade.
+#[test]
+fn a_scan_makes_the_library_in_an_empty_file_without_a_backup_or_an_upgrade() {
+    let dir = database_test_dir("empty-file-scan");
+    let database = dir.join("library.sqlite3");
+    std::fs::File::create(&database).unwrap();
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let config = config_for(&source, &dir.join("mount"));
+    match load_database_snapshot_at(&database, &dir.join("config.toml"), Some(&config)) {
+        Ok(DatabaseOutcome::Scanned {
+            snapshot, upgrade, ..
+        }) => {
+            assert!(upgrade.is_none());
+            assert_eq!(snapshot.schema_version, latest_schema_version());
+        }
+        Err(DatabaseLoadError::Failed { message }) => panic!("{message}"),
+        _ => panic!("the library was not made"),
+    }
+    assert!(database_upgrade_backups(&database).is_empty());
+    assert!(check_database_health(&database).migrations_current);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file without a version that holds something is not an empty one: the
+/// scan refuses it, and every byte stays.
+#[test]
+fn a_scan_refuses_an_unversioned_file_with_content_and_leaves_it_alone() {
+    let dir = database_test_dir("unversioned-file-scan");
+    let database = dir.join("library.sqlite3");
+    let theirs = rusqlite::Connection::open(&database).unwrap();
+    theirs
+        .execute_batch("CREATE TABLE theirs (id INTEGER); INSERT INTO theirs VALUES (7);")
+        .unwrap();
+    theirs.close().unwrap();
+    let before = std::fs::read(&database).unwrap();
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let config = config_for(&source, &dir.join("mount"));
+    match load_database_snapshot_at(&database, &dir.join("config.toml"), Some(&config)) {
+        Err(DatabaseLoadError::Failed { message }) => {
+            assert!(message.contains("unversioned (schema 0)"), "{message}");
+        }
+        _ => panic!("a file that is not a library was used as one"),
+    }
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    assert!(database_upgrade_backups(&database).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An empty file is what a cut-off creation leaves: no upgrade is offered,
+/// and nothing says that games are lost.
+#[test]
+fn an_empty_library_file_is_not_an_outdated_library() {
+    let dir = database_test_dir("empty-library-file");
+    let empty = dir.join("library.sqlite3");
+    std::fs::File::create(&empty).unwrap();
+    let before = directory_listing(&dir);
+    match load_database_snapshot_at(&empty, &dir.join("config.toml"), None) {
+        Err(DatabaseLoadError::Failed { message }) => {
+            assert!(
+                message.contains("is empty: it was never set up"),
+                "{message}"
+            );
+        }
+        Err(DatabaseLoadError::Outdated { .. }) => panic!("the upgrade was offered"),
+        _ => panic!("an empty file is no library"),
+    }
+    assert_eq!(directory_listing(&dir), before);
+}
+
 #[test]
 fn plain_load_of_missing_or_outdated_databases_creates_and_changes_nothing() {
     let dir = database_test_dir("plain-load-no-side-effects");

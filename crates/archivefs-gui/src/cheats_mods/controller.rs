@@ -1479,8 +1479,7 @@ impl ArchiveFsApp {
             chosen_executable: self
                 .emulator_readiness
                 .emulator_setup_overrides
-                .executable(crate::emulator_setup_overrides::OverridableEmulator::Xenia)
-                .map(std::path::Path::to_path_buf),
+                .program_in_force(crate::emulator_setup_overrides::OverridableEmulator::Xenia),
         }
         .with_standard_profile(
             archivefs_core::patch_manager::xenia_data_home_from_environment().as_deref(),

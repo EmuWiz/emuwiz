@@ -210,8 +210,9 @@ impl App {
         }
 
         ui.label(format!(
-            "{} games on {} system shelves. Arrow keys move between covers; Enter or a double-click opens Game Details. Nothing here changes your library.",
+            "{} games{} on {} system shelves. Arrow keys move between covers; Enter or a double-click opens Game Details. Nothing here changes your library.",
             thousands(library.games.len()),
+            super::super::library::including_missing(library.known_missing.values().sum()),
             thousands(rows.len()),
         ));
         ui.add_space(theme::SPACE_SM);
@@ -316,10 +317,13 @@ impl App {
                 } else {
                     name
                 }));
-                ui.weak(match games.len() {
-                    1 => "1 game".to_string(),
-                    count => format!("{} games", thousands(count)),
-                });
+                let missing = self.library.known_missing.get(name).copied().unwrap_or(0);
+                ui.weak(format!(
+                    "{} {}{}",
+                    thousands(games.len()),
+                    if games.len() == 1 { "game" } else { "games" },
+                    super::super::library::including_missing(missing)
+                ));
             });
             egui::ScrollArea::horizontal()
                 .id_salt("covers")

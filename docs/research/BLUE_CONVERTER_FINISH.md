@@ -35,4 +35,4 @@ successfully. No real library or production queue was used.
 Independent read-only review of the action wiring and preservation boundaries
 found no defects. Scope, GUI-root boundary, targeted formatting and diff checks
 pass. External screenshots, test/build logs and the fixture hash/exit manifest
-are in `/home/davedap/emuwiz-audit-ledger/2026-10-17-blue-converter/`.
+are in `/home/user/emuwiz-audit-ledger/2026-10-17-blue-converter/`.

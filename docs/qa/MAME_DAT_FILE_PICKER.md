@@ -38,7 +38,7 @@ GUI package Clippy with -D warnings passed.
 Authenticated session variables:
 
     DISPLAY=:0
-    XAUTHORITY=/home/davedap/.Xauthority
+    XAUTHORITY=/home/user/.Xauthority
     XDG_RUNTIME_DIR=/run/user/1000
     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 
@@ -47,7 +47,7 @@ Observed workflow:
 1. Opened native emuwiz 0.9.0 · GUI v2 (native-v2).
 2. Opened DAT Management and the existing MAME.0.174.Arcade.XML.dat source.
 3. Clicked Choose DAT file…; the native GTK file picker appeared.
-4. Selected /home/davedap/DATs/MAME/MAME.0.174.Arcade.XML.dat.
+4. Selected /home/user/DATs/MAME/MAME.0.174.Arcade.XML.dat.
 5. The preview showed 51.2 MiB, ecosystem MAME Arcade, version 0.174,
    and SHA-256
    df9938254e6299a9dc0499ac4d30ef562730d5e1e1d0f8f887402948980fae27.
@@ -71,7 +71,7 @@ validation, explicit apply, health refresh, persistence, and reload rather than
 changing an old path value. The MAME source path and metadata after Save were:
 
     id: mame-0-174-arcade-xml
-    path: /home/davedap/DATs/MAME/MAME.0.174.Arcade.XML.dat
+    path: /home/user/DATs/MAME/MAME.0.174.Arcade.XML.dat
     health: valid
     entries: 32071
     ROMs: 253236

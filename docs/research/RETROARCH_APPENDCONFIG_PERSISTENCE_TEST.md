@@ -171,7 +171,7 @@ in the real profile. Its tested isolation recipe and limits follow.
 ### Scope and reproducibility
 
 Continued on `research/retroarch-appendconfig-test`, worktree
-`/home/davedap/emuwiz-ra-appendconfig`, starting commit
+`/home/user/emuwiz-ra-appendconfig`, starting commit
 `846e2ece5e26a2691439e2638c0b7bf91bebb7b7`. Production Rust, main, real
 ROMs/saves and installed Flatpak overrides were not changed. No push.
 

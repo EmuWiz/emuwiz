@@ -44,7 +44,7 @@ playable XISO must remain `PlayableButNotByteExact`.
 
 `extract-xiso` was not installed on the host during this bounded audit. The
 existing source contains no XISO writer or shell-based XISO conversion path.
-`xemu` is installed at `/home/davedap/.local/bin/xemu` and has existing launch
+`xemu` is installed at `/home/user/.local/bin/xemu` and has existing launch
 readiness support. Its version probe could not connect to the restricted
 display environment, and no real image was launched by this POC. A future
 bounded boot check would be reported separately as `IMAGE ACCEPTED` or `BOOT

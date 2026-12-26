@@ -191,7 +191,7 @@ experiment does not implement that GUI or permit cleanup of unresolved records.
 ## Validation record
 
 Exact commands, source hashes, failures and retained synthetic fixtures are in
-`/home/davedap/emuwiz-audit-ledger/2026-10-15-r2-contract1i/`.
+`/home/user/emuwiz-audit-ledger/2026-10-15-r2-contract1i/`.
 Historical results do not stand in for final-tree validation. The stress catalogue
 is fixed at six adversaries. The owner reduced the target to 1,000 paired cases
 per adversary with a 20-minute remaining-run ceiling. Completed, fully asserted

@@ -243,6 +243,7 @@ fn catalogue(path: &Path) -> ConfiguredCatalogue {
         kind: DatSourceKind::File,
         sha256: Some(sha256_hex(&fs::read(path).unwrap())),
         revision: None,
+        needs_system: false,
     }
 }
 
@@ -480,6 +481,65 @@ fn a_mapper_conflict_with_mesens_database_is_settled_by_the_catalogue_header() {
     );
     f.release();
     wait_for_exit(&mut process);
+}
+
+/// Verified by a MAME software list only: it has no file name to give, but the
+/// game is verified, so another catalogue's mapper does not stop Mesen's own.
+#[test]
+fn a_game_only_a_software_list_verified_starts_whatever_another_list_says() {
+    let data = member(32, 8, 5);
+    let f = fixture("Game (USA).unh", &data);
+    let db = MesenNesDb::parse(&db_row(crc_of(&data), 11, 32, 8));
+    let header = ines(34, 2, 1);
+    let text = headered_dat("v", &[(header, &data, headered_sha(&header, &data))]);
+    let headered = write_dat(&f, "headered.dat", &text);
+    let catalogues = std::collections::HashMap::from([(headered.source_id.clone(), headered)]);
+    let route = |proved: bool| {
+        let proving: Option<&[String]> = proved.then_some(&[]);
+        let evidence = MesenNesCatalogueEvidence::proved_by(proving, &catalogues);
+        let dat = evidence.headered_catalogue.as_ref();
+        let dat = dat.map(|one| load_headered_nes_dat(one).unwrap());
+        decide_mesen_nes_route(&data, Some(&db), dat.as_ref(), evidence.library_verified)
+    };
+    assert_eq!(route(true), Ok(MesenNesRoute::Native));
+    // Not verified at all: the catalogue's other mapper still counts.
+    assert_eq!(route(false), Err(MESEN_NES_NO_VERIFIED_DATA.into()));
+}
+
+/// The same from the library's own saved check, through every step between.
+#[test]
+fn a_saved_software_list_match_is_read_from_the_library_as_verified() {
+    use crate::dat::model::DatEcosystem;
+    let game = crate::verified_game_fixture::VerifiedGameFixture::build().unwrap();
+    let id = game.archive_id().unwrap();
+    let evidence = || {
+        mesen_nes_catalogue_evidence_at(
+            &game.rom_path,
+            &game.database_path,
+            &game.config_dir.join("dat_sources.toml"),
+        )
+    };
+    let save = |identity: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity| {
+        crate::Database::open_or_create(&game.database_path)
+            .unwrap()
+            .persist_library_dat_identity(id, identity)
+            .unwrap()
+    };
+    let updated = crate::database::LibraryDatIdentityPersistOutcome::Updated;
+    assert!(evidence().library_verified, "by an ordinary catalogue");
+    let mut saved = game.persisted_identity().unwrap().unwrap();
+    saved.source.ecosystem = Some(DatEcosystem::MAMESoftwareList);
+    // Such a list says nothing of its system: the person chose it.
+    saved.source.configured_platform = Some(crate::verified_game_fixture::PLATFORM.into());
+    assert_eq!(save(&saved), updated);
+    let found = evidence();
+    assert!(found.library_verified, "by a software list only");
+    assert!(found.headered_catalogue.is_none());
+    // A check without its proof verifies nothing.
+    saved.audit_file = None;
+    saved.source.catalogue_sha256 = None;
+    assert_eq!(save(&saved), updated);
+    assert!(!evidence().library_verified);
 }
 
 #[test]

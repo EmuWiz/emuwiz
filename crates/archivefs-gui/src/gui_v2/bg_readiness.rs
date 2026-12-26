@@ -21,6 +21,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use archivefs_core::PersistedArchive;
 
 use super::library::{CheckedReadiness, Game};
+use crate::emulator_setup::media_checks::Checked;
 use crate::*;
 
 /// Checks running at once. Small on purpose: each reads the game's headers.
@@ -134,6 +135,7 @@ pub(super) struct EnvSnapshot {
     remembered: Vec<RememberedEmulatorProfile>,
     /// Explicit launch choices decide ties the same way in the background.
     launch_choices: crate::launch_readiness_page::launch_choice::LaunchChoiceState,
+    xemu_once: Option<archivefs_core::patch_manager::XemuOnce>,
 }
 
 impl EnvSnapshot {
@@ -240,7 +242,13 @@ impl EnvSnapshot {
         // Only what changes a plan; the launch-observation flag does not.
         hash_debug(&mut hasher, &state.launch_choices.preferences);
         hash_debug(&mut hasher, &state.launch_choices.once);
+        hash_debug(&mut hasher, &state.xemu_once);
+        // A look at an installed program found it changed (repaired, broken,
+        // moved): earlier "isn't ready" answers are worked out again.
+        hasher.write_u64(crate::emulator_setup::program_facts::changes());
         hash_debug(&mut hasher, &crate::mame_folders::revision());
+        // A downloaded emulator was opened once and may have its settings now.
+        hasher.write_u64(super::fetched_first_start::change_count());
         // The native Atari800 setup: a verdict made before its first check
         // answered, or before the setup changed, is recomputed.
         #[cfg(target_os = "linux")]
@@ -289,6 +297,7 @@ impl EnvSnapshot {
             overrides: state.emulator_setup_overrides.clone(),
             remembered: state.remembered_emulator_profiles.clone(),
             launch_choices: state.launch_choices.clone(),
+            xemu_once: state.xemu_once.clone(),
         })
     }
 
@@ -320,6 +329,7 @@ impl EnvSnapshot {
         state.emulator_setup_overrides = self.overrides.clone();
         state.remembered_emulator_profiles = self.remembered.clone();
         state.launch_choices = self.launch_choices.clone();
+        state.xemu_once = self.xemu_once.clone();
         state
     }
 }
@@ -551,7 +561,6 @@ pub(super) fn build_input(
     let member_path = |_: &ArchiveRecord| None;
     let is_scummvm_folder = |p: &Path| scummvm && p == archive.absolute_path;
     let loose_ref = |p: &Path| {
-        use crate::emulator_setup::media_checks::Checked;
         let kind =
             archivefs_core::ArchiveKind::from_storage(&archive.archive_kind).filter(|kind| {
                 !kind.is_mount_input()
@@ -578,16 +587,20 @@ pub(super) fn build_input(
             .flatten()
     };
     let verified_system = |p: &Path| {
-        job.verified_system
-            .as_ref()
-            .filter(|_| p == archive.absolute_path)
-            .and_then(|system| system.current_for(p))
+        Checked::Known(
+            job.verified_system
+                .as_ref()
+                .filter(|_| p == archive.absolute_path)
+                .and_then(|system| system.current_for(p)),
+        )
     };
     let verified_then_changed = |p: &Path| {
-        job.verified_system
-            .as_ref()
-            .filter(|_| p == archive.absolute_path)
-            .and_then(|system| system.changed_since_verified(p))
+        Checked::Known(
+            job.verified_system
+                .as_ref()
+                .filter(|_| p == archive.absolute_path)
+                .and_then(|system| system.changed_since_verified(p)),
+        )
     };
     let cheat_workflow = None;
     let is_arcade_set_directory =
@@ -650,7 +663,9 @@ pub(super) fn record_outcome(
     game: &Game,
     outcome: Outcome,
 ) {
-    if let Outcome::Known(result) = outcome {
+    if let Outcome::Known(result) = outcome
+        && !game.checks_pending
+    {
         cache.record_background(game, result);
     }
 }
@@ -744,7 +759,9 @@ impl Scheduler {
     ) -> Vec<Job> {
         visible
             .take(MAX_CANDIDATES)
-            .filter(|game| !game.no_file_launch() && !self.settled.contains_key(&game.archive.id))
+            // A game still waiting for its catalogue results has no answer yet.
+            .filter(|game| !game.no_file_launch() && !game.checks_pending)
+            .filter(|game| !self.settled.contains_key(&game.archive.id))
             .filter(|game| !is_cached(game))
             .map(Job::for_game)
             .collect()
@@ -856,6 +873,7 @@ mod tests {
             overrides: Default::default(),
             remembered: Vec::new(),
             launch_choices: Default::default(),
+            xemu_once: None,
         }
     }
 
@@ -1520,6 +1538,17 @@ mod tests {
         let after = EnvSnapshot::cached_signature(&state, &mut cache, now);
         assert_ne!(before, after, "launch choices are hashed on every call");
         assert_eq!(after, EnvSnapshot::signature(&state));
+    }
+
+    #[test]
+    fn a_downloaded_emulator_that_got_its_settings_makes_the_library_ask_again() {
+        let state = finished_state();
+        let mut cache = HeavySignatureCache::default();
+        let now = std::time::Instant::now();
+        let before = EnvSnapshot::cached_signature(&state, &mut cache, now);
+        crate::gui_v2::fetched_first_start::count_change();
+        let after = EnvSnapshot::cached_signature(&state, &mut cache, now);
+        assert_ne!(before, after);
     }
 
     #[test]

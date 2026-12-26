@@ -485,7 +485,7 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(&entry.display_name).strong());
                                 if let Some(platform) = &entry.platform {
-                                    ui.label(format!("· {platform}"));
+                                    ui.label(format!("· {}", archivefs_core::platform::display_name_for(platform)));
                                 }
                             });
                             ui.small(format!("Last known path: {}", entry.absolute_path.display()));
@@ -542,7 +542,7 @@ impl App {
         });
         if self.missing.confirm {
             let confirmed = plan.counts.confirmed_missing;
-            egui::Window::new("Forget missing games?")
+            crate::ui::components::centered_window("Forget missing games?")
                 .collapsible(false)
                 .resizable(true)
                 .default_width(420.0)

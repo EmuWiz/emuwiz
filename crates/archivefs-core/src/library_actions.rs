@@ -7,6 +7,7 @@
 //! Slow or remote storage is only ever asked through the bounded probe, so a
 //! stuck mount answers "did not answer in time" and never hangs a worker.
 
+use crate::catalogue_health::RebindReason;
 use crate::database::{Database, ScanPersistSummary};
 use crate::source_availability::{Bounded, SourceProber};
 use crate::{Result, SourceFolderConfig};
@@ -35,6 +36,44 @@ pub struct RescanReport {
     pub folders_not_read: Vec<(PathBuf, String)>,
     /// What was found instead of games, where the scan knows it.
     pub palm_data: Option<String>,
+    /// The files left out, each with one plain reason, as far as the scan
+    /// kept them (at most `MAX_RETAINED_SKIPPED_FILES`). Only in memory, for
+    /// this scan: a stored count has no list behind it.
+    pub left_out: Vec<LeftOutFile>,
+}
+
+/// One file the scan left out, with why, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOutFile {
+    pub path: PathBuf,
+    pub reason: &'static str,
+}
+
+impl LeftOutFile {
+    pub fn of(skipped: &crate::SkippedFile) -> Self {
+        use crate::SkipReason;
+        let reason = if skipped.is_palm_data() {
+            "a Palm OS data file, not a game"
+        } else {
+            match skipped.reason {
+                SkipReason::UnsupportedExtension => "not a game file EmuWiz knows",
+                SkipReason::InvalidContent => {
+                    "the file looks damaged or incomplete (for a disc image, not all of it is there)"
+                }
+                SkipReason::UnsupportedVariant => {
+                    "a version of this format EmuWiz does not read yet"
+                }
+                SkipReason::AmbiguousPlatform => "EmuWiz can't tell which system this file is for",
+                SkipReason::IdenticalCopy => {
+                    "an identical copy of a game that is already in the library"
+                }
+            }
+        };
+        Self {
+            path: skipped.path.clone(),
+            reason,
+        }
+    }
 }
 
 /// Says what a folder of Palm data files without any program is, instead of
@@ -79,6 +118,7 @@ impl RescanReport {
             unidentified,
             folders_not_read: summary.folder_errors.clone(),
             palm_data: palm_data_line(summary),
+            left_out: summary.skipped_files.iter().map(LeftOutFile::of).collect(),
         }
     }
 
@@ -93,6 +133,8 @@ impl RescanReport {
         self.unidentified = self.unidentified.or(other.unidentified);
         self.folders_not_read.extend(other.folders_not_read);
         self.palm_data = self.palm_data.take().or(other.palm_data);
+        self.left_out.extend(other.left_out);
+        self.left_out.truncate(crate::MAX_RETAINED_SKIPPED_FILES);
     }
 
     /// One plain sentence for the result card, and what was found instead of
@@ -107,6 +149,12 @@ impl RescanReport {
     fn result(&self) -> String {
         if !self.folders_not_read.is_empty() {
             let folders = self.folders_not_read.len();
+            if let [(folder, why)] = self.folders_not_read.as_slice()
+                && RebindReason::from_scan_stopped_text(why).is_some()
+            {
+                let name = folder.file_name().unwrap_or(folder.as_os_str());
+                return format!("{}: {why} Its games are unchanged.", name.to_string_lossy());
+            }
             return format!(
                 "Rescan finished, but {folders} {} could not be read. Their games are unchanged.",
                 if folders == 1 { "folder" } else { "folders" }
@@ -191,6 +239,9 @@ pub struct FolderOverview {
     pub last_scan_at: Option<String>,
     /// The last scan could not read it, with why.
     pub last_scan_problem: Option<String>,
+    /// The folder is there, but not on the drive EmuWiz knows it on: no scan
+    /// reads it until the player has checked it.
+    pub check_needed: Option<RebindReason>,
 }
 
 /// Every configured source folder with its game count, whether it can be
@@ -201,7 +252,13 @@ pub fn manage_folders(
     database_path: &Path,
     availability: &SourceProber,
 ) -> Result<Vec<FolderOverview>> {
-    let database = Database::open_read_only(database_path).ok();
+    // Only a library that is not there yet has no figures. One that cannot be
+    // read now (another task is saving to it) is an error, never "not scanned".
+    let database = if database_path.exists() {
+        Some(Database::open_read_only(database_path)?)
+    } else {
+        None
+    };
     let records = match &database {
         Some(database) => database.list_source_folders()?,
         None => Vec::new(),
@@ -231,7 +288,25 @@ pub fn manage_folders(
             reach,
             last_scan_at: record.and_then(|record| record.last_scan_at.clone()),
             last_scan_problem: record.and_then(|record| record.last_scan_error.clone()),
+            check_needed: None,
         });
+    }
+    // Asked only about folders that just answered, so a stuck drive is never
+    // read here without a limit.
+    let answering: Vec<_> = folders
+        .iter()
+        .filter(|folder| matches!(folder.reach, FolderReach::Available))
+        .map(|folder| folder.path.clone())
+        .collect();
+    if let Some(database) = &database
+        && let Ok(health) = database.source_health(&answering)
+    {
+        for folder in &mut folders {
+            folder.check_needed = health
+                .iter()
+                .find(|entry| entry.path == folder.path)
+                .and_then(|entry| entry.rebind);
+        }
     }
     Ok(folders)
 }
@@ -246,6 +321,21 @@ mod tests {
             enabled: true,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn a_busy_library_is_said_and_only_a_missing_one_has_no_figures() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.db");
+        let sources = [source("/nowhere/games")];
+        let read = || manage_folders(&sources, &path, &SourceProber::live());
+        assert_eq!(read().unwrap()[0].games, None);
+        drop(Database::open_or_create(&path).unwrap());
+        assert_eq!(read().unwrap().len(), 1);
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let error = read().unwrap_err().to_string();
+        assert!(crate::says_library_is_busy(&error), "{error}");
     }
 
     #[test]
@@ -354,5 +444,49 @@ mod tests {
         assert_eq!(folders[1].reach, FolderReach::NotThere);
         assert_eq!(folders[1].reach.label(), "Not connected");
         assert_eq!(folders[1].last_scan_at, None);
+    }
+}
+
+#[cfg(test)]
+mod left_out_tests {
+    use super::*;
+    use crate::{SkipReason, SkippedFile};
+
+    fn skipped(name: &str, reason: SkipReason) -> SkippedFile {
+        SkippedFile {
+            path: PathBuf::from(name),
+            reason,
+        }
+    }
+
+    #[test]
+    fn each_reason_has_its_own_plain_sentence() {
+        let incomplete =
+            LeftOutFile::of(&skipped("/g/Saga (Disc 1).cue", SkipReason::InvalidContent));
+        let unknown = LeftOutFile::of(&skipped("/g/a.bin", SkipReason::AmbiguousPlatform));
+        let other = LeftOutFile::of(&skipped("/g/a.xyz", SkipReason::UnsupportedExtension));
+        assert!(incomplete.reason.contains("incomplete"));
+        assert!(unknown.reason.contains("which system"));
+        assert!(other.reason.contains("not a game file"));
+        assert_ne!(incomplete.reason, unknown.reason);
+    }
+
+    #[test]
+    fn adding_scans_keeps_the_list_within_its_bound() {
+        let mut all = RescanReport::default();
+        for _ in 0..3 {
+            all.add(RescanReport {
+                left_out: (0..600)
+                    .map(|n| {
+                        LeftOutFile::of(&skipped(
+                            &format!("/g/{n}.x"),
+                            SkipReason::UnsupportedExtension,
+                        ))
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(all.left_out.len(), crate::MAX_RETAINED_SKIPPED_FILES);
     }
 }

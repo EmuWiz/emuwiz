@@ -94,6 +94,72 @@ pub struct LastLaunch {
     pub game_key: String,
     pub ended_unix_seconds: u64,
     pub origin: StateOrigin,
+    /// SHA-1 of the same game bytes whose SHA-256 is `game_key`, read once
+    /// for both after a run ended (see [`link_game_sha1_in_background`]). It
+    /// lets a game known only by its SHA-1 (a loose file its catalogue
+    /// matched on SHA-1) find the states recorded under its key. Kept by
+    /// later runs that read none. Older EmuWiz versions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_sha1: Option<String>,
+}
+
+/// One writer at a time for the last-launch files: a run's record and the
+/// SHA-1 added to it later come from different threads.
+static LAUNCH_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held while a last launch is read and written back: the thread lock
+/// above, and an exclusive lock on `launches/.writing.lock` so a second
+/// EmuWiz process never writes an older last launch back over a newer one.
+struct LaunchWriter {
+    _file: fs::File,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
+
+fn lock_launches(root: &Path) -> Result<LaunchWriter, String> {
+    let folder = root.join("launches");
+    fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let thread = LAUNCH_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(folder.join(".writing.lock"))
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    lock_or_carry_on(file.lock()).map_err(|e| format!("{}: {e}", folder.display()))?;
+    Ok(LaunchWriter {
+        _file: file,
+        _thread: thread,
+    })
+}
+
+/// A drive that does not support file locks (some network drives) leaves
+/// only the thread lock, as before file locks were taken; any other error
+/// stays an error. Returns whether the file lock is held.
+fn lock_or_carry_on(locked: std::io::Result<()>) -> std::io::Result<bool> {
+    match locked {
+        Ok(()) => Ok(true),
+        Err(error) if lock_unsupported(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn lock_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS)
+        )
+}
+
+/// The valid SHA-1 kept with `game_key`'s last launch, if any: a value that
+/// is not a well-formed SHA-1 (cut off, say) counts as none.
+fn kept_game_sha1(root: &Path, game_key: &str) -> Option<String> {
+    last_launch(root, game_key)?
+        .game_sha1
+        .as_deref()
+        .and_then(sha1_hex)
 }
 
 fn launch_path(root: &Path, game_key: &str) -> Option<PathBuf> {
@@ -113,7 +179,9 @@ pub fn record_last_launch(
         return Err("the emulator build (and core) was not fingerprinted".into());
     }
     let path = launch_path(root, game_key).ok_or("the game has no verified key")?;
-    fs::create_dir_all(root.join("launches")).map_err(|e| format!("{}: {e}", root.display()))?;
+    let _one_writer = lock_launches(root)?;
+    // The same key is the same bytes: a SHA-1 an earlier run read stays.
+    let game_sha1 = kept_game_sha1(root, game_key);
     save_json(
         &path,
         &LastLaunch {
@@ -121,8 +189,132 @@ pub fn record_last_launch(
             game_key: game_key.to_ascii_lowercase(),
             ended_unix_seconds: now_unix_seconds,
             origin: origin.clone(),
+            game_sha1,
         },
     )
+}
+
+/// Adds `game_sha1` to the last launch of `game_key`: only when that SHA-1
+/// was read with exactly this key ([`game_sha1_of`]). A different SHA-1
+/// already kept for the key is left as it is.
+pub fn link_game_sha1(root: &Path, game_key: &str, game_sha1: &str) -> Result<(), String> {
+    let sha1 = sha1_hex(game_sha1).ok_or("not a SHA-1")?;
+    let path = launch_path(root, game_key).ok_or("the game has no verified key")?;
+    let _one_writer = lock_launches(root)?;
+    let mut launch = last_launch(root, game_key).ok_or("no launch is recorded for the game")?;
+    if launch.game_sha1.as_deref().and_then(sha1_hex).is_some() {
+        return Ok(());
+    }
+    launch.game_sha1 = Some(sha1);
+    save_json(&path, &launch)
+}
+
+/// After a run's records are written: reads the game once, in a thread of
+/// its own, and adds its SHA-1 to the last launch (see [`game_sha1_of`]).
+/// At most one such read runs at a time (`busy`); while one does, a later
+/// run reads nothing and keeps whatever SHA-1 is already known. A read that
+/// never returns (a hung network drive) holds only that thread, never the
+/// recording of later runs. Returns whether a read was started.
+pub fn link_game_sha1_in_background(
+    root: PathBuf,
+    run: &RetroArchRun,
+    busy: &'static std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(key) = sha(&run.game_key) else {
+        return false;
+    };
+    // Known already: the same key is the same bytes, so nothing is read.
+    if kept_game_sha1(&root, &key).is_some() {
+        return false;
+    }
+    if busy.swap(true, SeqCst) {
+        return false;
+    }
+    struct Release(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(false, SeqCst);
+        }
+    }
+    let content = run.content.clone();
+    let launched = run.launched_unix_seconds;
+    let started = std::thread::Builder::new()
+        .name("state-origin-game-sha1".into())
+        .spawn(move || {
+            let _release = Release(busy);
+            #[cfg(test)]
+            if content.file_name() == Some(std::ffi::OsStr::new(PANIC_IN_READ)) {
+                panic!("test: the SHA-1 read panics");
+            }
+            if let Some(sha1) = game_sha1_of(&content, &key, launched) {
+                let _ = link_game_sha1(&root, &key, &sha1);
+            }
+        });
+    if started.is_err() {
+        busy.store(false, SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Test seam: a launched file of this name makes the SHA-1 read panic.
+#[cfg(test)]
+pub(crate) const PANIC_IN_READ: &str = "panic-in-read.gb";
+
+/// What the recorder does with one ended run: its records first, without
+/// reading the game, and only when they were written, the SHA-1 read in its
+/// own thread ([`link_game_sha1_in_background`]). Returns the states
+/// recorded and whether a read was started.
+pub fn record_then_link(
+    root: &Path,
+    run: &RetroArchRun,
+    state_folder: &Path,
+    now_unix_seconds: u64,
+    busy: &'static std::sync::atomic::AtomicBool,
+) -> Result<(usize, bool), String> {
+    let recorded = record_retroarch_run(root, run, state_folder, now_unix_seconds)?;
+    Ok((
+        recorded,
+        link_game_sha1_in_background(root.to_path_buf(), run, busy),
+    ))
+}
+
+/// The SHA-1 of the launched file, read once with its SHA-256, when that
+/// SHA-256 is exactly `game_key` and the file did not change during the run
+/// or the read. Anything else (a zip, whose key is its ROM's; a file larger
+/// than a loose ROM can be; a changed or unreadable file) gives `None`: the
+/// key is then never tied to a SHA-1.
+pub fn game_sha1_of(content: &Path, game_key: &str, launched_unix_seconds: u64) -> Option<String> {
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256};
+    let key = sha(&Some(game_key.to_string()))?;
+    if !unchanged_since(content, launched_unix_seconds) {
+        return None;
+    }
+    let file = fs::File::open(content).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > crate::game_identity::MAX_LOOSE_ROM_BYTES {
+        return None;
+    }
+    let mut sha256 = Sha256::new();
+    let mut sha1 = Sha1::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut reader = file.take(crate::game_identity::MAX_LOOSE_ROM_BYTES + 1);
+    let mut total = 0u64;
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        sha256.update(&buffer[..count]);
+        sha1.update(&buffer[..count]);
+    }
+    if total != metadata.len() || !unchanged_since(content, launched_unix_seconds) {
+        return None;
+    }
+    (hex(&sha256.finalize()) == key).then(|| hex(&sha1.finalize()))
 }
 
 /// The build and core EmuWiz last started the game with this verified key.
@@ -145,6 +337,12 @@ pub fn last_launch(root: &Path, game_key: &str) -> Option<LastLaunch> {
         && sha(&Some(launch.game_key.clone())) == sha(&Some(game_key.to_string()))
         && launch.origin.fingerprinted())
     .then_some(launch)
+}
+
+/// A well-formed SHA-1, lower-cased; anything else counts as not recorded.
+fn sha1_hex(value: &str) -> Option<String> {
+    (value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
 }
 
 /// A well-formed SHA-256, lower-cased; anything else counts as not recorded.
@@ -307,7 +505,7 @@ pub fn save(path: &Path, record: &StateOriginRecord) -> Result<(), String> {
     save_json(path, record)
 }
 
-pub(crate) fn save_json(path: &Path, record: &impl Serialize) -> Result<(), String> {
+pub fn save_json(path: &Path, record: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no folder", path.display()))?;
@@ -609,13 +807,47 @@ pub fn record_retroarch_run(
 pub fn retroarch_state_folder(
     profile: crate::emulator_environment::retroarch::ProfileRef,
 ) -> Result<PathBuf, String> {
-    use crate::emulator_environment::HostReadOnlyFilesystem;
+    retroarch_state_folder_in(
+        profile,
+        &crate::emulator_environment::HostReadOnlyFilesystem,
+    )
+}
+
+/// [`retroarch_state_folder`] with every look at the disk made through
+/// `filesystem` (the Save Centre's check passes one that gives up on storage
+/// that does not answer: the folder is then still named, as configured).
+pub fn retroarch_state_folder_in(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+    filesystem: &dyn crate::emulator_environment::ReadOnlyHostFilesystem,
+) -> Result<PathBuf, String> {
+    retroarch_folder_in(
+        profile,
+        crate::emulator_environment::retroarch::PathPurpose::SaveStates,
+        filesystem,
+    )
+    .map_err(|error| {
+        if error == FOLDER_NOT_KNOWN {
+            "RetroArch's save-state folder is not known".into()
+        } else {
+            error
+        }
+    })
+}
+
+const FOLDER_NOT_KNOWN: &str = "RetroArch's folder for this is not known";
+
+/// The folder RetroArch's settings name for `purpose` (saves, save states),
+/// as configured: looked at only through `filesystem`.
+pub fn retroarch_folder_in(
+    profile: crate::emulator_environment::retroarch::ProfileRef,
+    purpose: crate::emulator_environment::retroarch::PathPurpose,
+    filesystem: &dyn crate::emulator_environment::ReadOnlyHostFilesystem,
+) -> Result<PathBuf, String> {
     use crate::emulator_environment::retroarch::{
-        DiscoveryEnvironment, PathPurpose, discover_retroarch_environment,
+        DiscoveryEnvironment, discover_retroarch_environment,
     };
     let env = DiscoveryEnvironment::from_process_environment();
-    let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &env)
-        .map_err(|e| format!("{e:?}"))?;
+    let report = discover_retroarch_environment(filesystem, &env).map_err(|e| format!("{e:?}"))?;
     let found = report
         .profiles
         .iter()
@@ -624,10 +856,10 @@ pub fn retroarch_state_folder(
     let path = found
         .paths
         .iter()
-        .find(|p| p.purpose == PathPurpose::SaveStates)
+        .find(|p| p.purpose == purpose)
         .and_then(|p| p.resolved_path.as_ref())
         .filter(|p| !p.lossy)
-        .ok_or("RetroArch's save-state folder is not known")?;
+        .ok_or(FOLDER_NOT_KNOWN)?;
     Ok(PathBuf::from(&path.display))
 }
 
@@ -650,6 +882,8 @@ pub fn attach_recorded_games(
         IdentityConfidence, IdentityEvidence, IdentityKind, IdentityProvenance, IdentityStatus,
     };
     use crate::persistent_state_inventory::PersistentStateType;
+    // Each key's SHA-1 is read from its last launch once, not per state.
+    let mut sha1_by_key = std::collections::BTreeMap::<String, Option<String>>::new();
     for record in &mut inventory.records {
         if record.emulator != StateEmulator::RetroArch
             || record.state_type != PersistentStateType::SaveState
@@ -667,6 +901,10 @@ pub fn attach_recorded_games(
         let Some(key) = sha(&kept.game_key) else {
             continue;
         };
+        let game_sha1 = sha1_by_key
+            .entry(key.clone())
+            .or_insert_with(|| kept_game_sha1(root, &key))
+            .clone();
         record.game_identity.push(IdentityEvidence {
             kind: IdentityKind::LooseRomSha256,
             // A file-name-and-time match is a candidate, never a verified
@@ -684,10 +922,16 @@ pub fn attach_recorded_games(
                     "{RECORDED_BY_RUN}a state with this game's file name was written in the state folder while EmuWiz ran the game with this verified key. EmuWiz did not see which program wrote it; this is not the state's own bytes"
                 ),
             },
-            diagnostic: String::new(),
+            diagnostic: game_sha1
+                .map(|sha1| format!("{RUN_GAME_SHA1}{sha1}"))
+                .unwrap_or_default(),
         });
     }
 }
+
+/// How the candidate's diagnostic names the SHA-1 Play read with the key
+/// (see [`run_candidate_sha1`]).
+pub const RUN_GAME_SHA1: &str = "game SHA-1 Play read with this key: ";
 
 /// The game key a run record names for this state as a candidate (see
 /// [`attach_recorded_games`]): a hint for listing it under that game, never
@@ -704,6 +948,22 @@ pub fn run_candidate_key(
         {
             only.value.as_deref()
         }
+        _ => None,
+    }
+}
+
+/// The SHA-1 of the game bytes Play read with the candidate's key (see
+/// [`attach_recorded_games`]), when it recorded one: `None` for every other
+/// record.
+pub fn run_candidate_sha1(
+    record: &crate::persistent_state_inventory::PersistentStateRecord,
+) -> Option<String> {
+    run_candidate_key(record)?;
+    match record.game_identity.as_slice() {
+        [only] => only
+            .diagnostic
+            .strip_prefix(RUN_GAME_SHA1)
+            .and_then(sha1_hex),
         _ => None,
     }
 }

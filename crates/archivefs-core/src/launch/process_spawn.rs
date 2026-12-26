@@ -262,6 +262,35 @@ pub struct ProcessExitReport {
     pub stderr: Vec<u8>,
 }
 
+/// Plain words when a process ended by crashing, `None` for any other end (a
+/// normal close, a plain failing exit code, the player closing it, or EmuWiz
+/// stopping it). A crash is a fault signal (abort, segmentation fault, bus
+/// error, illegal instruction, arithmetic fault, bad system call), or the exit
+/// code 128 + that signal a sandbox (`bwrap`, `flatpak run`) reports for a
+/// program that died of it.
+#[cfg(unix)]
+pub fn crash_words(status: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    const FAULTS: [(i32, &str); 6] = [
+        (libc::SIGABRT, "it aborted"),
+        (libc::SIGSEGV, "it hit a memory fault"),
+        (libc::SIGBUS, "it hit a memory fault"),
+        (libc::SIGILL, "it hit an instruction it cannot run"),
+        (libc::SIGFPE, "it hit an arithmetic fault"),
+        (libc::SIGSYS, "it made a call the system refused"),
+    ];
+    let signal = status
+        .signal()
+        .or_else(|| status.code().and_then(|code| code.checked_sub(128)))?;
+    let (_, what) = FAULTS.iter().find(|(number, _)| *number == signal)?;
+    let dumped = if status.core_dumped() {
+        ", and left a core file"
+    } else {
+        ""
+    };
+    Some(format!("{what} (signal {signal}){dumped}"))
+}
+
 /// Says why an emulator that closed almost at once did not get going, from how
 /// long it ran, how it ended and the last thing it printed. `None` for an
 /// ordinary close: after `ran` of 15 seconds with success, or of a minute with
@@ -893,6 +922,44 @@ pub(crate) fn spawn_watched_process_observed(
     )
 }
 
+/// The caller's environment with a separate copy's own-folder values LAST, so
+/// they win (the child's `envs` keeps the last value of a name): a caller that
+/// passes `HOME` or an XDG folder itself cannot undo the separation.
+fn with_own_folder(
+    caller: &[(std::ffi::OsString, std::ffi::OsString)],
+    own_folder: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    caller.iter().cloned().chain(own_folder).collect()
+}
+
+#[cfg(test)]
+mod own_folder_tests {
+    use super::with_own_folder;
+    use std::ffi::OsString;
+
+    #[test]
+    fn a_caller_that_passes_home_cannot_undo_the_separation() {
+        let pair = |k: &str, v: &str| (OsString::from(k), OsString::from(v));
+        let merged = with_own_folder(
+            &[pair("HOME", "/ordinary"), pair("OTHER", "x")],
+            vec![pair("HOME", "/own")],
+        );
+        let last = |k: &str| {
+            merged
+                .iter()
+                .rev()
+                .find(|(key, _)| key == k)
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(last("HOME"), OsString::from("/own"));
+        assert_eq!(last("OTHER"), OsString::from("x"));
+        // Nothing to add: the caller's environment is unchanged.
+        assert_eq!(with_own_folder(&merged, Vec::new()), merged);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_watched_process_inner(
     command: &PreparedProcessCommand,
@@ -919,6 +986,18 @@ fn spawn_watched_process_inner(
             ),
         ));
     }
+    // R4, the one common start: a copy installed beside with its OWN settings
+    // and saves starts in its own folder (HOME and the XDG folders), whoever
+    // starts it (Play, "open the emulator once", any setup); if that folder
+    // is missing or unsafe, nothing starts. Any other program is unchanged.
+    let own_folder = if pinned_executable.is_none() {
+        crate::managed_emulator_install::beside::separate_start_environment(&command.executable)
+            .map_err(std::io::Error::other)?
+    } else {
+        Vec::new()
+    };
+    let environment = with_own_folder(environment, own_folder);
+    let environment = environment.as_slice();
     // The read end of the shared output pipe of a diagnostic capture. Set
     // (and reset) by each spawn attempt below, so a retried spawn can never
     // read an earlier attempt's pipe.
@@ -1071,6 +1150,9 @@ fn spawn_watched_process_inner(
                 (stderr, _) => stderr.map(read_bounded_stderr).unwrap_or_default(),
             },
         };
+        let cut = stderr_bytes.len() >= PROCESS_STDERR_CAPTURE_LIMIT;
+        let stderr_bytes =
+            super::amiberry_kickstarts::without_paths(stderr_bytes, &spawned_arguments, cut);
         let status = child.wait();
         super::process_log::record_exit(log_sequence, &status);
         let report = ProcessExitReport {
@@ -1600,3 +1682,39 @@ mod capture_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "process_spawn/second_stop_tests.rs"]
 mod second_stop_tests;
+
+#[cfg(all(test, unix))]
+mod crash_words_tests {
+    use super::crash_words;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn a_fault_signal_or_the_sandbox_code_for_one_is_a_crash() {
+        // Raw wait statuses: a signal is the low bits, an exit code the high byte.
+        let aborted = ExitStatus::from_raw(libc::SIGABRT);
+        assert!(crash_words(&aborted).unwrap().contains("aborted"));
+        let dumped = ExitStatus::from_raw(libc::SIGSEGV | 0x80);
+        let words = crash_words(&dumped).unwrap();
+        assert!(
+            words.contains("memory fault") && words.contains("core file"),
+            "{words}"
+        );
+        // Flatpak / bwrap report 128 + the signal as an ordinary exit code.
+        assert!(crash_words(&ExitStatus::from_raw(134 << 8)).is_some());
+        assert!(crash_words(&ExitStatus::from_raw(139 << 8)).is_some());
+    }
+
+    #[test]
+    fn a_normal_close_a_plain_failing_code_or_a_stop_is_not_a_crash() {
+        assert_eq!(crash_words(&ExitStatus::from_raw(0)), None);
+        // Some emulators end a normal session with a failing status.
+        assert_eq!(crash_words(&ExitStatus::from_raw(1 << 8)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(2 << 8)), None);
+        // Closed by the player, the system or EmuWiz.
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGTERM)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGINT)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGKILL)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGHUP)), None);
+    }
+}

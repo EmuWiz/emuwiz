@@ -38,6 +38,17 @@ pub(super) struct Target {
 }
 
 impl Target {
+    pub(super) fn of(game: &super::library::Game) -> Self {
+        Self {
+            game_id: game.archive.id,
+            title: game.title.clone(),
+            path: game.archive.absolute_path.clone(),
+            platform: archivefs_core::canonical_platform_for_alias(&game.platform)
+                .map(str::to_string),
+            platform_source: game.archive.platform_source.clone(),
+        }
+    }
+
     fn subject(&self) -> RecoverySubject {
         RecoverySubject::new(&self.path, self.platform.as_deref())
             .with_platform_source(self.platform_source.as_deref())

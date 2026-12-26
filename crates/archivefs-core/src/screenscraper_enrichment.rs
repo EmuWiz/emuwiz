@@ -119,8 +119,22 @@ impl AcceptedScreenScraperMetadata {
     }
 }
 
+/// What was stored for a game before an apply: both parts of the row, or
+/// nothing when there was no row (Undo then removes the row).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrichmentUndo {
+    /// What the apply wrote; Undo is refused when the row no longer holds it.
+    pub applied_values: AcceptedScreenScraperMetadata,
+    pub previous_values: Option<AcceptedScreenScraperMetadata>,
+    pub previous_receipt: Option<Box<ScreenScraperEnrichmentReceipt>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenScraperEnrichmentReceipt {
+    /// The row this apply replaced, so Undo can put it back exactly. `None`
+    /// on rows written before Undo existed: those cannot be undone here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<Box<EnrichmentUndo>>,
     pub provider: String,
     pub provider_record_id: String,
     pub retrieved_at_unix_seconds: u64,
@@ -245,6 +259,7 @@ mod tests {
     #[test]
     fn receipt_round_trips_without_secrets_or_media_bytes() {
         let receipt = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "42".into(),
             retrieved_at_unix_seconds: 7,
@@ -266,6 +281,7 @@ mod tests {
     #[test]
     fn retained_fields_keep_original_provenance_across_repeated_acceptance() {
         let original = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider: "ScreenScraper".into(),
             provider_record_id: "first".into(),
             retrieved_at_unix_seconds: 10,
@@ -291,6 +307,7 @@ mod tests {
             "first"
         );
         let second = ScreenScraperEnrichmentReceipt {
+            undo: None,
             provider_record_id: "second".into(),
             field_sources: retained,
             ..original.clone()

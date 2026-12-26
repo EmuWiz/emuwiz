@@ -244,7 +244,12 @@ pub fn catalogue_candidates(
         };
         let candidate = CandidateName {
             stem: core.name,
-            label: format!("catalogue {}", core.source_label),
+            label: match core.provider.map(crate::dat::model::DatEcosystem::label) {
+                Some(provider) if !core.source_label.contains(provider) => {
+                    format!("catalogue {provider}, {}", core.source_label)
+                }
+                _ => format!("catalogue {}", core.source_label),
+            },
             status,
             audited: Some(core.audited),
             disc_tracks: core.disc_tracks,
@@ -254,6 +259,31 @@ pub fn catalogue_candidates(
         }
     }
     out
+}
+
+/// The offered candidate that carries the catalogues' one name, by the same
+/// rule as every other rename ([`crate::database::DatNameDecision`]); or why
+/// the person has to choose, or why there is none.
+fn agreed_candidate(
+    decision: crate::database::DatNameDecision,
+    candidates: &[CandidateName],
+) -> Result<CandidateName, String> {
+    use crate::database::DatNameDecision as D;
+    let (name, status) = match decision {
+        D::Proved(name) => (name, CandidateStatus::Applicable),
+        D::Recheck(name) => (name, CandidateStatus::RecheckRequired),
+        D::Open(why) if !candidates.is_empty() => {
+            return Err(format!("{NAME_OPEN} ({why})"));
+        }
+        // Checking the game again cannot give this one a name.
+        D::NotUsable(why) if why == crate::database::SOFTWARE_LIST_NAMES_NO_FILE => {
+            return Err(why);
+        }
+        D::None | D::Open(_) | D::NotUsable(_) => return Err(NO_VERIFIED_NAME.into()),
+    };
+    let found = candidates.iter();
+    let mut found = found.filter(|one| one.stem == name.stem && one.status == status);
+    found.next().cloned().ok_or_else(|| NO_VERIFIED_NAME.into())
 }
 
 /// Reads the file again (on a worker) and, when it is still what the
@@ -277,6 +307,7 @@ pub fn recheck_rule_candidate(
         source_label: candidate.label.clone(),
         status: CandidateNameStatus::RecheckRequired,
         source: CandidateSource::Catalogue,
+        provider: None,
         audited,
         disc_tracks: candidate.disc_tracks.clone(),
     };
@@ -319,6 +350,9 @@ pub struct PreviewControl {
     /// first batch finishes.
     pub step: std::sync::atomic::AtomicUsize,
     pub steps: std::sync::atomic::AtomicUsize,
+    /// While an Apply runs: games that already have their new names, the
+    /// part under way included (told at each record checkpoint).
+    pub renamed_now: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub cancel: std::sync::atomic::AtomicBool,
     /// Archive mounts whose games are never offered a file rename. Their
     /// rows still get a proposed name, without any file being read.
@@ -328,6 +362,21 @@ pub struct PreviewControl {
 /// Why a game read in place from a collection archive is not renamed.
 pub const IN_COLLECTION_ARCHIVE: &str =
     "Inside a collection archive that EmuWiz keeps read-only, so its file name can't be changed";
+
+/// Why a 7z or RAR file is not renamed: its file name stays, its title can change.
+pub const KEEPS_ITS_NAME_ROW: &str =
+    "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
+
+/// Whether a row's reason says that the file simply keeps its name: nothing is
+/// wrong with it, nothing is waited for, and no check would change that.
+pub fn keeps_its_file_name(why: &str) -> bool {
+    [
+        IN_COLLECTION_ARCHIVE,
+        KEEPS_ITS_NAME_ROW,
+        crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
+    ]
+    .contains(&why)
+}
 
 /// One game's row in a rename by rule: what it is now, what the rule would
 /// make it, and the reviewed one-game rename (or why there is none).
@@ -341,6 +390,8 @@ pub struct RuleRow {
     /// Names the saved checks offer for this game, each labelled with where
     /// it comes from. Never picked silently: the person chooses one.
     pub candidates: Vec<CandidateName>,
+    /// The one of them that all catalogues agree on, if they do.
+    pub agreed: Option<CandidateName>,
     /// The reviewed rename, or the plain-words reason it cannot be done.
     pub preview: Result<super::game_rename::GameRenamePreview, String>,
 }
@@ -353,6 +404,9 @@ pub const NAME_UNCHANGED: &str = "The name stays as it is.";
 /// check. Checking the game again is what can fix it, so the Rename page
 /// offers that (it finds these rows by this text).
 pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet. EmuWiz only uses a catalogue match it has proved against the file itself, and it drops that proof when the file or the catalogue changes. This game has not been checked, or something changed since. Check it and EmuWiz reads the file again.";
+
+/// Starts the reason for a game whose name the person has to choose.
+pub const NAME_OPEN: &str = "The catalogues do not settle this game's name. Choose one below.";
 
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
@@ -558,31 +612,34 @@ fn preview_by_rule_streaming_inner(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let candidates = database
-            .find_archive_id_by_absolute_path(&game.path)
-            .ok()
-            .flatten()
+        let id = database.find_archive_id_by_absolute_path(&game.path);
+        let id = id.ok().flatten();
+        let candidates = id
             .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
             .unwrap_or_default();
+        // Asked without a candidate too, for the reason: only a software list
+        // may have verified the game, and checking it again changes nothing.
+        let asked = !candidates.is_empty() || matches!(source, NameSource::Catalogue);
+        let agreed = match id.filter(|_| asked) {
+            None => Err(NO_VERIFIED_NAME.to_string()),
+            Some(id) => match database.dat_name_decision(id, catalogues) {
+                Ok(decision) => agreed_candidate(decision, &candidates),
+                Err(error) => Err(format!("The saved check could not be read ({error})")),
+            },
+        };
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.
         let resolved;
         let mut catalogue_problem: Option<String> = None;
         let source = match overrides.get(&game.path) {
             Some(chosen) => chosen,
-            None if matches!(source, NameSource::Catalogue) => match candidates.as_slice() {
-                [one] => {
+            None if matches!(source, NameSource::Catalogue) => match &agreed {
+                Ok(one) => {
                     resolved = NameSource::Candidate(one.clone());
                     &resolved
                 }
-                [] => {
-                    catalogue_problem = Some(NO_VERIFIED_NAME.into());
-                    source
-                }
-                _ => {
-                    catalogue_problem = Some(
-                        "Several catalogues name this game differently. Choose one below.".into(),
-                    );
+                Err(why) => {
+                    catalogue_problem = Some(why.clone());
                     source
                 }
             },
@@ -604,6 +661,12 @@ fn preview_by_rule_streaming_inner(
                 if control.is_some_and(|c| c.collection_mounts.covers(&game.path)) =>
             {
                 (Some(candidate), Err(IN_COLLECTION_ARCHIVE.into()))
+            }
+            Ok(Some(candidate))
+                if crate::dat::rename_policy::name_policy_by_name(&game.path)
+                    == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
+            {
+                (Some(candidate), Err(KEEPS_ITS_NAME_ROW.into()))
             }
             Ok(Some(candidate)) => {
                 let file_only = || {
@@ -667,6 +730,7 @@ fn preview_by_rule_streaming_inner(
             current,
             proposed,
             candidates,
+            agreed: agreed.ok(),
             preview,
         });
         if rows.len() >= PREVIEW_CHUNK {
@@ -733,6 +797,30 @@ pub fn apply_by_rule_in_group(
 ) -> Result<String, String> {
     let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
     super::game_rename::apply_game_rename_batch_in_group(
+        &refs,
+        approval,
+        database,
+        journal_dir,
+        cancel,
+        save_locations,
+        group,
+    )
+    .map(|outcome| outcome.transaction.transaction_id)
+}
+
+/// [`apply_by_rule_in_group`], saying per game what a step that stopped
+/// part-way left (a bulk rename stops there).
+pub fn apply_by_rule_detailed(
+    previews: &[super::game_rename::GameRenamePreview],
+    approval: &super::game_rename::RenameApproval,
+    database: &crate::Database,
+    journal_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    group: Option<&super::game_rename::RenameGroup>,
+) -> Result<String, super::game_rename::BatchStopped> {
+    let refs: Vec<&super::game_rename::GameRenamePreview> = previews.iter().collect();
+    super::game_rename::apply_game_rename_batch_detailed(
         &refs,
         approval,
         database,

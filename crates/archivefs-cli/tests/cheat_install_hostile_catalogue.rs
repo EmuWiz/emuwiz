@@ -397,6 +397,40 @@ fn description_only_games_are_skipped_and_mixed_games_install_only_coded_cheats(
     );
 }
 
+/// Runs the command that adds to `file`. It looks at every process of the
+/// computer, so it rightly refuses while another test's stand-in named
+/// `retroarch` runs. Such a refusal has to leave the file alone; it is asked
+/// again until that stand-in has ended.
+fn add_when_no_retroarch_runs(
+    env: &Env,
+    manifest: &Path,
+    dest: &Path,
+    file: &Path,
+) -> serde_json::Value {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let before = fs::read(file).unwrap();
+        let out = env
+            .cli()
+            .arg("retroarch-cheat-install")
+            .arg(manifest)
+            .arg("--cheat-destination-root")
+            .arg(dest)
+            .args(["--yes", "--replace-different", "--json"])
+            .output()
+            .unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let running = run["added_to_existing"][0]["refused"]
+            .as_str()
+            .is_some_and(|why| why.contains("RetroArch is running"));
+        if !running || std::time::Instant::now() >= until {
+            return run;
+        }
+        assert_eq!(fs::read(file).unwrap(), before, "{run}");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 /// `--replace-different` adds to a cheat file that is there and never replaces
 /// it; asking twice adds nothing twice.
 #[test]
@@ -418,16 +452,7 @@ fn cheats_already_in_a_file_are_kept_and_new_ones_added_once() {
     assert_eq!(fs::read_to_string(&file).unwrap(), own);
     let mut written = Vec::new();
     for added in [1, 0] {
-        let out = env
-            .cli()
-            .arg("retroarch-cheat-install")
-            .arg(&m)
-            .arg("--cheat-destination-root")
-            .arg(&dest)
-            .args(["--yes", "--replace-different", "--json"])
-            .output()
-            .unwrap();
-        let run: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let run = add_when_no_retroarch_runs(&env, &m, &dest, &file);
         let file_report = &run["added_to_existing"][0];
         assert_eq!(file_report["refused"], serde_json::Value::Null, "{run}");
         assert_eq!(file_report["added"].as_array().unwrap().len(), added);

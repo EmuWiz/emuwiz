@@ -9,9 +9,9 @@ provider refresh where none could be executed.
 Baseline: freshly fetched `origin/main`,
 `c2c7e9f2c20c215b02b3c3473b14800d5c965717`, including merged PR #149.
 Final production source: `6b261b7e0b094e12fb142890cb92eae9f5d74fd1`.
-Worktree: `/home/davedap/emuwiz-job36-artwork`, reused without creating another
+Worktree: `/home/user/emuwiz-job36-artwork`, reused without creating another
 Cargo cache; branch `qa/job40-provider-validation`.
-Evidence: `/home/davedap/emuwiz-qa-artifacts/job40-providers/evidence/`.
+Evidence: `/home/user/emuwiz-qa-artifacts/job40-providers/evidence/`.
 Normal CI and exact-candidate independent review are tracked by the pull
 request containing this report; this document alone does not claim promotion.
 

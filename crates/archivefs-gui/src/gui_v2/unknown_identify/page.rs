@@ -47,6 +47,16 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
+        // Which games are verified is not known yet (or could not be read):
+        // nothing is offered for a lookup until it is.
+        if !self.library.settled() || self.library.results_failed() {
+            ui.label(if self.library.results_failed() {
+                super::super::library::LOOKUP_AFTER_FAILED_CHECKS
+            } else {
+                super::super::library::LOOKUP_AFTER_CHECKS
+            });
+            return;
+        }
         let key = Arc::as_ptr(&self.library) as usize;
         let stamp = library_stamp(&self.library.games);
         if self.tools.unknown_games_inventory.library != key

@@ -143,6 +143,7 @@ fn changed_selected_profile_discards_an_inflight_result() {
     tx.send(Ok(Observed {
         readiness: result,
         checked_at: Instant::now(),
+        shown: None,
     }))
     .unwrap();
     let mut s = State {
@@ -261,13 +262,8 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
     let f = Fixture::new();
     let ctx = egui::Context::default();
     let mut s = State::default();
-    click(
-        &mut s,
-        &ctx,
-        &f.request,
-        "BIOS / firmware evidence for this game",
-    );
-    click(&mut s, &ctx, &f.request, "Check BIOS / firmware evidence");
+    // The check starts by itself on the worker: no button press needed.
+    frame(&mut s, &ctx, &f.request, vec![]);
     for _ in 0..400 {
         frame(&mut s, &ctx, &f.request, vec![]);
         if s.result.is_some() {
@@ -280,6 +276,9 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
         Some(&GameFirmwareState::Ready)
     );
     let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(text_rect(&out, "Check again").is_some());
+    click(&mut s, &ctx, &f.request, "Details");
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
     assert!(text_rect(&out, "Firmware: found and verified").is_some());
     for label in ["Launch", "Apply", "Download BIOS", "Save settings"] {
         assert!(text_rect(&out, label).is_none());
@@ -287,13 +286,14 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
 }
 
 #[test]
-fn delayed_ready_report_keeps_worker_observation_time_and_is_expired() {
+fn delayed_ready_report_keeps_worker_observation_time_and_its_answer() {
     let f = Fixture::new();
     let readiness = inspection::inspect(f.request).unwrap();
     let (tx, rx) = mpsc::channel();
     tx.send(Ok(Observed {
         readiness,
         checked_at: Instant::now() - Duration::from_secs(60),
+        shown: None,
     }))
     .unwrap();
     let mut s = State {
@@ -304,7 +304,12 @@ fn delayed_ready_report_keeps_worker_observation_time_and_is_expired() {
         ..Default::default()
     };
     s.poll();
-    assert_eq!(s.displayed_state(), Some(GameFirmwareState::Stale));
+    // An old answer is still the answer: only its age is shown beside it.
+    assert_eq!(s.displayed_state(), Some(GameFirmwareState::Ready));
+    assert!(
+        s.completed
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(60))
+    );
 }
 fn core_request(mut r: Request, platform: &'static str, name: &str, system: PathBuf) -> Request {
     use archivefs_core::emulator_environment::retroarch::{
@@ -415,4 +420,116 @@ fn unresolved_core_paths_are_not_inspected_or_used_as_evidence() {
             .iter()
             .any(|e| e.provenance.contains("no inspection was attempted"))
     );
+}
+
+#[test]
+fn a_verified_answer_stays_on_screen_when_it_gets_old() {
+    let f = Fixture::new();
+    let readiness = inspection::inspect(f.request.clone()).unwrap();
+    let sentence = summary_sentence(
+        Some((
+            readiness.requirement.label.as_str(),
+            readiness.state.clone(),
+        )),
+        false,
+        false,
+    );
+    assert!(sentence.contains("found and verified"), "{sentence}");
+    assert!(!sentence.contains("out of date"), "{sentence}");
+    // Sixty seconds on, the page still says the same.
+    let mut s = State {
+        key: format!("{:?}", f.request),
+        result: Some(readiness),
+        completed: Some(Instant::now() - Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(text_rect(&out, &sentence).is_some());
+    assert!(text_rect(&out, "Check again").is_some());
+}
+
+#[test]
+fn a_game_that_needs_no_bios_shows_no_panel() {
+    let f = Fixture::new();
+    let mut readiness = inspection::inspect(f.request.clone()).unwrap();
+    readiness.state = GameFirmwareState::NotRequired;
+    let mut s = State {
+        key: format!("{:?}", f.request),
+        result: Some(readiness),
+        completed: Some(Instant::now()),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(text_rect(&out, "BIOS / firmware").is_none());
+    assert!(text_rect(&out, "Check again").is_none());
+}
+
+fn answered_state(f: &Fixture) -> State {
+    State {
+        key: format!("{:?}", f.request),
+        result: Some(inspection::inspect(f.request.clone()).unwrap()),
+        completed: Some(Instant::now()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn sitting_still_then_moving_the_mouse_is_not_coming_back() {
+    let f = Fixture::new();
+    let mut s = answered_state(&f);
+    let ctx = egui::Context::default();
+    frame(&mut s, &ctx, &f.request, vec![]);
+    // A long pause on the page: nothing is drawn, then the mouse moves.
+    std::thread::sleep(Duration::from_millis(3500));
+    frame(
+        &mut s,
+        &ctx,
+        &f.request,
+        vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
+    );
+    assert!(s.job.is_none(), "no new check after a pause");
+    assert!(s.result.is_some());
+}
+
+#[test]
+fn another_page_in_between_gives_one_new_check_and_keeps_the_answer() {
+    let f = Fixture::new();
+    let mut s = answered_state(&f);
+    let ctx = egui::Context::default();
+    frame(&mut s, &ctx, &f.request, vec![]);
+    // Two passes on another page: the panel is not drawn.
+    for _ in 0..2 {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("another page");
+            });
+        });
+    }
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(s.job.is_some(), "a refresh should have started");
+    assert!(s.result.is_some(), "the old answer stays on screen");
+    assert!(text_rect(&out, "Check again").is_some());
+}
+
+#[test]
+fn a_bios_the_emulator_will_pick_itself_is_not_called_found_but_not_verified() {
+    let f = Fixture::new();
+    let mut readiness = inspection::inspect(f.request.clone()).unwrap();
+    readiness.state = GameFirmwareState::Unknown;
+    assert_eq!(emulator_chooses_sentence(&readiness), None);
+    readiness.evidence[0].provenance = format!(
+        "{}: the BIOS it is set to is not in its BIOS folder.",
+        archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS
+    );
+    let sentence = emulator_chooses_sentence(&readiness).expect("says so");
+    assert!(
+        sentence.starts_with("PCSX2 will choose a BIOS itself"),
+        "{sentence}"
+    );
+    assert!(!sentence.contains("found, but not verified"));
+    // A verified BIOS is never turned into this sentence.
+    readiness.state = GameFirmwareState::Ready;
+    assert_eq!(emulator_chooses_sentence(&readiness), None);
 }

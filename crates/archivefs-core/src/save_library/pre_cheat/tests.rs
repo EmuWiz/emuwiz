@@ -789,18 +789,24 @@ fn on_a_drive_emuwiz_cannot_watch_play_with_cheats_and_tracking_keep_no_checked_
     let _drive = Unwatchable::new();
     let w = world();
     let at = sram(&w);
-    assert!(protect_now(&w, &at, &CannotTell).is_err());
-    assert!(
-        protect_before_tracking(
-            StateEmulator::RetroArch,
-            &at,
-            GAME,
-            &w.root,
-            &Guard::default(),
-            &CannotTell,
-        )
-        .is_err()
-    );
+    // Refused as before, but saying why and naming the way out.
+    let cheats = protect_now(&w, &at, &CannotTell).unwrap_err();
+    let tracking = protect_before_tracking(
+        StateEmulator::RetroArch,
+        &at,
+        GAME,
+        &w.root,
+        &Guard::default(),
+        &CannotTell,
+    )
+    .unwrap_err();
+    for refusal in [cheats, tracking] {
+        assert!(
+            refusal.contains(crate::save_storage_guard::CANNOT_CHANGE_HERE)
+                && refusal.contains(crate::save_storage_guard::COPY_FROM_SAVES_PAGE),
+            "{refusal}"
+        );
+    }
     assert_eq!(snapshots(&w), 0);
     assert!(!crate::save_snapshots::checked_copy_root_beside(&w.root).exists());
 }

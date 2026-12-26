@@ -269,7 +269,9 @@ pub(super) fn show(
     refresh: &mut bool,
 ) -> Option<Route> {
     let mut destination = None;
-    if operations.is_empty() && !loading {
+    // Nothing while an empty list reloads: a section that comes and goes moves
+    // every button below it, and a click made in that moment is lost.
+    if operations.is_empty() {
         return None;
     }
     ui.add_space(8.0);

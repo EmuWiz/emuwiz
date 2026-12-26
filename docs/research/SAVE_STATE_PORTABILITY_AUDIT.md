@@ -9,7 +9,7 @@
 
 Status: research only. No save, configuration, ROM, or emulator data was modified.
 
-Authoritative source inspected: `/home/davedap/emuwiz-main-release-fix` at
+Authoritative source inspected: `/home/user/emuwiz-main-release-fix` at
 `41c9a645464a3fec9fa68cad7de78cfadd19cf12` (2026-09-21).
 
 ## Executive conclusion

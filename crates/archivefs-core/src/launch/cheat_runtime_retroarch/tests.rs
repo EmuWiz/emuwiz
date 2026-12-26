@@ -33,16 +33,36 @@ struct World {
     root: PathBuf,
     request: RetroArchLaunchRequest,
     environment: DiscoveryEnvironment,
+    /// Whether the player's own RetroArch is open is answered from a process
+    /// list of this world: on the real one another test's stand-in named
+    /// `retroarch` rightly delays saving the settings.
+    settings_list: Option<OwnProcessList>,
+    /// The same for whether a launch's RetroArch has closed, for each launch
+    /// folder (see [`World::own_folder_list`]).
+    folder_lists: std::cell::RefCell<Vec<OwnProcessList>>,
 }
 
 impl World {
     fn new(label: &str, with_save_dirs: bool) -> Self {
-        Self::new_in(
+        let mut world = Self::new_in(
             &std::env::temp_dir(),
             label,
             with_save_dirs,
             b"synthetic mega drive rom bytes",
-        )
+        );
+        let list = OwnProcessList::new(&world, "for-settings", world.real_config());
+        world.settings_list = Some(list);
+        world
+    }
+
+    /// Whether the RetroArch of the launch in `folder` has closed is answered
+    /// from a process list of this world too; returns that list. A list the
+    /// test registered for this folder before goes first.
+    fn own_folder_list(&self, folder: PathBuf) -> PathBuf {
+        let own = OwnProcessList::new(self, &unique("for-folder"), folder);
+        let list = own.list.clone();
+        self.folder_lists.borrow_mut().push(own);
+        list
     }
 
     /// `base` lets a real-RetroArch probe place the whole fixture somewhere a
@@ -122,6 +142,8 @@ impl World {
             root,
             request,
             environment,
+            settings_list: None,
+            folder_lists: std::cell::RefCell::default(),
         }
     }
 
@@ -260,7 +282,7 @@ fn selected_installation_drives_plain_and_cheat_launches_and_protected_save_path
         &HostReadOnlyFilesystem,
         &world.environment,
         &selection(),
-        workspace(&unique("selected-facts")),
+        planned_workspace(&unique("selected-facts")),
     )
     .unwrap();
     assert_eq!(facts.real_config_path, Some(world.real_config()));
@@ -332,7 +354,7 @@ fn selected_shared_settings_appimage_uses_one_temporary_config_for_cheats() {
             &HostReadOnlyFilesystem,
             &world.environment,
             &selection(),
-            workspace(&unique("config-drift"))
+            planned_workspace(&unique("config-drift"))
         )
         .unwrap_err()
         .contains("settings scope changed")
@@ -364,6 +386,9 @@ fn launch(
     cheats: &RetroArchCheatSelection,
     id: &str,
 ) -> Result<RetroArchCheatLaunch, RetroArchCheatLaunchError> {
+    if world.settings_list.is_some() {
+        world.own_folder_list(workspace(id));
+    }
     preflight_and_launch_retroarch_with_cheats(
         &world.request,
         &HostReadOnlyFilesystem,
@@ -373,7 +398,16 @@ fn launch(
     )
 }
 
+/// The folder of a launch made by [`launch`]: in EmuWiz's data folder, and
+/// in the temporary one only when that is unknown.
 fn workspace(id: &str) -> PathBuf {
+    approved_retroarch_data_launch_root()
+        .unwrap_or_else(|| CheatRuntimeRoots::default().approved_root)
+        .join(workspace_name(id))
+}
+
+/// A folder in the temporary root, for the planner asked directly.
+fn planned_workspace(id: &str) -> PathBuf {
     CheatRuntimeRoots::default()
         .approved_root
         .join(workspace_name(id))
@@ -669,6 +703,7 @@ impl FlatpakWorld {
     }
 
     fn launch(&self, id: &str) -> Result<RetroArchCheatLaunch, RetroArchCheatLaunchError> {
+        self.world.own_folder_list(self.workspace(id));
         launch_prepared_command(
             &self.world.request,
             self.prepared.clone(),
@@ -1201,7 +1236,7 @@ fn snapshot_trainer_mode_refuses_a_script_frontend_before_materialising() {
     assert!(
         matches!(result, Err(RetroArchCheatLaunchError::Facts(ref why)) if why.contains("wrapper script"))
     );
-    assert!(!workspace(&id).exists());
+    assert!(!planned_workspace(&id).exists());
     assert!(!world.root.join("record").exists());
 }
 
@@ -1224,6 +1259,7 @@ fn snapshot_trainer_mode_overrides_auto_state_loading_only_in_scratch() {
     command.executable = fs::canonicalize("/usr/bin/true").unwrap();
     let id = unique("snapshot-start");
     let roots = CheatRuntimeRoots::default();
+    world.own_folder_list(planned_workspace(&id));
     let mut launched = launch_prepared_command(
         &world.request,
         command,
@@ -1246,6 +1282,462 @@ fn snapshot_trainer_mode_overrides_auto_state_loading_only_in_scratch() {
     assert!(!generated.contains("savestate_auto_load = \"true\""));
     assert_eq!(fs::read_to_string(world.real_config()).unwrap(), original);
     wait_finished(&mut launched);
+}
+
+/// The launch roots the runtime accepts (a launch outside them is refused),
+/// and a guard that removes this test's own launch folder at the end, also
+/// when an assertion fails. The id is unique to the test.
+fn own_roots(_world: &World) -> CheatRuntimeRoots {
+    CheatRuntimeRoots::default()
+}
+
+struct RemoveLaunch(PathBuf);
+
+impl Drop for RemoveLaunch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Starts a launch whose process (`/usr/bin/true`) ends at once; the test
+/// then plays the game by editing files before polling the session.
+fn quick_launch(world: &World, id: &str, roots: &CheatRuntimeRoots) -> RetroArchCheatLaunch {
+    let mut command = preflight_retroarch_cheat_launch(
+        &world.request,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+    )
+    .unwrap();
+    command.executable = fs::canonicalize("/usr/bin/true").unwrap();
+    world.own_folder_list(roots.approved_root.join(workspace_name(id)));
+    launch_prepared_command(
+        &world.request,
+        command,
+        &HostReadOnlyFilesystem,
+        &world.environment,
+        &selection(),
+        roots,
+        id,
+        None,
+    )
+    .unwrap()
+}
+
+fn launch_copy(roots: &CheatRuntimeRoots, id: &str) -> PathBuf {
+    roots
+        .approved_root
+        .join(workspace_name(id))
+        .join("retroarch/profile/retroarch.cfg")
+}
+
+/// The real start path: a successful start leaves the settings part of the
+/// journal waiting (a restart of EmuWiz during play recovers from it), and
+/// the ordinary end saves a setting changed during play, after the launch's
+/// own comparison, with no violation reported and nothing left behind.
+#[test]
+fn a_successful_start_keeps_the_settings_journal_and_the_end_saves_and_leaves_nothing() {
+    let world = World::new("journal-kept", true);
+    let id = unique("journal-kept");
+    let roots = own_roots(&world);
+    let _gone = RemoveLaunch(roots.approved_root.join(workspace_name(&id)));
+    let mut launched = quick_launch(&world, &id, &roots);
+    let root = roots.approved_root.join(workspace_name(&id));
+    let marker = crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
+    assert!(
+        marker
+            .settings_waiting
+            .as_ref()
+            .is_some_and(|part| part.waiting()),
+        "the journal must still hold the settings after a successful start"
+    );
+    // RetroArch saves a changed setting in the launch's copy on exit.
+    let copy = launch_copy(&roots, &id);
+    let text = fs::read_to_string(&copy).unwrap();
+    assert!(text.contains("video_driver = \"vulkan\""));
+    fs::write(
+        &copy,
+        text.replace("video_driver = \"vulkan\"", "video_driver = \"gl\""),
+    )
+    .unwrap();
+    wait_finished(&mut launched);
+    assert!(
+        fs::read_to_string(world.real_config())
+            .unwrap()
+            .contains("video_driver = \"gl\""),
+        "the setting changed during play is saved: {:?}",
+        receipt_of(&launched).unwrap().notes
+    );
+    assert!(!root.exists(), "nothing is left behind");
+    let receipt = receipt_of(&launched).unwrap();
+    assert!(receipt.errors.is_empty(), "{:?}", receipt.errors);
+    assert!(
+        receipt.state_checks.iter().all(|check| !matches!(
+            check.outcome,
+            crate::launch::cheat_runtime::StateCheckOutcome::Violation { .. }
+        )),
+        "{:?}",
+        receipt.state_checks
+    );
+}
+
+/// The opposite: somebody else changes retroarch.cfg during play; that is
+/// still reported by the launch's own comparison.
+#[test]
+fn a_change_by_someone_else_to_retroarch_cfg_during_play_is_still_reported() {
+    let world = World::new("someone-else", true);
+    let id = unique("someone-else");
+    let roots = own_roots(&world);
+    let _gone = RemoveLaunch(roots.approved_root.join(workspace_name(&id)));
+    let mut launched = quick_launch(&world, &id, &roots);
+    let mut text = fs::read_to_string(world.real_config()).unwrap();
+    text.push_str("video_vsync = \"true\"\n");
+    fs::write(world.real_config(), text).unwrap();
+    wait_finished(&mut launched);
+    let receipt = receipt_of(&launched).unwrap();
+    assert!(
+        !receipt.errors.is_empty(),
+        "a change made by someone else to the player's file must be reported"
+    );
+}
+
+/// Removes the pretend-open entry even when an assertion fails.
+struct PretendOpen(PathBuf);
+
+impl PretendOpen {
+    fn new(real: PathBuf) -> Self {
+        crate::cheat_finder::running_guard::PRETEND_OPEN
+            .lock()
+            .unwrap()
+            .push(real.clone());
+        Self(real)
+    }
+}
+
+impl Drop for PretendOpen {
+    fn drop(&mut self) {
+        if let Ok(mut open) = crate::cheat_finder::running_guard::PRETEND_OPEN.lock() {
+            open.retain(|path| path != &self.0);
+        }
+    }
+}
+
+/// Gives questions about `path` a process list of their own, with no
+/// RetroArch in it, until dropped.
+struct OwnProcessList {
+    path: PathBuf,
+    list: PathBuf,
+}
+
+impl OwnProcessList {
+    fn new(world: &World, name: &str, path: PathBuf) -> Self {
+        let list = world.root.join(name);
+        let process = list.join("900100");
+        fs::create_dir_all(process.join("fd")).unwrap();
+        fs::write(process.join("comm"), "bash").unwrap();
+        fs::write(process.join("cmdline"), "/bin/bash\0").unwrap();
+        fs::write(process.join("cgroup"), "0::/user.slice\n").unwrap();
+        crate::cheat_finder::running_guard::TEST_PROCESS_LISTS
+            .lock()
+            .unwrap()
+            .push((path.clone(), list.clone()));
+        Self { path, list }
+    }
+}
+
+impl Drop for OwnProcessList {
+    fn drop(&mut self) {
+        if let Ok(mut lists) = crate::cheat_finder::running_guard::TEST_PROCESS_LISTS.lock() {
+            lists.retain(|(path, _)| path != &self.path);
+        }
+    }
+}
+
+/// Another check reads the process list as the game ends. One that goes on
+/// leaves the settings waiting and the folder kept; one that ends in time
+/// changes nothing for the player.
+#[test]
+fn another_check_as_the_game_ends_delays_saving_the_settings_but_does_not_prevent_it() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    for goes_on in [true, false] {
+        let world = World::new(if goes_on { "busy-on" } else { "busy-ends" }, true);
+        let id = unique("busy");
+        let _gone = RemoveLaunch(workspace(&id));
+        let _folder = OwnProcessList::new(&world, "for-folder", workspace(&id));
+        let mut other = Some(scan_in_progress(
+            &world.settings_list.as_ref().unwrap().list,
+        ));
+        let mut launched = launch(&world, &selection(), &id).unwrap();
+        // A setting changed during play: without one there is nothing to save.
+        let copy = workspace(&id).join("retroarch/profile/retroarch.cfg");
+        let text = fs::read_to_string(&copy).unwrap();
+        fs::write(&copy, text.replace("\"vulkan\"", "\"gl\"")).unwrap();
+        let ends = if goes_on {
+            None
+        } else {
+            let other = other.take();
+            Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                drop(other);
+            }))
+        };
+        wait_finished(&mut launched);
+        let cleanup = receipt_of(&launched).unwrap().cleanup.clone();
+        if goes_on {
+            let CleanupOutcome::Failed { detail } = cleanup else {
+                panic!("the folder has to stay: {cleanup:?}")
+            };
+            assert!(
+                detail.contains(crate::launch::cheat_runtime::SETTINGS_WAIT),
+                "{detail}"
+            );
+            assert!(workspace(&id).exists());
+        } else {
+            assert_eq!(cleanup, CleanupOutcome::Completed);
+            assert!(!workspace(&id).exists());
+        }
+        let real = fs::read_to_string(world.real_config()).unwrap();
+        assert_eq!(real.contains("video_driver = \"gl\""), !goes_on, "{real}");
+        if let Some(ends) = ends {
+            ends.join().unwrap();
+        }
+        drop(other);
+    }
+}
+
+/// RetroArch had closed, and just before the settings are written it is
+/// asked again. Open again, or not to be told: nothing is written either way,
+/// the settings wait, and the player reads which of the two it was.
+#[test]
+fn a_check_without_an_answer_is_not_said_as_retroarch_open_again() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    for open_again in [true, false] {
+        let world = World::new(if open_again { "again" } else { "no-answer" }, true);
+        let id = unique("asked-again");
+        let roots = own_roots(&world);
+        let root = roots.approved_root.join(workspace_name(&id));
+        let _gone = RemoveLaunch(root.clone());
+        let before = fs::read_to_string(world.real_config()).unwrap();
+        // Another save of the same settings goes on, so the write waits.
+        let data = crate::app_dirs::data_dir().unwrap();
+        let writing = settings_writeback::lock_settings_file(&data, &world.real_config()).unwrap();
+        let mut launched = quick_launch(&world, &id, &roots);
+        let list = world.folder_lists.borrow().last().unwrap().list.clone();
+        let copy = launch_copy(&roots, &id);
+        let text = fs::read_to_string(&copy).unwrap();
+        fs::write(&copy, text.replace("\"vulkan\"", "\"gl\"")).unwrap();
+        {
+            let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
+                panic!("no session")
+            };
+            // The launch's comparisons are made once it is proven closed.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while session.receipt().state_checks.is_empty() {
+                session.poll();
+                assert!(Instant::now() < deadline, "the end was never reached");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let other = if open_again {
+            let process = list.join("900200");
+            fs::create_dir_all(process.join("fd")).unwrap();
+            fs::write(process.join("comm"), "retroarch").unwrap();
+            fs::write(process.join("cgroup"), "0::/user.slice\n").unwrap();
+            let line = format!("/usr/bin/retroarch\0--config\0{}\0", copy.display());
+            fs::write(process.join("cmdline"), line).unwrap();
+            None
+        } else {
+            Some(scan_in_progress(&list))
+        };
+        drop(writing);
+        wait_finished(&mut launched);
+        let notes = receipt_of(&launched).unwrap().notes.join("\n");
+        assert_eq!(notes.contains("open again"), open_again, "{notes}");
+        assert_eq!(notes.contains("could not check"), !open_again, "{notes}");
+        assert_eq!(fs::read_to_string(world.real_config()).unwrap(), before);
+        assert!(copy.exists(), "the settings are kept");
+        let marker =
+            crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
+        assert!(marker.settings_waiting.is_some_and(|part| part.waiting()));
+        drop(other);
+    }
+}
+
+/// While another check goes on, a launch is not taken for ended; it ends
+/// once that check has.
+#[test]
+fn a_launch_does_not_end_while_another_check_reads_the_process_list() {
+    use crate::memory_card_inventory::restore_guard::scan_in_progress;
+    let world = World::new("busy-end", true);
+    let id = unique("busy-end");
+    let _gone = RemoveLaunch(workspace(&id));
+    let folder = OwnProcessList::new(&world, "for-folder", workspace(&id));
+    let other = scan_in_progress(&folder.list);
+    let mut launched = launch(&world, &selection(), &id).unwrap();
+    let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
+        panic!("no session")
+    };
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        session.poll();
+        assert!(!session.is_finished(), "nothing said it had closed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(workspace(&id).exists());
+    drop(other);
+    wait_finished(&mut launched);
+    assert_eq!(
+        receipt_of(&launched).unwrap().cleanup,
+        CleanupOutcome::Completed
+    );
+}
+
+/// The player's own RetroArch is open when the game ends and a setting was
+/// changed: nothing is written, the launch folder and the copy stay, the
+/// settings part waits.
+#[test]
+fn the_players_own_retroarch_open_at_the_end_keeps_the_folder_and_the_settings() {
+    own_retroarch_open_at_the_end_waits(|copy| {
+        let text = fs::read_to_string(copy).unwrap();
+        fs::write(copy, text.replace("\"vulkan\"", "\"gl\"")).unwrap();
+    });
+}
+
+/// The same when it cannot be read whether a setting was changed: a link is
+/// not followed, even to the very same settings.
+#[test]
+fn settings_that_cannot_be_read_at_the_end_still_wait_while_retroarch_is_open() {
+    own_retroarch_open_at_the_end_waits(|copy| {
+        let same = copy.with_extension("elsewhere");
+        fs::rename(copy, &same).unwrap();
+        std::os::unix::fs::symlink(&same, copy).unwrap();
+    });
+}
+
+/// Writes a launch's copy the way RetroArch does when it closes: every
+/// setting anew, in another order, one it adds with nothing in it, a folder
+/// under home as `~/`. A setting with no value is nothing to save.
+fn write_anew(copy: &Path, video_driver: &str) {
+    write_anew_adding(copy, video_driver, "");
+}
+
+/// [`write_anew`], with the setting RetroArch adds holding `added`: with a
+/// value it is a setting the player's file lacks, which is saved.
+fn write_anew_adding(copy: &Path, video_driver: &str, added: &str) {
+    let home = std::env::var("HOME").unwrap();
+    let text = fs::read_to_string(copy).unwrap();
+    let at_launch = format!("screenshot_directory = \"{home}/shots\"");
+    assert!(text.contains(&at_launch), "{text}");
+    let mut lines: Vec<String> = text
+        .replace(&at_launch, "screenshot_directory = \"~/shots\"")
+        .replace("\"vulkan\"", &format!("\"{video_driver}\""))
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("a_setting_retroarch_adds = \"{added}\""));
+    lines.sort();
+    fs::write(copy, lines.join("\n") + "\n").unwrap();
+}
+
+/// A folder under home in the player's settings, spelled out.
+fn with_a_folder_under_home(world: &World) {
+    let home = std::env::var("HOME").unwrap();
+    let mut text = fs::read_to_string(world.real_config()).unwrap();
+    text.push_str(&format!("screenshot_directory = \"{home}/shots\"\n"));
+    fs::write(world.real_config(), text).unwrap();
+}
+
+/// One really changed setting among the ones written anew still waits.
+#[test]
+fn one_changed_setting_among_those_written_anew_still_waits() {
+    own_retroarch_open_at_the_end_waits(|copy| write_anew(copy, "gl"));
+}
+
+/// Without a changed setting there is nothing to save: the player's own open
+/// RetroArch does not hold up the end, and is not said to.
+#[test]
+fn no_changed_setting_ends_the_launch_although_the_players_own_retroarch_is_open() {
+    own_retroarch_open_at_the_end_does_not_matter(|_| {});
+}
+
+/// The same rewrite with one more setting that HAS a value, which the
+/// player's file lacks: that is something to save, so with the player's own
+/// RetroArch open it waits (and is saved after it closes, see
+/// `settings_from_play_are_saved_at_the_next_start_once_retroarch_has_closed`
+/// and `a_setting_missing_from_a_short_file_is_added_at_the_end`).
+#[test]
+fn a_setting_retroarch_adds_with_a_value_waits_while_the_players_own_retroarch_is_open() {
+    own_retroarch_open_at_the_end_waits(|copy| write_anew_adding(copy, "vulkan", "1"));
+}
+
+/// The same when RetroArch wrote its settings anew as it closed.
+#[test]
+fn settings_written_anew_without_a_change_end_the_launch_too() {
+    own_retroarch_open_at_the_end_does_not_matter(|copy| write_anew(copy, "vulkan"));
+}
+
+/// Plays with the player's own RetroArch open, `play` done to the launch's
+/// copy of the settings, and expects a finished launch.
+fn own_retroarch_open_at_the_end_does_not_matter(play: impl FnOnce(&Path)) {
+    let world = World::new("own-open-same", true);
+    with_a_folder_under_home(&world);
+    let id = unique("own-open-same");
+    let roots = own_roots(&world);
+    let root = roots.approved_root.join(workspace_name(&id));
+    let _gone = RemoveLaunch(root.clone());
+    let real = world.real_config();
+    let _open = PretendOpen::new(real.clone());
+    let before = fs::read(&real).unwrap();
+    let written = fs::metadata(&real).unwrap().modified().unwrap();
+    let mut launched = quick_launch(&world, &id, &roots);
+    play(&launch_copy(&roots, &id));
+    wait_finished(&mut launched);
+    let receipt = receipt_of(&launched).unwrap();
+    let notes = receipt.notes.join("\n");
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed, "{notes}");
+    assert!(
+        notes.contains("No RetroArch settings were changed"),
+        "{notes}"
+    );
+    assert!(!notes.contains("not saved"), "{notes}");
+    assert!(!root.exists(), "the launch folder is gone");
+    assert_eq!(fs::read(&real).unwrap(), before);
+    assert_eq!(fs::metadata(&real).unwrap().modified().unwrap(), written);
+}
+
+/// Plays with the player's own RetroArch open, `play` done to the launch's
+/// copy of the settings, and expects everything to wait.
+fn own_retroarch_open_at_the_end_waits(play: impl FnOnce(&Path)) {
+    let world = World::new("own-open", true);
+    with_a_folder_under_home(&world);
+    let id = unique("own-open");
+    let roots = own_roots(&world);
+    let _gone = RemoveLaunch(roots.approved_root.join(workspace_name(&id)));
+    let real = world.real_config();
+    let _open = PretendOpen::new(real.clone());
+    let before = fs::read_to_string(&real).unwrap();
+    let mut launched = quick_launch(&world, &id, &roots);
+    play(&launch_copy(&roots, &id));
+    let RetroArchCheatLaunch::WithCheats { session, .. } = &mut launched else {
+        panic!("no session")
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !session
+        .receipt()
+        .notes
+        .iter()
+        .any(|n| n.contains("not saved yet"))
+    {
+        session.poll();
+        assert!(Instant::now() < deadline, "the end was never reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let root = roots.approved_root.join(workspace_name(&id));
+    assert!(root.exists(), "the launch folder stays");
+    assert!(launch_copy(&roots, &id).exists());
+    assert_eq!(fs::read_to_string(&real).unwrap(), before);
+    let marker = crate::launch::cheat_runtime::read_journal(&roots.approved_root, &root).unwrap();
+    assert!(marker.settings_waiting.is_some_and(|part| part.waiting()));
 }
 
 #[test]

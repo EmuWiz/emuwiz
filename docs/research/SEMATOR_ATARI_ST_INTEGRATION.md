@@ -1,7 +1,7 @@
 # SemaTor Atari ST enhanced-runner research
 
 Research date: 2026-09-20<br>
-Authoritative EmuWiz source: `/home/davedap/emuwiz-main-release-fix`<br>
+Authoritative EmuWiz source: `/home/user/emuwiz-main-release-fix`<br>
 Research branch: `research/semator-atari-st`<br>
 Scope: research only; no production Rust, GUI, library media, or SemaTor files were changed.
 
@@ -321,7 +321,7 @@ stale or unverifiable manifest into an automatic enhanced-launch offer.
 
 The accessible existing catalogue evidence was inspected read-only and bounded:
 
-- `/home/davedap/.config/retroarch/playlists/Atari - ST.lpl`
+- `/home/user/.config/retroarch/playlists/Atari - ST.lpl`
 - 407 playlist entries were counted; disk files were not opened or hashed.
 - The playlist contains title-level evidence for seven SemaTor names:
   **Black Lamp, Return to Genesis, Time Bandit, Turrican II, Xenon, Xenon 2:

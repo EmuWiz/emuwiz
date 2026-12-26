@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod ratarmount;
 pub mod side_by_side;
 
 pub const MAX_DOWNLOAD_BYTES: usize = 1_073_741_824;
@@ -27,8 +28,9 @@ pub const MAX_RELEASE_METADATA_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 3;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PROGRESS_EVENTS: usize = 1024;
+const PROGRESS_STEP_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -278,6 +280,9 @@ pub struct ReleaseAsset {
     pub download_url: String,
     #[serde(default)]
     pub digest: Option<String>,
+    /// The size in bytes the release states for this file, if it does.
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +381,9 @@ impl EmulatorDownloadProgressReporter {
 #[derive(Clone, Copy)]
 pub struct EmulatorTransferContext<'a> {
     pub cancellation: Option<&'a EmulatorDownloadCancellation>,
+    /// Told how many bytes have arrived, and the total when the server gave
+    /// one, while the transfer runs.
+    pub progress: Option<&'a dyn Fn(u64, Option<u64>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,29 +510,13 @@ impl EmulatorDownloadTransport for HttpsEmulatorDownloadTransport {
             });
         }
         let mut reader = response.body_mut().as_reader();
-        let mut buffer = [0u8; DOWNLOAD_CHUNK_BYTES];
-        let mut received = 0u64;
-        loop {
-            if context
-                .cancellation
-                .is_some_and(EmulatorDownloadCancellation::is_cancelled)
-            {
-                return Err(DownloadError::Cancelled);
-            }
-            let count = reader
-                .read(&mut buffer)
-                .map_err(|error| DownloadError::Io(error.to_string()))?;
-            if count == 0 {
-                break;
-            }
-            received = received.saturating_add(count as u64);
-            if received > maximum_bytes {
-                return Err(DownloadError::TooLarge);
-            }
-            destination
-                .write_all(&buffer[..count])
-                .map_err(|error| DownloadError::Io(error.to_string()))?;
-        }
+        let received = transfer_body(
+            &mut reader,
+            destination,
+            maximum_bytes,
+            content_length,
+            context,
+        )?;
         if let Some(expected) = content_length
             && expected != received
         {
@@ -536,6 +528,52 @@ impl EmulatorDownloadTransport for HttpsEmulatorDownloadTransport {
             location,
             bytes_received: received,
         })
+    }
+}
+
+/// Copies one response body to `destination` within `maximum_bytes`, asking
+/// for a cancel before every piece and saying how far it is: once for every
+/// hundredth of a known size (never more often than every piece), otherwise
+/// once for every 4 MiB, so the later phases always still fit the reporter.
+fn transfer_body(
+    reader: &mut dyn Read,
+    destination: &mut dyn Write,
+    maximum_bytes: u64,
+    total: Option<u64>,
+    context: EmulatorTransferContext<'_>,
+) -> Result<u64, DownloadError> {
+    let step = total.map_or(PROGRESS_STEP_BYTES, |total| {
+        (total / 100).max(DOWNLOAD_CHUNK_BYTES as u64)
+    });
+    let mut buffer = [0u8; DOWNLOAD_CHUNK_BYTES];
+    let mut received = 0u64;
+    let mut next_report = step;
+    loop {
+        if context
+            .cancellation
+            .is_some_and(EmulatorDownloadCancellation::is_cancelled)
+        {
+            return Err(DownloadError::Cancelled);
+        }
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| DownloadError::Io(error.to_string()))?;
+        if count == 0 {
+            return Ok(received);
+        }
+        received = received.saturating_add(count as u64);
+        if received > maximum_bytes {
+            return Err(DownloadError::TooLarge);
+        }
+        destination
+            .write_all(&buffer[..count])
+            .map_err(|error| DownloadError::Io(error.to_string()))?;
+        if let Some(progress) = context.progress
+            && received >= next_report
+        {
+            progress(received, total);
+            next_report = received.saturating_add(step);
+        }
     }
 }
 
@@ -663,6 +701,8 @@ pub struct EmulatorDownloadPlan {
     /// The raw upstream digest string as published, retained for the
     /// receipt/provenance.
     pub upstream_digest: Option<String>,
+    /// The download's size in bytes as the release states it (shown only).
+    pub asset_size: Option<u64>,
     /// Where the validated AppImage will be installed:
     /// `<root>/emulators/<id>/<installed_binary>`. Not created here.
     pub destination_path: PathBuf,
@@ -752,6 +792,7 @@ pub fn resolve_download_plan(
         asset_url: asset.download_url,
         expected_sha256,
         upstream_digest: asset.digest,
+        asset_size: asset.size,
         destination_path,
         selection_policy: options.release_policy,
         replaces_existing_managed,
@@ -1000,6 +1041,16 @@ fn download_with_redirects(
         EndpointKind::Metadata => MAX_RELEASE_METADATA_BYTES as u64,
         EndpointKind::Asset => MAX_DOWNLOAD_BYTES as u64,
     };
+    let arrived = |received: u64, total: Option<u64>| {
+        report(
+            options,
+            EmulatorDownloadProgressPhase::Downloading,
+            None,
+            None,
+            received,
+            total,
+        );
+    };
     let mut current = initial_url.to_string();
     let mut visited = HashSet::new();
     for redirect_count in 0..=MAX_REDIRECTS {
@@ -1016,6 +1067,9 @@ fn download_with_redirects(
             destination,
             EmulatorTransferContext {
                 cancellation: options.cancellation.as_ref(),
+                // Only the file itself: the look-up before it is not a download.
+                progress: matches!(kind, EndpointKind::Asset)
+                    .then_some(&arrived as &dyn Fn(u64, Option<u64>)),
             },
         )?;
         if (300..400).contains(&response.status) {
@@ -1156,9 +1210,11 @@ pub fn select_x86_64_asset(
             asset.name.starts_with(prefix)
                 && (lower.ends_with(".appimage") || lower.ends_with(".appimage.x86_64"))
                 && (lower.contains("x86_64") || lower.contains("x64"))
-                && !["arm", "aarch64", "debug", "zsync", "checksum", "sha256"]
-                    .iter()
-                    .any(|bad| lower.contains(bad))
+                && ![
+                    "arm", "aarch64", "debug", "dbg", "zsync", "checksum", "sha256",
+                ]
+                .iter()
+                .any(|bad| lower.contains(bad))
         })
         .cloned()
         .collect();
@@ -1607,6 +1663,7 @@ mod tests {
 
     fn asset(digest: Option<String>) -> ReleaseAsset {
         ReleaseAsset {
+            size: None,
             name: "pcsx2-x86_64.AppImage".into(),
             download_url:
                 "https://github.com/PCSX2/pcsx2/releases/download/v1.2.3/pcsx2-x86_64.AppImage"
@@ -1772,6 +1829,7 @@ mod tests {
             let assets: Vec<ReleaseAsset> = names
                 .iter()
                 .map(|name| ReleaseAsset {
+                    size: None,
                     name: (*name).into(),
                     download_url: format!("https://github.com/{repo}/releases/download/x/{name}"),
                     digest: None,
@@ -1787,12 +1845,14 @@ mod tests {
     fn asset_selection_rejects_wrong_architecture_and_unexpected_names() {
         let assets = vec![
             ReleaseAsset {
+                size: None,
                 name: "pcsx2-arm64.AppImage".into(),
                 download_url:
                     "https://github.com/PCSX2/pcsx2/releases/download/x/pcsx2-arm64.AppImage".into(),
                 digest: None,
             },
             ReleaseAsset {
+                size: None,
                 name: "pcsx2-debug-x86_64.AppImage".into(),
                 download_url:
                     "https://github.com/PCSX2/pcsx2/releases/download/x/pcsx2-debug-x86_64.AppImage"
@@ -1825,6 +1885,7 @@ mod tests {
     #[test]
     fn missing_linux_asset_is_refused_instead_of_using_an_archive_or_other_architecture() {
         let assets = vec![ReleaseAsset {
+            size: None,
             name: "pcsx2-arm64.tar.xz".into(),
             download_url: "https://github.com/PCSX2/pcsx2/releases/download/v1/pcsx2-arm64.tar.xz"
                 .into(),
@@ -1879,6 +1940,7 @@ mod tests {
     #[test]
     fn valid_asset_is_selected_only_from_allowlisted_https_hosts() {
         let assets = vec![ReleaseAsset {
+            size: None,
             name: "pcsx2-x86_64.AppImage".into(),
             download_url:
                 "https://github.com/PCSX2/pcsx2/releases/download/x/pcsx2-x86_64.AppImage".into(),
@@ -1993,7 +2055,10 @@ mod tests {
                     "https://example.test/asset",
                     4,
                     &mut Vec::new(),
-                    EmulatorTransferContext { cancellation: None }
+                    EmulatorTransferContext {
+                        cancellation: None,
+                        progress: None,
+                    }
                 )
                 .unwrap_err(),
             DownloadError::TooLarge
@@ -2010,7 +2075,10 @@ mod tests {
                     "https://example.test/asset",
                     4,
                     &mut Vec::new(),
-                    EmulatorTransferContext { cancellation: None }
+                    EmulatorTransferContext {
+                        cancellation: None,
+                        progress: None,
+                    }
                 )
                 .unwrap_err(),
             DownloadError::TooLarge
@@ -2207,6 +2275,79 @@ mod tests {
         assert!(!root.path().join("emulators").exists());
     }
 
+    /// Sends its body through the same copy loop as the real transport.
+    struct PiecewiseTransport(MockTransport);
+    impl EmulatorDownloadTransport for PiecewiseTransport {
+        fn get(
+            &self,
+            url: &str,
+            maximum_bytes: u64,
+            destination: &mut dyn Write,
+            context: EmulatorTransferContext<'_>,
+        ) -> Result<EmulatorHttpResponse, DownloadError> {
+            let mut body = Vec::new();
+            let mut response = self.0.get(url, maximum_bytes, &mut body, context)?;
+            response.bytes_received = transfer_body(
+                &mut body.as_slice(),
+                destination,
+                maximum_bytes,
+                response.content_length,
+                context,
+            )?;
+            Ok(response)
+        }
+    }
+
+    /// Seen in the window on 2026-12-25: an installation said only "Working
+    /// on it" for its whole length, because no byte was reported between the
+    /// start of the download and its end.
+    #[test]
+    fn a_running_download_says_how_much_has_arrived_and_of_how_much() {
+        let root = tempfile::tempdir().unwrap();
+        let body = image();
+        let size = body.len() as u64;
+        let mut response = asset_response(body);
+        response.content_length = Some(size);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&events);
+        let options = EmulatorDownloadOptions {
+            progress: Some(EmulatorDownloadProgressReporter::new(move |event| {
+                observed.lock().unwrap().push(event);
+            })),
+            ..Default::default()
+        };
+        download_and_install_appimage(
+            root.path(),
+            spec(),
+            &PiecewiseTransport(MockTransport::new(vec![
+                metadata_response(&release(vec![asset(None)])),
+                response,
+            ])),
+            &options,
+        )
+        .unwrap();
+        let events = events.lock().unwrap();
+        let arrived: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.phase == EmulatorDownloadProgressPhase::Downloading
+                    && event.bytes_received > 0
+            })
+            .collect();
+        assert!(arrived.len() > 1, "{arrived:?}");
+        assert!(arrived.len() <= 101, "{}", arrived.len());
+        assert!(arrived.iter().all(|event| event.total_bytes == Some(size)));
+        assert!(
+            arrived
+                .windows(2)
+                .all(|pair| pair[0].bytes_received < pair[1].bytes_received)
+        );
+        assert_eq!(
+            events.last().unwrap().phase,
+            EmulatorDownloadProgressPhase::Complete
+        );
+    }
+
     #[test]
     fn progress_events_follow_resolution_selection_download_validation_installation() {
         let root = tempfile::tempdir().unwrap();
@@ -2388,6 +2529,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let old_bytes = image();
         let plan = EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: "pcsx2".into(),
             display_name: "PCSX2".into(),
             distribution: EmulatorDistribution::GithubAppImage,
@@ -2469,6 +2611,7 @@ mod tests {
             ..Default::default()
         };
         let plan = EmulatorDownloadPlan {
+            asset_size: None,
             emulator_id: "pcsx2".into(),
             display_name: "PCSX2".into(),
             distribution: EmulatorDistribution::GithubAppImage,

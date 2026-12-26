@@ -22,7 +22,12 @@ use crate::ui::page_kit;
 pub(super) struct Summary {
     pub asked: usize,
     pub verified: usize,
+    /// Of those, the discs whose content matches exactly and only the cue
+    /// sheet differs.
+    pub cue_sheet_differs: usize,
     pub not_in_catalogue: usize,
+    /// Of those, the games an installed list that is not in use may name.
+    pub in_unused_catalogue: usize,
     pub need_choice: usize,
     /// Plain reasons a game could not be checked, with how many.
     pub waiting: Vec<(String, usize)>,
@@ -39,6 +44,9 @@ pub(super) enum GameOutcome {
     NotInCatalogue,
     /// The file fits more than one catalogue entry; EmuWiz never guesses.
     FitsSeveral,
+    /// No list in use names it, but installed lists that only a person
+    /// chooses have an entry with its title (cover discs, multimedia...).
+    InUnusedCatalogue(Vec<String>),
     /// Could not be checked, in plain words (a catalogue is missing, the
     /// drive is away, ...).
     Waiting(String),
@@ -53,8 +61,15 @@ impl GameOutcome {
     pub fn row_text(&self) -> String {
         match self {
             Self::NotInCatalogue => {
-                "Checked: no catalogue entry matches this file, so it is not renamed".into()
+                "Checked: it is not in any installed catalogue, so it is not renamed".into()
             }
+            Self::InUnusedCatalogue(lists) => format!(
+                "Not named: the lists EmuWiz uses for this system do not have it. {} an installed list you have not chosen, so it may be named once you choose it in DAT Catalogues",
+                match lists.as_slice() {
+                    [one] => format!("\u{201c}{one}\u{201d} is"),
+                    _ => format!("{} installed lists you have not chosen are", lists.len()),
+                }
+            ),
             Self::FitsSeveral => {
                 "Checked: the file fits more than one catalogue entry, so it is not renamed".into()
             }
@@ -72,10 +87,24 @@ impl Summary {
         if self.verified > 0 {
             parts.push(format!("{} checked and named", games(self.verified)));
         }
+        if self.cue_sheet_differs > 0 {
+            parts.push(format!(
+                "{} of them: {} (the cue sheet is left as it is)",
+                self.cue_sheet_differs,
+                archivefs_core::dat::library_identity_summary::CUE_SHEET_DIFFERS_WORDS
+                    .to_lowercase()
+            ));
+        }
         if self.not_in_catalogue > 0 {
             parts.push(format!(
                 "{} not found in the catalogue",
                 games(self.not_in_catalogue)
+            ));
+        }
+        if self.in_unused_catalogue > 0 {
+            parts.push(format!(
+                "{} may be named by an installed list you have not chosen (DAT Catalogues)",
+                games(self.in_unused_catalogue)
             ));
         }
         if self.need_choice > 0 {
@@ -144,7 +173,11 @@ impl CheckGames {
     pub fn is_settled(&self, path: &Path) -> bool {
         matches!(
             self.outcome_of(path),
-            Some(GameOutcome::NotInCatalogue | GameOutcome::FitsSeveral)
+            Some(
+                GameOutcome::NotInCatalogue
+                    | GameOutcome::FitsSeveral
+                    | GameOutcome::InUnusedCatalogue(_)
+            )
         )
     }
 
@@ -275,6 +308,11 @@ fn check_now(
         &progress,
     )?;
     summary.stopped = result.stopped;
+    summary.cue_sheet_differs = ids
+        .iter()
+        .filter_map(|(_, id)| *id)
+        .filter(|id| result.cue_sheet_differs.contains(id))
+        .count();
     for (path, id) in &ids {
         let outcome = match id.and_then(|id| result.games.get(&id)) {
             None => Some(GameOutcome::Waiting("it is not in the library".into())),
@@ -285,6 +323,10 @@ fn check_now(
             Some(GameVerdict::NoMatchInInstalled) => {
                 summary.not_in_catalogue += 1;
                 Some(GameOutcome::NotInCatalogue)
+            }
+            Some(GameVerdict::InUnusedCatalogue { catalogues }) => {
+                summary.in_unused_catalogue += 1;
+                Some(GameOutcome::InUnusedCatalogue(catalogues.clone()))
             }
             Some(GameVerdict::NeedsChoice) => {
                 summary.need_choice += 1;
@@ -416,6 +458,153 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
     pressed
 }
 
+/// The systems whose games a finished check could not name because no
+/// installed catalogue covers them, in the words a person uses.
+pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
+    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+        summary
+            .per_game
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+            .map(|(path, _)| state.platform_of(path))
+    });
+    let known = state.no_catalogue_for.iter().map(String::as_str);
+    let mut systems: Vec<String> = from_check
+        .chain(known)
+        .filter(|platform| !platform.is_empty())
+        .map(|platform| archivefs_core::platform::display_name_for(platform).to_owned())
+        .collect();
+    systems.sort();
+    systems.dedup();
+    systems
+}
+
+/// The first such system as the library stores it, to open the catalogue page
+/// on exactly that system.
+pub(super) fn first_system_without_catalogue(state: &RuleState) -> Option<String> {
+    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+        summary
+            .per_game
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+            .map(|(path, _)| state.platform_of(path))
+    });
+    let known = state.no_catalogue_for.iter().map(String::as_str);
+    let mut systems: Vec<&str> = from_check
+        .chain(known)
+        .filter(|platform| !platform.is_empty())
+        .collect();
+    systems.sort_unstable();
+    systems.first().map(|system| (*system).to_owned())
+}
+
+/// One sentence for a dead end (no catalogue for these games' system) and the
+/// way out: the page where catalogues are added. The rename choices stay
+/// here, so the way back is the sidebar's Rename Games.
+pub(super) fn no_catalogue_sentence(systems: &[String]) -> String {
+    let which = match systems {
+        [] => "these games' systems".to_owned(),
+        [one] => one.clone(),
+        several => several.join(", "),
+    };
+    format!(
+        "EmuWiz needs a list of exact game names for {which} to name these games. Add it in DAT Catalogues, then come back to Rename Games; your choices here are kept."
+    )
+}
+
+/// Shows that sentence with the button; true when the button is pressed.
+pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
+    let systems = systems_without_catalogue(state);
+    if systems.is_empty() && !needs_a_catalogue(state) {
+        return false;
+    }
+    ui.label(no_catalogue_sentence(&systems));
+    let label = match systems.as_slice() {
+        [one] => format!("Open DAT Catalogues for {one}"),
+        _ => "Open DAT Catalogues".to_owned(),
+    };
+    page_kit::primary_button(ui, &label).clicked()
+}
+
+/// What works without a catalogue, next to the way to get one: naming by
+/// tidying the names the files already have. True when pressed.
+pub(super) fn show_tidy_alternative(ui: &mut egui::Ui, state: &RuleState) -> bool {
+    if !needs_a_catalogue(state) {
+        return false;
+    }
+    ui.label(TIDY_SENTENCE);
+    page_kit::secondary_button(ui, "Tidy up names instead").clicked()
+}
+
+/// Said with the alternative: it needs no list, and changes only what is
+/// typed wrong in the names, never which game a file is.
+pub(super) const TIDY_SENTENCE: &str = "Without a catalogue EmuWiz cannot give these games their exact names. You can still tidy the names they have (spacing, underscores, stray marks); nothing is looked up and nothing is guessed.";
+
+/// A check already found that these games' system has no catalogue: checking
+/// again would say the same, so the page offers the way to get one instead.
+pub(super) fn needs_a_catalogue(state: &RuleState) -> bool {
+    state_has_needs_catalogue(state) || known_without_catalogue(state)
+}
+
+/// What is installed already says that no catalogue covers any of these
+/// games' systems: said before the check, which could only say the same.
+fn known_without_catalogue(state: &RuleState) -> bool {
+    // Games whose system is not known yet cannot have a catalogue named for
+    // them: they are left out of the count either way.
+    let mut known = state
+        .platforms
+        .values()
+        .filter(|platform| {
+            !platform.is_empty() && *platform != crate::gui_v2::library::UNKNOWN_PLATFORM
+        })
+        .peekable();
+    known.peek().is_some() && known.all(|platform| state.no_catalogue_for.contains(platform))
+}
+
+/// The systems among `platforms` that no installed catalogue covers; empty
+/// when the installed list cannot be read, because nothing is then proven.
+pub(super) fn systems_with_no_catalogue_installed<'a>(
+    platforms: impl Iterator<Item = &'a String>,
+) -> std::collections::BTreeSet<String> {
+    use archivefs_core::dat::catalogue_support::{CatalogueSupport, platform_catalogue_support};
+    let Some(inventory) = crate::dat_catalogue_picker::reference_inventory() else {
+        return Default::default();
+    };
+    let failed = std::collections::BTreeSet::new();
+    platforms
+        .filter(|platform| {
+            !platform.is_empty() && platform.as_str() != crate::gui_v2::library::UNKNOWN_PLATFORM
+        })
+        .filter(|platform| {
+            platform_catalogue_support(platform, &inventory, &failed).state
+                != CatalogueSupport::InstalledWorking
+        })
+        .cloned()
+        .collect()
+}
+
+/// Mr Wizzy's line for that dead end: it agrees with what the check just said.
+pub(super) fn no_catalogue_wizzy_line(unchecked: usize) -> String {
+    format!(
+        "I can't name {} yet: there is no catalogue for {} system. Add one under DAT Catalogues, then check again.",
+        if unchecked == 1 {
+            "this game"
+        } else {
+            "these games"
+        },
+        if unchecked == 1 { "its" } else { "their" },
+    )
+}
+
+fn state_has_needs_catalogue(state: &RuleState) -> bool {
+    state.check_games.summary.as_ref().is_some_and(|summary| {
+        summary
+            .per_game
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, GameOutcome::NeedsCatalogue(_)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +626,58 @@ mod tests {
             Summary::default().line(),
             "Nothing new was found for these games."
         );
+    }
+
+    /// A game that only an unchosen installed list names is told so, in words
+    /// that say what to do; it is settled (not offered for checking again).
+    #[test]
+    fn a_game_an_unchosen_list_names_says_which_list() {
+        let one = GameOutcome::InUnusedCatalogue(vec!["Amiga CD32 - Coverdiscs".into()]);
+        let text = one.row_text();
+        assert!(
+            text.contains(
+                "\u{201c}Amiga CD32 - Coverdiscs\u{201d} is an installed list you have not chosen"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("no catalogue entry matches"), "{text}");
+        let mut checks = CheckGames::default();
+        let path = PathBuf::from("/g/x.zip");
+        checks.outcomes.insert(path.clone(), one);
+        assert!(checks.is_settled(&path));
+        let line = Summary {
+            in_unused_catalogue: 9,
+            not_in_catalogue: 4,
+            ..Default::default()
+        }
+        .line();
+        assert!(
+            line.contains("9 games may be named by an installed list you have not chosen"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn discs_that_differ_only_in_the_cue_sheet_are_counted_apart() {
+        let line = Summary {
+            verified: 55,
+            cue_sheet_differs: 52,
+            ..Default::default()
+        }
+        .line();
+        assert!(line.contains("55 games checked and named"), "{line}");
+        assert!(
+            line.contains(
+                "52 of them: disc content matches the catalogue exactly; only the cue sheet differs"
+            ),
+            "{line}"
+        );
+        let none = Summary {
+            verified: 3,
+            ..Default::default()
+        }
+        .line();
+        assert!(!none.contains("cue sheet"), "{none}");
     }
 
     #[test]
@@ -506,7 +747,7 @@ mod tests {
                 .outcome_of(&none)
                 .unwrap()
                 .row_text()
-                .starts_with("Checked: no catalogue entry matches")
+                .starts_with("Checked: it is not in any installed catalogue")
         );
         assert!(checks.outcome_of(Path::new("/g/other.dsk")).is_none());
     }
@@ -521,6 +762,7 @@ mod tests {
             current: name.into(),
             proposed: None,
             candidates: Vec::new(),
+            agreed: None,
             preview: Err(NO_VERIFIED_NAME.into()),
         };
         let rows = vec![row("/g/a.gbc"), row("/g/b.gbc"), row("/g/c.gbc")];
@@ -550,5 +792,110 @@ mod tests {
         );
         assert!(line.contains("Check them now, then rename."), "{line}");
         assert!(wizzy_line(1, None).starts_with("This game isn't checked"));
+    }
+}
+
+#[cfg(test)]
+mod no_catalogue_tests {
+    use super::*;
+
+    #[test]
+    fn the_dead_end_sentence_names_the_system_and_the_way_back() {
+        let said = no_catalogue_sentence(&["Game Boy".to_owned()]);
+        assert!(said.contains("Game Boy"), "{said}");
+        assert!(said.contains("DAT Catalogues"), "{said}");
+        assert!(said.contains("come back to Rename Games"), "{said}");
+        assert!(no_catalogue_sentence(&[]).contains("these games' systems"));
+        let several = no_catalogue_sentence(&["Game Boy".into(), "NES".into()]);
+        assert!(several.contains("Game Boy, NES"), "{several}");
+    }
+
+    #[test]
+    fn nothing_is_said_before_a_check_found_a_missing_catalogue() {
+        let state = RuleState::default();
+        assert!(systems_without_catalogue(&state).is_empty());
+        assert!(!state_has_needs_catalogue(&state));
+    }
+}
+
+#[cfg(test)]
+mod first_system_tests {
+    use super::*;
+
+    #[test]
+    fn no_system_is_named_before_a_check_found_a_missing_catalogue() {
+        assert_eq!(first_system_without_catalogue(&RuleState::default()), None);
+    }
+}
+
+#[cfg(test)]
+mod dead_end_words_tests {
+    use super::*;
+
+    #[test]
+    fn mr_wizzy_agrees_with_the_check_instead_of_asking_for_it_again() {
+        let line = no_catalogue_wizzy_line(3);
+        assert!(
+            line.contains("there is no catalogue for their system"),
+            "{line}"
+        );
+        assert!(!line.contains("Check them now"), "{line}");
+        assert!(no_catalogue_wizzy_line(1).contains("its system"));
+    }
+
+    #[test]
+    fn nothing_needs_a_catalogue_before_a_check_has_run() {
+        assert!(!needs_a_catalogue(&RuleState::default()));
+    }
+
+    #[test]
+    fn the_not_ready_hint_does_not_name_a_button_that_is_not_there() {
+        let hint = super::super::view::rename_blocked_reason_for_tests();
+        assert!(!hint.contains("Press Check names"), "{hint}");
+    }
+}
+
+#[cfg(test)]
+mod tidy_alternative_tests {
+    use super::*;
+
+    #[test]
+    fn the_alternative_is_plain_about_what_it_does_and_does_not_do() {
+        assert!(TIDY_SENTENCE.contains("nothing is guessed"));
+        assert!(TIDY_SENTENCE.contains("Without a catalogue"));
+    }
+}
+
+#[cfg(test)]
+mod known_before_the_check_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_claimed_when_no_game_is_listed() {
+        assert!(!needs_a_catalogue(&RuleState::default()));
+        assert!(systems_without_catalogue(&RuleState::default()).is_empty());
+    }
+
+    #[test]
+    fn a_system_known_to_have_none_is_named_before_any_check() {
+        let mut state = RuleState::default();
+        state.platforms.insert(
+            std::path::PathBuf::from("/g/a.zip"),
+            "Amiga CD32".to_owned(),
+        );
+        state.no_catalogue_for.insert("Amiga CD32".to_owned());
+        assert!(needs_a_catalogue(&state));
+        assert_eq!(
+            first_system_without_catalogue(&state).as_deref(),
+            Some("Amiga CD32")
+        );
+        state.platforms.insert(
+            std::path::PathBuf::from("/g/b.nes"),
+            "Nintendo Entertainment System".to_owned(),
+        );
+        assert!(
+            !needs_a_catalogue(&state),
+            "a system with a catalogue still gets its check"
+        );
     }
 }

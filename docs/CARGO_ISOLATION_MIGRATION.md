@@ -25,7 +25,7 @@ misleading results. Because the environment variable beats any project config, a
  alias updateemu='~/bin/update-emulators'
 
 -# EmuWiz shared Rust build cache
--export CARGO_TARGET_DIR=/home/davedap/.cache/emuwiz-cargo-target
+-export CARGO_TARGET_DIR=/home/user/.cache/emuwiz-cargo-target
 +# EmuWiz Cargo builds: do NOT export CARGO_TARGET_DIR here. Each worktree builds into its
 +# own target through scripts/cargo-iso (see AGENTS.md).
  export CARGO_INCREMENTAL=0
@@ -39,7 +39,7 @@ removed):
 +++ ~/.cargo/config.toml (proposed: file removed, empty)
 @@ -1,2 +0,0 @@
 -[build]
--target-dir = "/home/davedap/.cache/emuwiz-cargo-target"
+-target-dir = "/home/user/.cache/emuwiz-cargo-target"
 ```
 
 Effect on other Rust projects: this global file applies to every Cargo project for this

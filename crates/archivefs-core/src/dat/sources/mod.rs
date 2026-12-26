@@ -36,10 +36,12 @@
 //! preferences file, through the shared durable-write path. Removing a source
 //! removes a registry entry and nothing else.
 
+pub(crate) mod archive_reads;
 pub mod audit_cache;
 pub mod audit_run;
 pub mod audit_targets;
 pub mod auto_validate;
+pub mod change;
 pub mod config;
 pub mod recognition;
 pub mod removed;
@@ -53,6 +55,7 @@ use serde::{Deserialize, Serialize};
 use crate::dat::model::DatEcosystem;
 
 pub use crate::dat::policy::{DatPolicyConfig, default_dat_policy};
+pub use change::{ListChange, TakenOut};
 pub use config::{
     DatSourceConfigEntry, DatSourcesConfig, DatSourcesRevision, DatSourcesSaveError,
     default_dat_sources_config_path, load_dat_sources_config_default, load_dat_sources_config_from,
@@ -336,13 +339,11 @@ impl DatSourceHealth {
     /// `size:seconds:nanoseconds` of the observation this record was made
     /// with, or `None` when the file was not observed.
     pub fn observation(&self) -> Option<String> {
-        let size = self.observed_size_bytes?;
-        let modified = self.observed_modified_unix_seconds?;
-        Some(format!(
-            "{size}:{modified}:{}",
-            self.observed_modified_subsec_nanos
-                .map_or_else(|| "-".to_string(), |nanos| nanos.to_string())
-        ))
+        observation_of(
+            self.observed_size_bytes,
+            self.observed_modified_unix_seconds,
+            self.observed_modified_subsec_nanos,
+        )
     }
 
     /// The header this record's own validation read, if it is still the one
@@ -487,6 +488,7 @@ impl DatSourceEntry {
         self.platform = platform;
         self.platform_recognised_from = None;
         self.recognition_receipt = None;
+        self.name_if_nameless();
     }
 
     /// Who set `platform`, from what is saved with it. Never guessed: a
@@ -537,6 +539,43 @@ impl DatSourceEntry {
             health: DatSourceHealth::default(),
             unknown_fields: toml::Table::new(),
         }
+    }
+
+    /// Takes what a check of the file found, and with it a name a person can
+    /// read when the entry has none.
+    pub fn set_health(&mut self, health: DatSourceHealth) {
+        self.health = health;
+        self.name_if_nameless();
+    }
+
+    /// A checksum in place of a name (a file kept under its checksum has no
+    /// other) tells a person nothing: the name inside the file does, or where
+    /// the list comes from and its system.
+    pub(super) fn name_if_nameless(&mut self) {
+        if self.display_name != UNNAMED_CATALOGUE && !is_checksum(&self.display_name) {
+            return;
+        }
+        let header = self.health.current_header();
+        let inside = header
+            .and_then(|header| header.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !is_checksum(name));
+        let source = header.and_then(|header| header.ecosystem);
+        // A software list has only a short code inside, like "gx4000".
+        let inside = inside.filter(|_| source != Some(DatEcosystem::MAMESoftwareList));
+        self.display_name = match (inside, source, self.platform_display()) {
+            (Some(name), ..) => fitting_name(name.to_string()),
+            (None, Some(source), Some(system)) => {
+                let source = source.label();
+                let list = if source.ends_with("list") {
+                    ""
+                } else {
+                    " list"
+                };
+                fitting_name(format!("{source}{list} for {system}"))
+            }
+            _ => UNNAMED_CATALOGUE.to_string(),
+        };
     }
 
     /// The assigned platform's display name, or `None` when unassigned.
@@ -651,10 +690,37 @@ impl UnresolvedDatSetting {
     }
 }
 
+/// `size:seconds:nanoseconds`, or `None` when the file was not observed.
+fn observation_of(size: Option<u64>, seconds: Option<i64>, nanos: Option<u32>) -> Option<String> {
+    let (size, seconds) = (size?, seconds?);
+    let nanos = nanos.map_or_else(|| "-".to_string(), |nanos| nanos.to_string());
+    Some(format!("{size}:{seconds}:{nanos}"))
+}
+
+/// Names one state of a list. Every change gives a new one; a copy keeps it,
+/// as it holds the same.
+#[derive(Debug, Clone, Copy)]
+struct Revision(u64);
+
+impl Default for Revision {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Lists are compared by what they hold.
+impl PartialEq for Revision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// The registered DAT sources, the DAT matching policy, and everything in the
 /// file this build kept but did not interpret.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DatSourceRegistry {
+    revision: Revision,
     entries: Vec<DatSourceEntry>,
     /// The DAT matching policy, carried through load/edit/save like any other
     /// user preference. `Default` means the safe defaults apply.
@@ -678,6 +744,7 @@ impl DatSourceRegistry {
     /// first present but unreachable.
     pub fn from_config(config: &DatSourcesConfig) -> (Self, Vec<String>) {
         let mut registry = Self {
+            revision: Revision::default(),
             entries: Vec::new(),
             policy: config.policy.clone().unwrap_or_default(),
             removed: config
@@ -745,6 +812,15 @@ impl DatSourceRegistry {
         }
     }
 
+    /// The same number means the same contents; a change gives a new number.
+    pub fn revision(&self) -> u64 {
+        self.revision.0
+    }
+
+    fn changed(&mut self) {
+        self.revision = Revision::default();
+    }
+
     /// The DAT matching policy.
     pub fn policy(&self) -> &DatPolicyConfig {
         &self.policy
@@ -752,6 +828,7 @@ impl DatSourceRegistry {
 
     /// The DAT matching policy, for editing a draft registry.
     pub fn policy_mut(&mut self) -> &mut DatPolicyConfig {
+        self.changed();
         &mut self.policy
     }
 
@@ -817,6 +894,7 @@ impl DatSourceRegistry {
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut DatSourceEntry> {
+        self.changed();
         self.entries.iter_mut().find(|entry| entry.id == id)
     }
 
@@ -829,6 +907,7 @@ impl DatSourceRegistry {
         self.check_new(&entry)?;
         validate_dat_path(&entry.path, entry.kind)
             .map_err(|refusal| DatRegistryError::Path { refusal })?;
+        self.changed();
         self.entries.push(entry);
         Ok(())
     }
@@ -838,6 +917,7 @@ impl DatSourceRegistry {
     /// it was added, and comes back as it was.
     pub fn put_back(&mut self, entry: DatSourceEntry) -> Result<(), DatRegistryError> {
         self.check_new(&entry)?;
+        self.changed();
         self.entries.push(entry);
         Ok(())
     }
@@ -875,6 +955,7 @@ impl DatSourceRegistry {
     /// it was.
     pub fn remove(&mut self, id: &str) -> Option<DatSourceEntry> {
         let index = self.entries.iter().position(|entry| entry.id == id)?;
+        self.changed();
         Some(self.entries.remove(index))
     }
 
@@ -1015,6 +1096,26 @@ pub fn suggest_display_name(path: &Path) -> String {
     if name.is_empty() {
         name = "DAT source".to_string();
     }
+    if is_checksum(&name) {
+        name = UNNAMED_CATALOGUE.to_string();
+    }
+    fitting_name(name)
+}
+
+/// What a catalogue is called until its name is known.
+pub const UNNAMED_CATALOGUE: &str = "One of your catalogues";
+
+/// Whether `name` is an MD5, SHA-1 or SHA-256, alone or as a file's name.
+pub fn is_checksum(name: &str) -> bool {
+    let name = name.trim();
+    let bare = match name.rsplit_once('.') {
+        Some((bare, ending)) if ending.len() <= 4 => bare,
+        _ => name,
+    };
+    matches!(bare.len(), 32 | 40 | 64) && bare.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn fitting_name(mut name: String) -> String {
     // Truncated on a character boundary, so a long filename cannot produce an
     // invalid name or a panic.
     if name.len() > MAX_DISPLAY_NAME_BYTES {

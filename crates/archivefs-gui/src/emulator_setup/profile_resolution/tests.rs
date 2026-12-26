@@ -325,7 +325,13 @@ fn an_unreadable_remembered_choice_is_reported_not_hidden() {
             .any(|w| w.contains("could not be read")),
         "{view:#?}"
     );
-    assert_eq!(view.health, ResolutionHealth::HealthyWithNotes);
+    // Play starts no copy now, and the page says the same, naming none.
+    assert_eq!(view.health, ResolutionHealth::Unavailable);
+    assert_eq!(
+        view.headline,
+        archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE
+    );
+    assert_eq!(view.executable, None);
 }
 
 // ---- Launch consumes the shared resolver --------------------------------
@@ -493,9 +499,9 @@ mod launch {
     }
 
     #[test]
-    fn an_unavailable_preferred_target_falls_back_deterministically_with_a_note() {
+    fn an_unavailable_preferred_target_holds_launch_the_same_way_every_time() {
         let machine = Machine::new();
-        let (exe, root) = machine.default_install("DuckStation", true, true);
+        let (exe, _root) = machine.default_install("DuckStation", true, true);
         let gone = machine.home.join("Applications/Gone");
         machine.remember(&EmulatorSelectionMode::Preferred(identity(
             &gone.join("DuckStation.AppImage"),
@@ -503,15 +509,12 @@ mod launch {
         )));
         let first = selection(&machine, &[&exe]);
         let second = selection(&machine, &[&exe]);
-        assert_eq!(authorised(&first), (exe.as_path(), root.as_path()));
         assert_eq!(first.authority, second.authority);
-        match &first.authority {
-            DuckStationLaunchAuthority::Authorised { mode, notes, .. } => {
-                assert_eq!(*mode, "PREFERRED");
-                assert!(notes.iter().any(|n| n.contains("preferred")), "{notes:?}");
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(refused(&first), CHOSEN_GONE);
+        assert!(
+            first.discovery.profiles.is_empty(),
+            "the other installed copy is not offered: {first:#?}"
+        );
     }
 
     #[test]
@@ -553,7 +556,7 @@ mod launch {
     }
 
     #[test]
-    fn an_unreadable_remembered_choice_is_carried_into_the_launch_decision() {
+    fn an_unreadable_remembered_choice_starts_no_copy() {
         let machine = Machine::new();
         let (exe, _) = machine.default_install("DuckStation", true, true);
         write(
@@ -561,13 +564,16 @@ mod launch {
             "[[emulator_selection]]\nemulator = \"DuckStation\"\nmode = \"forced\"\n",
         );
         let selection = selection(&machine, &[&exe]);
+        // The player chose something EmuWiz cannot read: the automatic pick
+        // could be another copy, so Launch starts none and says why.
         match &selection.authority {
-            DuckStationLaunchAuthority::Authorised { mode, notes, .. } => {
-                assert_eq!(*mode, "AUTO");
-                assert!(notes.iter().any(|n| n.contains("could not be read")));
-            }
+            DuckStationLaunchAuthority::Refused { reason } => assert_eq!(
+                reason,
+                archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE
+            ),
             other => panic!("{other:?}"),
         }
+        assert!(selection.discovery.profiles.is_empty());
     }
 
     #[test]
@@ -584,27 +590,32 @@ mod launch {
     }
 
     #[test]
-    fn a_preferred_fallback_produces_a_launch_visible_notice_naming_the_pair() {
+    fn a_gone_chosen_copy_authorises_no_launch_and_says_so() {
         let machine = Machine::new();
-        let (exe, root) = machine.default_install("DuckStation", true, true);
+        let (exe, _root) = machine.default_install("DuckStation", true, true);
         let gone = machine.home.join("Applications/Gone");
         machine.remember(&EmulatorSelectionMode::Preferred(identity(
             &gone.join("DuckStation.AppImage"),
             &gone,
         )));
         let selection = selection(&machine, &[&exe]);
-        let notices = selection.authority.launch_notices();
-        let joined = notices.join("\n");
+        // The other installed copy is not offered to any start.
         assert!(
-            joined.contains("preferred DuckStation is unavailable"),
+            selection.discovery.profiles.is_empty(),
+            "{:?}",
+            selection.authority
+        );
+        assert!(matches!(
+            &selection.authority,
+            DuckStationLaunchAuthority::Refused { reason } if reason == CHOSEN_GONE
+        ));
+        let joined = selection.authority.launch_notices().join("\n");
+        assert!(joined.contains("you chose can't be found"), "{joined}");
+        assert!(
+            joined.contains("will not use any other installation"),
             "{joined}"
         );
-        assert!(joined.contains(&exe.display().to_string()), "{joined}");
-        assert!(joined.contains(&root.display().to_string()), "{joined}");
-        assert!(
-            joined.contains("saved preference was not changed"),
-            "{joined}"
-        );
+        assert!(!joined.contains("fallback"), "{joined}");
     }
 
     #[test]

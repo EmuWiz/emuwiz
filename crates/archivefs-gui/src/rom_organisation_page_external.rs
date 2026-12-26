@@ -20,9 +20,23 @@ pub(crate) struct ExternalListing {
     /// not read: platform id to (ES-DE's name for the system, folder name).
     /// Offered as a one-click choice in the preview; never applied here.
     pub(crate) es_de_choices: BTreeMap<String, (String, String)>,
+    /// The lists could not be read in time (a drive one of them uses did not
+    /// answer): whether they list these games is not known.
+    pub(crate) not_checked: bool,
 }
 
+/// Said in the preview when the lists were not checked.
+pub(crate) const EXTERNAL_LISTING_NOT_CHECKED: &str = "RetroArch playlists, ES-DE and RomM were not checked: a drive one of them uses did not answer. Whether they list these games is not known; preview again once it answers.";
+
 impl ExternalListing {
+    /// The listing when the lists could not be read in time.
+    pub(crate) fn not_checked() -> Self {
+        Self {
+            not_checked: true,
+            ..Self::default()
+        }
+    }
+
     /// Reads the playlists and gamelists under `home` and the RomM records
     /// for `games`. ES-DE paths are tried against ES-DE's own ROM folder
     /// (its setting, else `~/ROMs`) and the EmuWiz library folder.

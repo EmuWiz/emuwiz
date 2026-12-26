@@ -235,7 +235,7 @@ impl SevenZArchiveSource {
         let members = collect_members(reader.archive());
         if members.len() > limits.max_members {
             return Err(ArchiveMemberSourceError::RefusedLimits {
-                reason: "member count",
+                reason: super::limits::MEMBER_COUNT,
             });
         }
         validate_archive_structure(reader.archive(), &limits)?;
@@ -355,7 +355,7 @@ fn refusal_reason(refusal: &PreflightRefusal) -> &'static str {
         PreflightRefusal::SolidDecodeBudgetExceeded { .. } => "solid decode budget",
         PreflightRefusal::CompressionRatioExceeded { .. } => "compression ratio",
         PreflightRefusal::LogicalBytesExceeded { .. } => "total logical budget",
-        PreflightRefusal::MemberCountExceeded { .. } => "member count",
+        PreflightRefusal::MemberCountExceeded { .. } => super::limits::MEMBER_COUNT,
         PreflightRefusal::ArithmeticOverflow => "arithmetic overflow",
         PreflightRefusal::EncodedHeaderTooLarge { what, .. } => what,
         PreflightRefusal::HeaderDecodeTimeExceeded { .. } => "header decode time",

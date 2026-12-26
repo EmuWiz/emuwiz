@@ -10,6 +10,8 @@ use archivefs_core::dat::custom_sources::{
 use archivefs_core::identity_source::managed_snapshot::{ManagedSourceReference, UpdateCheck};
 use eframe::egui;
 
+const ADD_AND_USE: &str = "Read it and use it";
+
 type Outcome<T> = Result<T, String>;
 
 #[derive(Default)]
@@ -28,9 +30,20 @@ pub(super) struct Controller {
     approved: bool,
     message: String,
     job: Option<Receiver<Outcome<Response>>>,
+    /// Read and ready for the list, in the same press; handed over by `show`.
+    import: Option<Import>,
+}
+
+/// A read version of a source for the list of catalogues, under the name the
+/// person gave it and not under its checksum.
+pub(super) struct Import {
+    pub(super) path: PathBuf,
+    pub(super) name: String,
 }
 
 struct Response {
+    /// The person asked for it to be used, not only read.
+    use_it: bool,
     registry: CustomDatSourceRegistry,
     source: Option<CustomDatSource>,
     candidate: Option<CustomDatCandidate>,
@@ -42,6 +55,9 @@ struct Response {
 
 enum Action {
     Load,
+    /// Read, kept and used in one press. Nothing is registered when it cannot
+    /// be read.
+    AddAndUse(CustomDatSource),
     Save {
         old: Option<CustomDatSource>,
         new: CustomDatSource,
@@ -66,8 +82,25 @@ fn run(
     }
     let mut source = None;
     let mut candidate = None;
+    let use_it = matches!(action, Action::AddAndUse(_));
     let message = match action {
-        Action::Load => "Source registry reloaded; approvals cleared.".into(),
+        Action::AddAndUse(new) => {
+            registry.add(new.clone()).map_err(|e| e.to_string())?;
+            let lifecycle = CustomDatLifecycle::new(&new, root).map_err(|e| e.to_string())?;
+            let staged = lifecycle.download().map_err(|e| e.to_string())?;
+            lifecycle.preview(&staged).map_err(|e| e.to_string())?;
+            lifecycle.activate(&staged).map_err(|e| e.to_string())?;
+            registry
+                .save_if_current(path, expected)
+                .map_err(|e| e.to_string())?;
+            let read = format!(
+                "\u{201c}{}\u{201d} was read: {} entries. It goes into your list of catalogues.",
+                new.display_name, staged.validation.entry_count
+            );
+            source = Some(new);
+            read
+        }
+        Action::Load => String::new(),
         Action::Save { old, new } => {
             if let Some(old) = old {
                 registry.remove(&old.id);
@@ -153,6 +186,7 @@ fn run(
         (None, None, Vec::new())
     };
     Ok(Response {
+        use_it,
         registry,
         source,
         candidate,
@@ -161,6 +195,14 @@ fn run(
         history,
         message,
     })
+}
+
+fn typed(kind: usize, address: &str, name: &str) -> archivefs_core::Result<CustomDatSource> {
+    match kind {
+        0 => CustomDatSource::local(Path::new(address), name),
+        1 => CustomDatSource::https(address, name),
+        _ => CustomDatSource::github(address, name),
+    }
 }
 
 impl Controller {
@@ -182,6 +224,19 @@ impl Controller {
         });
     }
 
+    /// An empty form; what is registered stays.
+    fn start_anew(&mut self) {
+        self.selected = None;
+        self.name.clear();
+        self.address.clear();
+        self.candidate = None;
+        self.rollback = None;
+        self.active = None;
+        self.active_path = None;
+        self.history.clear();
+        self.approved = false;
+    }
+
     fn poll(&mut self) {
         let Some(rx) = &self.job else {
             return;
@@ -195,6 +250,14 @@ impl Controller {
         match result {
             Ok(result) => {
                 self.loaded = true;
+                if result.use_it {
+                    self.import = result.active_path.clone().zip(result.source.as_ref()).map(
+                        |(path, source)| Import {
+                            path,
+                            name: source.display_name.clone(),
+                        },
+                    );
+                }
                 self.registry = result.registry;
                 self.selected = result.source;
                 self.candidate = result.candidate;
@@ -202,6 +265,10 @@ impl Controller {
                 self.active_path = result.active_path;
                 self.history = result.history;
                 self.message = result.message;
+                if result.use_it {
+                    // Done: the form is free for another one.
+                    self.start_anew();
+                }
             }
             Err(error) => {
                 self.message = error;
@@ -216,21 +283,70 @@ impl Controller {
         ui: &mut egui::Ui,
         path: PathBuf,
         root: PathBuf,
-    ) -> Option<PathBuf> {
+        list_busy: bool,
+    ) -> Option<Import> {
         self.poll();
         if !self.loaded && self.job.is_none() && self.message.is_empty() {
             self.start(path.clone(), root.clone(), Action::Load);
         }
         let mut action = None;
-        let mut import = None;
-        ui.collapsing("Custom user DAT sources", |ui| {
-            ui.label("User-provided catalogues, never official. Registration, staging, activation and game verification are separate steps. Originals and historical snapshots are preserved.");
+        // The list reads one catalogue at a time; until then this one waits.
+        let mut import = if list_busy { None } else { self.import.take() };
+        ui.collapsing("A catalogue of your own, from a file or an address", |ui| {
+            ui.label("Give it a name and say where it is. EmuWiz reads it, keeps its own copy and uses it under that name. Your file stays as it is.");
             if !self.message.is_empty() { ui.label(&self.message); }
             if self.job.is_some() { ui.spinner(); ui.label("Working on the selected source…"); }
             ui.add_enabled_ui(self.job.is_none(), |ui| {
-                if ui.button("Reload sources and clear review").clicked() { action = Some(Action::Load); }
+                ui.label("Name");
+                let mut edited = ui.text_edit_singleline(&mut self.name).changed();
+                ui.horizontal(|ui| {
+                    for (index, label) in ["A file on this computer", "A web address", "A file on GitHub"].iter().enumerate() {
+                        edited |= ui.radio_value(&mut self.kind, index, *label).changed();
+                    }
+                });
+                ui.label(match self.kind {
+                    0 => "Where it is",
+                    _ => "Its address (kept hidden, because it can hold a key)",
+                });
+                let response = ui.add(egui::TextEdit::singleline(&mut self.address).password(self.kind != 0));
+                if self.kind == 0 {
+                    let choose = ui.button("Choose the file\u{2026}").clicked();
+                    if let Some(file) = crate::ui::picker::Dialog::new()
+                        .of("own-catalogue")
+                        .set_title("Choose a catalogue file")
+                        .add_filter("Catalogues", &["dat", "xml", "zip"])
+                        .pick_file_if(ui.ctx(), choose)
+                    {
+                        self.address = file.display().to_string();
+                        edited = true;
+                    }
+                }
+                if self.kind != 0 {
+                    crate::gui_v2::mark_secret(&response);
+                }
+                edited |= response.changed();
+                if edited { self.candidate = None; self.rollback = None; self.approved = false; }
+                if self.selected.is_none() {
+                    let there = !self.name.trim().is_empty() && !self.address.trim().is_empty();
+                    let add = ui
+                        .add_enabled(there && !list_busy, egui::Button::new(ADD_AND_USE))
+                        .on_disabled_hover_text(if there {
+                            "Wait for the running catalogue work to finish first."
+                        } else {
+                            "It needs a name and a place first."
+                        });
+                    if add.clicked() {
+                        match typed(self.kind, &self.address, &self.name) {
+                            Ok(new) => { action = Some(Action::AddAndUse(new)); }
+                            Err(error) => self.message = error.to_string(),
+                        }
+                    }
+                }
+                if !self.registry.sources().is_empty() {
+                    ui.label("Read before. Choose one for a newer or an earlier version:");
+                }
                 for source in self.registry.sources() {
-                    if ui.selectable_label(self.selected.as_ref() == Some(source), format!("{} — {} — UserProvided", source.display_name, source.display_address())).clicked() {
+                    if ui.selectable_label(self.selected.as_ref() == Some(source), format!("{} \u{b7} {}", source.display_name, source.display_address())).clicked() {
                         self.name = source.display_name.clone();
                         // Never redisplay raw secret-bearing remote URLs in the editor.
                         self.address = match &source.reference { ManagedSourceReference::LocalPath(p) => p.display().to_string(), _ => String::new() };
@@ -238,35 +354,20 @@ impl Controller {
                         action = Some(Action::Inspect(source.clone()));
                     }
                 }
-                if ui.button("New registration").clicked() {
-                    self.selected = None; self.name.clear(); self.address.clear(); self.candidate = None; self.rollback = None; self.active = None; self.active_path = None; self.history.clear(); self.approved = false;
+                if self.selected.is_some() && ui.button("Add another one").clicked() {
+                    self.start_anew();
                 }
-                ui.label("Display name");
-                let mut edited = ui.text_edit_singleline(&mut self.name).changed();
-                ui.horizontal(|ui| {
-                    for (index, label) in ["Local", "HTTPS", "GitHub"].iter().enumerate() {
-                        edited |= ui.radio_value(&mut self.kind, index, *label).changed();
-                    }
-                });
-                ui.label("Path or address (re-enter a remote address to edit; query values stay hidden)");
-                let response = ui.add(egui::TextEdit::singleline(&mut self.address).password(self.kind != 0));
-                if self.kind != 0 {
-                    crate::gui_v2::mark_secret(&response);
-                }
-                edited |= response.changed();
-                if edited { self.candidate = None; self.rollback = None; self.approved = false; }
+                ui.collapsing("Step by step, and earlier versions", |ui| {
+                if ui.button("Reload sources and clear review").clicked() { action = Some(Action::Load); }
+                ui.label("Registration, staging, activation and game verification are separate steps here. Originals and historical snapshots are preserved.");
                 if ui.button("Save registration only").clicked() {
-                    let source = match self.kind {
-                        0 => CustomDatSource::local(Path::new(&self.address), self.name.clone()),
-                        1 => CustomDatSource::https(&self.address, self.name.clone()),
-                        _ => CustomDatSource::github(&self.address, self.name.clone()),
-                    };
-                    match source {
+                    match typed(self.kind, &self.address, &self.name) {
                         Ok(new) => { action = Some(Action::Save { old: self.selected.clone(), new }); self.address.clear(); }
                         Err(error) => self.message = error.to_string(),
                     }
                 }
                 if let Some(source) = self.selected.clone() {
+                    let source_name = source.display_name.clone();
                     ui.label(format!("Actions below use saved source: {} ({})", source.display_name, source.display_address()));
                     if ui.button("Remove registration only").clicked() { action = Some(Action::Remove(source.clone())); }
                     if source.kind != CustomDatSourceKind::Local && ui.button("Check for update (network)").clicked() { action = Some(Action::Check(source.clone())); }
@@ -294,9 +395,10 @@ impl Controller {
                     }
                     if let Some(active_path) = &self.active_path {
                         ui.label("Local catalogue registrations pin a version. Updating this feed does not silently change an existing game's evidence. Add the new version and explicitly save/check it in the local catalogue controls.");
-                        if ui.button("Add observed active version to local DAT list").clicked() { import = Some(active_path.clone()); }
+                        if ui.button("Add observed active version to local DAT list").clicked() { import = Some(Import { path: active_path.clone(), name: source_name.clone() }); }
                     }
                 }
+                });
             });
         });
         if let Some(action) = action {
@@ -381,6 +483,51 @@ mod tests {
         assert!(active_path.is_file());
     }
 
+    /// One press: read, kept, used, and handed on under its own name. What
+    /// cannot be read is not registered.
+    #[test]
+    fn a_catalogue_of_ones_own_is_read_and_used_in_one_press() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("sources.json");
+        let root = dir.path().join("snapshots");
+        let input = dir.path().join("mine.dat");
+        std::fs::write(&input, "no catalogue").unwrap();
+        let source = CustomDatSource::local(&input, "My list").unwrap();
+        let none = CustomDatSourceRegistry::default();
+        let add = || run(&registry, &root, &none, Action::AddAndUse(source.clone()));
+        assert!(add().is_err());
+        assert!(
+            CustomDatSourceRegistry::load(&registry)
+                .unwrap()
+                .sources()
+                .is_empty()
+        );
+
+        std::fs::write(&input, DAT).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(add()).unwrap();
+        let mut controller = Controller {
+            job: Some(rx),
+            ..Default::default()
+        };
+        let mut handed = |list_busy| {
+            let mut import = None;
+            let context = egui::Context::default();
+            let _ = context.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let new = controller.show(ui, registry.clone(), root.clone(), list_busy);
+                    import = import.take().or(new);
+                });
+            });
+            import
+        };
+        assert!(handed(true).is_none(), "waits while the list is busy");
+        let import = handed(false).expect("handed on");
+        assert_eq!(import.name, "My list");
+        assert_eq!(std::fs::read_to_string(import.path).unwrap(), DAT);
+        assert!(handed(false).is_none(), "once");
+    }
+
     #[test]
     fn source_change_refuses_old_actions_and_rendering_is_read_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -410,7 +557,7 @@ mod tests {
         let context = egui::Context::default();
         let _ = context.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                controller.show(ui, path.clone(), root.clone());
+                controller.show(ui, path.clone(), root.clone(), false);
             });
         });
         assert_eq!(std::fs::read(path).unwrap(), bytes);

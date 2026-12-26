@@ -9,16 +9,17 @@ use std::sync::{
     Arc, Mutex,
     mpsc::{self, Receiver, TryRecvError},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+use archivefs_core::dat::workflow_status::VerifiedNow;
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 use super::super::{
     App,
     backend::SpawnWorkerThread as _,
     guidance::GuidanceCategory,
-    library::UNKNOWN_PLATFORM,
+    library::{CHECKING, NOT_READ, UNKNOWN_PLATFORM},
     media_sources::Kind,
     nav_groups::{self, NavIcon, paint_icon},
     played_page::{Filter, did_not_start},
@@ -50,8 +51,6 @@ const TILE_MIN_WIDTH: f32 = 168.0;
 pub(super) const ACTIONS_WIDTH: f32 = 290.0;
 /// Page width from which Quick Actions stands beside the games.
 pub(super) const TWO_COLUMNS: f32 = 860.0;
-/// How old the play history may get while Home stays open.
-const HISTORY_REFRESH: Duration = Duration::from_secs(30);
 
 /// The Quick Actions, by sidebar entry, so a shortcut opens the same page as
 /// its sidebar row. The words are the design's.
@@ -197,7 +196,55 @@ pub(in crate::gui_v2) fn paint_hero(
 pub(in crate::gui_v2) struct Figure {
     pub label: &'static str,
     pub value: String,
+    /// A quiet line under the tile that explains the figure (games on a drive
+    /// that is not connected), never a different number.
+    pub note: Option<String>,
     pub route: Route,
+}
+
+/// What the Total and Verified tiles say about games on a drive that is not
+/// connected. `away` = such games; `checking` = storage is still being looked
+/// at after the start (then nothing is claimed either way).
+/// Returns (value to show instead of the figure, note under the tile).
+pub(super) fn drive_wording(
+    away: usize,
+    away_matched: usize,
+    verified: usize,
+    checking: bool,
+    note: Option<String>,
+) -> (Option<&'static str>, Option<String>) {
+    if checking || note.is_none() {
+        return (None, None);
+    }
+    if verified == 0 && away_matched > 0 && away > 0 {
+        // Games that had a saved match cannot be proven while their drive is
+        // away: said, never a bare 0. With no saved match among them the 0 is
+        // true and shown with the note.
+        (
+            Some("Waiting"),
+            Some(format!("for your drive ({})", grouped(away))),
+        )
+    } else {
+        (None, note)
+    }
+}
+
+/// The line under the Total and Verified tiles: games on a drive that is not
+/// connected "wait for a drive"; games on a drive that is there but does not
+/// answer (or cannot be checked) are on "a drive that isn't answering". Both
+/// can be said at once. Nothing when neither applies.
+pub(super) fn drive_note(disconnected: usize, silent: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if disconnected > 0 {
+        parts.push(format!("{} waiting for a drive", grouped(disconnected)));
+    }
+    if silent > 0 {
+        parts.push(format!(
+            "{} on a drive that isn't answering",
+            grouped(silent)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// 13829 as "13,829".
@@ -329,6 +376,44 @@ pub(in crate::gui_v2) fn storage_title(found: &[(FolderFinding, usize)]) -> Stri
     }
 }
 
+/// The short name of what a game folder's state is NOW, the same words on
+/// Setup, the Library toolbar and Home: "answering" is the state of a folder
+/// with no finding against it.
+pub(in crate::gui_v2) const FOLDER_ANSWERING: &str = "answering";
+
+pub(in crate::gui_v2) fn folder_state_name(state: FolderState) -> &'static str {
+    match state {
+        FolderState::Away => "not connected",
+        FolderState::NotResponding => "not answering",
+        FolderState::FolderGone => "folder missing",
+        FolderState::FolderEmpty => "folder empty",
+        FolderState::NoPermission => "no permission",
+        FolderState::Uncertain => "cannot be checked",
+        FolderState::NotConfirmed => "not confirmed",
+    }
+}
+
+/// "2 answering · 1 not connected · 1 folder missing" for `total` game
+/// folders of which `findings` are not answering; folders with the same state
+/// are said once.
+pub(in crate::gui_v2) fn folder_states_line(total: usize, findings: &[FolderState]) -> String {
+    let mut parts = Vec::new();
+    let answering = total.saturating_sub(findings.len());
+    if answering > 0 || findings.is_empty() {
+        parts.push(format!("{answering} {FOLDER_ANSWERING}"));
+    }
+    let mut seen: Vec<FolderState> = Vec::new();
+    for state in findings {
+        if seen.contains(state) {
+            continue;
+        }
+        seen.push(*state);
+        let count = findings.iter().filter(|other| *other == state).count();
+        parts.push(format!("{count} {}", folder_state_name(*state)));
+    }
+    parts.join(" · ")
+}
+
 pub(in crate::gui_v2) fn storage_line(finding: &FolderFinding, games: usize) -> String {
     let why = match finding.state {
         FolderState::Away => "the drive or mount is not connected",
@@ -339,6 +424,7 @@ pub(in crate::gui_v2) fn storage_line(finding: &FolderFinding, games: usize) -> 
             "EmuWiz cannot tell whether the storage is disconnected or the files are gone"
         }
         FolderState::NotConfirmed => "this may not be the storage EmuWiz recorded",
+        FolderState::NoPermission => "EmuWiz is not allowed to read this folder",
     };
     format!(
         "{} · {}: {why}",
@@ -420,6 +506,7 @@ impl App {
         });
         ui.add_space(if compact { 2.0 } else { 8.0 });
         let mut go = None;
+        let mut add_folder = false;
         let buttons = if stacked {
             egui::Layout::top_down(egui::Align::Min)
         } else {
@@ -435,7 +522,8 @@ impl App {
                 |p: &egui::Painter, r: Rect, c: Color32| paint_icon(p, NavIcon::Tools, r, c);
             if first_run {
                 if neon::primary_button(ui, Some(&plus), "Add game folder").clicked() {
-                    go = Some(Route::Section(Section::Sources));
+                    // The easy flow: pick a folder, and it is added and scanned.
+                    add_folder = true;
                 }
                 if neon::outline_button(ui, Some(&tools), "Check my setup").clicked() {
                     go = Some(Route::Section(Section::Setup));
@@ -452,11 +540,23 @@ impl App {
         if let Some(route) = go {
             self.go(route);
         }
+        if add_folder {
+            self.quick_target(super::super::quick_actions::QuickTarget::AddFolder);
+        }
     }
 
     /// The five figures, each with the page that explains it.
     pub(in crate::gui_v2) fn home_figures(&self) -> Vec<Figure> {
-        let known = |value: Option<usize>| value.map_or_else(|| "…".to_owned(), grouped);
+        let said = |unknown: &'static str| {
+            move |value: Option<usize>| value.map_or_else(|| unknown.to_owned(), grouped)
+        };
+        let looked_up = said("…");
+        // What comes from the library, once that could not be read.
+        let known = said(if self.library_read_failed() {
+            NOT_READ
+        } else {
+            "…"
+        });
         let library = |value: usize| known(self.loaded.then_some(value));
         let systems = self
             .library
@@ -464,44 +564,74 @@ impl App {
             .keys()
             .filter(|name| name.as_str() != UNKNOWN_PLATFORM)
             .count();
+        // Kept sums, worked out where storage is set: only read per frame.
+        let away = self.library.verification.away;
+        let away_matched = self.library.verification.away_matched;
+        let checking = !self.loaded || self.library.checks_pending();
+        let note = drive_note(
+            self.library.verification.disconnected,
+            self.library.verification.silent,
+        );
+        let (verified_text, verified_note) = drive_wording(
+            away,
+            away_matched,
+            self.library.verification.verified,
+            checking,
+            note.clone(),
+        );
+        let total_note = if checking { None } else { note };
         vec![
             Figure {
                 label: "Total Games",
-                value: library(self.library.games.len()),
+                value: library(self.library.total()),
+                note: total_note,
                 route: Route::BrowsePlay,
             },
             Figure {
                 label: "Systems",
                 value: library(systems),
+                note: None,
                 route: Route::Section(Section::Platforms),
             },
             Figure {
                 label: "Verified",
-                value: library(self.library.verification.verified),
+                value: match self.verified_now() {
+                    VerifiedNow::Reading => CHECKING.to_owned(),
+                    VerifiedNow::NotRead => NOT_READ.to_owned(),
+                    // Games that were verified and wait for their drive: said,
+                    // never a bare 0.
+                    VerifiedNow::Waiting { verified: 0, .. } => {
+                        verified_text.unwrap_or("Waiting").to_owned()
+                    }
+                    read => known(read.number()),
+                },
+                note: verified_note,
                 route: Route::Section(Section::Check),
             },
             Figure {
                 label: "Emulators",
-                value: known(
+                value: looked_up(
                     self.environment
                         .as_ref()
                         .map(|environment| environment.installed_emulator_count()),
                 ),
+                note: None,
                 route: Route::Section(Section::Emulators),
             },
             Figure {
                 label: "Problems",
-                value: known(
-                    self.problem_summary
-                        .as_ref()
-                        .map(|summary| summary.attention_count()),
-                ),
+                value: match &self.problem_summary {
+                    _ if self.loaded && self.library.checks_pending() => CHECKING.to_owned(),
+                    Some(summary) if summary.checks_pending => CHECKING.to_owned(),
+                    summary => known(summary.as_ref().map(|summary| summary.attention_count())),
+                },
+                note: None,
                 route: Route::Section(Section::Problems),
             },
         ]
     }
 
-    pub(super) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
+    pub(in crate::gui_v2) fn home_figure_row(&mut self, ui: &mut egui::Ui) {
         let figures = self.home_figures();
         let width = ui.available_width();
         let columns = page_kit::columns_for(width, TILE_MIN_WIDTH).clamp(1, figures.len());
@@ -518,13 +648,24 @@ impl App {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(tile);
-                                neon::stat_tile(
+                                let tile_response = neon::stat_tile(
                                     ui,
                                     &|p, r, c| paint_icon(p, icon, r, c),
                                     &figure.value,
                                     figure.label,
                                     accent,
-                                )
+                                );
+                                if let Some(note) = &figure.note {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(note)
+                                                .size(page_kit::SMALL)
+                                                .color(blue::SECONDARY_TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                tile_response
                             },
                         )
                         .inner;
@@ -564,22 +705,36 @@ impl App {
         }
         found.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
         let mut open = false;
+        let toggle = ui.id().with("home_storage_folders");
+        let mut listed = ui.data_mut(|data| data.get_persisted::<bool>(toggle).unwrap_or(false));
         neon::panel(ui, Some(neon::GOLD), |ui| {
-            ui.label(
-                RichText::new(storage_title(&found))
-                    .size(page_kit::H3)
-                    .strong()
-                    .color(blue::PRIMARY_TEXT),
-            );
+            // One line: what is away, the button, and where the folders are.
             ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(storage_title(&found))
+                        .size(page_kit::BODY)
+                        .strong()
+                        .color(blue::PRIMARY_TEXT),
+                );
                 open = neon::outline_button(ui, None, "Review game folders").clicked();
+                if ui
+                    .small_button(if listed {
+                        "Hide folders"
+                    } else {
+                        "Show folders"
+                    })
+                    .on_hover_text("Nothing has been removed from your library.")
+                    .clicked()
+                {
+                    listed = !listed;
+                }
+            });
+            if listed {
                 ui.label(
                     RichText::new("Nothing has been removed from your library.")
                         .size(page_kit::SMALL)
                         .color(blue::SECONDARY_TEXT),
                 );
-            });
-            ui.collapsing("Show folders", |ui| {
                 for (finding, games) in found.iter().take(MAX_STORAGE_LINES) {
                     ui.label(
                         RichText::new(storage_line(finding, *games))
@@ -594,8 +749,9 @@ impl App {
                         RichText::new(format!("And {more} more {folders}.")).size(page_kit::BODY),
                     );
                 }
-            });
+            }
         });
+        ui.data_mut(|data| data.insert_persisted(toggle, listed));
         ui.add_space(GAP);
         if open {
             self.go(Route::Section(Section::Sources));
@@ -607,14 +763,6 @@ impl App {
     fn home_card_row(&mut self, context: &egui::Context) -> Option<CardRow> {
         let library = self.library.clone();
         self.tools.save_continuity.poll(context);
-        let checked = egui::Id::new("v2_home_history_checked");
-        let last = context.data(|data| data.get_temp::<Instant>(checked));
-        if last.is_none_or(|at| at.elapsed() >= HISTORY_REFRESH) {
-            if last.is_some() && !self.tools.save_continuity.is_inert() {
-                self.tools.save_continuity.reload(context);
-            }
-            context.data_mut(|data| data.insert_temp(checked, Instant::now()));
-        }
         let retroarch = self
             .home_play_history(context)
             .map(|history| history.games())
@@ -674,6 +822,10 @@ impl App {
     }
 
     pub(super) fn home_recent(&mut self, ui: &mut egui::Ui) {
+        if self.library_read_failed() {
+            // Said at the top of the page, with what helps.
+            return;
+        }
         if !self.loaded {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -719,8 +871,8 @@ impl App {
                     continue;
                 };
                 let when = match played.at.and_then(|at| played_ago(at, now)) {
-                    Some(ago) => format!("{} • {ago}", game.platform),
-                    None => game.platform.clone(),
+                    Some(ago) => format!("{} • {ago}", game.system_name()),
+                    None => game.system_name().to_owned(),
                 };
                 let featured = index == 0 && row.played;
                 // Two editions of one game say which is which.
@@ -842,6 +994,14 @@ impl App {
     /// Mr Wizzy's line and where its button leads: games with no system yet,
     /// when there are some, else the guidance engine's tip for Home.
     pub(in crate::gui_v2) fn home_wizzy_line(&mut self) -> Option<WizzyLine> {
+        if self.library_read_failed() {
+            return Some(WizzyLine {
+                words: "I couldn't read your library. The top of this page says what helps."
+                    .to_owned(),
+                action: None,
+                pictured: true,
+            });
+        }
         // The library is still being read: claiming "no games" would be wrong.
         if !self.loaded {
             return Some(WizzyLine {
@@ -850,19 +1010,25 @@ impl App {
                 pictured: true,
             });
         }
-        let unsorted = self
-            .library
-            .platforms
-            .get(UNKNOWN_PLATFORM)
-            .copied()
-            .unwrap_or(0);
-        if self.loaded && unsorted > 0 {
+        // The one count of the collection, the same as on Identify Games:
+        // folders that wait for a system, without records whose file is gone.
+        // No number is said before the games were counted.
+        let (folders, unsorted) = self.auto_identify.counts.as_ref().map_or((0, 0), |counts| {
+            let decisions = &counts.decisions;
+            (decisions.folders_to_ask().count(), decisions.games_to_ask())
+        });
+        if unsorted > 0 {
             let words = if unsorted == 1 {
                 "One game has no system yet. Detect Systems can help sort it.".to_owned()
             } else {
                 format!(
-                    "{} games have no system yet. Detect Systems can help sort them.",
-                    grouped(unsorted)
+                    "{} games in {} have no system yet. Detect Systems can help sort them.",
+                    grouped(unsorted),
+                    if folders == 1 {
+                        "one folder".to_owned()
+                    } else {
+                        format!("{} folders", grouped(folders))
+                    }
                 )
             };
             let action = nav_groups::entry("detect-systems")
@@ -880,7 +1046,12 @@ impl App {
         else {
             // No tip applies: Mr Wizzy still says hello, so Home always has him.
             return self.loaded.then(|| WizzyLine {
-                words: friendly_greeting(self.library.games.len()),
+                words: match self.library.total() {
+                    0 if !self.library.games.is_empty() => "The files of all your games are missing from their folders. \
+                         Nothing was removed from your library. In Games, \u{201c}Show missing games\u{201d} lists them."
+                        .to_owned(),
+                    games => friendly_greeting(games),
+                },
                 action: (!self.library.games.is_empty())
                     .then_some(("Open my games", Route::BrowsePlay)),
                 pictured: true,

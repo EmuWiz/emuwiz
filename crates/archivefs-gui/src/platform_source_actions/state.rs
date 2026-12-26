@@ -129,6 +129,8 @@ pub(crate) enum SourceActionOutcome {
     Removed(RemoveSourceFolderOutcome),
     Rebound {
         path: PathBuf,
+        /// What became of the saved checks of its games.
+        checks: archivefs_core::catalogue_health::SavedChecks,
     },
 }
 

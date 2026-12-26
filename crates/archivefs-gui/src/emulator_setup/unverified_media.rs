@@ -11,7 +11,9 @@
 //!    "game not identified" warning.
 //! 2. The person chose the system ([`SystemBasis::Chosen`]), or confirmed it
 //!    for the folder the game is in ([`SystemBasis::ConfirmedFolder`]): the
-//!    same. A confirmed folder is the person's choice, never identity.
+//!    same. A confirmed folder is the person's choice, never identity; a
+//!    folder EmuWiz settled from its name ([`SystemBasis::FolderName`]) says
+//!    that instead and never claims the person confirmed it.
 //! 3. Only the folder (or another automatic hint) says so and the format is
 //!    shared: [`Outcome::NeedsConfirmation`]. The person may either press
 //!    "Try anyway" - a one-launch, in-memory trial ([`SystemBasis::Trial`])
@@ -49,6 +51,9 @@ pub(crate) enum SystemBasis {
     /// The person confirmed this system for every game in the folder this
     /// game is in (`crate::confirmed_folders`). Their choice, never identity.
     ConfirmedFolder,
+    /// EmuWiz itself settled the folder's system from the folder's own name
+    /// (Detect Systems). Never the person's confirmation, never identity.
+    FolderName,
     /// A one-launch "Try anyway" for a system the person picked on the
     /// Launch page. Held in memory only; nothing is saved.
     Trial,
@@ -72,16 +77,22 @@ pub(crate) enum Outcome {
     /// The file is still being read in the background: nothing is allowed,
     /// refused or forgotten yet.
     Checking,
+    /// Nothing but the library's verified match could settle the system, and
+    /// whether there is one is not known yet.
+    AwaitingVerification,
     /// The file could not be checked (why); nothing is allowed.
     NotChecked(&'static str),
 }
 
 /// What is known about exactly this file besides its recorded system.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Established {
     /// The system a current verified catalogue match gives this unchanged
-    /// file. Read from saved evidence for this launch only.
-    pub(crate) verified_system: Option<&'static str>,
+    /// file. Read from saved evidence for this launch only. While that is
+    /// still being found out, a game nothing else settles the system of is
+    /// undecided; when it could not be, the game is treated as one that is
+    /// not verified.
+    pub(crate) verified_system: Checked<Option<&'static str>>,
     /// The one game inside this archive is itself media of the recorded
     /// system, by the rules a loose file is held to.
     pub(crate) member_shows_system: bool,
@@ -140,6 +151,9 @@ pub(crate) fn warning_text_with_header(
         SystemBasis::ConfirmedFolder => format!(
             "Game not identified: you confirmed {name} for the folder this game is in, and EmuWiz could not confirm which game it is. It will still play; your confirmation is not catalogue (DAT) verification."
         ),
+        SystemBasis::FolderName => format!(
+            "Game not identified: EmuWiz set {name} for the folder this game is in because of the folder's name (you did not confirm it), and EmuWiz could not confirm which game it is. It will still play; a folder's name is not catalogue (DAT) verification."
+        ),
         SystemBasis::Remembered => format!(
             "System not confirmed: you chose to remember {name} as the launch choice for this unchanged file. Neither the system nor the game was confirmed from the file; your choice is not identification, and it stops applying if the file changes."
         ),
@@ -179,6 +193,7 @@ pub(crate) fn resolve(
     // A manual system choice saved after a try was pressed outranks that try
     // (the try is a one-launch guess; the choice is the person's decision).
     let trial = trial.filter(|_| platform_source != Some(archivefs_core::MANUAL_PLATFORM_SOURCE));
+    let verified_awaited = established.verified_system == Checked::Checking;
     let outcome = resolve_for(
         path,
         platform_hint,
@@ -196,7 +211,7 @@ pub(crate) fn resolve(
         Outcome::NotApplicable => system_unknown,
         _ => false,
     };
-    match (outcome, remembered) {
+    let outcome = match (outcome, remembered) {
         (outcome, Some(system)) if remembered_applies(&outcome) => {
             match resolve_for(
                 path,
@@ -216,6 +231,11 @@ pub(crate) fn resolve(
             }
         }
         (outcome, _) => outcome,
+    };
+    match outcome {
+        // Only a verified match could still settle it: not a guess yet.
+        Outcome::NeedsConfirmation(_) if verified_awaited => Outcome::AwaitingVerification,
+        outcome => outcome,
     }
 }
 
@@ -305,7 +325,7 @@ fn resolve_for(
     if trial.is_some() {
         return Outcome::Allowed(identity, SystemBasis::Trial);
     }
-    if established.verified_system == Some(platform) {
+    if established.verified_system == Checked::Known(Some(platform)) {
         return Outcome::Allowed(identity, SystemBasis::Verified);
     }
     if platform_source == Some(archivefs_core::MANUAL_PLATFORM_SOURCE) {
@@ -314,10 +334,17 @@ fn resolve_for(
     // The library row says what the last scan saw. The folder must still be
     // the one confirmed, on the same storage; otherwise the other checks
     // decide, as for any game.
-    if platform_source == Some(archivefs_core::CONFIRMED_FOLDER_SOURCE) {
+    // A folder confirmed by the person, or by EmuWiz from the folder's own
+    // name, lets shared-format files start (neither proves a disc's identity).
+    if platform_source.is_some_and(archivefs_core::is_folder_confirmation) {
         match media_checks::confirmed(path, platform) {
             Checked::Known(true) => {
-                return Outcome::Allowed(identity, SystemBasis::ConfirmedFolder);
+                let basis = if platform_source == Some(archivefs_core::FOLDER_NAME_AUTO_SOURCE) {
+                    SystemBasis::FolderName
+                } else {
+                    SystemBasis::ConfirmedFolder
+                };
+                return Outcome::Allowed(identity, basis);
             }
             Checked::Known(false) => {}
             Checked::Checking => return Outcome::Checking,
@@ -873,6 +900,29 @@ mod tests {
         ));
         let text = warning_text("SNES", SystemBasis::ConfirmedFolder);
         assert!(text.contains("you confirmed"), "{text}");
+        assert!(!text.to_lowercase().contains("verified by"), "{text}");
+    }
+
+    #[test]
+    fn a_game_in_a_folder_settled_by_its_name_plays_on_that_basis_not_as_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = Some(archivefs_core::FOLDER_NAME_AUTO_SOURCE);
+        let zip = write(&dir, "Game (USA).zip", b"PK\x03\x04rest-of-archive");
+        let (_library, folder) = confirmed_folder(&dir, &[("SNES", "snes")]);
+        let moved = folder.join("snes/Game (USA).zip");
+        std::fs::rename(&zip, &moved).unwrap();
+        assert_eq!(
+            allowed(&resolve5(&moved, "SNES", named, None, None)),
+            Some(SystemBasis::FolderName)
+        );
+    }
+
+    #[test]
+    fn a_folder_settled_by_its_name_never_says_you_confirmed_it() {
+        let text = warning_text("SNES", SystemBasis::FolderName);
+        assert!(!text.contains("you confirmed"), "{text}");
+        assert!(text.contains("because of the folder's name"), "{text}");
+        assert!(text.contains("you did not confirm it"), "{text}");
         assert!(!text.to_lowercase().contains("verified by"), "{text}");
     }
 
@@ -1986,7 +2036,7 @@ mod tests {
                 trial,
                 None,
                 Established {
-                    verified_system: system,
+                    verified_system: Checked::Known(system),
                     member_shows_system: false,
                 },
             )
@@ -2030,6 +2080,41 @@ mod tests {
             allowed(&with(&dsk, zx, FOLDER, None, Some(zx), Some(zx))),
             Some(SystemBasis::Trial)
         );
+        // Not known yet is not "no": nothing is decided. No answer in time
+        // is treated as a game that is not verified.
+        let with_answer = |verified_system, source, remembered, member_shows_system| {
+            super::resolve(
+                &dsk,
+                zx,
+                source,
+                None,
+                None,
+                remembered,
+                Established {
+                    verified_system,
+                    member_shows_system,
+                },
+            )
+        };
+        assert_eq!(
+            with_answer(Checked::Checking, FOLDER, None, false),
+            Outcome::AwaitingVerification
+        );
+        assert_eq!(
+            with_answer(Checked::Failed("no answer"), FOLDER, None, false),
+            Outcome::NeedsConfirmation(zx)
+        );
+        // A system settled without the match is not held up by it.
+        for (source, remembered, member, basis) in [
+            (MANUAL, None, false, SystemBasis::Chosen),
+            (FOLDER, Some(zx), false, SystemBasis::Remembered),
+            (FOLDER, None, true, SystemBasis::Media),
+        ] {
+            assert_eq!(
+                allowed(&with_answer(Checked::Checking, source, remembered, member)),
+                Some(basis)
+            );
+        }
         let text = warning_text(zx, SystemBasis::Verified);
         assert!(text.starts_with("Verified by a catalogue") && !text.contains("not identified"));
     }
@@ -2047,7 +2132,7 @@ mod tests {
             None,
             None,
             Established {
-                verified_system: None,
+                verified_system: Checked::Known(None),
                 member_shows_system: true,
             },
         );

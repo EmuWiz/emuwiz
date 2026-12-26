@@ -763,3 +763,134 @@ fn a_known_refusal_keeps_the_launch_buttons_off() {
     assert_eq!(workflows.launch_panel_enabled, Some(false));
     assert!(text_at(&output, "Not available right now").is_some());
 }
+
+#[test]
+fn what_the_card_showed_at_the_press_is_kept_for_every_attempt_and_ends_with_the_press() {
+    use archivefs_core::launch::Pcsx2ExpectedFirmware as Expected;
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(600));
+    workflows.offer_play_for_test = Some(7);
+    let context = egui::Context::default();
+    let _ = workflows.readiness_action_route(&context, ReadinessAction::Play, 7);
+    // The press took the card's state once (here the fixture has drawn none).
+    workflows.play_shown_firmware = Some((7, Expected::Verified));
+    // Every later attempt reads the same kept state, however the card changes.
+    let outcome = loop {
+        let outcome = workflows.try_play(7);
+        if outcome == PlayOutcome::Waiting {
+            assert_eq!(workflows.play_shown_firmware, Some((7, Expected::Verified)));
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        break outcome;
+    };
+    // The press ended (refused here): the kept state ends with it.
+    assert_eq!(outcome, PlayOutcome::Blocked);
+    assert_eq!(workflows.play_shown_firmware, None);
+}
+
+/// "Play from ZIP" on an Xbox game goes through the same storage check as any
+/// Play: a ZIP its storage lists but does not deliver starts nothing, and the
+/// card it was pressed on says so.
+#[test]
+fn play_from_zip_on_an_aged_out_xbox_zip_asks_the_storage_first_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(600));
+    workflows.app.catalogued_platform_hint = Some((path.clone(), "Xbox".to_string()));
+    let context = egui::Context::default();
+    let route = workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+    assert_eq!(route, None);
+    // Waiting on the storage, not unpacking: nothing is active.
+    assert!(workflows.play_waits_for_source());
+    assert!(!workflows.app.launch_standalone.is_active());
+    let until = Instant::now() + Duration::from_secs(8);
+    while workflows.play_pending() == Some(7) && Instant::now() < until {
+        workflows.continue_card_play(&context, 7);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(workflows.play_pending(), None);
+    assert!(!workflows.app.launch_standalone.is_active());
+    assert!(!workflows.launch_was_requested(7));
+}
+
+/// A one-time xemu choice stands when its ZIP start is refused (here: the storage
+/// does not deliver the ZIP), and the claim a ZIP start makes is only that of an
+/// Xbox xemu choice.
+#[test]
+fn a_refused_xbox_zip_start_leaves_the_one_time_choice_and_only_xemu_makes_a_claim() {
+    use archivefs_core::launch::launch_choice::LaunchOnceChoice;
+    let once = LaunchOnceChoice {
+        platform_id: "Xbox".into(),
+        game_key: "made-up-game".into(),
+        option_id: "standalone/xemu/made-up-program".into(),
+    };
+    let claim = zip_once_claim(Some(&once), "Xbox").expect("an xemu choice claims");
+    assert_eq!(claim.game_key, "made-up-game");
+    assert_eq!(claim.option_id, "standalone/xemu/made-up-program");
+    assert!(zip_once_claim(Some(&once), "Xbox360").is_none());
+    // The PlayStation ZIP starts claim their own emulator's one-time choice.
+    let ps2 = LaunchOnceChoice {
+        platform_id: "PS2".into(),
+        option_id: "standalone/pcsx2/made-up".into(),
+        ..once.clone()
+    };
+    assert!(zip_once_claim(Some(&ps2), "PS2").is_some());
+    assert!(zip_once_claim(Some(&ps2), "PSX").is_none());
+    let ps1_other = LaunchOnceChoice {
+        platform_id: "PSX".into(),
+        option_id: "retroarch/made-up".into(),
+        ..once.clone()
+    };
+    assert!(zip_once_claim(Some(&ps1_other), "PSX").is_none());
+    assert!(zip_once_claim(None, "Xbox").is_none());
+    let other = LaunchOnceChoice {
+        option_id: "retroarch/made-up".into(),
+        ..once.clone()
+    };
+    assert!(zip_once_claim(Some(&other), "Xbox").is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(300));
+    workflows.app.catalogued_platform_hint = Some((path.clone(), "Xbox".to_string()));
+    workflows.app.emulator_readiness.launch_choices.once = Some(once.clone());
+    let context = egui::Context::default();
+    workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+    let until = Instant::now() + Duration::from_secs(8);
+    while workflows.play_pending() == Some(7) && Instant::now() < until {
+        workflows.continue_card_play(&context, 7);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(workflows.play_pending(), None);
+    assert!(!workflows.app.launch_standalone.is_active());
+    assert_eq!(
+        workflows.app.emulator_readiness.launch_choices.once,
+        Some(once),
+        "a refused start leaves the one-time choice"
+    );
+}
+
+/// Pressing Play on a PlayStation ZIP never uses up a waiting one-time choice
+/// for another emulator (here xemu): no claim, no use.
+#[test]
+fn a_playstation_zip_press_leaves_a_waiting_one_time_xemu_choice() {
+    use archivefs_core::launch::launch_choice::LaunchOnceChoice;
+    let once = LaunchOnceChoice {
+        platform_id: "Xbox".into(),
+        game_key: "made-up-game".into(),
+        option_id: "standalone/xemu/made-up-program".into(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = stalling(dir.path());
+    let mut workflows = selected(&path, Duration::from_millis(300));
+    workflows.app.catalogued_platform_hint = Some((path.clone(), "PSX".to_string()));
+    workflows.app.emulator_readiness.launch_choices.once = Some(once.clone());
+    let context = egui::Context::default();
+    workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+    assert_eq!(
+        workflows.app.emulator_readiness.launch_choices.once,
+        Some(once)
+    );
+}

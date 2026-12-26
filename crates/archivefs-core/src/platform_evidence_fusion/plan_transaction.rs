@@ -631,7 +631,8 @@ pub fn apply_plan_transaction_with_mode(
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
-    );
+    )
+    .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
     validate_classifier_version(transaction.classifier_version.as_deref())?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ApplyError::Cancelled);

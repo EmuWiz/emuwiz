@@ -116,3 +116,21 @@ fn a_stopped_check_says_so_for_games_it_did_not_reach() {
         );
     }
 }
+
+/// Found in the window 2026-12-25: after a catalogue switch every game of a
+/// system said "no catalogue entry matches" although nothing had been proved.
+/// "No match" is said only of a game whose read left that record.
+#[test]
+fn a_game_that_was_planned_but_left_no_result_is_not_called_unlisted() {
+    let f = library();
+    // Readable when planned, unreadable as a file when the audit opens it.
+    let path = f.root.join("other.tap");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let done = verify(&f, &[3], &AtomicBool::new(false));
+    assert!(
+        !matches!(done.games[&3], GameVerdict::NoMatchInInstalled),
+        "{:?}",
+        done.games[&3]
+    );
+}

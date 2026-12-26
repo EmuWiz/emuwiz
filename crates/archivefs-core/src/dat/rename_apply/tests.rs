@@ -1009,6 +1009,121 @@ fn duplicate_batch_destinations_are_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Reads for display (History, the Library start) and reads for writing
+// ---------------------------------------------------------------------------
+
+/// One applied rename in `dir`/roms, its journal in `dir`/journal.
+fn applied_rename(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let roms = dir.join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let source = write(&roms, "a.bin");
+    let journal = dir.join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let plan = plan(
+        vec![proposal(
+            source.to_str().unwrap(),
+            "a.bin",
+            "b.bin",
+            ProposalState::Suggested,
+        )],
+        1,
+        &roms,
+    );
+    let cancel = no_cancel();
+    let outcome = apply(
+        &plan,
+        approved_of(&[&source]),
+        TrustedRoots::from_paths([&roms]),
+        &journal,
+        HardConflictMode::AbortAll,
+        &cancel,
+    )
+    .unwrap();
+    let path = journal_path(&journal, &outcome.transaction.transaction_id).unwrap();
+    (roms, journal, path)
+}
+
+#[test]
+fn after_a_display_read_found_a_folder_good_a_read_for_writing_looks_again() {
+    use super::journal::display_read::DisplayRead;
+    let dir = tempfile::tempdir().unwrap();
+    let (roms, _journal, path) = applied_rename(dir.path());
+    {
+        let read = DisplayRead::begin();
+        read_journal(&path).expect("the folder is where the journal says");
+        assert!(read.folders_looked_at() >= 1, "looked at, once each");
+    }
+    // The folder is redirected after that read.
+    let real = dir.path().join("roms-elsewhere");
+    std::fs::rename(&roms, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &roms).unwrap();
+    // Outside a display read (Undo, Try again, Recovery) every look is
+    // direct: the earlier good answer is never reused.
+    let refused = read_journal(&path).expect_err("a read for writing looks afresh");
+    // Refused as redirected (or by the recovery evidence check before it),
+    // never passed and never "did not answer".
+    let said = refused.to_string();
+    assert!(
+        said.contains("redirected") || said.contains("FD recovery evidence"),
+        "{said}"
+    );
+    assert!(!super::journal::drive_did_not_answer(&refused.to_string()));
+}
+
+#[test]
+fn within_a_display_read_a_folder_whose_drive_does_not_answer_is_unavailable_not_damaged() {
+    use super::journal::display_read::DisplayRead;
+    use super::seal::{EvidenceStatus, history_evidence};
+    let dir = tempfile::tempdir().unwrap();
+    let (roms, journal, path) = applied_rename(dir.path());
+    // The roms folder's drive as a network mount, given up by the real path
+    // gate: one look that never comes back sets it aside.
+    let mounted = roms.display().to_string();
+    let table =
+        format!("1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n");
+    let gate = || {
+        crate::bounded_paths::PathGate::with(
+            crate::repair::duplicate_storage::StorageMap::from_mountinfo(&table),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        )
+    };
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    assert_eq!(
+        gate().ask(&roms.join("a"), move || held.recv().is_ok()),
+        None,
+        "the drive does not answer"
+    );
+    {
+        let _read = DisplayRead::begin_with(gate());
+        let error = read_journal(&path).expect_err("not passed while silent");
+        assert!(
+            super::journal::drive_did_not_answer(&error.to_string()),
+            "{error}"
+        );
+        let evidence = history_evidence(&journal, &[]);
+        assert_eq!(evidence.len(), 1);
+        assert!(
+            matches!(evidence[0].status, EvidenceStatus::Unavailable(_)),
+            "{:?}",
+            evidence[0].status
+        );
+        assert!(!matches!(evidence[0].status, EvidenceStatus::Corrupt(_)));
+    }
+    // The drive answers again: the next read passes the journal.
+    release.send(()).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let _read = DisplayRead::begin_with(gate());
+        if read_journal(&path).is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "answers again");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Journal ordering and crash recovery
 // ---------------------------------------------------------------------------
 
@@ -3783,17 +3898,19 @@ fn an_outer_archive_rollback_restores_the_original_path_and_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let roms = dir.path().join("roms");
     std::fs::create_dir_all(&roms).unwrap();
-    let source = roms.join("bad_old_name.7z");
-    // A real ZIP written under a `.7z` name is fine here: rollback only
-    // cares about path/identity, never archive-format internals.
+    let source = roms.join("bad_old_name.zip");
+    // Rollback only cares about path/identity, never archive-format
+    // internals. (A 7z or RAR is never renamed forward any more; its old
+    // journals still roll back through this same code, which never asks the
+    // name policy.)
     let (original_bytes, original_members) = write_real_zip(&source);
     let journal = dir.path().join("journal");
     std::fs::create_dir_all(&journal).unwrap();
 
     let proposals = vec![outer_archive_proposal(
         source.to_str().unwrap(),
-        "bad_old_name.7z",
-        "Golden Axe (Europe).7z",
+        "bad_old_name.zip",
+        "Golden Axe (Europe).zip",
     )];
     let plan = plan(proposals, 1, &roms);
     let cancel = no_cancel();
@@ -3807,14 +3924,14 @@ fn an_outer_archive_rollback_restores_the_original_path_and_bytes() {
     )
     .unwrap();
     let mut tx = outcome.transaction;
-    assert!(roms.join("Golden Axe (Europe).7z").exists());
+    assert!(roms.join("Golden Axe (Europe).zip").exists());
 
     let rollback = rollback_transaction(&mut tx, &journal, &cancel).unwrap();
 
     assert_eq!(rollback.result, RollbackResult::FullyRolledBack);
     assert_eq!(rollback.transaction.state, TransactionState::RolledBack);
     assert!(source.exists(), "the original path is restored");
-    assert!(!roms.join("Golden Axe (Europe).7z").exists());
+    assert!(!roms.join("Golden Axe (Europe).zip").exists());
     assert_eq!(
         std::fs::read(&source).unwrap(),
         original_bytes,
@@ -5145,4 +5262,108 @@ fn a_real_rename_and_its_undo_carry_favourites_and_collections_with_the_game() {
         db.save_journalled_collection_moves(&journal).unwrap().moved,
         0
     );
+}
+
+#[test]
+fn a_7z_and_a_rar_are_never_renamed_but_the_zip_of_the_same_batch_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let zip = roms.join("old.zip");
+    write_real_zip(&zip);
+    let seven = roms.join("old.7z");
+    std::fs::write(&seven, b"7z bytes").unwrap();
+    let rar = roms.join("old.rar");
+    std::fs::write(&rar, b"rar bytes").unwrap();
+    // A name that lies: the content says 7z.
+    let disguised = roms.join("disguised.zip");
+    std::fs::write(&disguised, b"7z\xBC\xAF\x27\x1C and more").unwrap();
+    let proposals = vec![
+        outer_archive_proposal(zip.to_str().unwrap(), "old.zip", "Game (World).zip"),
+        outer_archive_proposal(seven.to_str().unwrap(), "old.7z", "Game (World).7z"),
+        outer_archive_proposal(rar.to_str().unwrap(), "old.rar", "Game (World).rar"),
+        outer_archive_proposal(
+            disguised.to_str().unwrap(),
+            "disguised.zip",
+            "Other (World).zip",
+        ),
+    ];
+    let plan = plan(proposals, 1, &roms);
+    let approved = approved_of(&[&zip, &seven, &rar, &disguised]);
+    let (tx, kept) = build_transaction_reporting_kept(&plan, &approved, 1).unwrap();
+    assert_eq!(tx.entries.len(), 1, "only the ZIP is renamed");
+    assert_eq!(tx.entries[0].original_basename, "old.zip");
+    assert_eq!(kept.len(), 3, "{kept:?}");
+}
+
+#[test]
+fn a_batch_of_only_7z_and_rar_renames_nothing_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let seven = roms.join("old.7z");
+    std::fs::write(&seven, b"7z bytes").unwrap();
+    let plan = plan(
+        vec![outer_archive_proposal(
+            seven.to_str().unwrap(),
+            "old.7z",
+            "Game (World).7z",
+        )],
+        1,
+        &roms,
+    );
+    let error = build_transaction(&plan, &approved_of(&[&seven]), 1).unwrap_err();
+    assert_eq!(error, ApplyError::NameKept(vec![seven.clone()]));
+    assert!(seven.exists());
+}
+
+#[test]
+fn a_journal_that_renamed_a_7z_in_an_earlier_version_still_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let roms = dir.path().join("roms");
+    std::fs::create_dir_all(&roms).unwrap();
+    let source = roms.join("bad_old_name.zip");
+    write_real_zip(&source);
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let plan = plan(
+        vec![outer_archive_proposal(
+            source.to_str().unwrap(),
+            "bad_old_name.zip",
+            "Golden Axe (Europe).zip",
+        )],
+        1,
+        &roms,
+    );
+    let cancel = no_cancel();
+    let mut tx = apply(
+        &plan,
+        approved_of(&[&source]),
+        TrustedRoots::from_paths([&roms]),
+        &journal,
+        HardConflictMode::AbortAll,
+        &cancel,
+    )
+    .unwrap()
+    .transaction;
+    // Make it what an earlier version left behind for a 7z: the same journal,
+    // with 7z names (renaming a file keeps its identity).
+    let renamed = roms.join("Golden Axe (Europe).zip");
+    let seven = roms.join("Golden Axe (Europe).7z");
+    std::fs::rename(&renamed, &seven).unwrap();
+    for entry in &mut tx.entries {
+        entry.source_path = roms.join("bad_old_name.7z");
+        entry.destination_path = seven.clone();
+        entry.original_basename = "bad_old_name.7z".into();
+        entry.proposed_basename = "Golden Axe (Europe).7z".into();
+    }
+    // The journal on disk is what an earlier version wrote: the same names.
+    super::journal::write_journal(&journal, &tx).unwrap();
+    let rollback = rollback_transaction(&mut tx, &journal, &cancel).unwrap();
+    assert_eq!(rollback.result, RollbackResult::FullyRolledBack);
+    assert!(
+        roms.join("bad_old_name.7z").exists(),
+        "undo is never refused"
+    );
+    assert!(!seven.exists());
 }

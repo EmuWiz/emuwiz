@@ -34,12 +34,39 @@ pub enum WrapperTarget {
 pub fn wrapper_target(path: &Path) -> Option<WrapperTarget> {
     use std::io::Read;
     let meta = fs::symlink_metadata(path).ok()?;
+    // Flatpak's own export launcher is a link into its app folder; that one
+    // form is followed (see `flatpak_export_link_target`), every other link
+    // is refused as before.
+    let followed;
+    let path = if meta.file_type().is_symlink() {
+        followed = flatpak_export_link_target(path)?;
+        followed.as_path()
+    } else {
+        path
+    };
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 4096 {
         return None;
     }
     let mut text = String::new();
     fs::File::open(path).ok()?.read_to_string(&mut text).ok()?;
     wrapper_target_from_text(&text)
+}
+
+/// Where `<base>/exports/bin/<app id>` really leads, only when that is the
+/// shape Flatpak makes: a file of the same name below `<base>/app/<app id>/`.
+/// Any other link (elsewhere, another name) gives `None`.
+fn flatpak_export_link_target(path: &Path) -> Option<PathBuf> {
+    let id = path.file_name()?.to_str()?;
+    let bin = path.parent()?;
+    let exports = bin.parent()?;
+    if bin.file_name()? != "bin" || exports.file_name()? != "exports" {
+        return None;
+    }
+    let base = fs::canonicalize(exports.parent()?).ok()?;
+    let real = fs::canonicalize(path).ok()?;
+    (real.starts_with(base.join("app").join(id)) && real.file_name()?.to_str()? == id)
+        .then_some(real)
 }
 
 fn unquote(token: &str) -> &str {
@@ -245,6 +272,7 @@ fn version_in_text(text: &str) -> Option<String> {
 /// missing, or the image declares no version.
 #[must_use]
 pub fn appimage_declared_version(path: &Path) -> Option<String> {
+    UNSETTLED.with(|flag| flag.set(false));
     let offset = appimage_squashfs_offset(path)?;
     let scratch = tempfile::Builder::new()
         .prefix("emuwiz-appimage-meta-")
@@ -253,6 +281,7 @@ pub fn appimage_declared_version(path: &Path) -> Option<String> {
     let root = scratch.path().join("squashfs-root");
     for pattern in ["*.desktop", "usr/share/metainfo/*", "usr/share/appdata/*"] {
         if !appimage_extract(path, offset, pattern, scratch.path()) {
+            mark_unsettled();
             continue;
         }
         let mut dirs = vec![root.clone()];
@@ -278,7 +307,100 @@ pub fn appimage_declared_version(path: &Path) -> Option<String> {
             }
         }
     }
-    None
+    duckstation_binary_version(path, offset, scratch.path(), &root)
+}
+
+/// The tokens a program file holds as text: runs of printable characters.
+fn printable_tokens(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| !byte.is_ascii_graphic())
+        .filter(|token| !token.is_empty() && token.len() <= 40)
+}
+
+/// DuckStation's own version string, as the program file holds it twice: the
+/// release number alone (`0.1-13173`) and with the commit it was built from
+/// (`0.1-13173-gada626051`). Both must be there and agree; anything else is
+/// not a version EmuWiz reads (never a guess from a lone number).
+fn duckstation_version_in_bytes(bytes: &[u8]) -> Option<String> {
+    let tokens: std::collections::HashSet<&[u8]> = printable_tokens(bytes).collect();
+    tokens.iter().find_map(|token| {
+        let text = std::str::from_utf8(token).ok()?;
+        let (release, commit) = text.rsplit_once("-g")?;
+        let number = release.strip_prefix("0.1-")?;
+        let release_ok =
+            (3..=7).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit());
+        let commit_ok =
+            (7..=12).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+        (release_ok && commit_ok && tokens.contains(release.as_bytes()))
+            .then(|| release.to_string())
+    })
+}
+
+/// DuckStation's AppImage declares no version in its desktop entry or
+/// metadata, so its version is read from its own program file inside the
+/// image: one file, extracted into `scratch` within the same time limit, never
+/// run. `None` for any other AppImage.
+fn duckstation_binary_version(
+    path: &Path,
+    offset: u64,
+    scratch: &Path,
+    root: &Path,
+) -> Option<String> {
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    if !root.join("org.duckstation.DuckStation.desktop").is_file() {
+        return None;
+    }
+    // Not being able to look (time limit, size cap, unreadable) is "not known
+    // yet", never remembered as the final answer for the file.
+    if !appimage_extract(path, offset, "usr/bin/duckstation-qt", scratch) {
+        mark_unsettled();
+        return None;
+    }
+    let program = root.join("usr/bin/duckstation-qt");
+    let Ok(meta) = fs::symlink_metadata(&program) else {
+        mark_unsettled();
+        return None;
+    };
+    // A file over the cap stays over the cap: that is a final "not known".
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let Ok(bytes) = fs::read(&program) else {
+        mark_unsettled();
+        return None;
+    };
+    duckstation_version_in_bytes(&bytes)
+}
+
+std::thread_local! {
+    /// Set while a version is being looked up when the look itself failed
+    /// (a time limit, a size cap, an unreadable file), so "no version" is not
+    /// the file's final answer.
+    static UNSETTLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn mark_unsettled() {
+    UNSETTLED.with(|flag| flag.set(true));
+}
+
+/// The launcher Flatpak itself exports for `app_id` (`exports/bin/<app id>`
+/// in the user's or the system's Flatpak folder), only when it really starts
+/// that application. `None` when there is none: nothing is guessed.
+fn flatpak_export_launcher(
+    app_id: &str,
+    scope: Option<&str>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let base = if scope == Some("system") {
+        PathBuf::from("/var/lib/flatpak")
+    } else if let Some(dir) = std::env::var_os("FLATPAK_USER_DIR") {
+        PathBuf::from(dir)
+    } else {
+        home?.join(".local/share/flatpak")
+    };
+    let launcher = base.join("exports/bin").join(app_id);
+    matches!(wrapper_target(&launcher), Some(WrapperTarget::Flatpak(id)) if id == app_id)
+        .then_some(launcher)
 }
 
 fn flatpak_for<'a>(apps: &'a [FlatpakInstallation], id: &str) -> Option<&'a FlatpakInstallation> {
@@ -388,7 +510,7 @@ pub fn enrich_with(
         if inventory
             .installations
             .iter()
-            .any(|i| i.executable_path == *path)
+            .any(|i| i.emulator == emulator && same_real_file(&i.executable_path, path))
         {
             continue;
         }
@@ -403,6 +525,36 @@ pub fn enrich_with(
             InstallationType::Manual
         };
         inventory.installations.push(item);
+    }
+    // An ordinary Flatpak (installed with `flatpak install`, no launcher script
+    // of the player's own) is an installation too: its own export launcher
+    // names it, so it gets a version and an update status like any other.
+    for app in flatpaks {
+        // One row per application, for the installation the rest of this
+        // function reads the scope and version from: the user's own first.
+        if flatpak_for(flatpaks, &app.app_id).is_none_or(|chosen| chosen.scope != app.scope) {
+            continue;
+        }
+        let Some(emulator) =
+            crate::emulator_lifecycle::flatpak_emulator_id(&app.app_id).and_then(emulator_named)
+        else {
+            continue;
+        };
+        let already_listed = inventory.installations.iter().any(|i| {
+            i.emulator == emulator
+                && matches!(
+                    wrapper_target(&i.executable_path),
+                    Some(WrapperTarget::Flatpak(id)) if id == app.app_id
+                )
+        });
+        if already_listed {
+            continue;
+        }
+        if let Some(launcher) = flatpak_export_launcher(&app.app_id, app.scope.as_deref(), home) {
+            inventory
+                .installations
+                .push(new_installation(emulator, launcher));
+        }
     }
     let mut kept: Vec<EmulatorInstallation> = Vec::new();
     for mut i in std::mem::take(&mut inventory.installations) {
@@ -483,9 +635,42 @@ pub fn enrich_with(
             if i.update_capability == UpdateCapability::ManualUnknown {
                 i.update_capability = UpdateCapability::UpstreamRelease;
             }
-            if i.version.is_none() {
+            // What EmuWiz installed here is the best witness of the version: a
+            // name (the file's or a link to it) keeps saying the old one.
+            if let Some(v) = crate::emulator_update::recorded_version(&real) {
+                set_version(
+                    &mut i,
+                    v,
+                    VersionSource::PackageMetadata,
+                    VersionConfidence::PackageMetadata,
+                );
+            } else if i.version.is_none() {
                 let named = crate::emulator_inventory::version_from_file_name(&name);
                 if let Some(v) = named {
+                    set_version(
+                        &mut i,
+                        v,
+                        VersionSource::FileName,
+                        VersionConfidence::FileName,
+                    );
+                } else if let Some(v) = sibling_name_version(&real) {
+                    // Two witnesses that disagree (a link name, the program's
+                    // own record) leave the version unknown: said, never
+                    // compared into an "update available".
+                    if is_image
+                        && let Some(own) = appimage_version(&real)
+                        && own != v
+                    {
+                        i.warnings.push(InventoryWarning {
+                            message: format!(
+                                "Version unclear: {v} by its name, but its own record says {own}."
+                            ),
+                        });
+                        kept.push(i);
+                        continue;
+                    }
+                    // The player's own naming: a link such as
+                    // `Cemu-2.6-x86_64.AppImage` pointing at this file.
                     set_version(
                         &mut i,
                         v,
@@ -498,15 +683,6 @@ pub fn enrich_with(
                         v,
                         VersionSource::PackageMetadata,
                         VersionConfidence::PackageMetadata,
-                    );
-                } else if let Some(v) = sibling_name_version(&real) {
-                    // The player's own naming: a link such as
-                    // `Cemu-2.6-x86_64.AppImage` pointing at this file.
-                    set_version(
-                        &mut i,
-                        v,
-                        VersionSource::FileName,
-                        VersionConfidence::FileName,
                     );
                 }
             }
@@ -568,7 +744,7 @@ pub fn enrich_with(
 pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let flatpaks = discover_flatpak().unwrap_or_default();
-    let appimages: Vec<(String, PathBuf, bool)> =
+    let mut appimages: Vec<(String, PathBuf, bool)> =
         crate::launch::installation_known::KnownInstallRoots::from_environment()
             .map(|known| crate::launch::installation_support::discover_known_programs(&known))
             .unwrap_or_default()
@@ -581,6 +757,7 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
                 )
             })
             .collect();
+    add_chosen_programs(&mut appimages, &crate::emulator_install_choice::all());
     enrich_with(
         inventory,
         home.as_deref(),
@@ -589,6 +766,41 @@ pub fn enrich_inventory(inventory: &mut EmulatorInventory) {
         &appimages,
         &cached_appimage_version,
     );
+}
+
+/// Whether two paths are one file (callers compare only within one emulator:
+/// several programs may be links to one launcher): a link and the file it leads to are one
+/// program. A path that cannot be resolved compares as text.
+fn same_real_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The program the player chose in Emulator Setup is an installation too,
+/// wherever it lies: Setup lists it, so the update check lists it as well
+/// (a place outside the usual folders is no reason to leave it out). Only a
+/// file that exists; a Flatpak choice is found through Flatpak.
+fn add_chosen_programs(
+    programs: &mut Vec<(String, PathBuf, bool)>,
+    choices: &std::collections::BTreeMap<String, crate::emulator_install_choice::Choice>,
+) {
+    for (id, choice) in choices {
+        let Some(path) = choice.path() else {
+            continue;
+        };
+        if path.is_file()
+            && !programs
+                .iter()
+                .any(|(known_id, known, _)| known_id == id && same_real_file(known, path))
+        {
+            programs.push((id.clone(), path.to_path_buf(), false));
+        }
+    }
 }
 
 const VERSION_CACHE_FILE: &str = "emulator_version_cache.json";
@@ -637,8 +849,10 @@ fn cached_version_with(
     {
         return hit.version.clone();
     }
+    UNSETTLED.with(|flag| flag.set(false));
     let version = compute(path);
-    if let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
+    let unsettled = version.is_none() && UNSETTLED.with(std::cell::Cell::get);
+    if !unsettled && let (Some((size, mtime)), Some(file)) = (stamp, cache_file) {
         cache.entries.insert(
             key,
             CacheEntry {
@@ -671,7 +885,47 @@ fn cached_appimage_version(path: &Path) -> Option<String> {
     let file = crate::app_dirs::data_dir()
         .ok()
         .map(|d| d.join(VERSION_CACHE_FILE));
-    cached_version_with(file.as_deref(), path, &appimage_declared_version)
+    cached_version_with(file.as_deref(), path, &gated_appimage_version)
+}
+
+/// Files whose version look could not finish in this session: they are not
+/// looked at again until EmuWiz is restarted.
+static UNFINISHED_THIS_SESSION: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+/// The look at an AppImage's version, asked through the path gate so storage
+/// that does not answer is not waited for. A look that did not answer or could
+/// not finish is not remembered as the file's answer and is not repeated at
+/// every refresh: once per session per file.
+fn gated_appimage_version(path: &Path) -> Option<String> {
+    let session = |change: &dyn Fn(&mut std::collections::HashSet<PathBuf>) -> bool| {
+        let mut held = UNFINISHED_THIS_SESSION
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        change(held.get_or_insert_with(Default::default))
+    };
+    if session(&|set| set.contains(path)) {
+        mark_unsettled();
+        return None;
+    }
+    let owned = path.to_path_buf();
+    let answer = crate::bounded_paths::PathGate::new().ask(path, move || {
+        let version = appimage_declared_version(&owned);
+        (version, UNSETTLED.with(std::cell::Cell::get))
+    });
+    match answer {
+        Some((version, false)) => version,
+        Some((version, true)) => {
+            session(&|set| set.insert(path.to_path_buf()));
+            mark_unsettled();
+            version
+        }
+        None => {
+            session(&|set| set.insert(path.to_path_buf()));
+            mark_unsettled();
+            None
+        }
+    }
 }
 
 /// A version carried by another name in the same folder that resolves to
@@ -705,19 +959,47 @@ pub fn apt_candidate(package: &str) -> Option<(String, String)> {
 /// The version Flathub (or the app's own remote) currently publishes for an
 /// installed Flatpak, via `flatpak remote-info`. Read-only; installs nothing.
 pub fn flatpak_remote_version(app_id: &str) -> Result<String, FlatpakRemoteError> {
-    let list = run_with_timeout(
-        "flatpak",
-        &["list", "--app", "--columns=application,origin,installation"],
-        std::time::Duration::from_secs(5),
-    )
-    .map_err(FlatpakRemoteError::Unreachable)?;
-    let found = list.lines().find_map(|l| {
+    flatpak_remote_version_in(app_id, None)
+}
+
+/// The origin and installation (`user` or `system`) of `app_id` in the text
+/// `flatpak list --columns=application,origin,installation` printed. With
+/// `scope` named, only that installation counts; otherwise the user's own
+/// first, then the first listed.
+fn listed_origin(list: &str, app_id: &str, scope: Option<&str>) -> Option<(String, String)> {
+    let mut hits = list.lines().filter_map(|l| {
         let f: Vec<&str> = l.split('\t').map(str::trim).collect();
         if f.first() != Some(&app_id) {
             return None;
         }
         Some((f.get(1)?.to_string(), f.get(2)?.to_string()))
     });
+    match scope {
+        Some(wanted) => hits.find(|(_, installation)| installation == wanted),
+        None => {
+            let all: Vec<_> = hits.collect();
+            all.iter()
+                .find(|(_, installation)| installation == "user")
+                .or(all.first())
+                .cloned()
+        }
+    }
+}
+
+/// [`flatpak_remote_version`] for the installation (`user` or `system`) the
+/// row is about, so the version asked for and the program that would be
+/// updated are one installation.
+pub fn flatpak_remote_version_in(
+    app_id: &str,
+    scope: Option<&str>,
+) -> Result<String, FlatpakRemoteError> {
+    let list = run_with_timeout(
+        "flatpak",
+        &["list", "--app", "--columns=application,origin,installation"],
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(FlatpakRemoteError::Unreachable)?;
+    let found = listed_origin(&list, app_id, scope);
     let (remote, scope) = found.ok_or(FlatpakRemoteError::NotInstalledHere)?;
     let scope_flag = if scope == "user" {
         "--user"
@@ -1045,6 +1327,107 @@ mod tests {
         );
     }
 
+    /// An ordinary Flatpak (no launcher script of the player's own) is an
+    /// installation: found by the launcher Flatpak exports (a link into the
+    /// app's own folder, as Flatpak makes it), with the version `flatpak
+    /// list` gives. One that exports no launcher is not guessed at, and a
+    /// link that leads anywhere else is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_flatpak_is_an_installation_with_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(".local/share/flatpak");
+        let exports = base.join("exports/bin");
+        let real = base.join("app/org.ppsspp.PPSSPP/current/active/export/bin");
+        fs::create_dir_all(&exports).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        fs::write(
+            real.join("org.ppsspp.PPSSPP"),
+            "#!/bin/sh\nexec /usr/bin/flatpak run --branch=stable --arch=x86_64 org.ppsspp.PPSSPP \"$@\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../app/org.ppsspp.PPSSPP/current/active/export/bin/org.ppsspp.PPSSPP",
+            exports.join("org.ppsspp.PPSSPP"),
+        )
+        .unwrap();
+        // A link that leads elsewhere is refused.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(
+            &elsewhere,
+            "#!/bin/sh\nexec flatpak run org.ppsspp.PPSSPP \"$@\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&elsewhere, exports.join("net.pcsx2.PCSX2")).unwrap();
+        assert_eq!(wrapper_target(&exports.join("net.pcsx2.PCSX2")), None);
+        assert!(matches!(
+            wrapper_target(&exports.join("org.ppsspp.PPSSPP")),
+            Some(WrapperTarget::Flatpak(id)) if id == "org.ppsspp.PPSSPP"
+        ));
+        let app = |id: &str, version: &str| FlatpakInstallation {
+            app_id: id.into(),
+            installed_ref: None,
+            version: Some(version.into()),
+            branch: Some("stable".into()),
+            scope: Some("user".into()),
+        };
+        let mut inv = EmulatorInventory::default();
+        enrich_with(
+            &mut inv,
+            Some(dir.path()),
+            &[
+                app("org.ppsspp.PPSSPP", "1.19.3"),
+                app("net.pcsx2.PCSX2", "2.0.0"),
+            ],
+            &|_| None,
+            &[],
+            &|_| None,
+        );
+        assert_eq!(inv.installations.len(), 1, "{:?}", inv.installations);
+        let i = &inv.installations[0];
+        assert_eq!(i.emulator, InventoryEmulator::Ppsspp);
+        assert_eq!(i.installation_type, InstallationType::Flatpak);
+        assert_eq!(i.update_capability, UpdateCapability::Flatpak);
+        assert_eq!(i.version.as_deref(), Some("1.19.3"));
+        // Listed once even when a launcher of the player's own names it too.
+        let own = dir.path().join("ppsspp");
+        fs::write(
+            &own,
+            "#!/bin/sh\nexec flatpak run org.ppsspp.PPSSPP \"$@\"\n",
+        )
+        .unwrap();
+        let mut inv = EmulatorInventory {
+            installations: vec![found(InventoryEmulator::Ppsspp, own.to_str().unwrap())],
+            ..Default::default()
+        };
+        enrich_with(
+            &mut inv,
+            Some(dir.path()),
+            &[app("org.ppsspp.PPSSPP", "1.19.3")],
+            &|_| None,
+            &[],
+            &|_| None,
+        );
+        assert_eq!(inv.installations.len(), 1, "{:?}", inv.installations);
+    }
+
+    /// The version asked for belongs to the installation the row is about; a
+    /// system-wide-only Flatpak is never asked about as a user one.
+    #[test]
+    fn the_flatpak_scope_asked_about_is_the_rows_own() {
+        let list = "org.ppsspp.PPSSPP\tflathub\tsystem\norg.ppsspp.PPSSPP\tflathub\tuser\nnet.pcsx2.PCSX2\tflathub\tsystem\n";
+        let user = listed_origin(list, "org.ppsspp.PPSSPP", None).unwrap();
+        assert_eq!(user.1, "user");
+        let system = listed_origin(list, "org.ppsspp.PPSSPP", Some("system")).unwrap();
+        assert_eq!(system.1, "system");
+        // System-wide only: asked for as user, it is not installed there.
+        assert_eq!(listed_origin(list, "net.pcsx2.PCSX2", Some("user")), None);
+        assert_eq!(
+            listed_origin(list, "net.pcsx2.PCSX2", None).unwrap().1,
+            "system"
+        );
+    }
+
     #[test]
     fn flatpak_wrapper_takes_the_flatpak_version_and_lane() {
         let dir = tempfile::tempdir().unwrap();
@@ -1179,6 +1562,31 @@ mod tests {
     }
 
     #[test]
+    fn duckstation_version_is_read_only_when_the_release_and_its_commit_string_agree() {
+        let both = b"junk\x00v1.2\x000.1-13173\x00more\x000.1-13173-gada626051\x00end";
+        assert_eq!(
+            duckstation_version_in_bytes(both).as_deref(),
+            Some("0.1-13173")
+        );
+        // A lone number, or a commit string whose release is not also there,
+        // or a different program's text, is not a version EmuWiz reads.
+        assert_eq!(duckstation_version_in_bytes(b"x\x000.1-13173\x00y"), None);
+        assert_eq!(
+            duckstation_version_in_bytes(b"x\x000.1-13173-gada626051\x00y"),
+            None
+        );
+        assert_eq!(
+            duckstation_version_in_bytes(b"0.1-99999\x000.1-13173-gada626051\x00"),
+            None
+        );
+        assert_eq!(
+            duckstation_version_in_bytes(b"0.14.0\x00v2.9.237\x00"),
+            None
+        );
+        assert_eq!(duckstation_version_in_bytes(b""), None);
+    }
+
+    #[test]
     fn a_script_named_appimage_is_never_run_to_read_its_version() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
@@ -1225,6 +1633,31 @@ mod tests {
     }
 
     #[test]
+    fn a_look_that_could_not_finish_is_not_remembered_as_no_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("X.AppImage");
+        fs::write(&image, b"one").unwrap();
+        let cache = dir.path().join("cache.json");
+        let calls = std::cell::Cell::new(0);
+        let timed_out = |_: &Path| {
+            calls.set(calls.get() + 1);
+            mark_unsettled();
+            None
+        };
+        assert_eq!(cached_version_with(Some(&cache), &image, &timed_out), None);
+        assert_eq!(cached_version_with(Some(&cache), &image, &timed_out), None);
+        assert_eq!(calls.get(), 2, "a look that failed is tried again");
+        // A finished look that found nothing IS remembered until the file changes.
+        let nothing = |_: &Path| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(cached_version_with(Some(&cache), &image, &nothing), None);
+        assert_eq!(cached_version_with(Some(&cache), &image, &nothing), None);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
     fn a_link_named_with_a_version_names_the_file_it_points_at() {
         let dir = tempfile::tempdir().unwrap();
         let real = std::fs::canonicalize(dir.path())
@@ -1234,5 +1667,123 @@ mod tests {
         assert_eq!(sibling_name_version(&real), None);
         std::os::unix::fs::symlink(&real, real.with_file_name("Cemu-2.6-x86_64.AppImage")).unwrap();
         assert_eq!(sibling_name_version(&real).as_deref(), Some("2.6"));
+    }
+
+    /// Cemu's AppImage lists only its first release in its own metadata
+    /// (2.0) though it is 2.6: two witnesses disagree, so it is said, not guessed.
+    #[test]
+    fn a_link_name_and_an_appimages_own_version_that_disagree_leave_it_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let real = home.join("Applications/Cemu/Cemu.AppImage");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"x").unwrap();
+        std::os::unix::fs::symlink(
+            &real,
+            home.join("Applications/Cemu/Cemu-2.6-x86_64.AppImage"),
+        )
+        .unwrap();
+        let mut inv = EmulatorInventory::default();
+        enrich_with(
+            &mut inv,
+            Some(&home),
+            &[],
+            &|_| None,
+            &[("Cemu".to_string(), real.clone(), false)],
+            &|_| Some("2.0".to_string()),
+        );
+        let cemu = inv
+            .installations
+            .iter()
+            .find(|i| i.emulator == InventoryEmulator::Cemu)
+            .unwrap();
+        assert_eq!(cemu.version, None, "disagreeing witnesses: unknown");
+        assert!(
+            cemu.warnings
+                .iter()
+                .any(|w| w.message.contains("2.6 by its name"))
+        );
+    }
+
+    #[test]
+    fn a_program_chosen_outside_the_usual_folders_is_an_installation_too() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("Cemu-2.5-x86_64.AppImage");
+        fs::write(&program, b"x").unwrap();
+        let mut choices = std::collections::BTreeMap::new();
+        choices.insert(
+            "cemu".to_string(),
+            Choice::Path {
+                path: program.clone(),
+            },
+        );
+        choices.insert(
+            "dolphin".to_string(),
+            Choice::Path {
+                path: dir.path().join("gone"),
+            },
+        );
+        choices.insert(
+            "rpcs3".to_string(),
+            Choice::Flatpak {
+                app_id: "net.rpcs3.RPCS3".into(),
+            },
+        );
+        let mut programs = Vec::new();
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(programs, vec![("cemu".to_string(), program.clone(), false)]);
+        // Already known: not added twice.
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(programs.len(), 1);
+    }
+
+    #[test]
+    fn a_chosen_link_and_the_real_file_are_one_program_either_way_round() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Cemu-2.5-x86_64.AppImage");
+        fs::write(&real, b"x").unwrap();
+        let link = dir.path().join("Cemu.AppImage");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let choose = |path: &Path| {
+            let mut choices = std::collections::BTreeMap::new();
+            choices.insert(
+                "cemu".to_string(),
+                Choice::Path {
+                    path: path.to_path_buf(),
+                },
+            );
+            choices
+        };
+        // A known real file, a chosen link to it.
+        let mut programs = vec![("cemu".to_string(), real.clone(), false)];
+        add_chosen_programs(&mut programs, &choose(&link));
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].1, real, "the entry already there is kept");
+        // A known link, the real file chosen.
+        let mut programs = vec![("cemu".to_string(), link.clone(), false)];
+        add_chosen_programs(&mut programs, &choose(&real));
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].1, link, "the entry already there is kept");
+    }
+
+    #[test]
+    fn two_emulators_that_are_links_to_one_program_stay_two_entries() {
+        use crate::emulator_install_choice::Choice;
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("launcher");
+        fs::write(&launcher, b"x").unwrap();
+        let link = dir.path().join("cemu-link");
+        std::os::unix::fs::symlink(&launcher, &link).unwrap();
+        let mut choices = std::collections::BTreeMap::new();
+        choices.insert("cemu".to_string(), Choice::Path { path: link });
+        let mut programs = vec![("dolphin".to_string(), launcher, false)];
+        add_chosen_programs(&mut programs, &choices);
+        assert_eq!(
+            programs.len(),
+            2,
+            "another emulator's launcher is not this one"
+        );
     }
 }

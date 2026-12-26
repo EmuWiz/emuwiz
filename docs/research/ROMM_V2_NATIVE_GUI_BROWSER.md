@@ -23,7 +23,7 @@ their existing navigation labels. Live browsing uses the promoted core browser,
 never the legacy import/browser implementation.
 
 The initial ownership scan found `gui_v2/mod.rs`, `gui_v2/pages.rs` and
-`gui_v2/tests.rs` modified in `/home/davedap/emuwiz-internal-gold`. GUI library
+`gui_v2/tests.rs` modified in `/home/user/emuwiz-internal-gold`. GUI library
 root and legacy RomM controller files also had owners. These files are
 untouched. The existing clean `native_workflows.rs` owns the new focused
 module and presents its window from Sources & Providers. All scoped candidate
@@ -141,7 +141,7 @@ Final checks:
 | Fresh default-profile release `emuwiz-v2` build | Passed |
 
 The smoke profile is a disposable copy of
-`/home/davedap/emuwiz-smoke2-profile`, with paths rewritten into the copy and a
+`/home/user/emuwiz-smoke2-profile`, with paths rewritten into the copy and a
 synthetic loopback server. Neither real configuration nor real RomM data is
 used. All 260 original regular profile files retain their original SHA-256 values.
 Screenshots and command logs stay outside the repository under

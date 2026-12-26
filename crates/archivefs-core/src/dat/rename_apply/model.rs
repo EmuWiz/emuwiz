@@ -341,6 +341,13 @@ pub struct TransactionEntry {
 /// after the move: the folder to put back before Undo moves the file home.
 pub const RECREATE_SOURCE_DIR_KEY: &str = "emuwiz_recreate_source_dir_v1";
 
+/// Set by the executor on an entry whose check just before its move refused it
+/// (so it never started moving in that run). Such an entry is `ApplyFailed`
+/// with the file exactly where it was; a game's rename lock reads this mark
+/// from the record, never from what happens to be on disk. Records written
+/// before it existed have no mark and keep locking.
+pub const NOTHING_MOVED_KEY: &str = "emuwiz_nothing_moved_v1";
+
 impl TransactionEntry {
     /// Bind a newly created link object to this journal entry. Existing links
     /// and older journals have no proof and cannot authorize link Undo.

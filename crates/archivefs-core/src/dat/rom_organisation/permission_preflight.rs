@@ -366,7 +366,13 @@ pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> Preflig
         let system = system_for(&list, moves);
         c.file(Part::GameList, &list, &system);
     }
-    if let Some(home) = home {
+    // ES-DE's folders are asked through the storage gate first: on a drive
+    // that does not answer they are not checked now (the follow leaves its
+    // lists and artwork marked for later), instead of the check waiting on
+    // that drive for ever.
+    if let Some(home) = home
+        && !super::playlist_follow::home_lists_not_answering(home)
+    {
         use crate::es_de_gamelist_relink as es_de;
         let root = es_de::es_de_root(home);
         let plan = crate::es_de_media_follow::plan(
@@ -421,6 +427,41 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// ES-DE's ROM folder on a drive that does not answer: the check returns
+    /// at once instead of waiting on it (it used to wait for ever, so Apply
+    /// could not be confirmed).
+    #[test]
+    fn es_de_on_a_silent_drive_does_not_hold_the_check() {
+        use crate::repair::duplicate_storage::StorageMap;
+        let mounted = "/preflight-es-de-silent-test";
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("ES-DE/settings")).unwrap();
+        std::fs::write(
+            home.join("ES-DE/settings/es_settings.xml"),
+            format!("<string name=\"ROMDirectory\" value=\"{mounted}/ROMs\" />\n"),
+        )
+        .unwrap();
+        let gate = std::sync::Arc::new(crate::bounded_paths::PathGate::with(
+            StorageMap::from_mountinfo(&format!(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {mounted} rw - nfs4 server:/x rw\n"
+            )),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(30),
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let roms = Path::new(mounted).join("ROMs");
+        assert_eq!(gate.ask(&roms, move || held.recv().is_ok()), None);
+        let games = dir.path().join("games");
+        std::fs::create_dir_all(&games).unwrap();
+        let started = std::time::Instant::now();
+        let report =
+            crate::bounded_paths::with_gate(&gate, || check(&game_in(&games), Some(&home)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(report.is_clear());
+        release.send(()).unwrap();
     }
 
     #[test]

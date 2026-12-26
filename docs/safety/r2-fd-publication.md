@@ -51,7 +51,7 @@ remain untouched in `experiment/r2-capture-verify-release-20261015` and the
 essential assertion that EmuWiz must not publish B as A.
 
 Evidence and exact commands are kept outside the source tree in
-`/home/davedap/emuwiz-audit-ledger/2026-10-15-r2-fd-publication/`.
+`/home/user/emuwiz-audit-ledger/2026-10-15-r2-fd-publication/`.
 Independent review of `ec370d045f3ba0d40edf2a850aa174bc72c15e7d` returned
 PASS WITH CONDITIONS for publication and accepted bounded interruption tests.
 Only then were the fresh-process tests added. The syscall implementation was

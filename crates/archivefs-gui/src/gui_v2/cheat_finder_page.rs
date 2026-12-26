@@ -1657,7 +1657,7 @@ impl FinderPage {
             }
             Ok(None) => None,
             Err(e) => {
-                self.error = Some(format!("{e:?}"));
+                self.error = Some(e.to_string());
                 None
             }
         }

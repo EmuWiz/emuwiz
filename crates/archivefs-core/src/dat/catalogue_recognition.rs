@@ -173,7 +173,7 @@ const REVIEWED_SYSTEM_NAMES: &[(&str, &[&str])] = &[
     ("Apple - II", &["Apple II"]),
     ("Apple - IIe", &["Apple II"]),
     ("Apple - II Plus", &["Apple II"]),
-    ("Apple - IIGS", &["Apple II"]),
+    ("Apple - IIGS", &["Apple IIGS"]),
     ("Atari - 8-bit Family", &["Atari 8-bit"]),
     ("Nintendo - New Nintendo 3DS", &["Nintendo 3DS"]),
     ("Sinclair - ZX Spectrum +3", &["ZX Spectrum"]),
@@ -291,6 +291,18 @@ pub fn recognise_catalogue(
     if ecosystem == Some(DatEcosystem::MAMEArcade) {
         return CatalogueRecognition::Games { platform: "Arcade" };
     }
+    // A MAME software list is one system's list: its root element names it
+    // (`<softwarelist name="gx4000">`) and a managed one is checked against
+    // that name when it is downloaded. Only the lists EmuWiz has checked
+    // against real files ([`super::managed_sources::MAME_LISTS_BY_SYSTEM`])
+    // are taken for their system; any other stays unassigned.
+    if ecosystem == Some(DatEcosystem::MAMESoftwareList)
+        && let Some(system) = header_name
+            .map(str::trim)
+            .and_then(super::managed_sources::mame_list_system)
+    {
+        return CatalogueRecognition::Games { platform: system };
+    }
     if matches!(
         ecosystem,
         Some(DatEcosystem::MAMESoftwareList | DatEcosystem::FBNeo)
@@ -317,6 +329,51 @@ pub fn recognise_catalogue(
     }
     recognise_no_intro_style(name)
 }
+
+/// Whether the list is known to hold only a side of its system: updates, demos,
+/// discs outside Redump and the like. Nothing is set by this. It is less strict
+/// than [`recognise_catalogue`], which asks before it uses a list whose name
+/// has one word it does not know: how the dumps are stored and which region
+/// they are from leave a list the normal one, and so does PSN for the systems
+/// whose games are sold there as packages.
+pub fn is_special_list(header_name: Option<&str>, ecosystem: Option<DatEcosystem>) -> bool {
+    use CatalogueRecognition as Is;
+    let special = |name: Option<&str>| {
+        matches!(
+            recognise_catalogue(name, ecosystem),
+            Is::Extras { .. } | Is::NeedsReview { .. }
+        )
+    };
+    if !special(header_name) {
+        return false;
+    }
+    let name = header_name.unwrap_or_default().trim();
+    if PSN_GAME_LISTS.contains(&name) {
+        return false;
+    }
+    let (system, labels) = split_labels(name);
+    let mut plain = system
+        .split(" - ")
+        .filter(|segment| !TOSEC_REGIONS.contains(&segment.trim()))
+        .collect::<Vec<_>>()
+        .join(" - ");
+    for label in labels {
+        if !matches!(label, "Decrypted" | "Encrypted") {
+            plain.push_str(&format!(" ({label})"));
+        }
+    }
+    special(Some(&plain))
+}
+
+/// Games as Sony sells them: the only list of Vita games there is, and of the
+/// PlayStation 3 games that never were on a disc.
+const PSN_GAME_LISTS: &[&str] = &[
+    "Sony - PlayStation 3 (PSN) (Content)",
+    "Sony - PlayStation Vita (PSN) (Content)",
+];
+
+/// How TOSEC splits the games of one system by region.
+const TOSEC_REGIONS: &[&str] = &["US", "PAL", "JP", "EU", "NTSC"];
 
 /// `name` is `prefix`, or `prefix` followed by a label or another segment.
 /// A prefix ending in a separator matches anything after it.
@@ -639,12 +696,39 @@ pub(crate) fn reviewed_tosec_system(system: &str) -> Option<&'static str> {
         .map(|(_, platform)| *platform)
 }
 
-/// TOSEC system names whose second part the alias registry does not spell,
-/// reviewed by hand: each names one machine.
+/// TOSEC systems that extend the MSX2. Dropping their last word would read
+/// them as the plain MSX, and a person's choice of MSX2 would be refused as a
+/// contradiction. The person says which system such a catalogue is for.
+pub(crate) fn is_extended_msx(system: &str) -> bool {
+    matches!(system, "MSX MSX2+" | "MSX TurboR")
+}
+
+/// TOSEC system names the alias registry does not spell, reviewed by hand:
+/// each names one machine, or one family EmuWiz keeps as one system. Left out
+/// on purpose, because they name a different or an extended machine: MSX2+ and
+/// turboR, Oric Telestrat, Dragon Alpha and Beta, Famicom Disk System, DSi,
+/// Falcon030, C64DTV and C65.
 const REVIEWED_TOSEC_SYSTEMS: &[(&str, &str)] = &[
     ("Nintendo Famicom & Entertainment System", "NES"),
     ("Atari 2600 & VCS", "Atari2600"),
+    ("MSX MSX", "MSX"),
     ("MSX MSX2", "MSX2"),
+    (
+        "Nintendo Super Famicom & Super Entertainment System",
+        "SNES",
+    ),
+    ("Tangerine Oric-1 & Oric Atmos", "Oric"),
+    ("Enterprise 64 & 128", "Enterprise"),
+    ("Thomson MO5", "Thomson MO"),
+    ("Thomson MO6", "Thomson MO"),
+    ("Thomson TO7", "Thomson TO"),
+    ("Thomson TO8, TO8D, TO9, TO9+", "Thomson TO"),
+    (
+        "Tandy Radio Shack TRS-80 Color Computer",
+        "Dragon / Tandy CoCo",
+    ),
+    ("Apple II - Hard Disks", "Apple II"),
+    ("Apple IIGS - Hard Disks", "Apple IIGS"),
 ];
 
 /// Reviewed makers that lead a No-Intro / Redump style name. Any other

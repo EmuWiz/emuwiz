@@ -15,6 +15,15 @@ use std::time::Duration;
 /// The `source` names archive-mounting programs give their FUSE mounts.
 const ARCHIVE_MOUNT_SOURCES: &[&str] = &["ratarmount", "fusemount", "archivemount", "fuse-zip"];
 
+/// Whether a mount of `fs_type` whose source is named `source` was made by a
+/// program that shows archives as folders.
+pub(crate) fn is_archive_mount(fs_type: &str, source: &str) -> bool {
+    fs_type.starts_with("fuse")
+        && ARCHIVE_MOUNT_SOURCES
+            .iter()
+            .any(|known| source.eq_ignore_ascii_case(known))
+}
+
 /// Filesystems the archives behind a mount must not live on.
 fn is_network_or_fuse(fs_type: &str) -> bool {
     fs_type.starts_with("fuse")
@@ -79,11 +88,7 @@ impl ArchiveMounts {
             };
             let point = PathBuf::from(unescape(mount_point));
             all.push((point.clone(), (*fs_type).to_string()));
-            if fs_type.starts_with("fuse")
-                && ARCHIVE_MOUNT_SOURCES
-                    .iter()
-                    .any(|known| source.eq_ignore_ascii_case(known))
-            {
+            if is_archive_mount(fs_type, source) {
                 archive.push(point);
             }
         }

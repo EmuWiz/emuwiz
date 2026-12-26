@@ -25,7 +25,9 @@ use super::{
 use crate::launch::amiga_hdf_working_copy::KEEP_NOTE_NAME;
 use crate::launch::computer_play;
 use crate::launch::game_working_copy::{History, disks_in, is_note, names_in_history, played_from};
-use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+use crate::memory_card_inventory::restore_guard::{
+    CardLeaseAttempt, CardWriteLease, LeasePatience,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,12 +188,15 @@ fn binding(folder: &Path) -> DirectorySaveBinding {
 
 /// Whether anything is using the kept folder `folder` now, for the module that
 /// moves a kept folder aside (`launch::game_working_earlier`): the check a
-/// backup or a restore makes here, not a second one.
+/// backup or a restore makes here, not a second one. `patience` is the job's.
 pub(crate) fn folder_in_use(
     folder: &Path,
     observer: &dyn QuiescenceProvider,
+    patience: &LeasePatience,
 ) -> EmulatorQuiescence {
-    KeptCopyUse::new(observer, None).observe(&binding(folder))
+    KeptCopyUse::new(observer, None)
+        .check_within(&binding(folder), patience)
+        .0
 }
 
 fn identity(folder: &Path) -> String {
@@ -680,6 +685,16 @@ impl KeptCopyUse<'_> {
     /// the way (`None` when a lease or the folder itself is), and whether
     /// that emulator was looked for because every disk is of its kind.
     fn check(&self, binding: &DirectorySaveBinding) -> (EmulatorQuiescence, Option<String>, bool) {
+        self.check_within(binding, &LeasePatience::whole_job())
+    }
+
+    /// [`Self::check`] for one of several folders: `patience` is shared by
+    /// the whole job.
+    fn check_within(
+        &self,
+        binding: &DirectorySaveBinding,
+        patience: &LeasePatience,
+    ) -> (EmulatorQuiescence, Option<String>, bool) {
         let state = |state| (state, None, false);
         let folder = Path::new(&binding.profile);
         let mut paths: Vec<PathBuf> = if folder.exists() {
@@ -709,7 +724,7 @@ impl KeptCopyUse<'_> {
         }
         let mut leases = Vec::new();
         for path in &paths {
-            match CardWriteLease::acquire(path, None) {
+            match CardWriteLease::acquire_within(path, None, patience) {
                 CardLeaseAttempt::Held(lease) => leases.push(lease),
                 CardLeaseAttempt::Writers => return state(EmulatorQuiescence::CardInUse),
                 CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
@@ -808,6 +823,7 @@ pub fn for_game(
         }
     }
     kept.sort();
+    let patience = LeasePatience::whole_job();
     kept.into_iter()
         .map(|folder| {
             let backups = history_for_location(&listing, &location(&folder), &identity(&folder));
@@ -816,7 +832,7 @@ pub fn for_game(
                 last.problem = Some(format!("The backup destination is not available: {away}. Backups are kept in EmuWiz's own folder meanwhile."));
             }
             let in_use = KeptCopyUse::new(observer, backups.first().map(|b| &b.snapshot))
-                .check(&binding(&folder));
+                .check_within(&binding(&folder), &patience);
             KeptCopy {
                 disks: disks_in(&folder),
                 unsaved: changed(&folder, &listing, place).unwrap_or(true)

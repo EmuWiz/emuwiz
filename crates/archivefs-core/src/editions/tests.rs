@@ -2114,6 +2114,7 @@ fn installed_catalogues_are_read_for_names_by_the_system_their_header_names() {
                 kind: crate::dat::sources::DatSourceKind::File,
                 sha256: None,
                 revision: None,
+                needs_system: false,
             },
         );
     }

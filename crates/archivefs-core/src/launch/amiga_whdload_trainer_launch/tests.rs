@@ -674,7 +674,7 @@ fn emulator_names_and_unknown_versions_never_enable_custom_launch() {
         assert!(
             plan.blockers
                 .iter()
-                .any(|b| b.detail.contains("trainer launch unsupported"))
+                .any(|b| b.detail.contains("packed WHDLoad games"))
         );
     }
     lab.assert_untouched();

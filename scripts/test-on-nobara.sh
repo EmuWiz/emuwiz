@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 PROJECT_DIR="${PROJECT_DIR:-$PWD}"
 NOBARA_HOST="${NOBARA_HOST:-}"
-REMOTE_DOWNLOADS="${REMOTE_DOWNLOADS:-/home/davedap/Downloads}"
+REMOTE_DOWNLOADS="${REMOTE_DOWNLOADS:-Downloads}"
 BUNDLE_NAME="${BUNDLE_NAME:-emuwiz-current-test-linux-x86_64}"
 EXPECTED_COMMAND_PATTERN="${EXPECTED_COMMAND_PATTERN:-}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
@@ -27,7 +27,7 @@ cleanup_local() {
 trap 'printf "\nFailed near line %s\n" "$LINENO" >&2' ERR
 
 [[ -n "$NOBARA_HOST" ]] || die \
-    "Set NOBARA_HOST, for example: NOBARA_HOST=davedap@192.168.1.50 $0"
+    "Set NOBARA_HOST, for example: NOBARA_HOST=user@host $0"
 
 [[ -d "$PROJECT_DIR/.git" ]] || die \
     "EmuWiz repository not found at $PROJECT_DIR"

@@ -15,12 +15,14 @@ guessing at intent, dates, or scope.
 
 Changes merged to `main` since v0.10.1. Linux-only and pre-1.0.
 
-- **Library schema 32 on first upgrade.** If your library is still on schema 31,
-  EmuWiz offers the upgrade in the app (a prominent notice on Home with an
-  "Upgrade" button), makes and verifies a backup first, then upgrades. Old
+- **Library schema 33 on first upgrade.** If your library is still on schema 31
+  or 32, EmuWiz offers the upgrade in the app (a notice above whatever page is
+  open asks "Upgrade your library database?", with an "Upgrade library"
+  button), makes and verifies a backup first, then upgrades without scanning
+  any folder. Old
   upgrade backups are archived, never deleted: when the folder holds too many,
   the oldest are moved into an archive instead of blocking the upgrade.
-- Home shows a clear upgrade notice with an Upgrade button. Identify Games and
+- Home shows a clear upgrade notice with an "Upgrade library" button. Identify Games and
   Check My Games read more simply, the Arcade card's badge no longer wraps, and
   errors show a short plain-English summary with the details expandable.
 - Bulk Rename checks permissions before it starts. If a folder or file cannot be
@@ -46,9 +48,9 @@ Changes merged to `main` since v0.10.1. Linux-only and pre-1.0.
   you have rather than two fixed ones.
 - Museum Explore works with either RetroArch (system or Flatpak) and any build
   of the core.
-- The catalogue manager has an "Update All" button that reports a result for each
-  source, so one failing source does not stop the others, and a weekly update
-  switch. Each system shows its own catalogue state, and the older-computer
+- The catalogue manager has a "Check for updates" button (first called "Update
+  All") that reports a result for each source, so one failing source does not
+  stop the others, and a weekly update switch ("Every week by itself"). Each system shows its own catalogue state, and the older-computer
   expectations include NEC PC-8801 and Sharp X68000.
 - A TOSEC pack can be imported in one step: only the DAT files are staged, and
   activating them stays your choice.

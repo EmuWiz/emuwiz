@@ -163,7 +163,9 @@ fn a_zipped_disc_follows_the_shared_confirmation_rules() {
             trial,
             remembered,
             Established {
-                verified_system,
+                verified_system: crate::emulator_setup::media_checks::Checked::Known(
+                    verified_system,
+                ),
                 member_shows_system: false,
             },
         )

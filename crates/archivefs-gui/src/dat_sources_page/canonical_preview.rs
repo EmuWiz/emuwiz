@@ -17,7 +17,9 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) {
     ui.label("A source label identifies the selected catalogue; it does not authenticate its publisher. Weak or filename-only matches cannot propose names.");
     if let Some(error) = &plan.error {
         ui.colored_label(theme::WARNING, error);
-        return;
+        if plan.not_produced() {
+            return;
+        }
     }
     if plan.truncated {
         ui.colored_label(

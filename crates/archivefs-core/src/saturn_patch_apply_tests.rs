@@ -172,7 +172,7 @@ fn all_supported_formats_preserve_audio_layout_and_sources() {
             fs::read(plan.source.join("audio.bin")).unwrap()
         );
         assert_eq!(
-            fs::read(destination.join("game.cue")).unwrap(),
+            fs::read(destination.join("published - patched.cue")).unwrap(),
             fs::read(plan.source.join("game.cue")).unwrap()
         );
         plan.original
@@ -187,6 +187,58 @@ fn all_supported_formats_preserve_audio_layout_and_sources() {
             modified
         );
     }
+}
+/// An IPS patch for a disc that is patched already writes the bytes that are
+/// there: no second copy is made of it.
+#[test]
+fn a_patch_that_changes_nothing_makes_no_copy() {
+    let (_temp, initial, destination) = fixture();
+    let source = fs::read(initial.source.join("data.bin")).unwrap();
+    fs::write(
+        &initial.patch,
+        patch_bytes("ips", &source, 30000, source[30000]),
+    )
+    .unwrap();
+    let error = review_saturn_patch(
+        &initial.patch,
+        &destination,
+        &binding(&initial.manifest, &initial.patch),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("This patch changes nothing"), "{error}");
+    assert!(!destination.exists());
+    assert!(nothing_staged_beside(&destination));
+}
+/// A patch whose result does not match its own checksum is refused at the
+/// check, not after a whole disc was copied; and a cancelled check stops
+/// before the patch is tried.
+#[test]
+fn a_patch_that_cannot_be_applied_is_refused_before_any_copy() {
+    let (temp, initial, destination) = fixture();
+    let source = fs::read(initial.source.join("data.bin")).unwrap();
+    let good = patch_bytes("bps", &source, 30000, 0x33);
+    let path = temp.path().join("patch.bps");
+    let check = |bytes: &[u8], cancel: bool| {
+        fs::write(&path, bytes).unwrap();
+        let cancel = AtomicBool::new(cancel);
+        let binding = binding(&initial.manifest, &path);
+        review_saturn_patch_unless(&cancel, &path, &destination, &binding, None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(check(&good, false), Ok(()));
+    assert!(check(&good, true).unwrap_err().contains("cancelled"));
+
+    let mut wrong = good;
+    let end = wrong.len();
+    wrong[end - 8] ^= 0xff;
+    let whole = crc32(&wrong[..end - 4]).to_le_bytes();
+    wrong[end - 4..].copy_from_slice(&whole);
+    assert!(check(&wrong, false).is_err());
+    assert!(!destination.exists());
+    assert!(nothing_staged_beside(&destination));
 }
 #[test]
 fn shared_recovery_collision_undo_republish_and_corruption() {
@@ -323,10 +375,10 @@ fn explicit_ips_truncation_remains_canonical_and_cannot_publish() {
         &plan.patch,
         &destination,
         &binding(&plan.manifest, &plan.patch),
-    )
-    .unwrap();
-    assert!(review.prepare().is_err());
+    );
+    assert!(review.is_err(), "refused before anything is copied");
     assert!(!destination.exists());
+    assert!(nothing_staged_beside(&destination));
 }
 #[test]
 fn unsupported_ssp_chd_xdelta_malformed_and_image_refused() {
@@ -689,4 +741,40 @@ fn ips_record_past_eof_grows_in_the_engine_but_never_publishes() {
         crate::optical_patch_tree::contract::snapshot(&plan.source),
         before
     );
+}
+
+#[test]
+fn a_copy_takes_its_folders_name_only_when_the_sheet_says_nothing() {
+    let copy = Path::new("/library/Example Racer (Japan) - patched 2");
+    assert_eq!(
+        output_cue_name("GAME", copy),
+        "Example Racer (Japan) - patched 2.cue"
+    );
+    assert_eq!(
+        output_cue_name("disc", Path::new("/library/Example")),
+        "Example - patched.cue"
+    );
+    assert_eq!(
+        output_cue_name("Example Racer (Japan) (Disc 1)", copy),
+        "Example Racer (Japan) (Disc 1) - patched.cue"
+    );
+    // A folder name with no room left for ".cue" keeps the sheet's own.
+    let long = PathBuf::from(format!("/library/{} - patched", "x".repeat(245)));
+    assert_eq!(output_cue_name("game", &long), "game - patched.cue");
+}
+
+#[test]
+fn a_copy_made_under_the_older_sheet_name_is_still_undone_and_put_back() {
+    let (_temp, mut plan, destination) = fixture();
+    plan.output_cue = "game - patched.cue".into();
+    let journal = plan.prepare().unwrap().journal_path;
+    publish(&journal).unwrap();
+    let old = destination.join("game - patched.cue");
+    let sheet = fs::read(&old).unwrap();
+    undo(&journal).unwrap();
+    assert!(!destination.exists());
+    assert_eq!(inspect(&journal).unwrap(), TreePatchState::Staged);
+    publish(&journal).unwrap();
+    assert_eq!(inspect(&journal).unwrap(), TreePatchState::Published);
+    assert_eq!(fs::read(&old).unwrap(), sheet);
 }

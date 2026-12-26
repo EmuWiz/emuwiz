@@ -25,6 +25,8 @@ struct View {
     game_ini: PathBuf,
     global_ini: Option<PathBuf>,
     can_undo: bool,
+    /// The file the journal says Undo must act on (maybe another PCSX2's).
+    undo_ini: Option<PathBuf>,
 }
 
 enum Message {
@@ -92,7 +94,8 @@ fn load(path: &Path, title: &str) -> Result<View, String> {
     let stores = stores()?;
     Ok(View {
         list,
-        can_undo: patches::can_undo(&stores, &setup.game_ini),
+        undo_ini: patches::undo_target(&stores, &setup.game_ini),
+        can_undo: patches::undo_target(&stores, &setup.game_ini).is_some(),
         game_ini: setup.game_ini,
         global_ini: global_ini.is_file().then_some(global_ini),
     })
@@ -334,7 +337,10 @@ fn body(ui: &mut egui::Ui, state: &mut EnhancementsState, view: &View, game_id: 
             )
             .clicked()
         {
-            let ini = view.game_ini.clone();
+            let ini = view
+                .undo_ini
+                .clone()
+                .unwrap_or_else(|| view.game_ini.clone());
             state.working = true;
             spawn(state, ui.ctx(), move || {
                 Message::Done(stores().and_then(|stores| {

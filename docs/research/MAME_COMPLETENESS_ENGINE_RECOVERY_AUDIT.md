@@ -2,7 +2,7 @@
 
 Date: 2026-09-15
 
-Authoritative main worktree: `/home/davedap/emuwiz-main-release-fix`
+Authoritative main worktree: `/home/user/emuwiz-main-release-fix`
 
 Preserved worktree: `/tmp/emuwiz-mame-completeness-engine`
 
@@ -352,7 +352,7 @@ diagnostic provenance and invalidation evidence, not authorization.
 Commit `6cb0971` records a **blocked** audit dated 2026-09-13. It did not run a
 version-matched MAME completeness audit.
 
-The inspected active configuration selected `/mnt/usbdrive/games`, with scan
+The inspected active configuration selected `/media/games`, with scan
 192 containing 68,853 unchanged archive observations, but no Arcade platform
 assignments and no `mame/` or `arcade/` namespace. Two stale Arcade rows were
 historical FBNeo sample paths and their current files were missing. A separate

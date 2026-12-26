@@ -84,6 +84,21 @@ fn read_start(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Whether a folder to search answers (through the search's gate; directly
+/// outside one). One on a drive that does not answer, or whose drive is
+/// gone, is named as such and not read (review A1: a link or mount onto a
+/// silent share held Save Centre and Memory cards).
+fn folder_answers(folder: &Path) -> bool {
+    use crate::bounded_paths::Storage;
+    match crate::bounded_paths::storage_of(folder) {
+        why @ (Storage::NotAnswering | Storage::Disconnected) => {
+            crate::bounded_paths::note_unreachable(folder, why);
+            false
+        }
+        _ => true,
+    }
+}
+
 /// A card file's device, from its size alone (`None`: not a card size).
 pub fn gamecube_card(size_bytes: u64) -> Option<SeenDevice> {
     GAMECUBE_SIZES
@@ -101,6 +116,9 @@ pub fn find_seen_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
     ];
     let mut found = Vec::new();
     for folder in folders {
+        if !folder_answers(&folder) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&folder) else {
             continue;
         };
@@ -149,6 +167,9 @@ fn find_n64_paks(home: &Path) -> Vec<SeenCard> {
     ];
     let mut found = Vec::new();
     for folder in folders {
+        if !folder_answers(&folder) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&folder) else {
             continue;
         };
@@ -203,6 +224,9 @@ fn find_folder_cards(home: &Path, data: &Path) -> Vec<SeenCard> {
     ];
     let mut found = Vec::new();
     for root in roots {
+        if !folder_answers(&root) {
+            continue;
+        }
         let Ok(regions) = fs::read_dir(&root) else {
             continue;
         };
@@ -356,5 +380,42 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].device, SeenDevice::N64Pak { notes: 1 });
         assert_eq!(found[0].lines, vec!["MARIO (NSME), 2 pages".to_string()]);
+    }
+
+    /// Review A1: Dolphin's and RetroArch's folders on a drive that does
+    /// not answer (a link or mount onto a silent share) are named and not
+    /// read; the search does not wait for them.
+    #[test]
+    fn folders_on_a_silent_drive_are_named_not_read() {
+        use crate::bounded_paths::{PathGate, Storage, with_gate};
+        use crate::repair::duplicate_storage::StorageMap;
+        use std::time::{Duration, Instant};
+        let gate = std::sync::Arc::new(PathGate::with(
+            StorageMap::from_mountinfo(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:57 / /net-seen-silent-test rw - nfs4 a:/x rw\n",
+            ),
+            Duration::from_millis(200),
+            Duration::MAX,
+        ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let _ = gate.ask(Path::new("/net-seen-silent-test/x"), move || {
+            held.recv().is_ok()
+        });
+        let home = Path::new("/net-seen-silent-test/home");
+        let started = Instant::now();
+        let found = with_gate(&gate, || find_seen_cards(home, &home.join(".local/share")));
+        assert!(started.elapsed() < Duration::from_secs(2), "held up");
+        assert!(found.is_empty());
+        let noted = gate.not_answering();
+        for folder in [
+            home.join(".local/share/dolphin-emu/GC"),
+            home.join(".config/retroarch/saves"),
+        ] {
+            assert!(
+                noted.contains(&(folder.clone(), Storage::NotAnswering)),
+                "{folder:?} not named: {noted:?}"
+            );
+        }
+        let _ = release.send(());
     }
 }

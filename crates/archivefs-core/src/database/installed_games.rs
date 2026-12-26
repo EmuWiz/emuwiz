@@ -34,6 +34,14 @@ use crate::launch::installed_game::{
 
 /// The stored `archive_kind` of an installed game's Library row.
 pub const INSTALLED_GAME_ARCHIVE_KIND: &str = "installed_game";
+
+/// The installed games that are shown: installed, or not checkable just now,
+/// and not hidden by the player.
+const SHOWN_INSTALLED_GAMES: &str = "FROM installed_games g \
+     WHERE g.last_check <> 'not_installed' \
+       AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
+         WHERE h.installer = g.installer AND h.platform = g.platform \
+           AND h.stable_id = g.stable_id)";
 /// The stored `source_role` of an installer's game folder.
 pub const INSTALLED_GAMES_SOURCE_ROLE: &str = "installed_games";
 /// The `platform_assignments.source` of an installed game's platform.
@@ -123,6 +131,25 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
+/// The query of [`Database::library_first_page_ids`]. Schema 33's index on
+/// `archives(display_name COLLATE NOCASE, id)` lets it read only the first
+/// rows in that order instead of every row.
+fn first_page_sql() -> String {
+    format!(
+        "SELECT a.id FROM archives a \
+         WHERE a.last_verified_missing_at IS NULL \
+         AND ((a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
+           AND a.source_folder_id IN (SELECT id FROM source_folders \
+             WHERE removed_from_config_at IS NULL)) \
+         OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
+           AND g.last_check <> 'not_installed' \
+           AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
+             WHERE h.installer = g.installer AND h.platform = g.platform \
+               AND h.stable_id = g.stable_id))) \
+         ORDER BY a.display_name COLLATE NOCASE, a.id LIMIT ?1"
+    )
+}
+
 impl Database {
     /// Every Library row the file-management side may plan with, plus the
     /// installed games that are to be shown: installed, or not checkable
@@ -134,11 +161,7 @@ impl Database {
             .connection
             .prepare(&format!(
                 "{ARCHIVE_SELECT} WHERE a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
-                 OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
-                   AND g.last_check <> 'not_installed' \
-                   AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
-                     WHERE h.installer = g.installer AND h.platform = g.platform \
-                       AND h.stable_id = g.stable_id)) \
+                 OR EXISTS (SELECT 1 {SHOWN_INSTALLED_GAMES} AND g.archive_id = a.id) \
                  ORDER BY a.id"
             ))
             .map_err(|error| db_error("failed to prepare the Library rows", error))?;
@@ -147,6 +170,125 @@ impl Database {
             .map_err(|error| db_error("failed to query the Library rows", error))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| db_error("failed to read the Library rows", error))
+    }
+
+    /// How many installed games [`Self::load_library_archives`] returns.
+    pub fn shown_installed_games(&self) -> Result<usize> {
+        self.connection
+            .query_row(
+                &format!("SELECT COUNT(*) {SHOWN_INSTALLED_GAMES}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|games| usize::try_from(games).unwrap_or(0))
+            .map_err(|error| db_error("failed to count the installed games", error))
+    }
+
+    /// The rows of `ids` that [`Self::load_library_archives`] would return,
+    /// by the same rule, in id order. Ids it would not list are left out.
+    pub fn load_library_archives_by_ids(&self, ids: &[i64]) -> Result<Vec<PersistedArchive>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted = vec!["?"; ids.len()].join(",");
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "{ARCHIVE_SELECT} WHERE a.id IN ({wanted}) AND (a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
+                 OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
+                   AND g.last_check <> 'not_installed' \
+                   AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \
+                     WHERE h.installer = g.installer AND h.platform = g.platform \
+                       AND h.stable_id = g.stable_id))) \
+                 ORDER BY a.id"
+            ))
+            .map_err(|error| db_error("failed to prepare the Library rows by id", error))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(ids.iter()),
+                persisted_archive_from_row,
+            )
+            .map_err(|error| db_error("failed to query the Library rows by id", error))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| db_error("failed to read the Library rows by id", error))
+    }
+
+    /// The ids of the first `limit` rows the Library would list, in display
+    /// name order (case folded for ASCII, then id): the same listing rule as
+    /// [`Self::load_library_archives`], only rows of a source still in the
+    /// settings (not removed) or an installed game, and no row marked missing. A start shows these first; the
+    /// whole list decides the final order.
+    pub fn library_first_page_ids(&self, limit: usize) -> Result<Vec<i64>> {
+        let mut statement = self
+            .connection
+            .prepare(&first_page_sql())
+            .map_err(|error| db_error("failed to prepare the first page", error))?;
+        let rows = statement
+            .query_map([limit as i64], |row| row.get(0))
+            .map_err(|error| db_error("failed to query the first page", error))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| db_error("failed to read the first page", error))
+    }
+
+    /// How SQLite reads [`Self::library_first_page_ids`]: one line per step.
+    #[cfg(test)]
+    pub(crate) fn first_page_plan(&self) -> Vec<String> {
+        let mut statement = self
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", first_page_sql()))
+            .unwrap();
+        statement
+            .query_map([400_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    /// A number that changes whenever a row the Library lists, its system,
+    /// its source or its scan record changes (kept by the database's own
+    /// triggers). `None` when this database does not keep one.
+    pub fn library_change_counter(&self) -> Result<Option<i64>> {
+        self.catalogue_health_epoch()
+    }
+
+    /// Changes whenever which installed games the Library lists could change:
+    /// every installed game's check result and every hidden entry.
+    pub fn installed_visibility_stamp(&self) -> Result<String> {
+        let mut text = String::new();
+        let mut read = |sql: &str| -> Result<()> {
+            let mut statement = self
+                .connection
+                .prepare(sql)
+                .map_err(|error| db_error("failed to prepare the installed stamp", error))?;
+            let mut rows = statement
+                .query([])
+                .map_err(|error| db_error("failed to query the installed stamp", error))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| db_error("failed to read the installed stamp", error))?
+            {
+                let line: String = row
+                    .get(0)
+                    .map_err(|error| db_error("failed to read the installed stamp", error))?;
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text.push('|');
+            Ok(())
+        };
+        read(
+            "SELECT archive_id || ' ' || installer || ' ' || platform || ' ' || stable_id || ' ' || last_check \
+             FROM installed_games ORDER BY archive_id, installer, platform, stable_id",
+        )?;
+        read(
+            "SELECT installer || ' ' || platform || ' ' || stable_id FROM installed_game_hidden \
+             ORDER BY installer, platform, stable_id",
+        )?;
+        use sha2::Digest;
+        Ok(sha2::Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
     }
 
     /// The ids of the sources that are installers' game folders. The Library

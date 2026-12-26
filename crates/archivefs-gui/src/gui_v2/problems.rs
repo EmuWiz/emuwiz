@@ -249,6 +249,9 @@ pub(super) struct ProblemSummary {
     /// How many problems each [`Severity`] has, counted once when built: Home
     /// shows them in every frame, and must not read the whole list for it.
     severity_counts: [usize; 3],
+    /// Made while catalogue results were still being read: identity
+    /// problems are not counted yet, so no figure is final.
+    pub(super) checks_pending: bool,
 }
 
 impl ProblemSummary {
@@ -271,6 +274,9 @@ impl ProblemSummary {
                 problems.push(file_problem(game));
             } else if game.dat_exact.is_some() {
                 // An exact authoritative DAT match is verified automatically.
+            } else if game.checks_pending || library.results_failed() {
+                // Its catalogue results are still being read: not a problem
+                // until they say so (the summary is made again when they are in).
             } else {
                 let facts = IdentityFacts {
                     platform: (game.platform != UNKNOWN_PLATFORM).then_some(game.platform.as_str()),
@@ -351,7 +357,9 @@ impl ProblemSummary {
                 &b.id,
             ))
         });
-        Self::from_problems(problems)
+        let mut summary = Self::from_problems(problems);
+        summary.checks_pending = library.checks_pending();
+        summary
     }
 
     /// Indexes and counts `problems`, which are shown in the order given.
@@ -369,6 +377,7 @@ impl ProblemSummary {
             problems,
             category_indices,
             severity_counts,
+            checks_pending: false,
         }
     }
 
@@ -504,7 +513,7 @@ fn file_problem(game: &Game) -> Problem {
         kind,
         primary: Some(primary),
         secondary: Some(ProblemAction::show_game(id)),
-        affected: format!("{} · {}", game.platform, game.title),
+        affected: format!("{} · {}", game.system_name(), game.title),
         location: if present {
             format!("Current path: {}", game.archive.absolute_path.display())
         } else {
@@ -580,12 +589,12 @@ fn identity_choice_problem(game: &Game, reason: ChoiceReason) -> Problem {
         }),
         secondary: (!mame && game.platform != UNKNOWN_PLATFORM).then(|| {
             ProblemAction::new(
-                format!("Check {} games", game.platform),
+                format!("Check {} games", game.system_name()),
                 Route::Section(Section::Check),
             )
             .with(ProblemContext::CheckPlatform(game.platform.clone()))
         }),
-        affected: format!("{} · {}", game.platform, game.title),
+        affected: format!("{} · {}", game.system_name(), game.title),
         location: format!("Current path: {}", game.archive.absolute_path.display()),
         why: why.into(),
         action: if mame {
@@ -649,11 +658,12 @@ fn identity_group_problem(key: &IdentityGroupKey, group: &IdentityGroup) -> Prob
     let games = if n == 1 { "game" } else { "games" };
     let have = if n == 1 { "has" } else { "have" };
     let platform = key.platform.clone();
+    let system = archivefs_core::platform::display_name_for(&key.platform);
     let (title, why, action, kind, severity, state, primary) = match key.kind {
         0 => (
             format!("{n} {games} {have} no system assigned"),
             "EmuWiz cannot launch or identify a game until it knows which system it belongs to.".to_string(),
-            "Show these games. Choosing a system for them is not available in this window yet.".to_string(),
+            "Show these games. Detect Systems asks which system a folder is for, usually once for the whole folder.".to_string(),
             ProblemKind::NoSystem,
             Severity::Warning,
             ProblemState::NeedsEvidence,
@@ -663,7 +673,7 @@ fn identity_group_problem(key: &IdentityGroupKey, group: &IdentityGroup) -> Prob
             ),
         ),
         1 => (
-            format!("{}: identification data is not set up yet", key.platform),
+            format!("{system}: identification data is not set up yet"),
             format!("EmuWiz knows an identification database for this system ({}) but none is installed. {n} {games} can still be played; identification is optional.", key.reason),
             "Set up identification data for this system.".to_string(),
             ProblemKind::DatSetupRequired,
@@ -672,7 +682,7 @@ fn identity_group_problem(key: &IdentityGroupKey, group: &IdentityGroup) -> Prob
             Some(ProblemAction::new("Set up identification data", Route::Section(Section::Dat))),
         ),
         2 => (
-            format!("{}: {n} {games} {have} not been matched to identification data yet", key.platform),
+            format!("{system}: {n} {games} {have} not been matched to identification data yet"),
             "These games can still be played. Matching them gives EmuWiz stronger proof of exactly which release each one is.".to_string(),
             "Open Check Games for this system to match its games.".to_string(),
             ProblemKind::DatMatchAvailable,
@@ -684,7 +694,7 @@ fn identity_group_problem(key: &IdentityGroupKey, group: &IdentityGroup) -> Prob
             ),
         ),
         3 => (
-            format!("{}: no identification database is available", key.platform),
+            format!("{system}: no identification database is available"),
             format!("EmuWiz does not know a reference database for this system, so there is nothing to match {n} {games} against. This is not a problem."),
             "No action is needed.".to_string(),
             ProblemKind::NoReferenceSource,
@@ -775,6 +785,8 @@ pub(in crate::gui_v2) mod tests {
             attention: missing,
             storage: None,
             screenscraper: None,
+            checks_pending: false,
+            storage_pending: false,
             installed_unchecked: false,
             search: title.to_lowercase(),
         }
@@ -1160,12 +1172,10 @@ pub(in crate::gui_v2) mod tests {
                     .as_ref()
                     .is_some_and(|a| a.route == Route::Section(Section::Check))
         }));
-        assert!(
-            summary
-                .problems
-                .iter()
-                .any(|p| p.title.starts_with("NES: 2 games"))
-        );
+        assert!(summary.problems.iter().any(|p| {
+            p.title
+                .starts_with("Nintendo Entertainment System: 2 games")
+        }));
     }
 
     #[test]

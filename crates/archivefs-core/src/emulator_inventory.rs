@@ -425,6 +425,23 @@ fn throwaway_profile_environment(
     environment
 }
 
+/// Starts `command`. A program that was only just written (an update, a
+/// download) can still be open for writing for a moment, and Linux then
+/// refuses to run it (ETXTBSY): try again, 20 ms apart, for up to 120 ms (a 100 ms hold is covered), for
+/// that error only. Any other error ends the probe at once.
+fn spawn_when_not_being_written(command: &mut Command) -> Option<std::process::Child> {
+    for attempt in 0..7 {
+        match command.spawn() {
+            Ok(child) => return Some(child),
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && attempt < 6 => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
     // shadPS4 has no read-only version probe: user paths are initialized
     // before argument parsing. Its adapter uses static recognition instead.
@@ -481,7 +498,8 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
         .prefix("emuwiz-version-probe-")
         .tempdir()
         .ok()?;
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .arg(version_probe_argument(emulator))
         .envs(throwaway_profile_environment(
             throwaway.path(),
@@ -496,9 +514,8 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
         .env("SDL_VIDEODRIVER", "dummy")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_when_not_being_written(&mut command)?;
     let started = Instant::now();
     loop {
         if child.try_wait().ok()?.is_some() {
@@ -1053,6 +1070,25 @@ mod tests {
             probe_version_output(&p, InventoryEmulator::Dolphin)
                 .is_some_and(|out| out.contains("2509"))
         );
+    }
+
+    #[test]
+    fn a_program_still_open_for_writing_for_a_moment_is_still_probed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("dolphin-emu");
+        fs::write(&p, "#!/bin/sh\necho 'Dolphin 2509'\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        // Held open for writing for 100 ms: the first starts fail with
+        // ETXTBSY, a later one succeeds.
+        let writer = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(writer);
+        });
+        let found = probe_version_output(&p, InventoryEmulator::Dolphin);
+        release.join().unwrap();
+        assert!(found.is_some_and(|out| out.contains("2509")));
     }
 
     /// Starting xemu (even as `xemu --version`) rewrites its production

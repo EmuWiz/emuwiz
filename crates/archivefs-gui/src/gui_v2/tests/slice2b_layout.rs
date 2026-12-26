@@ -277,7 +277,7 @@ fn slice2b_matrix_has_no_clipping_overlap_or_hidden_play() {
                         failures.push(format!("{cell}: clipped {clipped:?}"));
                     }
                     if *name == "library" {
-                        let search = text_bounds(&output, "Search by title or system");
+                        let search = text_bounds(&output, "Search games");
                         let grid = text_bounds(&output, "Grid");
                         let list = text_bounds(&output, "List");
                         // Search shares a row with the switch only when it fits;
@@ -379,7 +379,7 @@ fn keyboard_focus_reveals_library_play_at_160_percent_in_both_profiles() {
         let mut output = settled(&context, &mut app, size);
         // Start inside the page, as a person does after clicking the search
         // field: this keeps the test on the Library body, not the sidebar.
-        let search = text_bounds(&output, "Search by title or system")
+        let search = text_bounds(&output, "Search games")
             .first()
             .copied()
             .expect("search field painted");
@@ -681,7 +681,7 @@ fn library_controls_do_not_shift_when_a_game_is_selected() {
         let mut app = populated(&context, true, 1.0);
         app.router.current = route;
         let output = settled(&context, &mut app, size);
-        text_bounds(&output, "Search by title or system")
+        text_bounds(&output, "Search games")
             .first()
             .map(|r| r.min.y)
     };

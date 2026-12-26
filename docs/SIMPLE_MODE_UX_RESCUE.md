@@ -1,7 +1,7 @@
 # Simple Mode / UX Rescue
 
 Starting main: `6def4bf23e9f673cf3db5eac790ded9af45af5bb`.
-Worktree: `/home/davedap/emuwiz-simple-mode-ux-rescue`.
+Worktree: `/home/user/emuwiz-simple-mode-ux-rescue`.
 Branch: `feature/simple-mode-ux-rescue`.
 
 ## GUI audit and changes
@@ -98,7 +98,7 @@ All Rust paths below are relative to `crates/archivefs-gui/src/`:
 
 ## Validation
 
-All Cargo commands used `CARGO_TARGET_DIR=/home/davedap/.cache/emuwiz-cargo-target`
+All Cargo commands used `CARGO_TARGET_DIR=/home/user/.cache/emuwiz-cargo-target`
 and `CARGO_INCREMENTAL=0`; no `/dev/shm` target or competing Cargo jobs.
 
 | Check | Final implementation result |
@@ -139,7 +139,7 @@ mode-transition assertions do not accidentally test the new novice default.
 
 The authoritative main was checked again before integration and was still
 `6def4bf23e9f673cf3db5eac790ded9af45af5bb`, exactly the feature's parent.
-The integration uses `/home/davedap/emuwiz-simple-mode-main-integration` on
+The integration uses `/home/user/emuwiz-simple-mode-main-integration` on
 `integration/simple-mode-ux-rescue-main`, created from that checked main.
 Source: `f1db44a96ccba5f4b0d0f75bfd1631ff9cd71c52`.
 
@@ -163,26 +163,26 @@ No test assertions or unrelated layout/naming code were changed during integrati
 After validation and the local fast-forward, build from authoritative main:
 
 ```sh
-CARGO_TARGET_DIR=/home/davedap/.cache/emuwiz-cargo-target \
+CARGO_TARGET_DIR=/home/user/.cache/emuwiz-cargo-target \
 CARGO_INCREMENTAL=0 cargo build --release -p archivefs-gui
 ```
 
 The primary release GUI executable is
-`/home/davedap/.cache/emuwiz-cargo-target/release/emuwiz`.
+`/home/user/.cache/emuwiz-cargo-target/release/emuwiz`.
 It launches the native GUI v2 experience. The package also builds
 `emuwiz-gui` and the legacy `archivefs-gui` compatibility aliases; all three
 resolve to the same v2 application.
 
-Run as `davedap`, using the existing XFCE/Sunshine X11 session (not a new
+Run as `user`, using the existing XFCE/Sunshine X11 session (not a new
 display or D-Bus session):
 
 ```sh
 env -u WAYLAND_DISPLAY \
   DISPLAY=:0 \
-  XAUTHORITY=/home/davedap/.Xauthority \
+  XAUTHORITY=/home/user/.Xauthority \
   XDG_RUNTIME_DIR=/run/user/1000 \
   DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
-  /home/davedap/.cache/emuwiz-cargo-target/release/emuwiz
+  /home/user/.cache/emuwiz-cargo-target/release/emuwiz
 ```
 
 The existing live profile has an explicit `advanced` GUI preference. It is
@@ -196,7 +196,7 @@ No GUI is started or stopped by this handoff.
 - Home → Check My Games → Arcade → see **MAME 0.174 Arcade**.
 - If the simple **Use it for Arcade?** confirmation appears, approve it and
   save the setup; no technical source-management screen should be needed.
-- Accept/select `/mnt/usbdrive/games/arcade` → **Verify Arcade Collection** →
+- Accept/select `/media/games/arcade` → **Verify Arcade Collection** →
   understand the results without opening Technical details.
 - Visit all six tasks and My Games. Each must make its purpose, primary
   action, next step, and Back/Home route obvious. Check readability through

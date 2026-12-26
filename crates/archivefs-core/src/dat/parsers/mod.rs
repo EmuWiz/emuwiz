@@ -146,7 +146,8 @@ pub struct DatStreamSummary {
 ///
 /// Entries carry the same raw fields as the format-specific parsers. Content
 /// classification is not applied: it depends on final source metadata, which
-/// can appear after entries. Identity/matching callers should continue using
+/// can appear after entries; nor is an entry that lists only one part of a
+/// game marked, which takes the whole catalogue. Identity/matching callers should continue using
 /// `parse_dat_file`. This API is for projections and validation.
 ///
 /// The visitor may report progress by counting entries, or return an error to
@@ -198,7 +199,7 @@ fn parse_with_sink(
     }
 
     let detected = detect_format(path)?;
-    let outcome = match detected {
+    let mut outcome = match detected {
         DatFormat::Logiqx if is_mame_listxml_root(path)? => {
             mame_listxml::parse_mame_listxml_with_sink(path, limits, sink)
         }
@@ -217,6 +218,10 @@ fn parse_with_sink(
         && outcome.dat.source.clrmamepro_header.is_none()
     {
         return Err(ParseError::UnknownFormat);
+    }
+    if outcome.dat.source.format == DatFormat::ClrMamePro {
+        // An entry read completely can still list only one part of a game.
+        super::entry_parts::mark(&mut outcome.dat.games);
     }
     Ok(outcome)
 }

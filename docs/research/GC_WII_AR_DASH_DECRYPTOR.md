@@ -3,7 +3,7 @@
 Research dates: 2026-10-02–03. Starting main and `origin/main`:
 `006f391169b4c23484f26acca56a23234467883d`.
 Branch: `feature/gc-wii-ar-decryptor`.
-Worktree: `/home/davedap/emuwiz-gc-wii-ar-decryptor`.
+Worktree: `/home/user/emuwiz-gc-wii-ar-decryptor`.
 
 ## Decision before implementation
 
@@ -93,13 +93,13 @@ GameCube-only; `bsfree_wii.rs` stays unchanged.
 The initial scan inspected 428 registered worktrees. These worktrees have
 dirty `crates/archivefs-core/src/patch_manager/mod.rs`:
 
-- `/home/davedap/archivefs`
-- `/home/davedap/archivefs-fsuae-adapter`
-- `/home/davedap/archivefs-vice-c64-adapter`
-- `/home/davedap/emuwiz-082-cheat-reconciliation-plan-rehearsal`
-- `/home/davedap/emuwiz-arcade-readiness`
-- `/home/davedap/emuwiz-custom-dat-lifecycle`
-- `/home/davedap/emuwiz-scummvm-dosbox-readiness`
+- `/home/user/archivefs`
+- `/home/user/archivefs-fsuae-adapter`
+- `/home/user/archivefs-vice-c64-adapter`
+- `/home/user/emuwiz-082-cheat-reconciliation-plan-rehearsal`
+- `/home/user/emuwiz-arcade-readiness`
+- `/home/user/emuwiz-custom-dat-lifecycle`
+- `/home/user/emuwiz-scummvm-dosbox-readiness`
 
 `bsfree_gamecube.rs`, `bsfree_wii.rs`, their test directories, and the proposed
 decoder paths were clear. Main and origin/main match the required SHA;

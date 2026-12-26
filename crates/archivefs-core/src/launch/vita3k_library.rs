@@ -28,6 +28,10 @@ use crate::launch::vita3k_installed::{
 use crate::patch_manager::{VITA3K_MAX_SFO_BYTES, Vita3kProfileDiscoveryRoots};
 
 const MAX_MEMBERS: usize = 200_000;
+/// The most directory bytes a package may declare. A real package's directory
+/// is a few hundred bytes per member; this is checked from the end record,
+/// before the ZIP library reads or allocates for the directory.
+const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 const PARAM_MEMBER: &str = "sce_sys/param.sfo";
 const EBOOT_MEMBER: &str = "eboot.bin";
 
@@ -129,6 +133,22 @@ fn inspect_vpk_with(
         ));
     }
     let identity = CapturedFileIdentity::capture(&handle);
+    // Bound the directory from the end record first: opening parses every
+    // entry, so a package that declares billions must never get that far.
+    if let Ok(Some((entries, directory))) = crate::zip_open::declared_directory(&file) {
+        if entries > MAX_MEMBERS as u64 {
+            return Err(refuse(
+                VpkRefusalKind::NotAPackage,
+                "too many package members",
+            ));
+        }
+        if directory > MAX_DIRECTORY_BYTES {
+            return Err(refuse(
+                VpkRefusalKind::NotAPackage,
+                "the package directory is too large",
+            ));
+        }
+    }
     let mut archive = open(file).map_err(|e| {
         if crate::zip_open::is_unsearched(&e) {
             return refuse(VpkRefusalKind::NotSearched, e.to_string());

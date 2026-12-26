@@ -10,6 +10,10 @@ and the total stays the same.
   clippy_ratchet.py check CLIPPY_JSON BASELINE
   clippy_ratchet.py count CLIPPY_JSON
   clippy_ratchet.py write CLIPPY_JSON BASELINE [--initial]
+  clippy_ratchet.py errors CLIPPY_JSON
+
+`errors` prints the compiler's errors (code, message, file:line) when Clippy
+itself failed, at most MAX_ERRORS of them, so a failed run names what broke.
 
 `write` only removes fixed warnings from an existing baseline; it refuses to
 add any. `--initial` creates a baseline that does not exist yet.
@@ -84,6 +88,32 @@ def read_baseline(path: pathlib.Path) -> collections.Counter[Fingerprint]:
     return entries
 
 
+MAX_ERRORS = 40
+
+
+def errors(clippy_json: pathlib.Path) -> list[str]:
+    """The compiler's errors, each once, as "error[CODE]: message" with its
+    primary location on a "  --> file:line:column" line."""
+    shown: list[str] = []
+    for line in clippy_json.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict) or msg.get("reason") != "compiler-message":
+            continue
+        diag = msg.get("message") or {}
+        if not str(diag.get("level", "")).startswith("error") or not diag.get("spans"):
+            continue
+        span = next((s for s in diag["spans"] if s.get("is_primary")), diag["spans"][0])
+        code = (diag.get("code") or {}).get("code") or ""
+        head = f"error[{code}]: {diag.get('message', '')}" if code else f"error: {diag.get('message', '')}"
+        entry = f"{head}\n  --> {span.get('file_name')}:{span.get('line_start')}:{span.get('column_start')}"
+        if entry not in shown:
+            shown.append(entry)
+    return shown
+
+
 def write_baseline(path: pathlib.Path, entries: collections.Counter[Fingerprint]) -> None:
     lines = sorted(json.dumps(list(fp), ensure_ascii=False) for fp in entries.elements())
     path.write_text(HEADER + "".join(f"{line}\n" for line in lines), encoding="utf-8")
@@ -96,9 +126,16 @@ def describe(fingerprint: Fingerprint, copies: int) -> str:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2 or argv[0] not in {"check", "count", "write"}:
+    if len(argv) < 2 or argv[0] not in {"check", "count", "write", "errors"}:
         print(__doc__, file=sys.stderr)
         return 2
+    if argv[0] == "errors":
+        found = errors(pathlib.Path(argv[1]))
+        for entry in found[:MAX_ERRORS]:
+            print(entry, file=sys.stderr)
+        if len(found) > MAX_ERRORS:
+            print(f"... and {len(found) - MAX_ERRORS} more compiler error(s)", file=sys.stderr)
+        return 0
     command, current = argv[0], warnings(pathlib.Path(argv[1]))
     if command == "count":
         print(sum(current.values()))

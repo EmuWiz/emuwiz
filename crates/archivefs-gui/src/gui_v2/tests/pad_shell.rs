@@ -1585,7 +1585,10 @@ mod spatial {
             "X pins the row"
         );
         assert_eq!(lib.app.router.current, route, "and does not change page");
-        lib.focus_sidebar();
+        // The row moved under PINNED: focus followed it, so X can be pressed
+        // again at once (its old id in the group is gone).
+        lib.frames();
+        assert!(lib.on_sidebar(), "focus stays on the moved row");
         lib.tap(Control::Button(Button::West));
         assert!(
             !lib.app.simple.nav.is_pinned("game-library"),

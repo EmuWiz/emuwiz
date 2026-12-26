@@ -12,6 +12,7 @@ fn nothing_found() -> confirmed_folders_page::FolderSystems {
         stopped_part_way: None,
         unsystemed: Default::default(),
         choices: Vec::new(),
+        names_undoable: 0,
         effect: None,
     }
 }
@@ -83,6 +84,68 @@ fn a_library_that_arrives_during_a_folder_read_goes_through_the_event_path() {
     );
     app.finish_folder_systems(Ok(nothing_found()));
     assert!(!app.folder_systems.loaded, "it is read again");
+}
+
+/// A reading that failed and went well later takes its own message away; any
+/// other message stays until it is dismissed.
+#[test]
+fn a_could_not_finish_message_goes_when_the_same_reading_succeeds() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let shown = |app: &App| {
+        app.notice
+            .as_ref()
+            .map(|notice| notice.message.clone())
+            .unwrap_or_default()
+    };
+    let library = || Payload::Library(Arc::new(Library::new(Vec::new())));
+    for load in [true, false] {
+        let title = if load {
+            "Loading your library"
+        } else {
+            "Reading folder systems"
+        };
+        let run = |app: &mut App, outcome: Result<Payload, String>| {
+            let id = app.activity.queue(title, Route::FolderSystems, false);
+            app.activity.start(id);
+            if load {
+                app.load_job = Some(id);
+            } else {
+                app.folder_systems.job = Some(id);
+                app.folder_systems.last_was_load = true;
+            }
+            answers.send(Event::Finished { id, outcome }).unwrap();
+            app.poll(&context);
+        };
+        let good = || {
+            if load {
+                library()
+            } else {
+                Payload::FolderSystems(nothing_found())
+            }
+        };
+        run(&mut app, Err("the disk is busy".into()));
+        assert!(shown(&app).starts_with(title), "{}", shown(&app));
+        run(&mut app, Ok(good()));
+        assert!(app.notice.is_none(), "{}", shown(&app));
+        // Something else is said as well: only the reading's own line goes.
+        run(&mut app, Err("the disk is busy".into()));
+        add_to_notice(
+            &mut app.notice,
+            Notice {
+                message: "Renaming could not finish.".into(),
+                done: false,
+                technical: String::new(),
+            },
+        );
+        run(&mut app, Ok(good()));
+        assert_eq!(shown(&app), "Renaming could not finish.");
+        app.notice = None;
+    }
 }
 
 #[test]
@@ -180,4 +243,187 @@ fn a_count_taken_while_the_library_changed_is_not_kept_and_the_page_is_read_agai
     app.folder_systems.job = Some(2);
     app.finish_folder_systems(Ok(counted()));
     assert!(app.folder_systems.effects.contains_key(&key));
+}
+
+#[test]
+fn the_reload_after_a_look_is_quiet_and_waits_for_a_running_load() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Nothing to read: nothing happens.
+    assert!(!app.take_folder_names_reload());
+    app.folder_names_reload = true;
+    // A load is running: wait, and keep the request.
+    app.load_job = Some(1);
+    assert!(!app.take_folder_names_reload());
+    assert!(app.folder_names_reload, "the request is kept, not lost");
+    app.load_job = None;
+    // Now it runs, once, and quietly (the list keeps its place).
+    assert!(app.take_folder_names_reload());
+    assert!(app.quiet_reload);
+    assert!(!app.folder_names_reload);
+    assert!(!app.take_folder_names_reload());
+}
+
+#[test]
+fn no_look_starts_after_a_failed_second_part_of_the_read() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut library = Library::new(vec![archive(1, "Look Fixture", None)]);
+    library.checks_failed();
+    app.library = Arc::new(library);
+    app.look_at_folder_names_if_due();
+    assert!(!app.folder_names_running, "no look after a failed read");
+    // The same library, read completely, is looked at.
+    app.library = Arc::new(Library::new(vec![archive(1, "Look Fixture", None)]));
+    app.look_at_folder_names_if_due();
+    assert!(app.folder_names_running);
+}
+
+fn arrive(same_games: bool) -> App {
+    let context = egui::Context::default();
+    let mut first = Library::new(
+        (1..=5)
+            .map(|id| archive(id, &format!("Look Game {id}"), Some("SNES")))
+            .collect(),
+    );
+    first.mark_checks_pending();
+    let mut games: Vec<_> = (1..=5)
+        .map(|id| archive(id, &format!("Look Game {id}"), Some("SNES")))
+        .collect();
+    if !same_games {
+        games.insert(0, archive(100, "Look Game 0", Some("PS3")));
+    }
+    let mut whole = Library::new(games);
+    whole.checks_done();
+    let mut app = fixture(&context);
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.first_rows_arrived(id, Arc::new(first));
+    assert!(
+        !app.folder_names_running,
+        "no look on the first rows, which are not verified yet"
+    );
+    app.library_loaded(id, Arc::new(whole));
+    app
+}
+
+#[test]
+fn the_look_starts_once_the_complete_library_replaces_the_first_rows_in_place() {
+    assert!(arrive(true).folder_names_running);
+}
+
+#[test]
+fn the_look_starts_once_after_an_ordinary_reload_of_a_changed_library() {
+    assert!(arrive(false).folder_names_running);
+}
+
+fn asked(name: &str) -> archivefs_core::unsystemed_folders::UnsystemedFolder {
+    archivefs_core::unsystemed_folders::UnsystemedFolder {
+        folder: format!("/home/user/games/{name}").into(),
+        games: 1,
+        guessed: 0,
+        kinds: vec![archivefs_core::unsystemed_folders::Kind {
+            extension: Some(".d64".into()),
+            games: 1,
+            paths: Vec::new(),
+            systems: vec!["Commodore 64"],
+        }],
+        together: vec!["Commodore 64"],
+        suggested: None,
+        reach: None,
+    }
+}
+
+/// "Say which system" on Identify Games opens Detect Systems with that very
+/// folder first, not somewhere among the others.
+#[test]
+fn the_folder_identify_games_asked_about_is_the_first_question() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut found = nothing_found();
+    found.unsystemed = archivefs_core::unsystemed_folders::Unsystemed {
+        folders: vec![asked("disks-one"), asked("disks-two"), asked("disks-three")],
+        total_games: 3,
+    };
+    app.finish_folder_systems(Ok(found));
+    app.open_folder_question("/home/user/games/disks-three".into());
+    assert!(app.router.current == Route::FolderSystems);
+    // The page is read again when it opens; this read has just ended.
+    app.folder_systems.loaded = true;
+    let strings = text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    let at = |name: &str| {
+        strings
+            .iter()
+            .position(|shown| shown == name)
+            .unwrap_or_else(|| panic!("{name} is not shown: {strings:?}"))
+    };
+    assert!(at("disks-three") < at("disks-one"));
+    assert!(
+        at("disks-one") < at("disks-two"),
+        "the others keep their order"
+    );
+    assert!(!app.folder_systems.show_first, "brought into view once");
+    // Opened in another way, no folder is put first.
+    app.open_folder_systems(None);
+    assert!(app.folder_systems.first.is_none());
+}
+
+/// It got its system meanwhile: that is said, and the page does not jump to
+/// somebody else's question.
+#[test]
+fn an_asked_folder_that_has_its_system_by_now_is_said_to_need_no_answer() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let read = |names: &[&str]| {
+        let mut found = nothing_found();
+        found.unsystemed.folders = names.iter().map(|name| asked(name)).collect();
+        Ok(found)
+    };
+    for others in [&["disks-one"][..], &[]] {
+        app.open_folder_question("/home/user/games/disks-three".into());
+        // An outdated read decides nothing.
+        app.folder_systems.library_changed_during_read = true;
+        app.finish_folder_systems(read(others));
+        assert!(app.folder_systems.first.is_some() && app.folder_systems.show_first);
+        app.finish_folder_systems(read(others));
+        assert!(app.folder_systems.first.is_none() && !app.folder_systems.show_first);
+        assert_eq!(
+            app.folder_systems.result.take().as_deref(),
+            Some("'disks-three' no longer needs an answer.")
+        );
+    }
+    // Answered on this page: the result of the answer stays, nothing is added.
+    app.open_folder_question("/home/user/games/disks-three".into());
+    app.finish_folder_systems(read(&["disks-three"]));
+    app.folder_systems.show_first = false;
+    let mut answered = nothing_found();
+    answered.note = Some("1 folder confirmed.".into());
+    app.finish_folder_systems(Ok(answered));
+    assert_eq!(
+        app.folder_systems.result.as_deref(),
+        Some("1 folder confirmed.")
+    );
+    assert!(app.folder_systems.first.is_none());
+}
+
+/// Folders may still get their system from their names: until that is done and
+/// the library was read again, no number on Identify Games is final.
+#[test]
+fn identify_games_is_not_final_while_folder_names_are_looked_at() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.auto_identify.counts = Some(Default::default());
+    // No further count comes: only the folder names are looked at here.
+    app.auto_identify.stopped_for_session = true;
+    assert!(app.identify_settled());
+    app.folder_names_running = true;
+    assert!(!app.identify_settled());
+    app.folder_names_running = false;
+    app.folder_names_reload = true;
+    assert!(!app.identify_settled());
+    app.folder_names_reload = false;
+    assert!(app.identify_settled());
 }

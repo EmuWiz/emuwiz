@@ -9,7 +9,7 @@ use archivefs_core::dat::updates::{load_managed_dat_state, resolve_current_manag
 
 #[derive(Default)]
 pub(super) struct Coordinator {
-    histories: BTreeMap<String, CheckHistory>,
+    histories: kept::Counted<BTreeMap<String, CheckHistory>>,
     cooldowns: BTreeMap<String, u64>,
     pub(super) job: Option<Receiver<BatchResult>>,
 }
@@ -21,6 +21,8 @@ pub(super) struct BatchResult {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct HealthRow {
+    /// The same for one catalogue however the list changes.
+    pub(crate) key: String,
     pub(crate) name: String,
     pub(crate) source_id: Option<ManagedDatSourceId>,
     pub(crate) installed_version: Option<String>,
@@ -29,6 +31,12 @@ pub(crate) struct HealthRow {
     pub(crate) assessment: Assessment,
     pub(crate) plan: PlanDisposition,
     pub(crate) explanation: String,
+}
+
+impl Coordinator {
+    pub(super) fn history_changes(&self) -> u64 {
+        self.histories.changes()
+    }
 }
 
 fn service(provider: ManagedDatProvider) -> &'static str {
@@ -219,7 +227,7 @@ impl DatSourcesPageState {
                     .as_deref()
                     .is_some_and(|path| conflicting_paths.contains(&PathBuf::from(path)));
             rows.push(HealthRow {
-                name: row.source_label.clone(), source_id: Some(row.source_id.clone()),
+                key: managed_source_key(&row.source_id), name: row.source_label.clone(), source_id: Some(row.source_id.clone()),
                 installed_version: row.current_revision.clone(), sha256: row.technical.sha256.clone(),
                 last_checked_display: assessment.last_checked.map(format_unix_timestamp).or_else(|| row.last_checked.clone()),
                 plan: plan_update_all(&assessment, supports_check(row), conflict), assessment,
@@ -269,7 +277,7 @@ impl DatSourcesPageState {
             }
             let conflict = pack_conflict
                 || matches!(
-                    self.storage.stat_shown(&entry.path, true).known(),
+                    self.file_looks.look(&self.storage, &self.draft, entry),
                     Some(archivefs_core::source_availability::Bounded::Absent)
                 )
                 || conflicting_ids.contains(&entry.id)
@@ -281,7 +289,7 @@ impl DatSourcesPageState {
                 || entry.ownership.is_emuwiz_managed();
             let assessment = assess_health(None, &CheckHistory::default(), now);
             rows.push(HealthRow {
-                name: entry.display_name.clone(), source_id: None,
+                key: entry.id.clone(), name: entry.display_name.clone(), source_id: None,
                 installed_version: if versions.is_empty() { None } else { Some(versions.into_iter().collect::<Vec<_>>().join(", ")) },
                 sha256: pack_sha256, last_checked_display: None, plan: plan_update_all(&assessment, false, conflict), assessment,
                 explanation: if conflict { "Conflicting catalogue identity, invalid validation, or unresolved managed ownership; review before updating." }
@@ -517,27 +525,33 @@ fn run_checks(
     BatchResult { checks, cooldowns }
 }
 
+const PARTS: &str = "Updates, catalogue by catalogue";
+
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
-    widgets::full_width_card(ui, |ui| {
-        ui.strong("Installed catalogue updates & health");
-        ui.label("Provider checks run only when requested. Check All never replaces DATs or rechecks games.");
-        if ui
-            .add_enabled(
-                !view.background_busy && view.managed_load_error.is_none(),
-                egui::Button::new("Check All"),
-            )
-            .clicked()
-        {
-            action = Some(DatSourcesPageAction::CheckAllDatUpdates);
-        }
+    let folded = egui::CollapsingHeader::new(PARTS).default_open(cfg!(test));
+    folded.show(ui, |ui| {
+        ui.label("\u{201c}Check for updates\u{201d} above looks and installs. Here you can only look: nothing is replaced and no game is checked again.");
+        ui.horizontal_wrapped(|ui| {
+            let can = !view.background_busy && view.managed_load_error.is_none();
+            if ui
+                .add_enabled(can, egui::Button::new("Only look, install nothing"))
+                .clicked()
+            {
+                action = Some(DatSourcesPageAction::CheckAllDatUpdates);
+            }
+            if let Some(asked) = update_all::show_read_folders_again(ui, view) {
+                action = Some(asked);
+            }
+        });
         if view.update_health.is_empty() {
             ui.label("No installed catalogues.");
         }
         egui::CollapsingHeader::new("Details for each catalogue").default_open(false).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("dat-health-overview").max_height(340.0).show(ui, |ui| {
-                for (index, row) in view.update_health.iter().enumerate() {
-                    ui.push_id(index, |ui| {
+                let listed = view.update_health.len();
+                for row in &view.update_health {
+                    long_list::row(ui, listed, row.key.as_str(), |ui| {
                         ui.separator();
                         ui.strong(format!("{} · {}", row.name, row.assessment.health.label()));
                         ui.label(format!("Installed: {} · Available: {} · Last checked: {}",

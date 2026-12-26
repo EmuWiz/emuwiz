@@ -170,15 +170,41 @@ pub struct PpssppProfileDiscoveryRoots {
 
 impl PpssppProfileDiscoveryRoots {
     pub fn from_environment() -> Result<Self, PpssppDiscoveryError> {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or(PpssppDiscoveryError::HomeUnavailable)?;
-        let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        let xdg_data_home = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"));
+        // A chosen copy installed beside with its own settings is judged by
+        // its own folder, never by the ordinary one.
+        Self::from_environment_with(
+            crate::managed_emulator_install::beside::separate_profile_roots("ppsspp"),
+        )
+    }
+
+    /// [`Self::from_environment`] for the ordinary folders, also while a copy
+    /// with its own settings is chosen: every other copy keeps its settings
+    /// there, and is judged by them.
+    pub fn ordinary_from_environment() -> Result<Self, PpssppDiscoveryError> {
+        Self::from_environment_with(None)
+    }
+
+    fn from_environment_with(
+        own: Option<(PathBuf, PathBuf, PathBuf)>,
+    ) -> Result<Self, PpssppDiscoveryError> {
+        let home = match &own {
+            Some((home, _, _)) => home.clone(),
+            None => env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or(PpssppDiscoveryError::HomeUnavailable)?,
+        };
+        let xdg_config_home = match &own {
+            Some((_, config, _)) => config.clone(),
+            None => env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config")),
+        };
+        let xdg_data_home = match &own {
+            Some((_, _, data)) => data.clone(),
+            None => env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share")),
+        };
         let appimage_directory = env::var_os("APPIMAGE")
             .map(PathBuf::from)
             .and_then(|path| path.parent().map(Path::to_path_buf));
@@ -188,7 +214,7 @@ impl PpssppProfileDiscoveryRoots {
             xdg_data_home,
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
-            explicit_executables: Vec::new(),
+            explicit_executables: crate::emulator_install_choice::chosen_programs("PPSSPP"),
             known_version_outputs: BTreeMap::new(),
             appimage_directory,
             path_override: None,

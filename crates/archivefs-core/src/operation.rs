@@ -30,8 +30,10 @@ pub const OPERATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
 
 mod attention;
 mod discovery_import;
+mod saved_attention;
 pub use attention::{AttentionReceiptPaths, attention_receipt_snapshot};
 pub use discovery_import::discovery_import_operation;
+pub use saved_attention::SavedAttention;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

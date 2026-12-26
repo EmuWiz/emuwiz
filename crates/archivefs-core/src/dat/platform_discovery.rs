@@ -70,7 +70,7 @@ fn listed_formats(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
         .parsed
         .games
         .iter()
-        .flat_map(|g| &g.roms)
+        .flat_map(|g| g.all_roms())
         .filter(|r| r.loadflag.is_none() && (r.md5.is_some() || r.sha1.is_some()))
         .filter_map(|r| {
             Path::new(&r.name)

@@ -67,6 +67,7 @@ pub(crate) mod script_for_tests {
 pub(crate) mod disc_zip;
 mod dolphin_profile_guidance;
 mod dolphin_stop;
+pub(crate) mod ended_words;
 mod failure_notice;
 mod fbneo;
 mod mame_software;
@@ -79,6 +80,7 @@ pub(crate) mod cemu;
 mod cemu_stop;
 mod classic_pokes;
 pub(crate) mod controller_readiness;
+mod custom;
 pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
@@ -126,6 +128,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
+use crate::gui_v2::launch_readiness_summary::CHEAT_FILE_CHANGED;
 use archivefs_core::dat::firmware_evidence::FirmwareIdentityRecord;
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::{
@@ -152,10 +155,10 @@ use archivefs_core::launch::{
     LaunchCommandSpec, LaunchContainerKind, LaunchExecutionError, LaunchExitReport, LaunchPlan,
     LaunchPreflightErrorKind, LaunchReadiness, LaunchSpawnError, LaunchTarget, LaunchWarning,
     LaunchWarningKind, LaunchedDolphinProcess, LaunchedPcsx2Process, LaunchedRetroArchProcess,
-    MameCommandPlan, MameLaunchRequest, PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2LaunchExecutionError,
-    Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind, Pcsx2LaunchRequest,
-    Pcsx2LaunchSpawnError, RetroArchLaunchRequest, preflight_and_launch_dolphin,
-    preflight_and_launch_pcsx2, preflight_mame_launch,
+    MameCommandPlan, MameLaunchRequest, PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2ExpectedFirmware,
+    Pcsx2LaunchExecutionError, Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind,
+    Pcsx2LaunchRequest, Pcsx2LaunchSpawnError, RetroArchLaunchRequest,
+    preflight_and_launch_dolphin, preflight_and_launch_pcsx2, preflight_mame_launch,
 };
 use archivefs_core::patch_manager::{
     DolphinLocalDiscoveryRoots, DolphinLocalProfileDiscovery, Pcsx2ProfileDiscovery,
@@ -212,6 +215,16 @@ pub(crate) enum IdentityUnknownReason {
     /// [`Self::FolderOnly`] would be; this only says what happened. No try is
     /// offered: the file is restored, or scanned again as what it now is.
     ChangedSinceVerified(&'static str),
+    /// The file was verified as a game for this system (`system`: its display
+    /// name), but whether it is still that file could not be looked at in
+    /// time, or its saved match was not confirmed in time (`by_match`).
+    /// Treated as a game that is not verified; `tryable` says whether
+    /// something installed can try it once.
+    NotLookedAt {
+        system: &'static str,
+        tryable: bool,
+        by_match: bool,
+    },
     /// No system is recorded for this game at all, but its format is one that
     /// at least one system with an installed launch route lists, and its own
     /// bytes rule none of those out. The person may try it once as one of
@@ -252,6 +265,7 @@ impl IdentityUnknownReason {
                 | Self::NotConfirmed
                 | Self::FolderOnly(_)
                 | Self::FolderOnlyNoRoute(_)
+                | Self::NotLookedAt { .. }
                 | Self::SystemUnknown
                 | Self::MediaConflict { .. }
         )
@@ -298,6 +312,10 @@ impl IdentityUnknownReason {
             ),
             Self::ChangedSinceVerified(system) => format!(
                 "This file has changed since EmuWiz verified it as {a_system} game. It is no longer that verified file and may not be a valid {system} game file, so EmuWiz will not start it. Put the original file back, or rescan its folder so it is checked again.", a_system = archivefs_core::platform::with_article(system)),
+            Self::NotLookedAt { system, by_match: true, .. } => format!(
+                "EmuWiz has not finished checking this game against your catalogues, so it cannot say yet whether this is a verified {system} game. The page changes by itself when the check has finished."),
+            Self::NotLookedAt { system, .. } => format!(
+                "EmuWiz could not look at this file just now, so it cannot say whether it is still the file it verified as {a_system} game. Press Retry readiness check to look again.", a_system = archivefs_core::platform::with_article(system)),
             Self::SystemUnknown => {
                 "No system is recorded for this game. Try it once as a compatible system, or choose the system on the identity screen.".into()
             }
@@ -324,6 +342,8 @@ impl IdentityUnknownReason {
             Self::FolderOnly(_) => "System taken from the folder name",
             Self::FolderOnlyNoRoute(_) => "Nothing installed here can try this game",
             Self::ChangedSinceVerified(_) => "This file has changed since it was verified",
+            Self::NotLookedAt { by_match: true, .. } => "The check has not finished yet",
+            Self::NotLookedAt { .. } => "Could not look at this file just now",
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
@@ -387,6 +407,15 @@ impl IdentityUnknownReason {
                  to change it, put the original file back. Otherwise rescan its folder so \
                  EmuWiz checks the file as it is now. Nothing was started, and EmuWiz did \
                  not change the file.", a_system = archivefs_core::platform::with_article(system)),
+            Self::NotLookedAt { tryable, .. } => format!(
+                "{} Until then it is treated like a game that is not verified{}.",
+                self.blocker_text(),
+                if tryable {
+                    ": you can try it once below, with a warning"
+                } else {
+                    ""
+                }
+            ),
             Self::SystemUnknown => {
                 "EmuWiz has no system recorded for this game and the file does not say which \
                  system it is for. You can try it once as one of the compatible systems listed \
@@ -800,6 +829,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Desmume(_)) => vec![desmume::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::SameBoy(_)) => vec![sameboy::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Mgba(_)) => vec![mgba::LIMITATION],
+            Self::Standalone(StandaloneLaunchRequest::Custom(_)) => vec![custom::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Rmg(_)) => vec![rmg::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Stella(_)) => vec![stella::LIMITATION],
             Self::Standalone(StandaloneLaunchRequest::Hatari(request)) => request.caveats(),
@@ -845,6 +875,7 @@ impl TypedLaunchRequest {
             Self::Standalone(StandaloneLaunchRequest::Ryujinx(request)) => request.status_label(),
             Self::Standalone(
                 StandaloneLaunchRequest::Mgba(_)
+                | StandaloneLaunchRequest::Custom(_)
                 | StandaloneLaunchRequest::Rmg(_)
                 | StandaloneLaunchRequest::Stella(_)
                 | StandaloneLaunchRequest::Snes9x(_),
@@ -881,13 +912,36 @@ impl TypedLaunchRequest {
         pcsx2: &mut Pcsx2LaunchState,
         standalone: &mut StandaloneLaunchState,
         amiga_whdload: &mut AmigaWHDLoadLaunchState,
+        claim: Option<launch_choice::UseClaim>,
     ) {
+        use launch_choice::ClaimedStart;
+        // The claim is offered for this one start only and withdrawn after.
+        retroarch.offer_claim(None);
+        dolphin.offer_claim(None);
+        pcsx2.offer_claim(None);
+        amiga_whdload.offer_claim(None);
         match self {
-            Self::RetroArch(request, playlist) => retroarch.start(request, playlist),
-            Self::Dolphin(request) => dolphin.start(request),
-            Self::Pcsx2(request, evidence) => pcsx2.start(request, evidence),
-            Self::Standalone(request) => standalone.start(request),
-            Self::AmigaWHDLoad(request) => amiga_whdload.start(request),
+            Self::RetroArch(request, playlist) => {
+                retroarch.offer_claim(claim);
+                retroarch.start(request, playlist);
+                retroarch.offer_claim(None);
+            }
+            Self::Dolphin(request) => {
+                dolphin.offer_claim(claim);
+                dolphin.start(request);
+                dolphin.offer_claim(None);
+            }
+            Self::Pcsx2(request, evidence) => {
+                pcsx2.offer_claim(claim);
+                pcsx2.start(request, evidence);
+                pcsx2.offer_claim(None);
+            }
+            Self::Standalone(request) => standalone.start_with_claim(request, claim),
+            Self::AmigaWHDLoad(request) => {
+                amiga_whdload.offer_claim(claim);
+                amiga_whdload.start(request);
+                amiga_whdload.offer_claim(None);
+            }
         }
     }
 }
@@ -963,8 +1017,6 @@ pub(crate) enum GamerPlayAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GamerResolverNoticeKind {
-    /// The preferred DuckStation was bypassed; a healthy alternative is used.
-    PreferredFallback,
     /// The resolver refused: the pinned (or only) choice is unavailable and
     /// nothing else is substituted.
     Blocked,
@@ -986,29 +1038,9 @@ pub(crate) struct GamerResolverNotice {
     pub(crate) lines: Vec<String>,
 }
 
-/// The last two path components, so a deep path stays recognisable in one row.
-fn compact_path(path: &std::path::Path) -> String {
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    let tail = &parts[parts.len().saturating_sub(2)..];
-    if tail.is_empty() {
-        path.display().to_string()
-    } else {
-        tail.join("/")
-    }
-}
-
 impl GamerResolverNotice {
     pub(crate) fn heading(&self) -> &'static str {
         match self.kind {
-            GamerResolverNoticeKind::PreferredFallback => {
-                "Using a different DuckStation than you preferred"
-            }
             GamerResolverNoticeKind::Blocked => {
                 "DuckStation is blocked: your choice is unavailable"
             }
@@ -1029,7 +1061,7 @@ fn plan_targets_duckstation(plan: &LaunchPlan) -> bool {
     })
 }
 
-/// The resolver's fallback or refusal for the game on screen, or `None` when
+/// The resolver's refusal or warning for the game on screen, or `None` when
 /// the selection was exactly what the user chose (or AUTO found), when the
 /// plan has no DuckStation candidate, or when a different emulator is what
 /// Play would actually start.
@@ -1068,33 +1100,9 @@ pub(crate) fn gamer_resolver_notice(
                 "EmuWiz will not use any other DuckStation installation.".into(),
             ],
         },
-        Authority::Authorised {
-            executable,
-            profile_root,
-            fallback,
-            why,
-            notes,
-            ..
-        } => {
+        Authority::Authorised { notes, .. } => {
             let mut lines = Vec::new();
             let mut summary = Vec::new();
-            if *fallback {
-                summary.push(format!(
-                    "Your preferred DuckStation is unavailable, so EmuWiz is using {}.",
-                    compact_path(executable)
-                ));
-                summary.push(format!(
-                    "{} Your saved preference was not changed.",
-                    why.join(" ")
-                ));
-                lines.push(format!(
-                    "Your preferred DuckStation is unavailable, so EmuWiz is using {} with settings in {}.",
-                    executable.display(),
-                    profile_root.display()
-                ));
-                lines.extend(why.iter().cloned());
-                lines.push("Your saved preference was not changed.".into());
-            }
             let notes: Vec<String> = notes
                 .iter()
                 .filter(|note| note.contains("preferred") || note.contains("could not be read"))
@@ -1107,11 +1115,7 @@ pub(crate) fn gamer_resolver_notice(
             }
             GamerResolverNotice {
                 summary,
-                kind: if *fallback {
-                    GamerResolverNoticeKind::PreferredFallback
-                } else {
-                    GamerResolverNoticeKind::Warning
-                },
+                kind: GamerResolverNoticeKind::Warning,
                 lines,
             }
         }
@@ -1164,6 +1168,75 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
         ));
     }
     action
+}
+
+/// The BIOS answer a PlayStation 2 game played from its ZIP carries: exactly the
+/// one an ordinary Play of the same game would (verified, or PCSX2 choosing a BIOS
+/// itself with its note), read from the same PCSX2 route. Anything else is a
+/// refusal in plain words: no start is made on a BIOS nobody has checked.
+pub(crate) fn zip_pcsx2_firmware(
+    input: &LaunchReadinessInput,
+) -> Result<Pcsx2ExpectedFirmware, String> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return Err("The game is still being checked. Press Play again in a moment.".into());
+    };
+    let candidate = plan.candidates.iter().find(|candidate| {
+        matches!(
+            &candidate.target,
+            LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == "pcsx2"
+        )
+    });
+    match candidate.map(|candidate| candidate.firmware) {
+        Some(FirmwareReadiness::Verified) => Ok(Pcsx2ExpectedFirmware::Verified),
+        Some(FirmwareReadiness::EmulatorChooses) => Ok(Pcsx2ExpectedFirmware::EmulatorChooses),
+        _ => Err("The PS2 BIOS has not been checked, so PCSX2 is not started on this game. Open Emulator Setup, check the PS2 BIOS, then press Play again. Nothing was unpacked.".into()),
+    }
+}
+
+/// The serial the library knows for the game on screen, from the same card
+/// the ordinary Play reads (PlayStation 2 when `ps2`, else PlayStation).
+pub(crate) fn known_zip_serial(input: &LaunchReadinessInput, system: &str) -> Option<String> {
+    let LaunchReadinessInput::Plan {
+        pcsx2,
+        duckstation,
+        ppsspp,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    if system.eq_ignore_ascii_case("PS2") {
+        pcsx2.as_ref()?.verified_ps2_serial.clone()
+    } else if system.eq_ignore_ascii_case("PSP") {
+        ppsspp.as_ref()?.verified_psp_disc_id.clone()
+    } else {
+        duckstation.as_ref()?.verified_ps1_serial.clone()
+    }
+}
+
+/// What the PS2 card showed about the BIOS when Play was pressed: `Some` only
+/// when it offered a PCSX2 start. A start built after the press must not turn
+/// a verified BIOS into "PCSX2 chooses" without the person being asked.
+pub(crate) fn pcsx2_firmware_shown(input: &LaunchReadinessInput) -> Option<Pcsx2ExpectedFirmware> {
+    match gamer_play_action(input) {
+        GamerPlayAction::Launch(request) => match &*request {
+            TypedLaunchRequest::Pcsx2(request, _) => Some(request.expected_firmware),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Keeps what the card showed: a verified BIOS stays "verified" in the request.
+pub(crate) fn keep_shown_firmware(
+    request: &mut TypedLaunchRequest,
+    shown: Option<Pcsx2ExpectedFirmware>,
+) {
+    if let (TypedLaunchRequest::Pcsx2(request, _), Some(Pcsx2ExpectedFirmware::Verified)) =
+        (request, shown)
+    {
+        request.expected_firmware = Pcsx2ExpectedFirmware::Verified;
+    }
 }
 
 fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
@@ -1272,21 +1345,7 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         });
     };
 
-    let has_remembered = plan
-        .candidates
-        .iter()
-        .any(|candidate| candidate.preference == CandidatePreference::Remembered);
-    let has_sole_eligible = plan
-        .candidates
-        .iter()
-        .any(|candidate| candidate.preference == CandidatePreference::SoleEligible);
-    let preferred = |candidate: &&LaunchCandidate| {
-        (!has_remembered && !has_sole_eligible)
-            || (has_remembered && candidate.preference == CandidatePreference::Remembered)
-            || (!has_remembered
-                && has_sole_eligible
-                && candidate.preference == CandidatePreference::SoleEligible)
-    };
+    let preferred = preferred_filter(plan);
     // A multi-disc game whose playlist cannot be prepared safely is blocked
     // with its reason; Gamer never falls through to another emulator that
     // would silently start one disc.
@@ -1410,6 +1469,41 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
     // frame, so a game with no route is not built twice per frame.
     if requests.is_empty() && answered_ready {
         requests = build_requests();
+    }
+    // The builder's own reason, for the standalone emulators whose builder
+    // says why it declined (the card must never guess "held back by a
+    // warning" when the real reason is something else, such as no
+    // catalogue-verified identity).
+    if requests.is_empty()
+        && let mut preferred_candidates = plan.candidates.iter().filter(preferred)
+        && let (Some(only), None) = (preferred_candidates.next(), preferred_candidates.next())
+        // A blocked candidate has its own blocker (above); a file inside an
+        // archive or a disc image is "media this route cannot take", which
+        // the card words itself.
+        && only.readiness != LaunchReadiness::Blocked
+        && only.content.container == Some(LaunchContainerKind::PlainFile)
+    {
+        match builder_verdict(plan, only) {
+            Some(Err(reason)) => {
+                // The game's own file is still being checked off this thread:
+                // that is "checking", never a refusal.
+                return GamerPlayAction::BlockedTyped(if reason == row_link::CHECKING {
+                    GamerBlocker::new(GamerBlockerKind::CheckingGame, reason)
+                } else {
+                    GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
+                });
+            }
+            // Declined a moment ago (no request) and accepted now: the file's
+            // answer arrived between the two asks. Build once more, right
+            // here: the answer's wake-up is already over, so nothing would
+            // draw the card again. One extra attempt, no loop.
+            Some(Ok(())) => {
+                if let Some(request) = candidate_launch_request(input, plan, only) {
+                    return GamerPlayAction::Launch(Box::new(request));
+                }
+            }
+            None => {}
+        }
     }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
@@ -1558,6 +1652,11 @@ fn candidate_launch_request(
     if let Some(Ok(request)) = mgba::offer_for(plan, candidate) {
         return Some(TypedLaunchRequest::Standalone(
             StandaloneLaunchRequest::Mgba(request),
+        ));
+    }
+    if let Some(Ok(request)) = custom::offer_for(plan, candidate) {
+        return Some(TypedLaunchRequest::Standalone(
+            StandaloneLaunchRequest::Custom(request),
         ));
     }
     if let Some(Ok(request)) = rmg::offer_for(plan, candidate) {
@@ -1718,6 +1817,12 @@ pub(crate) struct XemuLaunchContext {
     pub(crate) discovery: archivefs_core::patch_manager::XemuProfileDiscovery,
     pub(crate) roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     pub(crate) verified_xbox_title_id: Option<String>,
+    /// Other xemus that could be chosen for this game, each with the
+    /// settings and roots that start exactly it.
+    pub(crate) alternatives: Vec<crate::emulator_setup::program_facts::XemuAlternative>,
+    /// The player pressed "Play once" with this xemu: the start is not
+    /// checked against the stored choice again.
+    pub(crate) once_by_player: bool,
 }
 #[derive(Clone)]
 pub(crate) struct XeniaLaunchContext {
@@ -1725,6 +1830,32 @@ pub(crate) struct XeniaLaunchContext {
     pub(crate) roots: archivefs_core::patch_manager::XeniaProfileDiscoveryRoots,
     pub(crate) verified_xex_title_id: Option<String>,
     pub(crate) verified_xex_media_id: Option<String>,
+}
+
+/// FS-UAE plays a WHDLoad game from a private copy that is deleted when it
+/// closes, and everything the game saved with it. Said before the start.
+pub(crate) const WHDLOAD_SAVES_NOT_KEPT: &str =
+    "Saves made inside this game aren't kept after you close it yet.";
+
+impl AmigaWHDLoadLaunchContext {
+    /// Whether `target` starts a WHDLoad game that way. Disk games have
+    /// starts of their own and are not meant.
+    pub(crate) fn loses_saves(&self, target: &LaunchTarget) -> bool {
+        let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = target
+        else {
+            return false;
+        };
+        self.requests.iter().any(|(adapter, profile, request)| {
+            adapter == adapter_id
+                && profile == profile_id
+                && request.profile.emulator
+                    == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1761,6 +1892,10 @@ enum AmigaWHDLoadProcess {
 #[derive(Default)]
 pub(crate) struct AmigaWHDLoadLaunchState {
     tracked: Option<(PathBuf, String, AmigaWHDLoadStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
 }
 
 enum AmigaWHDLoadStage {
@@ -1826,6 +1961,8 @@ impl AmigaWHDLoadLaunchState {
         // Shared by Game Details and the Launch panel: a selection change
         // must not replace the process watcher while it is still active.
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         let path = request
@@ -1858,9 +1995,10 @@ impl AmigaWHDLoadLaunchState {
             };
             let result = preflight_and_launch_amiga_whdload(&plan)
                 .map(AmigaWHDLoadProcess::Running)
-                .map_err(|error: AmigaWHDLoadLaunchError| format!("{error:?}"));
+                .map_err(|error: AmigaWHDLoadLaunchError| error.detail);
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((path, adapter, AmigaWHDLoadStage::Starting(receiver)));
     }
 }
@@ -1871,6 +2009,7 @@ pub(crate) enum StandaloneProcess {
     Mame(archivefs_core::launch::process_spawn::WatchedProcess),
     Tsugaru(archivefs_core::launch::process_spawn::WatchedProcess),
     Mgba(archivefs_core::launch::process_spawn::WatchedProcess),
+    Custom(archivefs_core::launch::process_spawn::WatchedProcess),
     Desmume(archivefs_core::launch::process_spawn::WatchedProcess),
     Stella(archivefs_core::launch::process_spawn::WatchedProcess),
     /// Atari800 in its private scratch workspace; the sandbox owns cleanup.
@@ -1906,6 +2045,8 @@ pub(crate) enum StandaloneProcess {
         >,
     ),
     DuckStation(LaunchedDuckStationProcess),
+    /// PCSX2 on a disc unpacked from a ZIP.
+    Pcsx2(LaunchedPcsx2Process),
     Ppsspp(LaunchedPpssppProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
     FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
@@ -1945,6 +2086,51 @@ pub(crate) enum StandaloneProcess {
     ScummVmTrainer(Box<archivefs_core::launch::LaunchedTrainerScummVm>),
 }
 
+/// An emulator that ended with an error this soon after its start did not give
+/// the player a game. Later, a failing status alone proves nothing: some
+/// emulators end a normal session with one.
+const EARLY_ERROR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What to say when an emulator without words of its own ended with an error
+/// soon after it started, so that Play is never silent about it. `None` for a
+/// normal end, a stop that was asked for, and a later end.
+fn early_error_text(process: &mut StandaloneProcess, ran: std::time::Duration) -> Option<String> {
+    if ran >= EARLY_ERROR {
+        return None;
+    }
+    let (name, report) = match process {
+        #[cfg(target_os = "linux")]
+        StandaloneProcess::ShadPs4(p) => ("shadPS4", p.poll()),
+        StandaloneProcess::Mame(p) => ("MAME", p.poll()),
+        StandaloneProcess::Tsugaru(p) => ("Tsugaru", p.poll()),
+        StandaloneProcess::DuckStation(p) => ("DuckStation", p.poll()),
+        StandaloneProcess::Pcsx2(p) => ("PCSX2", p.poll()),
+        StandaloneProcess::Ppsspp(p) => ("PPSSPP", p.poll()),
+        StandaloneProcess::FsUae(p) => ("FS-UAE", p.poll()),
+        StandaloneProcess::FsUaeIpfZip(p) => ("FS-UAE", p.poll()),
+        StandaloneProcess::MelonDs(p) => ("melonDS", p.poll()),
+        StandaloneProcess::Rpcs3(p) => ("RPCS3", p.poll()),
+        StandaloneProcess::Cemu(p) => ("Cemu", p.poll()),
+        StandaloneProcess::Flycast(p) => ("Flycast", p.poll()),
+        StandaloneProcess::XRoar(p) => ("XRoar", p.poll()),
+        StandaloneProcess::Azahar(p) => ("Azahar", p.poll()),
+        StandaloneProcess::Vita3k(p) => ("Vita3K", p.poll()),
+        StandaloneProcess::OpenRct2(p) => ("OpenRCT2", p.poll()),
+        StandaloneProcess::Vice(p) => ("VICE", p.poll()),
+        StandaloneProcess::OpenMsx(p) => ("openMSX", p.poll()),
+        // These say it themselves, or their session keeps its own report.
+        _ => return None,
+    };
+    let report = report?;
+    // A launcher (Flatpak, a sandbox) hands on "asked to close" as a code.
+    if let Ok(status) = &report.status
+        && matches!(status.code(), Some(130 | 143))
+    {
+        return None;
+    }
+    ended_words::failure_text(name, report)
+}
+
 enum StandaloneLaunchStage {
     Starting(Receiver<Result<StandaloneProcess, String>>),
     Running(StandaloneProcess),
@@ -1953,6 +2139,225 @@ enum StandaloneLaunchStage {
     #[allow(dead_code)]
     Exited(StandaloneProcess),
     Failed(String),
+}
+
+/// What a refused start says about the one-time choice in force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnceNote {
+    /// Nothing: no one-time choice was involved.
+    None,
+    /// Only a successful start uses it up: it stands.
+    Stands,
+}
+
+/// A refused start's reason, with what happened to the one-time choice.
+pub(crate) fn said_once_is_over(reason: String, note: OnceNote) -> String {
+    let said = reason.trim_end().trim_end_matches('.').to_owned();
+    match note {
+        OnceNote::None => reason,
+        OnceNote::Stands => format!(
+            "{said}. Nothing was started, and your one-time choice still stands; press Play to try again."
+        ),
+    }
+}
+
+fn phase_of<S>(
+    stage: Option<&S>,
+    classify: impl Fn(&S) -> launch_choice::StartPhase,
+) -> launch_choice::StartPhase {
+    stage.map_or(launch_choice::StartPhase::Idle, classify)
+}
+
+impl launch_choice::ClaimedStart for RetroArchLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, stage)| stage),
+            |stage| match stage {
+                RetroArchLaunchStage::Starting { .. }
+                | RetroArchLaunchStage::StartingCheats { .. } => Starting,
+                RetroArchLaunchStage::Failed { .. } | RetroArchLaunchStage::FailedCheats { .. } => {
+                    Failed
+                }
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for DolphinLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, stage)| stage),
+            |stage| match stage {
+                DolphinLaunchStage::Starting { .. } => Starting,
+                DolphinLaunchStage::Failed { .. } => Failed,
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for Pcsx2LaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        // A start with cheats runs through its own state; the last start made
+        // (plain or with cheats) is the one that counts.
+        #[cfg(target_os = "linux")]
+        if self.tracked.is_none()
+            && let Some(phase) = self.cheats.start_phase()
+        {
+            return phase;
+        }
+        phase_of(
+            self.tracked.as_ref().map(|(_, stage)| stage),
+            |stage| match stage {
+                Pcsx2LaunchStage::Starting { .. } => Starting,
+                Pcsx2LaunchStage::Failed { .. } => Failed,
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for AmigaWHDLoadLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, _, stage)| stage),
+            |stage| match stage {
+                AmigaWHDLoadStage::Starting(_) => Starting,
+                AmigaWHDLoadStage::Failed(_) => Failed,
+                _ => Started,
+            },
+        )
+    }
+}
+
+impl launch_choice::ClaimedStart for StandaloneLaunchState {
+    fn claim_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.claim
+    }
+    fn offer_slot(&mut self) -> &mut Option<launch_choice::UseClaim> {
+        &mut self.offer
+    }
+    fn start_phase(&self) -> launch_choice::StartPhase {
+        use launch_choice::StartPhase::{Failed, Started, Starting};
+        phase_of(
+            self.tracked.as_ref().map(|(_, _, stage)| stage),
+            |stage| match stage {
+                StandaloneLaunchStage::Starting(_) => Starting,
+                StandaloneLaunchStage::Failed(_) => Failed,
+                _ => Started,
+            },
+        )
+    }
+    /// A standalone start reports its own success (the poll takes the claim
+    /// from the start itself); a failed one drops it.
+    fn take_success(&mut self) -> Option<launch_choice::UseClaim> {
+        if self.start_phase() == launch_choice::StartPhase::Failed {
+            self.claim = None;
+        }
+        self.succeeded.take()
+    }
+}
+
+/// The claim for a start of `candidate` of `plan`: only when the plan is the
+/// game the one-time choice belongs to AND this candidate is the very program
+/// the choice names.
+pub(crate) fn card_claim(
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+    once: Option<&archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+) -> Option<launch_choice::UseClaim> {
+    let once = once?;
+    (plan.platform_id.as_deref() == Some(once.platform_id.as_str())
+        && plan.game_key.as_deref() == Some(once.game_key.as_str())
+        && archivefs_core::launch::launch_choice::launch_option_id(&candidate.target)
+            == once.option_id)
+        .then(|| launch_choice::UseClaim {
+            game_key: once.game_key.clone(),
+            option_id: once.option_id.clone(),
+        })
+}
+
+/// The one candidate a Play starts, as `gamer_play_action` picks it: the
+/// preferred candidates that give a request, when exactly one does.
+/// Which candidates of `plan` Play may start: the remembered ones, else the
+/// sole eligible one, else all. ONE definition, used by `gamer_play_action_now`
+/// and by the claim of a Play, so they cannot drift apart.
+fn preferred_filter(plan: &LaunchPlan) -> impl Fn(&&LaunchCandidate) -> bool + Copy + use<> {
+    let has_remembered = plan
+        .candidates
+        .iter()
+        .any(|candidate| candidate.preference == CandidatePreference::Remembered);
+    let has_sole_eligible = plan
+        .candidates
+        .iter()
+        .any(|candidate| candidate.preference == CandidatePreference::SoleEligible);
+    move |candidate: &&LaunchCandidate| {
+        (!has_remembered && !has_sole_eligible)
+            || (has_remembered && candidate.preference == CandidatePreference::Remembered)
+            || (!has_remembered
+                && has_sole_eligible
+                && candidate.preference == CandidatePreference::SoleEligible)
+    }
+}
+
+fn the_started_candidate(
+    plan: &LaunchPlan,
+    has_request: impl Fn(&LaunchCandidate) -> bool,
+) -> Option<&LaunchCandidate> {
+    let preferred = preferred_filter(plan);
+    let mut found = plan
+        .candidates
+        .iter()
+        .filter(preferred)
+        .filter(|candidate| has_request(candidate));
+    let only = found.next()?;
+    found.next().is_none().then_some(only)
+}
+
+/// The one-time choice a Play is made with, from the candidate that Play
+/// actually starts (never from some other candidate of the plan): a route
+/// without a plan, or whose start cannot be traced to one candidate, takes
+/// no claim and never uses the choice up.
+pub(crate) fn use_claim(
+    input: &LaunchReadinessInput,
+    once: Option<&archivefs_core::launch::launch_choice::LaunchOnceChoice>,
+) -> Option<launch_choice::UseClaim> {
+    let LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    let candidate = the_started_candidate(plan, |candidate| {
+        candidate_launch_request(input, plan, candidate).is_some()
+    })?;
+    card_claim(plan, candidate, once)
 }
 
 /// The longest a start waits for the held-answer check (it reads the set, its
@@ -1992,6 +2397,20 @@ pub(crate) struct StandaloneLaunchState {
         Vec<archivefs_core::identity_source::hashing::FileFingerprint>,
     )>,
     tracked: Option<(PathBuf, String, StandaloneLaunchStage)>,
+    /// When the emulator on screen was seen to have started.
+    running_since: Option<std::time::Instant>,
+    /// What to say when it ended with an error soon after (see
+    /// [`early_error_text`]); worked out once, when its end is seen.
+    ended_early: Option<String>,
+    /// The one-time choice the start in flight was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
+    /// The game the one-time choice in force belongs to, and whether it is an
+    /// xemu choice (set each frame): only for what a refusal says.
+    once_for: Option<(String, bool)>,
+    /// A start that succeeded and has not been taken yet (set by the poll).
+    succeeded: Option<launch_choice::UseClaim>,
     disc_progress: Option<std::sync::Arc<disc_zip::DiscProgress>>,
     /// The user's optional melonDS cheat choice for the game on screen.
     melonds_cheats: Option<melonds_cheats::Choice>,
@@ -2003,6 +2422,9 @@ pub(crate) struct StandaloneLaunchState {
     dosbox: dosbox::Panel,
     /// The kept working disk of the disk game on screen.
     kept_disk: kept_disk::Panel,
+    /// RetroArch is starting, running or putting its files away, as of this
+    /// frame: it plays the same kept disks, so none is moved.
+    retroarch_busy: bool,
     tsugaru: tsugaru::Panel,
     amiberry_cd: amiberry_cd::Panel,
     vice_trainers: vice::trainers::Chooser,
@@ -2013,12 +2435,31 @@ pub(crate) struct StandaloneLaunchState {
 }
 
 impl StandaloneLaunchState {
-    /// Starts a disc from its ZIP, unless something is already running.
-    pub(crate) fn start_disc_zip(&mut self, request: disc_zip::DiscZipRequest) {
+    /// Shows why a disc from a ZIP was not started, where a refused launch is
+    /// shown, without unpacking anything.
+    pub(crate) fn refuse_disc_zip(&mut self, zip: PathBuf, adapter: &str, why: String) {
         if self.is_active() {
             return;
         }
+        self.tracked = Some((zip, adapter.into(), StandaloneLaunchStage::Failed(why)));
+    }
+
+    /// Starts a disc from its ZIP, unless something is already running.
+    pub(crate) fn start_disc_zip(
+        &mut self,
+        request: disc_zip::DiscZipRequest,
+        claim: Option<launch_choice::UseClaim>,
+    ) {
+        if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
+            return;
+        }
         self.disc_progress = Some(request.progress.clone());
+        // The one-time choice the start was made with (an Xbox ZIP's game is
+        // known only after unpacking, so the choice itself names it): it is
+        // used up when this start has started, and left when it is refused.
+        launch_choice::ClaimedStart::offer_claim(self, claim);
         self.start(StandaloneLaunchRequest::DiscZip(request));
     }
 
@@ -2116,8 +2557,13 @@ impl StandaloneLaunchState {
         prepare: impl FnOnce() -> Result<MameLaunchRequest, String> + Send + 'static,
     ) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
+        // The page that starts this offers the claim of its own start (or
+        // none, which clears the one of an earlier start).
+        launch_choice::ClaimedStart::adopt_offer(self);
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2150,8 +2596,13 @@ impl StandaloneLaunchState {
         prepare: impl FnOnce() -> Result<MameLaunchRequest, String> + Send + 'static,
     ) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
+        // The page that starts this offers the claim of its own start (or
+        // none, which clears the one of an earlier start).
+        launch_choice::ClaimedStart::adopt_offer(self);
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
         thread::spawn(move || {
@@ -2220,13 +2671,36 @@ impl StandaloneLaunchState {
         };
         let (next, changed) = match stage {
             StandaloneLaunchStage::Starting(receiver) => match receiver.try_recv() {
-                Ok(Ok(process)) => (StandaloneLaunchStage::Running(process), true),
-                Ok(Err(error)) => (StandaloneLaunchStage::Failed(error), true),
+                Ok(Ok(process)) => {
+                    // The xemu process names its own game and program (also
+                    // for a ZIP, known only after unpacking); any other
+                    // start succeeds with the claim taken from its plan.
+                    let claim = self.claim.take();
+                    self.running_since = Some(std::time::Instant::now());
+                    self.ended_early = None;
+                    self.succeeded = match &process {
+                        StandaloneProcess::Xemu(xemu) => Some(launch_choice::UseClaim::xemu(
+                            &xemu.game_key,
+                            &xemu.command_facts.profile_id,
+                        )),
+                        _ => claim,
+                    };
+                    (StandaloneLaunchStage::Running(process), true)
+                }
+                Ok(Err(error)) => {
+                    self.claim = None;
+                    self.succeeded = None;
+                    (StandaloneLaunchStage::Failed(error), true)
+                }
                 Err(TryRecvError::Empty) => (StandaloneLaunchStage::Starting(receiver), false),
-                Err(TryRecvError::Disconnected) => (
-                    StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
-                    true,
-                ),
+                Err(TryRecvError::Disconnected) => {
+                    self.claim = None;
+                    self.succeeded = None;
+                    (
+                        StandaloneLaunchStage::Failed("launch worker stopped unexpectedly".into()),
+                        true,
+                    )
+                }
             },
             StandaloneLaunchStage::Running(mut process) => {
                 let exited = match &mut process {
@@ -2234,7 +2708,7 @@ impl StandaloneLaunchState {
                     StandaloneProcess::ShadPs4(p) => p.poll().is_some(),
                     StandaloneProcess::Mame(p) => p.poll().is_some(),
                     StandaloneProcess::Tsugaru(p) => p.poll().is_some(),
-                    StandaloneProcess::Mgba(p) => p.poll().is_some(),
+                    StandaloneProcess::Mgba(p) | StandaloneProcess::Custom(p) => p.poll().is_some(),
                     StandaloneProcess::Desmume(p) => p.poll().is_some(),
                     StandaloneProcess::Stella(p) => p.poll().is_some(),
                     #[cfg(target_os = "linux")]
@@ -2257,6 +2731,7 @@ impl StandaloneLaunchState {
                         session.is_finished()
                     }
                     StandaloneProcess::DuckStation(p) => p.poll().is_some(),
+                    StandaloneProcess::Pcsx2(p) => p.poll().is_some(),
                     StandaloneProcess::Ppsspp(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDs(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDsCheats(session) => {
@@ -2291,6 +2766,10 @@ impl StandaloneLaunchState {
                     StandaloneProcess::DosBox(p) => p.poll().is_some(),
                     StandaloneProcess::ScummVmTrainer(p) => p.poll().is_some(),
                 };
+                if exited {
+                    let ran = self.running_since.take().map(|since| since.elapsed());
+                    self.ended_early = ran.and_then(|ran| early_error_text(&mut process, ran));
+                }
                 (
                     if exited {
                         StandaloneLaunchStage::Exited(process)
@@ -2320,15 +2799,71 @@ impl StandaloneLaunchState {
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
+        self.specific_failure_detail()
+            .or_else(|| {
+                // Whatever the emulator, a crash is never "finished".
+                self.crash_words()
+                    .map(|what| format!("The emulator stopped unexpectedly: {what}."))
+            })
+            .or_else(|| self.early_error().map(str::to_owned))
+    }
+
+    /// The start that just ended did so with an error, soon after it began.
+    fn early_error(&self) -> Option<&str> {
+        matches!(
+            &self.tracked,
+            Some((_, _, StandaloneLaunchStage::Exited(_)))
+        )
+        .then_some(self.ended_early.as_deref())
+        .flatten()
+    }
+
+    /// For Activity: it did start, so "could not be launched" is not true.
+    pub(crate) fn stopped_early(&self) -> bool {
+        self.early_error().is_some()
+    }
+
+    /// The launch that just ended, ended by crashing, in words (see
+    /// [`archivefs_core::launch::process_spawn::crash_words`]).
+    fn crash_words(&self) -> Option<String> {
+        let Some((_, _, StandaloneLaunchStage::Exited(process))) = &self.tracked else {
+            return None;
+        };
+        let report = match process {
+            StandaloneProcess::Mgba(p)
+            | StandaloneProcess::Custom(p)
+            | StandaloneProcess::Tsugaru(p) => p.exit_report(),
+            StandaloneProcess::Desmume(p) => p.exit_report(),
+            StandaloneProcess::Stella(p) => p.exit_report(),
+            StandaloneProcess::Hatari(p) => p.exit_report(),
+            StandaloneProcess::Beebjit(p) => p.exit_report(),
+            StandaloneProcess::Pocket(_, p) => p.exit_report(),
+            StandaloneProcess::Ryujinx(p) => p.exit_report(),
+            StandaloneProcess::Snes9x(p) => p.exit_report(),
+            StandaloneProcess::SameBoy(p) => p.exit_report(),
+            StandaloneProcess::Rmg(p) => p.exit_report(),
+            _ => None,
+        }?;
+        archivefs_core::launch::process_spawn::crash_words(report.status.as_ref().ok()?)
+    }
+
+    fn specific_failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, _, StandaloneLaunchStage::Failed(error))) => {
                 (!self.was_cancelled()).then(|| error.clone())
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
-                process.stopped_early()
+                process
+                    .stopped_early_report()
+                    .and_then(|report| exit_failure_text("xemu", report))
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
-                process.stopped_early()
+                process
+                    .stopped_early_report()
+                    .and_then(|report| exit_failure_text("Xenia", report))
+            }
+            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Custom(process)))) => {
+                process.exit_report().and_then(custom::exit_failure)
             }
             Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(process)))) => {
                 process.exit_report().and_then(mgba::exit_failure)
@@ -2388,21 +2923,71 @@ impl StandaloneLaunchState {
 
     /// What went wrong in words, where the particulars are long.
     pub(crate) fn failure_message(&self) -> Option<&'static str> {
-        let early = match &self.tracked {
-            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xemu(process)))) => {
-                process.stopped_early()
-            }
-            Some((_, _, StandaloneLaunchStage::Exited(StandaloneProcess::Xenia(process)))) => {
-                process.stopped_early()
-            }
-            _ => None,
-        };
-        early.map(|_| "The emulator closed soon after starting.")
+        // An early end of xemu or Xenia is worded by `ended_words` itself: its
+        // sentence comes with the failure text.
+        self.crash_words()
+            .map(|_| "The emulator stopped unexpectedly.")
     }
 
-    fn start(&mut self, request: StandaloneLaunchRequest) {
+    /// The game the one-time choice in force belongs to; set each frame so a
+    /// refused start can say the choice still stands.
+    pub(crate) fn set_once_for(&mut self, once: Option<(String, bool)>) {
+        self.once_for = once;
+    }
+
+    /// Records how the start in flight ended (tests that stand for a poll):
+    /// only a start that succeeded counts for the one-time choice.
+    #[cfg(test)]
+    pub(crate) fn note_start_result(&mut self, started: Option<(String, String)>) {
+        self.succeeded =
+            started.map(|(game, program)| launch_choice::UseClaim::xemu(&game, &program));
+    }
+
+    pub(crate) fn start(&mut self, request: StandaloneLaunchRequest) {
+        let offered = self.offer.take();
+        self.start_with_claim(request, offered);
+    }
+
+    /// Starts `request`, which was made with the one-time choice `claim`
+    /// names (if any). A start always takes the claim of its own press: a
+    /// second press replaces the first start, and the first one's result is
+    /// never heard again.
+    pub(crate) fn start_with_claim(
+        &mut self,
+        request: StandaloneLaunchRequest,
+        claim: Option<launch_choice::UseClaim>,
+    ) {
+        self.succeeded = None;
+        let xemu_game = match &request {
+            StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.as_str()),
+            _ => None,
+        };
+        let xbox_zip = matches!(
+            &request,
+            StandaloneLaunchRequest::DiscZip(zip) if zip.is_xemu()
+        );
+        // A refusal says the one-time choice stands when one is involved:
+        // this start's own claim, an xemu choice of the same game, or a
+        // ZIP's (its game is known only after unpacking).
+        let once_over = match &self.once_for {
+            _ if claim.is_some() => OnceNote::Stands,
+            Some((game, true)) if Some(game.as_str()) == xemu_game => OnceNote::Stands,
+            Some((_, true)) if xbox_zip => OnceNote::Stands,
+            _ => OnceNote::None,
+        };
+        self.claim = claim;
         self.vice_trainers.cancel_approval();
         let (path, adapter) = request.key();
+        // Whichever page's button this was: a disk that is being moved or
+        // brought back is not given to an emulator.
+        if request.plays_kept_disk() && !self.is_active() && self.kept_disk.is_acting() {
+            self.tracked = Some((
+                path,
+                adapter,
+                StandaloneLaunchStage::Failed(kept_disk::PLAY_REFUSED.into()),
+            ));
+            return;
+        }
         let promise = media_checks::promise(&path);
         if let Some(receiver) = scummvm_profile::start_with_profile(self, &request) {
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -2425,7 +3010,7 @@ impl StandaloneLaunchState {
                     .and_then(|()| {
                         melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
                     });
-                let _ = sender.send(result);
+                let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
@@ -2455,7 +3040,7 @@ impl StandaloneLaunchState {
                     _ => Ok(()),
                 })
                 .and_then(|()| request.execute());
-            let _ = sender.send(result);
+            let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
     }
@@ -2588,6 +3173,7 @@ pub(crate) enum StandaloneLaunchRequest {
     MameSoftware(mame_software::Request),
     Tsugaru(tsugaru::Request),
     Mgba(mgba::Request),
+    Custom(custom::Request),
     Desmume(desmume::Request),
     Stella(stella::Request),
     #[cfg(target_os = "linux")]
@@ -2625,9 +3211,13 @@ pub(crate) enum StandaloneLaunchRequest {
         Rpcs3LaunchRequest,
         archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots,
     ),
+    /// The request, its roots, and whether the player pressed "Play once"
+    /// with this very xemu (otherwise the stored choice is checked again
+    /// directly before the start).
     Xemu(
         XemuLaunchRequest,
         archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        bool,
     ),
     Xenia(
         XeniaLaunchRequest,
@@ -2652,6 +3242,18 @@ pub(crate) enum StandaloneLaunchRequest {
 }
 
 impl StandaloneLaunchRequest {
+    /// Whether the game is played from the saved disk of [`kept_disk`].
+    fn plays_kept_disk(&self) -> bool {
+        match self {
+            Self::Beebjit(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Atari800(_) | Self::AmiberryAdf(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Caprice32(r) => caprice32::is_disk(&r.key().0),
+            _ => false,
+        }
+    }
+
     fn adapter_name(&self) -> &'static str {
         match self {
             #[cfg(target_os = "linux")]
@@ -2659,6 +3261,7 @@ impl StandaloneLaunchRequest {
             Self::Mame(_) | Self::MameSoftware(_) => "MAME",
             Self::Tsugaru(_) => "Tsugaru",
             Self::Mgba(_) => "mGBA",
+            Self::Custom(_) => "Your emulator",
             Self::Desmume(_) => "DeSmuME",
             Self::Stella(_) => "Stella",
             #[cfg(target_os = "linux")]
@@ -2680,10 +3283,13 @@ impl StandaloneLaunchRequest {
             Self::Ppsspp(_, _) => "PPSSPP",
             Self::MelonDs(_, _) => "melonDS",
             Self::Rpcs3(_, _) => "RPCS3",
-            Self::Xemu(_, _) => "xemu",
+            Self::Xemu(..) => "xemu",
             Self::Xenia(_, _) => "Xenia",
             Self::DiscZip(request) => match request.adapter() {
                 "xemu" => "xemu",
+                "duckstation" => "DuckStation",
+                "pcsx2" => "PCSX2",
+                "ppsspp" => "PPSSPP",
                 _ => "Xenia",
             },
             Self::FsUaeAdf(_) | Self::FsUaeIpfZip(_) => "FS-UAE",
@@ -2708,6 +3314,7 @@ impl StandaloneLaunchRequest {
             Self::MameSoftware(r) => r.key(),
             Self::Tsugaru(r) => r.key(),
             Self::Mgba(r) => r.key(),
+            Self::Custom(r) => r.key(),
             Self::Desmume(r) => r.key(),
             Self::Stella(r) => r.key(),
             #[cfg(target_os = "linux")]
@@ -2732,7 +3339,7 @@ impl StandaloneLaunchRequest {
             Self::Ppsspp(r, _) => (r.selected_content_path.clone(), "ppsspp".into()),
             Self::MelonDs(r, _) => (r.selected_content_path.clone(), "melonds".into()),
             Self::Rpcs3(r, _) => (r.selected_content_path.clone(), "rpcs3".into()),
-            Self::Xemu(r, _) => (r.selected_content_path.clone(), "xemu".into()),
+            Self::Xemu(r, ..) => (r.selected_content_path.clone(), "xemu".into()),
             Self::Xenia(r, _) => (r.selected_content_path.clone(), "xenia".into()),
             Self::DiscZip(r) => (r.zip.clone(), r.adapter().into()),
             Self::FsUaeAdf(r) => (r.fsuae.selected_content_path.clone(), "fsuae".into()),
@@ -2768,6 +3375,7 @@ impl StandaloneLaunchRequest {
                 .map_err(|e| format!("{:?}: {}", e.kind, e.detail)),
             Self::Tsugaru(r) => r.execute().map(StandaloneProcess::Tsugaru),
             Self::Mgba(r) => r.execute().map(StandaloneProcess::Mgba),
+            Self::Custom(r) => r.execute().map(StandaloneProcess::Custom),
             Self::Desmume(r) => r.execute().map(StandaloneProcess::Desmume),
             Self::Stella(r) => r.execute().map(StandaloneProcess::Stella),
             #[cfg(target_os = "linux")]
@@ -2812,9 +3420,15 @@ impl StandaloneLaunchRequest {
             Self::Rpcs3(r, roots) => preflight_and_launch_rpcs3(&r, &roots)
                 .map(StandaloneProcess::Rpcs3)
                 .map_err(|e: Rpcs3LaunchExecutionError| format!("{e:?}")),
-            Self::Xemu(r, roots) => preflight_and_launch_xemu(&r, &roots)
-                .map(StandaloneProcess::Xemu)
-                .map_err(|e: XemuLaunchExecutionError| format!("{e:?}")),
+            Self::Xemu(r, roots, by_player) => {
+                // Directly before the start, once more: the choice stored now
+                // must still decide the xemu this card was drawn for. A
+                // one-time xemu the player pressed is its own decision.
+                crate::emulator_setup::readiness_input::xemu_still_decided(&r, by_player)?;
+                preflight_and_launch_xemu(&r, &roots)
+                    .map(StandaloneProcess::Xemu)
+                    .map_err(|e: XemuLaunchExecutionError| format!("{e:?}"))
+            }
             Self::ScummVm(r) => archivefs_core::launch::preflight_and_launch_scummvm(&r)
                 .map(StandaloneProcess::ScummVm)
                 .map_err(|error| scummvm_launch_error_message(&error)),
@@ -2885,6 +3499,9 @@ pub(crate) struct Pcsx2LaunchContext {
     /// executable CRC when no serial was verified) - see
     /// [`pcsx2_launch_request`].
     pub(crate) verified_ps2_serial: Option<String>,
+    /// Per profile id, when PCSX2 will choose a BIOS itself: the short note
+    /// for Game Details and the details behind "Readiness details".
+    pub(crate) choice_notes: std::collections::HashMap<String, (String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3189,6 +3806,10 @@ enum CheatsLeftOut {
 pub(crate) struct RetroArchLaunchState {
     classic_pokes: classic_pokes::Chooser,
     tracked: Option<(RetroArchLaunchKey, RetroArchLaunchStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
     /// The user's optional cheat file and choices for the game on screen.
     cheats: Option<retroarch_cheats::Choice>,
     /// The egui pass in which the card `cheats` belongs to was last drawn.
@@ -3199,6 +3820,15 @@ pub(crate) struct RetroArchLaunchState {
     /// out and why, for that launch only (Codex P2, #626: never silently).
     cheats_left_out: Option<(RetroArchLaunchKey, CheatsLeftOut)>,
     cheats_message: Option<String>,
+    /// The chosen file as it is now, when a launch found it changed: offered
+    /// for a fresh look, nothing ticked and no review carried over.
+    /// With the choice that launch used: a newer one is never replaced.
+    cheats_read_again: Option<(
+        retroarch_cheats::Choice,
+        mpsc::Receiver<Result<retroarch_cheats::Choice, String>>,
+    )>,
+    /// An action is moving a kept disk (see [`kept_disk`]), as of this frame.
+    kept_disk_moving: bool,
     /// Asked for and waiting for RetroArch to close normally.
     restart: Option<(RetroArchLaunchRequest, library_cheats::RestartWithout)>,
     /// The read-only lookup of cheat sets already on this computer.
@@ -3231,7 +3861,9 @@ pub(crate) struct RetroArchLaunchState {
 /// (review of #780: never a new thread per run). Runs are recorded one at a
 /// time, in order; at most [`MAX_WAITING_RUNS`] wait, and a run that does not
 /// fit is left unrecorded (its states are then simply Unknown, as when
-/// nothing was recorded). The worker ends with the program.
+/// nothing was recorded). The worker ends with the program. It never reads
+/// the game: the SHA-1 added afterwards is read by at most one other thread
+/// at a time, and a run that finds that thread busy reads nothing.
 #[cfg(not(test))]
 fn record_states_of(
     run: archivefs_core::save_library::state_origin::RetroArchRun,
@@ -3241,6 +3873,9 @@ fn record_states_of(
     use archivefs_core::save_library::state_origin::{self, RetroArchRun};
     use std::sync::{OnceLock, mpsc};
     const MAX_WAITING_RUNS: usize = 8;
+    /// At most one game read for a SHA-1 at a time, outside this worker.
+    static GAME_SHA1_READ: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static WORKER: OnceLock<Option<mpsc::SyncSender<(RetroArchRun, ProfileRef)>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         let (send, receive) = mpsc::sync_channel::<(RetroArchRun, ProfileRef)>(MAX_WAITING_RUNS);
@@ -3252,8 +3887,16 @@ fn record_states_of(
                         state_origin::default_record_root(),
                         state_origin::retroarch_state_folder(profile),
                     ) {
-                        let _ =
-                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                        // Recorded first, without reading the game; its
+                        // SHA-1 is read afterwards in a thread of its own,
+                        // so a slow or hung game drive never holds this one.
+                        let _ = state_origin::record_then_link(
+                            &root,
+                            &run,
+                            &folder,
+                            unix_now(),
+                            &GAME_SHA1_READ,
+                        );
                     }
                 }
             })
@@ -3311,6 +3954,23 @@ impl RetroArchLaunchState {
             #[cfg(test)]
             None => {}
         }
+    }
+}
+
+impl RetroArchLaunchState {
+    /// The launch that just ended, ended by crashing (a fault signal, or the
+    /// exit code a sandbox gives for one), in words. A normal close, a plain
+    /// failing exit code and the player or EmuWiz stopping it are not.
+    pub(crate) fn crash_words(&self) -> Option<String> {
+        let report = match self.tracked.as_ref().map(|(_, stage)| stage) {
+            Some(RetroArchLaunchStage::Exited { process, .. }) => process.exit_report(),
+            Some(RetroArchLaunchStage::ExitedCheats { session, .. }) => {
+                session.process().and_then(|process| process.exit_report())
+            }
+            _ => None,
+        }?;
+        let status = report.status.as_ref().ok()?;
+        archivefs_core::launch::process_spawn::crash_words(status)
     }
 }
 
@@ -3383,7 +4043,7 @@ impl RetroArchLaunchState {
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
+        self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -3435,11 +4095,25 @@ impl RetroArchLaunchState {
                     true
                 }
                 Ok(Err(message)) => {
+                    let again = self.cheats_read_again.take().filter(|(launched, _)| {
+                        (self.cheats.as_ref()).is_some_and(|now| now.same_file_as(launched))
+                    });
+                    match again.and_then(|(_, again)| again.try_recv().ok()) {
+                        Some(Ok(choice)) => {
+                            self.cheats = Some(choice);
+                            self.cheats_message = Some(retroarch_cheats::READ_AGAIN.into());
+                        }
+                        Some(Err(why)) => {
+                            self.cheats = None;
+                            self.cheats_message = Some(why);
+                        }
+                        None => {}
+                    }
                     self.tracked = Some((key, RetroArchLaunchStage::FailedCheats { message }));
                     true
                 }
                 Err(TryRecvError::Empty) => {
-                    self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
+        self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -3458,7 +4132,15 @@ impl RetroArchLaunchState {
                 live,
             } => {
                 session.poll();
-                if session.is_finished() {
+                // Also once RetroArch's close cannot be proven: the launch
+                // keeps waiting in the background (polled below until it
+                // finishes), so only another RetroArch game waits for it.
+                if session.is_finished() || session.closing_unproven() {
+                    // A restart without a cheat is never started later on
+                    // top of another game: dropped, and the player told.
+                    if !session.is_finished() && self.restart.take().is_some() {
+                        session.note(RESTART_DROPPED);
+                    }
                     // Ready but never switched on is a run without cheats.
                     let used = live.as_ref().is_none_or(|live| live.used());
                     let report = session.process_mut().and_then(|p| p.poll());
@@ -3485,9 +4167,34 @@ impl RetroArchLaunchState {
                     false
                 }
             }
+            RetroArchLaunchStage::ExitedCheats {
+                mut session,
+                stop,
+                saves,
+                failure,
+                used,
+            } => {
+                // A launch still waiting for its RetroArch to close: the
+                // write-back and clean-up run here once the close is proven
+                // (the run was recorded once, when it ended).
+                let finished_now = !session.is_finished() && {
+                    session.poll();
+                    session.is_finished()
+                };
+                self.tracked = Some((
+                    key,
+                    RetroArchLaunchStage::ExitedCheats {
+                        session,
+                        stop,
+                        saves,
+                        failure,
+                        used,
+                    },
+                ));
+                finished_now
+            }
             other @ (RetroArchLaunchStage::Exited { .. }
             | RetroArchLaunchStage::Failed { .. }
-            | RetroArchLaunchStage::ExitedCheats { .. }
             | RetroArchLaunchStage::FailedCheats { .. }) => {
                 self.tracked = Some((key, other));
                 false
@@ -3510,16 +4217,51 @@ impl RetroArchLaunchState {
         )
     }
 
+    /// The game whose launch is still waiting for its RetroArch to close
+    /// (the player was told EmuWiz cannot tell yet), while it is: no other
+    /// RetroArch game is started until then; other emulators are not held up.
+    pub(crate) fn waiting_for_close(&self) -> Option<String> {
+        match &self.tracked {
+            // Also after the close is proven while the write-back, clean-up
+            // or the copy of a kept folder is still going: a new start then
+            // would drop this launch and the note of where its files are.
+            Some((key, RetroArchLaunchStage::ExitedCheats { session, .. }))
+                if !session.is_finished() =>
+            {
+                Some(key.content_path.file_stem().map_or_else(
+                    || "a game".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the Play buttons say while they are held: the waiting launch
+    /// and what helps, else that RetroArch is running for another game.
+    pub(crate) fn busy_hint(&self) -> String {
+        let unproven = matches!(
+            &self.tracked,
+            Some((_, RetroArchLaunchStage::ExitedCheats { session, .. })) if session.closing_unproven()
+        );
+        match self.waiting_for_close() {
+            Some(game) if unproven => waiting_for_close_sentence(&game),
+            Some(game) => finishing_sentence(&game),
+            None => RETROARCH_BUSY_HINT.into(),
+        }
+    }
+
     /// Whether another game's launch is still starting or running, so this
     /// request must not start. Phase 1 tracks one launch at a time; a second
     /// `start` would drop the first handle (never killing it) and leave an
     /// untracked RetroArch process.
     pub(crate) fn blocked_by_other_launch(&self, request: &RetroArchLaunchRequest) -> bool {
-        self.is_active()
-            && self
-                .tracked
-                .as_ref()
-                .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
+        self.waiting_for_close().is_some()
+            || self.is_active()
+                && self
+                    .tracked
+                    .as_ref()
+                    .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
     }
 
     /// What went wrong in words, without the particulars.
@@ -3555,8 +4297,37 @@ impl RetroArchLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, RetroArchLaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            // The program's own wording of what failed (for a refusal its kind and
+            // reason, for a failed start the system's message), not the Rust
+            // debug text of the error value.
+            Some((_, RetroArchLaunchStage::Failed { error })) => {
+                Some(launch_error_message(error).1)
+            }
             Some((_, RetroArchLaunchStage::FailedCheats { message })) => Some(message.clone()),
+            // RetroArch ended with an error that Daedalus names: the same words
+            // as the Launch page, its output only under Technical details.
+            Some((
+                _,
+                RetroArchLaunchStage::Exited {
+                    process,
+                    failure: Some(notice),
+                    ..
+                },
+            )) => Some(ended_words::failure_text_with(
+                &notice.plain_sentence(),
+                process.exit_report(),
+            )),
+            Some((
+                _,
+                RetroArchLaunchStage::ExitedCheats {
+                    session,
+                    failure: Some(notice),
+                    ..
+                },
+            )) => Some(ended_words::failure_text_with(
+                &notice.plain_sentence(),
+                session.process().and_then(|process| process.exit_report()),
+            )),
             _ => None,
         }
     }
@@ -3566,7 +4337,11 @@ impl RetroArchLaunchState {
         request: RetroArchLaunchRequest,
         playlist: Option<crate::multidisc_launch_view::PlaylistHandoff>,
     ) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         self.cheats_left_out = None;
@@ -3595,6 +4370,7 @@ impl RetroArchLaunchState {
                 });
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::Starting { receiver }));
     }
 
@@ -3650,6 +4426,13 @@ impl RetroArchLaunchState {
     /// After the game of a [`Self::restart_without`] has closed.
     fn finish_restart(&mut self) {
         let closed = match &self.tracked {
+            // Not while it still waits for RetroArch to close: started then,
+            // once (from `poll`).
+            Some((_, RetroArchLaunchStage::ExitedCheats { session, .. }))
+                if !session.is_finished() =>
+            {
+                None
+            }
             Some((_, RetroArchLaunchStage::ExitedCheats { session, stop, .. })) => Some(
                 !stop.forced()
                     && session
@@ -3674,7 +4457,11 @@ impl RetroArchLaunchState {
         request: RetroArchLaunchRequest,
         restart: Option<library_cheats::RestartWithout>,
     ) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         let key = RetroArchLaunchKey::from_request(&request);
@@ -3702,6 +4489,7 @@ impl RetroArchLaunchState {
             let _ = sender.send(result);
         });
         self.cheats_left_out = Some((key.clone(), CheatsLeftOut::Waiting(note_receiver)));
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
 
@@ -3709,7 +4497,11 @@ impl RetroArchLaunchState {
     /// choice for this exact request it is an ordinary launch. Every refusal
     /// happens in the worker before RetroArch starts.
     pub(crate) fn start_with_cheats(&mut self, request: RetroArchLaunchRequest) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         self.cheats_left_out = None;
@@ -3728,6 +4520,9 @@ impl RetroArchLaunchState {
             .clone()
             .unwrap_or_else(retroarch_cheats::production_probe);
         let environment = self.environment.clone();
+        let (again, read_again) = mpsc::channel();
+        self.cheats_message = None;
+        self.cheats_read_again = Some((choice.clone(), read_again));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let environment =
@@ -3736,8 +4531,13 @@ impl RetroArchLaunchState {
                 .and_then(|()| {
                     retroarch_cheats::launch(&request, &choice, probe.as_ref(), &environment)
                 });
+            if (result.as_ref().err()).is_some_and(|why| why.contains(CHEAT_FILE_CHANGED)) {
+                // Sent first, so it is there when the refusal is seen.
+                let _ = again.send(retroarch_cheats::Choice::load(&request, &choice.file));
+            }
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
 
@@ -3746,7 +4546,11 @@ impl RetroArchLaunchState {
         request: RetroArchLaunchRequest,
         selected: classic_pokes::Selection,
     ) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         self.cheats_left_out = None;
@@ -3767,6 +4571,7 @@ impl RetroArchLaunchState {
                 }),
             );
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, RetroArchLaunchStage::StartingCheats { receiver }));
     }
 
@@ -3878,16 +4683,24 @@ impl RetroArchLaunchState {
     /// (and, if it is still in the temporary area, that a restart empties
     /// it). Said once the launch has ended.
     fn tracked_kept_folder_notes(&self) -> Vec<CheatTrackingNote> {
-        use archivefs_core::launch::cheat_runtime::KEPT_FOLDER_NOTE_START;
+        use archivefs_core::launch::cheat_runtime::is_kept_folder_note;
         let Some((_, RetroArchLaunchStage::ExitedCheats { session, .. })) = self.tracked.as_ref()
         else {
             return Vec::new();
         };
+        let waiting = !session.is_finished() && session.closing_unproven();
         session
             .receipt()
             .notes
             .iter()
-            .filter(|text| text.starts_with(KEPT_FOLDER_NOTE_START))
+            .filter(|text| {
+                is_kept_folder_note(text)
+                    || text.as_str() == RESTART_DROPPED
+                    || (waiting
+                        && text.starts_with(
+                            archivefs_core::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN,
+                        ))
+            })
             .map(|text| CheatTrackingNote {
                 text: text.clone(),
                 attention: true,
@@ -4118,6 +4931,10 @@ enum DolphinLaunchStage {
 #[derive(Default)]
 pub(crate) struct DolphinLaunchState {
     tracked: Option<(DolphinLaunchKey, DolphinLaunchStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
 }
 
 impl DolphinLaunchState {
@@ -4200,7 +5017,15 @@ impl DolphinLaunchState {
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
         match &self.tracked {
-            Some((_, DolphinLaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            Some((_, DolphinLaunchStage::Failed { error })) => Some(ended_words::with_detail(
+                dolphin_launch_error_message(error).0,
+                &format!("{error:?}"),
+            )),
+            // Dolphin ended almost at once with an error: said in plain words,
+            // what it printed only in the technical part.
+            Some((_, DolphinLaunchStage::Exited { process, .. })) => process
+                .stopped_early_report()
+                .and_then(|report| exit_failure_text("Dolphin", report)),
             _ => None,
         }
     }
@@ -4237,6 +5062,7 @@ impl DolphinLaunchState {
             };
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, DolphinLaunchStage::Starting { receiver }));
     }
 }
@@ -4285,6 +5111,10 @@ enum Pcsx2LaunchStage {
 #[derive(Default)]
 pub(crate) struct Pcsx2LaunchState {
     tracked: Option<(Pcsx2LaunchKey, Pcsx2LaunchStage)>,
+    /// The one-time choice this start was made with, if any.
+    claim: Option<launch_choice::UseClaim>,
+    /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
+    offer: Option<launch_choice::UseClaim>,
     #[cfg(target_os = "linux")]
     cheats: pcsx2_cheats::State,
 }
@@ -4381,7 +5211,13 @@ impl Pcsx2LaunchState {
             return Some(detail);
         }
         match &self.tracked {
-            Some((_, Pcsx2LaunchStage::Failed { error })) => Some(format!("{error:?}")),
+            Some((_, Pcsx2LaunchStage::Failed { error })) => Some(ended_words::with_detail(
+                pcsx2_launch_error_message(error).0,
+                &format!("{error:?}"),
+            )),
+            Some((_, Pcsx2LaunchStage::Exited { process })) => process
+                .stopped_early_report()
+                .and_then(|report| exit_failure_text("PCSX2", report)),
             _ => None,
         }
     }
@@ -4393,8 +5229,14 @@ impl Pcsx2LaunchState {
         evidence: &[FirmwareIdentityRecord],
     ) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
+        // The cheat start has its own state: this start takes the claim
+        // offered for it, and the plain start's old stage no longer counts.
+        launch_choice::ClaimedStart::adopt_offer(self);
+        self.tracked = None;
         #[cfg(target_os = "linux")]
         self.cheats.start_library(request, evidence);
         #[cfg(not(target_os = "linux"))]
@@ -4414,6 +5256,8 @@ impl Pcsx2LaunchState {
     /// RetroArch/Dolphin/PCSX2 profiles on every click either.
     fn start(&mut self, request: Pcsx2LaunchRequest, evidence: Vec<FirmwareIdentityRecord>) {
         if self.is_active() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         #[cfg(target_os = "linux")]
@@ -4435,6 +5279,7 @@ impl Pcsx2LaunchState {
             };
             let _ = sender.send(result);
         });
+        launch_choice::ClaimedStart::adopt_offer(self);
         self.tracked = Some((key, Pcsx2LaunchStage::Starting { receiver }));
     }
 }
@@ -4658,13 +5503,27 @@ fn pcsx2_launch_request(
         return None;
     }
     let verified_ps2_serial = context.verified_ps2_serial.clone()?;
-    if candidate.readiness != LaunchReadiness::Ready {
-        return None;
+    // Verified BIOS and a clean candidate, or PCSX2 choosing a BIOS itself:
+    // then the one note is exactly that, never a verified BIOS.
+    let chooses = candidate.readiness == LaunchReadiness::ReadyWithWarnings
+        && candidate.firmware == FirmwareReadiness::EmulatorChooses
+        && !candidate.warnings.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .all(|warning| warning.kind == LaunchWarningKind::Pcsx2ChoosesBios);
+    if !chooses {
+        if candidate.readiness != LaunchReadiness::Ready {
+            return None;
+        }
+        if candidate.firmware != FirmwareReadiness::Verified {
+            return None;
+        }
+        if !candidate.warnings.is_empty() {
+            return None;
+        }
     }
-    if candidate.firmware != FirmwareReadiness::Verified {
-        return None;
-    }
-    if !candidate.blockers.is_empty() || !candidate.warnings.is_empty() {
+    if !candidate.blockers.is_empty() {
         return None;
     }
     if candidate.content.requires_mount {
@@ -4703,6 +5562,11 @@ fn pcsx2_launch_request(
         expected_executable: binding.executable,
         expected_user_directory_mode: binding.user_directory_mode,
         expected_installation: binding.installation,
+        expected_firmware: if chooses {
+            Pcsx2ExpectedFirmware::EmulatorChooses
+        } else {
+            Pcsx2ExpectedFirmware::Verified
+        },
     })
 }
 
@@ -4742,6 +5606,9 @@ fn pcsx2_launch_error_message(error: &Pcsx2LaunchExecutionError) -> (&'static st
                 | Pcsx2LaunchPreflightErrorKind::BindingUnavailable
                 | Pcsx2LaunchPreflightErrorKind::BindingDrift => {
                     "PCSX2 installation changed; refresh readiness."
+                }
+                Pcsx2LaunchPreflightErrorKind::FirmwareChanged => {
+                    "The PS2 BIOS changed since you looked: PCSX2 would now choose one itself. Check the BIOS, then press Play again."
                 }
                 Pcsx2LaunchPreflightErrorKind::RequestedCandidateNotFound
                 | Pcsx2LaunchPreflightErrorKind::CandidateNotReady
@@ -5242,7 +6109,7 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
                     "This game's file is no longer available where it was last seen."
                 }
                 LaunchPreflightErrorKind::ContentRequiresMount => {
-                    "This game's content needs to be mounted before it can launch."
+                    "EmuWiz could not start this game from inside its archive. Technical details say why. An unpacked copy of the game may work. Nothing was started."
                 }
                 LaunchPreflightErrorKind::IdentityUnresolved
                 | LaunchPreflightErrorKind::IdentityMismatch => {
@@ -5295,7 +6162,13 @@ fn launch_error_message(error: &LaunchExecutionError) -> (&'static str, String) 
             )
         }
         LaunchExecutionError::Spawn(LaunchSpawnError::Spawn(io_error)) => {
-            ("RetroArch failed to launch.", io_error.to_string())
+            use archivefs_core::launch::kept_disk_turns::START_WAITS;
+            let detail = io_error.to_string();
+            if detail == START_WAITS {
+                (START_WAITS, detail)
+            } else {
+                ("RetroArch failed to launch.", detail)
+            }
         }
     }
 }
@@ -5331,6 +6204,9 @@ pub(crate) fn show_launch_readiness_panel(
     launch_choices: &launch_choice::LaunchChoiceState,
 ) -> Option<LaunchReadinessPageAction> {
     let mut action = None;
+    standalone_launch_state.retroarch_busy =
+        retroarch_launch_state.is_active() || retroarch_launch_state.waiting_for_close().is_some();
+    retroarch_launch_state.kept_disk_moving = standalone_launch_state.kept_disk.is_acting();
     standalone_launch_state.vice_trainers.reconcile(input);
     if ui.is_enabled() {
         standalone_launch_state.show_cemu_lifecycle(ui);
@@ -5865,8 +6741,17 @@ fn sega_pico_first_candidate(plan: &LaunchPlan) -> Option<usize> {
         })
 }
 
-fn readiness_label_and_tone(readiness: LaunchReadiness) -> (&'static str, widgets::StatusTone) {
-    match readiness {
+fn readiness_label_and_tone(candidate: &LaunchCandidate) -> (&'static str, widgets::StatusTone) {
+    // What could not be looked at is never called ready.
+    if candidate.blockers.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == LaunchWarningKind::WhdloadHelperNotChecked)
+    {
+        return ("Not checked", widgets::StatusTone::Warning);
+    }
+    match candidate.readiness {
         LaunchReadiness::Ready => ("Ready", widgets::StatusTone::Success),
         LaunchReadiness::ReadyWithWarnings => ("Ready with warnings", widgets::StatusTone::Warning),
         LaunchReadiness::Blocked => ("Blocked", widgets::StatusTone::Blocked),
@@ -5920,8 +6805,7 @@ fn show_launch_recipe(
         xenia,
         melonds,
     );
-    let readiness =
-        readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+    let readiness = readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
     widgets::card(ui, |ui| {
         ui.label(egui::RichText::new("Launch recipe").strong());
@@ -6270,6 +7154,12 @@ fn firmware_summary(firmware: FirmwareReadiness, blockers: &[LaunchBlocker]) -> 
             tone: widgets::StatusTone::Pending,
             show_doctor_action: true,
         },
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary {
+            status: "PCSX2 chooses the BIOS",
+            description: "PCSX2 will choose a BIOS itself. EmuWiz has not verified which.",
+            tone: widgets::StatusTone::Warning,
+            show_doctor_action: true,
+        },
         FirmwareReadiness::NotRequired => FirmwareSummary {
             status: "Firmware not required",
             description: "This launch option does not need separate firmware.",
@@ -6316,24 +7206,130 @@ fn show_firmware_summary(ui: &mut egui::Ui, candidate: &LaunchCandidate) -> bool
     false
 }
 
-/// `(name, profile description)` for one candidate's target - never the
-/// command that would launch it, only what it is.
+/// The name a person knows an emulator by (the launch adapter's id is
+/// internal); an unknown id is shown as it is.
+fn emulator_display_name(adapter_id: &str) -> &str {
+    match adapter_id {
+        "amiberry" => "Amiberry",
+        "amiga_whdload" => "Amiga WHDLoad",
+        "atari800" => "Atari800",
+        "azahar" => "Azahar",
+        "beebjit" => "beebjit",
+        "caprice32" => "Caprice32",
+        "custom" => "An emulator you added",
+        "cemu" => "Cemu",
+        "desmume" => "DeSmuME",
+        "dolphin" => "Dolphin",
+        "dosbox-staging" => "DOSBox Staging",
+        "duckstation" => "DuckStation",
+        "fbneo" => "FinalBurn Neo",
+        "flycast" => "Flycast",
+        "freej2me" => "FreeJ2ME",
+        "fsuae" => "FS-UAE",
+        "fuse" => "Fuse",
+        "hatari" => "Hatari",
+        "mame" | "mame_software" => "MAME",
+        "melonds" => "melonDS",
+        "mesen" => "Mesen",
+        "mgba" => "mGBA",
+        "openmsx" => "openMSX",
+        "pcsx2" => "PCSX2",
+        "ppsspp" => "PPSSPP",
+        "pumpkinos" => "PumpkinOS",
+        "rmg" => "RMG",
+        "rpcs3" => "RPCS3",
+        "ryujinx" => "Ryujinx",
+        "sameboy" => "SameBoy",
+        "scummvm" => "ScummVM",
+        "shadps4" => "shadPS4",
+        "snes9x" => "Snes9x",
+        "stella" => "Stella",
+        "tsugaru" => "Tsugaru",
+        "vice" => "VICE",
+        "vita3k" => "Vita3K",
+        "xemu" => "xemu",
+        "xenia" => "Xenia",
+        "xroar" => "XRoar",
+        other => other,
+    }
+}
+
+/// How a person tells two copies of one emulator apart: what kind it is
+/// (read from its profile id) and, when the id names one, where its program
+/// is. `None` for the ordinary installed program with nothing to tell.
+fn copy_words(profile_id: &str, settings_folder: Option<&Path>) -> Option<String> {
+    let id = profile_id.to_ascii_lowercase();
+    let kind = if id.contains("flatpak") {
+        Some("Flatpak")
+    } else if id.contains("appimage") {
+        Some("AppImage")
+    } else if id.contains("portable") {
+        Some("portable copy")
+    } else {
+        None
+    };
+    // An id such as "vice:native:/opt/vice/x64sc" names the program.
+    let program = profile_id.find(":/").map(|at| &profile_id[at + 1..]);
+    match (kind, program, settings_folder) {
+        (Some(kind), Some(path), _) => Some(format!("{kind} at {path}")),
+        (None, Some(path), _) => Some(format!("program at {path}")),
+        (Some(kind), None, Some(folder)) => {
+            Some(format!("{kind}, settings in {}", folder.display()))
+        }
+        (Some(kind), None, None) => Some(kind.to_owned()),
+        (None, None, _) => None,
+    }
+}
+
+/// `(name, profile description)` for one candidate's target: the name a
+/// person knows the emulator by, with what tells two copies apart; never the
+/// command that would launch it, only what it is. The profile description is
+/// the technical line (its internal id).
 fn target_labels(target: &LaunchTarget) -> (String, String) {
     match target {
         LaunchTarget::Standalone {
             adapter_id,
             profile_id,
-            ..
-        } => (adapter_id.to_string(), format!("Profile {profile_id}")),
+            profile_path,
+        } => {
+            if *adapter_id == archivefs_core::launch::CUSTOM_STANDALONE_ADAPTER {
+                let name = archivefs_core::custom_emulator::display_name(profile_id)
+                    .unwrap_or_else(|| "An emulator you added".to_owned());
+                return (
+                    format!("{name} (an emulator you added)"),
+                    format!("Profile {profile_id}"),
+                );
+            }
+            let name = emulator_display_name(adapter_id);
+            (
+                match copy_words(profile_id, profile_path.as_deref()) {
+                    Some(words) => format!("{name} ({words})"),
+                    None => name.to_owned(),
+                },
+                format!("Profile {profile_id}"),
+            )
+        }
         LaunchTarget::RetroArchCore {
             profile, core_stem, ..
-        } => (
-            core_stem.clone(),
-            format!(
-                "RetroArch ({:?} / {:?})",
-                profile.profile_kind, profile.scope
-            ),
-        ),
+        } => {
+            let kind = match profile.profile_kind {
+                ProfileKind::Native => "installed program",
+                ProfileKind::AppImage => "AppImage",
+                ProfileKind::Flatpak => "Flatpak",
+            };
+            let settings = match profile.scope {
+                archivefs_core::emulator_environment::retroarch::ProfileScope::User => {
+                    "your settings"
+                }
+                archivefs_core::emulator_environment::retroarch::ProfileScope::System => {
+                    "system-wide settings"
+                }
+            };
+            (
+                format!("RetroArch core {core_stem} ({kind})"),
+                format!("RetroArch, {kind}, {settings}"),
+            )
+        }
     }
 }
 
@@ -6667,8 +7663,15 @@ fn standalone_launch_request(
         "xemu" => {
             let context = xemu?;
             let title_id = context.verified_xbox_title_id.clone()?;
-            let profile = context
-                .discovery
+            // Another xemu than the decided one: its own settings and roots.
+            let (discovery, roots) = context
+                .alternatives
+                .iter()
+                .find(|other| &other.profile_id == profile_id)
+                .map_or((&context.discovery, &context.roots), |other| {
+                    (&other.discovery, &other.roots)
+                });
+            let profile = discovery
                 .profiles
                 .iter()
                 .find(|p| &p.profile_id == profile_id)?;
@@ -6683,7 +7686,8 @@ fn standalone_launch_request(
                     profile_id: profile.profile_id.clone(),
                     expected_executable: binding.executable,
                 },
-                context.roots.clone(),
+                roots.clone(),
+                context.once_by_player,
             ))
         }
         "xenia" => {
@@ -7080,9 +8084,7 @@ fn typed_launch_request(
                 .find(|(candidate_adapter, candidate_profile, _)| {
                     candidate_adapter == adapter_id && candidate_profile == profile_id
                 })
-        && candidate.readiness == LaunchReadiness::Ready
-        && candidate.blockers.is_empty()
-        && candidate.warnings.is_empty()
+        && amiga_boot::whdload_status_allows_request(candidate)
     {
         let _ = (candidate_adapter, candidate_profile);
         return Some(TypedLaunchRequest::AmigaWHDLoad(request.clone()));
@@ -7149,6 +8151,28 @@ fn typed_launch_request(
         melonds,
     )
     .map(TypedLaunchRequest::Standalone)
+}
+
+/// What the request builder of this candidate's emulator says now, for the
+/// builders that say why (Hatari, RMG, Stella, Snes9x, Mesen): `Err` is its
+/// own reason for declining (the first of them), `Ok` that it accepts, `None`
+/// that none of them applies.
+fn builder_verdict(plan: &LaunchPlan, candidate: &LaunchCandidate) -> Option<Result<(), String>> {
+    let answers = [
+        hatari::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        rmg::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        stella::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        snes9x::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        mesen::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+    ];
+    let mut accepted = false;
+    for answer in answers.into_iter().flatten() {
+        match answer {
+            Err(reason) => return Some(Err(reason)),
+            Ok(()) => accepted = true,
+        }
+    }
+    accepted.then_some(Ok(()))
 }
 
 fn candidate_emulator_name(candidate: &LaunchCandidate) -> Option<&'static str> {
@@ -7218,6 +8242,169 @@ fn flycast_blocker<'a>(
     None
 }
 
+/// The planner's own words when a profile cannot be bound and it keeps no
+/// reason (see `launch/planning.rs`); any other blocker is more specific.
+const PLANNER_GENERIC_NOT_ELIGIBLE: &str = "the discovered profile is not eligible";
+
+/// The sentence for a chosen PCSX2 copy whose BIOS EmuWiz cannot verify.
+pub(crate) const PS2_BIOS_UNCONFIRMED: &str = "EmuWiz can't confirm your PS2 BIOS yet. Add your PS2 BIOS file, or get the PS2 BIOS catalogue, in PCSX2's setup.";
+
+/// What the player's saved PCSX2 choice means for this plan. Reads no file:
+/// the plan already carries the truth worked out off the window thread
+/// (Emulator Setup's `chosen_copy::unusable` and `explain`).
+pub(crate) enum SavedCopy<'a> {
+    /// No saved choice, or the plan has no PCSX2 route to apply one to.
+    NoChoice,
+    /// The plan says the chosen copy can't be used, in its own sentence
+    /// (gone, drive away, not ready, choices unreadable...): shown unchanged.
+    Stopped { sentence: String },
+    /// The chosen copy and the plan's candidates for it.
+    Found {
+        name: String,
+        candidates: Vec<&'a LaunchCandidate>,
+    },
+    /// A choice is saved but neither a stopped entry nor a matching profile
+    /// is in the plan.
+    Unmatched { name: String },
+}
+
+pub(crate) fn saved_pcsx2_copy<'a>(
+    plan: &'a LaunchPlan,
+    saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+) -> SavedCopy<'a> {
+    use archivefs_core::emulator_install_choice::Choice;
+    let Some(saved) = saved else {
+        return SavedCopy::NoChoice;
+    };
+    let pcsx2: Vec<&LaunchCandidate> = plan
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            matches!(
+                candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "pcsx2",
+                    ..
+                }
+            )
+        })
+        .collect();
+    if pcsx2.is_empty() {
+        return SavedCopy::NoChoice;
+    }
+    // The plan's own answer first: a candidate the chosen copy stops, with
+    // the sentence Emulator Setup gave it.
+    if let Some(sentence) = pcsx2
+        .iter()
+        .filter(|candidate| crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate))
+        .find_map(|candidate| {
+            candidate
+                .blockers
+                .iter()
+                .find(|blocker| {
+                    blocker.kind == LaunchBlockerKind::ProfileIneligible
+                        && crate::emulator_setup::chosen_copy::is_chosen_copy_text(&blocker.detail)
+                })
+                .map(|blocker| blocker.detail.clone())
+        })
+    {
+        return SavedCopy::Stopped { sentence };
+    }
+    let is_entry = |candidate: &&LaunchCandidate| {
+        crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate)
+            && matches!(&candidate.target, LaunchTarget::Standalone { profile_id, .. }
+                if !profile_id.starts_with("pcsx2-"))
+    };
+    let is_flatpak = |candidate: &&LaunchCandidate| {
+        matches!(&candidate.target, LaunchTarget::Standalone { profile_id, .. }
+            if profile_id.starts_with("pcsx2-flatpak"))
+    };
+    let (name, candidates): (String, Vec<&LaunchCandidate>) = match saved {
+        Choice::Flatpak { .. } => (
+            "PCSX2 (Flatpak)".into(),
+            pcsx2.iter().copied().filter(is_flatpak).collect(),
+        ),
+        Choice::Path { path } => (
+            format!(
+                "PCSX2 ({})",
+                path.file_name().map_or_else(
+                    || "the program you chose".into(),
+                    |name| name.to_string_lossy().into_owned()
+                )
+            ),
+            pcsx2
+                .iter()
+                .copied()
+                .filter(|candidate| !is_flatpak(candidate) && !is_entry(candidate))
+                .collect(),
+        ),
+    };
+    if candidates.is_empty() {
+        SavedCopy::Unmatched { name }
+    } else {
+        SavedCopy::Found { name, candidates }
+    }
+}
+
+/// The saved PCSX2 choice, read once with the plan. Tests never read the
+/// real saved choices.
+pub(crate) fn saved_pcsx2_choice() -> Option<archivefs_core::emulator_install_choice::Choice> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        archivefs_core::emulator_install_choice::get("pcsx2")
+    }
+}
+
+/// The blocked candidate to show. With a saved PCSX2 choice it is that
+/// copy's, never another copy's; otherwise the one that gives a real reason:
+/// one with a blocker other than the planner's generic "not eligible" (an
+/// unchosen copy of the same emulator only ever carries that), else the first
+/// blocked one.
+pub(crate) fn most_specific_blocked<'a>(
+    plan: &'a LaunchPlan,
+    saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+) -> Option<&'a LaunchCandidate> {
+    let among = |pool: Vec<&'a LaunchCandidate>| {
+        let blocked = || pool.iter().copied().filter(|c| !c.blockers.is_empty());
+        blocked()
+            .find(|candidate| {
+                candidate
+                    .blockers
+                    .iter()
+                    .any(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+            })
+            .or_else(|| blocked().next())
+    };
+    if let SavedCopy::Found { candidates, .. } = saved_pcsx2_copy(plan, saved) {
+        return among(candidates);
+    }
+    among(plan.candidates.iter().collect())
+}
+
+/// The candidates Play would choose from: the remembered choice if there is
+/// one, else the only eligible one, else all of them.
+fn chosen_candidates(plan: &LaunchPlan) -> Vec<&LaunchCandidate> {
+    let with = |preference| {
+        plan.candidates
+            .iter()
+            .filter(|candidate| candidate.preference == preference)
+            .collect::<Vec<_>>()
+    };
+    let remembered = with(CandidatePreference::Remembered);
+    if !remembered.is_empty() {
+        return remembered;
+    }
+    let sole = with(CandidatePreference::SoleEligible);
+    if !sole.is_empty() {
+        return sole;
+    }
+    plan.candidates.iter().collect()
+}
+
 /// The generic reason when nothing more specific explains a missing route.
 pub(crate) const NO_SAFE_CANDIDATE_DETAIL: &str = "No safe emulator launch candidate is available.";
 
@@ -7225,6 +8412,20 @@ fn gamer_blocker_for_plan(
     plan: &LaunchPlan,
     retroarch_scanned: bool,
     standalone_scans_complete: bool,
+) -> GamerBlocker {
+    gamer_blocker_for_plan_with(
+        plan,
+        retroarch_scanned,
+        standalone_scans_complete,
+        saved_pcsx2_choice().as_ref(),
+    )
+}
+
+fn gamer_blocker_for_plan_with(
+    plan: &LaunchPlan,
+    retroarch_scanned: bool,
+    standalone_scans_complete: bool,
+    saved_pcsx2: Option<&archivefs_core::emulator_install_choice::Choice>,
 ) -> GamerBlocker {
     let platform_has_standalone = plan
         .platform_id
@@ -7385,12 +8586,81 @@ fn gamer_blocker_for_plan(
         }
     }
 
-    if let Some(candidate) = plan
-        .candidates
+    // The reason belongs to the copy Play would use: the player's chosen one
+    // (or the only eligible one), never to another copy of the same emulator
+    // that was not chosen.
+    let saved_copy = saved_pcsx2_copy(plan, saved_pcsx2);
+    // A saved PCSX2 choice names the copy: only that copy's reason, by its
+    // name, and never another copy's.
+    let chosen = match &saved_copy {
+        SavedCopy::Found { candidates, .. } => candidates.clone(),
+        _ => chosen_candidates(plan),
+    };
+    if !matches!(saved_copy, SavedCopy::NoChoice) && !standalone_scans_complete {
+        // The search is still running: it decides nothing about the copy.
+        return GamerBlocker::new(
+            GamerBlockerKind::EmulatorNotChecked,
+            "Emulator readiness has not been checked yet.",
+        );
+    }
+    match &saved_copy {
+        // The plan's own sentence for a chosen copy it can't use, unchanged.
+        SavedCopy::Stopped { sentence } => {
+            return GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "PCSX2",
+                sentence.clone(),
+            );
+        }
+        SavedCopy::Unmatched { name } => {
+            return GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "PCSX2",
+                format!("EmuWiz can't use {name} yet. Open Emulator Setup to see why."),
+            );
+        }
+        SavedCopy::Found { .. } | SavedCopy::NoChoice => {}
+    }
+    // A chosen PCSX2 copy with nothing blocking it that still has no launch
+    // request: its BIOS is there but EmuWiz cannot confirm it.
+    if chosen.iter().any(|candidate| {
+        candidate.blockers.is_empty()
+            && matches!(
+                candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "pcsx2",
+                    ..
+                }
+            )
+            && candidate.firmware == archivefs_core::launch::FirmwareReadiness::PresentUnverified
+    }) {
+        return GamerBlocker::for_emulator(
+            GamerBlockerKind::EmulatorSetupIncomplete,
+            "PCSX2",
+            PS2_BIOS_UNCONFIRMED,
+        );
+    }
+    if let Some(candidate) = chosen
         .iter()
         .find(|candidate| !candidate.blockers.is_empty())
+        .copied()
+        .or_else(|| most_specific_blocked(plan, saved_pcsx2))
     {
-        let blocker = candidate.blockers.first().expect("non-empty blockers");
+        // A specific reason beats the planner's generic "not eligible".
+        let blocker = candidate
+            .blockers
+            .iter()
+            .find(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+            .unwrap_or_else(|| candidate.blockers.first().expect("non-empty blockers"));
+        // The chosen copy, with only the general reason: say that EmuWiz
+        // can't use it yet, by its name; never borrow another copy's reason.
+        let detail = match &saved_copy {
+            SavedCopy::Found { name, .. } if blocker.detail == PLANNER_GENERIC_NOT_ELIGIBLE => {
+                format!("EmuWiz can't use {name} yet. Open Emulator Setup to see why.")
+            }
+            SavedCopy::Found { name, .. } => format!("{name}: {}", blocker.detail),
+            _ => blocker.detail.clone(),
+        };
         let emulator = candidate_emulator_name(candidate);
         if matches!(
             blocker.kind,
@@ -7415,12 +8685,12 @@ fn gamer_blocker_for_plan(
                 Some(emulator) => GamerBlocker::for_emulator(
                     GamerBlockerKind::EmulatorSetupIncomplete,
                     emulator,
-                    blocker.detail.clone(),
+                    detail.clone(),
                 ),
-                None => GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, blocker.detail.clone()),
+                None => GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, detail.clone()),
             };
         }
-        return GamerBlocker::new(GamerBlockerKind::LaunchPlanInvalid, blocker.detail.clone());
+        return GamerBlocker::new(GamerBlockerKind::LaunchPlanInvalid, detail.clone());
     }
 
     if !standalone_scans_complete || (!retroarch_scanned && !platform_has_standalone) {
@@ -7463,6 +8733,17 @@ fn show_candidate(
     // Answers worked out off this thread ask this window to draw again.
     row_link::remember_window(ui.ctx());
     let mut open_doctor = false;
+    // The one-time choice a Launch button of THIS card is made with: only
+    // this candidate, only when it is the very program that choice names.
+    let card_claim = card_claim(plan, candidate, launch_choices.once.as_ref());
+    {
+        use launch_choice::ClaimedStart;
+        retroarch_launch_state.offer_claim(card_claim.clone());
+        dolphin_launch_state.offer_claim(card_claim.clone());
+        pcsx2_launch_state.offer_claim(card_claim.clone());
+        amiga_whdload_launch_state.offer_claim(card_claim.clone());
+        standalone_launch_state.offer_claim(card_claim);
+    }
     widgets::card(ui, |ui| {
         let (name, profile) = target_labels(&candidate.target);
         let strict_mame_blocked = candidate.readiness == LaunchReadiness::Blocked
@@ -7483,6 +8764,8 @@ fn show_candidate(
         );
         let mgba_offer = mgba::offer_for(plan, candidate);
         let mgba_blocked = matches!(mgba_offer, Some(Err(_)));
+        let custom_offer = custom::offer_for(plan, candidate);
+        let custom_blocked = matches!(custom_offer, Some(Err(_)));
         let desmume_offer = desmume::offer_for(plan, candidate);
         let desmume_blocked = matches!(desmume_offer, Some(Err(_)));
         let stella_offer = stella::offer_for(plan, candidate);
@@ -7510,6 +8793,7 @@ fn show_candidate(
         let readiness_override = (strict_mame_blocked
             || installation_blocked
             || mgba_blocked
+            || custom_blocked
             || desmume_blocked
             || stella_blocked
             || atari800_blocked
@@ -7520,7 +8804,7 @@ fn show_candidate(
             || rmg_blocked)
             .then_some(("Needs attention", widgets::StatusTone::Blocked));
         let (readiness_label, readiness_tone) =
-            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
         let recommended = recommended_gba_candidate(plan, |c| {
             retroarch_launch_request_checked(plan, c, retroarch).is_ok()
@@ -7611,7 +8895,14 @@ fn show_candidate(
             Some(Ok(request)) => {
                 ui.add_space(6.0);
                 let playlist = retroarch_playlist(candidate, retroarch);
+                // RetroArch keeps a saved disk for these systems too (C64/128,
+                // Amstrad CPC, X68000, PC-88): its Reset and "Use this one
+                // again" belong beside its Play, as for a standalone emulator.
+                let kept_row = retroarch_kept_disk_row(&request);
                 show_launch_action(ui, retroarch_launch_state, request, playlist);
+                if let Some(row) = kept_row {
+                    kept_disk::show(ui, standalone_launch_state, &row, None);
+                }
             }
             // Say why Play is withheld instead of leaving a Ready card with no
             // action. Refusals for a candidate that never reached Ready are
@@ -7672,6 +8963,9 @@ fn show_candidate(
         }
         if let Some(offer) = mgba_offer {
             mgba::show_offer(ui, standalone_launch_state, offer);
+        }
+        if let Some(offer) = custom_offer {
+            custom::show_offer(ui, standalone_launch_state, offer);
         }
         if let Some(offer) = desmume_offer {
             desmume::show_offer(ui, standalone_launch_state, offer);
@@ -7756,6 +9050,14 @@ fn show_candidate(
             show_standalone_launch_action(ui, standalone_launch_state, request);
         }
     });
+    {
+        use launch_choice::ClaimedStart;
+        retroarch_launch_state.offer_claim(None);
+        dolphin_launch_state.offer_claim(None);
+        pcsx2_launch_state.offer_claim(None);
+        amiga_whdload_launch_state.offer_claim(None);
+        standalone_launch_state.offer_claim(None);
+    }
     open_doctor
 }
 
@@ -7805,7 +9107,9 @@ fn atari800_launchable(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
     }
 }
 
-/// The same honest wording for any adapter: a process result only.
+/// The same honest wording for any adapter: a process result only. A start
+/// that ended with an error is said in plain words, never with what the
+/// program printed (that is in [`exit_failure_text`]'s technical part).
 fn exit_line(
     name: &str,
     report: &archivefs_core::launch::process_spawn::ProcessExitReport,
@@ -7814,18 +9118,19 @@ fn exit_line(
         Ok(status) if status.success() => {
             format!("{name} exited normally; this does not prove the game ran.")
         }
-        Ok(status) => {
-            let stderr = String::from_utf8_lossy(&report.stderr);
-            let stderr = stderr.trim();
-            if stderr.is_empty() {
-                format!("{name} failed: {status}")
-            } else {
-                let shown: String = stderr.chars().take(400).collect();
-                format!("{name} failed: {status} · {shown}")
-            }
-        }
-        Err(error) => format!("{name} could not be watched to completion: {error}"),
+        _ => ended_words::of_failed_exit(name, report)
+            .map_or_else(|| format!("{name} was closed."), |words| words.sentence),
     }
+}
+
+/// What a launch state keeps when an emulator ended with an error: the plain
+/// sentence, then the technical part. `None` for a normal close and for a stop
+/// the player or EmuWiz asked for.
+fn exit_failure_text(
+    name: &str,
+    report: &archivefs_core::launch::process_spawn::ProcessExitReport,
+) -> Option<String> {
+    ended_words::failure_text(name, report)
 }
 
 pub(crate) fn show_standalone_launch_action(
@@ -7848,6 +9153,10 @@ pub(crate) fn show_standalone_launch_action(
     if let StandaloneLaunchRequest::AmiberryAdf(adf) = &request {
         kept_disk::show(ui, state, &adf.reviewed.request.selected_content, None);
     }
+    if request.plays_kept_disk() && !state.is_active() && state.kept_disk.is_acting() {
+        ui.label(kept_disk::PLAY_WAITS);
+        return;
+    }
     if same {
         // Cemu's owned lifecycle is rendered independently of readiness, so
         // Stop remains usable when this preview expires or becomes blocked.
@@ -7869,6 +9178,13 @@ pub(crate) fn show_standalone_launch_action(
                 | StandaloneLaunchStage::Exited(StandaloneProcess::ViceTrainers(session)),
             ) => vice::trainers::phase_label(session),
             Some(StandaloneLaunchStage::Running(_)) => "Running",
+            Some(StandaloneLaunchStage::Exited(StandaloneProcess::Custom(p))) => {
+                if p.exit_report().and_then(custom::exit_failure).is_some() {
+                    "Failed"
+                } else {
+                    "Exited"
+                }
+            }
             Some(StandaloneLaunchStage::Exited(StandaloneProcess::Mgba(p))) => {
                 if p.exit_report().and_then(mgba::exit_failure).is_some() {
                     "Failed"
@@ -8029,6 +9345,9 @@ pub(crate) fn show_standalone_launch_action(
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Mgba(p)))) => {
                 mgba::show_running(ui, p);
             }
+            Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Custom(p)))) => {
+                custom::show_running(ui, p);
+            }
             Some((_, _, StandaloneLaunchStage::Running(StandaloneProcess::Desmume(p)))) => {
                 desmume::show_running(ui, p);
             }
@@ -8110,6 +9429,9 @@ pub(crate) fn show_standalone_launch_action(
                 if let StandaloneProcess::Mgba(p) = process {
                     mgba::show_exited(ui, p);
                 }
+                if let StandaloneProcess::Custom(p) = process {
+                    custom::show_exited(ui, p);
+                }
                 if let StandaloneProcess::Desmume(p) = process {
                     desmume::show_exited(ui, p);
                 }
@@ -8157,6 +9479,11 @@ pub(crate) fn show_standalone_launch_action(
                     && let Some(report) = process.poll()
                 {
                     ui.label(exit_line("DuckStation", report));
+                }
+                if let StandaloneProcess::Pcsx2(process) = process
+                    && let Some(report) = process.poll()
+                {
+                    ui.label(exit_line("PCSX2", report));
                 }
                 if let StandaloneProcess::MelonDs(process) = process
                     && let Some(report) = process.poll()
@@ -8427,7 +9754,7 @@ fn show_amiga_whdload_launch_action(
         Some(request.profile.emulator),
     );
     if request.profile.emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
-        ui.small("Disposable WHDLoad session: new saves are discarded after exit.");
+        ui.small(WHDLOAD_SAVES_NOT_KEPT);
     }
     let same_request = state.tracked.as_ref().is_some_and(|(path, adapter, _)| {
         let request_path = request
@@ -8514,6 +9841,41 @@ pub(crate) fn zipped_play_block_reason(
 /// starting or running (one tracked launch at a time).
 pub(crate) const RETROARCH_BUSY_HINT: &str = "RetroArch is already running for another game";
 
+/// Why no RetroArch game starts for the moment the closed launch's files are
+/// still being saved and put away.
+pub(crate) fn finishing_sentence(game: &str) -> String {
+    format!(
+        "EmuWiz is still saving and putting away the files of {game}'s RetroArch launch. Another \
+         RetroArch game can be started in a moment."
+    )
+}
+
+/// What a launch that was to start again without a cheat says when its
+/// RetroArch's close could not be proven: it is not started on its own later.
+pub(crate) const RESTART_DROPPED: &str = "This game was not started again without that cheat: \
+     EmuWiz could not tell whether RetroArch had closed. Press Play again when you want to play it.";
+
+/// Why no RetroArch game starts while an earlier launch waits for its
+/// RetroArch to close, and what helps. Other emulators are not held up.
+pub(crate) fn waiting_for_close_sentence(game: &str) -> String {
+    format!(
+        "EmuWiz is still waiting for {game}'s RetroArch to close, so no other RetroArch game can \
+         be started yet. Close RetroArch, or restart EmuWiz (the RetroArch settings changed \
+         during that game are then not saved). Games for other emulators can be played."
+    )
+}
+
+/// The game the saved-disk panel is shown for beside RetroArch's Play: the
+/// selected content where RetroArch plays from a saved disk EmuWiz keeps
+/// (`game_working_copy::applies`), nothing where it does not.
+fn retroarch_kept_disk_row(request: &RetroArchLaunchRequest) -> Option<std::path::PathBuf> {
+    archivefs_core::launch::game_working_copy::applies(
+        &request.expected_platform_id,
+        &request.selected_content_path,
+    )
+    .then(|| request.selected_content_path.clone())
+}
+
 /// Renders the user-facing "Play" action for one eligible candidate while
 /// retaining the adapter name for technical clarity,
 /// entirely from an owned snapshot of `launch_state` so the click handler
@@ -8525,7 +9887,17 @@ fn show_launch_action(
     request: RetroArchLaunchRequest,
     playlist: Option<crate::multidisc_launch_view::PlaylistHandoff>,
 ) {
-    let busy = launch_state.is_active();
+    let busy = launch_state.is_active() || launch_state.waiting_for_close().is_some();
+    if launch_state.kept_disk_moving
+        && !busy
+        && archivefs_core::launch::game_working_copy::applies(
+            &request.expected_platform_id,
+            &request.selected_content_path,
+        )
+    {
+        ui.label(kept_disk::PLAY_WAITS);
+        return;
+    }
     let zipped = is_zipped_cartridge_request(&request);
     if !zipped && let Some(selected) = launch_state.classic_pokes.show(ui, &request, busy) {
         launch_state.start_with_pokes(request.clone(), selected);
@@ -8576,7 +9948,7 @@ fn show_launch_action(
         RetroArchLaunchDisplay::Idle => {
             if launch_state.blocked_by_other_launch(&request) {
                 ui.add_enabled(false, egui::Button::new(&label));
-                ui.small(RETROARCH_BUSY_HINT);
+                ui.small(launch_state.busy_hint());
             } else if ui.button(&label).clicked() {
                 launch(launch_state, request, playlist);
             }
@@ -8586,6 +9958,10 @@ fn show_launch_action(
         }
         RetroArchLaunchDisplay::Running { .. } => {
             ui.add_enabled(false, egui::Button::new("Play — Launch RetroArch"));
+        }
+        RetroArchLaunchDisplay::Exited { .. } if launch_state.waiting_for_close().is_some() => {
+            ui.add_enabled(false, egui::Button::new(&label));
+            ui.small(launch_state.busy_hint());
         }
         RetroArchLaunchDisplay::Exited { .. } => {
             if ui.button(&label).clicked() {
@@ -9020,6 +10396,10 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
 }
 
 #[cfg(test)]
+mod chosen_copy_reason_tests;
+#[cfg(all(test, unix))]
+mod early_error_tests;
+#[cfg(test)]
 mod mame_start_tests;
 #[cfg(test)]
 mod melonds_tests;
@@ -9027,6 +10407,8 @@ mod melonds_tests;
 mod retroarch_cheat_sets_tests;
 #[cfg(test)]
 mod retroarch_cheats_tests;
+#[cfg(test)]
+mod retroarch_kept_disk_tests;
 #[cfg(test)]
 pub(crate) use retroarch_cheats_tests::TestProbe;
 #[cfg(test)]
@@ -9064,6 +10446,7 @@ mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
 mod component_repair;
+pub(crate) mod held_look;
 
 #[cfg(test)]
 mod panel_intro_tests {

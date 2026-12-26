@@ -206,6 +206,99 @@ fn a_short_window_drops_the_page_heading_but_a_tall_one_keeps_it() {
     assert!(!text_bounds(&tall, "Game Details").is_empty());
 }
 
+/// An ordinary SHA-1 match of another system than the X68000, on both pages
+/// that say where a game's system comes from.
+#[test]
+fn an_exact_match_is_named_as_the_systems_source_only_while_current_and_not_chosen_by_hand() {
+    use crate::gui_v2::game_detail_facts::{Sources, facts};
+    use crate::gui_v2::identity_review::{DumpQuality, ReviewState, VerifiedFacts};
+    use crate::gui_v2::identity_review_page::current_system_note;
+    let fixture = archivefs_core::verified_game_fixture::VerifiedGameFixture::build().unwrap();
+    let library = crate::gui_v2::verified_game_fixture_tests::load(&fixture);
+    let mut game = library.games[0].clone();
+    assert!(game.verified_system.is_some(), "the SHA-1 match counts");
+    game.archive.platform_source = Some("folder_alias".into());
+    let details = |game: &Game, dat_current: bool| {
+        let sources = Sources {
+            dat_current,
+            ..Default::default()
+        };
+        facts(game, sources).remove(0).note.unwrap()
+    };
+    let verified_by = |by_file_evidence| {
+        ReviewState::Verified(VerifiedFacts {
+            title: String::new(),
+            region: None,
+            release: None,
+            dump: DumpQuality::Clean,
+            source: None,
+            by_file_evidence,
+            as_dim_image: false,
+        })
+    };
+    let verified = verified_by(false);
+    // A list that does not say whose it is has no name a person would know.
+    game.mark_dat_exact(Some("Generic Logiqx"));
+    assert_eq!(
+        details(&game, true),
+        "Confirmed by an exact match in a catalogue"
+    );
+    game.mark_dat_exact(Some("No-Intro"));
+    let confirmed = "Confirmed by an exact match in No-Intro";
+    assert_eq!(details(&game, true), confirmed);
+    assert_eq!(
+        current_system_note(&game, &verified),
+        format!("{confirmed}.")
+    );
+
+    // No longer current, by the page's own check or by an earlier one.
+    let (folder_details, folder_review) = (
+        "Worked out from the file's location",
+        "Taken from the folder name.",
+    );
+    assert_eq!(details(&game, false), folder_details);
+    assert_eq!(
+        current_system_note(&game, &ReviewState::ReferenceMatched),
+        folder_review
+    );
+    // Verified by the file's own header only: no catalogue is named.
+    assert_eq!(
+        current_system_note(&game, &verified_by(true)),
+        folder_review
+    );
+    let mut disproved = game.clone();
+    disproved.dat_proof_invalidated = true;
+    assert_eq!(details(&disproved, true), folder_details);
+    assert_eq!(current_system_note(&disproved, &verified), folder_review);
+
+    // The person's own choice is said as that.
+    game.archive.platform_source = Some(archivefs_core::MANUAL_PLATFORM_SOURCE.into());
+    assert_eq!(details(&game, true), "Set by you");
+    assert_eq!(
+        current_system_note(&game, &verified),
+        "You chose this system."
+    );
+}
+
+#[test]
+fn a_system_no_catalogue_confirms_is_still_said_to_come_from_the_location() {
+    use crate::gui_v2::game_detail_facts::{Sources, facts};
+    let mut row = archive(7, "Fixture", Some("Sharp X68000"));
+    row.platform_source = Some("folder_alias".into());
+    let mut game = Game::from_archive(row);
+    game.mark_dat_exact(Some("TOSEC"));
+    // A match that states no system leaves the folder as the source.
+    let now = Sources {
+        dat_current: true,
+        ..Default::default()
+    };
+    let system = facts(&game, now).remove(0);
+    assert_eq!(
+        system.note.as_deref(),
+        Some("Worked out from the file's location")
+    );
+}
+
 #[test]
 fn copy_file_path_only_places_text_on_the_clipboard() {
     let context = egui::Context::default();

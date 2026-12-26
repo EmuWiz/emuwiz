@@ -188,7 +188,7 @@ ES-DE resolves a `<path>` beginning `./` against the **system's ROM directory**,
 `es_systems.xml` `<path>` with `%ROMPATH%` replaced by the `ROMDirectory` setting. It is not the gamelist's
 directory (`LegacyGamelistFileLocation` only moves the XML). Evidence used, read-only: EmuWiz's discovery model
 (`EsDeSystemFinding::rom_path_raw`, `%ROMPATH%/<system>` in bundled systems); this host's real ES-DE and RetroDECK
-installs, whose `es_settings.xml` set `ROMDirectory` to `/mnt/usbdrive/games` and `/home/davedap/retrodeck/roms`; and
+installs, whose `es_settings.xml` set `ROMDirectory` to `/media/games` and `/home/user/retrodeck/roms`; and
 their gamelists, where all 2,328 sampled `<path>` values use `./` (a few nested), alongside `<folder>` entries.
 This was a one-off read-only observation on the development host (not a reproducible fixture); no real gamelist was
 modified and no EmuWiz code was run against them.

@@ -158,6 +158,14 @@ impl World {
         let generation = app.saves_states.generation;
         app.saves_states.snapshots.report = Some(report);
         app.saves_states.snapshots.loaded_for = Some((1, generation));
+        app.saves_states.snapshots.wanted = Some((1, generation));
+        app.saves_states.snapshots.report_for = Some((1, generation));
+        app.saves_states.snapshots.shown = Some(super::super::single_file_restore::ShownGame {
+            root: self.root(),
+            targets: vec![snapshot_target(&self.record, &self.game()).unwrap()],
+            game_content: None,
+            dirs: Some(dirs),
+        });
     }
 }
 
@@ -218,6 +226,70 @@ fn click(context: &egui::Context, app: &mut App, label: &str) {
             },
         );
     }
+}
+
+/// Runs `job` as the game page does (bound to the game shown, read afresh
+/// by the worker), after first showing it is refused, with nothing changed,
+/// when another game is shown.
+fn checked(app: &App, world: &World, job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
+    let this_game = app
+        .saves_states
+        .snapshots
+        .shown
+        .clone()
+        .expect("the page shows a game");
+    let other_save = world.dir.path().join("Another game.srm");
+    if !other_save.exists() {
+        std::fs::write(&other_save, b"another game").unwrap();
+    }
+    let mut other_record = world.record.clone();
+    other_record.path = other_save;
+    let other_game = sfr::ShownGame {
+        targets: snapshot_target(&other_record, &world.game())
+            .into_iter()
+            .collect(),
+        ..this_game
+    };
+    let files = || {
+        let mut files: Vec<_> = walk(world.dir.path())
+            .into_iter()
+            .filter(|path| !path.starts_with(world.dir.path().join("restore-receipts")))
+            .map(|path| (std::fs::read(&path).ok(), path))
+            .collect();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        files
+    };
+    let before = files();
+    let refused = sfr::run_with(
+        Job::Checked {
+            shown: Some(Box::new(other_game)),
+            job: Box::new(job.clone()),
+        },
+        observer,
+    );
+    let why = match &refused {
+        Outcome::Prepared(result) => result.as_ref().err().cloned(),
+        Outcome::Applied { result, .. } => result.as_ref().err().cloned(),
+        Outcome::Undone { result, .. } => result.as_ref().err().cloned(),
+        Outcome::UndoneKeepingNewer { result, .. } => result.as_ref().err().cloned(),
+    }
+    .expect("refused for another game");
+    assert!(why.contains("does not belong to the game shown"), "{why}");
+    assert!(before == files(), "nothing changed on a refusal");
+    sfr::run_with(sfr::for_shown_game(app, job), observer)
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
 }
 
 fn prepare(world: &World, app: &mut App, observer: &dyn QuiescenceProvider) {
@@ -291,7 +363,9 @@ fn sram_restore_and_undo_journey_through_the_game_page_including_restart() {
     let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
         panic!("preview expected")
     };
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -322,7 +396,9 @@ fn sram_restore_and_undo_journey_through_the_game_page_including_restart() {
         .expect("undoable receipt after restart");
 
     // Undo (worker): original contents verified, and no Undo is offered again.
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &restarted,
+        &world,
         Job::Undo {
             receipt,
             target: Box::new(target),
@@ -631,6 +707,7 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
                 receipt: receipt.clone(),
                 target: target.clone(),
                 result: Ok(true),
+                damaged: None,
             }
         } else {
             Outcome::Applied {
@@ -683,7 +760,9 @@ fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
     let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
         panic!("preview expected")
     };
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -757,7 +836,9 @@ fn undo_after_play_is_explained_cancellable_and_keeps_the_newer_progress() {
 
     // Confirmed with the emulator closed: the save from before the restore is
     // back, and the newer progress is kept where the message says.
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::UndoKeepingNewer {
             receipt,
             target: Box::new(target),
@@ -858,6 +939,7 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
 
     let context = egui::Context::default();
     let mut app = fixture(&context);
+    let dirs_again = dirs.clone();
     app.saves_states.single_file.dirs_for_tests(Some(dirs));
     let page = |app: &mut App| {
         text(&context.run(
@@ -888,10 +970,57 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
         &dir.path().join("restore-backups"),
     )
     .remove(0);
+    // On a game page: listed only on the page of the game whose save place
+    // it was carried onto, and its Undo checked against that game.
+    let carried_target = sfr::carried_target_for_tests(&receipt);
+    let this_game = sfr::ShownGame {
+        root: dir.path().join("snapshots"),
+        targets: vec![carried_target.clone()],
+        game_content: None,
+        dirs: Some(dirs_again.clone()),
+    };
+    let mut elsewhere = carried_target.clone();
+    elsewhere.location.path = saves.join("Another game.srm");
+    let other_game = sfr::ShownGame {
+        targets: vec![elsewhere],
+        ..this_game.clone()
+    };
+    let game_page = |app: &mut App| {
+        text(&context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                sfr::show_carried(ui, app, Some(7));
+            });
+        }))
+    };
+    let generation = app.saves_states.generation;
+    app.saves_states.snapshots.wanted = Some((7, generation));
+    app.saves_states.snapshots.shown = Some(other_game.clone());
+    assert!(!has(&game_page(&mut app), "Undo carry-over"));
+    app.saves_states.snapshots.shown = Some(this_game.clone());
+    assert!(has(&game_page(&mut app), "Undo carry-over"));
+    // Shown for another game number than the page's: nothing listed.
+    app.saves_states.snapshots.wanted = Some((8, generation));
+    assert!(!has(&game_page(&mut app), "Undo carry-over"));
+    let job = Job::Undo {
+        target: Box::new(carried_target),
+        receipt: Box::new(receipt),
+    };
+    let refused = sfr::run_with(
+        Job::Checked {
+            shown: Some(Box::new(other_game)),
+            job: Box::new(job.clone()),
+        },
+        &LeaseClosed,
+    );
+    assert!(
+        matches!(&refused, Outcome::Undone { result: Err(why), .. } if why.contains("does not belong")),
+        "refused for another game"
+    );
+    assert!(check.target.exists(), "nothing taken away on a refusal");
     let outcome = sfr::run_with(
-        Job::Undo {
-            target: Box::new(sfr::carried_target_for_tests(&receipt)),
-            receipt: Box::new(receipt),
+        Job::Checked {
+            shown: Some(Box::new(this_game)),
+            job: Box::new(job),
         },
         &LeaseClosed,
     );
@@ -931,6 +1060,8 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_
         "Copy the save to a drive in this computer first",
         "Copy this save to this computer",
         "Advanced details",
+        // Beside the switched-off restore, not only in its hover.
+        save_snapshots::RESTORE_NOT_OFFERED_HERE,
     ] {
         assert!(has(&strings, expected), "missing {expected}: {strings:?}");
     }
@@ -1064,7 +1195,9 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
     .snapshot
     .clone();
     let on_copy = save_snapshots::copy_target(&target, &record);
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Prepare {
             snapshot: Box::new(snapshot.clone()),
             target: Box::new(on_copy.clone()),
@@ -1084,7 +1217,9 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
     for expected in ["Working copy:", "which is not changed", "Confirm restore"] {
         assert!(has(&strings, expected), "missing {expected}: {strings:?}");
     }
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -1113,7 +1248,9 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
         "the original has no restore to undo"
     );
     let receipt = entry.undoable.expect("undo of the restore into the copy");
-    let outcome = sfr::run_with(
+    let outcome = checked(
+        &app,
+        &world,
         Job::Undo {
             receipt,
             target: Box::new(on_copy),
@@ -1240,4 +1377,911 @@ fn restoring_a_checked_copy_shows_its_limits_before_anything_is_confirmed() {
     assert!(limits < confirm, "{strings:?}");
     // Nothing is written until the person confirms.
     assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-TWO-LATER");
+}
+
+/// Owner design 2026-12-02: an existing RetroArch save state listed under a
+/// game only by its file name is backed up without identity (always Try
+/// restore). Its backups panel must load through the page's own history job;
+/// before dev.10.6 the page left it out of that job, so the panel said
+/// "Snapshots have not been checked yet." for ever.
+#[test]
+fn a_save_state_listed_by_its_file_name_has_its_backups_checked_and_can_be_backed_up() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let state = world.dir.path().join("saves/Synthetic.state1");
+    std::fs::write(&state, b"STATE-BYTES").unwrap();
+    let mut record = state_record(PersistentStateType::SaveState, StateEmulator::RetroArch);
+    record.path = state.clone();
+    record.game_identity.clear();
+    let mut app = world.app(&context);
+    app.saves_states.inventory = Some(saves_inventory(vec![record.clone()]));
+    app.saves_states.name_matches.insert(
+        state.clone(),
+        archivefs_core::save_library::state_names::FilenameMatch::Unique(1),
+    );
+    // As when the page first opens for this game: nothing loaded yet.
+    app.saves_states.snapshots.report = None;
+    app.saves_states.snapshots.loaded_for = None;
+
+    let mut strings = Vec::new();
+    for _ in 0..500 {
+        strings = shown(&context, &mut app);
+        app.poll(&context);
+        if app.saves_states.snapshots.history_job.is_none()
+            && app.saves_states.snapshots.report.is_some()
+        {
+            strings = shown(&context, &mut app);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let report = app
+        .saves_states
+        .snapshots
+        .report
+        .as_ref()
+        .expect("history loaded");
+    assert!(
+        report.records.contains_key(&state),
+        "the state's backups were checked: {strings:?}"
+    );
+    assert!(
+        !has(&strings, "Snapshots have not been checked yet."),
+        "{strings:?}"
+    );
+    assert!(
+        has(&strings, "No snapshots of this save yet."),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "Create snapshot"), "{strings:?}");
+}
+
+/// An untied RetroArch battery save listed under the game by its file name.
+fn untied_battery_save(world: &World, app: &mut App, unwatchable: bool) -> std::path::PathBuf {
+    let save = world.dir.path().join("saves/Synthetic (Europe).srm");
+    std::fs::write(&save, b"UNTIED-SAVE").unwrap();
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record.path = save.clone();
+    record.game_identity.clear();
+    record.sram_origin = None;
+    let mut records = app.saves_states.inventory.as_ref().unwrap().records.clone();
+    records.push(record);
+    app.saves_states.inventory = Some(saves_inventory(records));
+    app.saves_states.name_matches.insert(
+        save.clone(),
+        archivefs_core::save_library::state_names::FilenameMatch::Unique(1),
+    );
+    let reason = unwatchable.then(|| archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: None,
+    });
+    let untied = &mut app.saves_states.snapshots.untied;
+    untied.for_key = Some((1, app.saves_states.generation));
+    untied.checked.insert(save.clone(), reason);
+    save
+}
+
+fn count(strings: &[String], wanted: &str) -> usize {
+    strings
+        .iter()
+        .filter(|value| value.contains(wanted))
+        .count()
+}
+
+#[test]
+fn an_untied_save_on_a_network_drive_gets_the_notice_and_a_copy_that_claims_no_owner() {
+    use archivefs_core::save_storage_guard::{CANNOT_CHANGE_HERE, NOT_SURE_WHOSE};
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    untied_battery_save(&world, &mut app, true);
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, NOT_SURE_WHOSE), 1, "{strings:?}");
+    assert!(has(&strings, &CANNOT_CHANGE_HERE[..40]), "{strings:?}");
+    assert!(
+        has(&strings, "Copy this save to this computer"),
+        "{strings:?}"
+    );
+    // Never a snapshot or backup of the game for it, and no stuck panel.
+    assert!(
+        !has(&strings, "Snapshots have not been checked yet."),
+        "{strings:?}"
+    );
+    assert_eq!(
+        count(&strings, "Create snapshot"),
+        1,
+        "only the tied save's: {strings:?}"
+    );
+}
+
+#[test]
+fn an_untied_save_on_an_ordinary_drive_says_how_backups_start_and_offers_nothing_else() {
+    use archivefs_core::save_storage_guard::{BACKUPS_START_WHEN_TRACKED, NOT_SURE_WHOSE};
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    untied_battery_save(&world, &mut app, false);
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, &BACKUPS_START_WHEN_TRACKED[..60]),
+        "{strings:?}"
+    );
+    assert!(!has(&strings, NOT_SURE_WHOSE), "{strings:?}");
+    assert_eq!(
+        count(&strings, "Copy this save to this computer"),
+        0,
+        "{strings:?}"
+    );
+    assert!(
+        !has(&strings, "Snapshots have not been checked yet."),
+        "{strings:?}"
+    );
+}
+
+#[test]
+fn a_tied_save_on_a_network_drive_still_gets_exactly_one_notice() {
+    use archivefs_core::save_storage_guard::NOT_SURE_WHOSE;
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    let reason = archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: None,
+    };
+    let sentence = reason.sentence();
+    let record = app
+        .saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .get_mut(&world.save)
+        .unwrap();
+    record.unwatchable = Some(reason);
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, sentence), 1, "{strings:?}");
+    assert!(!has(&strings, NOT_SURE_WHOSE), "{strings:?}");
+    // With an untied save beside it: one notice each, the untied one marked.
+    untied_battery_save(&world, &mut app, true);
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, sentence), 2, "{strings:?}");
+    assert_eq!(count(&strings, NOT_SURE_WHOSE), 1, "{strings:?}");
+}
+
+#[test]
+fn a_copy_of_an_untied_save_is_made_on_the_worker_and_never_remembered_as_the_games() {
+    use archivefs_core::save_storage_guard::{working_copies_of, working_copy_root_beside};
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    let save = untied_battery_save(&world, &mut app, true);
+    let folder = world.dir.path().join("this-computer");
+    std::fs::create_dir(&folder).unwrap();
+    app.start_save_local_copy(save.clone(), folder.clone(), false);
+    for _ in 0..500 {
+        app.poll(&context);
+        if app.saves_states.snapshots.local_copy.job.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let copy = &app.saves_states.snapshots.local_copy;
+    assert!(copy.untied);
+    let Some(Ok(done)) = &copy.result else {
+        panic!("copied: {:?}", copy.result);
+    };
+    assert_eq!(std::fs::read(&done.path).unwrap(), b"UNTIED-SAVE");
+    assert_eq!(
+        std::fs::read(&save).unwrap(),
+        b"UNTIED-SAVE",
+        "original only read"
+    );
+    assert!(
+        working_copies_of(&working_copy_root_beside(&world.root()), &save).is_empty(),
+        "no working copy is recorded for a save EmuWiz is not sure about"
+    );
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(
+            &strings,
+            "EmuWiz isn't sure this save belongs to this game, so the copy is not kept"
+        ),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "Open folder"), "{strings:?}");
+    assert!(
+        !has(&strings, "Working copy on this computer"),
+        "{strings:?}"
+    );
+}
+
+/// Reviewer A B1: a save STATE listed only by its file name is never treated
+/// as certain on such a drive: it is said EmuWiz isn't sure, and its copy is
+/// not remembered as the game's working copy.
+#[test]
+fn a_state_matched_by_name_on_a_network_drive_is_never_treated_as_certain() {
+    use archivefs_core::save_storage_guard::NOT_SURE_WHOSE;
+    let context = egui::Context::default();
+    let world = World::new();
+    let state = world.dir.path().join("saves/Synthetic.state1");
+    std::fs::write(&state, b"STATE-BYTES").unwrap();
+    let mut record = state_record(PersistentStateType::SaveState, StateEmulator::RetroArch);
+    record.path = state.clone();
+    record.game_identity.clear();
+    let mut app = world.app(&context);
+    app.saves_states.inventory = Some(saves_inventory(vec![record]));
+    app.saves_states.name_matches.insert(
+        state.clone(),
+        archivefs_core::save_library::state_names::FilenameMatch::Unique(1),
+    );
+    app.saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .insert(
+            state.clone(),
+            save_snapshots::RecordSnapshots {
+                emulator_use: Some(archivefs_core::save_snapshots::EmulatorUseStatus::Unknown),
+                unwatchable: Some(archivefs_core::save_storage_guard::UnwatchableSave {
+                    filesystem: "NFS".into(),
+                    cannot_copy: None,
+                }),
+                ..Default::default()
+            },
+        );
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, NOT_SURE_WHOSE), 1, "{strings:?}");
+    assert!(
+        has(&strings, "Copy this save to this computer"),
+        "{strings:?}"
+    );
+    // The copy it offers is the untied kind: the worker records no working
+    // copy for it (a_copy_of_an_untied_save_is_made_on_the_worker_...).
+    let target = save_snapshots::filename_target(
+        &app.saves_states.inventory.as_ref().unwrap().records[0],
+        &world.game(),
+    );
+    assert!(target.owner_unproven);
+}
+
+/// Reviewer A: the untied check never answering holds up nothing else: the
+/// page still lists the tied save's backups, and says nothing about the
+/// untied save's drive or backups until an answer comes.
+#[test]
+fn an_untied_check_that_never_answers_holds_up_nothing_and_claims_nothing() {
+    use archivefs_core::save_storage_guard::{BACKUPS_START_WHEN_TRACKED, NOT_SURE_WHOSE};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    let save = untied_battery_save(&world, &mut app, false);
+    let untied = &mut app.saves_states.snapshots.untied;
+    untied.checked.clear();
+    untied.job = Some(9_999);
+    let strings = shown(&context, &mut app);
+    assert!(has(&strings, "Checking this save"), "{strings:?}");
+    assert!(
+        !has(&strings, &BACKUPS_START_WHEN_TRACKED[..60]),
+        "{strings:?}"
+    );
+    assert!(!has(&strings, NOT_SURE_WHOSE), "{strings:?}");
+    assert!(
+        has(&strings, "Create snapshot"),
+        "the tied save is unaffected: {strings:?}"
+    );
+    // On the real worker: a check stuck on its drive does not hold up the
+    // history job sent after it.
+    let hung = world.dir.path().join("saves/hang-forever.srm");
+    std::fs::write(&hung, b"x").unwrap();
+    app.saves_states.snapshots.untied.job = None;
+    app.start_untied_check(vec![(StateEmulator::RetroArch, hung)], (1, 0));
+    let stuck = app.saves_states.snapshots.untied.job;
+    app.saves_states.snapshots.report = None;
+    let shown_game = app.saves_states.snapshots.wanted.expect("a game is shown");
+    app.start_snapshot_history(world.root(), vec![target], None, shown_game);
+    for _ in 0..500 {
+        app.poll(&context);
+        if app.saves_states.snapshots.report.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let report = app.saves_states.snapshots.report.as_ref();
+    let still_waiting = app.saves_states.snapshots.untied.job == stuck;
+    save_snapshots::RELEASE_HUNG_CHECK.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        report.is_some_and(|report| report.records.contains_key(&world.save)),
+        "the history came back while the drive check hung"
+    );
+    assert!(still_waiting, "the hung check had not answered");
+    let _ = save;
+}
+
+/// Reviewer A: when backups taken before Play with cheats are listed for an
+/// untied save, the page does not say it keeps none.
+#[test]
+fn an_untied_save_with_backups_kept_before_cheats_is_not_said_to_have_none() {
+    use archivefs_core::save_storage_guard::{
+        BACKUPS_START_WHEN_TRACKED, BACKUPS_START_WHEN_TRACKED_SOME_KEPT,
+    };
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    let save = untied_battery_save(&world, &mut app, false);
+    let report = app.saves_states.snapshots.report.as_mut().unwrap();
+    let mut kept = report.records[&world.save].entries[0].snapshot.clone();
+    kept.manifest.original_save_path = save.clone();
+    report.pre_cheat.push((
+        kept,
+        archivefs_core::save_library::pre_cheat::BackupMatch::ByFileName,
+    ));
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, &BACKUPS_START_WHEN_TRACKED_SOME_KEPT[..80]),
+        "{strings:?}"
+    );
+    assert!(
+        !has(&strings, &BACKUPS_START_WHEN_TRACKED[..80]),
+        "{strings:?}"
+    );
+}
+
+/// The owner's fourth line: before a Restore pressed on a game page, the
+/// worker reads the shown game's backups afresh from the page's own game and
+/// goes on only if exactly this backup is among them. A backup listed for
+/// another game (a stale list) is refused and nothing changes; an unknown
+/// shown game refuses too.
+#[test]
+fn a_restore_goes_ahead_only_for_a_backup_of_the_game_shown() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let app = world.app(&context);
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let before = std::fs::read(&world.save).unwrap();
+    let prepare = || Job::Prepare {
+        snapshot: Box::new(snapshot.clone()),
+        target: Box::new(target.clone()),
+        records: world.dirs().record_root,
+        working_copy: None,
+    };
+    let checked = |shown: Option<sfr::ShownGame>| Job::Checked {
+        shown: shown.map(Box::new),
+        job: Box::new(prepare()),
+    };
+    // The game shown is this save's game: it goes ahead.
+    let this_game = app.saves_states.snapshots.shown.clone().unwrap();
+    let Outcome::Prepared(result) = sfr::run_with(checked(Some(this_game.clone())), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_ok(), "{:?}", result.err());
+    // Another game shown (its own save places, none of them this one): the
+    // backup does not belong to it.
+    let other_save = world.dir.path().join("Another game.srm");
+    std::fs::write(&other_save, b"another game").unwrap();
+    let mut other_record = world.record.clone();
+    other_record.path = other_save;
+    let other_game = sfr::ShownGame {
+        targets: snapshot_target(&other_record, &world.game())
+            .into_iter()
+            .collect(),
+        ..this_game
+    };
+    let Outcome::Prepared(result) = sfr::run_with(checked(Some(other_game)), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    let why = result.expect_err("refused");
+    assert!(why.contains("does not belong to the game shown"), "{why}");
+    // The game shown unknown: refused.
+    let Outcome::Prepared(result) = sfr::run_with(checked(None), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&world.save).unwrap(), before);
+}
+
+/// A preview, restore or Undo still running when another game is shown:
+/// its confirmation or result never opens on the new game's page (where
+/// that game's own Undo would otherwise be hidden behind it).
+#[test]
+fn a_step_that_ends_after_a_switch_opens_nothing_on_the_new_page() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    let generation = app.saves_states.generation;
+    // Started on this game's page; another game shown before it ends.
+    app.saves_states.single_file.started_for = app.saves_states.snapshots.wanted;
+    app.saves_states.snapshots.wanted = Some((2, generation));
+    prepare(&world, &mut app, &CLOSED);
+    assert!(matches!(app.saves_states.single_file.flow, Flow::Idle));
+    // Still the same page: the confirmation opens as before.
+    app.saves_states.snapshots.wanted = Some((1, generation));
+    app.saves_states.single_file.started_for = Some((1, generation));
+    prepare(&world, &mut app, &CLOSED);
+    assert!(matches!(
+        app.saves_states.single_file.flow,
+        Flow::Confirm(_)
+    ));
+}
+
+/// ORACLE B1: a restore checked against the game shown still counts as a
+/// save change for the save list's own check (as the step it carries); a
+/// checked preview does not.
+#[test]
+fn a_checked_restore_still_counts_as_a_save_change() {
+    use super::super::backend::{Command, SaveChange};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let apply = sfr::for_shown_game(
+        &app,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+    );
+    assert_eq!(
+        Command::SingleFileRestore(Box::new(apply)).save_change(),
+        SaveChange::WhileRunning
+    );
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let preview_job = sfr::for_shown_game(
+        &app,
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(target),
+            records: world.dirs().record_root,
+            working_copy: None,
+        },
+    );
+    assert_eq!(
+        Command::SingleFileRestore(Box::new(preview_job)).save_change(),
+        SaveChange::None
+    );
+}
+
+/// ORACLE R2: one save of the game whose folder is gone does not stop the
+/// game's healthy save being restored through the check; a step on the gone
+/// save is refused with the reason it could not be read, not as another
+/// game's.
+#[test]
+fn a_gone_save_folder_never_blocks_the_games_healthy_save() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let app = world.app(&context);
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let mut gone = target.clone();
+    gone.location.path = world
+        .dir
+        .path()
+        .join("drive-taken-away/saves/Synthetic.srm");
+    let mut shown = app.saves_states.snapshots.shown.clone().unwrap();
+    shown.targets.push(gone.clone());
+    let job = |target: &save_snapshots::SnapshotTarget| Job::Checked {
+        shown: Some(Box::new(shown.clone())),
+        job: Box::new(Job::Prepare {
+            snapshot: Box::new(snapshot.clone()),
+            target: Box::new(target.clone()),
+            records: world.dirs().record_root,
+            working_copy: None,
+        }),
+    };
+    let Outcome::Prepared(result) = sfr::run_with(job(&target), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    assert!(result.is_ok(), "{:?}", result.err());
+    let Outcome::Prepared(result) = sfr::run_with(job(&gone), &CLOSED) else {
+        panic!("a preview outcome");
+    };
+    let why = result.expect_err("refused");
+    assert!(
+        why.contains("could not be read just now") && why.contains("cannot be found"),
+        "{why}"
+    );
+}
+
+/// ORACLE 2 / owner "until the current game's history loads successfully":
+/// while the game's own list is being read again, Confirm restore is off with
+/// the reason beside it and starts nothing; a step from the list is refused
+/// too. Once the read is in, the same press goes ahead.
+#[test]
+fn a_new_step_waits_while_the_games_own_list_is_read_again() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    world.reload_history(&mut app);
+    let wanted = app.saves_states.snapshots.wanted;
+    app.saves_states.snapshots.history_job = Some(4_242);
+    app.saves_states.snapshots.history_for = wanted;
+    app.saves_states.snapshots.history_started = Some(std::time::Instant::now());
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, save_snapshots::READ_AGAIN_WAIT),
+        "{strings:?}"
+    );
+    assert!(
+        has(&strings, "Review this restore"),
+        "the preview stays readable: {strings:?}"
+    );
+    click(&context, &mut app, "Confirm restore");
+    assert!(
+        app.saves_states.single_file.job.is_none(),
+        "nothing started while the list is read again"
+    );
+    assert!(!save_snapshots::list_is_for_shown_game(&mut app));
+    assert!(
+        app.saves_states.snapshots.report.is_some(),
+        "the list is not thrown away"
+    );
+    // The read is in: the same press goes ahead.
+    app.saves_states.snapshots.history_job = None;
+    app.saves_states.snapshots.history_for = None;
+    let strings = shown(&context, &mut app);
+    assert!(
+        !has(&strings, save_snapshots::READ_AGAIN_WAIT),
+        "{strings:?}"
+    );
+    click(&context, &mut app, "Confirm restore");
+    assert!(
+        app.saves_states.single_file.job.is_some(),
+        "the restore starts once the list is in"
+    );
+}
+
+/// Stale Undo (owner 2026-12-24, "Game B can never restore Game A's
+/// backups"; ORACLE's list): the worker itself refuses, directly before
+/// anything is written, an Undo of game A's restore asked for game B's save
+/// or for another game at the same place. Both saves stay byte-for-byte as
+/// they were. A silent save folder refuses the Undo too, with the reason.
+#[test]
+fn an_undo_of_another_games_restore_or_on_a_silent_folder_changes_nothing() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+    world.reload_history(&mut app);
+    let receipt = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .undoable
+        .clone()
+        .expect("game A's restore can be undone");
+
+    // Game B's save, beside A's.
+    let other = world.dir.path().join("saves/Other game.srm");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"GAME-B-PROGRESS").unwrap();
+    let mut game_b = target.clone();
+    game_b.location.path = other.clone();
+    game_b.game_identity = format!("LooseRomSha256:{}", "b".repeat(64));
+    // The same place, recorded for another game.
+    let mut same_place_other_game = target.clone();
+    same_place_other_game.game_identity = format!("LooseRomSha256:{}", "c".repeat(64));
+    for wrong in [game_b, same_place_other_game] {
+        let Outcome::Undone { result, .. } = sfr::run_with(
+            Job::Undo {
+                receipt: receipt.clone(),
+                target: Box::new(wrong),
+            },
+            &CLOSED,
+        ) else {
+            panic!("an Undo outcome")
+        };
+        let why = result.expect_err("refused");
+        assert!(
+            why.contains("another save or another game") && why.contains("Nothing was changed"),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+        assert_eq!(std::fs::read(&other).unwrap(), b"GAME-B-PROGRESS");
+    }
+
+    // A's own save folder stops answering: its Undo is refused with why.
+    save_snapshots::tests_folder_not_answering(world.save.parent().unwrap());
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt: receipt.clone(),
+            target: Box::new(target.clone()),
+        },
+        &CLOSED,
+    );
+    let Outcome::Undone { result, .. } = outcome else {
+        panic!("an Undo outcome")
+    };
+    let why = result.expect_err("refused while the folder is silent");
+    assert!(why.contains("not answering"), "{why}");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-ONE");
+    assert_eq!(std::fs::read(&other).unwrap(), b"GAME-B-PROGRESS");
+}
+
+/// Backups taken before cheats (PANTHEON / ORACLE: covered by name): game
+/// A's pre-cheat backup asked for on game B's page is refused by the worker
+/// from B's own fresh read, and nothing is written. (The worker's per-game
+/// check already refused this before the stale-Undo change; this test keeps
+/// it so. Their Undo goes through the same check as every Undo above.)
+#[test]
+fn game_bs_page_never_restores_game_as_backup_taken_before_cheats() {
+    use archivefs_core::save_snapshots::{
+        SaveLocation, SaveProvenance, SaveSnapshotRequest, create_snapshot,
+    };
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    std::fs::write(&world.save, b"GAME-A-BEFORE-CHEATS").unwrap();
+    let pre_cheat = create_snapshot(&SaveSnapshotRequest {
+        location: SaveLocation {
+            path: world.save.clone(),
+            emulator: Some("RetroArch".into()),
+            profile: None,
+            artifact_type: target.location.artifact_type,
+            provenance: SaveProvenance::EmulatorProfile,
+        },
+        game_identity: Some(target.game_identity.clone()),
+        platform: None,
+        storage_root: world.root(),
+        available_space_bytes: None,
+        snapshot_id: Some("pre-cheat-1-0".into()),
+        now_unix_seconds: Some(1),
+        emulator_use: archivefs_core::save_snapshots::EmulatorUseStatus::NotDetected,
+    })
+    .unwrap();
+    std::fs::write(&world.save, b"GAME-A-PLAYED-WITH-CHEATS").unwrap();
+    let other = world.dir.path().join("saves/Other game.srm");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"GAME-B-PROGRESS").unwrap();
+    let mut game_b = target.clone();
+    game_b.location.path = other.clone();
+    game_b.game_identity = format!("LooseRomSha256:{}", "b".repeat(64));
+    let shown_b = sfr::ShownGame {
+        root: world.root(),
+        targets: vec![game_b],
+        game_content: None,
+        dirs: Some(world.dirs()),
+    };
+    let Outcome::Prepared(result) = sfr::run_with(
+        Job::Checked {
+            shown: Some(Box::new(shown_b)),
+            job: Box::new(Job::Prepare {
+                snapshot: Box::new(pre_cheat.clone()),
+                target: Box::new(save_snapshots::backup_target(&pre_cheat)),
+                records: world.dirs().record_root,
+                working_copy: None,
+            }),
+        },
+        &CLOSED,
+    ) else {
+        panic!("a preview outcome")
+    };
+    let why = result.expect_err("refused");
+    assert!(why.contains("does not belong to the game shown"), "{why}");
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"GAME-A-PLAYED-WITH-CHEATS"
+    );
+    assert_eq!(std::fs::read(&other).unwrap(), b"GAME-B-PROGRESS");
+}
+
+/// Owner 2026-12-24: a damaged restore record of this save refuses its Undo
+/// with the record named; the page offers to set it aside, which (after
+/// confirmation) moves it beside, deletes nothing, and lets Undo be judged
+/// afresh. History lists it with Put it back.
+#[test]
+fn a_damaged_record_of_this_save_is_named_and_can_be_set_aside_from_the_page() {
+    use sha2::{Digest, Sha256};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let mut app = world.app(&context);
+    prepare(&world, &mut app, &CLOSED);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!("preview expected")
+    };
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    world.reload_history(&mut app);
+    let receipt = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .undoable
+        .clone()
+        .expect("undoable");
+    // A record named for this save, later than this restore, cut off.
+    let token: String = Sha256::digest(world.save.to_string_lossy().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()[..12]
+        .to_string();
+    let damaged = world.dirs().receipt_root.join(format!(
+        "save-restore-{}-{token}.json",
+        receipt.applied_unix_seconds + 1
+    ));
+    std::fs::write(&damaged, b"{\"transaction_id\":").unwrap();
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt: receipt.clone(),
+            target: Box::new(target.clone()),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"CHECKPOINT-ONE",
+        "nothing changed"
+    );
+    let strings = shown(&context, &mut app);
+    let name = damaged.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        has(&strings, &name) && has(&strings, "is damaged"),
+        "{strings:?}"
+    );
+    click(&context, &mut app, sfr::SET_ASIDE_OFFER);
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, "no longer tell"),
+        "the confirmation says what is lost: {strings:?}"
+    );
+    assert!(damaged.exists(), "nothing moved before the confirmation");
+    click(&context, &mut app, "Set it aside");
+    assert!(!damaged.exists());
+    let kept = world
+        .dirs()
+        .receipt_root
+        .join(archivefs_core::save_snapshots::SET_ASIDE_FOLDER)
+        .join(&name);
+    assert_eq!(
+        std::fs::read(&kept).unwrap(),
+        b"{\"transaction_id\":",
+        "kept, not deleted"
+    );
+    assert_eq!(
+        archivefs_core::save_snapshots::set_aside_restore_records(&world.dirs().receipt_root),
+        vec![kept]
+    );
+    // Undo is judged afresh: it goes ahead now.
+    let outcome = checked(
+        &app,
+        &world,
+        Job::Undo {
+            receipt,
+            target: Box::new(target),
+        },
+        &CLOSED,
+    );
+    let Outcome::Undone { result, .. } = outcome else {
+        panic!("an Undo outcome")
+    };
+    result.expect("undone once the record is set aside");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+}
+
+/// Owner 2026-12-24 / review: each write first looks afresh at the save's
+/// drive and at the backup's, and is refused at once, nothing changed, while
+/// one does not answer. (A drive that really hangs cannot be made in a test
+/// container: the place is made to act as one.)
+#[test]
+fn writes_to_a_save_or_backup_on_a_silent_drive_are_refused_and_change_nothing() {
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    // A snapshot while everything answers, and a restore prepared from it.
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO").unwrap();
+    let snapshot =
+        save_snapshots::history_report(&world.root(), std::slice::from_ref(&target), None, &CLOSED)
+            .records[&world.save]
+            .entries[0]
+            .snapshot
+            .clone();
+    let Outcome::Prepared(Ok(preview)) = sfr::run_with(
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(target.clone()),
+            records: world.dirs().record_root,
+            working_copy: None,
+        },
+        &CLOSED,
+    ) else {
+        panic!("prepared");
+    };
+    let backups_before = walk(&world.root());
+    // The save's drive stops answering.
+    archivefs_core::bounded_paths::pretend_not_answering_for_tests(world.save.parent().unwrap());
+    // Backup (snapshot).
+    let why = save_snapshots::create(&world.root(), &target, &CLOSED).unwrap_err();
+    assert!(
+        why.contains("not answering, so nothing was changed"),
+        "{why}"
+    );
+    assert_eq!(walk(&world.root()), backups_before, "no backup made");
+    // Restore.
+    let Outcome::Applied { result, .. } = sfr::run_with(
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    ) else {
+        panic!("applied");
+    };
+    assert!(result.unwrap_err().contains("not answering"));
+    assert!(!world.dirs().backup_root.exists(), "nothing written");
+    // Confirming a save as the game's (it backs the save up first).
+    let why = super::super::save_tracking::run(super::super::save_tracking::Job::Confirm {
+        session: "a-session".into(),
+        save: world.save.clone(),
+    })
+    .unwrap_err();
+    assert!(why.contains("not answering"), "{why}");
+    assert_eq!(
+        std::fs::read(&world.save).unwrap(),
+        b"CHECKPOINT-TWO",
+        "save as it was"
+    );
+}
+
+/// The backup's own drive is looked at too.
+#[test]
+fn a_backup_to_a_silent_drive_is_refused() {
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    archivefs_core::bounded_paths::pretend_not_answering_for_tests(&world.root());
+    let why = save_snapshots::create(&world.root(), &target, &CLOSED).unwrap_err();
+    assert!(why.contains("not answering"), "{why}");
+    assert!(!world.root().exists());
 }

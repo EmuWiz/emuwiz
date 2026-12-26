@@ -7,7 +7,7 @@ use super::{
 };
 use crate::dat::configured_catalogues::load_configured_catalogues;
 use crate::dat::library_identity_summary::{
-    DatProvenanceFreshness, DatVerificationState, DiscFileState,
+    DatProvenanceFreshness, DatVerificationState, DiscFileState, PersistedLibraryDatIdentity,
 };
 use crate::launch::{CanonicalIdentityStatus, EvidenceFreshness, ResolvedIdentity};
 use crate::safe_read::TrustedRoots;
@@ -219,11 +219,19 @@ impl SnapshotEvidence {
         }
         let mut claims = Vec::new();
         let mut names = std::collections::BTreeSet::new();
-        for saved in db
+        let saved_rows = db
             .library_dat_identities_for_item(row.id)
-            .map_err(|e| e.to_string())?
-        {
-            if !saved.carries_identity() {
+            .map_err(|e| e.to_string())?;
+        // Beside a catalogue that names the game, a MAME software list's short
+        // code is no second name for it.
+        let short = |saved: &PersistedLibraryDatIdentity| {
+            crate::database::names_games_by_short_code(saved.source.ecosystem)
+        };
+        let named = saved_rows
+            .iter()
+            .any(|saved| saved.carries_identity() && !short(saved));
+        for saved in saved_rows {
+            if !saved.carries_identity() || (named && short(&saved)) {
                 continue;
             }
             let id = &saved.source.source_id;

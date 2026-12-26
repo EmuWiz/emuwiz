@@ -1,6 +1,6 @@
 # September mount-root reconciliation: focused recovery
 
-Target: `/home/davedap/emuwiz-mount-root-reconciliation-final-20260902`.
+Target: `/home/user/emuwiz-mount-root-reconciliation-final-20260902`.
 Branch: `integration/mount-root-reconciliation-final-20260902`, exact tip
 `372874391eb9504deb83095845a94d4f983e62d9`. Fresh comparison main:
 `802af0676d0314674933967bdd9bd3959cfe73e9`.

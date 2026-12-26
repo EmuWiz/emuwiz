@@ -238,7 +238,18 @@ impl App {
             }
             ToolPage::HexWorkshop => super::hex_workshop::show(ui, &mut self.tools.hex_workshop),
             ToolPage::GameRecovery => {
-                use super::game_recovery::{Request, show};
+                use super::game_recovery::{Request, Target, show};
+                // "Prepare a copy" on a game's card: this page is about it.
+                if let Some(game) = self
+                    .native_workflows
+                    .as_mut()
+                    .and_then(|workflows| workflows.recover_game.take())
+                    .and_then(|id| self.library.game(id))
+                {
+                    self.tools
+                        .game_recovery
+                        .open_for(ui.ctx(), Target::of(game));
+                }
                 // Walked only when the person asks for the list.
                 let library = self.library.clone();
                 let eligible = move || {

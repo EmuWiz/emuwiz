@@ -513,7 +513,7 @@ impl App {
         let mut open = true;
         let mut change = None;
         let mut include_likely = self.one_per_game.review_likely;
-        egui::Window::new("Same game on several systems")
+        crate::ui::components::centered_window("Same game on several systems")
             .open(&mut open)
             .default_width(560.0)
             .show(context, |ui| {

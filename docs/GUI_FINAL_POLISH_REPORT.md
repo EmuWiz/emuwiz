@@ -136,5 +136,5 @@ to catch up afterward.
 
 Nothing from this branch has been merged or pushed. All six commits
 remain local to `sonnet-final-gui-polish` in
-`/home/davedap/archivefs-fable`; `main` and the `/home/davedap/archivefs`
+`/home/user/archivefs-fable`; `main` and the `/home/user/archivefs`
 worktree were not touched during this pass.

@@ -42,6 +42,148 @@ pub(super) const SELECT_FOR_ARTWORK_SHORT: &str = "Artwork";
 pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 games)";
 /// Shown while the artwork picker is open, so its purpose never depends on hover.
 /// Below this height the page keeps its rows for the games.
+/// Play while a game's saved catalogue results are still being read.
+pub(super) const PLAY_WAITS_FOR_CATALOGUE: &str =
+    "Checking this game's catalogue match. You can press Play now.";
+/// Where a page waits for the catalogue results and has no Play of its own.
+pub(super) const CHECKING_THIS_GAME: &str =
+    "Checking catalogue matches. This part is ready in a few seconds.";
+/// Play pressed while the catalogue match is checked.
+pub(super) const PLAY_AFTER_CHECKS: &str = "Checking this game, then it starts.";
+/// The check took long: ask again rather than start out of the blue.
+pub(super) const PLAY_AFTER_LONG_CHECK: &str = "Checked. Press Play to start it now.";
+/// Play pressed during the catalogue check (see `remembered_play_step`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RememberedPlay {
+    pub(super) game: i64,
+    pub(super) pressed: std::time::Instant,
+    /// The last frame its waiting card was in front (no dialog over it).
+    pub(super) seen_pass: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RememberedStep {
+    /// Still checking (or nothing remembered for this game).
+    Wait,
+    /// Start it, as a click on Play would.
+    Start,
+    /// Checked, but it was too long or the card was not in front: ask.
+    Ask,
+}
+
+/// Remembers Play pressed on `game` during the check. A second press keeps
+/// the first one: one game, started at most once.
+pub(super) fn remember_play(
+    memory: &mut Option<RememberedPlay>,
+    game: i64,
+    now: std::time::Instant,
+    pass: u64,
+) {
+    if memory.is_none_or(|held| held.game != game) {
+        *memory = Some(RememberedPlay {
+            game,
+            pressed: now,
+            seen_pass: pass,
+        });
+    }
+}
+
+/// What a remembered Play does now on `game`'s card. A final answer always
+/// takes the memory, so it starts at most once; it starts by itself only when
+/// Play is allowed, within [`PLAY_AFTER_CHECKS_AT_MOST`], and the card has
+/// stayed in front (no other page, no dialog over it).
+pub(super) fn remembered_play_step(
+    memory: &mut Option<RememberedPlay>,
+    game: i64,
+    answer_final: bool,
+    play_enabled: bool,
+    now: std::time::Instant,
+    pass: u64,
+    in_front: bool,
+) -> RememberedStep {
+    let Some(held) = memory.as_mut() else {
+        return RememberedStep::Wait;
+    };
+    if held.game != game {
+        *memory = None;
+        return RememberedStep::Wait;
+    }
+    let stayed = in_front && pass <= held.seen_pass + 2;
+    if !answer_final {
+        if stayed {
+            held.seen_pass = pass;
+        }
+        return RememberedStep::Wait;
+    }
+    let held = memory.take().expect("held above");
+    if !play_enabled {
+        RememberedStep::Wait
+    } else if stayed && now.duration_since(held.pressed) <= PLAY_AFTER_CHECKS_AT_MOST {
+        RememberedStep::Start
+    } else {
+        RememberedStep::Ask
+    }
+}
+
+/// The game that had focus among the first cards is not in the whole list
+/// (it was listed under an older location or name).
+pub(super) const FOCUSED_NOT_LISTED: &str = "The game you were on is not in the finished list: it moved or was renamed. Search for it by name.";
+/// What stands beside the toolbar's game count while it is not final.
+/// `total_known`: the number shown is the whole one already (a remembered
+/// total on the start page), so it is never "so far", even while the games
+/// are still arriving.
+pub(super) fn count_marker(
+    library: &super::library::Library,
+    total_known: bool,
+) -> Option<&'static str> {
+    if library.still_loading() && !total_known {
+        Some("so far…")
+    } else if library.checks_pending() {
+        Some(CHECKING_STORAGE_SHORT)
+    } else {
+        None
+    }
+}
+
+/// In place of a count that waits for storage to be looked at.
+pub(super) const CHECKING_STORAGE_SHORT: &str = "Checking…";
+/// In place of the number of games while a live first page is shown.
+pub(super) const COUNTING_GAMES: &str = "Counting your games…";
+/// Under the remembered cards, until the whole list is read.
+pub(super) const START_PAGE_NOTE: &str = "Showing your first games while the rest of your list loads. Search, letters and systems are ready in a moment.";
+
+/// The shared "still checking" line for a game whose catalogue results are
+/// being read, on every page that would otherwise show its readiness.
+pub(super) fn pending_answer(ui: &mut egui::Ui) {
+    pending_line(ui, CHECKING_THIS_GAME);
+}
+
+fn pending_line(ui: &mut egui::Ui, text: &str) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .size(theme::METADATA_SIZE)
+                .color(theme::SECONDARY_TEXT),
+        )
+        .wrap(),
+    );
+}
+
+/// Whether `ui`'s area is what the person sees: no modal dialog and no
+/// window over it.
+fn card_in_front(ui: &egui::Ui) -> bool {
+    let layer = ui.layer_id();
+    let point = ui.cursor().left_top();
+    ui.ctx().memory(|memory| memory.allows_interaction(layer))
+        && ui.ctx().layer_id_at(point).is_none_or(|top| top == layer)
+}
+
+/// A remembered Play whose catalogue check could not be read.
+pub(super) const PLAY_NOT_CHECKED: &str =
+    "Not started: this game's catalogue match could not be read. Press Play to try it anyway.";
+/// How long a remembered Play may wait and still start by itself.
+pub(super) const PLAY_AFTER_CHECKS_AT_MOST: std::time::Duration =
+    std::time::Duration::from_secs(10);
 const SHORT_WINDOW: f32 = 640.0;
 /// Below this height the view choices (All Games, One per Game, Options,
 /// Counts by system) are one "View" menu instead of a row of buttons, so the
@@ -98,7 +240,7 @@ pub(super) fn artwork_label_for(
 
 const PLATFORM_ICON_SIZE: f32 = 22.0;
 /// Largest systems shown as chips; the rest live in the dropdown.
-const TOP_SYSTEMS: usize = 7;
+const TOP_SYSTEMS: usize = 4;
 const CARD_WIDTH: f32 = 220.0;
 const CARD_MAX_WIDTH: f32 = 300.0;
 const CARD_PAD: f32 = 8.0;
@@ -114,13 +256,23 @@ const BIG_PICTURE: &str = "Big Picture";
 /// Narrowest the Library search field is allowed to become before the
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
+/// Width the search leaves free in the toolbar row for what the estimate misses.
+/// Do not "tidy" this down to 12: the measured text widths run a fixed amount
+/// short of the drawn buttons (probably the frames' own padding), and the
+/// 1280x720 picture of a 12-point reserve showed the frames of "Not checked"
+/// and "Big Picture" touching. 28 gives about 14 points between them, which
+/// the frame-to-frame test `gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280`
+/// requires (at least 10).
+const TOOLBAR_RESERVE: f32 = 28.0;
+/// The search width the artwork label may not take away.
+const SEARCH_COMFORT_WIDTH: f32 = 200.0;
 /// The button at the end of the systems row that opens the Surprise Me picker.
 pub(super) const SURPRISE_ME: &str = "Surprise me";
 /// The Library's way into the existing read-only Check Games workflow.
 pub(super) const VERIFY_GAMES: &str = "Verify Games";
 /// Below this height the selected-game panel uses the compact cover so Play
 /// stays beside it instead of below a tall picture.
-const TIGHT_PANEL_HEIGHT: f32 = 440.0;
+const TIGHT_PANEL_HEIGHT: f32 = 560.0;
 /// The shortest body the Library lays itself out in; a shorter window scrolls
 /// the page to it rather than squeezing the shelf and the selected game.
 pub(super) const MIN_BODY_HEIGHT: f32 = 300.0;
@@ -176,6 +328,17 @@ pub(super) fn focused_card_control_id() -> egui::Id {
     egui::Id::new("browse_play_focused_card_control")
 }
 
+/// The cards shown before the whole list was read (remembered or a live
+/// first page), until the first filter answer replaces them.
+pub(super) struct StartShown {
+    /// The total to show, when it is known (a live page has none yet).
+    pub total: Option<usize>,
+    /// The cards, in their order: compared with the answer that replaces them.
+    pub ids: Arc<Vec<i64>>,
+    /// The view the cards were made for: they stand only while it is shown.
+    pub view: super::start_page::View,
+}
+
 /// Cached filter result so typing or scrolling never rescans the catalogue.
 #[derive(Default)]
 pub(super) struct BrowsePlayState {
@@ -184,6 +347,13 @@ pub(super) struct BrowsePlayState {
     alpha: Option<(usize, usize, [Option<usize>; ALPHA_BUCKETS])>,
     /// A jump asked for by the strip, applied by the shelf in the same pass.
     alpha_jump: Option<usize>,
+    /// The game in the shelf's top visible row last frame (first column).
+    pub(super) top_visible: Option<i64>,
+    /// The shelf was not scrolled at all last frame.
+    pub(super) at_top: bool,
+    /// Scroll so this position's row is at the top, giving no focus (the
+    /// place kept when the list changed under it).
+    pub(super) scroll_to: Option<usize>,
     /// The game to focus once the shelf has drawn it (after a jump).
     pub(super) focus_game: Option<i64>,
     /// The card holding keyboard focus this frame: (control, game id).
@@ -191,12 +361,38 @@ pub(super) struct BrowsePlayState {
     /// Where the shelf's scrolling viewport was drawn last frame.
     pub(super) shelf_rect: Option<egui::Rect>,
     key: Option<FilterKey>,
-    indices: Arc<Vec<usize>>,
+    pub(super) indices: Arc<Vec<usize>>,
     applied_generation: Option<u64>,
     // Keep the allocation token alive so pointer-based keys cannot suffer ABA.
     library_token: std::sync::Weak<super::library::Library>,
     /// The shelf starts from the top again when the search or system changes.
-    reset_scroll: bool,
+    pub(super) reset_scroll: bool,
+    /// The games shown before a reload nobody asked for: the shelf stays
+    /// where it was if the new list holds the same games, in the same order.
+    pub(super) place: Option<Vec<i64>>,
+    /// The catalogue results just completed the rows shown (same games, same
+    /// order): the shelf keeps drawing its list until the new filter answer,
+    /// never emptying in between.
+    pub(super) keep_list_until_answer: bool,
+    /// The cards remembered from the last complete list, shown by the shelf
+    /// (and nowhere else) until this start's first rows arrive.
+    pub(super) start_page: Option<Arc<super::start_page::StartPage>>,
+    /// The remembered total, shown while the list drawn is still the
+    /// remembered cards (until the first filter answer).
+    pub(super) start_shown: Option<StartShown>,
+    /// The wide layout's systems rows as last drawn: (page width, height).
+    pub(super) systems_measured: Option<(f32, f32)>,
+    /// The whole list did not hold the card that had focus on the first
+    /// cards: said under the count instead of jumping elsewhere.
+    pub(super) focused_not_listed: bool,
+    /// The last view remembered for the next start, so it is written once.
+    pub(super) remembered_for: Option<(super::start_page::Stamp, super::start_page::View, usize)>,
+    /// Play pressed on this game while its catalogue results were still being
+    /// read, and when: it starts once they are in, by the usual rules.
+    pub(super) play_after_checks: Option<RememberedPlay>,
+    /// A remembered Play that was not started by itself: "Checked. Press
+    /// Play…" stays under this game's card until another is selected.
+    pub(super) play_checked_note: Option<(i64, &'static str)>,
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
@@ -404,6 +600,9 @@ pub(super) const INSTALLED_FILTER: &str = "Installed";
 /// Said once RPCS3 has been started with an installed game.
 pub(super) const INSTALLED_PLAY_STARTED: &str = "RPCS3 was started with this game.";
 /// Where a view has no Play of its own for an installed game (the
+/// The button from a game whose folder is not there to the folders page.
+const OPEN_GAME_FOLDERS: &str = "Open Game Folders";
+
 /// controller views): it is started from its Game details.
 pub(super) const INSTALLED_GAME_SENTENCE: &str =
     "This game is installed in RPCS3. Open Game details to play it.";
@@ -437,6 +636,11 @@ fn status_line(
     let (status, colour) = status_text(game, blue);
     let status = match not_ready {
         Some(reason) => format!("Not ready · {reason}"),
+        // The card has room for a few words: the long form (platform known,
+        // game not yet identified) is in Game Details and the hover text.
+        None if status == "Platform recognised · Game not yet identified" => {
+            "Not verified".to_string()
+        }
         None => status.to_string(),
     };
     let colour = if not_ready.is_some() {
@@ -450,8 +654,10 @@ fn status_line(
     };
     let font = egui::FontId::proportional(theme::METADATA_SIZE);
     let mut job = egui::text::LayoutJob::default();
+    // The system comes last: some have long names, and the status is what the
+    // card must still say when the line is cut.
     job.append(
-        &format!("{} · {status}", game.platform),
+        &status,
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
@@ -459,8 +665,40 @@ fn status_line(
             ..Default::default()
         },
     );
+    // A game whose folder is not there now says so on the card, right after
+    // its status, so it survives the cut at the end of the line.
+    if let Some(drive) = game.drive_mark() {
+        job.append(
+            &format!("  ·  {drive}"),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: if blue {
+                    theme::blue::WARN
+                } else {
+                    ATTENTION_TEXT
+                },
+                ..Default::default()
+            },
+        );
+    }
+    // One status per card. The catalogue half is added only where it says
+    // something the status does not: "Verified · DAT: Not checked" and
+    // "Verified · DAT: Verified" were two statements about one question.
+    let dat = game.dat_identity_summary();
+    if super::status_words::dat_adds_something(&status, dat) {
+        job.append(
+            &format!("  ·  DAT: {dat}"),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: theme::SECONDARY_TEXT,
+                ..Default::default()
+            },
+        );
+    }
     job.append(
-        &format!("  ·  DAT: {}", game.dat_identity_summary()),
+        &format!(" · {}", game.system_name()),
         0.0,
         egui::TextFormat {
             font_id: font,
@@ -497,8 +735,36 @@ fn two_line_title(text: &str, width: f32) -> egui::text::LayoutJob {
 }
 
 impl App {
+    /// The start-page view the shelf shows now (`None` for one no start
+    /// page is made for).
+    pub(super) fn browse_play_start_view(&self) -> Option<super::start_page::View> {
+        super::start_page::view_of(
+            &self.filter,
+            self.one_per_game.view.enabled,
+            self.collections.scoped().is_some(),
+        )
+    }
+
     pub(super) fn browse_play(&mut self, ui: &mut egui::Ui, selected_id: Option<i64>) {
-        let library = self.library.clone();
+        // Before this start's first rows: the remembered cards, while the
+        // shelf still opens with the view they were for (a search or another
+        // system shows "Loading…" instead).
+        if !self.loaded
+            && self
+                .browse_play
+                .start_page
+                .as_ref()
+                .is_some_and(|page| self.browse_play_start_view().as_ref() != Some(&page.view))
+        {
+            self.browse_play.start_page = None;
+        }
+        let preview = (!self.loaded)
+            .then(|| self.browse_play.start_page.clone())
+            .flatten();
+        let library = match &preview {
+            Some(page) => page.library.clone(),
+            None => self.library.clone(),
+        };
         let selected_game = selected_id.and_then(|id| library.game(id).cloned());
         // Decided before anything is drawn: a widget that overflows widens the
         // parent, and the layout below must not be sized from that.
@@ -506,37 +772,74 @@ impl App {
         // view switch never sit flush against the window edge.
         let page_width = ui.available_width() - theme::SPACE_MD;
 
+        self.folder_names_notice_row(ui);
         let sort_in_toolbar = self.browse_play_toolbar(ui);
         let short = ui.ctx().screen_rect().height() < VIEW_MENU_BELOW;
-        if library_compact(ui.ctx()) {
+        if preview.is_some() {
+            // Systems, batches and collections wait for the whole list; the
+            // compact layout's panel header holds its place meanwhile, so the
+            // cards stay where they are when it arrives.
+            if library_compact(ui.ctx()) {
+                ui.add_enabled_ui(false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Button::new(
+                                RichText::new("▶ Collections, systems and view")
+                                    .size(20.0)
+                                    .strong(),
+                            )
+                            .frame(false),
+                        );
+                        let _ = ui.button(SURPRISE_ME);
+                    });
+                });
+            } else if let Some(page) = &preview {
+                // The wide layout's systems rows: the height they had at this
+                // width when the list was last complete, else one row. Taller
+                // after all: the place is kept by game.
+                let one_row = theme::SPACE_XS + 2.0 * ui.spacing().interact_size.y;
+                let height = (page.systems)
+                    .filter(|(width, _)| (width - page_width).abs() < 1.0)
+                    .map_or(one_row, |(_, height)| height);
+                // Read from a file: a damaged value never pushes the cards
+                // off the page.
+                let height = reserved_systems_height(height, one_row);
+                ui.add_space(height);
+            }
+        } else if library_compact(ui.ctx()) {
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
             self.library_filters_panel(ui, &library, sort_in_toolbar, short);
         } else {
-            self.collection_message(ui);
-            self.collection_journal_note(ui);
-            self.browse_play_scope_bar(ui, !short);
-            // A short window has no room for another row: the same choices are in a
-            // menu beside the systems.
-            if !short {
-                self.missing_games_bar(ui, &library);
-            }
-            self.edition_notices_bar(ui);
             self.batch_selection
                 .retain(|id| library.by_id.contains_key(&id));
             self.browse_play_batch_controls(ui, &library);
+            let top = ui.cursor().top();
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, &library, !sort_in_toolbar, short);
+            self.library_more_row(ui, &library, short);
+            self.browse_play.systems_measured = Some((page_width, ui.cursor().top() - top));
         }
-        let indices = self.browse_play_indices();
-        let before_grouping = indices.len();
-        let indices = self.one_per_game_rows(ui.ctx(), indices);
-        self.browse_play.list_counts = Some((before_grouping, indices.len()));
-        self.library_selection_shortcuts(ui.ctx(), &indices);
-        self.browse_play_sort_note(ui, &library, &indices);
-        self.library_selection_bar(ui, &indices);
-        self.library_selection_claim_escape(ui.ctx());
+        let indices = if let Some(page) = &preview {
+            self.browse_play.start_shown = Some(StartShown {
+                total: page.total,
+                ids: page.ids(),
+                view: page.view.clone(),
+            });
+            page.indices.clone()
+        } else {
+            let indices = self.browse_play_indices();
+            let before_grouping = indices.len();
+            let indices = self.one_per_game_rows(ui.ctx(), indices);
+            self.browse_play.list_counts = Some((before_grouping, indices.len()));
+            self.library_selection_shortcuts(ui.ctx(), &indices);
+            self.browse_play_sort_note(ui, &library, &indices);
+            self.library_selection_bar(ui, &indices);
+            self.library_selection_claim_escape(ui.ctx());
+            self.remember_start_page(&indices);
+            indices
+        };
         let blue = theme::blue_profile(ui);
         self.browse_play_background(ui.ctx(), blue);
         ui.add_space(theme::SPACE_XS);
@@ -626,7 +929,13 @@ impl App {
                         row(ui, "Games and archives shown now", b.shown, "The list on the Games page right now.");
                         row(ui, "Extra versions grouped under one game", b.grouped, "One per Game shows a single row for several versions of a game. Turn it off in View to list every file.");
                         row(ui, "Hidden by your system, search or filters", b.filtered, "Choose All systems and clear the search to list them.");
-                        row(ui, "Missing games, hidden", b.missing_hidden, "Their files were gone at the last scan. The records and saved information are kept. Use Show missing games to list them.");
+                        if b.storage_pending {
+                            ui.label("Missing games, hidden").on_hover_text("Known once your storage has been looked at.");
+                            ui.label(RichText::new(CHECKING_STORAGE_SHORT).monospace());
+                            ui.end_row();
+                        } else {
+                            row(ui, "Missing games, hidden", b.missing_hidden, "Their files were gone at the last scan. The records and saved information are kept. Use Show missing games to list them.");
+                        }
                         row(ui, "Older versions replaced by a current game", b.older_versions, "Kept for history. A current record replaces each of them.");
                         row(ui, "Records of removed folders", b.removed_locations, "Their folder was removed from the library and the files are no longer there. Kept, not deleted.");
                         ui.strong("Total records");
@@ -634,7 +943,9 @@ impl App {
                         ui.end_row();
                     });
                 ui.add_space(theme::SPACE_SM);
-                if b.unreachable > 0 {
+                if b.storage_pending {
+                    ui.label("Your storage is still being looked at: games that can't be reached are counted in a moment.");
+                } else if b.unreachable > 0 {
                     ui.label(format!(
                         "{} of the games above can't be reached right now (storage not connected or not responding). They stay listed.",
                         thousands(b.unreachable)
@@ -666,11 +977,11 @@ impl App {
     ) {
         let mut chosen = Vec::new();
         if !self.filter.platform.is_empty() {
-            chosen.push(self.filter.platform.clone());
+            chosen
+                .push(archivefs_core::platform::display_name_for(&self.filter.platform).to_owned());
         }
-        if self.collections.scoped().is_some() {
-            chosen.push("collection".to_string());
-        }
+        // Every hidden choice is named, so a filter inside is never a surprise.
+        chosen.extend(self.library_more_marks());
         let title = if chosen.is_empty() {
             "Collections, systems and view".to_string()
         } else {
@@ -700,7 +1011,8 @@ impl App {
             if header.clicked() && !working_in_collection {
                 self.browse_play.filters_open = !open;
             }
-            // Surprise me is a headline action: it keeps its place.
+            // Surprise me stays in this header; the wide layout has it (and
+            // Verify Games) in the Quick actions menu.
             self.browse_play_surprise_button(ui);
         });
         if open {
@@ -712,6 +1024,112 @@ impl App {
             ui.add_space(theme::SPACE_XS);
             self.browse_play_systems(ui, library, !sort_in_toolbar, short);
         }
+    }
+
+    /// What the closed More row stands for: every choice inside it that is
+    /// not at its default, so nobody misses games because of a hidden filter.
+    fn library_more_marks(&self) -> Vec<String> {
+        let mut marks = Vec::new();
+        if let Some(view) = self.collections.scoped() {
+            marks.push(if view.favourites {
+                "Favourites".to_string()
+            } else {
+                view.name.clone()
+            });
+        }
+        if self.one_per_game.view.enabled {
+            marks.push("One per Game".into());
+        }
+        if self.filter.show_missing {
+            marks.push("missing games shown".into());
+        }
+        if self.filter.installed_only {
+            marks.push("installed only".into());
+        }
+        // Not a filter, but never to be hidden: games on storage that is not
+        // connected stay listed, and the way to check them is inside.
+        let unreachable: usize = self.library.unavailable.values().sum();
+        if unreachable > 0 && self.collections.scoped().is_none() {
+            // Each state in the same words as Setup and Home ("not connected"
+            // is only for a drive that is away; a folder that is gone says so).
+            let mut by_state: Vec<(archivefs_core::catalogue_health::FolderState, usize)> =
+                Vec::new();
+            for (finding, games) in &self.library.storage_findings {
+                match by_state
+                    .iter_mut()
+                    .find(|(state, _)| *state == finding.state)
+                {
+                    Some((_, total)) => *total += games,
+                    None => by_state.push((finding.state, *games)),
+                }
+            }
+            if by_state.is_empty() {
+                marks.push(format!("{} not reachable", thousands(unreachable)));
+            }
+            for (state, games) in by_state {
+                marks.push(format!(
+                    "{}: {}",
+                    super::home_blue::front::folder_state_name(state),
+                    thousands(games)
+                ));
+            }
+        }
+        marks
+    }
+
+    /// The More button, at the end of the systems row: collections, views and
+    /// missing games, marked with whatever is chosen inside it.
+    fn library_more_toggle(&mut self, ui: &mut egui::Ui) {
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        let marks = self.library_more_marks();
+        // The font has no down-pointing triangle: an open row says so in words.
+        let label = match (open, marks.is_empty()) {
+            (false, true) => "▶ More".to_string(),
+            (false, false) => format!("▶ More · {}", marks.join(" · ")),
+            // The opened row shows the choices themselves; repeating them in
+            // the label made it wrap onto a row of its own at 1920.
+            (true, _) => "Fewer".to_string(),
+        };
+        let button = ui.button(label).on_hover_text(
+            "Collections, Favourites, One per Game, missing games and Library Views.",
+        );
+        if button.clicked() && !working_in_collection {
+            self.browse_play.filters_open = !open;
+        }
+    }
+
+    /// What the More button (see `library_more_toggle`) opens: collections,
+    /// views and missing games, the same controls the rows above the games
+    /// used to show.
+    fn library_more_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: &super::library::Library,
+        short: bool,
+    ) {
+        self.collection_message(ui);
+        self.collection_journal_note(ui);
+        // A collection being worked in keeps the row open: its sort, rename
+        // and delete controls are what the player is using.
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        if open {
+            self.browse_play_scope_bar(ui, !short);
+            // A short window has no room for another row: the same choices
+            // are in a menu beside the systems.
+            if !short {
+                self.missing_games_bar(ui, library);
+            }
+        }
+        // Saved choices that do not apply, and settings that cannot be read.
+        self.edition_notices_bar(ui);
     }
 
     /// The view choices as one button, for a short window.
@@ -768,7 +1186,7 @@ impl App {
                 .changed();
             let scope = match self.filter.platform.as_str() {
                 "" => "in all systems",
-                platform => &format!("in {platform}"),
+                platform => &format!("in {}", archivefs_core::platform::display_name_for(platform)),
             };
             let games = format!(
                 "{} missing {}",
@@ -817,7 +1235,9 @@ impl App {
             .on_hover_text(SELECT_FOR_ARTWORK_HINT);
             if ui
                 .add_enabled(
-                    self.batch_selection.len() > 0 || self.batch_state.active(),
+                    // Saved metadata is part of what is still being read.
+                    library.settled()
+                        && (self.batch_selection.len() > 0 || self.batch_state.active()),
                     egui::Button::new(if self.batch_state.active() {
                         "Resume batch"
                     } else {
@@ -867,9 +1287,47 @@ impl App {
             .show(context, |ui| {
                 let workflows = self.native_workflows.get_or_insert_with(||
                     Box::new(super::native_workflows::NativeWorkflows::new(context.clone())));
-                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) =
-                    crate::screenscraper_batch_enrichment_page::show_blue(
-                        ui, &mut self.batch_state, &workflows.app.screenscraper_page)
+                let batch_action = crate::screenscraper_batch_enrichment_page::show_blue(
+                    ui, &mut self.batch_state, &workflows.app.screenscraper_page);
+                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::UndoBatch { applied }) = &batch_action {
+                    // Each game is undone with the receipt its own batch Apply
+                    // returned, so a newer change is left alone. (Limit: this
+                    // small write still runs on the window thread, like Apply.)
+                    let job = self.activity.queue("Undoing metadata", self.router.current.clone(), false);
+                    self.activity.start(job);
+                    let results = archivefs_core::default_database_path()
+                        .and_then(archivefs_core::Database::open_existing)
+                        .map(|mut db| db.undo_screenscraper_enrichments(applied))
+                        .unwrap_or_else(|error| {
+                            let text = error.to_string();
+                            applied.iter().map(|(id, _)| (*id, Err(text.clone()))).collect()
+                        });
+                    self.batch_state.finish_undo(&results);
+                    let done = results.iter().filter(|(_, result)| result.is_ok()).count();
+                    let rows = archivefs_core::default_database_path()
+                        .and_then(|path| archivefs_core::Database::open_read_only(&path))
+                        .and_then(|db| db.load_screenscraper_enrichments());
+                    match rows {
+                        Ok(rows) => {
+                            for (id, result) in &results {
+                                if result.is_ok() {
+                                    let saved = rows.iter().find(|row| row.archive_id == *id).cloned();
+                                    self.set_batch_row_enrichment(*id, saved);
+                                }
+                            }
+                        }
+                        // Keep the rows as they are and say so, rather than
+                        // showing every game as without metadata.
+                        Err(_) => self.batch_state.note_undo(
+                            "The saved metadata could not be read again, so the game list may still show the old state until you reopen it.",
+                        ),
+                    }
+                    self.activity.finish(
+                        job,
+                        format!("Undone for {done} of {} games.", results.len()),
+                        (done < results.len()).then(|| format!("{} games were left as they are.", results.len() - done)),
+                    );
+                } else if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) = batch_action
                 {
                     let result = self.batch_state.current_blue_write(archive_id)
                         .ok_or_else(|| "The reviewed game is no longer current.".to_string())
@@ -880,11 +1338,11 @@ impl App {
                                 .map_err(|error| error.to_string())
                         });
                     match result {
-                        Ok(()) => {
-                            self.batch_state.mark_applied(archive_id);
+                        Ok(stored) => {
+                            self.batch_state.mark_applied(archive_id, stored.clone());
                             self.cache_applied_batch_enrichment(
                                 archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment {
-                                    archive_id, values, receipt,
+                                    archive_id, values, receipt: stored,
                                 },
                             );
                         }
@@ -900,8 +1358,17 @@ impl App {
         &mut self,
         saved: archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment,
     ) {
-        if let Some(index) = self.library.by_id.get(&saved.archive_id).copied() {
-            Arc::make_mut(&mut self.library).games[index].screenscraper = Some(saved);
+        self.set_batch_row_enrichment(saved.archive_id, Some(saved));
+    }
+
+    /// The library row's saved metadata after an Apply or an Undo.
+    fn set_batch_row_enrichment(
+        &mut self,
+        archive_id: i64,
+        saved: Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+    ) {
+        if let Some(index) = self.library.by_id.get(&archive_id).copied() {
+            Arc::make_mut(&mut self.library).games[index].screenscraper = saved;
             // A resolved row may already contain the previous provider values.
             // reload also advances the generation when indexing is in flight, so
             // an older worker cannot publish its stale snapshot afterward.
@@ -936,7 +1403,23 @@ impl App {
                     && old.5.map(|(id, _, sort)| (id, sort))
                         == key.5.map(|(id, _, sort)| (id, sort))
             });
-            self.browse_play.reset_scroll |= !only_members_changed;
+            // Only the library was read again (same search, system and
+            // filters): keep the place until the new list says otherwise.
+            let only_library_changed = self.browse_play.place.is_some()
+                && self.browse_play.key.as_ref().is_some_and(|old| {
+                    (&old.0, &old.1, old.2, old.3, old.5) == (&key.0, &key.1, key.2, key.3, key.5)
+                });
+            if !only_library_changed {
+                self.browse_play.place = None;
+            }
+            // The remembered cards handed over: the same games, same place.
+            // Only while the shelf still shows the cards' view: a search or
+            // another system typed meanwhile gets its own answer, not them.
+            let view = self.browse_play_start_view();
+            let from_start_page = (self.browse_play.start_shown.as_ref())
+                .is_some_and(|shown| view.as_ref() == Some(&shown.view));
+            self.browse_play.reset_scroll |=
+                !only_members_changed && !only_library_changed && !from_start_page;
             if self
                 .browse_play
                 .key
@@ -956,13 +1439,27 @@ impl App {
                     &self.filter,
                     self.collections.sort,
                 ));
+                self.browse_play_check_place();
                 // Classic shares the filter and reads the worker's list.
                 if !only_members_changed && self.library.games.len() > IMMEDIATE_FILTER_LIMIT {
                     self.change_filter();
                 }
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
+                self.browse_play.keep_list_until_answer = false;
+                self.browse_play.start_shown = None;
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
+                self.browse_play_check_place();
+            } else if (only_library_changed || from_start_page)
+                && self.browse_play.keep_list_until_answer
+                && (self.browse_play.indices.iter()).all(|&i| i < self.library.games.len())
+            {
+                // Same games in the same order: the list shown stays valid
+                // until the worker's answer replaces it.
+                self.browse_play.applied_generation = None;
+                self.change_filter();
             } else {
+                self.browse_play.keep_list_until_answer = false;
+                self.browse_play.start_shown = None;
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
                 self.change_filter();
@@ -974,8 +1471,50 @@ impl App {
             && !self.filter_inflight
             && self.browse_play.applied_generation != Some(self.filter_generation)
         {
+            // The list shown was kept for this answer (first cards, a reload):
+            // the place goes over by game, not by pixels.
+            if self.browse_play.keep_list_until_answer && self.browse_play.place.is_none() {
+                self.browse_play_remember_place();
+            }
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
+            self.browse_play.keep_list_until_answer = false;
+            if let Some(shown) = self.browse_play.start_shown.take() {
+                // How the first cards compared with the whole list.
+                let answer: Vec<i64> = (self.browse_play.indices.iter())
+                    .take(shown.ids.len())
+                    .filter_map(|&i| self.library.games.get(i))
+                    .map(|game| game.archive.id)
+                    .collect();
+                let differ = (answer.iter().zip(shown.ids.iter()))
+                    .filter(|(a, b)| a != b)
+                    .count()
+                    + shown.ids.len().abs_diff(answer.len());
+                log::debug!(
+                    "gui_v2 library: first cards {} the whole list ({differ} of {} places differ)",
+                    if differ == 0 {
+                        "matched"
+                    } else {
+                        "did not match"
+                    },
+                    shown.ids.len()
+                );
+                // The focused game stays the focused game, found by id.
+                let focused = (self.browse_play.focused_card.map(|(_, id)| id))
+                    .or(self.browse_play.focus_game);
+                if differ > 0
+                    && let Some(id) = focused
+                {
+                    let games = &self.library.games;
+                    match (self.browse_play.indices.iter())
+                        .position(|&i| games.get(i).is_some_and(|g| g.archive.id == id))
+                    {
+                        Some(position) => self.browse_play.alpha_jump = Some(position),
+                        None => self.browse_play.focused_not_listed = true,
+                    }
+                }
+            }
+            self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
         let filter = self.filter.readiness;
@@ -998,6 +1537,77 @@ impl App {
         ));
         self.browse_play.readiness_view = Some((token, version, filter, view.clone()));
         view
+    }
+
+    /// Before a reload nobody asked for: which games the shelf shows now.
+    /// The catalogue check that a remembered Play waited for will not come:
+    /// nothing starts, and the card says why.
+    pub(super) fn browse_play_drop_remembered_play(&mut self) {
+        if let Some(held) = self.browse_play.play_after_checks.take() {
+            self.browse_play.play_checked_note = Some((held.game, PLAY_NOT_CHECKED));
+        }
+    }
+
+    pub(super) fn browse_play_remember_place(&mut self) {
+        let shown = &self.browse_play.indices;
+        let games = &self.library.games;
+        self.browse_play.place = (!shown.is_empty()).then(|| {
+            shown
+                .iter()
+                .filter_map(|i| games.get(*i).map(|game| game.archive.id))
+                .collect()
+        });
+    }
+
+    /// The new list after such a reload: the same list keeps its scroll. A
+    /// different one keeps the place by game: the focused game, else the one
+    /// at the top of the view, else the nearest one before the reload that is
+    /// still listed. Only when none is left does it start at the top. Focus
+    /// is never given to a card that did not have it.
+    pub(super) fn browse_play_check_place(&mut self) {
+        let Some(before) = self.browse_play.place.take() else {
+            return;
+        };
+        let games = &self.library.games;
+        let same = before.len() == self.browse_play.indices.len()
+            && self
+                .browse_play
+                .indices
+                .iter()
+                .zip(&before)
+                .all(|(i, id)| games.get(*i).is_some_and(|game| game.archive.id == *id));
+        if same {
+            return;
+        }
+        let position_of: std::collections::HashMap<i64, usize> = (self.browse_play.indices.iter())
+            .enumerate()
+            .filter_map(|(position, &i)| games.get(i).map(|game| (game.archive.id, position)))
+            .collect();
+        let focused = self.browse_play.focused_card.map(|(_, id)| id);
+        // Not scrolled and no card in hand: the top stays the top, also when
+        // the new list brings games before the first one shown.
+        if focused.is_none() && self.browse_play.at_top {
+            self.browse_play.reset_scroll = true;
+            return;
+        }
+        let anchor = focused.or(self.browse_play.top_visible);
+        let Some(at) = anchor.and_then(|id| before.iter().position(|b| *b == id)) else {
+            self.browse_play.reset_scroll = true;
+            return;
+        };
+        // The anchor itself, then outward: after it first, then before it.
+        let found = (at..before.len())
+            .chain((0..at).rev())
+            .find_map(|k| position_of.get(&before[k]).map(|p| (before[k], *p)));
+        match found {
+            Some((id, position)) => {
+                self.browse_play.scroll_to = Some(position);
+                if focused == Some(id) {
+                    self.browse_play.focus_game = Some(id);
+                }
+            }
+            None => self.browse_play.reset_scroll = true,
+        }
     }
 
     pub(super) fn browse_play_reset_scroll(&mut self) {
@@ -1045,7 +1655,7 @@ impl App {
         game: &Game,
         view: &super::launch_readiness_summary::CompactReadiness,
     ) {
-        if game.no_file_launch() {
+        if game.no_file_launch() || game.checks_pending {
             return;
         }
         self.sync_readiness_freshness();
@@ -1117,7 +1727,13 @@ impl App {
         let measure = |text: &str| super::title_fit::text_width(ui, text, &font) + pad;
         // The artwork toggle is laid out at its narrowest labels; a longer
         // one is shown only where the row has room left for it.
-        let toggle = measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT));
+        // Counted at the label it really shows: "Done selecting" only while
+        // the picker is open, otherwise the short one.
+        let toggle = if self.batch_selecting {
+            measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT))
+        } else {
+            measure(SELECT_FOR_ARTWORK_SHORT)
+        };
         let full_extra = (measure(SELECT_FOR_ARTWORK) - toggle).max(0.0);
         let medium_extra = (measure(SELECT_FOR_ARTWORK_MEDIUM) - toggle).max(0.0);
         let switch = measure("List") + measure("Grid") + toggle + measure(BIG_PICTURE) + 3.0 * gap;
@@ -1142,7 +1758,15 @@ impl App {
         let stacked = search < SEARCH_MIN_WIDTH;
         // On one row a longer artwork label may take width from the search,
         // never below the search's minimum.
-        let artwork_in_row = artwork_label_for(room, full_extra, medium_extra, SEARCH_MIN_WIDTH);
+        // The label is chosen so the search keeps a comfortable width after
+        // the reserve: at 1280 wide that is the short "Artwork", not a
+        // search squeezed to a stub.
+        let artwork_in_row = artwork_label_for(
+            room - TOOLBAR_RESERVE,
+            full_extra,
+            medium_extra,
+            SEARCH_COMFORT_WIDTH,
+        );
         let search = if stacked {
             search
         } else {
@@ -1156,7 +1780,12 @@ impl App {
             let menu = measure("View") + gap;
             (available - clear - menu - gap).clamp(SEARCH_MIN_WIDTH.min(available), 300.0)
         } else {
-            search
+            // Measured text runs narrower than the drawn buttons (frames,
+            // rounding): the search gives up a reserve so "Not checked" never
+            // touches Big Picture (seen at 1280 wide: 8 points touched, none
+            // overlapped by about 8). The labels above were chosen from the
+            // unreduced room, as before.
+            (search - TOOLBAR_RESERVE).max(SEARCH_MIN_WIDTH.min(search))
         };
         let attention_filter = |this: &mut Self, ui: &mut egui::Ui| {
             if !blue {
@@ -1204,12 +1833,14 @@ impl App {
             view_toggle(ui, &mut this.filter.list, true, "List");
         };
         ui.horizontal(|ui| {
-            let field = ui.add_sized(
-                [search, 34.0],
-                egui::TextEdit::singleline(&mut self.filter.search)
-                    .hint_text("Search by title or system")
-                    .desired_width(search),
-            );
+            let field = ui
+                .add_sized(
+                    [search, 34.0],
+                    egui::TextEdit::singleline(&mut self.filter.search)
+                        .hint_text("Search games")
+                        .desired_width(search),
+                )
+                .on_hover_text("Search by title or system name.");
             super::pad_shell::mark_suggestions(&field);
             if !self.filter.search.is_empty() && ui.button("Clear").clicked() {
                 self.filter.search.clear();
@@ -1378,7 +2009,7 @@ impl App {
         } else {
             format!(
                 "Check your {} games against trusted catalogues. Opens Check Games; no game file is read until you preview and confirm.",
-                self.filter.platform
+                archivefs_core::platform::display_name_for(&self.filter.platform)
             )
         };
         if ui.button(VERIFY_GAMES).on_hover_text(hint).clicked() {
@@ -1436,22 +2067,7 @@ impl App {
     ) {
         let ordered: Vec<(String, usize)> = match self.collections.scoped() {
             Some(view) => view.platforms.clone(),
-            None => {
-                let mut ordered: Vec<(String, usize)> = library
-                    .platforms
-                    .iter()
-                    .map(|(name, count)| {
-                        let hidden = match self.filter.shows_missing() {
-                            true => 0,
-                            false => library.known_missing.get(name).copied().unwrap_or(0),
-                        };
-                        (name.clone(), count.saturating_sub(hidden))
-                    })
-                    .filter(|(name, count)| *count > 0 || *name == self.filter.platform)
-                    .collect();
-                ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                ordered
-            }
+            None => library.systems_to_choose(self.filter.shows_missing(), &self.filter.platform),
         };
         let total: usize = ordered.iter().map(|(_, count)| count).sum();
         let mut chosen: Option<String> = None;
@@ -1477,7 +2093,8 @@ impl App {
             }
             for (name, count) in shown {
                 let selected = self.filter.platform == *name;
-                if self.system_chip(ui, Some(name), name, *count, selected) {
+                let shown = archivefs_core::platform::display_name_for(name);
+                if self.system_chip(ui, Some(name), shown, *count, selected) {
                     chosen = Some(name.clone());
                 }
             }
@@ -1489,7 +2106,10 @@ impl App {
                 })
                 .collect();
             if !rest.is_empty() {
-                rest.sort_by(|a, b| a.0.cmp(&b.0));
+                rest.sort_by(|a, b| {
+                    let name = archivefs_core::platform::display_name_for;
+                    name(&a.0).cmp(name(&b.0))
+                });
                 egui::ComboBox::from_id_salt("v2_browse_play_more_systems")
                     .selected_text(format!("More systems ({})", rest.len()))
                     // A known width lets the wrapping row place it instead of overflowing.
@@ -1502,7 +2122,11 @@ impl App {
                             if ui
                                 .selectable_label(
                                     false,
-                                    format!("{name}  ·  {}", thousands(*count)),
+                                    format!(
+                                        "{}  ·  {}",
+                                        archivefs_core::platform::display_name_for(name),
+                                        thousands(*count)
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -1514,12 +2138,16 @@ impl App {
             if short && with_sort {
                 self.view_menu(ui);
             }
-            self.browse_play_verify_button(ui);
-            if !library_compact(ui.ctx()) {
-                self.browse_play_surprise_button(ui);
+            if library_compact(ui.ctx()) {
+                self.browse_play_verify_button(ui);
             }
             if with_sort {
                 self.browse_play_sort_control(ui);
+            }
+            // The wide layout ends the row with More (Verify Games and
+            // Surprise me are in Quick actions).
+            if !library_compact(ui.ctx()) {
+                self.library_more_toggle(ui);
             }
         });
         if let Some(platform) = chosen {
@@ -1639,12 +2267,42 @@ impl App {
         if self.collections.scoped().is_none()
             && library.games.len() > IMMEDIATE_FILTER_LIMIT
             && (self.filter_dirty.is_some() || self.filter_inflight)
+            && !self.browse_play.keep_list_until_answer
         {
             ui.spinner();
             ui.label("Updating results…");
             return;
         }
-        self.browse_play_summary(ui, indices.len());
+        // Until the first answer, the remembered total: the list drawn is
+        // the first of the remembered cards.
+        match self
+            .browse_play
+            .start_shown
+            .as_ref()
+            .map(|shown| shown.total)
+        {
+            Some(None) => counting_row(ui),
+            Some(Some(total)) => self.browse_play_summary(ui, total, true),
+            // Nothing read yet: never "0 games" for a library still loading.
+            None if !self.loaded && indices.is_empty() => counting_row(ui),
+            None => self.browse_play_summary(ui, indices.len(), false),
+        }
+        if self.browse_play.focused_not_listed {
+            ui.label(RichText::new(FOCUSED_NOT_LISTED).color(theme::SECONDARY_TEXT));
+            // Until the next thing the person does (a click, a key, typing),
+            // not just until some card holds focus again.
+            if ui.input(|input| {
+                input.pointer.any_pressed()
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                        )
+                    })
+            }) {
+                self.browse_play.focused_not_listed = false;
+            }
+        }
         if indices.is_empty() && self.collection_empty(ui) {
             return;
         }
@@ -1653,7 +2311,12 @@ impl App {
             return;
         }
 
-        self.browse_play_alpha_strip(ui, library, indices);
+        // Letters need the whole list; until then their place holds the note.
+        if self.browse_play.start_shown.is_none() {
+            self.browse_play_alpha_strip(ui, library, indices);
+        } else {
+            start_page_letters_place(ui);
+        }
         let reset = std::mem::take(&mut self.browse_play.reset_scroll);
         let list = self.filter.list;
         let scroll_height = ui.available_height().max(160.0);
@@ -1683,6 +2346,10 @@ impl App {
             .max_height(scroll_height);
         if reset {
             area = area.vertical_scroll_offset(0.0);
+        }
+        if let Some(position) = self.browse_play.scroll_to.take() {
+            let row = (position / columns) as f32;
+            area = area.vertical_scroll_offset(row * (row_height + spacing.y));
         }
         if let Some(position) = self.browse_play.alpha_jump.take() {
             // Land on the letter's first game: scroll its row to the top and
@@ -1725,7 +2392,13 @@ impl App {
         }
         let shelf = area.show_viewport(ui, |ui, viewport| {
             ui.set_height((row_step * rows as f32 - spacing.y).max(0.0));
-            let first = ((viewport.min.y / row_step).floor().max(0.0) as usize).saturating_sub(1);
+            let top_row = (viewport.min.y / row_step).floor().max(0.0) as usize;
+            self.browse_play.at_top = viewport.min.y <= 0.5;
+            self.browse_play.top_visible = indices
+                .get(top_row * columns)
+                .and_then(|i| library.games.get(*i))
+                .map(|game| game.archive.id);
+            let first = top_row.saturating_sub(1);
             let mut last = (viewport.max.y / row_step).ceil() as usize + 1;
             let mut first = first;
             if last > rows {
@@ -1821,35 +2494,37 @@ impl App {
             .as_ref()
             .map(|a| a.2)
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (bucket, position) in first.iter().enumerate() {
-                let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
-                    .min_size(egui::vec2(28.0, 28.0));
-                let response = ui
-                    .add_enabled(position.is_some(), button)
-                    .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
-                if response.clicked()
-                    && let Some(position) = position
-                {
-                    self.browse_play.alpha_jump = Some(*position);
-                }
-            }
-        });
-        ui.add_space(theme::SPACE_XS);
+        if let Some(position) = alpha_buttons(ui, &first) {
+            self.browse_play.alpha_jump = Some(position);
+        }
     }
 
     /// "392 games matching "005" in Arcade" with one-click removal of each part.
-    fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize) {
+    fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize, total_known: bool) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} {}",
+            // With One per Game the number says what it counts and how many
+            // files stand behind it, so it never reads as games gone missing.
+            let files = match self.browse_play.list_counts {
+                Some((before, after)) if self.one_per_game.view.enabled && before != after => {
+                    Some(before)
+                }
+                _ => None,
+            };
+            let noun = if count == 1 { "game" } else { "games" };
+            let text = match files {
+                Some(files) => format!(
+                    "{} {noun}, one per game ({} files)",
                     thousands(count),
-                    if count == 1 { "game" } else { "games" }
-                ))
-                .strong(),
-            );
+                    thousands(files)
+                ),
+                None => format!("{} {noun}", thousands(count)),
+            };
+            ui.label(RichText::new(text).strong());
+            // Games still arriving or storage not yet looked at: any count is
+            // "so far", said once beside it and never as a final figure.
+            if let Some(marker) = count_marker(&self.library, total_known) {
+                ui.small(marker);
+            }
             let search = self.filter.search.trim().to_owned();
             if !search.is_empty()
                 && ui
@@ -1861,7 +2536,10 @@ impl App {
             }
             if !self.filter.platform.is_empty()
                 && ui
-                    .small_button(format!("in {}  ×", self.filter.platform))
+                    .small_button(format!(
+                        "in {}  ×",
+                        archivefs_core::platform::display_name_for(&self.filter.platform)
+                    ))
                     .on_hover_text("Show all systems")
                     .clicked()
             {
@@ -1995,7 +2673,10 @@ impl App {
 
     /// Title and system, and which copy this is when another shares the title:
     /// favourites belong to one copy, not to a title.
-    fn game_hover(&self, game: &Game) -> String {
+    /// The card's tip: only what the card does not already show. The title
+    /// and system are readable on it, so the tip appears only to tell two
+    /// copies of one title apart.
+    fn game_hover(&self, game: &Game) -> Option<String> {
         let copy = self
             .library
             .has_title_twin(game.archive.id)
@@ -2007,10 +2688,7 @@ impl App {
                 )
             })
             .flatten();
-        match copy {
-            Some(copy) => format!("{}\n{}\n{copy}", game.title, game.platform),
-            None => format!("{}\n{}", game.title, game.platform),
-        }
+        copy.map(|copy| format!("{}\n{}\n{copy}", game.title, game.platform))
     }
 
     /// A whole-card button: picture, two-line title, and "system · status".
@@ -2076,16 +2754,18 @@ impl App {
                 },
             );
             let blue = theme::blue_profile(&child);
-            child.add(
-                egui::Label::new(status_line(
-                    game,
-                    inner.width(),
-                    blue,
-                    self.browse_play.readiness.not_ready_reason(game),
-                ))
-                .wrap()
-                .selectable(false),
-            );
+            child
+                .add(
+                    egui::Label::new(status_line(
+                        game,
+                        inner.width(),
+                        blue,
+                        self.browse_play.readiness.not_ready_reason(game),
+                    ))
+                    .wrap()
+                    .selectable(false),
+                )
+                .on_hover_text(super::status_words::hover(game));
             // The star stays usable while games are multi-selected; it sits
             // beside the selection tick, never under it.
             if !self.batch_selecting {
@@ -2099,9 +2779,11 @@ impl App {
                 self.note_focused_star(badge, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -2140,6 +2822,12 @@ impl App {
     /// and Shift change the multi-select set; a plain click opens the game
     /// exactly as before and empties the set.
     fn browse_play_row_clicked(&mut self, ui: &egui::Ui, id: i64, list: &[usize]) {
+        // A remembered card is opened, never put in a selection: the list
+        // it belongs to is not read yet.
+        if !self.loaded {
+            self.go(Route::BrowsePlayGame(id));
+            return;
+        }
         let modifiers = ui.input(|input| input.modifiers);
         if !self.library_selection_click(id, modifiers, list) {
             self.go(Route::BrowsePlayGame(id));
@@ -2213,7 +2901,8 @@ impl App {
                     ))
                     .wrap()
                     .selectable(false),
-                );
+                )
+                .on_hover_text(super::status_words::hover(game));
             });
             // Centred in the row, so below the selection tick in its corner.
             if !self.batch_selecting {
@@ -2223,9 +2912,11 @@ impl App {
                 self.note_focused_star(star, id);
             }
             Self::paint_selection_mark(ui, rect, in_set);
-            let response = response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.game_hover(game));
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = match self.game_hover(game) {
+                Some(tip) => response.on_hover_text(tip),
+                None => response,
+            };
             self.rename_game_menu(&response, id);
             if self.batch_selecting {
                 let mark = if self.batch_selection.contains(id) {
@@ -2302,7 +2993,7 @@ impl App {
                                             ))
                                             .wrap()
                                             .selectable(false),
-                                        );
+                                        ).on_hover_text(super::status_words::hover(game));
                                         this.game_collection_actions(ui, id, &game.title);
                                     },
                                 );
@@ -2333,11 +3024,16 @@ impl App {
                                         ))
                                         .wrap()
                                         .selectable(false),
-                                    );
+                                    ).on_hover_text(super::status_words::hover(game));
                                 } else {
                                     ui.label(
                                         RichText::new(&game.platform).color(theme::SECONDARY_TEXT),
                                     );
+                                    if let Some(discs) =
+                                        this.library.disc_lines.get(&game.archive.absolute_path)
+                                    {
+                                        ui.label(RichText::new(discs).color(theme::SECONDARY_TEXT));
+                                    }
                                     let (status, colour) = status_text(game, blue);
                                     match not_ready {
                                         Some(reason) => ui.label(
@@ -2353,18 +3049,35 @@ impl App {
                                             ui.label(RichText::new(status).strong().color(colour))
                                         }
                                     };
+                                    if let Some(drive) = game.drive_mark() {
+                                        ui.label(
+                                            RichText::new(format!("Game folder: {drive}"))
+                                                .strong()
+                                                .color(if blue {
+                                                    theme::blue::WARN
+                                                } else {
+                                                    ATTENTION_TEXT
+                                                }),
+                                        );
+                                        if ui.button(OPEN_GAME_FOLDERS).clicked() {
+                                            this.go(Route::LibraryFolders);
+                                        }
+                                    }
                                     let dat =
                                         ui.label(format!("DAT: {}", game.dat_identity_summary()));
                                     if let Some(note) = game.weak_storage_note() {
                                         dat.on_hover_text(note);
                                     }
                                 }
-                                this.game_collection_actions(ui, id, &game.title);
                                 if tight {
                                     // The detail scroll bar takes 12 points.
                                     let scrollbar = if compact { 0.0 } else { 12.0 };
+                                    // Play, Cancel and the reason come before
+                                    // Favourite and Collections, so they are in
+                                    // view without scrolling.
                                     Self::play_row(this, ui, game, text_width - scrollbar, tight);
                                 }
+                                this.game_collection_actions(ui, id, &game.title);
                             });
                         });
                     };
@@ -2388,15 +3101,30 @@ impl App {
                             // this game (or the whole selection when the
                             // game is part of one). Nothing changes until
                             // the person confirms a preview there.
+                            // A card shown before the library is read cannot
+                            // be renamed yet: said, not silently ignored.
+                            // Applying waits for a load by itself.
+                            let ready = self.library.game(id).is_some();
                             ui.push_id(("v2_browse_play_rename", id), |ui| {
                                 if ui
-                                    .add_sized([inner - 12.0, 34.0], egui::Button::new("Rename"))
+                                    .add_enabled(
+                                        ready,
+                                        egui::Button::new("Rename").min_size(egui::vec2(inner - 12.0, 34.0)),
+                                    )
                                     .on_hover_text(
                                         "Preview a new file name for this game. Nothing changes until you confirm, and Undo is available.",
                                     )
+                                    .on_disabled_hover_text(super::library::APPLY_AFTER_LOADING)
                                     .clicked()
                                 {
                                     self.rename_from_game(id);
+                                }
+                                if !ready {
+                                    ui.label(
+                                        RichText::new(super::library::APPLY_AFTER_LOADING)
+                                            .size(theme::METADATA_SIZE)
+                                            .color(theme::SECONDARY_TEXT),
+                                    );
                                 }
                             });
                             ui.add_space(theme::SPACE_SM);
@@ -2411,59 +3139,7 @@ impl App {
                                     }
                                 });
                             }
-                            let style_target =
-                                (super::picture_style::applies_to_platform(&game.platform)
-                                    || super::picture_style::is_retroarch_style_system(
-                                        &game.platform,
-                                    )
-                                    || super::picture_style::is_mame_style_platform(
-                                        &game.platform,
-                                    ))
-                                .then(|| {
-                                    self.native_workflows.as_ref().and_then(|w| {
-                                        w.display_target(id, &game.archive.absolute_path)
-                                    })
-                                });
-                            if let Some(target) = style_target.filter(|target| {
-                                super::picture_style::offered_for(&game.platform, target.as_ref())
-                            }) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture style")
-                                    .id_salt(("v2_picture_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::picture_style::show(
-                                            ui,
-                                            &mut self.picture_style,
-                                            id,
-                                            target.as_ref(),
-                                        )
-                                    });
-                            }
-                            if super::enhancements_panel::applies_to_platform(&game.platform) {
-                                super::enhancements_panel::show(
-                                    ui,
-                                    &mut self.enhancements,
-                                    id,
-                                    &game.archive.absolute_path,
-                                    &game.title,
-                                );
-                            }
-                            if super::ps2_style::applies_to_platform(&game.platform) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture, performance and audio")
-                                    .id_salt(("v2_ps2_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::ps2_style::show(
-                                            ui,
-                                            &mut self.ps2_style,
-                                            id,
-                                            &game.archive.absolute_path,
-                                            &game.title,
-                                        )
-                                    });
-                            }
+                            self.game_setting_sections(ui, game);
                             ui.add_space(theme::SPACE_SM);
                             ui.collapsing("Advanced details", |ui| {
                                 self.artwork_provider_details(ui, id);
@@ -2471,6 +3147,234 @@ impl App {
                         });
                 });
             });
+    }
+
+    /// The per-game setting sections that used to live only in the selected-game
+    /// panel: Picture style, the enhancements, the controller page and the
+    /// PS2 picture/performance/audio page. One place draws them, for the
+    /// Library's side panel and for Game details, so both show the same state.
+    pub(super) fn game_setting_sections(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
+        let style_target = (super::picture_style::applies_to_platform(&game.platform)
+            || super::picture_style::is_retroarch_style_system(&game.platform)
+            || super::picture_style::is_mame_style_platform(&game.platform))
+        .then(|| {
+            self.native_workflows
+                .as_ref()
+                .and_then(|w| w.display_target(id, &game.archive.absolute_path))
+        });
+        if let Some(target) = style_target
+            .filter(|target| super::picture_style::offered_for(&game.platform, target.as_ref()))
+        {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture style")
+                .id_salt(("v2_picture_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::picture_style::show(ui, &mut self.picture_style, id, target.as_ref())
+                });
+        }
+        if super::enhancements_panel::applies_to_platform(&game.platform) {
+            super::enhancements_panel::show(
+                ui,
+                &mut self.enhancements,
+                id,
+                &game.archive.absolute_path,
+                &game.title,
+            );
+        }
+        if let Some(target) = super::controller_panel::target_for_platform(&game.platform) {
+            let source = self
+                .native_workflows
+                .as_ref()
+                .map_or(super::native_workflows::PlaySource::Waiting, |workflows| {
+                    workflows.play_source(id, &game.archive.absolute_path)
+                });
+            match super::controller_panel::gate(target, &source) {
+                super::controller_panel::Gate::Show => {
+                    super::controller_panel::show(ui, &mut self.pcsx2_controller, id, target);
+                }
+                super::controller_panel::Gate::Say(line) => {
+                    ui.add_space(theme::SPACE_SM);
+                    ui.add(egui::Label::new(egui::RichText::new(&line).weak()).wrap());
+                    super::controller_panel::show_unavailable(
+                        ui,
+                        &mut self.pcsx2_controller,
+                        id,
+                        target,
+                        &line,
+                    );
+                }
+            }
+        }
+        if super::duckstation_style::DUCKSTATION_STYLES_SHOWN
+            && super::duckstation_style::applies_to_platform(&game.platform)
+        {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture style")
+                .id_salt(("v2_duckstation_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::duckstation_style::show(
+                        ui,
+                        &mut self.duckstation_style,
+                        id,
+                        &game.archive.absolute_path,
+                    )
+                });
+        }
+        if super::ps2_style::PS2_STYLES_SHOWN
+            && super::ps2_style::applies_to_platform(&game.platform)
+        {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture style")
+                .id_salt(("v2_ps2_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::ps2_style::show(
+                        ui,
+                        &mut self.ps2_style,
+                        id,
+                        &game.archive.absolute_path,
+                        &game.title,
+                    )
+                });
+        }
+    }
+
+    /// Remembers the first cards of the list shown, for the next start,
+    /// once the list is complete and answered for a view a start opens with.
+    /// Written once per library read and view, off this thread.
+    fn remember_start_page(&mut self, indices: &Arc<Vec<usize>>) {
+        let library = &self.library;
+        let Some(stamp) = library.start_stamp.clone() else {
+            return;
+        };
+        let answered = self.browse_play.start_shown.is_none()
+            && !self.browse_play.keep_list_until_answer
+            && (library.games.len() <= IMMEDIATE_FILTER_LIMIT
+                || (self.filter_dirty.is_none()
+                    && !self.filter_inflight
+                    && self.browse_play.applied_generation == Some(self.filter_generation)));
+        if !answered || !library.settled() || library.results_failed() {
+            return;
+        }
+        let Some(view) = super::start_page::view_of(
+            &self.filter,
+            self.one_per_game.view.enabled,
+            self.collections.scoped().is_some(),
+        ) else {
+            return;
+        };
+        let key = (stamp.clone(), view.clone(), indices.len());
+        if self.browse_play.remembered_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.browse_play.remembered_for = Some(key);
+        let remembered = super::start_page::Remembered {
+            stamp,
+            view,
+            total: indices.len(),
+            ids: (indices.iter())
+                .take(super::start_page::PAGE)
+                .filter_map(|&index| library.games.get(index))
+                .map(|game| game.archive.id)
+                .collect(),
+            systems: self.browse_play.systems_measured,
+        };
+        let Some(target) = super::start_page::file() else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("start-page".into())
+            .spawn(move || {
+                if let Err(error) = super::start_page::write_to(&target, &remembered) {
+                    log::debug!("gui_v2 library: the start page was not remembered: {error}");
+                }
+            });
+    }
+
+    /// The one answer for a game whose catalogue results are still being
+    /// read, wherever its Play is shown (Library card, Game details): Play
+    /// can be pressed now and is remembered; the usual rules decide once the
+    /// results are in. No readiness check starts without them.
+    pub(super) fn pending_play(this: &mut Self, ui: &mut egui::Ui, id: i64, width: f32) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        // Another game selected meanwhile drops its press; this one notes
+        // that its card is still in front.
+        remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            false,
+            false,
+            std::time::Instant::now(),
+            pass,
+            card_in_front(ui),
+        );
+        if this.browse_play.play_after_checks.is_some() {
+            ui.horizontal(|ui| {
+                super::busy_symbol::show(ui);
+                ui.label(RichText::new(PLAY_AFTER_CHECKS).strong());
+            });
+            if ui
+                .add_sized([width, 34.0], egui::Button::new("Cancel"))
+                .clicked()
+            {
+                this.browse_play.play_after_checks = None;
+            }
+            return;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(width, 40.0)),
+            )
+            .clicked()
+        {
+            remember_play(
+                &mut this.browse_play.play_after_checks,
+                id,
+                std::time::Instant::now(),
+                pass,
+            );
+        }
+        pending_line(ui, PLAY_WAITS_FOR_CATALOGUE);
+    }
+
+    /// After the catalogue results: a Play remembered on this game starts
+    /// here, by the usual rules, or asks (see [`remembered_play_step`]).
+    /// The route to go to, if it starts.
+    pub(super) fn remembered_play_now(
+        this: &mut Self,
+        ui: &mut egui::Ui,
+        id: i64,
+        view: &super::launch_readiness_summary::CompactReadiness,
+    ) -> Option<Route> {
+        let step = remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            !view.pending && !view.spinner,
+            view.play_enabled,
+            std::time::Instant::now(),
+            ui.ctx().cumulative_pass_nr(),
+            card_in_front(ui),
+        );
+        if step == RememberedStep::Ask {
+            this.browse_play.play_checked_note = Some((id, PLAY_AFTER_LONG_CHECK));
+        } else if (this.browse_play.play_checked_note).is_some_and(|(game, _)| game != id) {
+            this.browse_play.play_checked_note = None;
+        }
+        if let Some((_, note)) = this.browse_play.play_checked_note {
+            ui.label(RichText::new(note).strong());
+        }
+        (step == RememberedStep::Start)
+            .then(|| {
+                this.native_workflows.as_mut()?.readiness_action_route(
+                    ui.ctx(),
+                    super::launch_readiness_summary::ReadinessAction::Play,
+                    id,
+                )
+            })
+            .flatten()
     }
 
     /// The game's real launch readiness with its one primary button (Play
@@ -2486,6 +3390,8 @@ impl App {
     ) {
         use super::launch_readiness_summary::{self as readiness, CompactChoice};
         let id = game.archive.id;
+        // A remembered Play that may start now (see `play_after_checks`).
+        let mut start_remembered = None;
         let details = if game.is_preservation_only() {
             ui.add(
                 egui::Label::new(
@@ -2542,9 +3448,14 @@ impl App {
                         .on_hover_text(super::tool_pages::rpcs3_installed::RPCS3_MISSING_GUIDANCE)
                         .clicked()
                 {
+                    super::setup_target::request(ui.ctx(), "RPCS3");
                     this.go(Route::Section(Section::Emulators));
                 }
             }
+            ui.add_sized([width, 34.0], egui::Button::new("Game details"))
+                .clicked()
+        } else if game.checks_pending {
+            Self::pending_play(this, ui, id, width);
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else {
@@ -2582,6 +3493,32 @@ impl App {
                 let result = CheckedReadiness::from_compact(&view);
                 this.browse_play.readiness.record(game, result);
             }
+            // A Play remembered while the catalogue match was checked: once
+            // the answer is final, today's rules decide; after a long wait the
+            // person is asked instead.
+            let step = remembered_play_step(
+                &mut this.browse_play.play_after_checks,
+                id,
+                !view.pending && !view.spinner,
+                view.play_enabled,
+                std::time::Instant::now(),
+                ui.ctx().cumulative_pass_nr(),
+                card_in_front(ui),
+            );
+            if step == RememberedStep::Ask {
+                this.browse_play.play_checked_note = Some((id, PLAY_AFTER_LONG_CHECK));
+            } else if (this.browse_play.play_checked_note).is_some_and(|(game, _)| game != id) {
+                this.browse_play.play_checked_note = None;
+            }
+            if let Some((_, note)) = this.browse_play.play_checked_note {
+                ui.label(RichText::new(note).strong());
+            }
+            if step == RememberedStep::Start
+                && let Some(route) =
+                    workflows.readiness_action_route(ui.ctx(), readiness::ReadinessAction::Play, id)
+            {
+                start_remembered = Some(route);
+            }
             let rows = if tight { 2 } else { 3 };
             if let Some(note) = workflows.copies_changed_note(id) {
                 ui.colored_label(crate::ui::theme::warning(ui), note);
@@ -2589,6 +3526,9 @@ impl App {
             match readiness::show_compact(ui, &view, width, rows, Some("Game details")) {
                 Some(CompactChoice::Trailing) => true,
                 Some(CompactChoice::Action(action)) => {
+                    if action == readiness::ReadinessAction::Play {
+                        this.browse_play.play_checked_note = None;
+                    }
                     if let Some(route) = workflows.readiness_action_route(ui.ctx(), action, id) {
                         this.go(route);
                     }
@@ -2604,6 +3544,13 @@ impl App {
         };
         if details {
             this.go(Route::Game(id));
+        } else if let Some(route) = start_remembered {
+            this.go(route);
+        }
+        // A game whose folder is not there: one button to the page that
+        // lists the game folders, on the card as on the game page.
+        if game.drive_mark().is_some() && ui.button(OPEN_GAME_FOLDERS).clicked() {
+            this.go(Route::LibraryFolders);
         }
         this.surprise_retry_offer(ui, game);
         if !game.no_file_launch() && !library_compact(ui.ctx()) && theme::blue_profile(ui) {
@@ -2651,23 +3598,111 @@ impl App {
                     ui.label("This can take a moment for a large library. Nothing is being changed.");
                 } else if library_empty {
                     ui.label(theme::section_title("No games have been added yet"));
-                    ui.label("Add a game folder in Sources & Providers, then scan it into the existing library.");
-                    if browse_primary(ui, "Open Sources") {
-                        self.go(Route::Section(Section::Sources));
+                    ui.label("Choose the folder your games are in. EmuWiz adds it and looks through it for you.");
+                    if browse_primary(ui, "Add a game folder") {
+                        self.quick_target(super::quick_actions::QuickTarget::AddFolder);
                     }
                 } else {
-                    ui.label(theme::section_title("No games match"));
-                    ui.label("Try a different search or system, or clear what you have chosen.");
-                    if ui.button("Clear search and system").clicked() {
-                        self.filter = Filter {
-                            list: self.filter.list,
-                            sort: self.filter.sort,
-                            ..Default::default()
-                        };
+                    if !self.loaded {
+                        // Still reading: the list may yet fill in, so nobody
+                        // is sent to clear anything for nothing.
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(theme::section_title("Still reading your game list…"));
+                        });
+                        ui.label("Games are added to the list as they are read. Nothing is being changed.");
+                        return;
                     }
+                    ui.label(theme::section_title("No games match"));
+                    let hidden_missing = match self.filter.platform.as_str() {
+                        "" => self.library.known_missing.values().sum(),
+                        platform => self.library.known_missing.get(platform).copied().unwrap_or(0),
+                    };
+                    for line in hidden_by(&self.filter, hidden_missing) {
+                        ui.label(line);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if narrowed(&self.filter) && ui.button("Clear these choices").clicked() {
+                            clear_narrowing(&mut self.filter);
+                        }
+                        if hidden_missing > 0
+                            && !self.filter.shows_missing()
+                            && ui.button("Show missing games").clicked()
+                        {
+                            self.filter.show_missing = true;
+                        }
+                    });
                 }
             });
     }
+}
+
+/// What is hiding the games when the list is empty, in plain words, one line
+/// each: the search, the system and every other choice that narrows the list,
+/// and the missing games that are left out. Empty when nothing narrows it.
+pub(super) fn hidden_by(filter: &Filter, hidden_missing: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let search = filter.search.trim();
+    if !search.is_empty() {
+        lines.push(format!(
+            "Your search \u{201c}{search}\u{201d} matches none of them."
+        ));
+    }
+    if !filter.platform.is_empty() {
+        lines.push(format!(
+            "Only {} is shown.",
+            archivefs_core::platform::display_name_for(&filter.platform)
+        ));
+    }
+    match filter.readiness {
+        ReadinessFilter::All => {}
+        other => lines.push(format!(
+            "Only games marked \u{201c}{}\u{201d} are shown.",
+            other.label()
+        )),
+    }
+    if filter.unverified_only {
+        lines.push("Only games not yet verified are shown.".into());
+    }
+    if filter.installed_only {
+        lines.push(format!(
+            "Only \u{201c}{INSTALLED_FILTER}\u{201d} games are shown."
+        ));
+    }
+    if hidden_missing > 0 && !filter.shows_missing() {
+        lines.push(format!(
+            "{} missing {} left out. Their records are kept.",
+            thousands(hidden_missing),
+            if hidden_missing == 1 {
+                "game is"
+            } else {
+                "games are"
+            }
+        ));
+    }
+    if lines.is_empty() {
+        lines.push("Nothing in the list fits what you have chosen.".into());
+    }
+    lines
+}
+
+/// Whether any choice besides the missing games narrows the list.
+fn narrowed(filter: &Filter) -> bool {
+    !filter.search.trim().is_empty()
+        || !filter.platform.is_empty()
+        || filter.readiness != ReadinessFilter::All
+        || filter.unverified_only
+        || filter.installed_only
+}
+
+/// Clears exactly the choices [`hidden_by`] names; the chosen sorting, the
+/// list or grid view and everything else stay.
+fn clear_narrowing(filter: &mut Filter) {
+    filter.search.clear();
+    filter.platform.clear();
+    filter.readiness = ReadinessFilter::All;
+    filter.unverified_only = false;
+    filter.installed_only = false;
 }
 
 /// A toolbar on/off control: a real button, so the unselected state matches
@@ -2699,11 +3734,11 @@ pub(super) fn retired_note(library: &super::library::Library) -> Option<(String,
     };
     Some((
         format!(
-            "{} older records not listed: their library location was removed and the files are no longer there.",
+            "{} older records not listed",
             thousands(library.retired.len())
         ),
         format!(
-            "Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
+            "Their library location was removed. Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
             thousands(count(Retirement::UnresolvedCopies)),
             thousands(count(Retirement::NotFoundAnywhere))
         ),
@@ -2935,5 +3970,169 @@ mod favourite_star_placement_tests {
         let mark = selection_mark_rect(row);
         let star_top = row.center().y - 14.0;
         assert!(star_top > mark.bottom(), "{star_top} vs {}", mark.bottom());
+    }
+}
+
+/// The letter buttons; the position of the one clicked.
+fn alpha_buttons(ui: &mut egui::Ui, first: &[Option<usize>; ALPHA_BUCKETS]) -> Option<usize> {
+    alpha_row(ui, first, true).0
+}
+
+/// The letters row, laid out the same whether `visible` or not, and the
+/// rect of its buttons: the place the early page keeps for it is exactly
+/// the room the letters take.
+fn alpha_row(
+    ui: &mut egui::Ui,
+    first: &[Option<usize>; ALPHA_BUCKETS],
+    visible: bool,
+) -> (Option<usize>, egui::Rect) {
+    let mut jump = None;
+    let row = ui.horizontal_wrapped(|ui| {
+        if !visible {
+            ui.set_invisible();
+        }
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        // 28 letters fit one row in a 1280 window only with slim buttons.
+        ui.spacing_mut().button_padding.x = 3.0;
+        ui.spacing_mut().interact_size.x = 20.0;
+        for (bucket, position) in first.iter().enumerate() {
+            let button = egui::Button::new(RichText::new(bucket_label(bucket)).strong())
+                .min_size(egui::vec2(20.0, 24.0));
+            let response = ui
+                .add_enabled(position.is_some(), button)
+                .on_hover_text(format!("Jump to {}", bucket_label(bucket)));
+            if response.clicked() {
+                jump = *position;
+            }
+        }
+    });
+    ui.add_space(theme::SPACE_XS);
+    (jump, row.response.rect)
+}
+
+/// While the first cards show: the letters' place, holding the note, so the
+/// cards do not move down when the letters arrive.
+fn start_page_letters_place(ui: &mut egui::Ui) {
+    // The letters themselves, invisible, in the same layout as the real
+    // row: an extra container around them took one more line of spacing.
+    let (_, place) = alpha_row(ui, &[None; ALPHA_BUCKETS], false);
+    // One line, never taller than the letters it holds the place of: a
+    // wrapped note moved the cards when the letters arrived. The whole
+    // note is on hover when the line is cut short.
+    // Painted, not added: a second widget in the same place took more room
+    // than the letters and moved the cards when they arrived.
+    let note = egui::WidgetText::from(
+        RichText::new(START_PAGE_NOTE)
+            .size(theme::METADATA_SIZE)
+            .color(theme::SECONDARY_TEXT),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        place.width(),
+        egui::TextStyle::Body,
+    );
+    let at = egui::pos2(place.left(), place.center().y - note.size().y / 2.0);
+    ui.painter().galley(at, note, theme::SECONDARY_TEXT);
+    ui.interact(place, ui.id().with("start_page_note"), egui::Sense::hover())
+        .on_hover_text(START_PAGE_NOTE);
+}
+
+/// The place kept for the wide layout's systems rows: the remembered
+/// height when it is a sensible one (finite, 0 to 400 px), else one row.
+pub(super) fn reserved_systems_height(remembered: f32, one_row: f32) -> f32 {
+    if remembered.is_finite() && (0.0..=400.0).contains(&remembered) {
+        remembered
+    } else {
+        one_row
+    }
+}
+
+/// "Counting your games…" in the same row as the count that follows, button
+/// included, so the cards do not move down when the number arrives.
+fn counting_row(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(COUNTING_GAMES).strong());
+        ui.add_enabled(false, egui::Button::new("How your library adds up").small());
+    });
+}
+
+#[cfg(test)]
+mod empty_list_tests {
+    use super::*;
+
+    #[test]
+    fn a_search_alone_is_named_and_nothing_else() {
+        let filter = Filter {
+            search: "zelda".into(),
+            ..Default::default()
+        };
+        let lines = hidden_by(&filter, 0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("zelda"));
+        assert!(narrowed(&filter));
+    }
+
+    #[test]
+    fn a_system_alone_is_named() {
+        let filter = Filter {
+            platform: "PSX".into(),
+            ..Default::default()
+        };
+        let lines = hidden_by(&filter, 0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("Only "));
+    }
+
+    #[test]
+    fn a_readiness_view_is_named_by_its_own_word() {
+        let filter = Filter {
+            readiness: ReadinessFilter::NeedsAttention,
+            ..Default::default()
+        };
+        let lines = hidden_by(&filter, 0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Needs attention"));
+    }
+
+    #[test]
+    fn missing_games_left_out_are_counted_and_not_called_a_choice() {
+        let filter = Filter::default();
+        let lines = hidden_by(&filter, 3);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("3 missing games are left out"));
+        assert!(!narrowed(&filter), "nothing to clear, only to show");
+        // Shown already: not named.
+        let shown = Filter {
+            show_missing: true,
+            ..Default::default()
+        };
+        assert!(hidden_by(&shown, 3)[0].contains("Nothing in the list"));
+        assert!(hidden_by(&filter, 1)[0].starts_with("1 missing game is left out"));
+    }
+
+    #[test]
+    fn several_choices_are_all_named_and_clearing_resets_exactly_those() {
+        let mut filter = Filter {
+            search: "mario".into(),
+            platform: "NES".into(),
+            readiness: ReadinessFilter::Ready,
+            unverified_only: true,
+            installed_only: true,
+            list: true,
+            sort: SortOrder::LargestFirst,
+            show_missing: true,
+            ..Default::default()
+        };
+        assert_eq!(hidden_by(&filter, 0).len(), 5);
+        clear_narrowing(&mut filter);
+        assert!(!narrowed(&filter));
+        assert!(filter.list);
+        assert_eq!(filter.sort, SortOrder::LargestFirst);
+        assert!(filter.show_missing);
+        assert_eq!(
+            hidden_by(&filter, 0),
+            vec!["Nothing in the list fits what you have chosen.".to_string()]
+        );
     }
 }

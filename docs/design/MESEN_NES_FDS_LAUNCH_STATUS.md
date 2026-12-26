@@ -139,7 +139,7 @@ Focused existing-binary regressions were rerun with private HOME/XDG/TMP/PATH:
 18 core and 2 Blue tests passed. This is a source-only documentation follow-up,
 not a new native build or runtime emulator certification. Fresh source,
 release metadata, binary hashes, logs and independent review are retained in
-`/home/davedap/emuwiz-audit-ledger/2026-10-18-mesen-native-contract/`.
+`/home/user/emuwiz-audit-ledger/2026-10-18-mesen-native-contract/`.
 
 ## Blue Play enabled for NES (issue #365, NATIVE-753, 2026-12-04)
 

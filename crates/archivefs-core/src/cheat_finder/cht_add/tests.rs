@@ -329,6 +329,41 @@ fn a_cheat_is_switched_in_the_players_own_file_and_undone_after_play() {
     assert_eq!(named(&back[0].1), "Mine (on)");
 }
 
+/// A file the player wrote: several switches, undone newest first, leave it as
+/// it was to the last byte, line ends, notes and spacing included. The older
+/// one waits for the newer one and says so.
+#[test]
+fn several_switches_undone_newest_first_give_back_the_exact_file() {
+    let own = "# my notes\r\ncheats = 2\r\n\r\ncheat0_desc = \"Mine\"\r\n\
+               cheat0_code = \"AAAA-AAAA\"\r\ncheat0_enable=true\r\n\r\n\
+               cheat1_desc = \"Other\"\r\ncheat1_code = \"BBBB-BBBB\"\r\n\
+               cheat1_enable   =   \"false\"\r\n";
+    let bench = bench(Some(own));
+    let switch = |index, on| {
+        let shown = cheats_of(&bench.place).unwrap();
+        switch(&bench.place, &shown, index, on, &bench.data, &|_| Ok(())).unwrap()
+    };
+    let (older, newer) = (switch(0, false), switch(1, true));
+    let both = bench.now();
+    assert_ne!(both, own);
+    let why = native_undo::undo(&bench.data, &older, &|_| Ok(())).unwrap_err();
+    assert!(why.contains("Undo that one first"), "{why}");
+    assert_eq!(bench.now(), both);
+    bench.undo(&newer);
+    bench.undo(&older);
+    assert_eq!(bench.now(), own);
+}
+
+#[test]
+fn a_cheat_without_an_on_or_off_line_is_left_alone_and_explained() {
+    let own = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AAAA-AAAA\"\n";
+    let bench = bench(Some(own));
+    let shown = cheats_of(&bench.place).unwrap();
+    let why = switch(&bench.place, &shown, 0, true, &bench.data, &|_| Ok(())).unwrap_err();
+    assert!(why.contains("does not say whether"), "{why}");
+    assert_eq!(bench.now(), own);
+}
+
 /// The command line of earlier versions made new files in a folder named after
 /// the core's file; those are offered too, and the Cheat Finder's own are not.
 #[test]

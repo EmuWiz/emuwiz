@@ -179,19 +179,15 @@ pub fn discover_retroarch_overrides(
                 .then(|| value.trim().trim_matches('"').to_string())
         })
         .last();
-    let root = match configured.as_deref() {
-        None | Some("") | Some("default") => real_config_path
-            .parent()
-            .map(|parent| parent.join("config")),
-        Some(value) => match expand_directory(value, home) {
-            Ok(path) => Some(path),
-            Err(reason) => {
-                discovery.configuration_problem = Some(format!(
-                    "RetroArch's settings set rgui_config_directory to {value:?}, which EmuWiz cannot use ({reason}), so cheats are unavailable. The game still launches normally."
-                ));
-                return discovery;
-            }
-        },
+    let root = match override_root(real_config_path, configured.as_deref(), home) {
+        Ok(root) => root,
+        Err(reason) => {
+            discovery.configuration_problem = Some(format!(
+                "RetroArch's settings set rgui_config_directory to {:?}, which EmuWiz cannot use ({reason}), so cheats are unavailable. The game still launches normally.",
+                configured.unwrap_or_default()
+            ));
+            return discovery;
+        }
     };
     let Some(root) = root else {
         discovery.configuration_problem =
@@ -266,8 +262,8 @@ fn can_be_file_name(name: &str) -> bool {
 /// The names of the override files RetroArch applies over `retroarch.cfg`
 /// for `content_path` started with `core_library_name`, in the order it
 /// applies them, each later one over the earlier: the core's, the content
-/// folder's, the game's. A name that comes twice is read once, where it
-/// first comes.
+/// folder's, the game's. RetroArch loads a name that comes twice at both
+/// places, so its last place counts: it is listed once, there.
 pub(crate) fn override_names(core_library_name: &str, content_path: &Path) -> Vec<String> {
     let content_folder = content_path
         .parent()
@@ -279,9 +275,8 @@ pub(crate) fn override_names(core_library_name: &str, content_path: &Path) -> Ve
         .and_then(|n| n.rsplit_once('.').map(|(stem, _)| stem).or(Some(n)));
     let mut names = vec![core_library_name.to_string()];
     for name in [content_folder, content_stem].into_iter().flatten() {
-        if !names.iter().any(|known| known == name) {
-            names.push(name.to_string());
-        }
+        names.retain(|known| known != name);
+        names.push(name.to_string());
     }
     names
 }
@@ -315,6 +310,145 @@ pub(crate) fn override_layers(
         layers.push((path, text));
     }
     Ok(layers)
+}
+
+/// The folder RetroArch keeps its override files in: `configured` (its
+/// `rgui_config_directory`), or `config/` beside the settings file when that
+/// is not set. A value that cannot be resolved is an error, never guessed.
+pub(crate) fn override_root(
+    settings_file: &Path,
+    configured: Option<&str>,
+    home: Option<&Path>,
+) -> Result<Option<PathBuf>, &'static str> {
+    match configured {
+        None | Some("") | Some("default") => {
+            Ok(settings_file.parent().map(|parent| parent.join("config")))
+        }
+        Some(value) => expand_directory(value, home).map(Some),
+    }
+}
+
+/// A settings value without quotes or a trailing `#` comment.
+fn setting_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return rest[..end].to_string();
+    }
+    raw.split('#').next().unwrap_or("").trim().to_string()
+}
+
+/// One RetroArch settings file's text, read into its settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SettingsLayer {
+    from: PathBuf,
+    values: std::collections::HashMap<String, String>,
+    /// Settings it gives two different values.
+    contradicted: Vec<String>,
+    /// It takes in other files, which are not read.
+    includes: bool,
+}
+
+impl SettingsLayer {
+    /// Reads `text` of the file `from`, keeping only the settings in `keys`.
+    pub(crate) fn read(from: &Path, text: &str, keys: &[&str]) -> Self {
+        let mut layer = Self {
+            from: from.to_path_buf(),
+            ..Self::default()
+        };
+        // A leading UTF-8 byte-order mark must not hide the first line's key.
+        for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
+            let line = line.trim();
+            if line.starts_with("#include") || line.starts_with("#reference") {
+                layer.includes = true;
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim().to_string(), setting_value(value));
+            if !keys.contains(&key.as_str()) {
+                continue;
+            }
+            if let Some(previous) = layer.values.insert(key.clone(), value.clone())
+                && previous != value
+                && !layer.contradicted.contains(&key)
+            {
+                layer.contradicted.push(key);
+            }
+        }
+        layer
+    }
+
+    /// Whether the file says anything about the settings it was read for, or
+    /// takes in files that could.
+    pub(crate) fn has_a_say(&self) -> bool {
+        self.includes || !self.values.is_empty()
+    }
+}
+
+/// The settings RetroArch uses for one start: its settings file, then the
+/// override files of that start over it, in the order [`override_names`]
+/// gives them. The last file that sets something wins.
+pub(crate) struct EffectiveSettings<'a>(pub(crate) Vec<&'a SettingsLayer>);
+
+impl EffectiveSettings<'_> {
+    /// The value in use and the file it comes from; `None` when no file sets it.
+    pub(crate) fn get(&self, key: &str) -> Option<(&str, &Path)> {
+        self.0.iter().rev().find_map(|layer| {
+            let value = layer.values.get(key)?;
+            Some((value.as_str(), layer.from.as_path()))
+        })
+    }
+
+    /// The files that take in others that are not read: what they set is unknown.
+    pub(crate) fn with_includes(&self) -> impl Iterator<Item = &Path> {
+        let with = self.0.iter().filter(|layer| layer.includes);
+        with.map(|layer| layer.from.as_path())
+    }
+
+    /// The settings one file gives two different values, with that file.
+    pub(crate) fn contradicted(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.0.iter().flat_map(|layer| {
+            let keys = layer.contradicted.iter();
+            keys.map(move |key| (key.as_str(), layer.from.as_path()))
+        })
+    }
+}
+
+/// Every override file in the core's folder `core_dir`: the name RetroArch
+/// finds it by, and its text or why it cannot be read safely.
+#[allow(clippy::type_complexity)]
+pub(crate) fn override_files(
+    core_dir: &Path,
+) -> Result<Vec<(String, PathBuf, Result<String, String>)>, String> {
+    let unreadable = |error: std::io::Error| {
+        format!(
+            "RetroArch's settings folder {} could not be read ({error})",
+            core_dir.display()
+        )
+    };
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(core_dir).map_err(unreadable)? {
+        let path = entry.map_err(unreadable)?.path();
+        // A game whose name is not text is never matched to a file by name.
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some(name) = name.and_then(|name| name.strip_suffix(".cfg")) else {
+            continue;
+        };
+        let text = match examine(&path) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => continue,
+            Err(reason) => Err(format!(
+                "RetroArch's settings file {} could not be read safely ({reason})",
+                path.display()
+            )),
+        };
+        files.push((name.to_string(), path.clone(), text));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
 }
 
 /// Expands RetroArch's `~` for a directory value. Other shortcuts (`:` is the

@@ -125,6 +125,49 @@ pub fn icons(bytes: &[u8]) -> Vec<super::vmu::VmuIcon> {
         .collect()
 }
 
+/// The most an icon file of a folder card may be (real ones are a few KB).
+const FOLDER_ICON_MOST: u64 = 512 * 1024;
+
+/// The picture of every save in a PCSX2 folder card, drawn from the save
+/// folder's `icon.sys` and the icon file it names. Only plain files of
+/// bounded size are read (a link or an oversized file is passed over), and
+/// nothing is written.
+pub fn folder_icons(path: &Path) -> Vec<super::vmu::VmuIcon> {
+    let plain = |file: &Path, most: u64| -> Option<Vec<u8>> {
+        let metadata = fs::symlink_metadata(file).ok()?;
+        (metadata.is_file() && metadata.len() <= most)
+            .then(|| fs::read(file).ok())
+            .flatten()
+    };
+    let Ok(entries) = fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut names: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|(name, folder)| {
+            let sys = plain(&folder.join("icon.sys"), 4096)?;
+            let file = super::ps2_icon::icon_file_name(&sys)?;
+            // The name comes from the save: only a bare file name is used.
+            if file.contains('/') || file.contains('\\') || file == ".." || file == "." {
+                return None;
+            }
+            let data = plain(&folder.join(&file), FOLDER_ICON_MOST)?;
+            super::ps2_icon::render(&name, &data)
+        })
+        .collect()
+}
+
 pub(super) fn icon_sys_title(icon_sys: &[u8]) -> Option<String> {
     if !icon_sys.starts_with(b"PS2D") {
         return None;

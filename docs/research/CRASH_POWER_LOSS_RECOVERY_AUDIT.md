@@ -2,7 +2,7 @@
 
 Date: 2026-09-20
 Authoritative base: `41c9a645464a3fec9fa68cad7de78cfadd19cf12`
-Worktree: `/home/davedap/emuwiz-crash-recovery-audit`
+Worktree: `/home/user/emuwiz-crash-recovery-audit`
 Branch: `research/crash-recovery-transactions`
 
 This is an audit only. No GUI, production Rust, ROM, or media files were changed. No machine reboot or power-off test was attempted. The worktree started clean and the only committed change is this document.
@@ -158,7 +158,7 @@ The existing SQLite catalogue was inspected read-only without hashing the librar
 
 ## Validation record
 
-With `CARGO_TARGET_DIR=/home/davedap/.cache/emuwiz-cargo-target` and `CARGO_INCREMENTAL=0`:
+With `CARGO_TARGET_DIR=/home/user/.cache/emuwiz-cargo-target` and `CARGO_INCREMENTAL=0`:
 
 * rename_apply unit filter: 123 passed;
 * shared_transaction unit filter: 29 passed;

@@ -336,3 +336,40 @@ fn the_mods_page_never_lists_the_child_journals_at_all() {
     );
     assert!(history.receipts.is_empty(), "{:?}", history.receipts);
 }
+
+/// The page reloads this list every few seconds. A player without DuckStation
+/// records must not have the buttons below it move for that moment: a click
+/// on Undo was lost that way (real session, 2026-12-24).
+#[test]
+fn a_reload_of_an_empty_list_never_costs_a_click_below_it() {
+    let world = World::new();
+    let library = library_with(&world);
+    let ctx = egui::Context::default();
+    let frame = |loading: bool, events: Vec<egui::Event>| {
+        let mut seen = None;
+        let raw = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show(ui, &[], &library, loading, &mut false);
+                seen = Some(ui.button("Undo below"));
+            });
+        });
+        seen.unwrap()
+    };
+    let still = frame(false, Vec::new());
+    let reloading = frame(true, Vec::new());
+    assert_eq!((still.id, still.rect), (reloading.id, reloading.rect));
+    let at = still.rect.center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(false, vec![egui::Event::PointerMoved(at)]);
+    frame(true, vec![button(true)]);
+    assert!(frame(false, vec![button(false)]).clicked());
+}

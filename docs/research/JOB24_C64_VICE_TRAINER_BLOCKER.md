@@ -97,7 +97,7 @@ No launch/memory-write candidate exists requiring independent safety review;
 that review and normal CI remain required for the eventual implementation.
 Documentation validation uses scope, boundary and whitespace checks.
 
-Dedicated worktree: `/home/davedap/emuwiz-job24-c64-vice-20261025`;
+Dedicated worktree: `/home/user/emuwiz-job24-c64-vice-20261025`;
 branch: `job24/c64-vice-trainer`. Cargo metadata was read through `cargo-iso`
 to register its dedicated target
 `~/.cache/emuwiz-cargo-targets/emuwiz-job24-c64-vice-20261025-80ea7e4173c3`;

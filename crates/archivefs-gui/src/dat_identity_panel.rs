@@ -146,7 +146,11 @@ pub(crate) struct DatIdentityPresentation {
 /// how far to trust it. It never claims more certainty than the state itself
 /// carries - a probable/filename-only/ambiguous match says so explicitly.
 pub(crate) fn explain_verification(state: &DatVerificationState) -> String {
+    use archivefs_core::dat::dim_contents as dim;
     match state {
+        DatVerificationState::VerifiedSingleMatch { algorithm } if algorithm == dim::ALGORITHM => {
+            format!("{} {}", dim::VERIFIED, dim::VERIFIED_DETAIL)
+        }
         DatVerificationState::VerifiedSingleMatch { algorithm } => format!(
             "Exactly one catalogue entry matched this file's {algorithm} hash. This is a \
              cryptographically verified match."
@@ -214,7 +218,19 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
         ),
         DatVerificationState::VerifiedSingleMatch { .. } => (
             DatIdentityStatus::Verified,
-            explain_verification(&summary.verification_state),
+            match &summary.person_choice {
+                Some(choice) => format!(
+                    "The contents match exactly; you chose the title. The same contents are \
+                     listed under {} entries, so EmuWiz did not pick between them.",
+                    choice.offered.len()
+                ),
+                None if summary.cue_sheet_differs => format!(
+                    "{}. Every track of the disc is the catalogue's, byte for byte; the cue sheet \
+                     is text written by whatever tool made the copy, and it is left as it is.",
+                    archivefs_core::dat::library_identity_summary::CUE_SHEET_DIFFERS_WORDS
+                ),
+                None => explain_verification(&summary.verification_state),
+            },
         ),
         DatVerificationState::Probable => (
             DatIdentityStatus::LikelyMatch,
@@ -249,7 +265,7 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
         summary.verification_state,
         DatVerificationState::VerifiedSingleMatch { .. } | DatVerificationState::Probable
     ) {
-        summary.canonical.canonical_dat_name.clone()
+        summary.title_name().map(str::to_string)
     } else {
         None
     };
@@ -408,7 +424,8 @@ pub(crate) fn catalogue_name_check(
     current_basename: Option<&str>,
     summary: &LibraryDatIdentitySummary,
 ) -> CatalogueNameCheck {
-    if summary.is_no_match() || summary.is_ambiguous() {
+    // A MAME software list's entry is a short code, never a file name.
+    if summary.is_no_match() || summary.is_ambiguous() || summary.short_code().is_some() {
         return CatalogueNameCheck::Unknown;
     }
     let Some(catalogue_name) = summary
@@ -604,11 +621,20 @@ fn show_summary(
             if let Some(value) = &summary.source.source_revision {
                 rows.push(("Catalogue revision", value.clone()));
             }
-            if let Some(value) = &summary.canonical.canonical_dat_name {
+            if let Some(code) = summary.short_code() {
+                rows.push(("MAME short name", code.to_string()));
+            } else if let Some(value) = &summary.canonical.canonical_dat_name {
                 rows.push(("Canonical DAT name", value.clone()));
             }
             if let Some(value) = &summary.canonical.canonical_rom_name {
-                rows.push(("Canonical member", value.clone()));
+                rows.push((
+                    if summary.short_code().is_some() {
+                        "MAME short name (file)"
+                    } else {
+                        "Canonical member"
+                    },
+                    value.clone(),
+                ));
             }
             if let Some(value) = &summary.canonical.region {
                 rows.push(("Region", value.clone()));
@@ -735,9 +761,34 @@ pub(crate) fn show_dat_identity_section(
     if summaries.len() > 1 {
         let names = summaries
             .iter()
-            .filter_map(|summary| summary.canonical.canonical_dat_name.as_deref())
+            .filter_map(|summary| summary.title_name())
             .collect::<std::collections::BTreeSet<_>>();
-        if names.len() > 1 {
+        // Each of them verified the file by its exact content, and their names
+        // are those of one release.
+        let every_one_verified = summaries.iter().all(|summary| {
+            summary.canonical.canonical_dat_name.is_some()
+                && summary.verification_state.exact_match()
+                && summary.provenance_freshness == DatProvenanceFreshness::Current
+        });
+        let compatible = names.iter().all(|a| {
+            let mut others = names.iter();
+            others.all(|b| archivefs_core::dat::release_names::compatible_release_names(a, b))
+        });
+        if every_one_verified && compatible {
+            widgets::status_badge(
+                ui,
+                format!("Confirmed by {} catalogues", summaries.len()),
+                widgets::StatusTone::Success,
+            );
+            if names.len() > 1 {
+                ui.label("They write the game's name in their own way; it is the same release.");
+            }
+        } else if names.len() > 1
+            && !(compatible
+                && summaries.iter().all(|summary| {
+                    summary.title_name().is_none() || summary.verification_state.exact_match()
+                }))
+        {
             widgets::status_badge(
                 ui,
                 "Needs review · conflicting DAT sources",
@@ -812,6 +863,8 @@ mod tests {
 
     fn summary(state: DatVerificationState) -> LibraryDatIdentitySummary {
         LibraryDatIdentitySummary {
+            cue_sheet_differs: false,
+            person_choice: None,
             verification_state: state,
             source: archivefs_core::dat::library_identity_summary::DatSourceProvenance {
                 source_id: "source".into(),
@@ -1193,6 +1246,29 @@ mod tests {
     }
 
     #[test]
+    fn a_release_number_in_front_of_the_name_is_no_conflict() {
+        let mut first = summary(DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        });
+        first.canonical.canonical_dat_name = Some("MySims (World)".into());
+        let mut second = first.clone();
+        second.canonical.canonical_dat_name = Some("z017 - MySims (World)".into());
+        let (text, _) = render(Some("Some Game.zip"), &[first.clone(), second.clone()]);
+        assert!(!text.contains("conflicting DAT sources"));
+        assert!(!text.contains("review each source"));
+        assert!(text.contains("Confirmed by 2 catalogues"));
+        second.canonical.canonical_dat_name = Some("MySims (2007)(EA)".into());
+        let (text, _) = render(Some("Some Game.zip"), &[first.clone(), second.clone()]);
+        assert!(text.contains("Confirmed by 2 catalogues"));
+        assert!(text.contains("the same release"));
+
+        // One of them did not verify it.
+        second.verification_state = DatVerificationState::Probable;
+        let (text, _) = render(Some("Some Game.zip"), &[first, second]);
+        assert!(text.contains("conflicting DAT sources"));
+    }
+
+    #[test]
     fn multiple_agreeing_sources_are_multiple_not_conflicting() {
         let mut first = summary(DatVerificationState::VerifiedSingleMatch {
             algorithm: "SHA-1".into(),
@@ -1202,7 +1278,8 @@ mod tests {
         second.source.source_name = "Redump".into();
 
         let (text, _) = render(Some("Some Game.zip"), &[first, second]);
-        assert!(text.contains("Multiple DAT sources"));
+        assert!(text.contains("Confirmed by 2 catalogues"));
+        assert!(!text.contains("DAT sources ·"));
         assert!(!text.contains("conflicting DAT sources"));
     }
 
@@ -1348,6 +1425,24 @@ mod tests {
         let (text, _) = render(Some("Mystery Game.zip"), &[]);
         assert!(text.contains("Not checked yet"));
         assert!(!text.to_lowercase().contains("verified match"));
+    }
+
+    /// A MAME software list's entry is a short code: it never becomes "the
+    /// catalogue's name for this entry" nor a rename hint.
+    #[test]
+    fn a_software_list_entry_is_never_offered_as_the_catalogue_name() {
+        let mut s = summary(DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        });
+        s.source.ecosystem = Some(archivefs_core::dat::model::DatEcosystem::MAMESoftwareList);
+        s.canonical.canonical_rom_name = Some("panzakb.bin".into());
+        s.canonical.canonical_dat_name = Some("panzakb".into());
+        assert_eq!(
+            catalogue_name_check(Some("Panza Kick Boxing.bin"), &s),
+            CatalogueNameCheck::Unknown
+        );
+        assert_eq!(s.title_name(), None);
+        assert_eq!(s.short_code(), Some("panzakb"));
     }
 
     #[test]

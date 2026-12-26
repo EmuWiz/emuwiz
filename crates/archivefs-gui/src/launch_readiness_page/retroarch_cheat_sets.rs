@@ -1,6 +1,8 @@
 //! Cheat sets already on this computer for the RetroArch game on screen.
 //!
-//! This reuses what Cheats & Mods already retrieved: the trusted Libretro cheat
+//! First the cheat file RetroArch itself opens for this game (where EmuWiz's
+//! own additions go), for exactly the RetroArch and core on the card. Then the
+//! catalogue: this reuses what Cheats & Mods already retrieved: the trusted Libretro cheat
 //! catalogue in EmuWiz's cheat cache. Nothing here downloads, installs or
 //! writes; the lookup only reads the cached catalogue (whose files are checked
 //! against their recorded fingerprints by the cache inspection) and ranks its
@@ -13,8 +15,11 @@
 //! a hand-picked file uses: nothing is ticked, every cheat needs the player's
 //! review, and the launch re-checks the cheat file, core and settings.
 use super::retroarch_cheats::Choice;
+use archivefs_core::cheat_finder::native_export::{PlayedWith, core_own_name, look_at_file_in_use};
 use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
+use archivefs_core::emulator_environment::retroarch::{DiscoveryEnvironment, ProfileRef};
 use archivefs_core::launch::RetroArchLaunchRequest;
+use archivefs_core::launch::libretro_probe::ProbeLauncher;
 use archivefs_core::patch_manager::{
     CheatCandidate, CheatCandidateArchive, CheatCandidateClassification,
     CheatCandidateEvidenceKind, CheatCandidateOptions, CheatSourceFreshness,
@@ -22,10 +27,14 @@ use archivefs_core::patch_manager::{
     load_candidate_document, load_cheat_catalogue_snapshot, trusted_retroarch_cheat_sources,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Shown whenever there is no usable local catalogue.
 pub(super) const NO_CATALOGUE: &str = "No cheat catalogue has been retrieved on this computer yet. Get the Official Libretro cheat database in Cheats & Mods first; this page never downloads anything.";
+
+/// The cheats RetroArch would open for this game, on the card.
+pub(super) const IN_USE: &str = "Already in RetroArch for this game";
 
 /// What EmuWiz can and cannot say about the core's cheat support.
 pub(super) fn core_mechanism_note(core_stem: &str) -> String {
@@ -72,6 +81,50 @@ pub(super) struct Found {
     pub(super) stale: bool,
     pub(super) sets: Vec<LocalSet>,
     pub(super) truncated: bool,
+}
+
+/// The cheat file RetroArch opens for this game, as one card looked it up.
+pub(super) struct InRetroArch {
+    profile: ProfileRef,
+    core_stem: String,
+    /// `None`: there is no such file. The cheats are read, none is ticked.
+    pub(super) found: Result<Option<Choice>, String>,
+}
+
+impl InRetroArch {
+    fn is_for(&self, request: &RetroArchLaunchRequest) -> bool {
+        self.profile == request.profile && self.core_stem == request.core_stem
+    }
+}
+
+/// Everything one lookup found.
+pub(super) struct Looked {
+    pub(super) in_retroarch: Option<InRetroArch>,
+    pub(super) catalogue: Result<Found, String>,
+}
+
+/// Reads the cheat file RetroArch opens for `request`. Read-only; for a worker.
+pub(super) fn look_in_retroarch(
+    request: &RetroArchLaunchRequest,
+    environment: DiscoveryEnvironment,
+    own_name: &dyn Fn(&Path) -> Result<String, String>,
+) -> InRetroArch {
+    let with = PlayedWith {
+        profile: request.profile,
+        configuration: request.expected_configuration_file.clone(),
+        core_stem: request.core_stem.clone(),
+        content: request.selected_content_path.clone(),
+    };
+    let asked = request.clone();
+    let found = look_at_file_in_use(with, environment, own_name, move |file| {
+        Choice::load(&asked, file)
+    })
+    .and_then(Option::transpose);
+    InRetroArch {
+        profile: request.profile,
+        core_stem: request.core_stem.clone(),
+        found,
+    }
 }
 
 /// The identity the lookup ranks against: the verified launch identity only.
@@ -254,23 +307,37 @@ impl Key {
 pub(super) enum Lookup {
     #[default]
     NotChecked,
-    Checking(Key, Receiver<Result<Found, String>>),
-    Done(Key, Result<Found, String>),
+    Checking(Key, Receiver<Looked>),
+    Done(Key, Box<Looked>),
 }
 
 impl Lookup {
-    pub(super) fn start(&mut self, request: &RetroArchLaunchRequest, cache_root: Option<PathBuf>) {
+    pub(super) fn start(
+        &mut self,
+        request: &RetroArchLaunchRequest,
+        cache_root: Option<PathBuf>,
+        environment: Option<DiscoveryEnvironment>,
+        probe: Arc<dyn ProbeLauncher + Send + Sync>,
+    ) {
         let (sender, receiver) = mpsc::channel();
         let worker_request = request.clone();
         std::thread::spawn(move || {
-            let result = match cache_root.map_or_else(
+            let environment =
+                environment.unwrap_or_else(DiscoveryEnvironment::from_process_environment);
+            let in_retroarch = look_in_retroarch(&worker_request, environment, &|core| {
+                core_own_name(core, probe.as_ref())
+            });
+            let catalogue = match cache_root.map_or_else(
                 || default_cheat_source_cache_root().map_err(|_| NO_CATALOGUE.to_string()),
                 Ok,
             ) {
                 Ok(root) => discover(&worker_request, &root),
                 Err(error) => Err(error),
             };
-            let _ = sender.send(result);
+            let _ = sender.send(Looked {
+                in_retroarch: Some(in_retroarch),
+                catalogue,
+            });
         });
         *self = Self::Checking(Key::of(request), receiver);
     }
@@ -283,11 +350,12 @@ impl Lookup {
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return true,
-            Err(TryRecvError::Disconnected) => {
-                Err("The cheat-set lookup stopped without a result.".into())
-            }
+            Err(TryRecvError::Disconnected) => Looked {
+                in_retroarch: None,
+                catalogue: Err("The cheat-set lookup stopped without a result.".into()),
+            },
         };
-        *self = Self::Done(key.clone(), result);
+        *self = Self::Done(key.clone(), Box::new(result));
         false
     }
 
@@ -303,7 +371,7 @@ impl Lookup {
         }
     }
 
-    pub(super) fn result(&self) -> Option<&Result<Found, String>> {
+    pub(super) fn result(&self) -> Option<&Looked> {
         match self {
             Self::Done(_, result) => Some(result),
             _ => None,
@@ -332,7 +400,43 @@ pub(super) fn show(
     }
     let look;
     let mut chosen: Option<LocalSet> = None;
-    match state.cheat_sets.result() {
+    let mut in_use: Option<Choice> = None;
+    if let Some(looked) = state.cheat_sets.result() {
+        match (looked.in_retroarch.as_ref()).filter(|look| look.is_for(request)) {
+            Some(look) => match &look.found {
+                Ok(Some(choice)) => {
+                    ui.horizontal_wrapped(|ui| {
+                        let on = choice.rows.iter().filter(|row| row.on_by_default()).count();
+                        ui.label(format!(
+                            "{IN_USE} · {} cheat(s), {on} switched on there",
+                            choice.rows.len()
+                        ));
+                        if ui.button("Choose from these").clicked() {
+                            in_use = Some(choice.clone());
+                        }
+                        if ui.button("Switch them on or off in RetroArch").clicked() {
+                            state.open_cheats_mods = true;
+                        }
+                    });
+                }
+                Ok(None) => {
+                    ui.small("RetroArch has no cheat file for this game yet.");
+                }
+                Err(why) => {
+                    ui.label(why.as_str());
+                }
+            },
+            // The game's other core looked: this one reads another file.
+            None => {
+                ui.small(format!(
+                    "Press Look again here to see the cheats RetroArch already has for {}.",
+                    request.core_stem
+                ));
+            }
+        }
+    }
+    let catalogue = state.cheat_sets.result().map(|looked| &looked.catalogue);
+    match catalogue {
         None => {
             look = ui.button("Look for cheat sets on this computer").clicked();
         }
@@ -373,7 +477,11 @@ pub(super) fn show(
             look = ui.button("Look again").clicked();
         }
     }
-    if let (Some(set), Some(Ok(found))) = (chosen, state.cheat_sets.result()) {
+    if let Some(choice) = in_use {
+        state.cheats = Some(choice);
+        state.cheats_message = None;
+    }
+    if let (Some(set), Some(Ok(found))) = (chosen, catalogue) {
         match preview(request, found, &set) {
             Ok(choice) => {
                 state.cheats = Some(choice);
@@ -386,8 +494,12 @@ pub(super) fn show(
         }
     }
     if look {
-        state
-            .cheat_sets
-            .start(request, state.cheat_cache_root.clone());
+        let probe = (state.probe.clone()).unwrap_or_else(super::retroarch_cheats::production_probe);
+        state.cheat_sets.start(
+            request,
+            state.cheat_cache_root.clone(),
+            state.environment.clone(),
+            probe,
+        );
     }
 }

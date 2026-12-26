@@ -83,6 +83,11 @@ pub(crate) fn paint_accent_rule(painter: &egui::Painter, rect: egui::Rect) {
 
 /// A left-to-right gradient through `stops` (at least two).
 pub(crate) fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, stops: &[egui::Color32]) {
+    painter.add(gradient_shape(rect, stops));
+}
+
+/// The shape [`paint_gradient`] paints, to put into a reserved layer slot.
+pub(crate) fn gradient_shape(rect: egui::Rect, stops: &[egui::Color32]) -> egui::Shape {
     let mut mesh = egui::Mesh::default();
     let step = rect.width() / (stops.len().saturating_sub(1).max(1)) as f32;
     for (index, colour) in stops.iter().enumerate() {
@@ -95,7 +100,7 @@ pub(crate) fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, stops: &
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base + 2, base + 1, base + 3);
     }
-    painter.add(egui::Shape::mesh(mesh));
+    egui::Shape::mesh(mesh)
 }
 
 /// The soft coloured light around a panel.
@@ -116,7 +121,24 @@ pub(crate) fn hero_banner(
     subtitle: &str,
     picture: Option<egui::TextureId>,
 ) {
+    hero_banner_art(ui, title, subtitle, picture, None);
+}
+
+/// [`hero_banner`] with a page picture: a painted scene (one file per page,
+/// left ~45% left quiet for the words) right-aligned over at least 55% of the
+/// banner and faded into the panel. `None` (still decoding, or no picture)
+/// keeps the drawn scene, so the banner is never empty.
+pub(crate) fn hero_banner_art(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    picture: Option<egui::TextureId>,
+    art: Option<&egui::TextureHandle>,
+) {
     let background = ui.painter().add(egui::Shape::Noop);
+    let art_slot = ui.painter().add(egui::Shape::Noop);
+    // Reserved before the words are drawn, so the fade lies under them.
+    let fade_slot = ui.painter().add(egui::Shape::Noop);
     // A short window keeps its room for the page below.
     let short = ui.ctx().screen_rect().height() < 900.0;
     let inner = egui::Frame::new()
@@ -157,10 +179,44 @@ pub(crate) fn hero_banner(
             egui::StrokeKind::Inside,
         ),
     );
-    // The scene takes what the words leave free on the right. It starts
-    // past the words, so nothing is covered.
+    if let Some(texture) = art {
+        let size = texture.size_vec2();
+        // The banner is short: show most of the picture's height (its
+        // subject sits in the middle) and give it at least ~30% of the width.
+        let natural = rect.height() * size.x / size.y;
+        let shown = (natural / 0.72).max(rect.width() * 0.3).min(rect.width());
+        let image =
+            egui::Rect::from_min_max(egui::pos2(rect.right() - shown, rect.top()), rect.max);
+        let span = (rect.height() / (shown * size.y / size.x)).min(1.0);
+        let top = (0.46 - span / 2.0).clamp(0.0, 1.0 - span);
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(1.0, top + span));
+        let corners = egui::CornerRadius {
+            nw: 0,
+            sw: 0,
+            ..egui::CornerRadius::same(14)
+        };
+        let painter = ui.painter().clone();
+        let picture = egui::epaint::RectShape::filled(image, corners, egui::Color32::WHITE)
+            .with_texture(texture.id(), uv);
+        painter.set(art_slot, picture);
+        // Soften the picture's left edge into the panel.
+        let fade = egui::Rect::from_min_max(
+            image.min,
+            egui::pos2(image.left() + image.width() * 0.4, image.bottom()),
+        );
+        let base = blue::CARD_SURFACE_TOP;
+        painter.set(
+            fade_slot,
+            gradient_shape(
+                fade,
+                &[base, base.gamma_multiply(0.72), egui::Color32::TRANSPARENT],
+            ),
+        );
+    }
+    // The drawn scene takes what the words leave free on the right when
+    // there is no picture. It starts past the words, so nothing is covered.
     let words_end = rect.left() + 640.0;
-    if rect.right() - words_end > 180.0 {
+    if art.is_none() && rect.right() - words_end > 180.0 {
         let area = egui::Rect::from_min_max(egui::pos2(words_end, rect.top() + 1.0), rect.max);
         let mut scene = ui.new_child(egui::UiBuilder::new().max_rect(area));
         scene.set_clip_rect(ui.clip_rect());
@@ -263,6 +319,70 @@ pub(crate) fn card_frame<R>(
         })
 }
 
+/// A line of text that wraps inside the room it has, even when it holds a
+/// long word with no spaces (a folder path): such a word is broken at the
+/// edge instead of making the whole page wider than the window.
+pub(crate) fn wrapping_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    colour: egui::Color32,
+    strong: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(1.0);
+    let font = egui::FontId::proportional(size);
+    let longest = text
+        .split_whitespace()
+        .map(|word| {
+            ui.painter()
+                .layout_no_wrap(word.to_owned(), font.clone(), colour)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let colour = if strong {
+        ui.visuals().strong_text_color()
+    } else {
+        colour
+    };
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color: colour,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: usize::MAX,
+        break_anywhere: longest > width,
+        overflow_character: None,
+    };
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter().galley(rect.min, galley, colour);
+    response
+}
+
+/// A card that is much taller than its neighbours (one opened to show its
+/// details) is not a reason to stretch the neighbours.
+const OPENED_CARD_RATIO: f32 = 1.5;
+
+/// The height the cards of one row share, from what each measured last frame
+/// (0 when not measured yet). Cards of similar height are made equal; a card
+/// more than [`OPENED_CARD_RATIO`] times the shortest is left to grow alone,
+/// so one opened card never makes the whole row tall.
+pub(crate) fn common_row_height(measured: &[f32]) -> f32 {
+    let known = || measured.iter().copied().filter(|height| *height > 0.0);
+    let Some(shortest) = known().reduce(f32::min) else {
+        return 0.0;
+    };
+    known()
+        .filter(|height| *height <= shortest * OPENED_CARD_RATIO)
+        .fold(0.0_f32, f32::max)
+}
+
 /// How many columns of at least `min_width` fit in `width`.
 pub(crate) fn columns_for(width: f32, min_width: f32) -> usize {
     (((width + GAP) / (min_width + GAP)).floor() as usize).max(1)
@@ -276,9 +396,23 @@ pub(crate) fn card_grid(
     id: impl std::hash::Hash,
     min_width: f32,
     count: usize,
-    mut cell: impl FnMut(&mut egui::Ui, usize),
+    cell: impl FnMut(&mut egui::Ui, usize),
 ) {
     let width = ui.available_width();
+    card_grid_within(ui, id, min_width, width, count, cell);
+}
+
+/// [`card_grid`] laid out for a width the caller measured, not whatever the ui
+/// offers now: a widget drawn earlier on the page that ran past the edge
+/// makes the ui offer more than the window has.
+pub(crate) fn card_grid_within(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    min_width: f32,
+    width: f32,
+    count: usize,
+    mut cell: impl FnMut(&mut egui::Ui, usize),
+) {
     let columns = columns_for(width, min_width).min(count.max(1));
     let cell_width = (width - GAP * (columns as f32 - 1.0)) / columns as f32;
     let id = ui.make_persistent_id(id);
@@ -287,13 +421,14 @@ pub(crate) fn card_grid(
         // Every card in a row is as tall as the tallest, from each card's own
         // content measured on the previous frame (so a shorter card shrinks
         // the row back).
-        let row_height = (0..columns)
+        let measured: Vec<f32> = (0..columns)
             .map(|column| {
                 ui.ctx()
                     .data(|d| d.get_temp::<f32>(id.with(("card-height", index + column))))
                     .unwrap_or(0.0)
             })
-            .fold(0.0_f32, f32::max);
+            .collect();
+        let row_height = common_row_height(&measured);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for column in 0..columns {
@@ -510,6 +645,45 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_path_wraps_inside_its_room_instead_of_widening_the_page() {
+        let context = egui::Context::default();
+        let mut measured = Vec::new();
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(300.0, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let words = "The safety copy needs about 17 MB free, in \
+                            /mnt/some-long-drive-name/library-folder-with-a-long-name/data (62 GB is free).";
+                        measured.push(wrapping_text(ui, words, 14.0, egui::Color32::WHITE, false).rect);
+                    },
+                );
+            });
+        });
+        let rect = measured[0];
+        assert!(
+            rect.width() <= 301.0,
+            "text is {} px wide in 300",
+            rect.width()
+        );
+        assert!(rect.height() > 30.0, "it wrapped onto several rows");
+    }
+
+    #[test]
+    fn one_opened_card_does_not_make_the_whole_row_tall() {
+        // Three closed cards of about 140 px and one opened to 520 px.
+        assert_eq!(common_row_height(&[140.0, 520.0, 150.0, 140.0]), 150.0);
+        // Similar cards still share the tallest height, so a row looks even.
+        assert_eq!(common_row_height(&[140.0, 170.0, 150.0]), 170.0);
+        // Nothing measured yet: no minimum.
+        assert_eq!(common_row_height(&[0.0, 0.0]), 0.0);
+        assert_eq!(common_row_height(&[]), 0.0);
+        // Unmeasured neighbours are ignored.
+        assert_eq!(common_row_height(&[0.0, 200.0]), 200.0);
+    }
+
     use super::*;
 
     #[test]
@@ -561,5 +735,72 @@ mod tests {
     fn type_scale_is_ordered_and_targets_are_large() {
         const { assert!(H1 > H2 && H2 > H3 && H3 > BODY && BODY > SMALL) };
         const { assert!(TARGET >= 44.0 && BODY >= 18.0) };
+    }
+}
+
+#[cfg(test)]
+mod hero_tests {
+    use super::*;
+
+    fn window() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// The banner's height, and the order its shapes are painted in: the
+    /// position of the picture's fade and of the first words.
+    fn run(with_art: bool) -> (f32, Option<usize>, Option<usize>) {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "hero-test",
+            egui::ColorImage::filled([16, 4], egui::Color32::from_rgb(80, 60, 160)),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut height = 0.0;
+        let mut out = (0.0, None, None);
+        for _ in 0..2 {
+            let full = ctx.run(window(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.cursor().top();
+                    let art = with_art.then_some(&texture);
+                    hero_banner_art(ui, "Save Centre", "Your saves in one place.", None, art);
+                    height = ui.cursor().top() - before;
+                });
+            });
+            let shapes: Vec<_> = full.shapes.iter().map(|clipped| &clipped.shape).collect();
+            let fade = shapes
+                .iter()
+                .position(|shape| matches!(shape, egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::default() && mesh.vertices.len() == 6));
+            let words = shapes
+                .iter()
+                .position(|shape| matches!(shape, egui::Shape::Text(_)));
+            out = (height, fade, words);
+        }
+        out
+    }
+
+    /// Without a picture the banner is today's banner, the same size.
+    #[test]
+    fn no_picture_gives_the_same_banner_as_before() {
+        let (none, _, _) = run(false);
+        assert!(none > 40.0, "the banner has a height: {none}");
+        assert_eq!(run(true).0, none, "a picture does not change the height");
+    }
+
+    /// With a picture, the fade into the panel is painted before the words,
+    /// so a long subtitle running over it is not dimmed.
+    #[test]
+    fn with_a_picture_the_words_are_drawn_after_the_fade() {
+        let (_, fade, words) = run(true);
+        let (fade, words) = (fade.expect("the fade is painted"), words.expect("words"));
+        assert!(
+            fade < words,
+            "fade {fade} must come before the words {words}"
+        );
     }
 }

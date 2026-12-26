@@ -74,7 +74,7 @@ fn what_changed(before: Option<&Path>, after: Option<&Path>) -> String {
 impl EmulatorReadinessState {
     /// The xemu program the player chose: in Emulator Setup, or the
     /// installation choice every page shares. A Flatpak choice has no program
-    /// path; Play then uses the Flatpak by default.
+    /// path; Play then uses that Flatpak (never another copy in its place).
     fn chosen_xemu(&self) -> Option<PathBuf> {
         self.emulator_setup_overrides
             .executable(OverridableEmulator::Xemu)
@@ -111,7 +111,15 @@ impl EmulatorReadinessState {
                 Vec::new(),
             ));
         }
-        super::readiness_input::xemu_roots_for_program(program, Vec::new())
+        // The managed copies Play counts too, so this page names the same
+        // drive Play uses (reviewer A).
+        super::readiness_input::xemu_roots_for_program(
+            program,
+            super::managed_appimage_explicit_executables(
+                &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
+                "xemu",
+            ),
+        )
     }
 
     /// Play's xemu roots now: the chosen copy, or the program setting.
@@ -128,9 +136,18 @@ impl EmulatorReadinessState {
             .iter()
             .find(|profile| profile.adapter == "xemu")
             .map(|profile| profile.profile_id.as_str());
-        archivefs_core::launch::xemu_choice(&roots, remembered)
-            .ok()
-            .map(|choice| choice.profile_id)
+        archivefs_core::launch::xemu_choice_with(
+            &roots,
+            archivefs_core::launch::XemuDecisionInputs {
+                choice_profile: super::readiness_input::xemu_system_choice(
+                    self.launch_choices.inputs(),
+                )
+                .as_deref(),
+                remembered,
+            },
+        )
+        .ok()
+        .map(|choice| choice.profile_id)
     }
 
     fn read_xemu(&self) -> Result<(PathBuf, Option<PathBuf>), String> {
@@ -142,8 +159,17 @@ impl EmulatorReadinessState {
             .iter()
             .find(|profile| profile.adapter == "xemu")
             .map(|profile| profile.profile_id.as_str());
-        archivefs_core::launch::xemu_choice(&roots, remembered)
-            .map(|choice| (choice.program, choice.drive))
+        archivefs_core::launch::xemu_choice_with(
+            &roots,
+            archivefs_core::launch::XemuDecisionInputs {
+                choice_profile: super::readiness_input::xemu_system_choice(
+                    self.launch_choices.inputs(),
+                )
+                .as_deref(),
+                remembered,
+            },
+        )
+        .map(|choice| (choice.program, choice.drive))
     }
 
     /// Call before an xemu installation choice is saved or forgotten: the
@@ -171,7 +197,16 @@ impl EmulatorReadinessState {
             .find(|profile| profile.adapter == "xemu")
             .map(|profile| profile.profile_id.as_str());
         archivefs_core::emulator_install_choice::without_choice(|| {
-            archivefs_core::launch::xemu_choice(&roots, remembered)
+            archivefs_core::launch::xemu_choice_with(
+                &roots,
+                archivefs_core::launch::XemuDecisionInputs {
+                    choice_profile: super::readiness_input::xemu_system_choice(
+                        self.launch_choices.inputs(),
+                    )
+                    .as_deref(),
+                    remembered,
+                },
+            )
         })
         .ok()
         .and_then(|choice| choice.drive)
@@ -359,6 +394,8 @@ mod tests {
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
+            candidate_executables: Vec::new(),
+            once: None,
             known_version_outputs: std::collections::BTreeMap::new(),
             appimage_directory: None,
             path_override: Some(Vec::new()),
@@ -424,18 +461,18 @@ mod tests {
         let said = choose_kvm(&xbox, Some(flatpak), true);
         assert!(said.starts_with(&honest), "flatpak chosen: {said}");
         assert!(!said.contains("stay where they were"), "{said}");
-        // Nothing chosen and no program setting: the drive before is the one
-        // Play itself used then, noted first or read from the program
-        // setting. Play's rule (`pick_xemu`, unchanged since dev.10.4)
-        // prefers the Flatpak when it can start, so with a Flatpak launcher
-        // the Flatpak's drive is named; without one xemu-kvm is the only
-        // copy and its drive stays. Both on every computer: the launcher is
-        // set for this test.
+        // Nothing chosen and two xemus that can start: Play used to prefer the
+        // Flatpak; it now asks (owner rule 2026-12-22), so there was no drive
+        // Play itself used before. The honest words say so and never claim
+        // the saves stay, and never name the Flatpak's drive as "before".
         for note in [true, false] {
             let said = choose_kvm(&xbox, None, note);
             assert!(
-                said.starts_with(&honest),
-                "nothing chosen, Flatpak can start, noted {note}: {said}"
+                said.starts_with(&format!(
+                    "This changed where Xbox saves are kept. Before: no drive that could be read. Now: {}.",
+                    xbox.kvm_drive.display()
+                )),
+                "nothing chosen, two xemus, noted {note}: {said}"
             );
             assert!(!said.contains("stay where they were"), "{said}");
         }

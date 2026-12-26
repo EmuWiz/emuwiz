@@ -177,7 +177,7 @@ never logged; descriptions and counts are.
 Automated tests do not prove this works in RetroArch. Run the release GUI:
 
 ```
-/home/davedap/archivefs-fable/target/release/archivefs-gui
+/home/user/archivefs-fable/target/release/archivefs-gui
 ```
 
 1. **Selected archive** - Library → right-click a game whose platform

@@ -51,7 +51,7 @@ impl ArchiveFsApp {
             return Err("Flycast cheats are not selected".into());
         }
         let game = &workflow.archive_path;
-        match self.build_launch_readiness_input(live) {
+        match self.build_shown_launch_readiness_input(live) {
             crate::launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
                 selected_launch(&plan, game)
             }

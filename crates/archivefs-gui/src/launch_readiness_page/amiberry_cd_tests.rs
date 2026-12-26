@@ -263,7 +263,13 @@ fn returning_to_amiberry_game_retains_status_without_reviewed_selection() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(rendered.contains("Process exited"));
-    assert!(rendered.contains('9'));
+    // An emulator that stopped with an error is said in plain words; the exit
+    // code and what it printed are in the technical detail, not on the card.
+    assert!(
+        rendered.contains("Amiberry CD started, then stopped with an error."),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("synthetic"), "{rendered}");
 }
 
 #[test]

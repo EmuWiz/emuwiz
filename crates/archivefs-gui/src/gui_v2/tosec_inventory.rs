@@ -18,6 +18,8 @@ pub(super) struct State {
     picker: DatCataloguePickerState,
     selected: Option<CatalogueRef>,
     coverage: Option<Result<Coverage, String>>,
+    /// The library is being read for `coverage`.
+    reading: Option<std::sync::mpsc::Receiver<Result<Coverage, String>>>,
 }
 
 struct Coverage {
@@ -45,11 +47,11 @@ impl State {
             .picker
             .show(ui, DatCatalogueWorkflow::TosecInventory, &mut self.selected);
         if self.selected != prior {
-            self.coverage = None;
+            self.forget_coverage();
         }
         if ui.button("Refresh catalogue and coverage").clicked() {
             self.picker.refresh();
-            self.coverage = None;
+            self.forget_coverage();
         }
 
         let Some(reference) = self.selected.as_ref() else {
@@ -88,13 +90,29 @@ impl State {
             ui.label("Coverage is unavailable until the catalogue is current and ready.");
             return show_workflow_links(ui);
         }
-        if self.coverage.is_none() {
-            self.coverage = Some(match self.picker.snapshot() {
-                Some(snapshot) => read_coverage(summary, &snapshot.local_registry),
-                None => Err("Catalogue configuration is not available.".into()),
-            });
+        if self.coverage.is_none() && self.reading.is_none() {
+            match self.picker.snapshot() {
+                Some(snapshot) => {
+                    let summary = summary.clone();
+                    let registry = snapshot.local_registry.clone();
+                    self.reading = Some(read_on_worker(ui.ctx(), move || {
+                        read_coverage(&summary, &registry)
+                    }));
+                }
+                None => {
+                    self.coverage = Some(Err("Catalogue configuration is not available.".into()));
+                }
+            }
         }
-        match self.coverage.as_ref().expect("coverage populated") {
+        self.poll_coverage();
+        let Some(coverage) = &self.coverage else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading your library\u{2026}");
+            });
+            return show_workflow_links(ui);
+        };
+        match coverage {
             Err(error) => {
                 ui.label(format!("Coverage: Unknown · {error}"));
             }
@@ -153,6 +171,42 @@ impl State {
         }
         show_workflow_links(ui)
     }
+
+    fn forget_coverage(&mut self) {
+        self.coverage = None;
+        self.reading = None;
+    }
+
+    /// Takes up a finished read; never waits for one.
+    fn poll_coverage(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(reading) = &self.reading else {
+            return;
+        };
+        self.coverage = Some(match reading.try_recv() {
+            Ok(coverage) => coverage,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("Reading the library stopped before it finished.".into())
+            }
+        });
+        self.reading = None;
+    }
+}
+
+/// Opening the library can wait while another part of EmuWiz makes it, so it
+/// is never read on the window's own thread.
+fn read_on_worker(
+    context: &egui::Context,
+    read: impl FnOnce() -> Result<Coverage, String> + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<Coverage, String>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let context = context.clone();
+    super::backend::spawn_worker(move || {
+        let _ = sender.send(read());
+        context.request_repaint();
+    });
+    receiver
 }
 
 fn show_workflow_links(ui: &mut egui::Ui) -> Option<Route> {
@@ -245,6 +299,29 @@ mod tests {
     #[test]
     fn canonical_entry_coverage_never_claims_a_complete_release() {
         assert_eq!(release_completeness_label(), "Unknown");
+    }
+
+    #[test]
+    fn the_window_never_waits_for_the_library() {
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let mut state = State {
+            reading: Some(read_on_worker(&egui::Context::default(), move || {
+                let _ = held.recv();
+                Err("the answer".into())
+            })),
+            ..State::default()
+        };
+        state.poll_coverage();
+        assert!(state.coverage.is_none() && state.reading.is_some());
+        go_on.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while state.coverage.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no answer");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            state.poll_coverage();
+        }
+        assert!(matches!(&state.coverage, Some(Err(error)) if error == "the answer"));
+        assert!(state.reading.is_none());
     }
 
     #[test]

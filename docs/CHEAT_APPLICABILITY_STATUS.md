@@ -4,7 +4,7 @@
 
 Starting commit: `4c980d184584dd5f1a22b5fbbf67e6c58ff204c1`.
 Branch: `feature/cheat-applicability-status`.
-Worktree: `/home/davedap/emuwiz-cheat-applicability-status`.
+Worktree: `/home/user/emuwiz-cheat-applicability-status`.
 
 Scope: the new `patch_manager/cheat_applicability.rs`, its focused test
 module, public exports in `patch_manager/mod.rs`, and this audit/report.

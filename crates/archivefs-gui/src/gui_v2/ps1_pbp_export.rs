@@ -600,7 +600,7 @@ impl State {
         }
         if self.confirm && self.preview.is_some() {
             let mut open = true;
-            egui::Window::new("Confirm derived PBP export")
+            crate::ui::components::centered_window("Confirm derived PBP export")
                 .id(egui::Id::new("ps1_pbp_export_confirmation"))
                 .collapsible(false)
                 .resizable(false)
@@ -828,7 +828,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::Window::new("Confirm derived PBP export")
+                    crate::ui::components::centered_window("Confirm derived PBP export")
                         .default_width(520.0)
                         .show(ctx, |ui| {
                             let mut acknowledged = false;

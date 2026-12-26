@@ -1,4 +1,5 @@
 //! Coverage proofs and explicit presence-only reconciliation. No cleanup or relink.
+use super::checks_follow_drive::Carried;
 use super::*;
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealthReport, NestedBoundaryObservation, NestedState, REBIND_REVIEW_AGAIN,
@@ -643,6 +644,7 @@ impl Database {
                 |r| r.get(0),
             )
             .map_err(|e| db_error("count archives for review", e))?;
+        let (games_looked_for, games_found) = self.games_found_in(source, &root)?;
         Ok(SourceRebindReview {
             source_id: source,
             path: root,
@@ -651,9 +653,50 @@ impl Database {
             current,
             reason,
             archive_count,
+            games_looked_for,
+            games_found,
             last_successful_scan_at: last_success,
             epoch,
         })
+    }
+
+    /// Looks for the games `source` lists as present in `root`, or for a
+    /// sample spread over all of them: how many were looked for and found.
+    fn games_found_in(&self, source: i64, root: &Path) -> Result<(usize, usize)> {
+        const SAMPLE: usize = 200;
+        let known: Vec<Vec<u8>> = self
+            .connection
+            .prepare(
+                "SELECT CAST(relative_path AS BLOB) FROM archives WHERE source_folder_id=?1 \
+                 AND last_verified_missing_at IS NULL AND archive_kind <> 'installed_game' \
+                 ORDER BY id",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([source], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|e| db_error("list games for review", e))?;
+        let step = known.len().div_ceil(SAMPLE).max(1);
+        let sample: Vec<_> = known.into_iter().step_by(step).collect();
+        let looked = sample.len();
+        let found = sample
+            .into_iter()
+            .filter(|game| {
+                fs::symlink_metadata(root.join(OsString::from_vec(game.clone()))).is_ok()
+            })
+            .count();
+        Ok((looked, found))
+    }
+
+    /// Before the confirmation: see [`super::checks_follow_drive`].
+    pub(crate) fn carry_saved_checks(&mut self, review: &SourceRebindReview) -> Carried {
+        super::checks_follow_drive::carry(self, review)
+    }
+
+    /// After it.
+    pub(crate) fn finish_saved_checks(&self, source: i64, carried: &Carried) {
+        super::checks_follow_drive::finish(&self.path, source, carried);
     }
 
     /// Commits a reviewed rebind. Every part of the review is checked again
@@ -665,6 +708,9 @@ impl Database {
     /// Writes only `source_scan_bindings`. It never edits archives, identity,
     /// observations, coverage or Missing evidence, and it records no scan: a new
     /// complete scan is still required before anything can be marked Missing.
+    ///
+    /// [`crate::rebind_source_after_review_at`] also keeps the saved checks of a
+    /// proven drive.
     pub fn confirm_source_rebind(&mut self, review: &SourceRebindReview) -> Result<()> {
         let stale = || ArchiveFsError::Database(REBIND_REVIEW_AGAIN.into());
         if SourceRootBinding::inspect(&review.path).as_ref() != Some(&review.current) {

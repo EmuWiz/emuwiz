@@ -68,6 +68,7 @@ fn a_game_added_or_identified_later_finds_its_discovery_without_an_import() {
     Arc::make_mut(&mut identified).games[1].verified_content = Some(Box::new(VerifiedContent {
         names: vec!["Zed (USA)".into()],
         sha1: Some(SHA.into()),
+        sha256: None,
     }));
     settle(&mut state, &context, &identified, &list);
     let answer = state.answer.as_ref().unwrap();
@@ -91,6 +92,7 @@ fn an_archives_own_checksum_is_not_called_the_games() {
     game.verified_content = Some(Box::new(VerifiedContent {
         names: Vec::new(),
         sha1: Some(SHA.into()),
+        sha256: None,
     }));
     let known = known_game(game);
     assert!(known.content_hashed);
@@ -105,6 +107,7 @@ fn an_open_exhibit_page_takes_in_a_later_identification() {
     library.games[0].verified_content = Some(Box::new(VerifiedContent {
         names: Vec::new(),
         sha1: Some(SHA.into()),
+        sha256: None,
     }));
     view.update_museum_game(&library);
     assert_eq!(view.museum_game(), Some(1));

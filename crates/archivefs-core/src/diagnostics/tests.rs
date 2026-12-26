@@ -1508,7 +1508,7 @@ fn a_non_utf8_path_is_flagged_lossy_rather_than_silently_mangled() {
 /// (the string scan below, over Doctor's own source files only).
 #[test]
 fn stage_1a_introduces_no_database_migration() {
-    const EXPECTED: [&str; 32] = [
+    const EXPECTED: [&str; 33] = [
         include_str!("../migrations/0001_initial.sql"),
         include_str!("../migrations/0002_platform_aliases.sql"),
         include_str!("../migrations/0003_source_folder_scan_status.sql"),
@@ -1541,6 +1541,7 @@ fn stage_1a_introduces_no_database_migration() {
         include_str!("../migrations/0030_scan_run_skip_counts.sql"),
         include_str!("../migrations/0031_installed_games.sql"),
         include_str!("../migrations/0032_archive_path_index.sql"),
+        include_str!("../migrations/0033_archive_title_order_index.sql"),
     ];
     assert_eq!(
         crate::latest_schema_version(),

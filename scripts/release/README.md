@@ -11,18 +11,18 @@ checksums. `SBOM/` is optional and present only when generated.
 
 ```sh
 scripts/release/package-release.sh \
-  --target-dir /home/davedap/.cache/emuwiz-cargo-target \
-  --output-root /home/davedap/.cache/emuwiz-release-dist \
-  --sbom-dir /home/davedap/.cache/emuwiz-sbom/SBOM \
+  --target-dir /home/user/.cache/emuwiz-cargo-target \
+  --output-root /home/user/.cache/emuwiz-release-dist \
+  --sbom-dir /home/user/.cache/emuwiz-sbom/SBOM \
   --require-sbom \
   --archive
 
 scripts/release/verify-release.sh --strict \
-  /home/davedap/.cache/emuwiz-release-dist/emuwiz-0.10.0-linux-x86_64
+  /home/user/.cache/emuwiz-release-dist/emuwiz-0.10.0-linux-x86_64
 
 scripts/release/verify-release.sh --strict \
-  --checksum /home/davedap/.cache/emuwiz-release-dist/emuwiz-0.10.0-linux-x86_64.tar.xz.sha256 \
-  /home/davedap/.cache/emuwiz-release-dist/emuwiz-0.10.0-linux-x86_64.tar.xz
+  --checksum /home/user/.cache/emuwiz-release-dist/emuwiz-0.10.0-linux-x86_64.tar.xz.sha256 \
+  /home/user/.cache/emuwiz-release-dist/emuwiz-0.10.0-linux-x86_64.tar.xz
 ```
 
 Explicit `--gui` and `--cli` paths may replace `--target-dir`. An existing

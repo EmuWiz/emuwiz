@@ -264,7 +264,9 @@ impl RenameDirs {
             || std::fs::read_link(&entry)? != target
         {
             return Err(io::Error::other(
-                "destination is not the journal-proved link object",
+                "destination is not the journal-proved link object, or its drive has another \
+                 number now. The link stays where it is and can be used; if you no longer want \
+                 it, check it and remove it yourself",
             ));
         }
         let name = CString::new(self.destination_name.as_bytes())

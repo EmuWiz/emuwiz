@@ -1,0 +1,174 @@
+//! Check Games (`settle`): a MAME software list only supports. It never names
+//! a file and never makes catalogues "disagree".
+
+use super::*;
+use crate::dat::library_identity_summary::{
+    DatAuditCompleteness, DatCanonicalIdentity, DatHashEvidenceSummary, DatSourceProvenance,
+    LibraryItemHashes,
+};
+use crate::dat::model::DatEcosystem;
+use crate::dat::release_names::naming_rank;
+
+const SHA1: &str = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3";
+
+fn verified(ecosystem: DatEcosystem, name: &str) -> Seen {
+    Seen::Verified(Box::new(PersistedLibraryDatIdentity {
+        verification_state: DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        },
+        source: DatSourceProvenance {
+            source_id: "src".into(),
+            source_name: "src".into(),
+            ecosystem: Some(ecosystem),
+            variant: None,
+            source_revision: None,
+            catalogue_sha256: None,
+            author: None,
+            configured_platform: None,
+            catalogue_names: Vec::new(),
+            dat_path: "/dats/src.dat".into(),
+        },
+        canonical: DatCanonicalIdentity {
+            canonical_dat_name: Some(name.into()),
+            canonical_rom_name: Some(format!("{name}.bin")),
+            region: None,
+            revision: None,
+        },
+        hash_evidence: DatHashEvidenceSummary {
+            matched_algorithm: Some("SHA-1".into()),
+            matched_value: Some(SHA1.into()),
+            available_algorithms: vec!["SHA-1".into()],
+        },
+        ambiguous_candidates: Vec::new(),
+        candidate_provenance: Vec::new(),
+        matched_entries: Vec::new(),
+        audited_hashes: LibraryItemHashes {
+            size_bytes: Some(4),
+            crc32: None,
+            md5: None,
+            sha1: Some(SHA1.into()),
+            sha256: None,
+        },
+        audited_at: "2026-06-01T00:00:00Z".into(),
+        completeness: DatAuditCompleteness::Exhaustive,
+        archive_member: None,
+        disc_members: Vec::new(),
+        disc_member_hashes: Vec::new(),
+        audit_file: None,
+        raw_disks_as_dim: false,
+        person_choice: None,
+    }))
+}
+
+/// Each answer with the kind of catalogue that gave it (software lists rank last).
+fn settle_of(seen: &[(Seen, DatEcosystem)]) -> Settled {
+    let answers: Vec<Seen> = seen.iter().map(|(answer, _)| answer.clone()).collect();
+    let names: Vec<String> = (0..seen.len()).map(|n| format!("catalogue {n}")).collect();
+    let ranks: Vec<u8> = seen
+        .iter()
+        .map(|(answer, ecosystem)| match answer {
+            Seen::Verified(identity) => naming_rank(
+                *ecosystem,
+                identity.canonical.canonical_dat_name.as_deref().unwrap(),
+            ),
+            _ => naming_rank(*ecosystem, ""),
+        })
+        .collect();
+    settle(&answers, &names, &ranks)
+}
+
+fn v(ecosystem: DatEcosystem, name: &str) -> (Seen, DatEcosystem) {
+    (verified(ecosystem, name), ecosystem)
+}
+
+#[test]
+fn a_software_list_next_to_a_named_catalogue_neither_names_nor_disagrees() {
+    let seen = [
+        v(DatEcosystem::MAMESoftwareList, "barb2"),
+        v(DatEcosystem::NoIntro, "Barbarian II"),
+    ];
+    match settle_of(&seen) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![0, 1]),
+        other => panic!("expected a match, got {:?}", describe(&other)),
+    }
+}
+
+#[test]
+fn a_software_list_alone_still_verifies() {
+    let seen = [v(DatEcosystem::MAMESoftwareList, "barb2")];
+    assert!(matches!(settle_of(&seen), Settled::Match(_)));
+}
+
+#[test]
+fn two_ordinary_catalogues_that_really_disagree_still_disagree() {
+    let seen = [
+        v(DatEcosystem::NoIntro, "Barbarian II"),
+        v(DatEcosystem::Redump, "Something Else Entirely"),
+        v(DatEcosystem::MAMESoftwareList, "barb2"),
+    ];
+    assert!(matches!(settle_of(&seen), Settled::Ambiguous(_)));
+}
+
+/// A list that is itself unsure (the same bytes under two entries, or maybe
+/// not the whole game) never blocks a match another catalogue verified; alone
+/// it still does.
+#[test]
+fn a_lists_own_doubts_never_block_a_match_another_catalogue_verified() {
+    for doubt in [Seen::Ambiguous, Seen::NotWhole] {
+        let named = [
+            v(DatEcosystem::NoIntro, "Barbarian II"),
+            (doubt.clone(), DatEcosystem::MAMESoftwareList),
+        ];
+        match settle_of(&named) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+            other => panic!(
+                "the doubt of a list blocked the match: {}",
+                describe(&other)
+            ),
+        }
+        let alone = [(doubt, DatEcosystem::MAMESoftwareList)];
+        assert!(matches!(settle_of(&alone), Settled::Ambiguous(_)));
+    }
+}
+
+/// Release numbers in front of a name do not make catalogues disagree, and a
+/// software list's short code does not either.
+#[test]
+fn a_list_code_does_not_spoil_the_one_release_of_two_catalogues() {
+    let seen = [
+        v(DatEcosystem::NoIntro, "MySims (World)"),
+        v(DatEcosystem::Redump, "z017 - MySims (World)"),
+        v(DatEcosystem::MAMESoftwareList, "mysims"),
+    ];
+    assert!(
+        matches!(settle_of(&seen), Settled::Match(_)),
+        "{}",
+        describe(&settle_of(&seen))
+    );
+}
+
+/// The list verified by SHA-1; an ordinary catalogue has the file only by CRC.
+/// The probable answer neither names nor contradicts: the list decides.
+#[test]
+fn a_crc_only_answer_does_not_mask_a_list_that_verified_by_sha1() {
+    let seen = [
+        (
+            Seen::Probable(Some("Barbarian II".into())),
+            DatEcosystem::NoIntro,
+        ),
+        v(DatEcosystem::MAMESoftwareList, "barb2"),
+    ];
+    match settle_of(&seen) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("the list should decide: {}", describe(&other)),
+    }
+}
+
+fn describe(settled: &Settled) -> String {
+    match settled {
+        Settled::Match(_) => "match".into(),
+        Settled::Ambiguous(why) => format!("ambiguous: {why}"),
+        Settled::NotListed(_) => "not listed".into(),
+        Settled::Unsettled(why) => format!("unsettled: {why}"),
+    }
+}

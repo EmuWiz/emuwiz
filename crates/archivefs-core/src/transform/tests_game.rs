@@ -2011,3 +2011,434 @@ fn scanned_disc_games_move_undo_and_free_space_between_drives() {
         scanned_journeys(true);
     }
 }
+
+/// O8: a game with no save yet that RetroArch has open is not moved (its
+/// first save would land in the old folder); when RetroArch is open but
+/// EmuWiz cannot tell which game, the move goes ahead with a notice; where
+/// RetroArch keeps saves in its own folder, nothing changes.
+#[test]
+fn a_game_retroarch_has_open_without_a_save_yet_is_not_moved() {
+    let set = Set::new(false);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    // RetroArch keeps a first save beside the game and has this one loaded.
+    let loaded = RetroArchSaveLocations {
+        retroarch_running: true,
+        retroarch_open: vec![set.cue.clone()],
+        first_save_beside: true,
+        ..Default::default()
+    };
+    let cannot_tell = RetroArchSaveLocations {
+        retroarch_open: vec![PathBuf::from("/elsewhere/Other.sfc")],
+        ..loaded.clone()
+    };
+    let preview = |saves: &RetroArchSaveLocations| {
+        plan::plan_relocation_scratch_of(
+            &set.fx.db,
+            std::slice::from_ref(&set.cue),
+            &set.fx.dest_dir,
+            Some(&set.fx.auth),
+            saves,
+        )
+    };
+
+    let p = preview(&loaded);
+    assert!(
+        p.blockers.iter().any(|b| b == plan::FIRST_SAVE_LOADED),
+        "{:?}",
+        p.blockers
+    );
+
+    let p = preview(&cannot_tell);
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    assert!(
+        p.effects.iter().any(|e| e == plan::FIRST_SAVE_MAYBE),
+        "{:?}",
+        p.effects
+    );
+
+    // Every profile keeps saves in its own folder: a first save never lands
+    // beside the game, so a move never strands it. Discovery lists only a
+    // save folder that is there (one gone by the move is refused as a drive
+    // that went away), so the folder is made.
+    let own_folder = set.fx.root_a.parent().unwrap().join("saves");
+    std::fs::create_dir_all(&own_folder).unwrap();
+    let own = RetroArchSaveLocations {
+        directories: vec![own_folder],
+        first_save_beside: false,
+        ..loaded.clone()
+    };
+    let p = preview(&own);
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+
+    // Loaded between the preview and Apply: refused then, nothing moved.
+    let p = preview(&RetroArchSaveLocations::default());
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = loaded.clone());
+    let state = apply(&set.fx.ctx(), &plan, &digest);
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    for i in 0..3 {
+        assert_eq!(read(&set.files[i]).as_ref(), Some(&set.content[i]), "{i}");
+        assert!(!exists(&set.moved(i)), "{i} moved");
+    }
+}
+
+/// O8 (reviewer C B3): an Undo that takes saves back is refused while
+/// RetroArch runs, as the move is; an Undo of a game without saves while
+/// RetroArch is open but cannot be read says so in its preview.
+#[test]
+fn undo_that_takes_saves_back_waits_for_retroarch_to_close() {
+    let set = Set::new(false);
+    let (plan, digest) = set.plan();
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    assert!(exists(&set.moved(3)), "the save moved with the game");
+    let running = RetroArchSaveLocations {
+        retroarch_running: true,
+        first_save_beside: true,
+        ..Default::default()
+    };
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = running.clone());
+    let refused = plan_undo(&set.fx.ctx(), &plan.txn_id);
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    let why = refused.unwrap_err();
+    assert!(why.contains("RetroArch is running"), "{why}");
+    assert!(
+        exists(&set.moved(3)) && !exists(&set.files[3]),
+        "nothing moved"
+    );
+
+    let set = Set::new(false);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = running.clone());
+    let undo = plan_undo(&set.fx.ctx(), &plan.txn_id);
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    let undo = undo.unwrap();
+    assert!(
+        undo.effects
+            .iter()
+            .any(|e| e == plan::FIRST_SAVE_MAYBE_UNDO),
+        "{:?}",
+        undo.effects
+    );
+}
+
+/// O8 (reviewer C): an interrupted Undo resumed after a first save appeared
+/// at the new place looks again and leaves nothing behind.
+#[test]
+fn a_resumed_undo_looks_again_for_a_save_made_meanwhile() {
+    let set = Set::new(false);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    let undo = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+    let step = undo
+        .steps
+        .iter()
+        .position(|s| matches!(s, Step::CommitCatalogue { .. }))
+        .expect("an Undo commits the catalogue");
+    let f = FaultPlan::at(Point::Step { step, at: "begin" }, Action::Crash);
+    assert!(apply_undo(&set.fx.ctx_f(&f), &undo, &plan_digest(&undo)).is_err());
+    let first_save = set.moved(3);
+    std::fs::write(&first_save, pattern(8192, 9)).unwrap();
+    let state = recover(&set.fx.ctx(), &undo.txn_id);
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert_eq!(read(&first_save), Some(pattern(8192, 9)), "save untouched");
+    assert!(!exists(&set.files[3]), "nothing written at the old place");
+}
+
+/// A moved game without a save, then progress saved at its new place.
+fn moved_then_played(cross: bool) -> (Set, Plan, PathBuf) {
+    let set = Set::new(cross);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    let first_save = set.moved(3);
+    std::fs::write(&first_save, pattern(8192, 7)).unwrap();
+    (set, plan, first_save)
+}
+
+/// Owner 2026-12-22: Undo brings progress saved at the new place since the
+/// move back with the game (RetroArch closed, the save certainly the
+/// game's); never over an existing save at the old place, and never across
+/// drives yet: then the game stays, both files kept, Undo stays offered.
+#[test]
+fn undo_brings_a_save_made_since_the_move_back_with_the_game() {
+    // A carried save the plan points anywhere else is refused unchanged.
+    let (set, plan, first_save) = moved_then_played(false);
+    let mut forged = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+    let elsewhere = set.files[3].with_file_name("Other.srm");
+    forged.companions.last_mut().unwrap().source_path = elsewhere.clone();
+    let state = apply_undo(&set.fx.ctx(), &forged, &plan_digest(&forged));
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert!(!exists(&elsewhere) && exists(&first_save) && exists(&set.moved(0)));
+
+    let (set, plan, first_save) = moved_then_played(false);
+    let undo = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+    assert!(
+        undo.effects
+            .iter()
+            .any(|e| e.contains("progress saved since")),
+        "{:?}",
+        undo.effects
+    );
+    assert_eq!(
+        apply_undo(&set.fx.ctx(), &undo, &plan_digest(&undo)).unwrap(),
+        TxnState::Complete
+    );
+    assert!(exists(&set.cue) && !exists(&set.moved(0)));
+    assert_eq!(
+        read(&set.files[3]),
+        Some(pattern(8192, 7)),
+        "save came back"
+    );
+    assert!(!exists(&first_save));
+
+    // An older save at the old place: nothing moves or is overwritten.
+    let (set, plan, first_save) = moved_then_played(false);
+    std::fs::write(&set.files[3], pattern(8192, 4)).unwrap();
+    let why = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap_err();
+    assert!(
+        why.contains("never overwritten") && why.contains("History"),
+        "{why}"
+    );
+    assert_eq!(read(&set.files[3]), Some(pattern(8192, 4)));
+    assert_eq!(read(&first_save), Some(pattern(8192, 7)));
+    assert!(exists(&set.moved(0)));
+
+    // Moved to another drive: kept, named.
+    if needs_cross() {
+        let (set, plan, first_save) = moved_then_played(true);
+        let why = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap_err();
+        assert!(why.contains("another drive"), "{why}");
+        assert_eq!(read(&first_save), Some(pattern(8192, 7)));
+        assert!(!exists(&set.files[3]));
+    }
+}
+
+/// ORACLE point 4: RetroArch is read again when the Undo starts. An Undo
+/// prepared while it was closed, run after it started, moves nothing.
+/// An Undo prepared before a save appeared is refused, nothing changed.
+#[test]
+fn a_prepared_undo_rechecks_retroarch_and_saves_when_it_starts() {
+    let (set, plan, first_save) = moved_then_played(false);
+    let undo = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+    plan::TEST_SAVE_LOCATIONS.with(|l| {
+        *l.borrow_mut() = RetroArchSaveLocations {
+            retroarch_running: true,
+            ..Default::default()
+        }
+    });
+    let state = apply_undo(&set.fx.ctx(), &undo, &plan_digest(&undo));
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert_eq!(read(&first_save), Some(pattern(8192, 7)));
+    assert!(exists(&set.moved(0)) && !exists(&set.files[3]));
+
+    let (set, plan, first_save) = moved_then_played(false);
+    std::fs::remove_file(&first_save).unwrap();
+    let undo = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+    std::fs::write(&first_save, pattern(8192, 7)).unwrap();
+    let state = apply_undo(&set.fx.ctx(), &undo, &plan_digest(&undo));
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert_eq!(read(&first_save), Some(pattern(8192, 7)));
+    assert!(!exists(&set.files[3]));
+}
+
+/// ORACLE point 1: an Undo carrying a newer save crashes at the start of
+/// every step; after Recover the game and that save are always on the same
+/// side, the save's bytes unchanged.
+#[test]
+fn a_carrying_move_undo_crashed_at_any_step_keeps_game_and_save_together() {
+    let steps = {
+        let (set, plan, _) = moved_then_played(false);
+        plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap().steps.len()
+    };
+    for step in 0..steps {
+        let (set, plan, first_save) = moved_then_played(false);
+        let undo = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+        let f = FaultPlan::at(Point::Step { step, at: "begin" }, Action::Crash);
+        let _ = apply_undo(&set.fx.ctx_f(&f), &undo, &plan_digest(&undo));
+        let _ = recover(&set.fx.ctx(), &undo.txn_id);
+        let back = exists(&set.cue);
+        assert_eq!(
+            back,
+            !exists(&set.moved(0)),
+            "step {step}: game in one place"
+        );
+        let (here, gone) = if back {
+            (&set.files[3], &first_save)
+        } else {
+            (&first_save, &set.files[3])
+        };
+        assert_eq!(
+            read(here),
+            Some(pattern(8192, 7)),
+            "step {step}: save with game"
+        );
+        assert!(!exists(gone), "step {step}: no second copy");
+    }
+}
+
+fn history_of(fx: &Fx) -> PathBuf {
+    fx.db
+        .path()
+        .parent()
+        .unwrap()
+        .join(crate::dat::rename_apply::journal::RENAME_TRANSACTIONS_DIRECTORY)
+}
+
+/// Moving a game does not take a name an unfinished Undo needs: refused in
+/// the preview, and directly before the first write for an older preview.
+#[test]
+fn a_move_does_not_take_a_name_an_unfinished_undo_needs() {
+    use crate::dat::rom_organisation::rename_guard_tests::{finish_undo, unfinished_undo};
+    let fx = Fx::new(false);
+    let (plan, digest) = fx.plan();
+    let history = history_of(&fx);
+    let now = fx.root_b.join("nes").join("Renamed.nes");
+    let mut undo = unfinished_undo(&history, &plan.destination_path, &now);
+
+    let late = fx.preview(&fx.source, &fx.dest_dir);
+    assert!(late.plan.is_none());
+    assert!(
+        late.blockers
+            .iter()
+            .any(|why| why.contains("is the old name")),
+        "{:?}",
+        late.blockers
+    );
+    let refused = apply(&fx.ctx(), &plan, &digest);
+    assert!(
+        !matches!(refused, Ok(TxnState::Complete)),
+        "it has to refuse: {refused:?}"
+    );
+    assert_eq!(read(&fx.source).as_ref(), Some(&fx.content));
+    assert!(!exists(&plan.destination_path));
+
+    finish_undo(&history, &mut undo);
+    let (plan, digest) = fx.plan();
+    assert_eq!(
+        apply(&fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+}
+
+/// A damaged History record does not stop a move, but the preview says it;
+/// an Undo that starts after the first check still keeps its name.
+#[test]
+fn a_move_names_a_damaged_record_and_asks_again_before_the_rename() {
+    use crate::dat::rom_organisation::rename_guard_tests::unfinished_undo;
+    let fx = Fx::new(false);
+    let history = history_of(&fx);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("zz-damaged.json"), b"{ not a journal").unwrap();
+    let preview = fx.preview(&fx.source, &fx.dest_dir);
+    let (plan, digest) = (preview.plan.unwrap(), preview.digest.unwrap());
+    assert!(
+        preview
+            .effects
+            .iter()
+            .any(|line| line.contains("could not be read")),
+        "{:?}",
+        preview.effects
+    );
+    let step = plan
+        .steps
+        .iter()
+        .position(|step| matches!(step, Step::Rename { to, .. } if *to == plan.destination_path))
+        .unwrap();
+    let (wanted, now) = (
+        plan.destination_path.clone(),
+        fx.root_b.join("nes/Renamed.nes"),
+    );
+    let mut ctx = fx.ctx();
+    ctx.fault = Some(FaultPlan::tracing().with_hook(
+        Point::Step {
+            step,
+            at: "before_rename",
+        },
+        move || {
+            unfinished_undo(&history, &wanted, &now);
+        },
+    ));
+    let state = apply(&ctx, &plan, &digest);
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert!(!exists(&plan.destination_path));
+    assert_eq!(read(&fx.source).as_ref(), Some(&fx.content));
+}
+
+/// The kept originals of a move are not removed for good while an Undo that
+/// held this game back still needs it; other games' Undos do not matter, and
+/// it ends with that Undo.
+#[test]
+fn kept_originals_stay_while_an_unfinished_undo_needs_the_game() {
+    use super::super::release::unfinished_renames;
+    use crate::dat::rom_organisation::rename_guard_tests::{finish_undo, unfinished_undo};
+    let fx = Fx::new(false);
+    let history = history_of(&fx);
+    let catalogue = fx.db.path().to_path_buf();
+    let ours = [fx.source.clone()];
+    let nes = fx.root_a.join("nes");
+    unfinished_undo(&history, &nes.join("Else.nes"), &nes.join("Else now.nes"));
+    unfinished_renames(&catalogue, &ours).unwrap();
+    let mut undo = unfinished_undo(&history, &nes.join("Old Name.nes"), &fx.source);
+    let why = unfinished_renames(&catalogue, &ours).unwrap_err();
+    assert!(
+        why.contains("an earlier Undo still needs") && why.contains("nothing was removed"),
+        "{why}"
+    );
+    finish_undo(&history, &mut undo);
+    unfinished_renames(&catalogue, &ours).unwrap();
+}
+
+/// ORACLE (2026-12-24): Organise's save guard sends a game with saves beside
+/// it to "Move a game between library folders". That move takes the game
+/// into a system folder of the SAME library folder, with its save beside it.
+#[test]
+fn a_move_within_the_same_library_folder_takes_the_save_beside_the_game_along() {
+    let set = Set::new(false);
+    let system = set.fx.root_a.join("Sony - PlayStation");
+    std::fs::create_dir_all(&system).unwrap();
+    let p = plan::plan_relocation_scratch_of(
+        &set.fx.db,
+        std::slice::from_ref(&set.cue),
+        &system,
+        Some(&set.fx.auth),
+        &RetroArchSaveLocations::default(),
+    );
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    assert_eq!(
+        p.files.len(),
+        4,
+        "the game, its tracks and its save: {:?}",
+        p.files
+    );
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    for (file, content) in set.files.iter().zip(&set.content) {
+        let there = system.join(file.file_name().unwrap());
+        assert_eq!(read(&there).as_ref(), Some(content), "{}", there.display());
+        assert!(!exists(file), "{} left behind", file.display());
+    }
+}
