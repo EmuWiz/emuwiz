@@ -541,7 +541,7 @@ fn review(ui: &mut egui::Ui, state: &mut State, report: &ReconciliationReport) {
     egui::ScrollArea::vertical()
         .id_salt("collection_reconcile_records")
         .max_height(list_height)
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show_rows(ui, ROW_HEIGHT, state.filtered.len(), |ui, rows| {
             for row in rows {
                 let index = state.filtered[row];

@@ -111,7 +111,7 @@ pub(super) fn show_skipped_files_window(
             egui::ScrollArea::vertical()
                 .max_height(480.0)
                 .min_scrolled_height(480.0)
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let selected_filter = *filter;
                     for item in summary
@@ -573,7 +573,7 @@ fn show_item_details_bounded_sample(ui: &mut egui::Ui, summary: &ScanPersistSumm
             egui::ScrollArea::vertical()
                 .max_height(420.0)
                 .min_scrolled_height(420.0)
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for item in matching {
                         let reason = item.skip_reason.as_ref().expect("filtered above");
@@ -599,7 +599,7 @@ fn show_item_details_bounded_sample(ui: &mut egui::Ui, summary: &ScanPersistSumm
             egui::ScrollArea::vertical()
                 .max_height(420.0)
                 .min_scrolled_height(420.0)
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for item in &summary.ingestion_recognised_sample {
                         show_detail_row(ui, item, widgets::StatusTone::Success, "Recognised", None);
@@ -864,7 +864,7 @@ fn show_item_details_paged(ui: &mut egui::Ui, database_path: &Path, run_id: i64)
         egui::ScrollArea::vertical()
             .max_height(420.0)
             .min_scrolled_height(420.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 for row in &page.rows {
                     let (tone, status) = status_tone_for_row(row);

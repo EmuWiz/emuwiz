@@ -81,6 +81,31 @@ pub(crate) fn page<R>(
     page_contents(ui, width, None, add_contents)
 }
 
+/// The least height a list nested in a page keeps when the page leaves it no
+/// room (see [`list_box_height`]).
+pub(crate) const NESTED_SCROLL_FLOOR: f32 = 200.0;
+
+/// The one rule for a scroll box inside a page. A page scrolls, and egui
+/// limits what is drawn in it to the first screen, so a box lower down would
+/// shrink to 64 points: one clipped line in a large empty page.
+pub(crate) trait NestedScroll: Sized {
+    /// At most `height` tall wherever it sits on the page, and shrunk to its
+    /// rows when they are fewer (leave `auto_shrink` for height on).
+    fn boxed(self, height: f32) -> Self;
+    /// With no height of its own: never smaller than [`NESTED_SCROLL_FLOOR`].
+    fn floored(self) -> Self;
+}
+
+impl NestedScroll for egui::ScrollArea {
+    fn boxed(self, height: f32) -> Self {
+        self.max_height(height).min_scrolled_height(height)
+    }
+
+    fn floored(self) -> Self {
+        self.min_scrolled_height(NESTED_SCROLL_FLOOR)
+    }
+}
+
 /// How tall a list box inside a page may be. A page scrolls, so the room left
 /// below the point where the box starts says nothing about what the box needs:
 /// further down the page it reads (nearly) nothing, and a box sized from it
@@ -128,6 +153,93 @@ fn page_contents<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads every non-test source file once: the rule for a nested vertical
+    /// scroll area is kept by this test, so the next page cannot bring the
+    /// fault back. A page-level scroller is named here, with why.
+    #[test]
+    fn every_nested_vertical_scroll_area_keeps_a_floor_and_shrinks_to_its_rows() {
+        // (file, text in the chain, why it is exempt)
+        const PAGE_LEVEL: &[(&str, &str)] = &[
+            ("gui_v2/pages.rs", "id_salt(salt)"),
+            ("gui_v2/pages.rs", "v2_page_notices"),
+            ("gui_v2/pages.rs", "v2_library_repair_elsewhere"),
+            ("gui_v2/r2_rename/view.rs", "r2-history-scroll"),
+            ("gui_v2/tool_pages/arcade_shelf.rs", "v2_arcade_shelf_rows"),
+            ("library_view.rs", "archive_status_vertical"),
+        ];
+        fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        let mut broken = Vec::new();
+        for path in files {
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if relative.contains("tests") || name.contains("test") {
+                continue;
+            }
+            if [
+                "gui_v2/simple_shell.rs",
+                "ui/layout.rs",
+                "gui_v2/nav_groups.rs",
+            ]
+            .contains(&relative.as_str())
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let end = text.find("#[cfg(test)]").unwrap_or(text.len());
+            let text = &text[..end];
+            let mut from = 0;
+            while let Some(at) = text[from..].find("ScrollArea::vertical()") {
+                let start = from + at + "ScrollArea::vertical()".len();
+                from = start;
+                let rest = &text[start..text.len().min(start + 600)];
+                let Some(show) = rest.find(".show") else {
+                    continue;
+                };
+                let chain = &rest[..show];
+                if PAGE_LEVEL
+                    .iter()
+                    .any(|(file, mark)| *file == relative && chain.contains(mark))
+                {
+                    continue;
+                }
+                let line = text[..start].matches('\n').count() + 1;
+                let floor = chain.contains("min_scrolled_height")
+                    || chain.contains(".boxed(")
+                    || chain.contains(".floored(");
+                let literal_height = chain.contains(".boxed(")
+                    || chain.match_indices("max_height(").any(|(i, _)| {
+                        chain[i + "max_height(".len()..].starts_with(|c: char| c.is_ascii_digit())
+                    });
+                let fills = chain.contains("auto_shrink([false, false])")
+                    || chain.contains("auto_shrink([true, false])");
+                if !floor {
+                    broken.push(format!("{relative}:{line}: no floor"));
+                } else if fills && literal_height {
+                    broken.push(format!(
+                        "{relative}:{line}: a fixed-height list that does not shrink to its rows"
+                    ));
+                }
+            }
+        }
+        assert!(broken.is_empty(), "nested scroll areas: {broken:#?}");
+    }
 
     #[test]
     fn a_list_box_far_down_a_page_is_not_sized_from_the_room_left() {
