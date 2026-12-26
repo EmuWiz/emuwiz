@@ -230,12 +230,15 @@ fn multi_system_catalogues_are_refused() {
 #[test]
 fn a_system_applied_from_recognition_never_vouches_for_extras_or_ambiguity() {
     // The catalogue was replaced after its system was applied automatically.
-    for (header, platform) in [("Source Code - Nintendo - Game Boy", "Game Boy")] {
-        assert!(
-            preview_with(header, Some(platform), true, platform).is_err(),
-            "{header}"
-        );
-    }
+    assert!(
+        preview_with(
+            "Source Code - Nintendo - Game Boy",
+            Some("Game Boy"),
+            true,
+            "Game Boy"
+        )
+        .is_err()
+    );
     // Extras whose header names exactly the system count for it (owner
     // 2026-12-26), whoever set it: positive evidence only.
     assert!(
@@ -301,12 +304,16 @@ fn a_system_with_no_record_of_who_set_it_is_treated_strictly() {
         .is_ok()
     );
     // But it never vouches for one of several systems.
-    for (header, platform) in [("IBM - PC and Compatibles (Flux)", "DOS")] {
-        assert!(
-            preview_full(header, Some(platform), false, true, platform).is_err(),
-            "{header}"
-        );
-    }
+    assert!(
+        preview_full(
+            "IBM - PC and Compatibles (Flux)",
+            Some("DOS"),
+            false,
+            true,
+            "DOS"
+        )
+        .is_err()
+    );
 }
 
 #[test]
