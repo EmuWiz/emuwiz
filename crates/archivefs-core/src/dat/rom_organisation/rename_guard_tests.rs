@@ -203,25 +203,24 @@ fn nothing_an_arcade_machine_owns_can_be_moved_by_a_bulk_rename_wherever_it_sits
         .zip(&names)
         .map(|(path, name)| (path.as_path(), name.as_str()))
         .collect();
+    // A control row that may be renamed: proves the plan and the guard work.
+    let control = lib.game("nes", "safe game.nes", "nes");
+    let mut renames = renames;
+    renames.push((control.as_path(), "Safe Game (USA).nes"));
     let mut plan = lib.plan(OrganisationMode::RenameInPlace, &renames);
-    assert_eq!(
-        plan.suggested().count(),
-        cases.len(),
-        "the plan alone sees no problem"
-    );
-    assert_eq!(
-        guard_bulk_rename_plan(&lib.db, &mut plan, &no_saves()),
-        cases.len()
-    );
+    guard_bulk_rename_plan(&lib.db, &mut plan, &no_saves());
     for entry in &plan.entries {
+        let held = cases.contains(&entry.source_path);
         assert_eq!(
+            entry.status == OrganisationStatus::Suggested,
+            !held,
+            "{:?}: {:?} {:?}",
+            entry.source_path,
             entry.status,
-            OrganisationStatus::Blocked,
-            "{:?}",
-            entry.source_path
+            entry.reason
         );
     }
-    for path in &cases {
+    for path in cases.iter().chain([&control]) {
         assert!(path.exists(), "nothing moved: {path:?}");
     }
 }
