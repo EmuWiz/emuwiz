@@ -265,7 +265,7 @@ pub(super) fn save_contents(card: &[u8]) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-pub(super) fn report(path: &Path, bytes: &[u8], sha256: String) -> CardReport {
+pub(crate) fn report(path: &Path, bytes: &[u8], sha256: String) -> CardReport {
     let mut notes = Vec::new();
     let mut health = CardHealth::Healthy;
     let mut saves = Vec::new();

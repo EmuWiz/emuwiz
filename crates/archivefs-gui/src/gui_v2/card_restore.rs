@@ -56,7 +56,7 @@ mod tests;
 /// list (every save state; a restore is only ever offered on its game's
 /// page), and on a game page for a state of an emulator whose states EmuWiz
 /// does not restore (`single_file_restore::restorable`).
-pub(super) const SAVESTATE_RESTORE_UNSUPPORTED: &str = "EmuWiz restores save states only for RetroArch, FS-UAE and Snes9x, and only from the game's own Saves & States page: Preview restore there says whether a state can go back. Save states of other emulators cannot be restored yet. Your savestate snapshots are kept unchanged.";
+pub(super) const SAVESTATE_RESTORE_UNSUPPORTED: &str = "Save states can be restored for RetroArch, FS-UAE and Snes9x, from the game's own Saves & States page. Save states of other emulators cannot be restored yet. Your state files are kept unchanged.";
 
 /// Where a game page sends people who want a memory-card save back.
 pub(super) const CARD_RESTORE_WHERE: &str = "Memory-card saves are restored one save folder at a time from a card snapshot. Open Saves & States (all saves) and use Restore a save folder on the PCSX2 memory card.";
@@ -1020,6 +1020,17 @@ use crate::ui::{
 };
 use eframe::egui;
 
+/// Which save states can go back, said once under a list that shows any.
+pub(super) fn savestate_note(ui: &mut egui::Ui) {
+    ui.add_space(theme::SPACE_XS);
+    tip(
+        ui,
+        "card_restore_savestate",
+        GuidanceCategory::Explain,
+        SAVESTATE_RESTORE_UNSUPPORTED,
+    );
+}
+
 /// The memory-card snapshot and folder-restore section under one card.
 pub(super) fn show(
     ui: &mut egui::Ui,
@@ -1027,16 +1038,8 @@ pub(super) fn show(
     record: &PersistentStateRecord,
     location: Result<&SaveLocation, &'static str>,
 ) {
-    if record.state_type == PersistentStateType::SaveState {
-        ui.add_space(theme::SPACE_XS);
-        tip(
-            ui,
-            "card_restore_savestate",
-            GuidanceCategory::Explain,
-            SAVESTATE_RESTORE_UNSUPPORTED,
-        );
-        return;
-    }
+    // Save states: explained once for the whole list (`savestate_note`),
+    // not in a box under every state (owner 2026-12-26).
     if !shows_restore_block(record) {
         return;
     }

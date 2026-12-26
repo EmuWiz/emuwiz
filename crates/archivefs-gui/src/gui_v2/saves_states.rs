@@ -1145,7 +1145,10 @@ pub(super) const SAVE_VAULT_PURPOSE: &str = "Restore PS2 memory-card saves in th
 
 /// Why a save file has no Restore in the all-saves list: restore points are
 /// kept and checked per game.
-pub(super) const RESTORE_FROM_GAME: &str = "To restore this save, open its game's Saves & States: restore points are kept and checked per game.";
+pub(super) const RESTORE_FROM_GAME: &str = "Restore it from its game's Saves & States.";
+/// A save or state no game is tied to: one line, the rule on hover.
+pub(super) const NOT_MATCHED: &str = "Not matched to a game yet.";
+pub(super) const NOT_MATCHED_WHY: &str = "A file name alone is never proof: at most it lists a save on a game's page as \"Matched by filename\", not verified.";
 
 /// The page scrolls as one, so a save's restore points and actions sit
 /// beside it in the page's full height (owner 2026-12-06: no cramped list).
@@ -1966,9 +1969,9 @@ fn show_records(
                             now,
                             imagery: &mut app.imagery,
                             artwork: &mut app.artwork,
+                            state_target: state_target.as_ref(),
                         },
                     );
-                    super::save_state_guidance::show(ui, record, state_target.as_ref());
                     if not_checked_now(record) {
                         // Shown as it was; nothing may act on the old entry.
                         ui.colored_label(theme::warning(ui), NOT_CHECKED_NO_ACTIONS);
@@ -2007,7 +2010,7 @@ fn show_records(
                         if matches!(
                             record.state_type,
                             PersistentStateType::NativeSave | PersistentStateType::SaveState
-                        ) && !record.provenance.contains("PS2 card save directory")
+                        ) && record.container_path.is_none()
                         {
                             ui.weak(RESTORE_FROM_GAME);
                         }
@@ -2021,6 +2024,13 @@ fn show_records(
                 });
             }
         }
+    }
+    if selected_game.is_none()
+        && records
+            .iter()
+            .any(|record| record.state_type == PersistentStateType::SaveState)
+    {
+        super::card_restore::savestate_note(ui);
     }
     if selected_game.is_none() && super::card_restore::panel::needing_attention(app) == 0 {
         ui.add_space(theme::SPACE_SM);
@@ -3087,6 +3097,13 @@ fn compatibility_label(record: &PersistentStateRecord) -> (&'static str, StatusT
     if record.state_type == PersistentStateType::NandOrVirtualDisk {
         return ("Restore not offered", StatusTone::Info);
     }
+    // A save inside a memory card goes back with its card (PCSX2: Restore a
+    // save folder on the card's row), never from its own row. Its "validated
+    // card entry" note is the inventory's record of it, not a problem
+    // (owner 2026-12-26: every such save read "Restore unavailable").
+    if record.state_type == PersistentStateType::NativeSave && record.container_path.is_some() {
+        return ("Restore not offered", StatusTone::Info);
+    }
     if !record.warnings.is_empty() || record.portability_class == PortabilityClass::DoNotTouch {
         ("Restore unavailable", StatusTone::Warning)
     } else {
@@ -3165,7 +3182,7 @@ fn record_matches(record: &PersistentStateRecord, search: &str) -> bool {
 /// and the long reasons are under Advanced. The actions that change anything
 /// (restore, back up, undo) are the existing ones drawn under the row.
 fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContext<'_>) {
-    use super::save_centre_rows::{SaveKind, date_label};
+    use super::save_centre_rows::{SaveKind, card_save_name, date_label};
     let (restore_state, tone) = compatibility_label(record);
     let kind = SaveKind::of(record);
     let system_file = (kind == SaveKind::SystemStorage && row.game.is_none())
@@ -3180,6 +3197,11 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
         || {
             if system_file.is_some() {
                 return system_storage_name(&record.path).to_string();
+            }
+            if kind == SaveKind::SaveOnCard
+                && let Some(name) = card_save_name(record)
+            {
+                return name.to_string();
             }
             record
                 .path
@@ -3196,6 +3218,15 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
     ];
     if let Some(file) = system_file {
         subtitle.push(file);
+    }
+    // Which card holds it: the card's own row is listed beside it.
+    if kind == SaveKind::SaveOnCard
+        && let Some(card) = record
+            .container_path
+            .as_ref()
+            .and_then(|card| card.file_name())
+    {
+        subtitle.push(format!("on {}", card.to_string_lossy()));
     }
     if let Some(date) = date_label(row.modified, record, row.now) {
         subtitle.push(date);
@@ -3280,10 +3311,8 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 if shows_not_matched(row.game.is_some(), confirmed_by_player, row.listed_as)
                     && matches!(kind, SaveKind::GameSave | SaveKind::SaveState)
                 {
-                    ui.colored_label(
-                        theme::warning(ui),
-                        "Not matched to a game yet. A file name alone is never proof: at most it lists a save on a game's page as \"Matched by filename\", not verified.",
-                    );
+                    ui.colored_label(theme::warning(ui), NOT_MATCHED)
+                        .on_hover_text(NOT_MATCHED_WHY);
                     if let Some(hint) = row.hint {
                         super::save_content_hints::show(ui, hint);
                     }
@@ -3381,6 +3410,7 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
             for warning in &record.warnings {
                 ui.label(warning);
             }
+            super::save_state_guidance::show(ui, record, row.state_target);
         });
     });
 }
@@ -3401,6 +3431,10 @@ pub(super) struct RowContext<'a> {
     pub now: i64,
     pub imagery: &'a mut super::imagery::Imagery,
     pub artwork: &'a mut super::artwork::Artwork,
+    /// The open game's Launch selection, for a save state's compatibility
+    /// details (under Advanced: owner 2026-12-26, the block was repeated in
+    /// full under every state).
+    pub state_target: Option<&'a super::save_state_guidance::Context>,
 }
 
 /// The game's cover from local artwork only (never a provider request), or
@@ -4010,6 +4044,45 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// Owner 2026-12-26: a PCSX2 card's save read "Mcd001 · Restore
+    /// unavailable · Game save". A save inside a card is named by the card's
+    /// own name for it, said to be on that card, and carries no warning chip;
+    /// the card itself and a loose game save keep theirs.
+    #[test]
+    fn a_save_inside_a_memory_card_is_named_for_itself_and_said_to_be_on_the_card() {
+        use super::super::save_centre_rows::{SaveKind, card_save_name};
+        let card = std::path::PathBuf::from("/saves/memcards/Mcd001.ps2");
+        let mut on_card = record_at("/saves/memcards/Mcd001.ps2");
+        on_card.emulator = StateEmulator::Pcsx2;
+        on_card.container_path = Some(card.clone());
+        on_card
+            .warnings
+            .push("validated PS2 card save directory: BASLUS-21000GAME".into());
+        assert_eq!(SaveKind::of(&on_card), SaveKind::SaveOnCard);
+        assert_eq!(SaveKind::of(&on_card).heading(), "Save on a memory card");
+        assert_eq!(card_save_name(&on_card), Some("BASLUS-21000GAME"));
+        assert_eq!(
+            compatibility_label(&on_card),
+            ("Restore not offered", StatusTone::Info)
+        );
+        let mut ps1_entry = on_card.clone();
+        ps1_entry.warnings = vec!["validated card entry: BESLES-00001SAVE".into()];
+        assert_eq!(card_save_name(&ps1_entry), Some("BESLES-00001SAVE"));
+
+        // The card itself and an ordinary save are unchanged.
+        let mut whole_card = record_at("/saves/memcards/Mcd001.ps2");
+        whole_card.state_type = PersistentStateType::MemoryCard;
+        assert_eq!(SaveKind::of(&whole_card), SaveKind::MemoryCard);
+        assert_eq!(card_save_name(&whole_card), None);
+        let loose = record_at("/saves/Game.srm");
+        assert_eq!(SaveKind::of(&loose), SaveKind::GameSave);
+        let mut warned = loose.clone();
+        warned
+            .warnings
+            .push("file exceeds bounded hash limit".into());
+        assert_eq!(compatibility_label(&warned).0, "Restore unavailable");
     }
 
     fn record_at(path: &str) -> PersistentStateRecord {

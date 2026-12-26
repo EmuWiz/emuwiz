@@ -263,6 +263,10 @@ pub(super) fn confirmed_games(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveKind {
     GameSave,
+    /// One game's save found inside a memory card: listed so it can be
+    /// found, never as a file of its own (owner 2026-12-26: a PCSX2 card's
+    /// save read as a game save named after the card).
+    SaveOnCard,
     SaveState,
     MemoryCard,
     SystemStorage,
@@ -274,6 +278,7 @@ pub(super) enum SaveKind {
 impl SaveKind {
     pub(super) fn of(record: &PersistentStateRecord) -> Self {
         match record.state_type {
+            PersistentStateType::NativeSave if record.container_path.is_some() => Self::SaveOnCard,
             PersistentStateType::NativeSave => Self::GameSave,
             PersistentStateType::SaveState => Self::SaveState,
             PersistentStateType::MemoryCard => Self::MemoryCard,
@@ -287,6 +292,7 @@ impl SaveKind {
     pub(super) fn heading(self) -> &'static str {
         match self {
             Self::GameSave => "Game save",
+            Self::SaveOnCard => "Save on a memory card",
             Self::SaveState => "Save state",
             Self::MemoryCard => "Memory card",
             Self::SystemStorage => "System storage",
@@ -299,6 +305,7 @@ impl SaveKind {
     pub(super) fn description(self) -> &'static str {
         match self {
             Self::GameSave => "Your progress in the game.",
+            Self::SaveOnCard => "One game's save, kept inside the memory card named here.",
             Self::SaveState => "A snapshot of the running game.",
             Self::MemoryCard => "Holds the saves of one or more games.",
             Self::SystemStorage => "The system's own storage, shared by several games.",
@@ -307,6 +314,18 @@ impl SaveKind {
             Self::Unknown => "EmuWiz could not tell what this is.",
         }
     }
+}
+
+/// The name a card keeps for one of its saves (a PS2 save folder, a PS1
+/// save's file name), from the inventory's own record of it.
+pub(super) fn card_save_name(record: &PersistentStateRecord) -> Option<&str> {
+    record.container_path.as_ref()?;
+    record.warnings.iter().find_map(|line| {
+        line.strip_prefix("validated PS2 card save directory: ")
+            .or_else(|| line.strip_prefix("validated card entry: "))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    })
 }
 
 /// How long ago `then` was, in a player's words, at `now` (both seconds
