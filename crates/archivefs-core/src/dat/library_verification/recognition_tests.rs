@@ -443,3 +443,19 @@ fn an_extras_list_is_told_from_a_game_list_and_is_never_taken_for_another_system
     assert!(catalogue_is_for(&extras, "Commodore CDTV", None));
     assert!(!catalogue_is_for(&extras, "AmigaCD32", None));
 }
+
+/// Neo Geo CD is a disc system: the arcade-machine rule (cartridge boards and
+/// MAME sets) must never catch it, so its CHDs go the disc route.
+#[test]
+fn neo_geo_cd_is_not_an_arcade_machine_system() {
+    for alias in ["Neo Geo CD", "neogeocd", "NGCD", "SNK Neo Geo CD"] {
+        let canonical = crate::canonical_platform_for_alias(alias).unwrap_or(alias);
+        assert!(
+            !crate::dat::identity::ARCADE_MACHINE_SYSTEMS
+                .iter()
+                .any(|s| *s == canonical
+                    || crate::platform::equivalent_platform_ids(s).contains(&canonical)),
+            "{alias} -> {canonical} must not be an arcade machine system"
+        );
+    }
+}
