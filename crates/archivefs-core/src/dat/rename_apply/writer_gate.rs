@@ -1575,6 +1575,21 @@ pub(crate) mod tests {
             started.elapsed() < SETTLE_BOUND,
             "a conflict answers at once"
         );
+        std::fs::remove_file(table.path().join("4800009/fd/3")).unwrap();
+        check().unwrap();
+
+        // A second, unregistered EmuWiz on the very same profile.
+        std::fs::write(
+            table.path().join("4800009/environ"),
+            format!("HOME={}\0", ours.path().display()),
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert!(is_older_writer_refusal(&check().unwrap_err()));
+        assert!(
+            started.elapsed() < SETTLE_BOUND,
+            "the same profile refuses at once"
+        );
     }
 
     #[test]

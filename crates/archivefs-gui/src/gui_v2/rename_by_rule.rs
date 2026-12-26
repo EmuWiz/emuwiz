@@ -737,7 +737,7 @@ impl RuleState {
         };
         let control = std::sync::Arc::new(PreviewControl::default());
         self.apply_control = Some(control.clone());
-        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::told();
         self.apply_gate = Some(gate.clone());
         self.apply_total = rows.iter().filter(|row| row.preview.is_ok()).count();
         self.apply_counts = rows
@@ -1135,7 +1135,7 @@ impl RuleState {
             }
         };
         let (sender, receiver) = std::sync::mpsc::channel();
-        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::told();
         self.apply_gate = Some(gate.clone());
         std::thread::spawn(move || {
             // The same Undo History uses: every batch, carrying on past one

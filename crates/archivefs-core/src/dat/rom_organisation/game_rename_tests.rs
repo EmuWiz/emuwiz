@@ -7085,7 +7085,7 @@ fn one_step_with_gate_closing(
 #[test]
 fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
     use crate::dat::rename_apply::{gate_pause, writer_gate};
-    let (lib, olds, _, result, _, table) =
+    let (lib, olds, before, result, _, table) =
         one_step_with_gate_closing_mid_way(std::time::Duration::from_secs(20), true);
     let id = result.expect("renamed after the pause");
     assert!(olds.iter().all(|old| !old.exists()));
@@ -7119,6 +7119,9 @@ fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
         .unwrap_or_else(|why| panic!("Undo again: {why}"));
     writer_gate::set_process_root_for_this_thread(None);
     assert!(olds.iter().all(|old| old.exists()));
+    // Stopped in the middle of one game's files or between games: the second
+    // press puts every game and every save back, byte for byte.
+    assert_eq!(snapshot(&lib.root.join("nes")), before);
 }
 
 /// With the pause switched off a gate that closes during a step ends it

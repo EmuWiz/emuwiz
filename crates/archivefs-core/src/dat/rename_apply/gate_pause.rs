@@ -19,7 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a step waits for the gate before it stops.
+/// How long a step waits where nothing on the page says that it waits, or
+/// offers to stop it: enough for a program that is just passing.
+pub const BRIEF_BOUND: Duration = Duration::from_secs(10);
+
+/// How long a step waits for the gate before it stops, where the page says
+/// what it is waiting for (see [`GatePause::told`]).
 pub const DEFAULT_BOUND: Duration = Duration::from_secs(120);
 
 /// It was off in dev.10.7 (ORACLE review B2, 2026-12-25) until two things
@@ -128,9 +133,20 @@ impl Default for GatePause {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             waiting: Arc::new(Mutex::new(None)),
-            bound: DEFAULT_BOUND,
+            bound: BRIEF_BOUND,
             poll: DEFAULT_POLL,
             on_wait: None,
+        }
+    }
+}
+
+impl GatePause {
+    /// The long wait, for a caller that shows [`paused_sentence`] while it
+    /// lasts and lets the person stop it.
+    pub fn told() -> Self {
+        Self {
+            bound: DEFAULT_BOUND,
+            ..Self::default()
         }
     }
 }
