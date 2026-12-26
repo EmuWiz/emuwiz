@@ -230,16 +230,23 @@ fn multi_system_catalogues_are_refused() {
 #[test]
 fn a_system_applied_from_recognition_never_vouches_for_extras_or_ambiguity() {
     // The catalogue was replaced after its system was applied automatically.
-    for (header, platform) in [
-        ("Nintendo - Game Boy (Private)", "Game Boy"),
-        ("IBM - PC and Compatibles (Flux)", "DOS"),
-        ("Source Code - Nintendo - Game Boy", "Game Boy"),
-    ] {
+    for (header, platform) in [("Source Code - Nintendo - Game Boy", "Game Boy")] {
         assert!(
             preview_with(header, Some(platform), true, platform).is_err(),
             "{header}"
         );
     }
+    // Extras whose header names exactly the system count for it (owner
+    // 2026-12-26), whoever set it: positive evidence only.
+    assert!(
+        preview_with(
+            "Nintendo - Game Boy (Private)",
+            Some("Game Boy"),
+            true,
+            "Game Boy"
+        )
+        .is_ok()
+    );
     // An ordinary game list still counts, whoever set the system.
     assert!(preview_with("Nintendo - Game Boy", Some("Game Boy"), true, "Game Boy").is_ok());
     // Extras whose header names exactly the system count for it, whoever set it.
@@ -265,8 +272,11 @@ fn a_system_applied_from_recognition_never_vouches_for_extras_or_ambiguity() {
 }
 
 #[test]
-fn an_unrecognised_name_segment_is_not_an_ordinary_list_for_verification() {
-    assert!(preview_for("Nintendo - Nintendo 3DS - Digital", None, "Nintendo 3DS").is_err());
+fn an_unrecognised_name_segment_is_extras_that_count_only_for_the_system_it_names() {
+    // The header names exactly one system, so the list counts for it as
+    // positive evidence (never as an ordinary list that can say "absent").
+    assert!(preview_for("Nintendo - Nintendo 3DS - Digital", None, "Nintendo 3DS").is_ok());
+    assert!(preview_for("Nintendo - Nintendo 3DS - Digital", None, "Game Boy").is_err());
     assert!(
         preview_for(
             "Nintendo - Nintendo 3DS - Digital",

@@ -499,7 +499,7 @@ fn a_remembered_read_is_not_used_when_this_run_may_not_read_the_file() {
 }
 
 #[test]
-fn a_chd_against_a_catalogue_that_is_not_redump_gets_no_track_identity() {
+fn a_chd_against_a_catalogue_that_is_not_redump_is_judged_by_the_files_it_lists() {
     let mut lib = library(&game("Orbit (USA)", &TRACKS));
     let dat = lib.root.join("redump.dat");
     let text = fs::read_to_string(&dat)
@@ -507,8 +507,10 @@ fn a_chd_against_a_catalogue_that_is_not_redump_gets_no_track_identity() {
         .replace("redump.org", "someone");
     fs::write(&dat, text).unwrap();
     let outcome = lib.audit();
+    // A list that names every track as a file of the disc is judged by those
+    // files, strictly, whoever published it.
     assert!(
-        !outcome
+        outcome
             .report
             .entries
             .iter()
