@@ -793,6 +793,16 @@ impl EmulatorInventoryPageState {
                         ui.label(row.install_label.as_str());
                     }
                     ui.label(versions_sentence(result));
+                    if result.status == UpdateStatus::Offline
+                        && let Some(why) = &result.warning
+                    {
+                        // Said at first glance, so "limit reached, try again in
+                        // N minutes" is never hidden behind Advanced Details.
+                        ui.label(why.as_str());
+                    }
+                    if let Some(words) = checked_words(result.checked_unix_seconds, now_seconds()) {
+                        ui.small(words);
+                    }
                     // Where the file is and why a check was uncertain are
                     // for troubleshooting, not for the first glance.
                     egui::CollapsingHeader::new("Advanced Details")
@@ -1388,6 +1398,28 @@ fn versions_sentence(result: &UpdateResult) -> String {
             newest.as_deref().unwrap_or("not known yet")
         ),
     }
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// When the release information shown was last read from the project, in
+/// words. It may be older than this press of the button: answers are kept.
+fn checked_words(checked: u64, now: u64) -> Option<String> {
+    if checked == 0 || checked > now {
+        return None;
+    }
+    let minutes = (now - checked) / 60;
+    Some(match minutes {
+        0 => "Release information read just now.".to_string(),
+        1 => "Release information read 1 minute ago.".to_string(),
+        2..=119 => format!("Release information read {minutes} minutes ago."),
+        _ => format!("Release information read {} hours ago.", minutes / 60),
+    })
 }
 
 fn download_size_words(size: Option<u64>) -> String {

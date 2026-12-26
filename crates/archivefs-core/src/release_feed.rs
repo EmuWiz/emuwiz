@@ -129,20 +129,90 @@ pub(crate) fn wait_sentence(
     )
 }
 
+/// What one read of a feed returned and how old it is.
+#[derive(Debug)]
+pub(crate) struct Fetched {
+    pub bytes: Vec<u8>,
+    /// When GitHub last answered for this feed (seconds since 1970).
+    pub fetched: u64,
+}
+
+/// One read at a time in this program: an automatic check and a manual one
+/// that start together send one request between them, the second finds the
+/// first one's answer saved.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn block_file(dir: &Path) -> PathBuf {
+    dir.join("limit-until")
+}
+
+/// The moment GitHub said it would answer again, if that is still ahead.
+fn blocked_until(dir: &Path, now: u64) -> Option<u64> {
+    let until: u64 = std::fs::read_to_string(block_file(dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    (until > now).then_some(until)
+}
+
+fn remember_block(dir: &Path, until: u64) {
+    use std::os::unix::fs::DirBuilderExt;
+    if std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .is_ok()
+    {
+        let _ = std::fs::write(block_file(dir), until.to_string());
+    }
+}
+
 /// Reads one feed through the saved copy. `agent` must be one of EmuWiz's own
-/// HTTPS agents (no redirects, statuses not turned into errors).
+/// agents (no redirects, statuses not turned into errors).
 pub(crate) fn fetch(
     agent: &ureq::Agent,
     dir: Option<&Path>,
     url: &str,
     accept: &str,
     maximum_bytes: usize,
-) -> Result<Vec<u8>, FeedError> {
+) -> Result<Fetched, FeedError> {
+    fetch_at(agent, dir, url, accept, maximum_bytes, now)
+}
+
+/// [`fetch`] with the clock passed in (tests move it past the reset time).
+pub(crate) fn fetch_at(
+    agent: &ureq::Agent,
+    dir: Option<&Path>,
+    url: &str,
+    accept: &str,
+    maximum_bytes: usize,
+    clock: fn() -> u64,
+) -> Result<Fetched, FeedError> {
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let started = clock();
     let kept = dir.and_then(|dir| load(dir, url));
+    let saved = |entry: Entry| Fetched {
+        fetched: entry.fetched,
+        bytes: entry.body.into_bytes(),
+    };
     if let Some(entry) = &kept
-        && now().saturating_sub(entry.fetched) < FRESH_SECONDS
+        && started.saturating_sub(entry.fetched) < FRESH_SECONDS
     {
-        return Ok(entry.body.clone().into_bytes());
+        return Ok(saved(entry.clone()));
+    }
+    // GitHub has said when it will answer again: no request until then.
+    if let Some(until) = dir.and_then(|dir| blocked_until(dir, started)) {
+        return match kept {
+            Some(entry) => Ok(saved(entry)),
+            None => Err(FeedError::RateLimited(wait_sentence(
+                Some(until),
+                None,
+                started,
+            ))),
+        };
     }
     let mut request = agent
         .get(url)
@@ -170,23 +240,33 @@ pub(crate) fn fetch(
         && let (Some(entry), Some(dir)) = (kept.clone(), dir)
     {
         let refreshed = Entry {
-            fetched: now(),
+            fetched: clock(),
             ..entry
         };
         store(dir, url, &refreshed);
-        return Ok(refreshed.body.into_bytes());
+        return Ok(saved(refreshed));
     }
     if is_rate_limited(
         status,
         header("x-ratelimit-remaining").as_deref(),
         header("retry-after").as_deref(),
     ) {
-        if let Some(entry) = kept {
-            return Ok(entry.body.into_bytes());
+        let reset: Option<u64> = header("x-ratelimit-reset").and_then(|v| v.trim().parse().ok());
+        let retry: Option<u64> = header("retry-after").and_then(|v| v.trim().parse().ok());
+        // Not asked again before then (at most an hour and a minute: a wrong
+        // header must never lock the check for good).
+        let until = retry
+            .map(|seconds| started + seconds)
+            .or(reset)
+            .unwrap_or(started + 3600)
+            .min(started + 3660);
+        if let Some(dir) = dir {
+            remember_block(dir, until);
         }
-        let reset = header("x-ratelimit-reset").and_then(|v| v.trim().parse().ok());
-        let retry = header("retry-after").and_then(|v| v.trim().parse().ok());
-        return Err(FeedError::RateLimited(wait_sentence(reset, retry, now())));
+        return match kept {
+            Some(entry) => Ok(saved(entry)),
+            None => Err(FeedError::RateLimited(wait_sentence(reset, retry, started))),
+        };
     }
     if !(200..300).contains(&status) {
         return Err(FeedError::Status(status));
@@ -202,6 +282,7 @@ pub(crate) fn fetch(
     if bytes.len() > maximum_bytes {
         return Err(FeedError::TooLarge);
     }
+    let fetched = clock();
     if let (Some(dir), Ok(body)) = (dir, std::str::from_utf8(&bytes))
         && serde_json::from_str::<serde_json::Value>(body).is_ok()
     {
@@ -210,12 +291,14 @@ pub(crate) fn fetch(
             url,
             &Entry {
                 etag,
-                fetched: now(),
+                fetched,
                 body: body.to_string(),
             },
         );
+        // A good answer ends any earlier wait.
+        let _ = std::fs::remove_file(block_file(dir));
     }
-    Ok(bytes)
+    Ok(Fetched { bytes, fetched })
 }
 
 /// The newest non-prerelease tag, read from the project's public releases page
@@ -324,5 +407,154 @@ mod tests {
             },
         );
         assert!(load(dir.path(), url).is_none());
+    }
+
+    // A tiny local server standing in for GitHub: answers each connection with
+    // the next canned reply and counts the requests it saw.
+    fn serve(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line.to_ascii_lowercase());
+                }
+                log.lock().unwrap().push(request);
+                let mut stream = stream;
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{address}/repos/a/b/releases/latest"), seen)
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn plain_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .new_agent()
+    }
+
+    thread_local! {
+        static CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    fn clock() -> u64 {
+        CLOCK.with(std::cell::Cell::get)
+    }
+    fn set_clock(seconds: u64) {
+        CLOCK.with(|c| c.set(seconds));
+    }
+
+    #[test]
+    fn normal_cached_limited_and_recovered_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "{\"tag_name\":\"v2.0\"}";
+        let (url, seen) = serve(vec![
+            reply("200 OK", "etag: \"e1\"\r\n", body),
+            reply("304 Not Modified", "", ""),
+            reply(
+                "403 Forbidden",
+                "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1003000\r\n",
+                "{}",
+            ),
+            reply("200 OK", "etag: \"e2\"\r\n", "{\"tag_name\":\"v3.0\"}"),
+        ]);
+        let agent = plain_agent();
+        let ask = || fetch_at(&agent, Some(dir.path()), &url, "x", 1 << 20, clock);
+
+        // Normal route: one request, answer saved with its time.
+        set_clock(1_000_000);
+        let first = ask().unwrap();
+        assert_eq!(first.bytes, body.as_bytes());
+        assert_eq!(first.fetched, 1_000_000);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Cached route: a second look soon after sends nothing.
+        set_clock(1_000_300);
+        assert_eq!(ask().unwrap().fetched, 1_000_000);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Older: asks "has it changed?" with the saved tag; 304 renews the time.
+        set_clock(1_000_900);
+        let renewed = ask().unwrap();
+        assert_eq!(renewed.fetched, 1_000_900);
+        assert!(seen.lock().unwrap()[1].contains("if-none-match: \"e1\""));
+
+        // Limited route: the saved answer is served, the wait is remembered.
+        set_clock(1_001_900);
+        let limited = ask().unwrap();
+        assert_eq!(limited.bytes, body.as_bytes());
+        assert_eq!(limited.fetched, 1_000_900);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        // While the wait lasts nothing is sent, however often it is asked.
+        set_clock(1_002_000);
+        for _ in 0..5 {
+            assert_eq!(ask().unwrap().bytes, body.as_bytes());
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        // Recovery: after the reset time the next look gets the new release.
+        set_clock(1_010_000);
+        let again = ask().unwrap();
+        assert_eq!(again.bytes, "{\"tag_name\":\"v3.0\"}".as_bytes());
+        assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_limit_with_nothing_saved_says_when_and_is_not_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = serve(vec![reply(
+            "403 Forbidden",
+            "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 2000600\r\n",
+            "{}",
+        )]);
+        let agent = plain_agent();
+        set_clock(2_000_000);
+        let ask = || fetch_at(&agent, Some(dir.path()), &url, "x", 1 << 20, clock);
+        let FeedError::RateLimited(first) = ask().unwrap_err() else {
+            panic!("expected the limit");
+        };
+        assert!(first.contains("about 10 minutes"), "{first}");
+        let FeedError::RateLimited(second) = ask().unwrap_err() else {
+            panic!("expected the limit");
+        };
+        assert!(second.starts_with(RATE_LIMITED_PREFIX), "{second}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "no second request");
+    }
+
+    #[test]
+    fn other_refusals_are_not_called_the_limit_and_are_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = serve(vec![
+            reply("404 Not Found", "", "{}"),
+            reply("200 OK", "", "{\"tag_name\":\"v1\"}"),
+        ]);
+        let agent = plain_agent();
+        set_clock(3_000_000);
+        let ask = || fetch_at(&agent, Some(dir.path()), &url, "x", 1 << 20, clock);
+        assert_eq!(ask().unwrap_err(), FeedError::Status(404));
+        assert!(ask().is_ok());
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

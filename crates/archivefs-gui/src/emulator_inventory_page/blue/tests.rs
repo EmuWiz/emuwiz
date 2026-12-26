@@ -877,6 +877,23 @@ fn the_newest_file_with_another_number_of_its_own_is_no_missing_update() {
 }
 
 #[test]
+fn the_age_of_the_release_information_is_said_in_words() {
+    assert_eq!(checked_words(0, 5_000), None);
+    assert_eq!(
+        checked_words(4_990, 5_000).as_deref(),
+        Some("Release information read just now.")
+    );
+    assert_eq!(
+        checked_words(5_000 - 9 * 60, 5_000).as_deref(),
+        Some("Release information read 9 minutes ago.")
+    );
+    assert_eq!(
+        checked_words(5_000 - 3 * 3600, 5_000).as_deref(),
+        Some("Release information read 3 hours ago.")
+    );
+}
+
+#[test]
 fn an_unreadable_version_next_to_up_to_date_says_why() {
     let mut result = result_with(UpdateStatus::UpToDate);
     result.available_version = Some("2.6".into());

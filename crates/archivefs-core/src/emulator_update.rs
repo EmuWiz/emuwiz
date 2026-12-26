@@ -2366,14 +2366,14 @@ impl OfficialMetadataProvider {
 
     fn fetch_release(&mut self, url: &'static str) -> Result<AvailableVersion, MetadataError> {
         use crate::release_feed::{self, FeedError};
-        let bytes = match release_feed::fetch(
+        let fetched = match release_feed::fetch(
             &self.agent,
             self.cache_dir.as_deref(),
             url,
             "application/vnd.github+json",
             MAX_RELEASE_BYTES,
         ) {
-            Ok(bytes) => bytes,
+            Ok(fetched) => fetched,
             Err(FeedError::RateLimited(sentence)) => {
                 // The limit is used up and nothing was saved: the public
                 // releases page still names the newest version.
@@ -2381,9 +2381,14 @@ impl OfficialMetadataProvider {
                     .newest_from_web(url)
                     .ok_or(MetadataError::Offline(sentence));
             }
+            Err(FeedError::Status(404 | 410)) => {
+                return Err(MetadataError::Malformed(
+                    "The project's release page was not found (HTTP 404): it may have moved or have no published release.".into(),
+                ));
+            }
             Err(FeedError::Status(status)) => {
                 return Err(MetadataError::Offline(format!(
-                    "official metadata returned HTTP {status}"
+                    "The release server answered HTTP {status}, so the newest version could not be read."
                 )));
             }
             Err(FeedError::Io(message)) => return Err(MetadataError::Offline(message)),
@@ -2393,6 +2398,7 @@ impl OfficialMetadataProvider {
                 ));
             }
         };
+        let bytes = fetched.bytes;
         let json: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| MetadataError::Malformed(e.to_string()))?;
         let tag = json
@@ -2413,10 +2419,8 @@ impl OfficialMetadataProvider {
             channel: detected,
             source: UpdateMetadataSource::OfficialReleaseApi,
             provenance: url.into(),
-            checked_unix_seconds: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            // When GitHub last answered, which may be earlier than this look.
+            checked_unix_seconds: fetched.fetched,
             asset_digests: json
                 .get("assets")
                 .and_then(|v| v.as_array())
@@ -2850,6 +2854,7 @@ pub fn compare_installation(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let checked = latest.as_ref().ok().map(|found| found.checked_unix_seconds);
     let (available_version, available_channel, source, provenance, status, warning) = match latest {
         Ok(metadata) => {
             let channel = metadata.channel;
@@ -2982,7 +2987,10 @@ pub fn compare_installation(
             UpdateMetadataSource::Unknown,
             "metadata unavailable".into(),
             UpdateStatus::LatestUnknown,
-            Some(format!("{error:?}")),
+            Some(match error {
+                MetadataError::Malformed(message) | MetadataError::Unsupported(message) => message,
+                other => format!("{other:?}"),
+            }),
         ),
     };
     // A package-manager or Flatpak answer may carry the project's own newest
@@ -3017,7 +3025,7 @@ pub fn compare_installation(
         status,
         source,
         provenance,
-        checked_unix_seconds: now,
+        checked_unix_seconds: checked.unwrap_or(now),
         warning,
         save_state_warning: matches!(
             installation.save_state_risk,

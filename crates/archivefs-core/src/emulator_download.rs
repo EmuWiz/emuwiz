@@ -470,7 +470,8 @@ impl EmulatorDownloadTransport for HttpsEmulatorDownloadTransport {
                 "application/vnd.github+json",
                 usize::try_from(maximum_bytes).unwrap_or(usize::MAX),
             ) {
-                Ok(bytes) => {
+                Ok(found) => {
+                    let bytes = found.bytes;
                     destination.write_all(&bytes).map_err(io_error)?;
                     return Ok(EmulatorHttpResponse {
                         status: 200,
