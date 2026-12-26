@@ -180,16 +180,43 @@ fn nothing_an_arcade_machine_owns_can_be_moved_by_a_bulk_rename_wherever_it_sits
     // video, a game in a collection archive, and an oddly named folder. The
     // guard asks the game's system, so every row is blocked and no file moves.
     let mut lib = Lib::new();
-    let cases = [
+    // A framefile and a video are not library rows at all: the scanner makes
+    // no archive for them, so no rename, Organise, DAT plan or rule route has
+    // anything to move. Written, then shown to have no row.
+    std::fs::create_dir_all(lib.root.join("misc/cliffhgr")).unwrap();
+    for loose in [
+        "cliffhgr.txt",
+        "cliffhgr.m2v",
+        "cliffhgr.ogg",
+        "cliffhgr.dat",
+    ] {
+        let path = lib.root.join("misc/cliffhgr").join(loose);
+        std::fs::write(&path, b"framefile or video").unwrap();
+        assert!(
+            crate::Archive::from_path_in_root(&path, &lib.root).is_none(),
+            "{loose} is not a game row"
+        );
+    }
+    // A set's CHD: a game row when the scanner makes one (then it is held
+    // like any other), otherwise no row and nothing to move.
+    let chd = lib.root.join("misc/cliffhgr/cliffhgr.chd");
+    std::fs::write(&chd, b"chd bytes").unwrap();
+    let chd_row = crate::Archive::from_path_in_root(&chd, &lib.root).is_some();
+    let chd_case: Vec<PathBuf> = if chd_row {
+        std::fs::remove_file(&chd).unwrap();
+        vec![lib.game("misc/cliffhgr", "cliffhgr.chd", "Daphne")]
+    } else {
+        Vec::new()
+    };
+    let mut cases = vec![
         lib.game("misc", "dlair2.zip", "Daphne"),
         lib.game("misc", "neogeo.zip", "NeoGeo"),
-        lib.game("misc/cliffhgr", "cliffhgr.chd", "Daphne"),
-        lib.game("misc/cliffhgr", "cliffhgr.txt", "Daphne"),
-        lib.game("misc/cliffhgr", "cliffhgr.m2v", "Daphne"),
+        lib.game("misc/cliffhgr", "cliffhgr.zip", "Daphne"),
         lib.game("collections", "Laser Collection.zip", "Daphne"),
         lib.game("My odd (folder) 1", "Cliff Hanger [!] (copy).zip", "Arcade"),
         lib.game("misc", "kof2003.zip", "NeoGeo64"),
     ];
+    cases.extend(chd_case);
     let names: Vec<String> = cases
         .iter()
         .enumerate()
