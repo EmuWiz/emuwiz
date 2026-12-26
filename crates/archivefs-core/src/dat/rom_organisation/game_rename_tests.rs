@@ -7034,6 +7034,7 @@ fn one_step_with_gate_closing(
     let closed = Rc::new(Cell::new(false));
     let waits = Rc::new(Cell::new(0usize));
     {
+        let (waiting_olds, library) = (olds.clone(), lib.temp.path().join("library.sqlite3"));
         let (closed, olds, root) = (closed.clone(), olds.clone(), table.path().to_path_buf());
         let mut checkpoints = 0usize;
         gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
@@ -7046,11 +7047,10 @@ fn one_step_with_gate_closing(
             }))
         });
         let (waits, root) = (waits.clone(), table.path().to_path_buf());
-        let (olds, library) = (olds.clone(), lib.temp.path().join("library.sqlite3"));
         gate_pause::hooks::ON_WAIT.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 waits.set(waits.get() + 1);
-                if reopen(&library, &olds) {
+                if reopen(&library, &waiting_olds) {
                     let _ = std::fs::remove_dir_all(root.join("4970001"));
                 }
             }))
