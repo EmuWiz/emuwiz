@@ -2010,7 +2010,7 @@ fn show_records(
                         if matches!(
                             record.state_type,
                             PersistentStateType::NativeSave | PersistentStateType::SaveState
-                        ) && !record.provenance.contains("PS2 card save directory")
+                        ) && record.container_path.is_none()
                         {
                             ui.weak(RESTORE_FROM_GAME);
                         }
