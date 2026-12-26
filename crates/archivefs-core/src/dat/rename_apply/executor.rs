@@ -102,6 +102,8 @@ impl std::fmt::Display for ApplyError {
                 reasons.dedup();
                 let why = match reasons.as_slice() {
                     [one] => (*one).to_string(),
+                    // Held by its system, not by being a 7z or RAR.
+                    [] => crate::dat::rename_policy::SYSTEM_KEEPS_ITS_NAME_WHY.to_string(),
                     _ => crate::dat::rename_policy::KEEPS_ITS_NAME_WHY.to_string(),
                 };
                 write!(
@@ -375,8 +377,10 @@ pub fn build_transaction_entries(
             continue;
         };
         // Forward renames only: undo and recovery never come through here.
-        if crate::dat::rename_policy::name_policy(&proposal.source_path)
-            == crate::dat::rename_policy::NamePolicy::KeepsItsName
+        if crate::dat::rename_policy::name_policy_for(
+            &proposal.source_path,
+            proposal.platform.as_deref(),
+        ) == crate::dat::rename_policy::NamePolicy::KeepsItsName
         {
             built.name_kept.push(proposal.source_path.clone());
             continue;

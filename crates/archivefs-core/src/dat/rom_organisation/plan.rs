@@ -549,7 +549,10 @@ fn plan_entry_from(
     // A 7z or RAR keeps the file name it has (owner decision 26 Nov 2026):
     // moving it between folders is fine, giving it another name is not.
     if proposed_basename != source_basename
-        && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&candidate.source_path)
+        && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+            &candidate.source_path,
+            Some(platform.as_str()),
+        )
     {
         return unsupported(why, Some(platform), &display_name, &platform_source);
     }

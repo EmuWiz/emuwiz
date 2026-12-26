@@ -239,11 +239,11 @@ pub(super) fn apply_steps(
         // 7z and RAR archives keep their file names: named, never
         // counted as renamed, and the rest of the batch goes on.
         let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
-            archivefs_core::dat::rename_policy::name_policy(&preview.source)
-                == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+            preview.name_policy() == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
         });
         for preview in &kept {
-            let why = archivefs_core::dat::rename_policy::keeps_its_name(&preview.source)
+            let why = preview
+                .keeps_its_name()
                 .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY);
             done.push((
                 preview.source.clone(),
