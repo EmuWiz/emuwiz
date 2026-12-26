@@ -1365,12 +1365,17 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
             Target::Romm => romm += event.romm.len(),
         }
         held += usize::from(event.retroarch_running);
-        left.extend(
-            event
-                .skipped
-                .iter()
-                .map(|(file, why)| format!("{} ({why})", file.display())),
-        );
+        // The file's name and why, never its whole path: the short summary
+        // says how many, the technical details list them.
+        left.extend(event.skipped.iter().map(|(file, why)| {
+            format!(
+                "{} ({why})",
+                file.file_name().map_or_else(
+                    || file.display().to_string(),
+                    |name| name.to_string_lossy().into_owned()
+                )
+            )
+        }));
     }
     let mut said = Vec::new();
     if media + lists + playlists > 0 {
@@ -1385,18 +1390,15 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     }
     left.sort();
     left.dedup();
+    let mut details = String::new();
     if !left.is_empty() {
-        let more = left.len().saturating_sub(3);
         said.push(format!(
-            "{} left with the previous name or not changed: {}{}",
+            "{} file{} left as {} (not changed; your originals are kept).",
             left.len(),
-            left[..left.len() - more].join("; "),
-            if more > 0 {
-                format!(" (History lists the other {more}).")
-            } else {
-                ".".into()
-            }
+            if left.len() == 1 { " was" } else { "s were" },
+            if left.len() == 1 { "it is" } else { "they are" },
         ));
+        details = format!(" Technical details: {}.", left.join("; "));
     }
     if romm > 0 {
         said.push(format!(
@@ -1409,7 +1411,7 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
         .collect();
     unrecorded.dedup();
     said.extend(unrecorded.into_iter().cloned());
-    (!said.is_empty()).then(|| said.join(" "))
+    (!said.is_empty()).then(|| format!("{}{details}", said.join(" ")))
 }
 
 /// Whether nothing is left to do for `moves`: no list is being held by an open
