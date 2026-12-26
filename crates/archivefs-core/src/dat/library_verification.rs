@@ -262,10 +262,33 @@ fn catalogue_is_for(parsed: &ParsedDat, platform: &str, chosen: Option<&str>) ->
     }
     match &recognition {
         CatalogueRecognition::Games { .. } => recognition.is_for(platform),
+        // A list of extras (Educational, Multimedia, Homebrew...) whose header
+        // names exactly this system may give a positive match by full hash
+        // equality for it, like any other list of that system. It never
+        // stands alone (see [`is_extras_list`]).
+        CatalogueRecognition::Extras { .. } => recognition.is_for(platform),
         // Anything else counts only for a system the person chose themselves.
         // File names, folders and game names alone never back a system.
         _ => chosen_here() && recognition.allows_choice(platform),
     }
+}
+
+/// Whether the catalogue is a list of extras for one system by its header
+/// and no person set its system: it is used with the system's game lists,
+/// never alone, and a game missing from it is never called absent for that
+/// reason (`reaudit::catalogues_for` leaves a system whose only lists are such
+/// extras unchecked).
+pub(crate) fn is_extras_list(parsed: &ParsedDat, assigned: Option<&str>) -> bool {
+    use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
+    if assigned.is_some() {
+        return false;
+    }
+    let ecosystem = Some(parsed.source.ecosystem);
+    let mut recognition = recognise_catalogue(parsed.source.name.as_deref(), ecosystem);
+    if recognition == CatalogueRecognition::NoName {
+        recognition = recognise_catalogue(parsed.source.description.as_deref(), ecosystem);
+    }
+    matches!(recognition, CatalogueRecognition::Extras { .. })
 }
 
 /// Whether a verification of `platform` against this catalogue would be

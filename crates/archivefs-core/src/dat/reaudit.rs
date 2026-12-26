@@ -1143,6 +1143,14 @@ fn catalogues_for(
                     "arcade sets are checked with the MAME collection tools".into(),
                 ));
             }
+            if super::library_verification::is_extras_list(
+                &resolved.parsed,
+                resolved.assigned_platform.as_deref(),
+            ) {
+                return Err(FirstMatchWait::CatalogueUnusable(
+                    "only a list of extras names this system; extras are used together with its game lists, never alone".into(),
+                ));
+            }
             let (source_id, name, sha256) =
                 bindable(&resolved.source_id, catalogues).ok_or_else(unbindable)?;
             return Ok(Choice {
@@ -1172,6 +1180,8 @@ fn catalogues_for(
         )));
     }
     let mut pool = Vec::new();
+    // Lists that are more than extras: a pool of extras alone is never used.
+    let mut game_lists = 0_usize;
     for candidate in candidates {
         // The caller stops at the next game; no other catalogue is read.
         if let Err(why) = unless_stopped(stop) {
@@ -1203,6 +1213,10 @@ fn catalogues_for(
         }
         let rank = super::release_names::naming_rank(resolved.ecosystem, &name);
         let kinds = rom_kinds(&resolved, platform);
+        game_lists += usize::from(!super::library_verification::is_extras_list(
+            &resolved.parsed,
+            resolved.assigned_platform.as_deref(),
+        ));
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
@@ -1212,6 +1226,11 @@ fn catalogues_for(
         });
     }
     pool.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    if game_lists == 0 && !pool.is_empty() {
+        return Err(FirstMatchWait::CatalogueUnusable(
+            "only lists of extras name this system; extras are used together with its game lists, never alone".into(),
+        ));
+    }
     match pool.len() {
         0 => Err(FirstMatchWait::CatalogueUnusable(
             "none of the system's catalogues is a game list this check can use".into(),
