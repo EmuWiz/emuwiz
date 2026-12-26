@@ -824,20 +824,11 @@ pub(crate) fn show(
         // `ui.horizontal`). Top-aligning the row is the actual fix: shorter
         // cards keep their own natural height, but every card's *top* edge
         // now lines up with the rest of its row.
-        // Every card in a row is as tall as the tallest one (measured on the
-        // previous frame from each card's own content, so an expanded card
-        // grows the row and collapsing it shrinks the row again).
-        let row_key = egui::Id::new((
-            "emulator-card-row",
-            row.first().map(|(c, _)| (c.adapter_id, c.platform_id)),
-        ));
-        let row_height: f32 = (0..row.len())
-            .map(|i| {
-                ui.ctx()
-                    .data(|d| d.get_temp::<f32>(row_key.with(i)))
-                    .unwrap_or(0.0)
-            })
-            .fold(96.0, f32::max);
+        // Every card keeps the height of its own content. Making the cards of
+        // a row as tall as the tallest one let a single opened card stretch
+        // its unrelated neighbours into tall empty boxes (owner's real-use
+        // test of dev.10.7), so only the common minimum height is shared.
+        let row_height: f32 = 96.0;
         ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
             // Rows start at the left, including a short last row. The gap
             // between cards is exactly `CANDIDATE_CARD_GAP` (added after each
@@ -868,7 +859,7 @@ pub(crate) fn show(
                             );
                         }
                         widgets::aligned_card(ui, grid.card_width, row_height, |ui| {
-                            let natural = ui.scope(|ui| {
+                            ui.scope(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(candidate.name).strong());
                                 let label = if simple { match candidate.state {
@@ -987,8 +978,7 @@ pub(crate) fn show(
                                 });
                             }
                             });
-                            }).response.rect.height();
-                            ui.ctx().data_mut(|d| d.insert_temp(row_key.with(index), natural));
+                            });
                         });
                     },
                 );
