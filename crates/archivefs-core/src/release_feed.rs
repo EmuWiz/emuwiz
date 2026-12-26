@@ -66,10 +66,10 @@ fn file_for(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{name}.json"))
 }
 
-pub(crate) fn load(dir: &Path, url: &str) -> Option<Entry> {
+pub(crate) fn load(dir: &Path, url: &str, at: u64) -> Option<Entry> {
     let bytes = std::fs::read(file_for(dir, url)).ok()?;
     let entry: Entry = serde_json::from_slice(&bytes).ok()?;
-    (now().saturating_sub(entry.fetched) < KEEP_SECONDS).then_some(entry)
+    (at.saturating_sub(entry.fetched) < KEEP_SECONDS).then_some(entry)
 }
 
 pub(crate) fn store(dir: &Path, url: &str, entry: &Entry) {
@@ -193,7 +193,7 @@ pub(crate) fn fetch_at(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let started = clock();
-    let kept = dir.and_then(|dir| load(dir, url));
+    let kept = dir.and_then(|dir| load(dir, url, started));
     let saved = |entry: Entry| Fetched {
         fetched: entry.fetched,
         bytes: entry.body.into_bytes(),
@@ -374,14 +374,14 @@ mod tests {
     fn a_saved_answer_round_trips_and_a_missing_one_is_none() {
         let dir = tempfile::tempdir().unwrap();
         let url = "https://api.github.com/repos/a/b/releases/latest";
-        assert!(load(dir.path(), url).is_none());
+        assert!(load(dir.path(), url, now()).is_none());
         let entry = Entry {
             etag: Some("\"x\"".into()),
             fetched: now(),
             body: "{\"tag_name\":\"v1\"}".into(),
         };
         store(dir.path(), url, &entry);
-        let back = load(dir.path(), url).unwrap();
+        let back = load(dir.path(), url, now()).unwrap();
         assert_eq!(back.body, entry.body);
         assert_eq!(back.etag, entry.etag);
         assert!(
@@ -406,7 +406,7 @@ mod tests {
                 body: "{}".into(),
             },
         );
-        assert!(load(dir.path(), url).is_none());
+        assert!(load(dir.path(), url, now()).is_none());
     }
 
     // A tiny local server standing in for GitHub: answers each connection with
