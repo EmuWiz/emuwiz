@@ -888,7 +888,7 @@ fn the_age_of_the_release_information_is_said_in_words() {
         Some("Release information read 9 minutes ago.")
     );
     assert_eq!(
-        checked_words(5_000 - 3 * 3600, 5_000).as_deref(),
+        checked_words(20_000 - 3 * 3600, 20_000).as_deref(),
         Some("Release information read 3 hours ago.")
     );
 }

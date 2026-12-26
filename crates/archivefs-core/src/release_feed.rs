@@ -387,7 +387,8 @@ mod tests {
         assert!(
             load(
                 dir.path(),
-                "https://api.github.com/repos/a/c/releases/latest"
+                "https://api.github.com/repos/a/c/releases/latest",
+                now()
             )
             .is_none()
         );
