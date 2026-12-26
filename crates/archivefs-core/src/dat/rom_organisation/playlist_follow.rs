@@ -1028,7 +1028,13 @@ fn marked_follow_pending(journal_dir: &Path, history_id: &str) -> bool {
     })
 }
 
-fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
+/// Whether `history_id` still owes its lists and artwork.
+pub(super) fn follow_is_pending(journal_dir: &Path, history_id: &str) -> bool {
+    record_path(&record_folder(journal_dir), history_id)
+        .is_some_and(|path| path.with_extension("pending").exists())
+}
+
+pub(super) fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
     if let Some(path) = record_path(&record_folder(journal_dir), history_id) {
         let _ = std::fs::remove_file(path.with_extension("pending"));
     }

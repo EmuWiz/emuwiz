@@ -8248,10 +8248,12 @@ fn a_gate_closing_just_before_the_games_start_moving_only_delays_the_step() {
     );
 }
 
-/// An Undo that meets a closed gate part-way waits and then finishes, instead
-/// of leaving some games under each name.
+/// An Undo that meets a closed gate between two games waits and then finishes.
+/// (Inside one game the library is held, so it does not wait there: it stops,
+/// says so, and the next press goes on; see
+/// `an_undo_stopped_part_way_by_the_gate_says_what_is_true`.)
 #[test]
-fn an_undo_waits_for_the_gate_and_then_finishes() {
+fn an_undo_waits_for_the_gate_between_two_games_and_then_finishes() {
     use crate::dat::rename_apply::{gate_pause, writer_gate};
     let (lib, olds, before, result, _, table) =
         one_step_with_gate_closing_mid_way(std::time::Duration::from_secs(20), true);
@@ -8260,7 +8262,9 @@ fn an_undo_waits_for_the_gate_and_then_finishes() {
     writer_gate::set_process_root_for_this_thread(Some(root.clone()));
     let waits = std::rc::Rc::new(std::cell::Cell::new(0usize));
     {
-        // Another EmuWiz opens once the first group of files is back.
+        // Another EmuWiz opens once the first game and its save are back AND
+        // recorded: the second checkpoint that finds both on disk.
+        let mut seen = 0usize;
         let (olds, root) = (olds.clone(), root.clone());
         let mut closed = false;
         gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
@@ -8268,7 +8272,8 @@ fn an_undo_waits_for_the_gate_and_then_finishes() {
                 let whole = olds
                     .iter()
                     .any(|old| old.exists() && old.with_extension("srm").exists());
-                if !closed && whole {
+                seen += usize::from(whole);
+                if !closed && seen == 2 {
                     writer_gate::tests::add_process(&root, "emuwiz-cli", 4_970_001, "81");
                     closed = true;
                 }
@@ -8298,4 +8303,46 @@ fn an_undo_waits_for_the_gate_and_then_finishes() {
     undone.unwrap_or_else(|why| panic!("Undo: {why}"));
     assert!(waits.get() >= 1, "it waited");
     assert_eq!(snapshot(&lib.root.join("nes")), before);
+}
+
+/// Refused before the first file moved: nothing was changed, so nothing is
+/// said to be waiting, and the refusal does not guess the other one's version.
+#[test]
+fn a_refusal_before_the_first_move_leaves_nothing_waiting_to_follow() {
+    use super::playlist_follow::{clear_follow_pending, pending_follow_count};
+    use crate::dat::rename_apply::writer_gate;
+    let second = std::time::Duration::from_secs(1);
+    let (lib, olds, before, result, _, _table) =
+        one_step_with_gate_closing(second, false, |_, _| true, |_, _| false);
+    let refused = match result {
+        Err(stopped) => stopped.message,
+        Ok(id) => panic!("renamed: {id}"),
+    };
+    assert!(refused.contains("Nothing was changed"), "{refused}");
+    assert!(
+        refused.contains("could write to this library's folders"),
+        "{refused}"
+    );
+    assert!(!refused.contains("older"), "{refused}");
+    assert!(olds.iter().all(|old| old.exists()));
+    assert_eq!(snapshot(&lib.root.join("nes")), before);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+
+    // An Undo refused before its first file adds nothing to what was owed.
+    let (lib, _, _, result, _, table) =
+        one_step_with_gate_closing_mid_way(std::time::Duration::from_secs(20), true);
+    let id = result.expect("renamed");
+    for owed in [1, 0] {
+        if owed == 0 {
+            clear_follow_pending(&lib.journal(), &id);
+        }
+        assert_eq!(pending_follow_count(&lib.journal()), owed);
+        writer_gate::tests::add_process(table.path(), "emuwiz-cli", 4_970_002, "82");
+        writer_gate::set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let undone = super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel());
+        writer_gate::set_process_root_for_this_thread(None);
+        std::fs::remove_dir_all(table.path().join("4970002")).unwrap();
+        assert!(undone.is_err());
+        assert_eq!(pending_follow_count(&lib.journal()), owed);
+    }
 }

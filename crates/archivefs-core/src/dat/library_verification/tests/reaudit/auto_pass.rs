@@ -320,13 +320,15 @@ fn a_closed_writer_gate_or_other_library_work_reads_and_writes_nothing() {
         &f,
         limits(100, 2),
         &AtomicBool::new(false),
-        &|| Err("an older EmuWiz is running".into()),
+        &|| Err("another EmuWiz that could write to this library's folders is running".into()),
         &|| false,
         &|_| {},
     );
     assert_eq!(
         gate.held,
-        Some(AutoPassHeld::Gate("an older EmuWiz is running".into()))
+        Some(AutoPassHeld::Gate(
+            "another EmuWiz that could write to this library's folders is running".into()
+        ))
     );
     let busy = pass_with(
         &f,

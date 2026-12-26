@@ -75,13 +75,13 @@ pub struct GatePause {
 /// 2026-12-25). Which program it is, by path and process number, is for
 /// Advanced only: [`paused_detail`].
 pub fn paused_sentence(refusal: &str) -> String {
-    let which = if super::writer_gate::is_older_writer_refusal(refusal) {
-        "an older version of EmuWiz"
+    let which = if refusal.contains(super::writer_gate::OLDER_WRITER_RUNNING) {
+        "another EmuWiz that could write to this library's folders is open"
     } else {
-        "an EmuWiz that cannot be checked"
+        "another EmuWiz may be open, and it cannot be checked"
     };
     format!(
-        "Paused: another EmuWiz that is already running ({which}). It carries on by itself when that one is closed; after two minutes it stops part-way. Cancel stops it now."
+        "Paused: {which}. It carries on by itself when that one is closed; after two minutes it stops part-way. Cancel stops it now."
     )
 }
 
@@ -91,7 +91,7 @@ pub fn paused_detail(refusal: &str) -> String {
     refusal
         .split_once(": ")
         .map(|(_, rest)| {
-            rest.split(". It does not")
+            rest.split(". It could rewrite")
                 .next()
                 .unwrap_or(rest)
                 .to_string()

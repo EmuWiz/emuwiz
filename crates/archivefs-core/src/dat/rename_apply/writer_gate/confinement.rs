@@ -25,8 +25,8 @@
 //! - no writable mount of its namespace exposes any place this process keeps
 //!   Undo state in or is changing: the profile roots, every journal folder
 //!   and every game folder of the work in hand;
-//! - no descriptor opened on a mount that is not its own, nor its working
-//!   directory, is in such a place, and no such descriptor is on a folder that contains one (an open
+//! - no descriptor, unless opened on a read-only mount of its own, nor its
+//!   working directory, is in such a place, and no such descriptor is on a folder that contains one (an open
 //!   folder handed down from outside the jail reaches everything below it);
 //! - none of those places is on a FUSE or union filesystem, whose real
 //!   storage a mount of another device could alias;
@@ -36,9 +36,9 @@
 //!   closes files all the time, and demanding an unchanged list closed the
 //!   gate of the installed EmuWiz at random whenever a sandboxed copy was busy
 //!   (two bulk renames cut off, 2026-12-26). Nothing is lost by it: what the
-//!   peer opens through its own mounts is decided by those mounts, which hold
-//!   still, and a descriptor handed down from outside stays open until it is
-//!   closed, so it is seen and judged.
+//!   peer opens through its own read-only mounts cannot be written, its writable
+//!   mounts are judged themselves and hold still, and a descriptor handed down
+//!   from outside stays open until it is closed, so it is seen and judged.
 //!
 //! Every writable mount counts, reachable or shadowed: the check never tries
 //! to work out which mount is on top. Anything unreadable, unparsable or
@@ -527,17 +527,21 @@ impl Inspector<'_> {
             {
                 return Err(Conflict("it has a file or folder of this process open"));
             }
-            // Opened through one of its own mounts (its mount id is in the
-            // peer's table): what it can do with it is what that mount
-            // allows, and every one was shown above to be read-only or
-            // elsewhere. So a sandboxed copy that lists `/mnt` or reads a file
-            // of ours through its read-only view is no writer. Only what was
-            // opened on a mount that is not its own can reach further.
-            let handed_down = |mount: &u64| !before.mounts.iter().any(|own| own.id == *mount);
+            // Opened through one of its own READ-ONLY mounts (its mount id is
+            // in the peer's table): nothing can be written through it. So a
+            // sandboxed copy that lists `/mnt` or reads a file of ours through
+            // its read-only view is no writer. What was opened on any other
+            // mount, a writable one of its own included, is judged by name.
+            let could_write = |mount: &u64| {
+                !before
+                    .mounts
+                    .iter()
+                    .any(|own| own.id == *mount && own.read_only)
+            };
             for (handle, _) in open
                 .handles
                 .iter()
-                .filter(|(path, mount)| path.is_absolute() && handed_down(mount))
+                .filter(|(path, mount)| path.is_absolute() && could_write(mount))
             {
                 if places.iter().any(|place| handle.starts_with(&place.host)) {
                     return Err(Conflict("it has a file or folder of this process open"));

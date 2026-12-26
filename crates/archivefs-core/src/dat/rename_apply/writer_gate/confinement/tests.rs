@@ -706,7 +706,7 @@ fn a_busy_jail_that_opens_and_closes_its_own_files_does_not_close_the_gate() {
 fn a_file_of_ours_opened_between_the_readings_still_closes_the_gate() {
     let f = Fixture::new();
     let journal = f.data().join("journal.json");
-    assert!(!f.confined_with(&[], || f.fd("11", &journal, 22)));
+    assert!(!f.confined_with(&[], || f.fd("11", &journal, 903)));
     assert!(!f.confined(), "and stays open");
     f.close("11");
     assert!(!f.confined_with(&[], || f.fd("11", "/", 22)));
@@ -732,7 +732,11 @@ fn looking_through_its_own_read_only_mounts_does_not_close_the_gate() {
         f.fd("15", seen, 22);
         assert!(!f.confined(), "handed down: {}", seen.display());
     }
-    f.fd("15", &journal, 950);
+    // On a writable mount of its own it is never passed over.
+    f.fd("15", &journal, 903);
+    assert!(!f.confined(), "open on a writable mount");
+    f.close("15");
+    assert!(f.confined());
     f.mounts(&f.jail(&f.rw_bind(&f.data())));
     assert!(!f.confined(), "through a writable mount");
 }
