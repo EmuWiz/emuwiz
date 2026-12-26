@@ -7447,44 +7447,55 @@ fn a_busy_library_at_the_first_game_changes_nothing_and_locks_nothing() {
     assert_eq!(lib.id_at(&lib.game), Some(lib.id));
 }
 
-/// Final acceptance (2026-12-25), concurrency: two approved renames of the SAME
-/// game start at the same moment (two windows of the engine, each with its own
-/// library connection). Exactly one renames it; the other is refused with a
-/// reason and changes nothing. The files, the library row and the History are
-/// consistent afterwards (one name on disk, the same record, nothing locked)
-/// and the winner's Undo puts it all back.
+/// Final acceptance (2026-12-26), concurrency: two approved renames of the SAME
+/// game start at the same moment (each on its own library connection). The
+/// race is run once per check below so a failure names the broken promise:
+/// exactly one applies and the other is refused with a reason; the files and
+/// the library row are consistent; History is readable and locks nothing; the
+/// winner's Undo puts everything back.
+type Raced = (
+    Lib,
+    PathBuf,
+    Result<crate::dat::rename_apply::ApplyOutcome, String>,
+    Result<crate::dat::rename_apply::ApplyOutcome, String>,
+);
+
+fn race_two_renames_of_one_game() -> Raced {
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let renamed = lib.root.join("nes").join("Quest (USA).nes");
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let first = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+    let second = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+    let db_a = crate::Database::open_or_create(lib.db.path()).unwrap();
+    let db_b = crate::Database::open_or_create(lib.db.path()).unwrap();
+    let journal = lib.journal();
+    let start = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let run = |approval: RenameApproval, db: crate::Database| {
+            let (preview, journal, start) = (&preview, &journal, &start);
+            scope.spawn(move || {
+                start.wait();
+                super::game_rename::apply_game_rename(
+                    preview,
+                    &approval,
+                    &db,
+                    journal,
+                    &no_cancel(),
+                    &none(),
+                )
+            })
+        };
+        let a = run(first, db_a);
+        let b = run(second, db_b);
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    (lib, renamed, a, b)
+}
+
 #[test]
-fn two_renames_of_one_game_at_once_apply_exactly_one() {
-    use super::game_rename::rename_lock;
+fn two_renames_of_one_game_at_once_one_applies_and_the_other_says_why() {
     for round in 0..6 {
-        let lib = Lib::new("Quest.nes", Some("nes"));
-        let renamed = lib.root.join("nes").join("Quest (USA).nes");
-        let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
-        let first = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
-        let second = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
-        let db_a = crate::Database::open_or_create(lib.db.path()).unwrap();
-        let db_b = crate::Database::open_or_create(lib.db.path()).unwrap();
-        let journal = lib.journal();
-        let start = std::sync::Barrier::new(2);
-        let (a, b) = std::thread::scope(|scope| {
-            let run = |approval: RenameApproval, db: crate::Database| {
-                let (preview, journal, start) = (&preview, &journal, &start);
-                scope.spawn(move || {
-                    start.wait();
-                    super::game_rename::apply_game_rename(
-                        preview,
-                        &approval,
-                        &db,
-                        journal,
-                        &no_cancel(),
-                        &none(),
-                    )
-                })
-            };
-            let a = run(first, db_a);
-            let b = run(second, db_b);
-            (a.join().unwrap(), b.join().unwrap())
-        });
+        let (_lib, _renamed, a, b) = race_two_renames_of_one_game();
         let oks = [&a, &b].iter().filter(|result| result.is_ok()).count();
         assert_eq!(oks, 1, "round {round}: exactly one applies: {a:?} / {b:?}");
         let refused = [&a, &b]
@@ -7492,9 +7503,16 @@ fn two_renames_of_one_game_at_once_apply_exactly_one() {
             .find_map(|result| result.as_ref().err())
             .expect("the other is refused");
         assert!(!refused.trim().is_empty(), "round {round}: says why");
+    }
+}
+
+#[test]
+fn two_renames_of_one_game_at_once_leave_one_name_and_the_same_record() {
+    for round in 0..6 {
+        let (lib, renamed, a, b) = race_two_renames_of_one_game();
         assert!(
             renamed.exists() && !lib.game.exists(),
-            "round {round}: one name on disk"
+            "round {round}: one name on disk: {a:?} / {b:?}"
         );
         assert_eq!(std::fs::read(&renamed).unwrap(), b"NES\x1a synthetic rom");
         assert_eq!(
@@ -7503,21 +7521,39 @@ fn two_renames_of_one_game_at_once_apply_exactly_one() {
             "round {round}: same record"
         );
         assert_eq!(lib.id_at(&lib.game), None, "round {round}: no old row");
-        let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&journal);
-        assert!(problems.is_empty(), "round {round}: History readable");
+    }
+}
+
+#[test]
+fn two_renames_of_one_game_at_once_leave_history_readable_and_nothing_locked() {
+    use super::game_rename::rename_lock;
+    for round in 0..6 {
+        let (lib, _renamed, a, b) = race_two_renames_of_one_game();
+        let (journals, problems) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+        assert!(
+            problems.is_empty(),
+            "round {round}: History readable: {problems:?} / {a:?} / {b:?}"
+        );
         for record in &journals {
             assert!(
                 rename_lock(record).is_none(),
-                "round {round}: nothing left locked: {:?}",
+                "round {round}: nothing left locked: {:?} / {a:?} / {b:?}",
                 record.state
             );
         }
+    }
+}
+
+#[test]
+fn after_two_renames_of_one_game_at_once_the_winners_undo_puts_it_back() {
+    for round in 0..6 {
+        let (lib, renamed, a, b) = race_two_renames_of_one_game();
         let winner = [&a, &b]
             .into_iter()
             .find_map(|result| result.as_ref().ok())
-            .unwrap();
+            .unwrap_or_else(|| panic!("round {round}: a winner: {a:?} / {b:?}"));
         super::game_rename::undo_rename_group(
-            &journal,
+            &lib.journal(),
             &winner.transaction.transaction_id,
             &no_cancel(),
         )
