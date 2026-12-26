@@ -84,7 +84,10 @@ fn checked_page() -> RuleState {
 fn the_check_states_are_the_shared_ones() {
     let state = checked_page();
     let of = |path: &str| {
-        let row = state.rows.iter().find(|r| r.source == PathBuf::from(path));
+        let row = state
+            .rows
+            .iter()
+            .find(|r| r.source.as_path() == std::path::Path::new(path));
         state_of(&state, row.unwrap())
     };
     assert_eq!(of("/g/a.chd"), Some(CheckState::FormatNotSupported));
