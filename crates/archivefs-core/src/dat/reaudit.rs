@@ -2001,7 +2001,7 @@ const CHD_FILE_RULES_FROM: &str = "2026-12-27T00:00:00Z";
 
 /// Whether `note_time` is before [`CHD_FILE_RULES_FROM`] for a `.chd` at `path`.
 pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool {
-    is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
+    super::disk_audit::is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
 }
 
 /// What `note` (an earlier check of the game at `path` that saved nothing)
