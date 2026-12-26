@@ -1763,7 +1763,7 @@ fn show_clear_confirmation_dialog(ui: &mut egui::Ui, state: &mut RepairHistoryPa
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .min_scrolled_height(160.0)
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for id in &ids {
                         ui.label(egui::RichText::new(id).monospace().small());

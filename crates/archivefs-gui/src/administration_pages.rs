@@ -108,7 +108,7 @@ pub(super) fn show_library_view_plan_summary(
         .id_salt("library_view_plan_details")
         .max_height(240.0)
         .min_scrolled_height(240.0)
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             for entry in visible.into_iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
                 let path_text = entry
@@ -143,7 +143,7 @@ pub(super) fn show_library_view_source_selection(
             .id_salt("library_view_form_sources")
             .max_height(210.0)
             .min_scrolled_height(210.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 if sources.is_empty() {
                     ui.weak("No source folders are configured.");
@@ -180,7 +180,7 @@ pub(super) fn show_library_view_platform_selection(
             .id_salt("library_view_form_platforms")
             .max_height(210.0)
             .min_scrolled_height(210.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 for platform in canonical_platform_names() {
                     let mut checked = selected.contains(platform);
@@ -422,7 +422,7 @@ pub(super) fn show_library_views_editor(
             .id_salt("library_views_list")
             .max_height(320.0)
             .min_scrolled_height(320.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 for view in views {
                     // Compares the *whole* cached `LibraryViewConfig`, not

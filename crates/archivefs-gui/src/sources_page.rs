@@ -402,7 +402,7 @@ pub(super) fn show_retroarch_catalogue_manager(
                                     ))
                                     .max_height(220.0)
                                     .min_scrolled_height(220.0)
-                                    .auto_shrink([false, false])
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         for example in &entry.exclusion_examples {
                                             ui.label(format!(
