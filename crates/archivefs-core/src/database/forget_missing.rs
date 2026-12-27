@@ -679,13 +679,30 @@ impl Database {
                     "the file is present".to_string(),
                     None,
                 ),
-                CatalogueHealth::PossiblyMoved => (
-                    MissingClassification::PossiblyMoved,
-                    format!(
-                        "{} possible new location(s) found; review as a move, not a removal",
-                        row.move_candidates.len()
-                    ),
-                    None,
+                // A freshly checked checksum is evidence of a move. A file name,
+                // with or without the same size, is not on its own: the row is
+                // judged as missing, and the graded successors below say what
+                // the library's records show (a likely or unclear move is still
+                // kept for review; a name alone is only mentioned).
+                CatalogueHealth::PossiblyMoved
+                    if row.move_candidates.iter().any(|c| {
+                        c.evidence == crate::catalogue_health::MoveEvidence::VerifiedSha256
+                    }) =>
+                {
+                    (
+                        MissingClassification::PossiblyMoved,
+                        format!(
+                            "{} possible new location(s) found, one with the same checksum; review as a move, not a removal",
+                            row.move_candidates.len()
+                        ),
+                        None,
+                    )
+                }
+                CatalogueHealth::PossiblyMoved => classify_absent(
+                    a.last_verified_missing_at.as_deref(),
+                    true,
+                    auth,
+                    audited.contains(&a.id),
                 ),
                 CatalogueHealth::OrphanedSource if removed_sources => {
                     let (classification, reason, by) =
