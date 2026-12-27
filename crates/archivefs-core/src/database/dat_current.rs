@@ -1630,7 +1630,11 @@ fn judge_name_row(
             through_archive_member: saved.archive_member.is_some(),
             ecosystem: saved.source.ecosystem,
             person_choice: saved.person_choice.is_some(),
-            loose_disc: !saved.disc_members.is_empty(),
+            // A disc verified by all its tracks (a CHD) is named as the disc:
+            // the first track's file name is not its name.
+            loose_disc: !saved.disc_members.is_empty()
+                || saved.hash_evidence.matched_algorithm.as_deref()
+                    == Some(crate::dat::chd_track_audit::TRACK_SHA1),
             rank,
             exact,
             same_kind,
