@@ -192,7 +192,12 @@ fn the_moved_system_is_saved_stays_present_and_a_deleted_game_there_is_missing()
 
     // The other drive goes away: nothing new is marked missing.
     fs::rename(f.p("fast"), f.p("fast-away")).unwrap();
-    scan_and_persist(&mut db, &config, "fixture").unwrap();
+    let away = scan_and_persist(&mut db, &config, "fixture").unwrap();
+    // And the person is told which system folder leads nowhere now.
+    assert_eq!(
+        away.system_folder_links_away,
+        vec![(f.p("source/ps3"), f.p("fast/ps3"))]
+    );
     assert_eq!(
         rows(&db),
         vec![

@@ -2658,6 +2658,20 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
             more_text(attention.len()),
         ));
     }
+    let away = &summary.system_folder_links_away;
+    if let Some((link, target)) = away.first() {
+        parts.push(format!(
+            "{} system folder{} {} to a place that is not there now (is that drive connected?), so {} games {} kept as they were and nothing was marked missing. Connect it and scan again. {} leads to {}{}",
+            away.len(),
+            if away.len() == 1 { "" } else { "s" },
+            if away.len() == 1 { "leads" } else { "lead" },
+            if away.len() == 1 { "its" } else { "their" },
+            if away.len() == 1 { "was" } else { "were" },
+            link.display(),
+            target.display(),
+            more_text(away.len()),
+        ));
+    }
     let links = &summary.folder_links_not_followed;
     if let Some((link, target)) = links.first() {
         parts.push(format!(

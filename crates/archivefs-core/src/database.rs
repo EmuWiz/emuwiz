@@ -4544,6 +4544,10 @@ pub struct ScanPersistSummary {
     /// with following switched off): its games are not in the library until
     /// the folder is added as a game folder of its own. Never persisted.
     pub folder_links_not_followed: Vec<(PathBuf, PathBuf)>,
+    /// `(link, where it leads)` for every system folder link (directly in a
+    /// game folder) whose folder was not there: a drive not connected. Its
+    /// games are kept as they were, never marked missing. Never persisted.
+    pub system_folder_links_away: Vec<(PathBuf, PathBuf)>,
     /// Direct images that stayed visible but did not receive the source's
     /// platform because that platform/format combination is incompatible.
     pub platform_assignment_warnings: Vec<(PathBuf, String)>,
@@ -12716,6 +12720,7 @@ fn scan_and_persist_folders_transaction(
     let mut folder_errors = Vec::new();
     let mut changed_during_scan = Vec::new();
     let mut folder_links_not_followed = Vec::new();
+    let mut system_folder_links_away = Vec::new();
     let mut platform_assignment_warnings = Vec::new();
     let mut preservation_fingerprint_warnings = Vec::new();
     let mut nested_mounts = Vec::new();
@@ -12979,8 +12984,16 @@ fn scan_and_persist_folders_transaction(
             ));
         }
         for link in &discovery.links {
-            if let crate::scan_links::LinkOutcome::LinkedFolder { target } = &link.outcome {
-                folder_links_not_followed.push((link.link.clone(), target.clone()));
+            match &link.outcome {
+                crate::scan_links::LinkOutcome::LinkedFolder { target } => {
+                    folder_links_not_followed.push((link.link.clone(), target.clone()));
+                }
+                crate::scan_links::LinkOutcome::Broken { .. }
+                    if crate::scan_links::is_system_folder_link(&link.link, &folder.path) =>
+                {
+                    system_folder_links_away.push((link.link.clone(), link.stored_target.clone()));
+                }
+                _ => {}
             }
         }
         if !arcade_complete {
@@ -13771,6 +13784,7 @@ fn scan_and_persist_folders_transaction(
         folder_errors,
         changed_during_scan,
         folder_links_not_followed,
+        system_folder_links_away,
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,
