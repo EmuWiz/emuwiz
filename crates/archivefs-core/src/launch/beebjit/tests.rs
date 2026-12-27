@@ -317,8 +317,11 @@ fn a_saved_disc_let_go_a_moment_later_is_still_started() {
         .write(true)
         .open(&kept.disk)
         .unwrap();
+    // Just after the lease's own 100 ms, well inside the 500 ms of extra
+    // patience: on a loaded runner this thread may start late, so the margin
+    // to the end of that patience stays wide (it was 300 ms at 200 ms).
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(130));
         drop(open);
     });
     let again = keep(&root, &game).unwrap();
