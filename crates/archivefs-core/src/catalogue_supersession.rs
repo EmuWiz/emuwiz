@@ -74,7 +74,7 @@ impl SupersessionEvidence {
                 "the same size and a matching name exist at the new location"
             }
             Self::JournalThenMoved => {
-                "EmuWiz's own rename history records the rename, and the file now sits in another folder with that same name and size"
+                "matched by rename history, name and size (not by checksum): EmuWiz's own rename history records the rename, and one file with that name and size is now in another folder"
             }
         }
     }
