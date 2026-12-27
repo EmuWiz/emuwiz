@@ -505,7 +505,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // Read-only, by archive id: the saved archive-member identity.
     ("database/member_key.rs", 1),
     ("database/discovery_import.rs", 4),
-    ("database/forget_missing.rs", 7),
+    // Two more, by archive id only: the re-check at apply of a file listed twice inside a game
+    // folder, reading that row and its folder's row again before anything is taken off.
+    ("database/forget_missing.rs", 9),
     ("database/missing_cleanup.rs", 9),
     // The listed games of one scanned, enabled game folder (an installed game belongs to its own
     // `installed_games` source, never to one), split into those inside a folder just taken out.

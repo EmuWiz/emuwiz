@@ -706,3 +706,225 @@ fn a_selected_plan_goes_stale_when_the_library_changes() {
     );
     assert_eq!(f.count(), before, "a stale selection changes nothing");
 }
+
+/// One source whose set folder was first scanned as loose files, then as an
+/// arcade romset: the folder becomes one game and the member file's own row
+/// is left flagged missing although its file never moved (as the library
+/// scan of a real collection left 30 rows).
+fn listed_twice() -> (F, i64, i64, PathBuf) {
+    let mut f = F::new(&["arcade"]);
+    let (member, mp) = f.add(0, "hotrod/disk.img");
+    // A set folder is one game only with two or more files in it. This one
+    // is a ROM chip, which the library never lists on its own.
+    fs::write(f.roots[0].join("hotrod/hotrod.u1"), b"chip").unwrap();
+    f.scan();
+    f.db.set_source_role(&f.roots[0], archivefs_core::SourceRole::ArcadeRomset)
+        .unwrap();
+    f.scan();
+    let set =
+        f.db.load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.archive_kind == "arcade_set_directory")
+            .expect("the set folder is one game")
+            .id;
+    // The historical mark, whether or not this scan wrote it.
+    f.sql()
+        .execute(
+            "UPDATE archives SET last_verified_missing_at='2026-09-22T16:18:04Z' WHERE id=?1",
+            [member],
+        )
+        .unwrap();
+    (f, member, set, mp)
+}
+
+fn with_sets(f: &F) -> archivefs_core::catalogue_health::ForgetMissingPlan {
+    f.db.preview_forget_missing_with_set_members(&f.roots, None, false, None)
+        .unwrap()
+}
+
+fn rows_at(f: &F, path: &Path) -> i64 {
+    f.sql()
+        .query_row(
+            "SELECT count(*) FROM archives WHERE absolute_path_cached=?1",
+            [path.as_os_str().as_encoded_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_file_listed_twice_inside_a_set_folder_is_offered_only_when_asked_and_named() {
+    let (f, member, set, _) = listed_twice();
+    // The ordinary preview never offers a row whose file is there.
+    assert_eq!(f.class(member), None);
+    let plan = with_sets(&f);
+    let entry = plan
+        .entries
+        .iter()
+        .find(|e| e.archive_id == member)
+        .expect("offered");
+    assert_eq!(entry.classification, C::SubsumedBySet);
+    assert_eq!(plan.counts.subsumed_by_set, 1);
+    assert_eq!(entry.replaced_by.as_ref().unwrap().archive_id, set);
+    assert!(entry.reason.starts_with("listed twice"), "{}", entry.reason);
+    assert!(!entry.reason.contains("verified"), "{}", entry.reason);
+    assert!(entry.undo_restorable);
+}
+
+#[test]
+fn a_file_listed_twice_goes_with_receipt_and_a_rescan_never_brings_it_back() {
+    let (mut f, member, set, mp) = listed_twice();
+    let files = f.files();
+    let bytes = fs::read(&mp).unwrap();
+    let result = f.db.apply_forget_confirmed_missing(&with_sets(&f)).unwrap();
+    assert_eq!(result.archive_ids, vec![member]);
+    assert!(result.receipt_path.is_some());
+    assert_eq!(f.files(), files, "no file is touched");
+    assert_eq!(fs::read(&mp).unwrap(), bytes);
+    assert_eq!(rows_at(&f, &mp), 0);
+    let before = f.count();
+    f.scan();
+    f.scan();
+    assert_eq!(
+        rows_at(&f, &mp),
+        0,
+        "a rescan does not list the member again"
+    );
+    assert_eq!(f.count(), before, "nothing new, nothing missing");
+    assert!(
+        f.db.load_archives()
+            .unwrap()
+            .iter()
+            .any(|a| a.id == set && a.last_verified_missing_at.is_none())
+    );
+    assert_eq!(with_sets(&f).counts.subsumed_by_set, 0);
+}
+
+#[test]
+fn undo_brings_a_row_listed_twice_back_exactly() {
+    let (mut f, member, _, _) = listed_twice();
+    let before = f.db.load_archives().unwrap();
+    let receipt =
+        f.db.apply_forget_confirmed_missing(&with_sets(&f))
+            .unwrap()
+            .receipt_path
+            .unwrap();
+    assert_eq!(f.db.undo_forget_missing(&receipt).unwrap(), 1);
+    assert_eq!(f.db.load_archives().unwrap(), before);
+    assert_eq!(
+        with_sets(&f)
+            .entries
+            .iter()
+            .find(|e| e.archive_id == member)
+            .map(|e| e.classification),
+        Some(C::SubsumedBySet)
+    );
+}
+
+#[test]
+fn a_row_listed_twice_that_keeps_something_is_listed_for_review_with_why() {
+    let (f, member, _, _) = listed_twice();
+    // Make the manual choice exist whether or not the scan assigned a system.
+    let changed = f
+        .sql()
+        .execute(
+            "UPDATE platform_assignments SET source='manual' WHERE archive_id=?1",
+            [member],
+        )
+        .unwrap();
+    if changed == 0 {
+        f.sql()
+            .execute(
+                "INSERT INTO platform_assignments(archive_id, platform, source, is_current, assigned_at) \
+                 VALUES (?1, 'Arcade', 'manual', 1, '2026-12-27T00:00:00Z')",
+                [member],
+            )
+            .unwrap();
+    }
+    let plan = with_sets(&f);
+    let entry = plan
+        .entries
+        .iter()
+        .find(|e| e.archive_id == member)
+        .unwrap();
+    assert_eq!(entry.classification, C::ReviewRequired);
+    assert!(
+        entry.reason.contains("a manual system choice"),
+        "{}",
+        entry.reason
+    );
+    assert_eq!(plan.counts.subsumed_by_set, 0);
+}
+
+#[test]
+fn a_row_listed_twice_with_a_title_the_person_set_is_kept() {
+    let (f, member, _, _) = listed_twice();
+    f.sql()
+        .execute(
+            "UPDATE archives SET display_name='Hard Drivin Disk' WHERE id=?1",
+            [member],
+        )
+        .unwrap();
+    let entry = with_sets(&f)
+        .entries
+        .into_iter()
+        .find(|e| e.archive_id == member)
+        .unwrap();
+    assert_eq!(entry.classification, C::ReviewRequired);
+    assert!(entry.reason.contains("a title you set"), "{}", entry.reason);
+}
+
+#[test]
+fn a_row_listed_twice_is_refused_at_apply_when_its_set_folder_went() {
+    let (mut f, member, _, mp) = listed_twice();
+    let plan = with_sets(&f);
+    let set_dir = mp.parent().unwrap().to_path_buf();
+    let moved = f.roots[0].join("elsewhere");
+    fs::rename(&set_dir, &moved).unwrap();
+    let err =
+        f.db.apply_forget_confirmed_missing(&plan)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err.contains(archivefs_core::catalogue_health::FORGET_PLAN_STALE),
+        "{err}"
+    );
+    assert!(f.db.load_archives().unwrap().iter().any(|a| a.id == member));
+    assert!(
+        f.receipts().is_empty(),
+        "a refused forget leaves no receipt"
+    );
+}
+
+#[test]
+fn retiring_removed_storage_records_and_undo_leave_cheat_history_byte_identical() {
+    let (mut f, gone, _) = removed_source_with_absent_rows();
+    // Shared-cheat history kept beside the library names a game of the
+    // removed storage by its old path.
+    let history = f.temp.path().join("shared-cheat-history");
+    fs::create_dir_all(&history).unwrap();
+    let note = history.join("shared-example.json");
+    let old_path = f.temp.path().join("old").join("g0.zip");
+    let text = format!(
+        "{{\"game\":{:?},\"cheats\":[\"infinite lives\"]}}",
+        old_path
+    );
+    fs::write(&note, &text).unwrap();
+    let plan =
+        f.db.preview_forget_missing_for_cleanup(&f.roots, None, true)
+            .unwrap();
+    assert_eq!(plan.counts.removed_source_absent, gone.len());
+    let receipt =
+        f.db.apply_forget_confirmed_missing(&plan)
+            .unwrap()
+            .receipt_path
+            .unwrap();
+    assert_eq!(fs::read_to_string(&note).unwrap(), text);
+    assert_eq!(f.db.undo_forget_missing(&receipt).unwrap(), gone.len());
+    assert_eq!(fs::read_to_string(&note).unwrap(), text);
+    assert!(
+        gone.iter()
+            .all(|id| f.db.load_archives().unwrap().iter().any(|a| a.id == *id))
+    );
+}
