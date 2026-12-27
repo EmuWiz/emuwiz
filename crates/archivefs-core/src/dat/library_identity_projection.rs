@@ -371,6 +371,7 @@ fn parent_representative_member<'a>(
         set.archive_path == archive.archive_path
             && set.identity.game_name == game
             && set.state != SetState::Complete
+            && !arcade_roms_complete(outcome, set)
     });
     (!partial_set).then_some(member)
 }
@@ -567,6 +568,16 @@ fn project_archive_members_onto_parents(
 /// archive is named for, when that machine's set is Complete. `None` when
 /// nothing is narrowed. Name never verifies: every required member of the
 /// named machine has already matched by checksum for the set to be Complete.
+/// An arcade-machine set whose ROMs are all present is the game the file
+/// holds, whether or not its disks (laserdisc video) are in the same file.
+fn arcade_roms_complete(outcome: &DatAuditOutcome, set: &super::set::SetResolution) -> bool {
+    outcome
+        .platform
+        .as_deref()
+        .is_some_and(super::library_verification::is_arcade_machine_system)
+        && set.roms_complete()
+}
+
 fn narrow_named_arcade_archive(
     outcome: &DatAuditOutcome,
     archive: &DatArchiveAudit,
@@ -575,7 +586,10 @@ fn narrow_named_arcade_archive(
     let complete: Vec<&super::set::SetResolution> = outcome
         .sets
         .iter()
-        .filter(|set| set.archive_path == archive.archive_path && set.state == SetState::Complete)
+        .filter(|set| {
+            set.archive_path == archive.archive_path
+                && (set.state == SetState::Complete || arcade_roms_complete(outcome, set))
+        })
         .collect();
     // The machine the archive is named for; else, when the archive's name is
     // none of the machines, the one machine whose whole manifest the archive
