@@ -19,6 +19,8 @@ const ROW_HEIGHT: f32 = 26.0;
 const KEPT_NAMED: usize = 200;
 
 enum Answer {
+    /// Earlier removals, read when the page opens, so Undo is there at once.
+    Remembered(Vec<Removal>),
     Looked(Result<(Found, Vec<Removal>), String>),
     Removed(Result<Outcome, String>, Vec<Removal>),
     Undone(Result<Outcome, String>, Vec<Removal>),
@@ -43,6 +45,7 @@ pub(super) struct State {
     #[cfg(test)]
     pub(super) fixed: Option<(Vec<PathBuf>, Vec<PathBuf>, PathBuf)>,
     job: Option<Job>,
+    remembered: bool,
     found: Option<Found>,
     chosen: BTreeSet<PathBuf>,
     confirm: bool,
@@ -78,8 +81,13 @@ fn outcome_words(did: &str, outcome: &Outcome) -> (StatusTone, String) {
         return (StatusTone::Success, text);
     }
     text.push_str(&format!(
-        " {} left as they were:",
-        folders(outcome.left.len())
+        " {} left as {}:",
+        folders(outcome.left.len()),
+        if outcome.left.len() == 1 {
+            "it was"
+        } else {
+            "they were"
+        }
     ));
     for (path, why) in outcome.left.iter().take(5) {
         text.push_str(&format!("\n{}: {why}", path.display()));
@@ -123,6 +131,20 @@ impl State {
         crate::gui_v2::backend::spawn_worker(move || {
             let _ = sender.send(work(&cancel, &looked_at));
             ctx.request_repaint();
+        });
+    }
+
+    /// Reads what was removed earlier, once. No folder is looked at.
+    fn remember(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.remembered, true) {
+            return;
+        }
+        let places = self.places();
+        self.start(ctx, "Reading earlier removals", move |_, _| {
+            Answer::Remembered(places().map_or_else(
+                |_| Vec::new(),
+                |(_, _, journal)| empty_folders::removals(&journal),
+            ))
         });
     }
 
@@ -194,6 +216,7 @@ impl State {
         };
         self.job = None;
         match answer {
+            Answer::Remembered(removals) => self.removals = removals,
             Answer::Looked(Ok((found, removals))) => {
                 // A system's own folder may be waiting for its first game.
                 self.chosen = found
@@ -206,8 +229,12 @@ impl State {
                 self.removals = removals;
             }
             Answer::Removed(Ok(outcome), removals) => {
+                // One that could not go is no longer known to be empty.
                 if let Some(found) = &mut self.found {
-                    found.empty.retain(|f| !outcome.done.contains(&f.path));
+                    found.empty.retain(|f| {
+                        !outcome.done.contains(&f.path)
+                            && !outcome.left.iter().any(|(path, _)| *path == f.path)
+                    });
                 }
                 self.chosen.clear();
                 self.removals = removals;
@@ -281,6 +308,7 @@ fn last_removal(removals: &[Removal]) -> Option<&Removal> {
 }
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
+    state.remember(ui.ctx());
     state.poll();
     ui.label("Finds folders in your game library with nothing in them. Checking changes nothing. You choose which ones go, and one Undo puts them back.");
     let idle = state.job.is_none();
@@ -308,6 +336,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     if let Some((tone, message)) = &state.message {
         banner(ui, "Empty folders", message, *tone);
     }
+    let undo = last_removal(&state.removals).map(|r| (r.id.clone(), r.folders.len()));
+    if let Some((id, count)) = undo {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Last removal: {}.", folders(count)));
+            let idle = state.job.is_none();
+            if action_button(ui, "Undo this removal", ActionStyle::Secondary, idle).clicked() {
+                state.undo(ui.ctx(), id);
+            }
+        });
+    }
     let mut remove = false;
     if let Some(found) = &state.found {
         card(ui, |ui| {
@@ -318,14 +356,15 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 ui.strong("No empty folders to remove.");
             } else {
                 ui.strong(format!(
-                    "{} with nothing in them",
-                    folders(found.empty.len())
+                    "{} with nothing in {}",
+                    folders(found.empty.len()),
+                    if found.empty.len() == 1 { "it" } else { "them" }
                 ));
                 choose_list(ui, &found.empty, &mut state.chosen);
                 let count = state.chosen.len();
                 if state.confirm && idle && count > 0 {
                     ui.label(format!(
-                        "Remove {}? No game or save is in them.",
+                        "Remove {}? EmuWiz checks again that nothing is inside.",
                         folders(count)
                     ));
                     ui.horizontal(|ui| {
@@ -348,16 +387,6 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
     if remove {
         state.remove(ui.ctx());
-    }
-    let undo = last_removal(&state.removals).map(|r| (r.id.clone(), r.folders.len()));
-    if let Some((id, count)) = undo {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Last removal: {}.", folders(count)));
-            let idle = state.job.is_none();
-            if action_button(ui, "Undo this removal", ActionStyle::Secondary, idle).clicked() {
-                state.undo(ui.ctx(), id);
-            }
-        });
     }
 }
 
