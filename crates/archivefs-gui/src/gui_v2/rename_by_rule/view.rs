@@ -268,7 +268,7 @@ fn progress_and_result(
                 if !state.last_transaction.is_empty() {
                     if !state.last_rename_words.is_empty() {
                         ui.label(format!(
-                            "Undo this rename puts back: {}. It covers every system in it, not only the one open now.",
+                            "The last rename: {}. Undo covers every system in it, not only the one open now.",
                             state.last_rename_words
                         ));
                     }
