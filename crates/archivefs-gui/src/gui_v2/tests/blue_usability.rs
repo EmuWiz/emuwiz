@@ -885,7 +885,26 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         .app
         .load_dat_sources_page(folder.path().join("dat_sources.toml"));
     whole_page(&context, &mut app);
-    from_top(&mut app, "Undo for all 2");
+    // The button names the minute of the press; the press may have been the
+    // minute before.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let undo_label = [now, now - 60]
+        .into_iter()
+        .map(|at| {
+            format!(
+                "Undo the 2 assignments made at {}",
+                crate::dat_sources_page::suggested_clock_time(at)
+            )
+        })
+        .find(|label| {
+            let page = text(&whole_page(&context, &mut app));
+            page.iter().any(|one| one == label)
+        })
+        .expect("the Undo button names when the catalogues were set");
+    from_top(&mut app, &undo_label);
     draw_until(&context, &mut app, "all three asked again", |app| {
         asked(app).len() == 3
     });
