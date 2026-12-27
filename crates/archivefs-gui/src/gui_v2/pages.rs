@@ -3004,11 +3004,10 @@ impl App {
                 }
                 // Sized from its rows, never from the room left on the page: far down
                 // the page that room is nothing and the list became one clipped row.
-                // A row is a framed title, three lines and a button row: taller than 96.
-                const PROBLEM_ROW_HEIGHT: f32 = 150.0;
-                let rows_height = (entries.len() as f32 * PROBLEM_ROW_HEIGHT).min(600.0);
-                egui::ScrollArea::vertical().id_salt(("v2_problem_rows", category)).max_height(rows_height).min_scrolled_height(rows_height).show_rows(ui, PROBLEM_ROW_HEIGHT, entries.len(), |ui, range| {
-                    for index in range {
+                // A short list is as tall as its rows really are (a row can grow with a long
+                // name), up to a cap; only a long list is drawn by row index, and then at a
+                // row height that is an estimate, so a row is never judged by it.
+                let mut draw_row = |ui: &mut egui::Ui, index: usize| {
                         let problem = &summary.problems[entries[index]];
                         let is_selected = selected.as_deref() == Some(problem.id.as_str());
                     ui.push_id(&problem.id, |ui| {
@@ -3047,8 +3046,30 @@ impl App {
                         }
                         });
                     });
-                    }
-                });
+                };
+                const SHORT_LIST: usize = 40;
+                if entries.len() <= SHORT_LIST {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("v2_problem_rows", category))
+                        .max_height(480.0)
+                        .min_scrolled_height(200.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for index in 0..entries.len() {
+                                draw_row(ui, index);
+                            }
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("v2_problem_rows", category))
+                        .max_height(480.0)
+                        .min_scrolled_height(480.0)
+                        .show_rows(ui, 150.0, entries.len(), |ui, range| {
+                            for index in range {
+                                draw_row(ui, index);
+                            }
+                        });
+                }
             }
             self.problem_selected = selected;
             if let Some(action) = run {
