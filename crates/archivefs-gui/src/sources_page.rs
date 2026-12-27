@@ -3346,6 +3346,29 @@ impl ArchiveFsApp {
     }
 }
 
+/// The plain-language summary of removing a folder's library records.
+pub(crate) fn records_removal_lines(preview: &archivefs_core::SourceRecordsPreview) -> Vec<String> {
+    let a = &preview.associated;
+    let mut lines = vec![format!(
+        "{} library record(s) would be removed, with {} identification(s), {} system \
+         choice(s), {} catalogue match(es) and {} scan history entr(ies).",
+        preview.records,
+        a.verified_identity_facts + a.screenscraper_enrichments,
+        a.platform_assignments,
+        a.dat_identities,
+        a.scan_observations
+    )];
+    if !preview.kept_elsewhere.is_empty() {
+        lines.push(format!(
+            "{} record(s) are kept: those games are in your library elsewhere, so their \
+             identities and history stay.",
+            preview.kept_elsewhere.len()
+        ));
+    }
+    lines.push("A receipt keeps everything removed; Undo is under Missing games.".to_string());
+    lines
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -3408,27 +3431,4 @@ mod layout_tests {
         assert!(save_scan.contains("stopped"));
         assert!(save_route.contains("Save Vault"));
     }
-}
-
-/// The plain-language summary of removing a folder's library records.
-pub(crate) fn records_removal_lines(preview: &archivefs_core::SourceRecordsPreview) -> Vec<String> {
-    let a = &preview.associated;
-    let mut lines = vec![format!(
-        "{} library record(s) would be removed, with {} identification(s), {} system \
-         choice(s), {} catalogue match(es) and {} scan history entr(ies).",
-        preview.records,
-        a.verified_identity_facts + a.screenscraper_enrichments,
-        a.platform_assignments,
-        a.dat_identities,
-        a.scan_observations
-    )];
-    if !preview.kept_elsewhere.is_empty() {
-        lines.push(format!(
-            "{} record(s) are kept: those games are in your library elsewhere, so their \
-             identities and history stay.",
-            preview.kept_elsewhere.len()
-        ));
-    }
-    lines.push("A receipt keeps everything removed; Undo is under Missing games.".to_string());
-    lines
 }
