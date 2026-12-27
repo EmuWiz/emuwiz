@@ -848,6 +848,22 @@ fn sheet_waits(entry: &TransactionEntry) -> bool {
             .is_some_and(|recorded| sheet_text::rewrite_pending(&entry.destination_path, recorded))
 }
 
+/// The old folder of each renamed game, empty now, as at the end of every
+/// rename; and [`remove_unused_new_folders`].
+fn remove_emptied_folders(part: &RenameTransaction) {
+    for entry in &part.entries {
+        if entry.state == EntryState::Applied
+            && let Some(old) = entry
+                .unknown
+                .get(RECREATE_SOURCE_DIR_KEY)
+                .and_then(|value| value.as_str())
+        {
+            let _ = std::fs::remove_dir(old);
+        }
+    }
+    remove_unused_new_folders(part);
+}
+
 /// Takes away the new folders a stopped part made and never filled, or its
 /// games could not be moved into folders of those names now. Only folders the
 /// part's own record says it made, and only empty ones.
@@ -880,7 +896,7 @@ fn settle_part(
     };
     let mut part = read()?;
     if !needs_settling(&part) {
-        remove_unused_new_folders(&part);
+        remove_emptied_folders(&part);
         // A finished rename of one part joins its new parts under one Undo.
         let alone = group_in(&part).is_none_or(|old| old.of < 2);
         if part.state == TransactionState::Applied && alone {
@@ -989,18 +1005,7 @@ fn settle_part(
     }) {
         super::game_rename::finish_sheet_rewrites(&mut part, journal_dir, database)?;
     }
-    for entry in &part.entries {
-        // The game's old folder, empty now: as at the end of every rename.
-        if entry.state == EntryState::Applied
-            && let Some(old) = entry
-                .unknown
-                .get(RECREATE_SOURCE_DIR_KEY)
-                .and_then(|value| value.as_str())
-        {
-            let _ = std::fs::remove_dir(old);
-        }
-    }
-    remove_unused_new_folders(&part);
+    remove_emptied_folders(&part);
     crate::dat::rename_apply::rollback::end_stopped_part(&mut part, journal_dir, &stamp(group)?)?;
     Ok(true)
 }

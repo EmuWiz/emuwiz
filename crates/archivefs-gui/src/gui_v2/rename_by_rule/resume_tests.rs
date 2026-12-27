@@ -121,11 +121,26 @@ fn pages_settle_the_journals(f: &Fixture) {
 }
 
 fn take_up(f: &Fixture, id: &str, choice: Choice) -> RuleState {
-    let mut state = state_for(f);
-    state.apply_chunk = 2;
-    state.start_resume(id, choice);
-    wait(&mut state);
-    state
+    for _ in 0..600 {
+        let mut state = state_for(f);
+        state.apply_chunk = 2;
+        state.start_resume(id, choice);
+        wait(&mut state);
+        if !another_test_runs_retroarch(state.message.as_deref().unwrap_or_default()) {
+            return state;
+        }
+    }
+    panic!("RetroArch never closed");
+}
+
+/// Tests elsewhere start a program called `retroarch`. While one runs, saves
+/// are rightly not moved: that is pressed again later, as a person would.
+fn another_test_runs_retroarch(said: &str) -> bool {
+    let runs = said.contains("RetroArch is running");
+    if runs {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    runs
 }
 
 fn assert_all_renamed(
@@ -148,15 +163,23 @@ fn assert_all_renamed(
 
 /// Undo of the whole rename from its newest journal, as History does it.
 fn undo_everything(f: &Fixture) {
-    let (mut journals, _) = list_journals(&journal(f));
-    journals.sort_by_key(|t| t.applied_count());
-    let id = journals.last().unwrap().transaction_id.clone();
-    archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
-        &journal(f),
-        &id,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .unwrap();
+    for _ in 0..600 {
+        let (mut journals, _) = list_journals(&journal(f));
+        journals.sort_by_key(|t| t.applied_count());
+        let id = journals.last().unwrap().transaction_id.clone();
+        match archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+            &journal(f),
+            &id,
+            &std::sync::atomic::AtomicBool::new(false),
+        ) {
+            Err(why) if another_test_runs_retroarch(&why) => {}
+            done => {
+                done.unwrap();
+                return;
+            }
+        }
+    }
+    panic!("RetroArch never closed");
 }
 
 /// Cuts the rename of `library` at every step in turn. Each time Resume
@@ -695,9 +718,15 @@ fn an_older_rename_of_one_part_is_resumed_and_undone_for_good() {
             assert_eq!(offers.len(), 1, "cut {at}: {offers:?}");
             if undo_first {
                 // Resume was pressed once and stopped to ask.
-                std::fs::write(f.root.join("nes/e.nes"), b"in the way").unwrap();
+                let taken = f.root.join("nes/e.nes");
+                let free = !taken.exists();
+                if free {
+                    std::fs::write(&taken, b"in the way").unwrap();
+                }
                 take_up(&f, &offer.id, Choice::Resume);
-                std::fs::remove_file(f.root.join("nes/e.nes")).ok();
+                if free {
+                    std::fs::remove_file(&taken).unwrap();
+                }
                 if moved_count(&f) == 0 {
                     continue;
                 }
