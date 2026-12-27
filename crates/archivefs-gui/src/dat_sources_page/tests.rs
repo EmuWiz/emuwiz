@@ -1810,6 +1810,11 @@ fn a_press_that_saved_nothing_offers_no_undo_of_an_earlier_one() {
     // The way back of the first is where it always is.
     let view = page.view().suggested;
     assert_eq!((view.undo, view.said_above), (2, false));
+    assert_eq!(
+        view.batches.len(),
+        1,
+        "the press that saved nothing made no batch"
+    );
 
     // While other catalogue work runs, neither button does anything.
     page.native_verification_busy = true;
