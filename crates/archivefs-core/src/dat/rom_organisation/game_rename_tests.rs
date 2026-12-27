@@ -8389,3 +8389,156 @@ fn a_cd32_nvram_save_in_the_save_folder_goes_with_its_game() {
         b"nvram"
     );
 }
+
+/// A Neo Geo Pocket game's flash save (`.ngf`) in the save folder goes with
+/// it, as the save code already treats it as a battery save.
+#[test]
+fn a_neo_geo_pocket_flash_save_goes_with_its_game() {
+    let lib = Lib::new("Pocket Game (Japan).zip", Some("Neo Geo Pocket Color"));
+    let ra = lib.temp.path().join("ra-saves");
+    std::fs::create_dir_all(&ra).unwrap();
+    std::fs::write(ra.join("Pocket Game (Japan).ngf"), b"flash").unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "Pocket Game (World)", 1, &saves_in(&ra))
+        .expect("an NGP flash save is this game's save");
+    assert_eq!(preview.saves.len(), 1);
+    assert_eq!(
+        preview.saves[0].destination,
+        ra.join("Pocket Game (World).ngf")
+    );
+}
+
+/// Where a save's owner cannot be told, the one-game Rename offers to keep
+/// the save where it is, skip the game, or rename the save too after an
+/// explicit tick; journalled and undoable.
+#[test]
+fn a_save_whose_owner_cannot_be_told_is_kept_or_taken_by_choice_and_undone() {
+    use super::game_rename::{
+        UNCERTAIN_SAVES_UNCHOSEN, UncertainSaveChoice, preview_game_rename_asking,
+    };
+    let setup = || {
+        let lib = Lib::new("Zelda.nes", Some("nes"));
+        let ra = lib.temp.path().join("ra-saves");
+        std::fs::create_dir_all(&ra).unwrap();
+        std::fs::write(ra.join("Zelda.srm"), b"sure").unwrap();
+        std::fs::write(ra.join("Zelda.Quest.srm"), b"whose?").unwrap();
+        (lib, ra)
+    };
+    let undo = |lib: &Lib, outcome: &crate::dat::rename_apply::ApplyOutcome, root: &Path| {
+        let mut reopened =
+            super::open_history_transaction_for_undo(&lib.journal(), &outcome.transaction).unwrap();
+        let undone =
+            rollback_organisation_transaction(&mut reopened, &lib.journal(), &no_cancel(), root)
+                .unwrap();
+        assert_eq!(undone.rollback.result, RollbackResult::FullyRolledBack);
+    };
+    // The ordinary preview still refuses; the asking one lists the save.
+    let (lib, ra) = setup();
+    let error =
+        preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &saves_in(&ra)).unwrap_err();
+    assert!(error.contains("could belong to another game"), "{error}");
+    let mut preview =
+        preview_game_rename_asking(&lib.db, &lib.game, "Zelda (USA)", 1, &saves_in(&ra), false)
+            .unwrap();
+    assert_eq!(preview.saves.len(), 1);
+    assert_eq!(preview.uncertain_saves.len(), 1);
+    assert_eq!(
+        preview.uncertain_saves[0].source,
+        ra.join("Zelda.Quest.srm")
+    );
+    // Skip = no choice: Apply changes nothing.
+    let error = apply_game_rename(
+        &preview,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&ra),
+    )
+    .unwrap_err();
+    assert_eq!(error, UNCERTAIN_SAVES_UNCHOSEN);
+    assert!(lib.game.exists());
+    assert!(ra.join("Zelda.srm").exists());
+
+    // Keep the save where it is: the game and its sure save are renamed.
+    preview
+        .choose_for_uncertain_saves(UncertainSaveChoice::LeaveInPlace)
+        .unwrap();
+    assert!(
+        preview
+            .choose_for_uncertain_saves(UncertainSaveChoice::RenameWithGame)
+            .is_err()
+    );
+    let outcome = apply_game_rename(
+        &preview,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&ra),
+    )
+    .unwrap();
+    assert!(lib.root.join("nes").join("Zelda (USA).nes").exists());
+    assert_eq!(std::fs::read(ra.join("Zelda (USA).srm")).unwrap(), b"sure");
+    assert_eq!(
+        std::fs::read(ra.join("Zelda.Quest.srm")).unwrap(),
+        b"whose?"
+    );
+    undo(&lib, &outcome, &preview.source_root);
+    assert!(lib.game.exists());
+    assert_eq!(std::fs::read(ra.join("Zelda.srm")).unwrap(), b"sure");
+    assert_eq!(
+        std::fs::read(ra.join("Zelda.Quest.srm")).unwrap(),
+        b"whose?"
+    );
+
+    // Ticked "this is this game's save": renamed with it, Undo puts it back.
+    let (lib, ra) = setup();
+    let mut preview =
+        preview_game_rename_asking(&lib.db, &lib.game, "Zelda (USA)", 1, &saves_in(&ra), false)
+            .unwrap();
+    preview
+        .choose_for_uncertain_saves(UncertainSaveChoice::RenameWithGame)
+        .unwrap();
+    let outcome = apply_game_rename(
+        &preview,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&ra),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(ra.join("Zelda (USA).Quest.srm")).unwrap(),
+        b"whose?"
+    );
+    assert!(!ra.join("Zelda.Quest.srm").exists());
+    undo(&lib, &outcome, &preview.source_root);
+    assert_eq!(
+        std::fs::read(ra.join("Zelda.Quest.srm")).unwrap(),
+        b"whose?"
+    );
+    assert_eq!(std::fs::read(ra.join("Zelda.srm")).unwrap(), b"sure");
+    assert!(lib.game.exists());
+
+    // A choice made after the approval makes it a different preview.
+    let (lib, ra) = setup();
+    let mut preview =
+        preview_game_rename_asking(&lib.db, &lib.game, "Zelda (USA)", 1, &saves_in(&ra), false)
+            .unwrap();
+    let early = approve_preview(&[&preview], ApprovalSurface::RenamePageButton);
+    preview
+        .choose_for_uncertain_saves(UncertainSaveChoice::RenameWithGame)
+        .unwrap();
+    let error = super::game_rename::apply_game_rename(
+        &preview,
+        &early,
+        &lib.db,
+        &lib.journal(),
+        &no_cancel(),
+        &saves_in(&ra),
+    )
+    .unwrap_err();
+    assert!(error.contains("different preview"), "{error}");
+    assert_eq!(
+        std::fs::read(ra.join("Zelda.Quest.srm")).unwrap(),
+        b"whose?"
+    );
+}
