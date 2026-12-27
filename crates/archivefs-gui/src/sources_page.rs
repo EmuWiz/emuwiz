@@ -1891,6 +1891,7 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
                             if !preview.kept_elsewhere.is_empty() {
                                 ui.collapsing("Show the records that are kept", |ui| {
                                     egui::ScrollArea::vertical()
+                                        .min_scrolled_height(60.0)
                                         .max_height(160.0)
                                         .show(ui, |ui| {
                                             for kept in &preview.kept_elsewhere {
