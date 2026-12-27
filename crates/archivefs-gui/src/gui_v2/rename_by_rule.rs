@@ -1211,7 +1211,7 @@ impl RuleState {
     /// "12 games on Commodore Amiga, renamed at 01:23": what an Undo of the
     /// last Apply puts back.
     pub(super) fn describe_rename(&self, renamed: &[std::path::PathBuf]) -> String {
-        let systems: std::collections::BTreeSet<String> = renamed
+        let systems: std::collections::BTreeSet<&str> = renamed
             .iter()
             .map(|path| self.platform_of(path))
             .filter(|platform| !platform.is_empty())
