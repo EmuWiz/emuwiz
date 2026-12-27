@@ -3366,10 +3366,17 @@ mod tests {
             first.check_games || second.check_games,
             "pressing the button asks for the check"
         );
-        // A rule that is not the catalogue never offers it.
+        // A rule the person has filled in, which is not the catalogue, never
+        // offers it.
         state.kind = RuleKind::FindReplace;
+        state.find = "_".into();
         let (output, _) = card_frame(&ctx, &mut state, Vec::new());
         assert!(text_rect(&output, "Check these").is_none());
+        // The same rule with nothing typed yet is named by the catalogue
+        // meanwhile, so the check is still offered (it used to vanish).
+        state.find.clear();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Check these 2 games").is_some());
     }
 
     /// 20,000 games: every one has a row (no cap), the page draws only a
