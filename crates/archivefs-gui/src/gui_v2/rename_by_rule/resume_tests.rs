@@ -142,6 +142,13 @@ fn a_rename_cut_short_anywhere_is_finished_by_resume_and_one_undo_restores_it() 
         assert_eq!(offers[0].total, 5, "cut {at}: the whole request is known");
         let state = take_up(&f, &offers[0].id, Choice::Resume);
         assert_all_renamed(&f, &before, &format!("cut {at}: {:?}", state.message));
+        if state.last_rename_words.contains("before it stopped") {
+            assert!(
+                state.last_rename_words.starts_with("5 games ("),
+                "cut {at}: Undo is described with every game it covers: {}",
+                state.last_rename_words
+            );
+        }
         assert!(open(&f).is_empty(), "cut {at}: nothing left to finish");
         undo_everything(&f);
         assert_eq!(tree(&f.root), before, "cut {at}: one Undo restores all");

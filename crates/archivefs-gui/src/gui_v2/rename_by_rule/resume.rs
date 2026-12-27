@@ -36,6 +36,7 @@ pub(super) enum Found {
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts,
         >,
         account: String,
+        already: usize,
     },
     /// Ended without renaming a game: what to say, and whether it went well.
     Ended(Result<String, String>),
@@ -46,6 +47,8 @@ pub(in crate::gui_v2) struct Resume {
     found: Option<Receiver<Found>>,
     /// Said before the result of the run it belongs to.
     account: Option<String>,
+    /// Games that had their new names before this run; its Undo covers them.
+    pub(super) already: usize,
     /// The games that kept a Resume from starting, by request.
     pub(in crate::gui_v2) asks: Option<(String, Vec<Problem>)>,
     id: String,
@@ -66,6 +69,12 @@ impl Resume {
             _ => message,
         }
     }
+}
+
+/// The line of a stopped rename where Resume is on offer too: Undo is then one
+/// choice, not the way out.
+pub(super) fn without_undo_words(line: &str) -> String {
+    line.replace(" Undo puts the names back.", "")
 }
 
 fn home() -> Option<PathBuf> {
@@ -93,6 +102,7 @@ impl RuleState {
         self.message = None;
         self.resume.asks = None;
         self.resume.account = None;
+        self.resume.already = 0;
         self.resume.id = id.to_string();
         let control = std::sync::Arc::new(PreviewControl::default());
         self.apply_control = Some(control.clone());
@@ -139,7 +149,12 @@ impl RuleState {
         };
         self.resume.found = None;
         match found {
-            Found::GoesOn { counts, account } => {
+            Found::GoesOn {
+                counts,
+                account,
+                already,
+            } => {
+                self.resume.already = already;
                 self.apply_total = counts.len();
                 self.apply_counts = counts;
                 self.resume.account = Some(account);
@@ -284,6 +299,7 @@ pub(super) fn take_up(
     say(Found::GoesOn {
         counts: rename_counts(ready.previews.iter()),
         account,
+        already: ready.renamed,
     });
     let run = Run {
         id: id.to_string(),
@@ -307,7 +323,7 @@ pub(in crate::gui_v2) fn offer_words(open: &OpenRequest) -> String {
     let mut text = String::new();
     if open.left > 0 {
         text.push_str(&format!(
-            "This rename is not finished: {} of its {} {} done and {} still to rename. Resume keeps the finished ones, checks the rest again and renames them; one Undo still puts everything back.",
+            "{} of the {} {} finished and {} still to do. Resume keeps the finished ones, checks the others again and renames them. One Undo still covers them all.",
             open.renamed,
             games(open.total),
             if open.renamed == 1 { "is" } else { "are" },
@@ -408,7 +424,7 @@ impl App {
             if !shown.line.is_empty() {
                 // With Resume on offer, Undo is one choice, not the way out.
                 ui.label(match &shown.open {
-                    Some(_) => shown.line.replace(" Undo puts the names back.", ""),
+                    Some(_) => without_undo_words(&shown.line),
                     None => shown.line.clone(),
                 });
                 ui.label(super::interrupted_choice_words(&shown));

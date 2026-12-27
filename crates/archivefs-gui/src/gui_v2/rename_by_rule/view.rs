@@ -302,6 +302,9 @@ fn progress_and_result(
     if let Some((done, total)) = state.apply_progress() {
         ui.label(
             egui::RichText::new(match state.apply_step() {
+                _ if state.resume.busy() => {
+                    "Checking what was finished and what is left. This can take a minute.".into()
+                }
                 Some((step, steps)) if steps > 1 && step > 0 => {
                     format!("{done} of {total} games renamed so far (part {step} of {steps})")
                 }

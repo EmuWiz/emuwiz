@@ -1055,7 +1055,15 @@ impl RuleState {
             }
         }
         self.last_transaction = ids;
-        self.last_rename_words = self.describe_rename(&renamed);
+        // Undo covers the games a resumed rename had already renamed, too.
+        let already = std::mem::take(&mut self.resume.already);
+        self.last_rename_words = match (already, renamed.len()) {
+            (0, _) | (_, 0) => self.describe_rename(&renamed),
+            (already, now) => format!(
+                "{} ({already} before it stopped, {now} after Resume)",
+                games(already + now)
+            ),
+        };
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
@@ -1733,7 +1741,11 @@ impl super::App {
             && self.notice.is_none()
         {
             self.interrupted_rename_told = true;
-            let message = format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line);
+            let line = match &first.open {
+                Some(_) => resume::without_undo_words(&first.line),
+                None => first.line.clone(),
+            };
+            let message = format!("{line} {INTERRUPTED_NOTICE_TAIL}");
             self.notice_action = Some((
                 "Open Rename Games".into(),
                 super::routes::Route::RenameGames,
@@ -1775,9 +1787,14 @@ pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRena
         // Window demonstration 2026-12-25: 160 had new names on disk, the
         // record had marked 128; never a count the record cannot prove.
         text.push_str(&format!(
-            " {} {} being renamed when it stopped: each has either its new name or its old one, and Undo checks each.",
+            " {} {} being renamed when it stopped: each has either its new name or its old one, and {} checks each.",
             games(rename.in_flight),
             if rename.in_flight == 1 { "was" } else { "were" },
+            if rename.open.is_some() {
+                "EmuWiz"
+            } else {
+                "Undo"
+            },
         ));
     }
     if rename.not_reached > 0 {
@@ -1806,8 +1823,8 @@ pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRena
         text.push_str(
             " These games are not renamed again until you press Undo: the old names come back and they can be renamed again.",
         );
-    } else {
-        text.push_str(" If you press Undo instead, the old names come back.");
+    } else if rename.finished_renamed == 0 {
+        text.push_str(" If you press Undo, the old names come back.");
     }
     text
 }
