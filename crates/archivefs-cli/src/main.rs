@@ -1903,6 +1903,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                             serde_json::to_string_pretty(&RemoveSourceFolderReport {
                                 removed_path: outcome.removed_source.path.clone(),
                                 catalogue_rows_removed: outcome.catalogue_rows_removed,
+                                catalogue_rows_kept_elsewhere: outcome
+                                    .catalogue_rows_kept_elsewhere,
+                                catalogue_receipt: outcome.catalogue_receipt.clone(),
                             })?
                         );
                     } else {
@@ -1912,10 +1915,29 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                         );
                         println!("EmuWiz did not delete the folder or any files inside it.");
                         match outcome.catalogue_rows_removed {
-                            Some(count) => println!(
-                                "Removed {count} catalogue entr{} for this source.",
-                                if count == 1 { "y" } else { "ies" }
-                            ),
+                            Some(count) => {
+                                println!(
+                                    "Removed {count} catalogue entr{} for this source.",
+                                    if count == 1 { "y" } else { "ies" }
+                                );
+                                if outcome.catalogue_rows_kept_elsewhere > 0 {
+                                    println!(
+                                        "Kept {} entr{} whose games are in the library elsewhere.",
+                                        outcome.catalogue_rows_kept_elsewhere,
+                                        if outcome.catalogue_rows_kept_elsewhere == 1 {
+                                            "y"
+                                        } else {
+                                            "ies"
+                                        }
+                                    );
+                                }
+                                if let Some(receipt) = &outcome.catalogue_receipt {
+                                    println!(
+                                        "Undo: emuwiz-cli library-forget-missing --undo {}",
+                                        receipt.display()
+                                    );
+                                }
+                            }
                             None => println!("Catalogue entries for this source were kept."),
                         }
                     }
@@ -4317,6 +4339,8 @@ struct RemoveSourceFolderReport {
     #[serde(serialize_with = "serialize_path_display")]
     removed_path: PathBuf,
     catalogue_rows_removed: Option<usize>,
+    catalogue_rows_kept_elsewhere: usize,
+    catalogue_receipt: Option<PathBuf>,
 }
 
 /// One archive as shown by `library-list`/`library-find`: a display-ready
@@ -10354,6 +10378,8 @@ mod tests {
         let report = RemoveSourceFolderReport {
             removed_path: PathBuf::from("/mnt/usbdrive/retro"),
             catalogue_rows_removed: Some(3),
+            catalogue_rows_kept_elsewhere: 0,
+            catalogue_receipt: None,
         };
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("/mnt/usbdrive/retro"));

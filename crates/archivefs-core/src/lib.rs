@@ -300,6 +300,7 @@ pub use database::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
+pub use database::{KeptElsewhere, SourceRecordsPreview, SourceRecordsRemoved};
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 pub use database::{
@@ -4214,6 +4215,11 @@ pub fn set_source_folder_enabled_at(
 pub struct RemoveSourceFolderOutcome {
     pub removed_source: SourceFolderConfig,
     pub catalogue_rows_removed: Option<usize>,
+    /// Records kept although removal was chosen, because their games are in
+    /// the library elsewhere; 0 when records were kept anyway.
+    pub catalogue_rows_kept_elsewhere: usize,
+    /// The receipt Undo restores the removed records from.
+    pub catalogue_receipt: Option<PathBuf>,
 }
 
 /// Removes `target` from EmuWiz configuration only - never the
@@ -4227,6 +4233,24 @@ pub struct RemoveSourceFolderOutcome {
 /// catalogue rows atomically deleted (see
 /// [`Database::remove_source_folder_catalogue`]) - never another
 /// source's.
+/// What choosing "also remove its library records" for the configured
+/// source `target` would remove and keep, read-only, before anything is
+/// confirmed. See [`Database::preview_source_records_removal`].
+pub fn preview_source_records_removal_default(target: &Path) -> Result<SourceRecordsPreview> {
+    let database = Database::open_read_only(default_database_path()?)?;
+    let source = database
+        .list_source_folders()?
+        .into_iter()
+        .find(|source| source.path == target)
+        .ok_or_else(|| {
+            ArchiveFsError::Config(format!(
+                "{} is not a source folder in the library",
+                target.display()
+            ))
+        })?;
+    database.preview_source_records_removal(source.id)
+}
+
 pub fn remove_source_folder_default(
     target: &Path,
     keep_catalogue: bool,
@@ -4295,7 +4319,7 @@ pub fn remove_source_folder_at(
     let remaining_paths: Vec<PathBuf> = sources.iter().map(|source| source.path.clone()).collect();
     database.register_source_folders(&remaining_paths)?;
 
-    let catalogue_rows_removed = if keep_catalogue {
+    let records = if keep_catalogue {
         None
     } else {
         Some(database.remove_source_folder_catalogue(removed_folder.id)?)
@@ -4303,7 +4327,9 @@ pub fn remove_source_folder_at(
 
     Ok(RemoveSourceFolderOutcome {
         removed_source,
-        catalogue_rows_removed,
+        catalogue_rows_removed: records.as_ref().map(|r| r.removed),
+        catalogue_rows_kept_elsewhere: records.as_ref().map_or(0, |r| r.kept_elsewhere),
+        catalogue_receipt: records.and_then(|r| r.receipt_path),
     })
 }
 

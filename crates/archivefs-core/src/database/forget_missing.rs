@@ -1233,7 +1233,7 @@ impl Database {
             .map_err(|e| db_error("commit forget missing", e))
     }
 
-    fn snapshot_rows(&self, ids: &[i64]) -> Result<Vec<TableSnapshot>> {
+    pub(super) fn snapshot_rows(&self, ids: &[i64]) -> Result<Vec<TableSnapshot>> {
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let mut out = vec![dump(&self.connection, "archives", "id", &list)?];
         for table in CHILD_TABLES {
@@ -1618,7 +1618,11 @@ fn receipt_error(what: &str, error: impl std::fmt::Display) -> ArchiveFsError {
     ArchiveFsError::Database(format!("forget receipt: could not {what}: {error}"))
 }
 
-fn write_new_receipt(db: &Path, token: &str, tables: &[TableSnapshot]) -> Result<PathBuf> {
+pub(super) fn write_new_receipt(
+    db: &Path,
+    token: &str,
+    tables: &[TableSnapshot],
+) -> Result<PathBuf> {
     let name = db.file_name().unwrap_or_default().to_string_lossy();
     let unix = now_utc_string().replace([':', '-'], "");
     let path = db.with_file_name(format!(
@@ -1657,7 +1661,7 @@ fn write_receipt_state(path: &Path, receipt: &ForgetReceipt) -> Result<()> {
         .map_err(|e| receipt_error("update", e))
 }
 
-fn set_receipt_state(path: &Path, state: ReceiptState) -> Result<()> {
+pub(super) fn set_receipt_state(path: &Path, state: ReceiptState) -> Result<()> {
     let mut receipt = read_receipt(path)?;
     receipt.state = state;
     write_receipt_state(path, &receipt)

@@ -184,6 +184,8 @@ pub use platform_corrections::{
     WhenSomeChanged,
 };
 mod missing_cleanup;
+mod source_records_removal;
+pub use source_records_removal::{KeptElsewhere, SourceRecordsPreview, SourceRecordsRemoved};
 mod storage_away;
 pub use missing_cleanup::MissingCleanupTarget;
 pub use storage_away::{LossPlace, SuddenLoss};
@@ -8323,94 +8325,6 @@ impl Database {
                 |row| row.get(0),
             )
             .map_err(|error| db_error("failed to count archives for source folder", error))
-    }
-
-    /// Deletes every catalogue entry owned by `source_folder_id` - present
-    /// or missing alike, unlike [`Self::remove_missing_archives`], since
-    /// removing an entire source's catalogue is a deliberate "stop
-    /// tracking this source" action, not a missing-entry cleanup. Same
-    /// explicit child-then-parent delete order as
-    /// `remove_missing_archives` (this schema has no cascading deletes),
-    /// all in one transaction: a failure partway through rolls back
-    /// completely rather than leaving a source half-cleaned. Only rows
-    /// whose `source_folder_id` matches are ever touched - no other
-    /// source's archives, and no filesystem content, are affected. Returns
-    /// the number of archive rows removed.
-    ///
-    /// Does not remove the `source_folders` row itself (that stays,
-    /// marked `removed_from_config_at` by the caller's config save +
-    /// `register_source_folders` cycle) - this only clears its owned
-    /// catalogue rows.
-    pub fn remove_source_folder_catalogue(&mut self, source_folder_id: i64) -> Result<usize> {
-        let tx = self.connection.transaction().map_err(|error| {
-            db_error(
-                "failed to start remove_source_folder_catalogue transaction",
-                error,
-            )
-        })?;
-
-        let archive_ids: Vec<i64> = {
-            let mut statement = tx
-                .prepare("SELECT id FROM archives WHERE source_folder_id = ?1")
-                .map_err(|error| db_error("failed to prepare source folder archive scan", error))?;
-            statement
-                .query_map(params![source_folder_id], |row| row.get(0))
-                .map_err(|error| db_error("failed to list source folder archives", error))?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(|error| db_error("failed to read source folder archives", error))?
-        };
-
-        for archive_id in &archive_ids {
-            tx.execute(
-                "DELETE FROM library_dat_identities WHERE archive_id = ?1",
-                params![archive_id],
-            )
-            .map_err(|error| {
-                db_error(
-                    "failed to remove library DAT identities for source folder archive",
-                    error,
-                )
-            })?;
-            tx.execute(
-                "DELETE FROM verified_identity_facts WHERE archive_id = ?1",
-                params![archive_id],
-            )
-            .map_err(|error| {
-                db_error(
-                    "failed to remove verified identity facts for source folder archive",
-                    error,
-                )
-            })?;
-            tx.execute(
-                "DELETE FROM platform_assignments WHERE archive_id = ?1",
-                params![archive_id],
-            )
-            .map_err(|error| {
-                db_error(
-                    "failed to remove platform history for source folder archive",
-                    error,
-                )
-            })?;
-            tx.execute(
-                "DELETE FROM archive_scan_observations WHERE archive_id = ?1",
-                params![archive_id],
-            )
-            .map_err(|error| {
-                db_error(
-                    "failed to remove scan observations for source folder archive",
-                    error,
-                )
-            })?;
-        }
-        tx.execute(
-            "DELETE FROM archives WHERE source_folder_id = ?1",
-            params![source_folder_id],
-        )
-        .map_err(|error| db_error("failed to remove source folder archives", error))?;
-
-        tx.commit()
-            .map_err(|error| db_error("failed to commit remove_source_folder_catalogue", error))?;
-        Ok(archive_ids.len())
     }
 
     /// Sets `platform` as a manual, user-chosen platform assignment for
@@ -17261,7 +17175,8 @@ mod tests {
         assert_eq!(
             database
                 .remove_source_folder_catalogue(archive.source_folder_id)
-                .unwrap(),
+                .unwrap()
+                .removed,
             1
         );
         let remaining: i64 = database
