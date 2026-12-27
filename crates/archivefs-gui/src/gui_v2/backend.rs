@@ -1618,10 +1618,12 @@ pub(super) fn execute(
                 let note = summary.as_ref().and_then(scan_mount_note);
                 scan_note = note;
                 // Proven moves among what this scan changed are combined by
-                // themselves; only after a scan that finished and that both
-                // found new games and marked some missing.
+                // themselves; only after a scan that finished with every
+                // folder read and that both found new games and marked some
+                // missing.
                 if scan_stopped_at.is_none()
                     && let Some(done) = summary.as_ref()
+                    && done.folder_errors.is_empty()
                     && done.counts.archives_added > 0
                     && done.counts.archives_missing > 0
                     && let Some(said) = reconcile_after_scan(done.scan_run_id, &cancel)

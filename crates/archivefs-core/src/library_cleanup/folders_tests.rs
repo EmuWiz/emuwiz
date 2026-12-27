@@ -395,11 +395,53 @@ fn undo_names_empty_folders_it_could_not_make_again() {
     let error = undo_folder_cleanup(&mut lib.db, &lib.places, &done.receipt, &cancel)
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("could not be made again") || error.contains("Nothing was put back"),
-        "{error}"
-    );
+    assert!(error.contains("could not be made again"), "{error}");
+    assert!(error.contains("records were put back"), "{error}");
     assert!(!folder_cleanups(lib.db.path())[0].undone);
+    // With the file moved away, Undo is offered again and finishes.
+    fs::remove_file(lib.games.join("empty")).unwrap();
+    undo_folder_cleanup(&mut lib.db, &lib.places, &done.receipt, &cancel).unwrap();
+    assert!(folder_cleanups(lib.db.path())[0].undone);
+}
+
+/// A recreated folder the person deleted afterwards never holds back the
+/// records of the same clean-up.
+#[test]
+fn a_folder_deleted_after_undo_never_holds_back_the_records() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let before = super::super::tests::content_digest(&lib.db);
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let chosen: BTreeSet<String> = list
+        .rows
+        .iter()
+        .filter(|row| row.eligible())
+        .map(|row| row.key.clone())
+        .collect();
+    let done = clean_up_folders(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        &chosen,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert!(done.folders_removed > 0 && done.retired > 0);
+    // The folders' own Undo ran (from Repair), then the person deleted one.
+    let id = folder_cleanups(lib.db.path())[0].receipt.clone();
+    let removal = empty_folders::removals(&lib.places.journal_dir)
+        .into_iter()
+        .next()
+        .unwrap();
+    empty_folders::undo(&lib.places.journal_dir, &removal.id).unwrap();
+    fs::remove_dir(&removal.folders[0].path).unwrap();
+    let error = undo_folder_cleanup(&mut lib.db, &lib.places, &id, &cancel)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("records were put back"), "{error}");
+    assert_eq!(super::super::tests::content_digest(&lib.db), before);
 }
 
 /// After a scan, EmuWiz combines by itself the proven moves that scan

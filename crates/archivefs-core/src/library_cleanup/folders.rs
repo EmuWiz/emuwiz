@@ -1013,6 +1013,10 @@ pub fn undo_folder_cleanup(
         ))
     };
 
+    // Folders that could not be made again do not hold the records back:
+    // the records are put back, the folder part stays open, and Undo says
+    // which folders, so History offers it again.
+    let mut folders_left: Option<String> = None;
     // Empty folders: the engine writes its record, named by the clean-up,
     // before it removes the first folder.
     if let Some(part) = receipt.empty.clone()
@@ -1025,31 +1029,35 @@ pub fn undo_folder_cleanup(
             None if part.0 == PartState::Planned => {}
             None => return Err(not_found("removed empty folders")),
             Some(removal) => {
+                let mut why_not = None;
                 if !removal.undone {
-                    let outcome =
-                        empty_folders::undo(&places.journal_dir, &part.1).map_err(|why| {
-                            ArchiveFsError::Config(format!("{why}. Nothing was put back."))
-                        })?;
-                    undone.folders_made = outcome.done.len();
+                    match empty_folders::undo(&places.journal_dir, &part.1) {
+                        Ok(outcome) => undone.folders_made = outcome.done.len(),
+                        Err(why) => why_not = Some(why.to_string()),
+                    }
                 }
-                // Every folder of the removal must be there again.
+                // Every folder of the removal must be a folder again.
                 let missing: Vec<String> = removal
                     .folders
                     .iter()
-                    .filter(|folder| fs::symlink_metadata(&folder.path).is_err())
+                    .filter(|folder| {
+                        !fs::symlink_metadata(&folder.path).is_ok_and(|meta| meta.is_dir())
+                    })
                     .map(|folder| folder.path.display().to_string())
                     .collect();
                 if !missing.is_empty() {
-                    return Err(ArchiveFsError::Config(format!(
-                        "These empty folders could not be made again: {}. Nothing else was put \
-                         back; History keeps this clean-up so you can try again.",
-                        missing.join(", ")
-                    )));
+                    folders_left = Some(format!(
+                        "These empty folders could not be made again: {}{}.",
+                        missing.join(", "),
+                        why_not.map(|why| format!(" ({why})")).unwrap_or_default()
+                    ));
                 }
             }
         }
-        receipt.empty = Some((PartState::Undone, part.1, part.2));
-        write_receipt(receipt_path, &receipt)?;
+        if folders_left.is_none() {
+            receipt.empty = Some((PartState::Undone, part.1, part.2));
+            write_receipt(receipt_path, &receipt)?;
+        }
     }
     // Retired records: Forget's receipt, by its path or by its name.
     if let Some(part) = receipt.retire.clone()
@@ -1096,6 +1104,12 @@ pub fn undo_folder_cleanup(
         }
         receipt.combine = Some((PartState::Undone, part.1, part.2));
         write_receipt(receipt_path, &receipt)?;
+    }
+    if let Some(folders) = folders_left {
+        return Err(ArchiveFsError::Config(format!(
+            "{folders} Your records were put back; History keeps this clean-up so you can try \
+             the folders again."
+        )));
     }
     receipt.undone = true;
     write_receipt(receipt_path, &receipt)?;
