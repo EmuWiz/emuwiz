@@ -156,7 +156,7 @@ pub(in crate::gui_v2) fn show_rule_card(
         page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, &mut actions));
     }
     ui.add_space(8.0);
-    advice(ui, state, &mut actions);
+    advice(ui, state, busy, &mut actions);
     actions
 }
 
@@ -1647,12 +1647,17 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 }
 
 /// Mr Wizzy's line, from the counts on this page.
-fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
+fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
     let unchecked =
         super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games);
     let ready = state.ready_count();
     let review = count(state, RowFilter::Review);
+    let exact = exact_names_to_accept(state);
     let words = match (ready, review) {
+        _ if state.waiting_for_text().is_some() && ready == 0 => {
+            "No rule is entered yet, so there are no new names. Type it above, or use the catalogue names."
+                .to_owned()
+        }
         (0, 0) => kept_names(state).map_or_else(
             || "Nothing is waiting to be renamed.".to_owned(),
             |[line, _]| line,
@@ -1698,12 +1703,49 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
                 line
             }
         };
+    let words = if exact.is_empty() {
+        words
+    } else {
+        format!(
+            "{words} {} {} one exact verified catalogue name that is not used yet.",
+            games_word(exact.len()),
+            if exact.len() == 1 { "has" } else { "have" }
+        )
+    };
     neon::wiz_panel(ui, state.mascot, &words, None);
     if matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && !super::check_games::needs_a_catalogue(state)
         && super::check_games::show(ui, state, unchecked.len(), state.busy())
     {
         actions.check_games = true;
+    }
+    // The same actions as Bulk actions, one click from Mr Wizzy's words.
+    if !exact.is_empty() || review > 0 {
+        ui.horizontal_wrapped(|ui| {
+            if !exact.is_empty()
+                && ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(format!("Accept {} exact names", exact.len())),
+                    )
+                    .on_hover_text(
+                        "Uses the one verified catalogue name for each of these games, on every page. Nothing is renamed until you press Rename.",
+                    )
+                    .clicked()
+            {
+                for (path, name) in exact {
+                    state.overrides.insert(path, NameSource::Candidate(name));
+                }
+                actions.rechoose = true;
+            }
+            if review > 0
+                && ui
+                    .button(format!("Review the {review} that need attention"))
+                    .clicked()
+            {
+                set_filter(state, RowFilter::Review);
+            }
+        });
     }
 }
 
