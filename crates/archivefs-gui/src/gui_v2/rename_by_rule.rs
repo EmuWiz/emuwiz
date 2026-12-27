@@ -249,11 +249,11 @@ pub(super) fn apply_steps(
         // 7z and RAR archives keep their file names: named, never
         // counted as renamed, and the rest of the batch goes on.
         let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
-            archivefs_core::dat::rename_policy::name_policy(&preview.source)
-                == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+            preview.name_policy() == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
         });
         for preview in &kept {
-            let why = archivefs_core::dat::rename_policy::keeps_its_name(&preview.source)
+            let why = preview
+                .keeps_its_name()
                 .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY);
             done.push((
                 preview.source.clone(),
@@ -456,6 +456,8 @@ pub(super) enum RowFilter {
     Yours,
     /// Has a name on offer to choose.
     Suggested,
+    /// Has a suggested name that no catalogue verified.
+    Guessed,
     /// Already named as the rule would name them.
     Unchanged,
     /// The file name stays: a verified game whose catalogue names no files, a
@@ -470,6 +472,9 @@ pub(super) type CoverPainter<'a> =
 
 #[derive(Default)]
 pub(super) struct RuleState {
+    /// Names suggested for games no catalogue verified, and the ones turned
+    /// down. Never identity, never saved.
+    pub(super) suggestions: suggestions::Suggestions,
     pub kind: RuleKind,
     pub filter: RowFilter,
     /// List only this system; empty lists all.
@@ -662,6 +667,23 @@ impl RuleState {
     fn shown_summary(&self) -> Option<&check_games::Summary> {
         self.check_games
             .summary_for(check_games::scope_key(&self.rows))
+    }
+
+    /// What the page is busy with, in the words the status bar uses after
+    /// "EmuWiz is changing your library (...)". A real rename is only an
+    /// apply or an Undo; a check of game names and the preview say what they are.
+    pub fn busy_reason(&self) -> Option<&'static str> {
+        if self.applying.is_some() {
+            Some("a rename")
+        } else if self.undoing.is_some() {
+            Some("an Undo of a rename")
+        } else if self.rechecking.is_some() || self.check_games.busy() {
+            Some(super::rename_scope::CHECKING)
+        } else if self.busy() {
+            Some(super::rename_scope::PREPARING)
+        } else {
+            None
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -1332,6 +1354,7 @@ impl RuleState {
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
+                        RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Unchanged => unchanged(row),
                         RowFilter::KeepsName => keeps_name(row),
                     }
@@ -1960,7 +1983,9 @@ impl super::App {
 
 mod catalogue_route;
 mod check_games;
+mod other_system;
 mod permissions;
+mod suggestions;
 pub(super) mod titles;
 mod view;
 pub(super) use view::{setup_open, show_rule_card};
@@ -3366,10 +3391,17 @@ mod tests {
             first.check_games || second.check_games,
             "pressing the button asks for the check"
         );
-        // A rule that is not the catalogue never offers it.
+        // A rule the person has filled in, which is not the catalogue, never
+        // offers it.
         state.kind = RuleKind::FindReplace;
+        state.find = "_".into();
         let (output, _) = card_frame(&ctx, &mut state, Vec::new());
         assert!(text_rect(&output, "Check these").is_none());
+        // The same rule with nothing typed yet is named by the catalogue
+        // meanwhile, so the check is still offered (it used to vanish).
+        state.find.clear();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Check these 2 games").is_some());
     }
 
     /// 20,000 games: every one has a row (no cap), the page draws only a

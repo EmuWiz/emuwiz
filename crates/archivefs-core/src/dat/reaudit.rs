@@ -1136,9 +1136,25 @@ fn catalogues_for(
             "the catalogue is not a single readable file with a content digest".into(),
         )
     };
-    let candidates = match for_platform(platform) {
+    // A MAME arcade list lists every arcade machine, so it is the catalogue of
+    // every arcade-machine system (a laserdisc arcade game is a MAME machine
+    // listed under its own set name). It stays assigned to Arcade; it is used
+    // for the others through this rule, matched by member hashes like any list.
+    let arcade_machines = super::library_verification::is_arcade_machine_system(platform);
+    let mut first = for_platform(platform);
+    if arcade_machines
+        && matches!(
+            first,
+            Err(CatalogueResolveError::NoCatalogueForPlatform { .. })
+        )
+        && let Ok(mame) = for_platform("Arcade")
+        && mame.ecosystem == super::model::DatEcosystem::MAMEArcade
+    {
+        first = Ok(mame);
+    }
+    let candidates = match first {
         Ok(resolved) => {
-            if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade {
+            if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade && !arcade_machines {
                 return Err(FirstMatchWait::CatalogueUnusable(
                     "arcade sets are checked with the MAME collection tools".into(),
                 ));
@@ -1201,7 +1217,7 @@ fn catalogues_for(
         let resolved = resolve(&source_id).map_err(|why| {
             FirstMatchWait::CatalogueUnusable(format!("{name} cannot be read now: {why}"))
         })?;
-        if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade {
+        if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade && !arcade_machines {
             return Err(FirstMatchWait::CatalogueUnusable(
                 "arcade sets are checked with the MAME collection tools".into(),
             ));
@@ -2106,6 +2122,42 @@ pub fn checked_without_result(
             source_id: note.dat_source_id,
             reason: note.reason,
         }))
+}
+
+/// The last check without a result of every game, read once. A page of
+/// thousands of games asks this for each of them, which must not be one query
+/// (and one pass over every note) per game.
+pub struct CheckedWithoutResultIndex {
+    latest: std::collections::HashMap<i64, crate::database::DatRecheckAttempt>,
+}
+
+impl CheckedWithoutResultIndex {
+    pub fn load(database: &Database) -> crate::Result<Self> {
+        let mut latest: std::collections::HashMap<i64, crate::database::DatRecheckAttempt> =
+            std::collections::HashMap::new();
+        for note in database.dat_recheck_attempts()? {
+            match latest.get(&note.archive_id) {
+                Some(kept) if kept.attempted_at >= note.attempted_at => {}
+                _ => {
+                    latest.insert(note.archive_id, note);
+                }
+            }
+        }
+        Ok(Self { latest })
+    }
+
+    /// Same answer as [`checked_without_result`] for this game.
+    pub fn get(&self, archive_id: i64, path: &Path) -> Option<CheckedWithoutResult> {
+        let note = self.latest.get(&archive_id)?;
+        (note.path == path && !changed_since(path, &note.attempted_at)).then(|| {
+            CheckedWithoutResult {
+                date: note.attempted_at.chars().take(10).collect(),
+                settled: reason_is_definitive(&note.reason),
+                source_id: note.dat_source_id.clone(),
+                reason: note.reason.clone(),
+            }
+        })
+    }
 }
 
 /// How one game of a set is settled from what every catalogue of its

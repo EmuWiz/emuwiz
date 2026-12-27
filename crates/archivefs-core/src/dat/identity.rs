@@ -479,8 +479,10 @@ impl PlatformRefusal {
     }
 }
 
-/// The systems an unassigned MAME arcade or FBNeo catalogue speaks for.
-pub const ARCADE_MACHINE_SYSTEMS: &[&str] = &["Arcade", "NeoGeo", "NeoGeo64"];
+/// The systems an unassigned MAME arcade or FBNeo catalogue speaks for: every
+/// system whose games are arcade machines (a laserdisc arcade game is a MAME
+/// machine too, listed under its own set name). One list, no per-system rule.
+pub const ARCADE_MACHINE_SYSTEMS: &[&str] = &["Arcade", "NeoGeo", "NeoGeo64", "Daphne"];
 
 /// Whether a saved result is strong enough to identify a game's system
 /// automatically (owner policy 2026-11-26): a single verified catalogue

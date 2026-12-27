@@ -226,3 +226,63 @@ fn an_applying_receipt_is_settled_from_the_library() {
     // Its title is verifiably still the old one: nothing to undo, so it goes.
     assert!(all.iter().all(|r| r.id != "titles-never"), "{all:?}");
 }
+
+#[test]
+fn a_friendly_title_on_a_laserdisc_arcade_game_changes_nothing_a_launch_keys_off() {
+    // Launch (the set name MAME is given and the ROM search path), artwork and
+    // metadata (`GameKey`, from the content hash or the path) and saves all
+    // key off the file and the set name, never off the library title.
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("daphne");
+    fs::create_dir(&source).unwrap();
+    let game = source.join("cliffhgr.zip");
+    fs::write(&game, b"set bytes").unwrap();
+    let config = Config {
+        source_folders: vec![source.clone()],
+        mount_root: temp.path().join("mount"),
+        ratarmount_bin: "ratarmount".to_string(),
+        master_rom_root: None,
+        configured_source_roots: None,
+    };
+    let mut database = Database::open_or_create(temp.path().join("library.sqlite3")).unwrap();
+    scan_and_persist(&mut database, &config, "test").unwrap();
+    let row = |database: &Database| {
+        database
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|archive| archive.absolute_path == game)
+            .unwrap()
+    };
+    let before = row(&database);
+    let key_before = crate::metadata_engine::evidence::GameKey::from_path(&before.absolute_path);
+    let request = TitleRequest {
+        path: game.clone(),
+        seen_title: before.display_name.clone(),
+        new_title: "Cliff Hanger".into(),
+        origin: TitleOrigin::Manual,
+    };
+    let applied = database
+        .apply_title_changes(&temp.path().join("receipts"), &[request])
+        .unwrap();
+    assert_eq!(applied.changed, 1);
+    scan_and_persist(&mut database, &config, "test").unwrap();
+    let after = row(&database);
+    assert_eq!(after.display_name, "Cliff Hanger");
+    assert_ne!(after.display_name, before.display_name);
+    assert_eq!(after.absolute_path, before.absolute_path, "the file");
+    assert_eq!(
+        crate::metadata_engine::evidence::GameKey::from_path(&after.absolute_path),
+        key_before,
+        "the artwork and metadata key"
+    );
+    assert_eq!(
+        after
+            .absolute_path
+            .file_stem()
+            .and_then(|stem| stem.to_str()),
+        Some("cliffhgr"),
+        "the set name a launch and the saves use"
+    );
+    assert_eq!(fs::read(&game).unwrap(), b"set bytes");
+}

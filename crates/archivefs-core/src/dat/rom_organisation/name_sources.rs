@@ -367,12 +367,17 @@ pub const IN_COLLECTION_ARCHIVE: &str =
 pub const KEEPS_ITS_NAME_ROW: &str =
     "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
 
+/// Why an arcade machine game is not renamed: the emulator finds it by its file name.
+pub const ARCADE_KEEPS_ITS_NAME_ROW: &str =
+    "Title only, the file keeps its name (arcade machine games are found by their file name)";
+
 /// Whether a row's reason says that the file simply keeps its name: nothing is
 /// wrong with it, nothing is waited for, and no check would change that.
 pub fn keeps_its_file_name(why: &str) -> bool {
     [
         IN_COLLECTION_ARCHIVE,
         KEEPS_ITS_NAME_ROW,
+        ARCADE_KEEPS_ITS_NAME_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)
@@ -404,6 +409,16 @@ pub const NAME_UNCHANGED: &str = "The name stays as it is.";
 /// check. Checking the game again is what can fix it, so the Rename page
 /// offers that (it finds these rows by this text).
 pub const NO_VERIFIED_NAME: &str = "No verified catalogue name for this game yet. EmuWiz only uses a catalogue match it has proved against the file itself, and it drops that proof when the file or the catalogue changes. This game has not been checked, or something changed since. Check it and EmuWiz reads the file again.";
+
+/// Starts the reason for a game that WAS checked and that no catalogue of its
+/// system could settle. Checking it again would say the same, so it is not a
+/// game "waiting for a check".
+pub const CHECKED_NO_ANSWER: &str = "Checked, and no catalogue of this system could settle it";
+
+/// The reason for such a game, with the date of the check.
+pub fn checked_no_answer(date: &str) -> String {
+    format!("{CHECKED_NO_ANSWER} (checked {date}).")
+}
 
 /// Starts the reason for a game whose name the person has to choose.
 pub const NAME_OPEN: &str = "The catalogues do not settle this game's name. Choose one below.";
@@ -600,6 +615,9 @@ fn preview_by_rule_streaming_inner(
     use std::sync::atomic::Ordering;
     let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
     let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
+    // Read once for the whole list. When it cannot be read, a game with no
+    // verified name is simply said to be waiting for a check, as before.
+    let checked = crate::dat::reaudit::CheckedWithoutResultIndex::load(database).ok();
     for (index, game) in games.iter().enumerate() {
         if let Some(control) = control {
             if control.cancel.load(Ordering::Relaxed) {
@@ -626,6 +644,17 @@ fn preview_by_rule_streaming_inner(
                 Ok(decision) => agreed_candidate(decision, &candidates),
                 Err(error) => Err(format!("The saved check could not be read ({error})")),
             },
+        };
+        // A game that was checked and could not be settled is not "waiting for
+        // a check": checking it again cannot change the answer.
+        let agreed = match (agreed, id, checked.as_ref()) {
+            (Err(why), Some(id), Some(checked)) if why == NO_VERIFIED_NAME => {
+                match checked.get(id, &game.path) {
+                    Some(note) if note.settled => Err(checked_no_answer(&note.date)),
+                    _ => Err(why),
+                }
+            }
+            (agreed, _, _) => agreed,
         };
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.
@@ -663,10 +692,19 @@ fn preview_by_rule_streaming_inner(
                 (Some(candidate), Err(IN_COLLECTION_ARCHIVE.into()))
             }
             Ok(Some(candidate))
-                if crate::dat::rename_policy::name_policy_by_name(&game.path)
-                    == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
+                if crate::dat::rename_policy::name_policy_by_name_for(
+                    &game.path,
+                    Some(&game.platform[..]),
+                ) == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
             {
-                (Some(candidate), Err(KEEPS_ITS_NAME_ROW.into()))
+                let why =
+                    if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..]))
+                    {
+                        ARCADE_KEEPS_ITS_NAME_ROW
+                    } else {
+                        KEEPS_ITS_NAME_ROW
+                    };
+                (Some(candidate), Err(why.into()))
             }
             Ok(Some(candidate)) => {
                 let file_only = || {

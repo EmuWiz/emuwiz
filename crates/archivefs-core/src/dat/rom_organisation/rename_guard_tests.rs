@@ -174,6 +174,97 @@ fn the_bulk_plan_blocks_what_the_one_game_rename_refuses() {
 }
 
 #[test]
+fn nothing_an_arcade_machine_owns_can_be_moved_by_a_bulk_rename_wherever_it_sits() {
+    // The owner's six cases, each in a folder that says nothing about arcade:
+    // a clone set, a BIOS zip, a set's CHD, a laserdisc framefile and its
+    // video, a game in a collection archive, and an oddly named folder. The
+    // guard asks the game's system, so every row is blocked and no file moves.
+    let mut lib = Lib::new();
+    // A framefile and a video are not library rows at all: the scanner makes
+    // no archive for them, so no rename, Organise, DAT plan or rule route has
+    // anything to move. Written, then shown to have no row.
+    std::fs::create_dir_all(lib.root.join("misc/cliffhgr")).unwrap();
+    for loose in [
+        "cliffhgr.txt",
+        "cliffhgr.m2v",
+        "cliffhgr.ogg",
+        "cliffhgr.dat",
+    ] {
+        let path = lib.root.join("misc/cliffhgr").join(loose);
+        std::fs::write(&path, b"framefile or video").unwrap();
+        assert!(
+            crate::Archive::from_path_in_root(&path, &lib.root).is_none(),
+            "{loose} is not a game row"
+        );
+    }
+    // A set's CHD: a game row when the scanner makes one (then it is held
+    // like any other), otherwise no row and nothing to move.
+    let chd = lib.root.join("misc/cliffhgr/cliffhgr.chd");
+    std::fs::write(&chd, b"chd bytes").unwrap();
+    let chd_row = crate::Archive::from_path_in_root(&chd, &lib.root).is_some();
+    let chd_case: Vec<PathBuf> = if chd_row {
+        std::fs::remove_file(&chd).unwrap();
+        vec![lib.game("misc/cliffhgr", "cliffhgr.chd", "Daphne")]
+    } else {
+        Vec::new()
+    };
+    let mut cases = vec![
+        lib.game("misc", "dlair2.zip", "Daphne"),
+        lib.game("misc", "neogeo.zip", "NeoGeo"),
+        lib.game("misc/cliffhgr", "cliffhgr.zip", "Daphne"),
+        lib.game("collections", "Laser Collection.zip", "Daphne"),
+        lib.game("My odd (folder) 1", "Cliff Hanger [!] (copy).zip", "Arcade"),
+        lib.game("misc", "kof2003.zip", "NeoGeo64"),
+    ];
+    cases.extend(chd_case);
+    let names: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let extension = path.extension().unwrap().to_string_lossy();
+            format!("Friendly Title {index}.{extension}")
+        })
+        .collect();
+    let renames: Vec<(&Path, &str)> = cases
+        .iter()
+        .zip(&names)
+        .map(|(path, name)| (path.as_path(), name.as_str()))
+        .collect();
+    // A control row that may be renamed: proves the plan and the guard work.
+    let control = lib.game("nes", "safe game.nes", "nes");
+    let mut renames = renames;
+    renames.push((control.as_path(), "Safe Game (USA).nes"));
+    let mut plan = lib.plan(OrganisationMode::RenameInPlace, &renames);
+    guard_bulk_rename_plan(&lib.db, &mut plan, &no_saves());
+    for entry in &plan.entries {
+        let held = cases.contains(&entry.source_path);
+        assert_eq!(
+            entry.status == OrganisationStatus::Suggested,
+            !held,
+            "{:?}: {:?} {:?}",
+            entry.source_path,
+            entry.status,
+            entry.reason
+        );
+    }
+    for path in cases.iter().chain([&control]) {
+        assert!(path.exists(), "nothing moved: {path:?}");
+    }
+}
+
+#[test]
+fn a_neo_geo_cd_game_can_still_be_renamed_in_a_bulk_rename() {
+    let mut lib = Lib::new();
+    let disc = lib.game("ngcd", "Game.zip", "Neo Geo CD");
+    let mut plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&disc, "Friendly Title.zip")],
+    );
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &no_saves()), 0);
+    assert_eq!(plan.entries[0].status, OrganisationStatus::Suggested);
+}
+
+#[test]
 fn an_arcade_romset_folder_blocks_even_without_the_arcade_platform() {
     let mut lib = Lib::new();
     let set = lib.game("mame", "galaga.zip", "nes");

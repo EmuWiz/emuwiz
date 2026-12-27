@@ -1814,14 +1814,49 @@ fn an_incomplete_arcade_set_never_verifies_even_when_named_for_a_machine() {
 }
 
 #[test]
-fn the_same_chips_in_an_archive_not_named_for_a_machine_stay_unverified() {
+fn an_archive_not_named_for_a_machine_is_verified_by_the_one_whole_manifest_it_holds() {
+    // Only one machine's whole manifest is in the file, so the file is that
+    // machine's set. The file name is not what decided it.
     let mut fx = Fixture::new(
         Format::Zip,
         &[("a.6e", CHIP_A), ("b.6f", CHIP_B)],
         &machines(),
     );
     let (_, row) = fx.run();
-    assert!(!is_verified(&row));
+    assert!(is_verified(&row), "{row:?}");
+}
+
+#[test]
+fn a_whole_machine_plus_a_stray_chip_of_another_still_verifies_the_whole_machine() {
+    // pacman's whole manifest, and one of two chips of galaga: the stray chip
+    // is an extra of the file, not a second game and not a reason to refuse.
+    const GALAGA_1: &[u8] = b"galaga rom 1";
+    const GALAGA_2: &[u8] = b"galaga rom 2";
+    let dats = vec![
+        Dat::Set("pacman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
+        Dat::Set("galaga", vec![("g1.bin", GALAGA_1), ("g2.bin", GALAGA_2)]),
+    ];
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &[("a.6e", CHIP_A), ("b.6f", CHIP_B), ("g1.bin", GALAGA_1)],
+        &dats,
+    );
+    fx.catalogue_system = "Daphne".to_string();
+    let id = fx.archive_id();
+    fx.database
+        .assign_platform(id, Some("Daphne"), "folder_alias")
+        .unwrap();
+    let (_, row) = fx.run();
+    assert!(is_verified(&row), "{row:?}");
+    // Not an arcade-machine system: the same file stays unverified (a second
+    // game's ROM in an ordinary game list is a second game).
+    let mut other = Fixture::new(
+        Format::Zip,
+        &[("a.6e", CHIP_A), ("b.6f", CHIP_B), ("g1.bin", GALAGA_1)],
+        &dats,
+    );
+    let (_, row) = other.run();
+    assert!(!is_verified(&row), "{row:?}");
 }
 
 #[test]
