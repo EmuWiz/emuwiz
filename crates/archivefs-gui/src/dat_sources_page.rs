@@ -1303,6 +1303,12 @@ fn managed_row_freshness(
     }
 }
 
+/// "13:22" as the Undo button names the minute of a press (for tests of the window).
+#[cfg(test)]
+pub(crate) fn suggested_clock_time(unix: u64) -> String {
+    suggested::clock_time(unix)
+}
+
 fn now_unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2691,6 +2697,9 @@ pub(crate) enum DatSourcesPageAction {
     UseSuggestedSystems(Vec<(String, String)>),
     /// Takes all of those back that were not changed since.
     UndoSuggestedSystems,
+    /// Takes back one earlier press of that button (its number in the note),
+    /// the same way, leaving the others.
+    UndoSuggestedBatch(u32),
     /// Undoes the last saved change that stopped catalogues being used as
     /// they were (see `put_back.rs`), saved at once and alone.
     PutBackCatalogues,
@@ -5471,6 +5480,7 @@ impl DatSourcesPageState {
                 self.use_suggested_systems(&choices);
             }
             DatSourcesPageAction::UndoSuggestedSystems => self.undo_suggested_systems(),
+            DatSourcesPageAction::UndoSuggestedBatch(batch) => self.undo_suggested_batch(batch),
             DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
                 self.action_error = None;
@@ -11354,14 +11364,14 @@ fn show_catalogue_list(
     {
         action = Some(undo);
     }
-    if in_place.part(
+    if let Some(undo) = in_place.part(
         ui,
         "undo for all",
         |ui| suggested::show_undo(ui, view),
-        |undo| *undo,
+        Option::is_some,
     ) && action.is_none()
     {
-        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+        action = Some(undo);
     }
     // They are about the whole list, and would push the few that are asked
     // about out of the window. "Show all" brings them back.
@@ -11561,10 +11571,10 @@ fn show_catalogue_list(
     // The way back is not hidden in a closed list, also after a new start.
     if installed.body_returned.is_none()
         && !view.suggested.said_above
-        && suggested::show_undo(ui, view)
+        && let Some(undo) = suggested::show_undo(ui, view)
         && action.is_none()
     {
-        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+        action = Some(undo);
     }
 
     action

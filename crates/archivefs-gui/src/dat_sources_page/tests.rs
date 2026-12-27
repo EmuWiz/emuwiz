@@ -1616,8 +1616,9 @@ fn use_suggested(ids: &[&str]) -> DatSourcesPageAction {
     DatSourcesPageAction::UseSuggestedSystems(ids.iter().map(choice).collect())
 }
 
+/// A second press must not make Undo reach back to the first.
 #[test]
-fn undo_after_two_uses_takes_back_both() {
+fn undo_after_two_uses_takes_back_only_the_latest() {
     let fixture = Fixture::new();
     let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat", "four.dat"]);
     page.apply(use_suggested(&["one", "two"]));
@@ -1628,20 +1629,94 @@ fn undo_after_two_uses_takes_back_both() {
         "{said}"
     );
     assert!(
-        said.contains("Undo takes back all 4, with the 2 set before."),
+        said.contains("Undo takes back only these 2; the 2 set before stay"),
         "{said}"
     );
-    assert_eq!(page.view().suggested.undo, 4);
+    let view = page.view();
+    assert_eq!(view.suggested.undo, 2, "the newest press alone");
+    let counts: Vec<usize> = view.suggested.batches.iter().map(|b| b.count).collect();
+    assert_eq!(counts, [2, 2], "each press is its own way back");
     let mut page = fixture.page();
-    assert_eq!(page.view().suggested.undo, 4, "after a restart");
+    assert_eq!(page.view().suggested.undo, 2, "after a restart");
     page.apply(DatSourcesPageAction::UndoSuggestedSystems);
     let said = page.view().suggested.said.unwrap().unwrap();
     assert!(
-        said.starts_with("Saved: 4 catalogues are without"),
+        said.starts_with("Saved: 2 catalogues are without"),
         "{said}"
     );
     let saved = fixture.page().saved.clone();
-    assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
+    let system = |id: &str| saved.get(id).unwrap().platform.clone();
+    assert_eq!(system("one").as_deref(), Some("Game Boy"));
+    assert_eq!(system("two").as_deref(), Some("Game Boy"));
+    assert_eq!(system("three"), None);
+    assert_eq!(system("four"), None);
+}
+
+/// The earlier press is still there afterwards and can be undone by itself.
+#[test]
+fn an_earlier_press_is_undone_by_itself_afterwards() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    page.apply(use_suggested(&["three"]));
+    let earlier = page.view().suggested.batches[1].batch;
+    page.apply(DatSourcesPageAction::UndoSuggestedBatch(earlier));
+    let said = page.view().suggested.said.unwrap().unwrap();
+    assert!(
+        said.starts_with("Saved: 2 catalogues are without"),
+        "{said}"
+    );
+    let page = fixture.page();
+    let saved = &page.saved;
+    assert_eq!(saved.get("one").unwrap().platform, None);
+    assert_eq!(saved.get("two").unwrap().platform, None);
+    assert_eq!(
+        saved.get("three").unwrap().platform.as_deref(),
+        Some("Game Boy")
+    );
+    assert_eq!(page.view().suggested.undo, 1, "the newest is still there");
+}
+
+/// A note written before presses were told apart holds 190 from several
+/// occasions: it says so, is undone whole, and a new press is separate.
+#[test]
+fn a_note_from_before_is_one_group_and_a_new_press_is_separate() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    page.apply(use_suggested(&["one", "two"]));
+    // The note as the older version wrote it: no press number, no time.
+    let note = fixture.config_path.with_file_name("suggested_systems.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+    for one in value["catalogues"].as_array_mut().unwrap() {
+        let one = one.as_object_mut().unwrap();
+        one.remove("batch");
+        one.remove("at");
+    }
+    std::fs::write(&note, serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut page = fixture.page();
+    let view = page.view();
+    assert_eq!(view.suggested.batches.len(), 1);
+    assert_eq!(view.suggested.batches[0].count, 2);
+    assert_eq!(view.suggested.batches[0].at, 0);
+    let (said, _) = suggested::undo_words(&view.suggested.batches[0]);
+    assert!(said.contains("only be undone together"), "{said}");
+    page.apply(use_suggested(&["three"]));
+    let view = page.view();
+    let counts: Vec<usize> = view.suggested.batches.iter().map(|b| b.count).collect();
+    assert_eq!(
+        counts,
+        [1, 2],
+        "the new one is alone, the old note stays whole"
+    );
+    assert!(view.suggested.batches[0].at > 0);
+    page.apply(DatSourcesPageAction::UndoSuggestedSystems);
+    let saved = fixture.page().saved.clone();
+    assert_eq!(saved.get("three").unwrap().platform, None);
+    assert_eq!(
+        saved.get("one").unwrap().platform.as_deref(),
+        Some("Game Boy")
+    );
 }
 
 /// What changed between the preview and the button is left alone and named; the
@@ -1735,6 +1810,11 @@ fn a_press_that_saved_nothing_offers_no_undo_of_an_earlier_one() {
     // The way back of the first is where it always is.
     let view = page.view().suggested;
     assert_eq!((view.undo, view.said_above), (2, false));
+    assert_eq!(
+        view.batches.len(),
+        1,
+        "the press that saved nothing made no batch"
+    );
 
     // While other catalogue work runs, neither button does anything.
     page.native_verification_busy = true;
@@ -1750,6 +1830,11 @@ fn a_press_that_saved_nothing_offers_no_undo_of_an_earlier_one() {
     assert!(page.named_systems_just_used());
     page.undo_named_systems();
     assert!(!page.named_systems_just_used());
+    // Only the last press went back; the first is still there on its own.
+    let saved = fixture.page().saved.clone();
+    assert_eq!(saved.get("three").unwrap().platform, None);
+    assert_eq!(page.view().suggested.undo, 2);
+    page.undo_named_systems();
     let saved = fixture.page().saved.clone();
     assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
 }

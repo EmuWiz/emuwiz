@@ -22,6 +22,13 @@ struct SetOne {
     system: String,
     /// Whether EmuWiz had been told not to set a system by itself.
     declined_before: bool,
+    /// Which press of the button set it: 1, 2, ... A note written before this
+    /// was kept has none (0): its catalogues cannot be told apart by occasion.
+    #[serde(default)]
+    batch: u32,
+    /// When that press was made, in unix seconds; 0 if not known.
+    #[serde(default)]
+    at: u64,
 }
 
 impl SetOne {
@@ -66,12 +73,24 @@ type PartsBySystem = Arc<BTreeMap<String, Buckets>>;
 /// What the page shows of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SuggestedView {
-    /// How many can still be taken back.
+    /// How many the newest press set that can still be taken back.
     pub(crate) undo: usize,
+    /// Every press whose catalogues can still be taken back, newest first.
+    pub(crate) batches: Vec<UndoBatch>,
     pub(crate) outcome: Option<String>,
     pub(crate) said: Option<Result<String, String>>,
     /// The status at the top of the page says so and has Undo.
     pub(crate) said_above: bool,
+}
+
+/// The catalogues one press of the button set, as far as they are still so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndoBatch {
+    /// What to give [`DatSourcesPageAction::UndoSuggestedBatch`].
+    pub(crate) batch: u32,
+    pub(crate) count: usize,
+    /// Unix seconds of the press; 0 for a note from before presses were told apart.
+    pub(crate) at: u64,
 }
 
 impl Suggested {
@@ -214,16 +233,28 @@ impl DatSourcesPageState {
     pub(super) fn suggested_view(&self) -> SuggestedView {
         let set = &self.suggested.record.catalogues;
         // Asked in every picture: most people have none.
-        let undo = match set.is_empty() {
-            true => 0,
-            false => {
-                let saved = by_id(&self.saved);
-                let now = |one: &&SetOne| one.still_so(saved.get(one.id.as_str()).copied());
-                set.iter().filter(now).count()
+        let mut batches: Vec<UndoBatch> = Vec::new();
+        if !set.is_empty() {
+            let saved = by_id(&self.saved);
+            for one in set {
+                if !one.still_so(saved.get(one.id.as_str()).copied()) {
+                    continue;
+                }
+                match batches.iter_mut().find(|batch| batch.batch == one.batch) {
+                    Some(batch) => batch.count += 1,
+                    None => batches.push(UndoBatch {
+                        batch: one.batch,
+                        count: 1,
+                        at: one.at,
+                    }),
+                }
             }
-        };
+            batches.sort_by_key(|batch| std::cmp::Reverse(batch.batch));
+        }
+        let undo = batches.first().map_or(0, |batch| batch.count);
         SuggestedView {
             undo,
+            batches,
             outcome: self.suggested.outcome.clone(),
             said: self.suggested.said.clone(),
             said_above: self.status_counts.named_systems_just_used
@@ -289,13 +320,19 @@ impl DatSourcesPageState {
         self.suggested.said = Some(self.try_use_suggested(&choices, true));
     }
 
+    /// Takes back the newest press.
     pub(super) fn undo_suggested_systems(&mut self) {
-        self.suggested.said = Some(self.try_undo_suggested());
+        self.suggested.said = Some(self.try_undo_suggested(None));
         // What the status said of them is no longer so.
         if self.status_counts.named_systems_just_used {
             self.status_counts.named_systems_just_used = false;
             self.status_counts.said = None;
         }
+    }
+
+    /// Takes back one earlier press, named as the page shows it.
+    pub(super) fn undo_suggested_batch(&mut self, batch: u32) {
+        self.suggested.said = Some(self.try_undo_suggested(Some(batch)));
     }
 
     /// The answer, to be said where the button was pressed and not twice.
@@ -321,7 +358,8 @@ impl DatSourcesPageState {
             return Err("Not saved: save or discard the other changes first.".into());
         }
         let mut next = self.saved.clone();
-        // What was set before and is still so can be taken back as well.
+        // What was set before and is still so stays in the note, each as the
+        // press that set it: this press is undone alone.
         let mut record = Record {
             catalogues: self
                 .suggested
@@ -334,6 +372,14 @@ impl DatSourcesPageState {
             still_to_mark: self.suggested.record.still_to_mark.clone(),
         };
         let before = record.catalogues.len();
+        let batch = record
+            .catalogues
+            .iter()
+            .map(|one| one.batch)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let at = super::now_unix_seconds();
         let (mut left, mut removed) = (Vec::new(), 0_usize);
         for (id, system) in choices {
             // One that got a system meanwhile keeps it.
@@ -345,6 +391,8 @@ impl DatSourcesPageState {
                     id: id.clone(),
                     system: system.clone(),
                     declined_before: entry.automatic_system_declined || replaces,
+                    batch,
+                    at,
                 });
                 entry.set_platform_by_person(Some(system.clone()));
                 entry.platform_from_suggestion = true;
@@ -385,8 +433,7 @@ impl DatSourcesPageState {
         said.push_str(&removed_meanwhile(removed));
         if before > 0 {
             said.push_str(&format!(
-                " Undo takes back all {}, with the {before} set before.",
-                set + before
+                " Undo takes back only these {set}; the {before} set before stay and can be undone separately.",
             ));
         }
         self.draft = next.clone();
@@ -398,13 +445,22 @@ impl DatSourcesPageState {
 
     /// Takes back those that are still as [`Self::try_use_suggested`] left
     /// them, and names the others.
-    fn try_undo_suggested(&mut self) -> Result<String, String> {
-        let (back, changed): (Vec<_>, Vec<_>) = self
+    fn try_undo_suggested(&mut self, batch: Option<u32>) -> Result<String, String> {
+        // The newest press still in the note, unless one is asked for.
+        let batch = batch.or_else(|| {
+            let set = &self.suggested.record.catalogues;
+            let now = |one: &&SetOne| one.still_so(self.saved.get(&one.id));
+            set.iter().filter(now).map(|one| one.batch).max()
+        });
+        let (of_it, other): (Vec<_>, Vec<_>) = self
             .suggested
             .record
             .catalogues
             .iter()
             .cloned()
+            .partition(|one| Some(one.batch) == batch);
+        let (back, changed): (Vec<_>, Vec<_>) = of_it
+            .into_iter()
             .partition(|one| one.still_so(self.saved.get(&one.id)));
         if back.is_empty() {
             return Err("There is nothing to undo.".into());
@@ -450,7 +506,8 @@ impl DatSourcesPageState {
         self.take_saved(next);
         // Other changes that wait for Save stay.
         restore(&mut self.draft);
-        record.catalogues.clear();
+        // The other presses stay, each undoable by itself.
+        record.catalogues = other;
         self.suggested.record = record;
         self.suggested.outcome_of = None;
         // Left behind it would do nothing: none of them is set as it says.
@@ -560,23 +617,32 @@ pub(super) fn covers(header: &CatalogueRecognition) -> Option<Covers> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Covers(Kind);
 
-/// The way back for all that were set at once. Always there while it does
+/// The way back for each press of the button. Always there while it does
 /// something, not only while catalogues without a system are shown.
-pub(super) fn show_undo(ui: &mut egui::Ui, view: &DatSourcesPageView) -> bool {
+pub(super) fn show_undo(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
     if let Some(Ok(said)) = &view.suggested.said {
         ui.label(said);
     }
-    let undo = view.suggested.undo > 0
-        && ui
+    let mut action = None;
+    for (index, batch) in view.suggested.batches.iter().enumerate() {
+        let (said, button) = undo_words(batch);
+        let pressed = ui
             .horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "The system of {} was set in one step.",
-                    catalogues(view.suggested.undo)
-                ));
-                ui.button(format!("Undo for all {}", view.suggested.undo))
-                    .clicked()
+                ui.label(said);
+                ui.button(button).clicked()
             })
             .inner;
+        if pressed && action.is_none() {
+            action = Some(if index == 0 {
+                DatSourcesPageAction::UndoSuggestedSystems
+            } else {
+                DatSourcesPageAction::UndoSuggestedBatch(batch.batch)
+            });
+        }
+    }
     if view.suggested.undo > 0
         && let Some(outcome) = &view.suggested.outcome
     {
@@ -586,7 +652,41 @@ pub(super) fn show_undo(ui: &mut egui::Ui, view: &DatSourcesPageView) -> bool {
     if let Some(Err(error)) = &view.suggested.said {
         ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
     }
-    undo
+    action
+}
+
+/// "13:22", in the person's own timezone; UTC, labelled, if the system cannot say.
+pub(crate) fn clock_time(unix: u64) -> String {
+    let clock = unix as libc::time_t;
+    // SAFETY: `localtime_r` writes only into the `tm` it is given.
+    let local = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (!libc::localtime_r(&clock, &mut tm).is_null()).then_some(tm)
+    };
+    match local {
+        Some(tm) => format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
+        None => format!("{:02}:{:02} UTC", unix % 86_400 / 3600, unix % 3600 / 60),
+    }
+}
+
+/// What the page says of one press, and its button.
+pub(crate) fn undo_words(batch: &UndoBatch) -> (String, String) {
+    let many = catalogues(batch.count);
+    if batch.at == 0 {
+        // Written before presses were told apart: nothing says which was which.
+        (
+            format!(
+                "The system of {many} was set in one step, on one or several occasions; they can only be undone together."
+            ),
+            format!("Undo all {}", batch.count),
+        )
+    } else {
+        let time = clock_time(batch.at);
+        (
+            format!("The system of {many} was set in one step at {time}."),
+            format!("Undo the {} assignments made at {time}", batch.count),
+        )
+    }
 }
 
 /// The catalogues that have exactly one suggestion, by that system.
