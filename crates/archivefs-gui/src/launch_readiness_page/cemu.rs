@@ -295,6 +295,7 @@ mod tests {
     // never mutate the parallel test runner's environment or execute Cemu.
     fn isolated(name: &str, run: impl FnOnce(&Path)) {
         if let Some(root) = std::env::var_os("EMUWIZ_CEMU_BRIDGE_FIXTURE") {
+            archivefs_core::test_environment::assert_child_is_confined_to(Path::new(&root));
             run(Path::new(&root));
             return;
         }

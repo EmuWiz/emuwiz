@@ -510,6 +510,7 @@ mod tests {
         const CHILD: &str = "EMUWIZ_SRAM_BLUE_INTEGRATION_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let root = std::path::PathBuf::from(std::env::var_os("EMUWIZ_SRAM_BLUE_ROOT").unwrap());
+            archivefs_core::test_environment::assert_child_is_confined_to(&root);
             let marker_name = std::env::var_os("EMUWIZ_SRAM_BLUE_MARKER").unwrap();
             let marker_name = Path::new(&marker_name);
             assert!(matches!(

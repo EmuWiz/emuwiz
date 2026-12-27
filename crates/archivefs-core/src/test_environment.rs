@@ -486,6 +486,32 @@ pub fn isolated_root() -> Option<&'static Path> {
         .map(|isolation| isolation.root.as_path())
 }
 
+/// For a child process that was started with [`REAL_ENVIRONMENT_OPT_IN`] because
+/// its parent already gave it a fixture of its own: fail closed unless `HOME` and
+/// the settings and data folders that production code resolves all lie inside
+/// that fixture `root`. A mistake in the parent's environment then stops the
+/// child before it can reach the real home, instead of going unnoticed.
+pub fn assert_child_is_confined_to(root: &Path) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    assert!(
+        home.as_deref().is_some_and(|home| home.starts_with(root)),
+        "HOME {home:?} is not inside the fixture {root:?}"
+    );
+    // A folder that cannot be resolved is not a leak: only one that resolves
+    // outside the fixture is.
+    for (name, folder) in [
+        ("settings", crate::app_dirs::config_dir()),
+        ("library data", crate::app_dirs::data_dir()),
+    ] {
+        if let Ok(folder) = folder {
+            assert!(
+                folder.starts_with(root),
+                "the {name} folder {folder:?} is not inside the fixture {root:?}"
+            );
+        }
+    }
+}
+
 /// The real home directory seen before isolation. For the tripwire test only:
 /// production-path assertions use it to prove nothing resolves there.
 pub fn real_home_before_isolation() -> Option<&'static Path> {
