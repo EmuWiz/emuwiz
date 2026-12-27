@@ -1269,7 +1269,10 @@ impl RuleState {
         self.lists_arrived.remove(platform);
         self.check_games.forget(&paths);
         match self.locations() {
-            Ok((database, _, _)) => self.check_games.start(database, paths),
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                self.check_games.start(database, paths, scope)
+            }
             Err(reason) => self.message = Some(reason),
         }
     }
