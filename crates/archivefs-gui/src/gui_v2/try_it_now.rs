@@ -23,16 +23,15 @@ use std::path::{Path, PathBuf};
 /// What a row hands over. `verified` is for wording only: a launch result never
 /// changes it.
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    dead_code,
-    reason = "the Rename Games review row builds this in the next change"
-)]
 pub(super) struct TryItNow<'a> {
     pub(super) path: &'a Path,
     /// The recorded system, or the suspected one on a row that has none.
     pub(super) system: Option<&'a str>,
     pub(super) title: &'a str,
     pub(super) verified: bool,
+    /// The library already knows the file is not at its place (its saved
+    /// storage state); the row never touches the file system to find out.
+    pub(super) file_gone: bool,
 }
 
 /// The one try that is open, if any: only one launch is active at a time.
@@ -65,8 +64,8 @@ fn now_unix() -> i64 {
 }
 
 /// Why this row cannot be tried, in plain words. `None`: it can.
-pub(super) fn why_not(path: &Path) -> Option<&'static str> {
-    (!path.exists()).then_some(
+pub(super) fn why_not(game: &TryItNow<'_>) -> Option<&'static str> {
+    game.file_gone.then_some(
         "The file is not at this place any more, so there is nothing to start. Search for games again or check that the drive is connected.",
     )
 }
@@ -124,12 +123,8 @@ fn answer(
 
 /// The control in a row. Draw it inside the row frame; `state` is the same for
 /// the whole list.
-#[expect(
-    dead_code,
-    reason = "the Rename Games review row calls this in the next change"
-)]
 pub(super) fn show(ui: &mut egui::Ui, game: &TryItNow<'_>, state: &mut TryItNowState) {
-    if let Some(reason) = why_not(game.path) {
+    if let Some(reason) = why_not(game) {
         ui.label(egui::RichText::new(reason).weak());
         return;
     }
@@ -298,9 +293,15 @@ mod tests {
 
     #[test]
     fn a_file_that_is_gone_gets_a_reason_and_no_launch() {
-        assert!(why_not(Path::new("/no/such/place/game.sfc")).is_some());
-        let here = tempfile::NamedTempFile::new().unwrap();
-        assert!(why_not(here.path()).is_none());
+        let row = |file_gone| TryItNow {
+            path: Path::new("/no/such/place/game.sfc"),
+            system: None,
+            title: "Game",
+            verified: false,
+            file_gone,
+        };
+        assert!(why_not(&row(true)).is_some());
+        assert!(why_not(&row(false)).is_none());
     }
 
     #[test]

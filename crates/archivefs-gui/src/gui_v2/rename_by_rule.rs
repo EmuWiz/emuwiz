@@ -511,6 +511,9 @@ pub(super) struct RuleState {
     getting: Option<(String, Receiver<super::dat_auto_update::CatalogueRun>)>,
     /// Each game's library id, for its cover.
     art_ids: std::collections::HashMap<std::path::PathBuf, i64>,
+    /// Games whose file the library knows is not at its place (from the saved
+    /// storage state; no file is touched to find out). "Try it now" says so.
+    pub(super) try_gone: std::collections::HashSet<std::path::PathBuf>,
     pub find: String,
     pub replace: String,
     pub case_sensitive: bool,
@@ -1484,6 +1487,21 @@ impl App {
         }
     }
 
+    fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
+        let ids: Vec<i64> = match self.canonical_organisation.scope() {
+            Some(OrganisationScope::Games { games, .. })
+            | Some(OrganisationScope::Platforms { games, .. }) => {
+                games.iter().map(|game| game.archive_id).collect()
+            }
+            _ => Vec::new(),
+        };
+        ids.into_iter()
+            .filter_map(|id| self.library.game(id))
+            .filter(|game| game.not_here().is_some())
+            .map(|game| game.archive.absolute_path.clone())
+            .collect()
+    }
+
     fn rule_game_ids(&self) -> std::collections::HashMap<std::path::PathBuf, i64> {
         let ids: Vec<i64> = match self.canonical_organisation.scope() {
             Some(OrganisationScope::Games { games, .. })
@@ -1503,6 +1521,7 @@ impl App {
         let games = self.rule_games();
         if !games.is_empty() {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.try_gone = self.rule_games_gone();
             self.rename_rule.start_preview(games);
         }
     }
@@ -1639,6 +1658,7 @@ impl App {
         let artwork = &mut self.artwork;
         let imagery = &mut self.imagery;
         let library = self.library.clone();
+        let mut try_it = std::mem::take(&mut self.try_it_now);
         let mut actions = show_rule_card(
             ui,
             &mut self.rename_rule,
@@ -1650,7 +1670,9 @@ impl App {
                 id.and_then(|id| library.game(id))
                     .and_then(|game| game.archive.size_bytes)
             },
+            &mut try_it,
         );
+        self.try_it_now = try_it;
         self.rename_rule.art_ids = ids;
         if let Some(asked) = self.rename_rule.route_asked.take() {
             self.rename_route(asked);
@@ -1671,6 +1693,7 @@ impl App {
         }
         if actions.preview || actions.rechoose {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.try_gone = self.rule_games_gone();
             let games = self.rule_games();
             self.rename_rule.start_preview(games);
         }
@@ -2407,7 +2430,14 @@ mod tests {
         };
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let found = show_rule_card(ui, state, true, false, &mut |_, _, _, _| None);
+                let found = show_rule_card(
+                    ui,
+                    state,
+                    true,
+                    false,
+                    &mut |_, _, _, _| None,
+                    &mut super::try_it_now::TryItNowState::default(),
+                );
                 actions.preview |= found.preview;
                 actions.apply |= found.apply;
                 actions.undo |= found.undo;
@@ -2438,7 +2468,14 @@ mod tests {
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        show_rule_card(ui, state, true, false, &mut |_, _, _, _| None);
+                        show_rule_card(
+                            ui,
+                            state,
+                            true,
+                            false,
+                            &mut |_, _, _, _| None,
+                            &mut super::try_it_now::TryItNowState::default(),
+                        );
                     });
             });
         })
@@ -3356,6 +3393,36 @@ mod tests {
             ));
             assert!(!shown("your attention"), "{chosen}");
         }
+    }
+
+    /// Every game row can be tried, whatever its status; a game the library
+    /// already knows is gone gets the reason and no button, and nothing here
+    /// touches the file system to find out.
+    #[test]
+    fn every_game_row_offers_try_it_now_and_a_gone_file_says_so() {
+        let (f, games) = fixture_with(&[("", "kept.7z"), ("", "other.zip")], &[]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::Catalogue;
+        state.start_preview(games.clone());
+        wait(&mut state);
+        assert_eq!(state.rows.len(), 2);
+        let ctx = egui::Context::default();
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        let (output2, _) = card_frame(&ctx, &mut state, Vec::new());
+        let _ = output;
+        assert_eq!(
+            all_text_rects(&output2, "Try it now").len(),
+            2,
+            "one button on each row, unverified or not"
+        );
+        state.try_gone.insert(games[1].path.clone());
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output3, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert_eq!(all_text_rects(&output3, "Try it now").len(), 1);
+        assert!(
+            text_rect(&output3, "The file is not at this place any more").is_some(),
+            "the gone game says why instead"
+        );
     }
 
     /// A system is written as people know it, never as it is stored.

@@ -95,6 +95,7 @@ pub(in crate::gui_v2) fn show_rule_card(
     has_games: bool,
     busy: bool,
     cover: &mut CoverPainter<'_>,
+    try_it: &mut super::super::try_it_now::TryItNowState,
 ) -> CardActions {
     let mut actions = CardActions {
         rechoose: std::mem::take(&mut state.repreview),
@@ -149,11 +150,11 @@ pub(in crate::gui_v2) fn show_rule_card(
                 },
             );
             ui.vertical(|ui| {
-                page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, &mut actions));
+                page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, try_it, &mut actions));
             });
         });
     } else {
-        page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, &mut actions));
+        page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, try_it, &mut actions));
     }
     ui.add_space(8.0);
     advice(ui, state, &mut actions);
@@ -925,6 +926,7 @@ fn table(
     state: &mut RuleState,
     busy: bool,
     cover: &mut CoverPainter<'_>,
+    try_it: &mut super::super::try_it_now::TryItNowState,
     actions: &mut CardActions,
 ) {
     header_line(ui, state, busy, actions);
@@ -983,7 +985,7 @@ fn table(
             .skip(state.page * per_page)
             .take(per_page)
         {
-            row(ui, state, index, cover, asks);
+            row(ui, state, index, cover, try_it, asks);
         }
     };
     // A short window has one scroll, the page's own.
@@ -1290,6 +1292,7 @@ fn row(
     state: &mut RuleState,
     index: usize,
     cover: &mut CoverPainter<'_>,
+    try_it: &mut super::super::try_it_now::TryItNowState,
     asks: &mut RowAsks,
 ) {
     let platform = state.platform_of(&state.rows[index].source).to_owned();
@@ -1423,6 +1426,19 @@ fn row(
                 {
                     asks.suggestion = Some(ask);
                 }
+                // Every game row can be tried, whatever its status; the
+                // result of a try never changes what is verified.
+                super::super::try_it_now::show(
+                    ui,
+                    &super::super::try_it_now::TryItNow {
+                        path: &row.source,
+                        system: (!platform.is_empty()).then_some(platform.as_str()),
+                        title: &row.title,
+                        verified: row.agreed.is_some(),
+                        file_gone: state.try_gone.contains(&row.source),
+                    },
+                    try_it,
+                );
                 if open {
                     for line in row_facts(row, keep_title) {
                         ui.label(egui::RichText::new(line).size(page_kit::SMALL));
