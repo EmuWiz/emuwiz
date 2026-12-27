@@ -308,12 +308,18 @@ fn loss_place(gate: &PathGate, roots: &[LookedAtRoot], folder: &Path) -> LossPla
     // must be the remembered one and be there now; its empty mount point, or
     // other storage in its place, proves nothing about these games.
     let mut expected = (0, device);
+    // A loss is counted per folder directly in the library folder, so a
+    // drive remembered deeper inside it may have held these games too.
     for (mount, state) in &looked.nested {
-        if !folder.starts_with(mount) {
+        let on_the_way = folder.starts_with(mount);
+        if !on_the_way && !mount.starts_with(folder) {
             continue;
         }
         match state {
-            Ok(device) => expected = expected.max((mount.components().count(), *device)),
+            Ok(device) if on_the_way => {
+                expected = expected.max((mount.components().count(), *device))
+            }
+            Ok(_) => {}
             Err(_) => return LossPlace::MaybeNotConnected,
         }
     }
@@ -840,7 +846,7 @@ mod tests {
             filesystem_type: 0xef53,
             filesystem_id: vec![9; 8],
         };
-        let remember = |library: &Library, identity: Option<&SourceRootBinding>| {
+        let remember = |library: &Library, at: &str, identity: Option<&SourceRootBinding>| {
             let json = identity.map(|identity| serde_json::to_string(identity).unwrap());
             library
                 .db
@@ -849,7 +855,7 @@ mod tests {
                     "INSERT INTO source_nested_boundaries(source_folder_id,relative_path,binding_json) \
                      VALUES(?1,?2,?3) ON CONFLICT(source_folder_id,relative_path) \
                      DO UPDATE SET binding_json=excluded.binding_json",
-                    rusqlite::params![source, b"psx".as_slice(), json],
+                    rusqlite::params![source, at.as_bytes(), json],
                 )
                 .unwrap();
         };
@@ -857,7 +863,7 @@ mod tests {
             let losses = library.db.sudden_losses().unwrap();
             let loss = losses
                 .iter()
-                .find(|loss| loss.folder == europe)
+                .find(|loss| loss.folder == psx)
                 .expect("the folder's loss");
             let listed = library
                 .db
@@ -865,7 +871,7 @@ mod tests {
                 .unwrap()
                 .unconfirmed_losses
                 .into_iter()
-                .find(|loss| loss.folder == europe)
+                .find(|loss| loss.folder == psx)
                 .expect("asked about on the page");
             assert_eq!(listed.place, loss.place);
             assert_eq!(library.removable(), 0, "nothing offered for removal");
@@ -875,28 +881,33 @@ mod tests {
         // The drive was unplugged: its empty mount point is left behind.
         fs::remove_dir_all(&europe).unwrap();
         library.scan();
-        remember(&library, Some(&other_disk));
+        remember(&library, "psx", Some(&other_disk));
         assert_eq!(place(&library), LossPlace::MaybeNotConnected);
 
         // The mount point itself is gone, and no identity was recorded.
         fs::remove_dir(&psx).unwrap();
-        remember(&library, None);
+        remember(&library, "psx", None);
         assert_eq!(place(&library), LossPlace::MaybeNotConnected);
 
         // The same path now holds files of another filesystem (the disk
         // beneath), not the remembered drive.
         library.fill(&psx.join("Other"), 3);
-        remember(&library, Some(&other_disk));
+        remember(&library, "psx", Some(&other_disk));
         assert_eq!(place(&library), LossPlace::MaybeNotConnected);
 
         // Without a drive remembered there, it is the library's own disk and
-        // the folder really went: said so, and still not offered.
+        // the games really went: said so, and still not offered.
         library
             .db
             .connection
             .execute("DELETE FROM source_nested_boundaries", [])
             .unwrap();
-        assert_eq!(place(&library), LossPlace::FolderGone);
+        assert_eq!(place(&library), LossPlace::GamesGone);
+
+        // A drive remembered deeper inside the folder, now away, may have
+        // held the games: asked about too.
+        remember(&library, "psx/Europe", Some(&other_disk));
+        assert_eq!(place(&library), LossPlace::MaybeNotConnected);
     }
 
     #[test]
