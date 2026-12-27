@@ -27,6 +27,7 @@ use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
 
 mod restoration;
+mod working_notes;
 
 /// The most rows listed for one game or one search.
 const MAX_ROWS: usize = 30;
@@ -1229,33 +1230,49 @@ fn row(
             );
         }
         how_tested(ui, entry);
-        if !entry.text.is_empty() {
-            long_text(
+        let steps: &[String] = entry.launch.as_ref().map_or(&[], |l| l.steps.as_slice());
+        // A tester's log is not a recipe: one plain sentence and a next step on
+        // the card, everything raw behind "Technical details".
+        let working_log = working_notes::has_working_log(&entry.text, steps);
+        if working_log {
+            working_notes::show(
                 ui,
                 &entry.id,
-                "text",
-                "Details",
+                entry.compat_limit(),
+                fit != Some(KnownFit::Other) && entry.code().is_some(),
+                entry.compat_limit().is_none() && entry.launch.is_some(),
                 &entry.text,
-                kit::BODY,
-                false,
+                steps,
             );
-            super::copy_button::copy_button(ui, "Copy steps", &entry.text);
-        }
-        if let Some(launch) = entry.launch.as_ref().filter(|l| !l.steps.is_empty()) {
-            ui.label(
-                egui::RichText::new(if launch.activation().is_some() {
-                    "Once Explore has opened it"
-                } else {
-                    "Do it yourself, step by step"
-                })
-                .size(kit::SMALL)
-                .strong()
-                .color(blue::SECONDARY_TEXT),
-            );
-            for step in &launch.steps {
-                ui.label(egui::RichText::new(format!("• {step}")).size(kit::BODY));
+        } else {
+            if !entry.text.is_empty() {
+                long_text(
+                    ui,
+                    &entry.id,
+                    "text",
+                    "Details",
+                    &entry.text,
+                    kit::BODY,
+                    false,
+                );
+                super::copy_button::copy_button(ui, "Copy steps", &entry.text);
             }
-            super::copy_button::copy_button(ui, "Copy these steps", &launch.steps.join("\n"));
+            if let Some(launch) = entry.launch.as_ref().filter(|l| !l.steps.is_empty()) {
+                ui.label(
+                    egui::RichText::new(if launch.activation().is_some() {
+                        "Once Explore has opened it"
+                    } else {
+                        "Do it yourself, step by step"
+                    })
+                    .size(kit::SMALL)
+                    .strong()
+                    .color(blue::SECONDARY_TEXT),
+                );
+                for step in &launch.steps {
+                    ui.label(egui::RichText::new(format!("• {step}")).size(kit::BODY));
+                }
+                super::copy_button::copy_button(ui, "Copy these steps", &launch.steps.join("\n"));
+            }
         }
         let code = if fit == Some(KnownFit::Other) {
             // A code for another revision is described, never offered to copy.
@@ -1306,7 +1323,8 @@ fn row(
                 .color(blue::SECONDARY_TEXT),
             );
         }
-        if let Some(limit) = entry.compat_limit() {
+        if let Some(limit) = entry.compat_limit().filter(|_| !working_log) {
+            let limit = limit.trim_end_matches('.');
             ui.label(
                 egui::RichText::new(format!("Emulator limit: {limit}. Explore is not offered."))
                     .size(kit::BODY)

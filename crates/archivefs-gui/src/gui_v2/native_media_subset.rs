@@ -223,7 +223,7 @@ impl State {
                     if ui.add_enabled(enabled && (self.page + 1) * 25 < rows.len(), egui::Button::new("Next candidates")).clicked() { self.page += 1; }
                     ui.label(format!("{} candidates | page {}", rows.len(), self.page + 1));
                 });
-                egui::ScrollArea::vertical().id_salt("bounded_subset_selection").max_height(140.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("bounded_subset_selection").max_height(140.0).min_scrolled_height(140.0).show(ui, |ui| {
                     for row in rows.iter().skip(self.page * 25).take(25) {
                         let mut selected = self.selected.contains(&row.id);
                         let label = format!("{} | {} | {} | {} companions", row.path.display(), row.platform, &row.id[..12], row.companion_count);

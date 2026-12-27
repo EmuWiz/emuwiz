@@ -763,6 +763,7 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("identify-not-confirmed")
             .max_height(560.0)
+            .min_scrolled_height(560.0)
             .show_rows(ui, ROW, rows.len(), |ui, range| {
                 for (id, why) in &rows[range] {
                     let Some(game) = self.library.game(*id) else {

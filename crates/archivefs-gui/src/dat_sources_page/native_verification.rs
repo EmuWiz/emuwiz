@@ -321,6 +321,7 @@ impl Controller {
                     egui::ScrollArea::vertical()
                         .id_salt("verification-unchecked")
                         .max_height(180.0)
+                        .min_scrolled_height(180.0)
                         .show_rows(ui, height, t.unchecked.len(), |ui, range| {
                             for i in range {
                                 let item = &t.unchecked[i];
@@ -450,11 +451,11 @@ impl Controller {
                 ui.label("Eligible library files (each counted once):");
                 let paths: Vec<_> = p.eligible_paths().collect();
                 let height = ui.text_style_height(&egui::TextStyle::Body);
-                egui::ScrollArea::vertical().id_salt("verification-eligible").max_height(140.0).show_rows(ui,height,paths.len(),|ui,range| {
+                egui::ScrollArea::vertical().id_salt("verification-eligible").max_height(140.0).min_scrolled_height(140.0).show_rows(ui,height,paths.len(),|ui,range| {
                     for i in range { ui.label(paths[i].display().to_string()); }
                 });
                 ui.label(format!("Other systems excluded: {} · Unknown system excluded: {} · Outside collection: {}",p.wrong_system,p.unknown_system,p.outside_collection));
-                egui::ScrollArea::vertical().max_height(140.0).show(ui,|ui| {
+                egui::ScrollArea::vertical().max_height(140.0).min_scrolled_height(140.0).show(ui,|ui| {
                     for e in &p.exclusions { ui.label(format!("{} — {}",e.path.display(),e.reason)); }
                 });
                 ui.label("Unreadable, corrupt, encrypted, nested or incomplete archive content remains Not checked. Runtime depends on storage and decompression; no measured ETA is available.");

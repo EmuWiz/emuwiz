@@ -410,7 +410,9 @@ fn resume_leaves_the_finished_games_where_they_are() {
         })
         .collect();
     assert!(!finished.is_empty(), "a part had finished");
-    take_up(&f, &open(&f)[0].id, Choice::Resume);
+    let state = take_up(&f, &open(&f)[0].id, Choice::Resume);
+    // Its one Undo is offered whatever system is open.
+    assert!(state.last_rename_systems.is_empty() && state.last_rename_shown());
     let (after, _) = list_journals(&journal(&f));
     for (id, times) in finished {
         let part = after.iter().find(|t| t.transaction_id == id).unwrap();

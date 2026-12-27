@@ -942,7 +942,21 @@ fn update_artifact(
         &transport,
         &EmulatorDownloadOptions::default(),
     )
-    .map_err(|error| format!("Update artifact metadata could not be resolved: {error}"))?;
+    .map_err(|error| {
+        // A way forward next to the reason: the project's own release page.
+        let page = spec
+            .github_api_url
+            .and_then(|url| url.strip_prefix("https://api.github.com/repos/"))
+            .and_then(|path| path.strip_suffix("/latest"))
+            .map(|path| {
+                format!(" You can also download it yourself from https://github.com/{path}.")
+            })
+            .unwrap_or_default();
+        format!(
+            "The update could not be prepared: {}.{page} Nothing on your computer was changed.",
+            error.to_string().trim_end_matches('.')
+        )
+    })?;
     let Some(version) = update.available_version.clone() else {
         return Err("Available version is unknown; update was not prepared.".into());
     };

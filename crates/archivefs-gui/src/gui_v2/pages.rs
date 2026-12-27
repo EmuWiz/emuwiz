@@ -1169,6 +1169,7 @@ impl App {
                         ui.label("Feature families");
                         ui.separator();
                         egui::ScrollArea::vertical()
+                            .min_scrolled_height(200.0)
                             .max_height(popup_height)
                             .show(ui, |ui| {
                                 for family in [
@@ -2076,7 +2077,7 @@ impl App {
             }
         }
         ui.collapsing("Advanced details", |ui| {
-            egui::ScrollArea::vertical().id_salt("v2_filter_details").max_height(150.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("v2_filter_details").max_height(150.0).min_scrolled_height(150.0).show(ui, |ui| {
             ui.label(format!("Selected platform ID: {} · display label: {}", self.filter.platform, archivefs_core::platform::display_name_for(&self.filter.platform)));
             ui.label("Platform IDs are the catalogue's exact current assignments; no alias grouping or artwork filter is applied.");
             ui.label(format!("Search: {:?} · readiness: {} · source/path filter: none", self.filter.search, self.filter.readiness.label()));
@@ -2457,6 +2458,7 @@ impl App {
         let cover_height = super::museum_card::cover_height(ui, ui.available_height());
         let row_height = cover_height + super::museum_card::height_around_cover(ui);
         egui::ScrollArea::vertical()
+            .min_scrolled_height(200.0)
             .id_salt(("v2_museum_titles", &selected_platform))
             .show_rows(ui, row_height, rows, |ui, visible| {
                 for row in visible {
@@ -2671,6 +2673,7 @@ impl App {
             egui::ScrollArea::vertical()
                 .id_salt(("v2_check_rows", &platform))
                 .max_height(360.0)
+                .min_scrolled_height(360.0)
                 .show_rows(ui, 30.0, rows.len(), |ui, range| {
                     for (id, label) in &rows[range] {
                         if let Some(game) = self.library.game(*id) {
@@ -2999,8 +3002,12 @@ impl App {
                     egui::Frame::group(ui.style())
                         .show(ui, |ui| self.problem_details(ui, &summary.problems[problem_index]));
                 }
-                egui::ScrollArea::vertical().id_salt(("v2_problem_rows", category)).show_rows(ui, 96.0, entries.len(), |ui, range| {
-                    for index in range {
+                // Sized from its rows, never from the room left on the page: far down
+                // the page that room is nothing and the list became one clipped row.
+                // A short list is as tall as its rows really are (a row can grow with a long
+                // name), up to a cap; only a long list is drawn by row index, and then at a
+                // row height that is an estimate, so a row is never judged by it.
+                let mut draw_row = |ui: &mut egui::Ui, index: usize| {
                         let problem = &summary.problems[entries[index]];
                         let is_selected = selected.as_deref() == Some(problem.id.as_str());
                     ui.push_id(&problem.id, |ui| {
@@ -3039,8 +3046,30 @@ impl App {
                         }
                         });
                     });
-                    }
-                });
+                };
+                const SHORT_LIST: usize = 40;
+                if entries.len() <= SHORT_LIST {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("v2_problem_rows", category))
+                        .max_height(480.0)
+                        .min_scrolled_height(200.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for index in 0..entries.len() {
+                                draw_row(ui, index);
+                            }
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("v2_problem_rows", category))
+                        .max_height(480.0)
+                        .min_scrolled_height(480.0)
+                        .show_rows(ui, 150.0, entries.len(), |ui, range| {
+                            for index in range {
+                                draw_row(ui, index);
+                            }
+                        });
+                }
             }
             self.problem_selected = selected;
             if let Some(action) = run {

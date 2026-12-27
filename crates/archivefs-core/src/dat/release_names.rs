@@ -165,6 +165,23 @@ pub(crate) fn file_stem_for(game: &str, rom: Option<&str>) -> String {
     }
 }
 
+/// The stem a verified match proposes for its file. A disc image that was
+/// verified as a whole by its tracks (a CHD, matched by `track-sha1`) is the
+/// catalogue's game, so it takes the game's name: the ROM name saved for it is
+/// only its first track file ("... (Track 01).bin"). The listed file name is
+/// kept only for a file matched on its own (a single track, a side), and an
+/// archive member or a loose disc takes the game's name as before.
+pub(crate) fn proposed_stem(
+    game: &str,
+    rom: Option<&str>,
+    whole_item: bool,
+    matched_algorithm: Option<&str>,
+) -> String {
+    let whole_image =
+        whole_item || matched_algorithm == Some(crate::dat::chd_track_audit::TRACK_SHA1);
+    file_stem_for(game, rom.filter(|_| !whole_image))
+}
+
 /// `numbered` is exactly `plain` with a release number in front, as some
 /// lists of the same catalogue publish it (`2921 - Game (USA)`). No-Intro uses
 /// four forms, and only those count: `2921`, `x476`, `z002` and `xB14`.
@@ -514,7 +531,7 @@ fn fold_title(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{compatible_release_names as same, plain_name};
+    use super::{compatible_release_names as same, file_stem_for, plain_name, proposed_stem};
 
     #[test]
     fn two_conventions_of_one_release_are_compatible() {
@@ -749,5 +766,44 @@ mod tests {
         ] {
             assert!(!same(a, b), "{a} | {b}");
         }
+    }
+    /// A CHD verified by all its tracks proposes the game's name, not the
+    /// first track's file name; a file matched on its own keeps its track.
+    #[test]
+    fn a_verified_chd_takes_the_game_name_and_a_single_track_keeps_its_number() {
+        let game = "Space Game (Europe) (Disc 2) (En,Fr,De) (Rev 1)";
+        let first_track = format!("{game} (Track 01).bin");
+        // The old rule kept the track in the name.
+        assert_eq!(
+            file_stem_for(game, Some(&first_track)),
+            format!("{game} (Track 01)")
+        );
+        // A whole-image CHD match no longer does; disc, region, languages and
+        // revision are all in the game's name and stay.
+        assert_eq!(
+            proposed_stem(game, Some(&first_track), false, Some("track-sha1")),
+            game
+        );
+        // A genuine individually matched track file keeps its track number.
+        let second_track = format!("{game} (Track 02).bin");
+        assert_eq!(
+            proposed_stem(game, Some(&second_track), false, Some("SHA-1")),
+            format!("{game} (Track 02)")
+        );
+        // A single-file entry is unchanged either way.
+        let single = format!("{game}.iso");
+        assert_eq!(
+            proposed_stem(game, Some(&single), false, Some("track-sha1")),
+            game
+        );
+        assert_eq!(
+            proposed_stem(game, Some(&single), false, Some("SHA-1")),
+            game
+        );
+        // An archive member or a loose disc still takes the game's name.
+        assert_eq!(
+            proposed_stem(game, Some(&first_track), true, Some("SHA-1")),
+            game
+        );
     }
 }

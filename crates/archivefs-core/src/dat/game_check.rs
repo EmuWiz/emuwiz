@@ -269,6 +269,59 @@ impl GameCheck {
     }
 }
 
+/// Where a game's storage stands, as its own fact. Never merged into the
+/// identification: a game on a drive that is away is not unidentified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StorageState {
+    /// No source gives this yet.
+    #[default]
+    Unknown,
+    /// The file is where the library says.
+    Present,
+    /// The file moved on: an old location.
+    FolderMoved,
+    /// Its storage is away (not mounted or not reachable).
+    NotMounted,
+    /// Its source was retired.
+    SourceRetired,
+}
+
+/// The separate facts about one game that no page may merge into one label
+/// (owner 2026-12-27). A page words its sentence from these; none is ever
+/// upgraded into another. A field is empty where no source records it yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameFacts {
+    /// The contents were verified by checksum: against which list (name and
+    /// version, as the saved result names them).
+    pub contents_verified_against: Option<String>,
+    /// A suggested identity (a hint or a lookup): never verified.
+    pub suggested_identity: Option<String>,
+    /// The person chose this identity.
+    pub confirmed_by_person: bool,
+    pub storage: StorageState,
+    /// Whether the set version suits the chosen emulator (no source yet).
+    pub emulator_compatibility: Option<String>,
+    /// The owner confirmed it plays (no source yet).
+    pub playability_confirmed: bool,
+}
+
+/// One game's whole identification state: where it stands (the one decision
+/// behind every count) and the separate facts. The counts, the one-game check
+/// and every page read this; none computes its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameState {
+    pub placed: super::collection_counts::Placed,
+    pub facts: GameFacts,
+}
+
+impl GameState {
+    /// The game's check as a window shows it; [None] for a verified game, an
+    /// arcade set or a game nothing could place.
+    pub fn check(&self) -> Option<GameCheck> {
+        self.placed.why().map(|why| GameCheck { why })
+    }
+}
+
 /// Reads one game's placement back: [Buckets] with only that game in it, as the
 /// counting pass builds it. [None] for a verified game, an arcade set or a game
 /// nothing could place (nothing to explain).

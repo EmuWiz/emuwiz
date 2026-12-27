@@ -51,6 +51,7 @@ impl DatSourceRegistry {
                 entry.platform_recognised_from = saved.platform_recognised_from.clone();
                 entry.recognition_receipt = saved.recognition_receipt.clone();
                 entry.platform_chosen_by_person = saved.platform_chosen_by_person;
+                entry.platform_from_suggestion = saved.platform_from_suggestion;
                 entry.automatic_system_declined = saved.automatic_system_declined;
             }
         }

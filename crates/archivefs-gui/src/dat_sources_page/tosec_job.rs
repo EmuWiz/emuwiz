@@ -663,7 +663,9 @@ impl DatSourcesPageState {
                     .map(|(path, why)| format!("{}: {why}", path.display()))
                     .collect();
                 let registered = done.outcome.registered.iter();
-                let added: BTreeSet<_> = registered.map(|dat| dat.entry.id.clone()).collect();
+                // By the pack and file, not the id: a catalogue that took over
+                // an older one's place carries that one's id now.
+                let added: Vec<_> = registered.map(|dat| dat.entry.ownership.clone()).collect();
                 self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id);
                 // The catalogue set changed: the library reloads and the
                 // automatic identification looks again at games no catalogue
@@ -686,7 +688,7 @@ impl DatSourcesPageState {
                         .saved
                         .entries()
                         .iter()
-                        .filter(|entry| !entry.enabled && added.contains(&entry.id))
+                        .filter(|entry| !entry.enabled && added.contains(&entry.ownership))
                         .count(),
                     replaced: done.replaced.replaced,
                     had: applied.map_or(0, |applied| applied.already_registered),

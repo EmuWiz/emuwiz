@@ -189,7 +189,7 @@ pub(super) fn show(ui: &mut egui::Ui, plan: &LaunchPlan, state: &mut StandaloneL
                 }
             }
         }
-        egui::ScrollArea::vertical().id_salt("amiberry-cd-profile-results").max_height(180.).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("amiberry-cd-profile-results").max_height(180.).min_scrolled_height(180.).show(ui, |ui| {
             for (label, result) in &state.amiberry_cd.results {
                 ui.small(label);
                 match result {

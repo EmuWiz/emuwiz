@@ -410,6 +410,8 @@ pub trait EmulatorDownloadTransport {
 #[derive(Debug, Clone)]
 pub struct HttpsEmulatorDownloadTransport {
     agent: ureq::Agent,
+    /// Where release-feed answers are kept between looks (see `release_feed`).
+    feed_cache: Option<PathBuf>,
 }
 
 impl HttpsEmulatorDownloadTransport {
@@ -425,6 +427,7 @@ impl HttpsEmulatorDownloadTransport {
         });
         Self {
             agent: config.new_agent(),
+            feed_cache: crate::release_feed::default_dir(),
         }
     }
 }
@@ -455,6 +458,35 @@ impl EmulatorDownloadTransport for HttpsEmulatorDownloadTransport {
             return Err(DownloadError::RedirectRejected(
                 "emulator transport requires an HTTPS URL without credentials".into(),
             ));
+        }
+        if crate::release_feed::is_release_feed(url) {
+            // The release feed is asked through the saved copy: the free hourly
+            // allowance is shared with the update check, which just asked.
+            use crate::release_feed::FeedError;
+            match crate::release_feed::fetch(
+                &self.agent,
+                self.feed_cache.as_deref(),
+                url,
+                "application/vnd.github+json",
+                usize::try_from(maximum_bytes).unwrap_or(usize::MAX),
+            ) {
+                Ok(found) => {
+                    let bytes = found.bytes;
+                    destination.write_all(&bytes).map_err(io_error)?;
+                    return Ok(EmulatorHttpResponse {
+                        status: 200,
+                        content_length: Some(bytes.len() as u64),
+                        location: None,
+                        bytes_received: bytes.len() as u64,
+                    });
+                }
+                // A moved project: the ordinary path below reports the redirect.
+                Err(FeedError::Status(300..=399)) => {}
+                Err(FeedError::RateLimited(sentence)) => return Err(DownloadError::Io(sentence)),
+                Err(FeedError::Status(status)) => return Err(DownloadError::HttpStatus(status)),
+                Err(FeedError::Io(message)) => return Err(DownloadError::Io(message)),
+                Err(FeedError::TooLarge) => return Err(DownloadError::TooLarge),
+            }
         }
         let mut response = self
             .agent

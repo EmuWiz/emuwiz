@@ -5297,6 +5297,40 @@ fn a_7z_and_a_rar_are_never_renamed_but_the_zip_of_the_same_batch_is() {
 }
 
 #[test]
+fn an_arcade_machine_game_is_never_renamed_by_apply_and_neo_geo_cd_is() {
+    // A plan built before an update, or by hand, still cannot move an
+    // arcade-machine file: the apply side asks by the game's system.
+    for (system, held) in [
+        ("Arcade", true),
+        ("NeoGeo", true),
+        ("NeoGeo64", true),
+        ("Daphne", true),
+        ("Neo Geo CD", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let roms = dir.path().join("odd folder");
+        std::fs::create_dir_all(&roms).unwrap();
+        let zip = roms.join("cliffhgr.zip");
+        write_real_zip(&zip);
+        let mut proposal =
+            outer_archive_proposal(zip.to_str().unwrap(), "cliffhgr.zip", "Cliff Hanger.zip");
+        proposal.platform = Some(system.to_string());
+        let plan = plan(vec![proposal], 1, &roms);
+        let result = build_transaction(&plan, &approved_of(&[&zip]), 1);
+        if held {
+            assert_eq!(
+                result.unwrap_err(),
+                ApplyError::NameKept(vec![zip.clone()]),
+                "{system}"
+            );
+        } else {
+            assert!(result.is_ok(), "{system}");
+        }
+        assert!(zip.exists(), "{system}: nothing moved");
+    }
+}
+
+#[test]
 fn a_batch_of_only_7z_and_rar_renames_nothing_and_says_why() {
     let dir = tempfile::tempdir().unwrap();
     let roms = dir.path().join("roms");

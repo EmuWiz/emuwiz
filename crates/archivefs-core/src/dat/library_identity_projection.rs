@@ -343,6 +343,23 @@ fn parent_representative_member<'a>(
     {
         return None;
     }
+    // An arcade-machine archive whose set has every ROM: a file the set does
+    // not list (a laserdisc game's added data) is an extra, not a second game.
+    let extras_are_fine = outcome
+        .sets
+        .iter()
+        .any(|set| set.archive_path == archive.archive_path && arcade_roms_complete(outcome, set));
+    // The one machine whose ROMs the archive holds in full: a ROM of another
+    // game that is also in the file is an extra, not a second game.
+    let whole_game: Option<&str> = {
+        let mut whole = outcome.sets.iter().filter(|set| {
+            set.archive_path == archive.archive_path && arcade_roms_complete(outcome, set)
+        });
+        match (whole.next(), whole.next()) {
+            (Some(only), None) => Some(only.identity.game_name.as_str()),
+            _ => None,
+        }
+    };
     let mut representative: Option<(&DatArchiveMemberAudit, &str)> = None;
     for member in &archive.members {
         let name = &member.evidence.member_name_display;
@@ -351,6 +368,8 @@ fn parent_representative_member<'a>(
         }
         match (&member.evidence.status, &member.verdict) {
             (ArchiveMemberStatus::EmptyFile, _) => {}
+            (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::Exact { game_name, .. }))
+                if whole_game.is_some_and(|whole| whole != game_name) => {}
             (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::Exact { game_name, .. })) => {
                 match representative {
                     Some((_, known)) if known != game_name => return None,
@@ -361,7 +380,7 @@ fn parent_representative_member<'a>(
             (
                 ArchiveMemberStatus::HashComplete,
                 Some(AuditVerdict::NotInDat | AuditVerdict::NoUsableEvidence),
-            ) if is_ancillary_name(name) => {}
+            ) if is_ancillary_name(name) || extras_are_fine => {}
             _ => return None,
         }
     }
@@ -371,6 +390,7 @@ fn parent_representative_member<'a>(
         set.archive_path == archive.archive_path
             && set.identity.game_name == game
             && set.state != SetState::Complete
+            && !arcade_roms_complete(outcome, set)
     });
     (!partial_set).then_some(member)
 }
@@ -567,16 +587,40 @@ fn project_archive_members_onto_parents(
 /// archive is named for, when that machine's set is Complete. `None` when
 /// nothing is narrowed. Name never verifies: every required member of the
 /// named machine has already matched by checksum for the set to be Complete.
+/// An arcade-machine set whose ROMs are all present is the game the file
+/// holds, whether or not its disks (laserdisc video) are in the same file.
+fn arcade_roms_complete(outcome: &DatAuditOutcome, set: &super::set::SetResolution) -> bool {
+    outcome
+        .platform
+        .as_deref()
+        .is_some_and(super::library_verification::is_arcade_machine_system)
+        && set.roms_complete()
+}
+
 fn narrow_named_arcade_archive(
     outcome: &DatAuditOutcome,
     archive: &DatArchiveAudit,
 ) -> Option<DatArchiveAudit> {
     let stem = archive.archive_path.file_stem()?.to_str()?;
-    outcome.sets.iter().find(|set| {
-        set.archive_path == archive.archive_path
-            && set.identity.game_name == stem
-            && set.state == SetState::Complete
-    })?;
+    let complete: Vec<&super::set::SetResolution> = outcome
+        .sets
+        .iter()
+        .filter(|set| {
+            set.archive_path == archive.archive_path
+                && (set.state == SetState::Complete || arcade_roms_complete(outcome, set))
+        })
+        .collect();
+    // The machine the archive is named for; else, when the archive's name is
+    // none of the machines, the one machine whose whole manifest the archive
+    // holds (the set audit only leaves one Complete when no other does). The
+    // name decides nothing in the second case.
+    let (game, by_name) = match complete.iter().find(|set| set.identity.game_name == stem) {
+        Some(set) => (set.identity.game_name.as_str(), true),
+        None => match complete.as_slice() {
+            [only] => (only.identity.game_name.as_str(), false),
+            _ => return None,
+        },
+    };
     let mut narrowed = archive.clone();
     let mut changed = false;
     for member in &mut narrowed.members {
@@ -584,13 +628,22 @@ fn narrow_named_arcade_archive(
             continue;
         };
         let algorithm = *algorithm;
-        let Some(named) =
+        let named = if by_name {
             super::set::named_arcade_refs(&archive.archive_path, &member.matched_refs)
-        else {
+        } else {
+            let refs: Vec<_> = member
+                .matched_refs
+                .iter()
+                .filter(|candidate| candidate.game_name == game)
+                .cloned()
+                .collect();
+            (!refs.is_empty()).then_some(refs)
+        };
+        let Some(named) = named else {
             continue;
         };
         member.verdict = Some(AuditVerdict::Exact {
-            game_name: stem.to_string(),
+            game_name: game.to_string(),
             rom_name: named[0].rom_name.clone(),
             algorithm,
         });

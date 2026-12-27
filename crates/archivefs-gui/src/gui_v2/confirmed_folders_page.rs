@@ -774,7 +774,7 @@ impl App {
         let mut upgrade = false;
         let mut action = None;
         let mut go_identify = false;
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().min_scrolled_height(200.0)
             .id_salt("v2_folder_systems")
             .show(ui, |ui| {
                 let state = &mut self.folder_systems;

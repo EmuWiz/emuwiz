@@ -326,7 +326,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     if !plan.sample.is_empty() {
                         ui.add_space(4.0);
                         ui.label(format!("Sample of {} combined pairs:", plan.sample.len()));
-                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(220.0).min_scrolled_height(220.0).show(ui, |ui| {
                             for pair in &plan.sample {
                                 ui.label(format!(
                                     "{}  ->  {}",

@@ -543,7 +543,7 @@ impl App {
                 )).strong());
                 egui::ScrollArea::vertical()
                     .id_salt("v2_systems_candidates")
-                    .max_height(260.0)
+                    .max_height(260.0).min_scrolled_height(260.0)
                     .show(ui, |ui| {
                         for suggestion in &candidates {
                             ui.horizontal_wrapped(|ui| {
@@ -641,7 +641,7 @@ impl App {
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("v2_systems_separated")
-                            .max_height(200.0)
+                            .max_height(200.0).min_scrolled_height(200.0)
                             .show(ui, |ui| {
                                 for separated in &view.separated {
                                     ui.horizontal_wrapped(|ui| {
@@ -678,7 +678,7 @@ impl App {
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("v2_systems_blocked")
-                            .max_height(200.0)
+                            .max_height(200.0).min_scrolled_height(200.0)
                             .show(ui, |ui| {
                                 for blocked in &view.blocked {
                                     ui.small(format!(

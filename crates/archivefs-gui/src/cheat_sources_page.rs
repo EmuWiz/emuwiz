@@ -1473,6 +1473,7 @@ fn platform_exception_picker(
         egui::ScrollArea::vertical()
             .id_salt("cheat_sources_platform_picker")
             .max_height(280.0)
+            .min_scrolled_height(280.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for choice in &choices {

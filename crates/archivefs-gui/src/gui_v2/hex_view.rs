@@ -31,6 +31,7 @@ pub(super) fn rows_from(
     let mut area = egui::ScrollArea::vertical()
         .id_salt(list_name)
         .max_height(320.0)
+        .min_scrolled_height(320.0)
         .auto_shrink([false, true]);
     if let Some(row) = scroll_to {
         area = area.vertical_scroll_offset(row as f32 * (height + ui.spacing().item_spacing.y));

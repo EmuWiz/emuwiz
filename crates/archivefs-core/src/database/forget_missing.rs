@@ -63,6 +63,15 @@ pub enum MissingClassification {
     /// records were asked for. Removal rests on those facts, never on a name or
     /// size match.
     RemovedSourceAbsent,
+    /// Listed twice: a file flagged missing that is present at its own path,
+    /// inside a folder that is now one present game of the same source (an
+    /// arcade set folder, for example), so the scan no longer lists the file
+    /// on its own. Its file is not absent, so this is not a removal of a
+    /// missing game: only the second listing goes. Offered only when the
+    /// caller asks for it ([`Database::preview_forget_missing_with_set_members`]),
+    /// and only for a row that carries no kept state and still has the title
+    /// a scan gave it.
+    SubsumedBySet,
     PossiblyMoved,
     SourceUnavailable,
     ScanIncomplete,
@@ -173,6 +182,7 @@ pub struct ForgetMissingCounts {
     pub confirmed_missing: usize,
     pub proven_duplicate: usize,
     pub removed_source_absent: usize,
+    pub subsumed_by_set: usize,
     pub possibly_moved: usize,
     pub source_unavailable: usize,
     pub scan_incomplete: usize,
@@ -201,6 +211,8 @@ pub struct ForgetMissingPlan {
     configured_roots: Vec<PathBuf>,
     proofs: Option<BTreeMap<i64, DuplicateProof>>,
     removed_sources: bool,
+    /// Whether rows listed twice inside a game folder were asked for.
+    set_members: bool,
     /// When set, only these archive ids may be forgotten: the plan is the
     /// ordinary reviewed plan narrowed to the chosen rows. Every eligibility
     /// rule, revalidation, journal and Undo applies unchanged to those rows.
@@ -214,6 +226,7 @@ fn is_removable(classification: MissingClassification) -> bool {
         MissingClassification::ConfirmedMissing
             | MissingClassification::ProvenDuplicate
             | MissingClassification::RemovedSourceAbsent
+            | MissingClassification::SubsumedBySet
     )
 }
 
@@ -275,6 +288,12 @@ impl ForgetMissingPlan {
             hash.update(e.archive_id.to_le_bytes());
             hash.update(e.source_folder_id.to_le_bytes());
             hash.update(e.absolute_path.as_os_str().as_bytes());
+            if e.classification == MissingClassification::SubsumedBySet {
+                hash.update(b"set-member");
+                hash.update(e.historical_missing_at.as_deref().unwrap_or("").as_bytes());
+                hash.update(e.display_name.as_bytes());
+                continue;
+            }
             let Some(ev) = e.evidence.as_ref() else {
                 // A removed source's record has no scan evidence; its
                 // classification is part of the selection.
@@ -417,11 +436,48 @@ impl Database {
         self.preview_forget_missing_inner(configured_roots, Some(proofs), false, None)
     }
 
+    /// [`Self::preview_forget_missing_selected`] (or, with no `archive_ids`,
+    /// [`Self::preview_forget_missing_for_cleanup`]) that also offers rows
+    /// listed twice inside a game folder
+    /// ([`MissingClassification::SubsumedBySet`]). Read-only.
+    pub fn preview_forget_missing_with_set_members(
+        &self,
+        configured_roots: &[PathBuf],
+        proofs: Option<BTreeMap<i64, DuplicateProof>>,
+        removed_sources: bool,
+        archive_ids: Option<&[i64]>,
+    ) -> Result<ForgetMissingPlan> {
+        self.preview_forget_missing_options(
+            configured_roots,
+            proofs,
+            removed_sources,
+            true,
+            archive_ids.map(|ids| ids.iter().copied().collect()),
+        )
+    }
+
     fn preview_forget_missing_inner(
         &self,
         configured_roots: &[PathBuf],
         proofs: Option<BTreeMap<i64, DuplicateProof>>,
         removed_sources: bool,
+        selection: Option<BTreeSet<i64>>,
+    ) -> Result<ForgetMissingPlan> {
+        self.preview_forget_missing_options(
+            configured_roots,
+            proofs,
+            removed_sources,
+            false,
+            selection,
+        )
+    }
+
+    fn preview_forget_missing_options(
+        &self,
+        configured_roots: &[PathBuf],
+        proofs: Option<BTreeMap<i64, DuplicateProof>>,
+        removed_sources: bool,
+        set_members: bool,
         selection: Option<BTreeSet<i64>>,
     ) -> Result<ForgetMissingPlan> {
         let report = preview_catalogue_health(self, configured_roots)?;
@@ -489,8 +545,11 @@ impl Database {
             .collect();
         let mut counts = ForgetMissingCounts::default();
         let mut entries = Vec::new();
-        let unconfirmed =
+        let mut unconfirmed =
             super::storage_away::unconfirmed_losses(&self.connection, &self.path, None)?;
+        // Said with what is at each folder now: a folder gone from a
+        // connected drive is not "storage that is not connected".
+        self.look_at_loss_places(&mut unconfirmed.losses)?;
         let mut linked = super::storage_away::LinkedFolders::new(&self.path);
         let roots: HashMap<i64, _> = report
             .sources
@@ -556,6 +615,43 @@ impl Database {
                             "the proven replacement is no longer listed as present; \
                              review as a move, not a removal"
                                 .to_string(),
+                            None,
+                        ),
+                    }
+                }
+                CatalogueHealth::PresentVerified | CatalogueHealth::PresentNotVerified
+                    if set_members && a.last_verified_missing_at.is_some() =>
+                {
+                    match self.game_folder_holding(a, &present_by_path)? {
+                        Some((set, kept)) if !kept.is_empty() => (
+                            MissingClassification::ReviewRequired,
+                            format!(
+                                "listed twice: also inside the game \"{}\" ({}), but this entry keeps {}; it is kept for review",
+                                set.display_name,
+                                set.absolute_path.display(),
+                                kept.join(", ")
+                            ),
+                            None,
+                        ),
+                        Some((set, _)) => {
+                            replaced_by = Some(ReplacedBy {
+                                archive_id: set.id,
+                                absolute_path: set.absolute_path.clone(),
+                                proof: "set member".into(),
+                            });
+                            (
+                                MissingClassification::SubsumedBySet,
+                                format!(
+                                    "listed twice: the file is still here, and it is also inside the game \"{}\" ({}), which the library lists as one game",
+                                    set.display_name,
+                                    set.absolute_path.display()
+                                ),
+                                None,
+                            )
+                        }
+                        None => (
+                            MissingClassification::NotMissing,
+                            "the file is present".to_string(),
                             None,
                         ),
                     }
@@ -628,14 +724,19 @@ impl Database {
                 }
             };
             let (classification, reason, evidence) = match (classification, unconfirmed.of(a.id)) {
-                (class, Some(loss)) if is_removable(class) => (
-                    MissingClassification::SourceUnavailable,
-                    format!(
-                        "{}. Connect it and scan again, or confirm that these games are gone",
-                        loss.describe()
-                    ),
-                    None,
-                ),
+                // A file that is present is not part of a loss.
+                (class, Some(loss))
+                    if is_removable(class) && class != MissingClassification::SubsumedBySet =>
+                {
+                    (
+                        MissingClassification::SourceUnavailable,
+                        format!(
+                            "{}. Connect it and scan again, or confirm that these games are gone",
+                            loss.describe()
+                        ),
+                        None,
+                    )
+                }
                 other => (other.0, reason, evidence),
             };
             counts.total += 1;
@@ -643,6 +744,7 @@ impl Database {
                 MissingClassification::ConfirmedMissing => counts.confirmed_missing += 1,
                 MissingClassification::ProvenDuplicate => counts.proven_duplicate += 1,
                 MissingClassification::RemovedSourceAbsent => counts.removed_source_absent += 1,
+                MissingClassification::SubsumedBySet => counts.subsumed_by_set += 1,
                 MissingClassification::PossiblyMoved => counts.possibly_moved += 1,
                 MissingClassification::SourceUnavailable => counts.source_unavailable += 1,
                 MissingClassification::ScanIncomplete => counts.scan_incomplete += 1,
@@ -699,8 +801,46 @@ impl Database {
             configured_roots: configured_roots.to_vec(),
             proofs,
             removed_sources,
+            set_members,
             selection,
         })
+    }
+
+    /// The present game folder of the same source that holds `a`'s file, when
+    /// `a` is a file row listed twice: its file is a regular file at its own
+    /// path (not reached through a link) and the folder directly above it is
+    /// a present, unflagged game of the same source. With it, what `a` keeps
+    /// that would be lost with it (kept state, or a title the person set);
+    /// only a row that keeps nothing may go.
+    fn game_folder_holding<'p>(
+        &self,
+        a: &crate::PersistedArchive,
+        present_by_path: &HashMap<&Path, &'p crate::PersistedArchive>,
+    ) -> Result<Option<(&'p crate::PersistedArchive, Vec<&'static str>)>> {
+        if crate::archive_kind_is_directory_item(&a.archive_kind) {
+            return Ok(None);
+        }
+        let Some(set) = a
+            .absolute_path
+            .parent()
+            .and_then(|parent| present_by_path.get(parent).copied())
+        else {
+            return Ok(None);
+        };
+        let holds = set.id != a.id
+            && set.source_folder_id == a.source_folder_id
+            && set.last_verified_missing_at.is_none()
+            && crate::archive_kind_is_directory_item(&set.archive_kind)
+            && fs::symlink_metadata(&a.absolute_path).is_ok_and(|m| m.is_file())
+            && fs::symlink_metadata(&set.absolute_path).is_ok_and(|m| m.is_dir());
+        if !holds {
+            return Ok(None);
+        }
+        let mut kept = self.kept_state(a.id)?;
+        if !title_from_scan(&a.display_name, &a.absolute_path) {
+            kept.push("a title you set");
+        }
+        Ok(Some((set, kept)))
     }
 
     /// Classifies one record of a source that is no longer configured. Only a
@@ -880,10 +1020,11 @@ impl Database {
                 receipt_path: None,
             });
         }
-        let fresh = self.preview_forget_missing_inner(
+        let fresh = self.preview_forget_missing_options(
             &plan.configured_roots,
             plan.proofs.clone(),
             plan.removed_sources,
+            plan.set_members,
             plan.selection.clone(),
         )?;
         if fresh.epoch != plan.epoch || fresh.token() != plan.token() {
@@ -948,6 +1089,10 @@ impl Database {
         for e in selected {
             if e.classification == MissingClassification::RemovedSourceAbsent {
                 recheck_removed_source_row(&tx, e, &plan.configured_roots)?;
+                continue;
+            }
+            if e.classification == MissingClassification::SubsumedBySet {
+                recheck_set_member_row(&tx, e)?;
                 continue;
             }
             let ev = e.evidence.as_ref().expect("confirmed rows carry evidence");
@@ -1483,4 +1628,76 @@ fn set_receipt_state(path: &Path, state: ReceiptState) -> Result<()> {
     let mut receipt = read_receipt(path)?;
     receipt.state = state;
     write_receipt_state(path, &receipt)
+}
+
+/// Whether `title` is what a scan names the game at `path`: its file name, or
+/// the file name without its extension. A title the person set is kept.
+fn title_from_scan(title: &str, path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    let stem = path.file_stem().map(|n| n.to_string_lossy());
+    name.as_deref() == Some(title) || stem.as_deref() == Some(title)
+}
+
+/// Inside the forget transaction: a row listed twice is still exactly what the
+/// preview saw. Its file is still a regular file at its path, the game folder
+/// holding it is still listed, present and unflagged at the same path, the
+/// row is unchanged and carries no kept state. Its file being there is the
+/// point, so the absence check of a missing row does not apply.
+fn recheck_set_member_row(tx: &rusqlite::Transaction<'_>, e: &ForgetMissingEntry) -> Result<()> {
+    let by = e
+        .replaced_by
+        .as_ref()
+        .ok_or_else(|| stale("a row listed twice has no game folder"))?;
+    let current: Option<(Vec<u8>, i64, Option<String>, String)> = tx
+        .query_row(
+            "SELECT absolute_path_cached,source_folder_id,last_verified_missing_at,display_name FROM archives WHERE id=?1",
+            [e.archive_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| db_error("revalidate row listed twice", e))?;
+    let Some((path, source, flag, title)) = current else {
+        return Err(stale("an entry no longer exists"));
+    };
+    if path != e.absolute_path.as_os_str().as_bytes()
+        || source != e.source_folder_id
+        || flag != e.historical_missing_at
+        || title != e.display_name
+        || !title_from_scan(&title, &e.absolute_path)
+    {
+        return Err(stale("an entry changed since the preview"));
+    }
+    let set: Option<(Vec<u8>, i64, Option<String>, String)> = tx
+        .query_row(
+            "SELECT absolute_path_cached,source_folder_id,last_verified_missing_at,archive_kind FROM archives WHERE id=?1",
+            [by.archive_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| db_error("revalidate game folder row", e))?;
+    let Some((set_path, set_source, set_flag, set_kind)) = set else {
+        return Err(stale("the game folder is no longer listed"));
+    };
+    if set_path != by.absolute_path.as_os_str().as_bytes()
+        || set_source != e.source_folder_id
+        || set_flag.is_some()
+        || !crate::archive_kind_is_directory_item(&set_kind)
+        || e.absolute_path.parent() != Some(by.absolute_path.as_path())
+    {
+        return Err(stale("the game folder changed since the preview"));
+    }
+    if !fs::symlink_metadata(&e.absolute_path).is_ok_and(|m| m.is_file())
+        || !fs::symlink_metadata(&by.absolute_path).is_ok_and(|m| m.is_dir())
+    {
+        return Err(stale("a file or game folder changed since the preview"));
+    }
+    for (what, sql) in KEPT_STATE {
+        let n: i64 = tx
+            .query_row(sql, [e.archive_id], |r| r.get(0))
+            .map_err(|e| db_error("revalidate kept state", e))?;
+        if n > 0 {
+            return Err(stale(&format!("an entry now carries {what}")));
+        }
+    }
+    Ok(())
 }

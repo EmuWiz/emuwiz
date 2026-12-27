@@ -437,6 +437,11 @@ pub struct DatSourceEntry {
     /// The person undid or cleared this catalogue's system, so EmuWiz never
     /// sets it by itself again. They can still set or apply one themselves.
     pub automatic_system_declined: bool,
+    /// `platform` was the person's acceptance of a suggestion batch ("Use
+    /// these suggestions"), not picked for this catalogue alone. It is still
+    /// the person's choice (`platform_chosen_by_person`), so older builds,
+    /// which read only that, keep it as such.
+    pub platform_from_suggestion: bool,
     /// How this source came to be registered, for provenance. Free text set by
     /// whoever added it (`"added via GUI"`), never interpreted.
     pub origin: Option<String>,
@@ -485,6 +490,7 @@ impl DatSourceEntry {
         self.automatic_system_declined =
             platform.is_none() && (self.platform.is_some() || self.automatic_system_declined);
         self.platform_chosen_by_person = platform.is_some();
+        self.platform_from_suggestion = false;
         self.platform = platform;
         self.platform_recognised_from = None;
         self.recognition_receipt = None;
@@ -534,6 +540,7 @@ impl DatSourceEntry {
             recognition_receipt: None,
             platform_chosen_by_person: false,
             automatic_system_declined: false,
+            platform_from_suggestion: false,
             origin: None,
             added_unix_seconds: Some(now_unix()),
             health: DatSourceHealth::default(),

@@ -505,3 +505,43 @@ fn the_artwork_note_with_es_de_on_a_silent_drive_is_left_out_without_waiting() {
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
     release.send(()).unwrap();
 }
+
+/// A save EmuWiz cannot match to the game no longer just refuses the
+/// rename: the card waits for a choice (keep it, skip, or rename it after a
+/// tick), and Rename stays unavailable until then.
+#[test]
+fn a_save_that_cannot_be_matched_waits_for_a_choice_then_the_game_is_renamed() {
+    use archivefs_core::dat::rom_organisation::game_rename::{
+        RetroArchSaveLocations, UncertainSaveChoice,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (database, game, _) = library(temp.path());
+    let ra = temp.path().join("ra-saves");
+    std::fs::create_dir_all(&ra).unwrap();
+    std::fs::write(ra.join("Old.Quest.srm"), b"whose?").unwrap();
+    let mut card = state(temp.path(), database);
+    card.saves = Some(RetroArchSaveLocations {
+        directories: vec![ra.clone()],
+        ..Default::default()
+    });
+    card.typed = "New Game (USA)".into();
+    card.preview_now(&game);
+    let Some(Ok(preview)) = &card.preview else {
+        panic!("{:?}", card.preview.as_ref().map(|r| r.as_ref().err()));
+    };
+    assert!(super::awaits_save_choice(preview));
+    assert_eq!(preview.uncertain_saves.len(), 1);
+    card.preview
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .choose_for_uncertain_saves(UncertainSaveChoice::LeaveInPlace)
+        .unwrap();
+    assert!(!super::awaits_save_choice(
+        card.preview.as_ref().unwrap().as_ref().unwrap()
+    ));
+    assert!(card.confirm());
+    assert!(game.with_file_name("New Game (USA).nes").exists());
+    assert_eq!(std::fs::read(ra.join("Old.Quest.srm")).unwrap(), b"whose?");
+}

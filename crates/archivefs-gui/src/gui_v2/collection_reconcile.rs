@@ -541,7 +541,7 @@ fn review(ui: &mut egui::Ui, state: &mut State, report: &ReconciliationReport) {
     egui::ScrollArea::vertical()
         .id_salt("collection_reconcile_records")
         .max_height(list_height)
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show_rows(ui, ROW_HEIGHT, state.filtered.len(), |ui, rows| {
             for row in rows {
                 let index = state.filtered[row];
@@ -657,6 +657,7 @@ fn links(ui: &mut egui::Ui, state: &mut State, report: &ReconciliationReport) {
     egui::ScrollArea::vertical()
         .id_salt("collection_reconcile_link_groups")
         .max_height(180.0)
+        .min_scrolled_height(180.0)
         .show(ui, |ui| {
             for group in &groups {
                 ui.horizontal_wrapped(|ui| {

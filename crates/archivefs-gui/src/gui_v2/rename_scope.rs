@@ -50,8 +50,8 @@ impl App {
     pub(super) fn other_change_reason(&self) -> Option<&'static str> {
         if self.load_job.is_some() {
             Some("a library scan")
-        } else if self.rename_rule.busy() {
-            Some("a rename")
+        } else if let Some(why) = self.rename_rule.busy_reason() {
+            Some(why)
         } else if self.canonical_organisation_job.is_some() {
             Some("a rename or an Undo in History")
         } else {
@@ -148,6 +148,7 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt("rename-scope-platforms")
                     .max_height(220.0)
+                    .min_scrolled_height(220.0)
                     .show(ui, |ui| {
                         for name in library.platforms.keys() {
                             let mut on = picker.platforms.contains(name);
@@ -222,6 +223,9 @@ impl App {
 }
 
 /// The words for [`App::library_work_line`], pure so they can be tested.
+pub(super) const CHECKING: &str = "checking game names";
+pub(super) const PREPARING: &str = "preparing a rename preview";
+
 pub(super) fn library_work_words(
     organise_changing: bool,
     settling: bool,
@@ -243,7 +247,15 @@ pub(super) fn library_work_words(
             what.to_string()
         });
     }
-    other.map(|why| format!("EmuWiz is changing your library ({why})"))
+    other.map(|why| {
+        // A name check or a preview changes none of the person's files.
+        let doing = if why == CHECKING || why == PREPARING {
+            "working on this library"
+        } else {
+            "changing your library"
+        };
+        format!("EmuWiz is {doing} ({why})")
+    })
 }
 
 #[cfg(test)]
@@ -263,6 +275,22 @@ mod library_work_line_tests {
         assert_eq!(
             library_work_words(true, true, false, (1, 2), None).as_deref(),
             Some("Finishing folder moves")
+        );
+    }
+
+    #[test]
+    fn a_name_check_is_not_called_a_rename() {
+        assert_eq!(
+            library_work_words(false, false, false, (0, 0), Some("checking game names")).as_deref(),
+            Some("EmuWiz is working on this library (checking game names)")
+        );
+    }
+
+    #[test]
+    fn a_preview_is_not_called_a_change_either() {
+        assert_eq!(
+            library_work_words(false, false, false, (0, 0), Some(super::PREPARING)).as_deref(),
+            Some("EmuWiz is working on this library (preparing a rename preview)")
         );
     }
 

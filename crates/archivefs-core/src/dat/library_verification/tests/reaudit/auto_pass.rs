@@ -1095,6 +1095,18 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// The same question as `checked_without_result`, answered from the index
+    /// a whole page reads once.
+    fn indexed(&self, id: i64, name: &str) -> Option<bool> {
+        let database = Database::open_read_only(&self.db).unwrap();
+        crate::dat::reaudit::CheckedWithoutResultIndex::load(&database)
+            .unwrap()
+            .get(id, &self.root.join(name))
+            .map(|last| last.settled)
+    }
+}
+
 #[test]
 fn a_one_game_check_that_settles_nothing_holds_only_for_this_file_and_catalogue() {
     let unsure = || {
@@ -1103,6 +1115,11 @@ fn a_one_game_check_that_settles_nothing_holds_only_for_this_file_and_catalogue(
         let totals = f.check_one(11, "unknown.tap");
         assert_eq!((totals.saved, totals.unchecked.len()), (0, 1), "{totals:?}");
         assert_eq!(f.checked_without_result(11, "unknown.tap"), Some(true));
+        assert_eq!(
+            f.indexed(11, "unknown.tap"),
+            Some(true),
+            "the page's index agrees"
+        );
         f
     };
     let f = unsure();
@@ -1121,6 +1138,7 @@ fn a_one_game_check_that_settles_nothing_holds_only_for_this_file_and_catalogue(
     std::thread::sleep(std::time::Duration::from_millis(1_100));
     std::fs::write(g.root.join("unknown.tap"), body(1)).unwrap();
     assert_eq!(g.checked_without_result(11, "unknown.tap"), None);
+    assert_eq!(g.indexed(11, "unknown.tap"), None, "and so does its index");
     let changed = pass(&g, limits(100, 2));
     assert_eq!(changed.settled_before, 0, "{changed:#?}");
     assert!(rows(&g).contains_key(&11), "{changed:#?}");

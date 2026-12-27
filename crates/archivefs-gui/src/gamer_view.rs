@@ -957,6 +957,7 @@ fn show_synopsis(ui: &mut egui::Ui, synopsis: &str) {
         egui::ScrollArea::vertical()
             .id_salt(("gamer_featured_synopsis_scroll", synopsis))
             .max_height(SYNOPSIS_EXPANDED_MAX_HEIGHT)
+            .min_scrolled_height(SYNOPSIS_EXPANDED_MAX_HEIGHT)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.label(

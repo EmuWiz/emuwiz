@@ -1090,7 +1090,7 @@ impl App {
                         } else {
                             GONE_ROW_HEIGHT
                         };
-                        egui::ScrollArea::vertical().max_height(320.0).show_rows(
+                        egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show_rows(
                             ui,
                             height,
                             rows.len(),

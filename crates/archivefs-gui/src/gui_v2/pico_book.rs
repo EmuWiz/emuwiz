@@ -518,6 +518,7 @@ fn offer_sets(
                 egui::ScrollArea::vertical()
                     .id_salt("pico_book_other_sets_list")
                     .max_height(260.0)
+                    .min_scrolled_height(260.0)
                     .show(ui, |ui| {
                         for set in &offers[likely..] {
                             row(ui, set, action);

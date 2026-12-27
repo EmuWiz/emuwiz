@@ -63,6 +63,60 @@ pub struct GameRenamePreview {
     /// Set when the game is a multi-disc set renamed whole (see
     /// [`super::disc_set_rename`]).
     pub disc_set: Option<super::disc_set_rename::DiscSetRename>,
+    /// Saves named after the game whose owner cannot be told (only from
+    /// [`preview_game_rename_asking`]). Nothing is applied until the person
+    /// chose with [`GameRenamePreview::choose_for_uncertain_saves`].
+    pub uncertain_saves: Vec<UncertainSave>,
+    /// What the person chose for [`Self::uncertain_saves`].
+    pub uncertain_choice: Option<UncertainSaveChoice>,
+}
+
+/// A save named after the game that another library game could also own,
+/// or whose name is not one RetroArch gives a save: whose it is cannot be
+/// told, so the person decides.
+#[derive(Debug, Clone)]
+pub struct UncertainSave {
+    pub source: PathBuf,
+    /// Plain words: why its owner cannot be told.
+    pub why: String,
+    /// The rename if the person says it is this game's save; `Err` (why)
+    /// when it could not be renamed safely even then.
+    pub rename: Result<SaveRename, String>,
+}
+
+/// The person's choice for saves whose owner cannot be told. Skipping the
+/// game is closing the preview: nothing changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncertainSaveChoice {
+    /// Rename the game; the uncertain saves keep their names and places.
+    LeaveInPlace,
+    /// The person ticked that the saves are this game's: they are renamed
+    /// with it in the same History record, and Undo puts them back.
+    RenameWithGame,
+}
+
+impl GameRenamePreview {
+    /// The system of the game being renamed, as the plan recorded it.
+    #[must_use]
+    pub fn platform_id(&self) -> Option<&str> {
+        self.plan
+            .entries
+            .iter()
+            .find(|entry| entry.source_path == self.source)
+            .and_then(|entry| entry.platform.as_deref())
+    }
+
+    /// [`crate::dat::rename_policy::name_policy`] with the game's system.
+    #[must_use]
+    pub fn name_policy(&self) -> crate::dat::rename_policy::NamePolicy {
+        crate::dat::rename_policy::name_policy_for(&self.source, self.platform_id())
+    }
+
+    /// Why this game keeps its file name, `None` when it may be renamed.
+    #[must_use]
+    pub fn keeps_its_name(&self) -> Option<&'static str> {
+        crate::dat::rename_policy::keeps_its_name_for(&self.source, self.platform_id())
+    }
 }
 
 /// A game's own folder renamed together with the game: the folder holds
@@ -74,6 +128,41 @@ pub struct FolderRename {
 }
 
 impl GameRenamePreview {
+    /// Records the person's choice for [`Self::uncertain_saves`]. Refused
+    /// when a save cannot be renamed safely even as this game's, or when a
+    /// choice was already made (preview again to choose differently).
+    pub fn choose_for_uncertain_saves(
+        &mut self,
+        choice: UncertainSaveChoice,
+    ) -> Result<(), String> {
+        if self.uncertain_choice.is_some() {
+            return Err("A choice was already made for these saves. Preview again to choose differently. Nothing was changed.".into());
+        }
+        if choice == UncertainSaveChoice::RenameWithGame {
+            let renames = self
+                .uncertain_saves
+                .iter()
+                .map(|save| save.rename.clone())
+                .collect::<Result<Vec<_>, _>>()?;
+            self.saves.extend(renames);
+            self.saves.sort_by(|a, b| a.source.cmp(&b.source));
+        }
+        for save in &self.uncertain_saves {
+            self.notes.push(match choice {
+                UncertainSaveChoice::LeaveInPlace => format!(
+                    "{} keeps its name and place: you chose to leave it as it is.",
+                    file_name_of(&save.source)
+                ),
+                UncertainSaveChoice::RenameWithGame => format!(
+                    "{} is renamed with the game because you confirmed it is this game's save; Undo puts it back.",
+                    file_name_of(&save.source)
+                ),
+            });
+        }
+        self.uncertain_choice = Some(choice);
+        Ok(())
+    }
+
     /// The person chose "Keep the library title as it is": the rename and its
     /// Undo leave the title alone (a title they set is never overwritten
     /// either way). Call before confirming.
@@ -209,8 +298,14 @@ fn preview_fingerprint(previews: &[&GameRenamePreview]) -> String {
                     format!("{members}#{sheets}")
                 })
                 .unwrap_or_default();
+            let uncertain = preview
+                .uncertain_saves
+                .iter()
+                .map(|save| save.source.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             format!(
-                "{}>{}|{}|{}|{}|{}|{}|g{}",
+                "{}>{}|{}|{}|{}|{}|{}|g{}|{}={:?}",
                 preview.source.display(),
                 preview.destination.display(),
                 preview.new_file_name,
@@ -218,7 +313,9 @@ fn preview_fingerprint(previews: &[&GameRenamePreview]) -> String {
                 saves,
                 identity,
                 set,
-                preview.plan.generation
+                preview.plan.generation,
+                uncertain,
+                preview.uncertain_choice
             )
         })
         .collect();
@@ -2038,6 +2135,7 @@ pub fn preview_game_rename(
         generation,
         save_locations,
         Extra::None,
+        false,
     )
 }
 
@@ -2058,6 +2156,7 @@ pub fn preview_game_folder_rename(
         generation,
         save_locations,
         Extra::Folder,
+        false,
     )
 }
 
@@ -2079,6 +2178,34 @@ pub fn preview_disc_set_rename(
         generation,
         save_locations,
         Extra::DiscSet,
+        false,
+    )
+}
+
+/// [`preview_game_rename`] (or, `with_folder`, [`preview_game_folder_rename`])
+/// for the one-game Rename, which asks: a save whose owner cannot be told is
+/// listed in [`GameRenamePreview::uncertain_saves`] instead of refusing, and
+/// Apply waits for [`GameRenamePreview::choose_for_uncertain_saves`].
+pub fn preview_game_rename_asking(
+    database: &crate::Database,
+    source: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+    with_folder: bool,
+) -> Result<GameRenamePreview, String> {
+    preview_game_rename_with(
+        database,
+        source,
+        typed,
+        generation,
+        save_locations,
+        if with_folder {
+            Extra::Folder
+        } else {
+            Extra::None
+        },
+        true,
     )
 }
 
@@ -2096,6 +2223,7 @@ fn preview_game_rename_with(
     generation: u64,
     save_locations: &RetroArchSaveLocations,
     extra: Extra,
+    ask: bool,
 ) -> Result<GameRenamePreview, String> {
     let with_folder = extra == Extra::Folder;
     let new_file_name = normalise_new_file_name(source, typed)?;
@@ -2142,12 +2270,13 @@ fn preview_game_rename_with(
     } else {
         None
     };
-    let saves = plan_save_renames(
+    let (saves, uncertain_saves) = plan_save_renames_sorting(
         database,
         source,
         &new_file_name,
         &found,
         save_locations.retroarch_running,
+        ask,
     )?;
     let candidate = OrganisationCandidate {
         source_path: source.to_path_buf(),
@@ -2299,6 +2428,8 @@ fn preview_game_rename_with(
         saves,
         folder,
         disc_set,
+        uncertain_saves,
+        uncertain_choice: None,
     })
 }
 
@@ -2387,6 +2518,9 @@ pub(super) fn recheck_preview(
     journal_dir: &Path,
     save_locations: &RetroArchSaveLocations,
 ) -> Result<(), String> {
+    if !preview.uncertain_saves.is_empty() && preview.uncertain_choice.is_none() {
+        return Err(UNCERTAIN_SAVES_UNCHOSEN.into());
+    }
     refuse_if_unfinished_rename(preview, journal_dir)?;
     if let Some(referrer) = referencing_sidecar(&preview.source, &preview.source_root)? {
         return Err(format!(
@@ -2464,12 +2598,21 @@ pub(super) fn recheck_preview(
     }
     now.sort();
     now.dedup();
+    // A save the person chose to leave where it is was seen by the preview
+    // too: it stays, and anything else new still refuses.
+    let left_in_place = (preview.uncertain_choice == Some(UncertainSaveChoice::LeaveInPlace))
+        .then_some(&preview.uncertain_saves)
+        .into_iter()
+        .flatten()
+        .map(|save| save.source.as_path());
     let mut previewed: Vec<&Path> = preview
         .saves
         .iter()
         .map(|save| save.source.as_path())
+        .chain(left_in_place)
         .collect();
     previewed.sort();
+    previewed.dedup();
     if now.iter().map(PathBuf::as_path).collect::<Vec<_>>() != previewed {
         return Err(
             "This game's RetroArch saves changed since the preview. Preview again. Nothing was changed."
@@ -2825,24 +2968,20 @@ fn apply_batch_inner(
     let kept = previews
         .iter()
         .filter(|preview| {
-            crate::dat::rename_policy::name_policy(&preview.source)
-                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+            preview.name_policy() == crate::dat::rename_policy::NamePolicy::KeepsItsName
         })
         .count();
     let allowed: Vec<&GameRenamePreview> = previews
         .iter()
         .copied()
-        .filter(|preview| {
-            crate::dat::rename_policy::name_policy(&preview.source)
-                == crate::dat::rename_policy::NamePolicy::MayRename
-        })
+        .filter(|preview| preview.name_policy() == crate::dat::rename_policy::NamePolicy::MayRename)
         .collect();
     let previews_all = previews;
     let previews = allowed.as_slice();
     let Some(first) = previews.first() else {
         let why = previews_all
             .iter()
-            .find_map(|preview| crate::dat::rename_policy::keeps_its_name(&preview.source))
+            .find_map(|preview| preview.keeps_its_name())
             .unwrap_or(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY);
         return Err(format!(
             "{kept} game(s) keep their file name: {why}. Nothing was changed."
@@ -3849,9 +3988,13 @@ pub fn apply_game_rename(
 /// RetroArch save and save-state names beside the game: `<file stem>.<one
 /// of these>`, with numbered and auto states (`.state1`, `.state.auto`),
 /// their thumbnails, and numbered memory cards (`.1.mcr`).
-const RETROARCH_SAVE_SUFFIXES: [&str; 15] = [
+/// `nvr`: the CD32/CDTV NVRAM the Amiga core (PUAE) writes as
+/// `<game>.nvr` in the save folder; without it a CD32 game with a save was
+/// refused as "could belong to another game". `ngf`: the Neo Geo Pocket
+/// flash save (RACE/NeoPop), already a battery save in `save_continuity`.
+const RETROARCH_SAVE_SUFFIXES: [&str; 17] = [
     "srm", "sav", "rtc", "ram", "eep", "fla", "mpk", "ldci", "state", "bsv", "dsv", "bkr", "bcr",
-    "smpc", "mcr",
+    "smpc", "mcr", "nvr", "ngf",
 ];
 /// Bound on folders examined in one save folder; more refuses.
 const MAX_SAVE_SUBFOLDERS: usize = 4096;
@@ -4511,6 +4654,10 @@ pub fn refuse_if_unfinished_rename(
     Ok(())
 }
 
+/// Apply of a preview with saves whose owner cannot be told, before the
+/// person chose what happens to them.
+pub const UNCERTAIN_SAVES_UNCHOSEN: &str = "Choose what happens to the save EmuWiz cannot match to this game first: keep it where it is, or rename it with the game. Nothing was changed.";
+
 const RETROARCH_RUNNING: &str = "RetroArch is running, so this game's saves cannot be renamed safely (it could write a save under the old name). Close RetroArch, then preview again. Nothing was changed.";
 
 /// Every RetroArch save or state for `source`: beside the game or one folder
@@ -4630,8 +4777,30 @@ pub(crate) fn plan_save_renames(
     found: &[PathBuf],
     retroarch_running: bool,
 ) -> Result<Vec<SaveRename>, String> {
+    plan_save_renames_sorting(
+        database,
+        source,
+        new_file_name,
+        found,
+        retroarch_running,
+        false,
+    )
+    .map(|(renames, _)| renames)
+}
+
+/// [`plan_save_renames`]; with `ask`, a save whose owner cannot be told is
+/// listed as an [`UncertainSave`] for the person to decide instead of
+/// refusing the rename. Everything else refuses exactly as before.
+fn plan_save_renames_sorting(
+    database: &crate::Database,
+    source: &Path,
+    new_file_name: &str,
+    found: &[PathBuf],
+    retroarch_running: bool,
+    ask: bool,
+) -> Result<(Vec<SaveRename>, Vec<UncertainSave>), String> {
     if found.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     if retroarch_running {
         return Err(RETROARCH_RUNNING.into());
@@ -4650,6 +4819,7 @@ pub(crate) fn plan_save_renames(
     // the other's progress.
     let new_others = other_library_stems(database, source, &new_stem)?;
     let mut renames = Vec::new();
+    let mut uncertain = Vec::new();
     for save in found {
         let metadata = std::fs::symlink_metadata(save).map_err(|error| unreadable(save, error))?;
         if !metadata.is_file() {
@@ -4674,49 +4844,74 @@ pub(crate) fn plan_save_renames(
             .ok_or_else(|| format!("{} is not named after the game.", save.display()))?;
         // A save named for this game that another library game's saves
         // could also be called: whose it is cannot be told.
-        if let Some(other) = claimed_by_another_game(&old_others, &old_stem, &file_name_of(save)) {
-            return Err(format!(
-                "{} could be the save of {} as well, so RetroArch's saves for the two games cannot be told apart. Rename refused. Nothing was changed.",
-                save.display(),
-                other.display()
-            ));
-        }
         // Only a recognised RetroArch save name is this game's. Anything else
         // named after it in a save folder (`Zelda.zip`, or `Zelda.Quest.srm`,
         // which may be a game called `Zelda.Quest`) is not proof of a save,
         // so nothing is guessed.
-        if !is_save_suffix(&rest.to_ascii_lowercase()) {
-            return Err(format!(
-                "{} could belong to another game, so this game's saves cannot be told apart. Rename refused. Nothing was changed.",
-                save.display()
-            ));
+        let doubt = if let Some(other) =
+            claimed_by_another_game(&old_others, &old_stem, &file_name_of(save))
+        {
+            Some((
+                format!(
+                    "{} could be the save of {} as well, so RetroArch's saves for the two games cannot be told apart.",
+                    save.display(),
+                    other.display()
+                ),
+                format!("It could also be the save of {}.", file_name_of(other)),
+            ))
+        } else if !is_save_suffix(&rest.to_ascii_lowercase()) {
+            Some((
+                format!(
+                    "{} could belong to another game, so this game's saves cannot be told apart.",
+                    save.display()
+                ),
+                "Its name is not one RetroArch gives a save, so it may belong to another game."
+                    .to_string(),
+            ))
+        } else {
+            None
+        };
+        if let Some((refusal, _)) = &doubt
+            && !ask
+        {
+            return Err(format!("{refusal} Rename refused. Nothing was changed."));
         }
         let destination = save.with_file_name(format!("{new_stem}.{rest}"));
-        if let Some(other) =
-            claimed_by_another_game(&new_others, &new_stem, &file_name_of(&destination))
-        {
-            return Err(format!(
-                "{} is a name {} would use for its saves too, so the renamed save would be shared with it. Rename refused. Nothing was changed.",
-                destination.display(),
-                other.display()
-            ));
+        let rename = (|| {
+            if let Some(other) =
+                claimed_by_another_game(&new_others, &new_stem, &file_name_of(&destination))
+            {
+                return Err(format!(
+                    "{} is a name {} would use for its saves too, so the renamed save would be shared with it. Rename refused. Nothing was changed.",
+                    destination.display(),
+                    other.display()
+                ));
+            }
+            if std::fs::symlink_metadata(&destination).is_ok() {
+                return Err(format!(
+                    "{} already exists, so renaming the save {} would overwrite it. Rename refused. Nothing was changed.",
+                    destination.display(),
+                    save.display()
+                ));
+            }
+            let identity = crate::dat::rename_apply::identity::capture_identity(save)
+                .map_err(|error| unreadable(save, error))?;
+            Ok(SaveRename {
+                source: save.clone(),
+                destination: destination.clone(),
+                identity,
+            })
+        })();
+        match doubt {
+            Some((_, why)) => uncertain.push(UncertainSave {
+                source: save.clone(),
+                why,
+                rename,
+            }),
+            None => renames.push(rename?),
         }
-        if std::fs::symlink_metadata(&destination).is_ok() {
-            return Err(format!(
-                "{} already exists, so renaming the save {} would overwrite it. Rename refused. Nothing was changed.",
-                destination.display(),
-                save.display()
-            ));
-        }
-        let identity = crate::dat::rename_apply::identity::capture_identity(save)
-            .map_err(|error| unreadable(save, error))?;
-        renames.push(SaveRename {
-            source: save.clone(),
-            destination,
-            identity,
-        });
     }
-    Ok(renames)
+    Ok((renames, uncertain))
 }
 
 /// What one rename transaction changed, counted in the person's terms.
@@ -5239,10 +5434,12 @@ pub(crate) fn refuse_arcade_set_in(
     let arcade_folder = folders
         .iter()
         .any(|folder| folder.path == source_root && folder.role == crate::SourceRole::ArcadeRomset);
+    // Every arcade-machine system, by the game's system and not by where the
+    // file sits: Arcade, Neo Geo cartridge sets and laserdisc arcade games.
     let arcade_platform = matches!(
         resolution,
         crate::platform::identity::PlatformIdentityResolution::Resolved { platform, .. }
-            if platform.eq_ignore_ascii_case("arcade")
+            if crate::dat::rename_policy::system_keeps_file_names(Some(&platform[..]))
     );
     if arcade_folder || arcade_platform {
         return Err("Arcade games must keep their set name (MAME and FBNeo find them by it), so this one cannot be renamed. Nothing was changed.".into());

@@ -1303,6 +1303,12 @@ fn managed_row_freshness(
     }
 }
 
+/// "13:22" as the Undo button names the minute of a press (for tests of the window).
+#[cfg(test)]
+pub(crate) fn suggested_clock_time(unix: u64) -> String {
+    suggested::clock_time(unix)
+}
+
 fn now_unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2691,6 +2697,9 @@ pub(crate) enum DatSourcesPageAction {
     UseSuggestedSystems(Vec<(String, String)>),
     /// Takes all of those back that were not changed since.
     UndoSuggestedSystems,
+    /// Takes back one earlier press of that button (its number in the note),
+    /// the same way, leaving the others.
+    UndoSuggestedBatch(u32),
     /// Undoes the last saved change that stopped catalogues being used as
     /// they were (see `put_back.rs`), saved at once and alone.
     PutBackCatalogues,
@@ -5471,6 +5480,7 @@ impl DatSourcesPageState {
                 self.use_suggested_systems(&choices);
             }
             DatSourcesPageAction::UndoSuggestedSystems => self.undo_suggested_systems(),
+            DatSourcesPageAction::UndoSuggestedBatch(batch) => self.undo_suggested_batch(batch),
             DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
                 self.action_error = None;
@@ -5891,8 +5901,10 @@ impl DatSourcesPageState {
                             path.file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
-                            archivefs_core::dat::rename_policy::keeps_its_name(path)
-                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY),
+                            // Not a 7z or RAR: held by its system.
+                            archivefs_core::dat::rename_policy::keeps_its_name(path).unwrap_or(
+                                archivefs_core::dat::rename_policy::SYSTEM_KEEPS_ITS_NAME_WHY,
+                            ),
                         )
                     })
                     .collect();
@@ -8094,6 +8106,7 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.platform_from_suggestion = saved.platform_from_suggestion;
                 draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
@@ -8152,6 +8165,7 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.platform_from_suggestion = saved.platform_from_suggestion;
                 draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
@@ -11350,14 +11364,14 @@ fn show_catalogue_list(
     {
         action = Some(undo);
     }
-    if in_place.part(
+    if let Some(undo) = in_place.part(
         ui,
         "undo for all",
         |ui| suggested::show_undo(ui, view),
-        |undo| *undo,
+        Option::is_some,
     ) && action.is_none()
     {
-        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+        action = Some(undo);
     }
     // They are about the whole list, and would push the few that are asked
     // about out of the window. "Show all" brings them back.
@@ -11557,10 +11571,10 @@ fn show_catalogue_list(
     // The way back is not hidden in a closed list, also after a new start.
     if installed.body_returned.is_none()
         && !view.suggested.said_above
-        && suggested::show_undo(ui, view)
+        && let Some(undo) = suggested::show_undo(ui, view)
         && action.is_none()
     {
-        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+        action = Some(undo);
     }
 
     action
@@ -16574,6 +16588,7 @@ fn show_rename_apply_review_and_outcome(
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .max_height(220.0)
+                .min_scrolled_height(220.0)
                 .id_salt("dat-apply-review-rows")
                 .show(ui, |ui| {
                     for row in &review.rows {
@@ -16672,6 +16687,7 @@ fn show_rename_apply_review_and_outcome(
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .max_height(220.0)
+                .min_scrolled_height(220.0)
                 .id_salt("dat-apply-outcome-rows")
                 .show(ui, |ui| {
                     for row in &outcome.rows {
@@ -16960,6 +16976,7 @@ fn show_quick_rename_success(
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .max_height(220.0)
+                .min_scrolled_height(220.0)
                 .id_salt("quick-rename-outcome-rows")
                 .show(ui, |ui| {
                     for row in &outcome.rows {
@@ -17196,6 +17213,7 @@ fn show_rename_plan_section(
         }
         egui::ScrollArea::vertical()
             .max_height(360.0)
+            .min_scrolled_height(360.0)
             .id_salt("dat-rename-plan-rows")
             .show(ui, |ui| {
                 for row in &visible[start..end] {
@@ -17741,6 +17759,7 @@ fn show_audit_result(ui: &mut egui::Ui, audit: &AuditResultView) {
         widgets::section_header(ui, "Files", None);
         egui::ScrollArea::vertical()
             .max_height(320.0)
+            .min_scrolled_height(320.0)
             .id_salt("dat-audit-entries")
             .show(ui, |ui| {
                 for entry in &audit.entries {
