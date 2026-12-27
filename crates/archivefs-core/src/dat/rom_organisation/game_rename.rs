@@ -3825,7 +3825,7 @@ pub fn apply_game_rename(
 /// their thumbnails, and numbered memory cards (`.1.mcr`).
 /// `nvr`: the CD32/CDTV NVRAM the Amiga core (PUAE) writes as
 /// `<game>.nvr` in the save folder; without it a CD32 game with a save was
-/// refused as "could belong to another game".
+/// refused as "could belong to another game" (owner, dev.10.8-r1, Battletoads).
 const RETROARCH_SAVE_SUFFIXES: [&str; 16] = [
     "srm", "sav", "rtc", "ram", "eep", "fla", "mpk", "ldci", "state", "bsv", "dsv", "bkr", "bcr",
     "smpc", "mcr", "nvr",
