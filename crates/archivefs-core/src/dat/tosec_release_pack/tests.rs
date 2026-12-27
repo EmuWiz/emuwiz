@@ -2467,15 +2467,25 @@ fn an_updated_pack_replaces_the_older_packs_registrations_and_keeps_the_rest() {
         .flatten()
         .map(|e| e.id.as_str())
         .collect();
-    // The matching older entry is gone; the one the new pack lacks, one of
-    // the same day whose content is not known, and the user's own stay.
-    assert_eq!(ids, ["old-b", "new-a", "other", "mine"]);
+    // The matching older entry is gone and the newer one took over its id,
+    // so matches saved with it still name a catalogue in the list; the one
+    // the new pack lacks, one of the same day whose content is not known,
+    // and the user's own stay.
+    assert_eq!(ids, ["old-b", "old-a", "other", "mine"]);
     let new_a = after
         .sources
         .iter()
         .flatten()
-        .find(|e| e.id == "new-a")
+        .find(|e| e.id == "old-a")
         .unwrap();
+    assert_eq!(
+        new_a
+            .ownership
+            .imported_tosec_release_pack()
+            .map(|(pack, _)| pack),
+        Some("new"),
+        "the entry is the new pack's, under the older id"
+    );
     assert_eq!(
         new_a.enabled,
         Some(false),
@@ -3155,4 +3165,38 @@ fn undo_of_a_pack_update_still_changes_nothing_when_the_list_keeps_changing() {
         ["first", "second", "checked1", "checked2", "checked3"]
     );
     assert!(journal.exists(), "the update is still there to undo");
+}
+
+#[test]
+fn a_pack_entry_that_took_over_an_older_id_keeps_it_when_the_pack_is_used_again() {
+    let fixture = PackFixture::standard();
+    let inventory = inventory_release_pack(&fixture.pack_root).unwrap();
+    let mut pack = persisted_from_inventory(&inventory);
+    select_amiga_floppy(&mut pack);
+    let registry = fixture._root.path().join("dat_sources.toml");
+    let first = apply_selection_to_registry(&pack, &registry, 42).unwrap();
+    assert_eq!(first.registered.len(), 1);
+    // As after an update: the entry carries the id of the catalogue it
+    // replaced, which saved matches name.
+    let text = std::fs::read_to_string(&registry).unwrap();
+    let own = &first.registered[0].entry.id;
+    std::fs::write(
+        &registry,
+        text.replace(&format!("id = \"{own}\""), "id = \"tosec-pack-older\""),
+    )
+    .unwrap();
+
+    let again = apply_selection_to_registry(&pack, &registry, 43).unwrap();
+    assert!(again.conflicts.is_empty(), "{:?}", again.conflicts);
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert!(again.registered.is_empty(), "{:?}", again.registered);
+    assert_eq!(again.already_registered.len(), 1);
+    let reloaded = load_dat_sources_config_from(&registry).unwrap();
+    let ids: Vec<String> = reloaded
+        .sources
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(ids, ["tosec-pack-older"]);
 }
