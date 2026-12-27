@@ -796,6 +796,10 @@ pub(super) struct App {
     interrupted_renames: Vec<organise::InterruptedRename>,
     /// The once-per-start notice about them was shown.
     interrupted_rename_told: bool,
+    /// The one button beside the notice at the top of a page: its label, the
+    /// page it opens and the notice message it belongs to (it is drawn only
+    /// while that message is the one showing).
+    notice_action: Option<(String, Route, String)>,
     /// An Undo started from the interrupted-rename card is running.
     interrupted_rename_undoing: bool,
     /// Which of several interrupted renames the card shows.
@@ -1022,6 +1026,7 @@ impl App {
             history_settled_seen: (0, 0),
             interrupted_renames: Vec::new(),
             interrupted_rename_told: false,
+            notice_action: None,
             interrupted_rename_undoing: false,
             interrupted_rename_shown: 0,
             mods: ModsPageState::default(),

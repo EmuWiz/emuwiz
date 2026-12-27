@@ -414,6 +414,27 @@ fn opening_another_game_keeps_a_pending_reload_and_rebinds() {
     );
 }
 
+/// The result of a check made for one game is never shown for another: opening
+/// another game drops the finished account at once (stale-result audit).
+#[test]
+fn a_finished_check_is_not_shown_for_another_game() {
+    let f = VerifiedGame::new();
+    strip_proof(&f);
+    let game = game(&f);
+    let (mut state, finding) = check(&f, &game);
+    assert_eq!(finding, Finding::Verified);
+    assert!(matches!(state.stage, Stage::Finished(_)));
+    let mut other = Target::of(&game);
+    other.archive_id += 1000;
+    other.title = "Another game".into();
+    state.open(other.clone(), || Err("not needed".into()));
+    assert_eq!(state.target.as_ref(), Some(&other));
+    assert!(
+        !matches!(state.stage, Stage::Finished(_)),
+        "the first game's result is gone"
+    );
+}
+
 #[test]
 fn opening_another_game_during_preview_rebinds_without_saving() {
     let f = VerifiedGame::new();

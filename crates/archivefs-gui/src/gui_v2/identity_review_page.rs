@@ -132,6 +132,9 @@ pub(super) struct ReviewUi {
     /// from somewhere other than one game (Rename Games): then `dat_context`
     /// holds no single game (id 0).
     pub dat_back: Option<(Route, &'static str)>,
+    /// A catalogue file the person chose on Rename Games: the catalogue page
+    /// imports it as soon as it is free.
+    pub dat_pending_add: Option<std::path::PathBuf>,
 }
 
 impl ReviewUi {

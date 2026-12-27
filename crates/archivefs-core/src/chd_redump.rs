@@ -589,6 +589,16 @@ pub fn verify_open_chd_with(
                             whole.update(sector);
                         }
                     }
+                    // A raw sector whose header does not say mode 1 (a
+                    // hand-made or damaged image, or mode 2): its cooked form
+                    // is not known, but a catalogue of whole raw `.bin` files
+                    // lists exactly these 2352 bytes.
+                    "MODE1_RAW" | "MODE2_RAW" => {
+                        file_ok = false;
+                        if let Some(whole) = whole.as_mut() {
+                            whole.update(sector);
+                        }
+                    }
                     "MODE1" => {
                         file.update(&sector[..2048]);
                         if let Some(whole) = whole.as_mut() {

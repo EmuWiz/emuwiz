@@ -29,6 +29,9 @@ pub(super) struct Summary {
     /// Of those, the games an installed list that is not in use may name.
     pub in_unused_catalogue: usize,
     pub need_choice: usize,
+    /// Read and compared, but the installed lists of their system do not
+    /// list this kind of file (a disc image a cartridge-style list lacks).
+    pub kind_not_listed: usize,
     /// Plain reasons a game could not be checked, with how many.
     pub waiting: Vec<(String, usize)>,
     pub stopped: bool,
@@ -47,6 +50,12 @@ pub(super) enum GameOutcome {
     /// No list in use names it, but installed lists that only a person
     /// chooses have an entry with its title (cover discs, multimedia...).
     InUnusedCatalogue(Vec<String>),
+    /// Read and compared with the installed lists of its system, which do
+    /// not list this kind of file, or list only part of it.
+    KindNotListed,
+    /// Read and compared with the installed lists of its system, which can
+    /// neither name it nor rule it out: no entry is a definitive match.
+    NotProvenByLists,
     /// Could not be checked, in plain words (a catalogue is missing, the
     /// drive is away, ...).
     Waiting(String),
@@ -73,6 +82,8 @@ impl GameOutcome {
             Self::FitsSeveral => {
                 "Checked: the file fits more than one catalogue entry, so it is not renamed".into()
             }
+            Self::KindNotListed => "Checked: the lists you have for its system do not list this kind of file, or match it only in part, so it is not renamed".into(),
+            Self::NotProvenByLists => "Checked: the lists you have for its system do not list it with certainty, so it is not renamed".into(),
             Self::Waiting(why) => format!("Could not be checked: {why}"),
             Self::NeedsCatalogue(why) => format!("Needs a catalogue: {why}"),
             Self::Outdated(why) => format!("Check out of date: {why}. Check again"),
@@ -107,6 +118,17 @@ impl Summary {
                 games(self.in_unused_catalogue)
             ));
         }
+        if self.kind_not_listed > 0 {
+            parts.push(format!(
+                "{} not listed with certainty by the lists you have for {}",
+                games(self.kind_not_listed),
+                if self.kind_not_listed == 1 {
+                    "its system"
+                } else {
+                    "their system"
+                }
+            ));
+        }
         if self.need_choice > 0 {
             parts.push(format!(
                 "{} fit more than one catalogue entry",
@@ -136,13 +158,34 @@ fn games(n: usize) -> String {
 #[derive(Default)]
 pub(super) struct CheckGames {
     running: Option<Running>,
-    pub summary: Option<Summary>,
+    /// What the last check found, with the selection it was made for. Read it
+    /// only through [`Self::summary_for`]: a result made for one selection
+    /// (a system, a set of games) is never shown for another.
+    summary: Option<(ScopeKey, Summary)>,
     /// What every check on this page found for each game that is still not
     /// named, so a later check of other games does not lose it.
     outcomes: std::collections::HashMap<PathBuf, GameOutcome>,
 }
 
+/// The selection a check was made for: the games on the page, as a set.
+pub(super) type ScopeKey = u64;
+
+/// The key of the selection `rows` are: the same games give the same key, any
+/// other selection a different one.
+pub(super) fn scope_key(rows: &[RuleRow]) -> ScopeKey {
+    key_of(rows.iter().map(|row| &row.source).collect())
+}
+
+fn key_of(mut sources: Vec<&PathBuf>) -> ScopeKey {
+    use std::hash::{Hash, Hasher};
+    sources.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    sources.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct Running {
+    scope: ScopeKey,
     asked: Vec<PathBuf>,
     receiver: Receiver<Result<Summary, String>>,
     cancel: Arc<AtomicBool>,
@@ -175,10 +218,35 @@ impl CheckGames {
             self.outcome_of(path),
             Some(
                 GameOutcome::NotInCatalogue
+                    | GameOutcome::KindNotListed
+                    | GameOutcome::NotProvenByLists
                     | GameOutcome::FitsSeveral
                     | GameOutcome::InUnusedCatalogue(_)
             )
         )
+    }
+
+    /// What the last check found, only when it was made for the selection
+    /// `now` is.
+    pub fn summary_for(&self, now: ScopeKey) -> Option<&Summary> {
+        self.summary
+            .as_ref()
+            .filter(|(made_for, _)| *made_for == now)
+            .map(|(_, summary)| summary)
+    }
+
+    /// Test seam: what a check found for one game.
+    #[cfg(test)]
+    pub fn set_outcome(&mut self, path: PathBuf, outcome: GameOutcome) {
+        self.outcomes.insert(path, outcome);
+    }
+
+    /// Forgets what the last check found for these games: their list has
+    /// changed, so it no longer holds and they may be checked again.
+    pub fn forget(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            self.outcomes.remove(path);
+        }
     }
 
     pub fn cancel(&self) {
@@ -188,7 +256,7 @@ impl CheckGames {
     }
 
     /// Starts the check for exactly `paths` on a worker.
-    pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>) {
+    pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>, scope: ScopeKey) {
         if self.running.is_some() || paths.is_empty() {
             return;
         }
@@ -203,6 +271,7 @@ impl CheckGames {
             let _ = sender.send(check_now(&database, &paths, &c, &d));
         });
         self.running = Some(Running {
+            scope,
             asked,
             receiver,
             cancel,
@@ -221,7 +290,11 @@ impl CheckGames {
                 Err("The check stopped unexpectedly. Nothing new was confirmed.".into())
             }
         };
-        let asked = self.running.take().map(|running| running.asked);
+        let (scope, asked) = self
+            .running
+            .take()
+            .map(|running| (running.scope, running.asked))
+            .unzip();
         if let Ok(summary) = &result {
             for path in asked.iter().flatten() {
                 self.outcomes.remove(path);
@@ -229,7 +302,7 @@ impl CheckGames {
             for (path, outcome) in &summary.per_game {
                 self.outcomes.insert(path.clone(), outcome.clone());
             }
-            self.summary = Some(summary.clone());
+            self.summary = scope.map(|scope| (scope, summary.clone()));
         }
         Some(result)
     }
@@ -254,6 +327,33 @@ pub(super) fn unchecked_paths(
         })
         .map(|row| row.source.clone())
         .collect()
+}
+
+/// What a check's verdict means for one game's row; `None` when it was
+/// verified. A disc the installed lists were compared with but do not list in
+/// its form was checked: it is not "waiting" for a check that cannot help.
+pub(super) fn outcome_for(verdict: Option<&GameVerdict>) -> Option<GameOutcome> {
+    use archivefs_core::dat::library_verification::{
+        NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+    };
+    Some(match verdict {
+        None => GameOutcome::Waiting("it is not in the library".into()),
+        Some(GameVerdict::Verified { .. }) => return None,
+        Some(GameVerdict::NoMatchInInstalled) => GameOutcome::NotInCatalogue,
+        Some(GameVerdict::InUnusedCatalogue { catalogues }) => {
+            GameOutcome::InUnusedCatalogue(catalogues.clone())
+        }
+        Some(GameVerdict::NeedsChoice) => GameOutcome::FitsSeveral,
+        Some(GameVerdict::NeedsCatalogue { reason }) => GameOutcome::NeedsCatalogue(reason.clone()),
+        Some(GameVerdict::Outdated { reason }) => GameOutcome::Outdated(reason.clone()),
+        Some(GameVerdict::NotChecked { reason }) if reason == NOT_IN_CATALOGUE_FORMATS => {
+            GameOutcome::KindNotListed
+        }
+        Some(GameVerdict::NotChecked { reason }) if reason == NO_DEFINITIVE_RESULT => {
+            GameOutcome::NotProvenByLists
+        }
+        Some(GameVerdict::NotChecked { reason }) => GameOutcome::Waiting(reason.clone()),
+    })
 }
 
 fn note_waiting(summary: &mut Summary, why: String) {
@@ -314,30 +414,17 @@ fn check_now(
         .filter(|id| result.cue_sheet_differs.contains(id))
         .count();
     for (path, id) in &ids {
-        let outcome = match id.and_then(|id| result.games.get(&id)) {
-            None => Some(GameOutcome::Waiting("it is not in the library".into())),
-            Some(GameVerdict::Verified { .. }) => {
-                summary.verified += 1;
-                None
+        let outcome = outcome_for(id.and_then(|id| result.games.get(&id)));
+        match &outcome {
+            None => summary.verified += 1,
+            Some(GameOutcome::NotInCatalogue) => summary.not_in_catalogue += 1,
+            Some(GameOutcome::KindNotListed | GameOutcome::NotProvenByLists) => {
+                summary.kind_not_listed += 1
             }
-            Some(GameVerdict::NoMatchInInstalled) => {
-                summary.not_in_catalogue += 1;
-                Some(GameOutcome::NotInCatalogue)
-            }
-            Some(GameVerdict::InUnusedCatalogue { catalogues }) => {
-                summary.in_unused_catalogue += 1;
-                Some(GameOutcome::InUnusedCatalogue(catalogues.clone()))
-            }
-            Some(GameVerdict::NeedsChoice) => {
-                summary.need_choice += 1;
-                Some(GameOutcome::FitsSeveral)
-            }
-            Some(GameVerdict::NeedsCatalogue { reason }) => {
-                Some(GameOutcome::NeedsCatalogue(reason.clone()))
-            }
-            Some(GameVerdict::Outdated { reason }) => Some(GameOutcome::Outdated(reason.clone())),
-            Some(GameVerdict::NotChecked { reason }) => Some(GameOutcome::Waiting(reason.clone())),
-        };
+            Some(GameOutcome::InUnusedCatalogue(_)) => summary.in_unused_catalogue += 1,
+            Some(GameOutcome::FitsSeveral) => summary.need_choice += 1,
+            Some(_) => {}
+        }
         if let Some(outcome) = outcome {
             if let GameOutcome::Waiting(why)
             | GameOutcome::NeedsCatalogue(why)
@@ -461,7 +548,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
 /// The systems whose games a finished check could not name because no
 /// installed catalogue covers them, in the words a person uses.
 pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
-    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+    let from_check = state.shown_summary().into_iter().flat_map(|summary| {
         summary
             .per_game
             .iter()
@@ -472,6 +559,8 @@ pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
     let mut systems: Vec<String> = from_check
         .chain(known)
         .filter(|platform| !platform.is_empty())
+        // Named in a box of its own, with its way to the list.
+        .filter(|platform| !super::catalogue_route::has_box(state, platform))
         .map(|platform| archivefs_core::platform::display_name_for(platform).to_owned())
         .collect();
     systems.sort();
@@ -482,7 +571,7 @@ pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
 /// The first such system as the library stores it, to open the catalogue page
 /// on exactly that system.
 pub(super) fn first_system_without_catalogue(state: &RuleState) -> Option<String> {
-    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+    let from_check = state.shown_summary().into_iter().flat_map(|summary| {
         summary
             .per_game
             .iter()
@@ -493,6 +582,7 @@ pub(super) fn first_system_without_catalogue(state: &RuleState) -> Option<String
     let mut systems: Vec<&str> = from_check
         .chain(known)
         .filter(|platform| !platform.is_empty())
+        .filter(|platform| !super::catalogue_route::has_box(state, platform))
         .collect();
     systems.sort_unstable();
     systems.first().map(|system| (*system).to_owned())
@@ -515,7 +605,11 @@ pub(super) fn no_catalogue_sentence(systems: &[String]) -> String {
 /// Shows that sentence with the button; true when the button is pressed.
 pub(super) fn show_no_catalogue(ui: &mut egui::Ui, state: &RuleState) -> bool {
     let systems = systems_without_catalogue(state);
-    if systems.is_empty() && !needs_a_catalogue(state) {
+    let boxed = state
+        .needed_lists
+        .keys()
+        .any(|platform| super::catalogue_route::has_box(state, platform));
+    if systems.is_empty() && (boxed || !needs_a_catalogue(state)) {
         return false;
     }
     ui.label(no_catalogue_sentence(&systems));
@@ -561,28 +655,6 @@ fn known_without_catalogue(state: &RuleState) -> bool {
     known.peek().is_some() && known.all(|platform| state.no_catalogue_for.contains(platform))
 }
 
-/// The systems among `platforms` that no installed catalogue covers; empty
-/// when the installed list cannot be read, because nothing is then proven.
-pub(super) fn systems_with_no_catalogue_installed<'a>(
-    platforms: impl Iterator<Item = &'a String>,
-) -> std::collections::BTreeSet<String> {
-    use archivefs_core::dat::catalogue_support::{CatalogueSupport, platform_catalogue_support};
-    let Some(inventory) = crate::dat_catalogue_picker::reference_inventory() else {
-        return Default::default();
-    };
-    let failed = std::collections::BTreeSet::new();
-    platforms
-        .filter(|platform| {
-            !platform.is_empty() && platform.as_str() != crate::gui_v2::library::UNKNOWN_PLATFORM
-        })
-        .filter(|platform| {
-            platform_catalogue_support(platform, &inventory, &failed).state
-                != CatalogueSupport::InstalledWorking
-        })
-        .cloned()
-        .collect()
-}
-
 /// Mr Wizzy's line for that dead end: it agrees with what the check just said.
 pub(super) fn no_catalogue_wizzy_line(unchecked: usize) -> String {
     format!(
@@ -597,7 +669,7 @@ pub(super) fn no_catalogue_wizzy_line(unchecked: usize) -> String {
 }
 
 fn state_has_needs_catalogue(state: &RuleState) -> bool {
-    state.check_games.summary.as_ref().is_some_and(|summary| {
+    state.shown_summary().is_some_and(|summary| {
         summary
             .per_game
             .iter()
@@ -896,6 +968,49 @@ mod known_before_the_check_tests {
         assert!(
             !needs_a_catalogue(&state),
             "a system with a catalogue still gets its check"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(format!("/games/{name}"))
+    }
+
+    /// A check's account made for one selection is never shown for another
+    /// (the old account used to stay above the next system's games).
+    #[test]
+    fn a_result_made_for_one_selection_is_never_shown_for_another() {
+        let (a1, a2, b1) = (path("nes/a1.nes"), path("nes/a2.nes"), path("snes/b1.sfc"));
+        let for_a = key_of(vec![&a1, &a2]);
+        let for_b = key_of(vec![&b1]);
+        assert_ne!(for_a, for_b);
+        assert_eq!(for_a, key_of(vec![&a2, &a1]), "the same games, any order");
+        let checks = CheckGames {
+            summary: Some((
+                for_a,
+                Summary {
+                    asked: 2,
+                    verified: 2,
+                    ..Summary::default()
+                },
+            )),
+            ..CheckGames::default()
+        };
+        assert!(
+            checks.summary_for(for_a).is_some(),
+            "shown for its own games"
+        );
+        assert!(
+            checks.summary_for(for_b).is_none(),
+            "not shown once another system's games are on the page"
+        );
+        assert!(
+            checks.summary_for(key_of(vec![&a1])).is_none(),
+            "nor for a different set of games"
         );
     }
 }

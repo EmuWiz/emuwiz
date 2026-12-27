@@ -228,6 +228,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         history_settled_seen: (0, 0),
         interrupted_renames: Vec::new(),
         interrupted_rename_told: false,
+        notice_action: None,
         interrupted_rename_undoing: false,
         interrupted_rename_shown: 0,
         mods: super::mods::ModsPageState::default(),
@@ -10018,6 +10019,7 @@ fn review_identity_explains_each_failed_state_with_its_direct_next_action() {
             platforms: Default::default(),
             ecosystems: Vec::new(),
             has_unattributed: false,
+            platform_ecosystems: Default::default(),
         });
     let strings = render_review(&context, &mut app, 1);
     assert!(

@@ -691,7 +691,7 @@ fn problem_sentence(
         return None;
     };
     let chosen = chosen.as_ref().map(|path| path.display().to_string());
-    Some(chosen_copy::sentence(
+    Some(chosen_copy::sentence_here(
         display_name,
         problem,
         chosen.as_deref(),
@@ -824,20 +824,11 @@ pub(crate) fn show(
         // `ui.horizontal`). Top-aligning the row is the actual fix: shorter
         // cards keep their own natural height, but every card's *top* edge
         // now lines up with the rest of its row.
-        // Every card in a row is as tall as the tallest one (measured on the
-        // previous frame from each card's own content, so an expanded card
-        // grows the row and collapsing it shrinks the row again).
-        let row_key = egui::Id::new((
-            "emulator-card-row",
-            row.first().map(|(c, _)| (c.adapter_id, c.platform_id)),
-        ));
-        let row_height: f32 = (0..row.len())
-            .map(|i| {
-                ui.ctx()
-                    .data(|d| d.get_temp::<f32>(row_key.with(i)))
-                    .unwrap_or(0.0)
-            })
-            .fold(96.0, f32::max);
+        // Every card keeps the height of its own content. Making the cards of
+        // a row as tall as the tallest one let a single opened card stretch
+        // its unrelated neighbours into tall empty boxes (owner's real-use
+        // test of dev.10.7), so only the common minimum height is shared.
+        let row_height: f32 = 96.0;
         ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
             // Rows start at the left, including a short last row. The gap
             // between cards is exactly `CANDIDATE_CARD_GAP` (added after each
@@ -868,7 +859,7 @@ pub(crate) fn show(
                             );
                         }
                         widgets::aligned_card(ui, grid.card_width, row_height, |ui| {
-                            let natural = ui.scope(|ui| {
+                            ui.scope(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(candidate.name).strong());
                                 let label = if simple { match candidate.state {
@@ -902,8 +893,28 @@ pub(crate) fn show(
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
-                            if let Some(line) = saved_choice_problem(candidate) {
+                            let saved_problem = saved_choice_problem(candidate);
+                            if let Some(line) = &saved_problem {
                                 ui.colored_label(egui::Color32::from_rgb(235, 178, 76), line);
+                            }
+                            // The sentence above points at this button: the
+                            // action is given where the problem is said.
+                            let look_again_here = saved_problem.is_some()
+                                && candidate.reason != NOT_LOOKED_FOR
+                                && candidate.reason != NOT_FOUND;
+                            if look_again_here
+                                && ui
+                                    .add_enabled(
+                                        !checking,
+                                        egui::Button::new(if checking {
+                                            "Looking for it…"
+                                        } else {
+                                            "Look again"
+                                        }),
+                                    )
+                                    .clicked()
+                            {
+                                action = Some(EmulatorSetupAction::CheckEmulators);
                             }
                             if (candidate.reason == NOT_LOOKED_FOR || candidate.reason == NOT_FOUND)
                                 && ui
@@ -967,8 +978,7 @@ pub(crate) fn show(
                                 });
                             }
                             });
-                            }).response.rect.height();
-                            ui.ctx().data_mut(|d| d.insert_temp(row_key.with(index), natural));
+                            });
                         });
                     },
                 );
@@ -1166,6 +1176,28 @@ mod tests {
             others: vec![],
         };
         assert_eq!(problem_sentence("DuckStation", &fine), None);
+    }
+
+    #[test]
+    fn the_setup_card_never_sends_the_player_to_the_page_they_are_on() {
+        use crate::emulator_setup::program_facts::ProgramFacts;
+        use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+        for problem in [ChosenCopyProblem::NotReady, ChosenCopyProblem::Gone] {
+            let facts = ProgramFacts::Copies {
+                chosen: None,
+                problem: Some(problem),
+                others: vec![],
+            };
+            let said = problem_sentence("xemu", &facts).expect("a sentence");
+            assert!(!said.contains("Emulator Setup"), "{said}");
+        }
+        let not_ready = ProgramFacts::Copies {
+            chosen: None,
+            problem: Some(ChosenCopyProblem::NotReady),
+            others: vec![],
+        };
+        let said = problem_sentence("xemu", &not_ready).expect("a sentence");
+        assert!(said.contains("press Look again on this card"), "{said}");
     }
 
     fn finding(name: &str, severity: DoctorSeverity, title: &str) -> Finding {

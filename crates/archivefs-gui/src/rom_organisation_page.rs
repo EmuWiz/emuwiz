@@ -1962,7 +1962,7 @@ pub(crate) fn older_writer_notice() -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "An older EmuWiz is running: {list}. It does not seal its Undo records, so \
+            "Another EmuWiz that could write to this library's folders is running: {list}, so \
              organising, renaming and Undo stay disabled here until it is closed."
         )
     });

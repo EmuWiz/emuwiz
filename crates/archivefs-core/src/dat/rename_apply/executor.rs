@@ -24,7 +24,10 @@ use crate::dat::rename_plan::{RenamePlan, RenameProposal};
 use crate::safe_read::TrustedRoots;
 
 use super::identity::capture_identity;
-use super::journal::{checkpoint_journal as write_journal, new_transaction_id};
+use super::journal::{
+    checkpoint_journal as write_journal, checkpoint_journal_waiting as write_journal_waiting,
+    new_transaction_id,
+};
 use super::model::{
     EntryState, RenameTransaction, TransactionEntry, TransactionOperation, TransactionState,
     TransactionSummary,
@@ -645,7 +648,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     }
 
     // Journal the exact batch before the first mutation.
-    write_journal(&execution.journal_dir, transaction)
+    write_journal_waiting(&execution.journal_dir, transaction)
         .map_err(|error| ApplyError::Journal(error.to_string()))?;
 
     if transaction
@@ -667,7 +670,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
     }
 
     transaction.state = TransactionState::Applying;
-    write_journal(&execution.journal_dir, transaction)
+    write_journal_waiting(&execution.journal_dir, transaction)
         .map_err(|error| ApplyError::Journal(error.to_string()))?;
 
     // Apply one at a time. For each entry the journal is durably checkpointed
@@ -689,7 +692,14 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             &execution.journal_dir,
             &transaction.transaction_id,
         );
-    for index in 0..transaction.entries.len() {
+    // The entry to handle next: the one after this, or this one again when the
+    // writer gate closed before its checkpoint and opened again.
+    let mut next = 0usize;
+    // How often in a row that happened to the same entry.
+    let mut started_over = 0usize;
+    while next < transaction.entries.len() {
+        let index = next;
+        next += 1;
         if finishing.is_none() && cancelled(execution.cancel) {
             let started: std::collections::BTreeSet<String> = transaction
                 .entries
@@ -889,6 +899,24 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         // Durable `Applying` checkpoint BEFORE the rename syscall. If this
         // write fails, no mutation may happen.
         let in_window = index < window_end;
+        // What a refused checkpoint puts back in memory: a plain rename not
+        // started yet, and whatever goes in flight with it.
+        let before_window = (!in_window
+            && !super::compact_recovery::is_enrolled(
+                &execution.journal_dir,
+                &transaction.transaction_id,
+            )
+            && prior_state == EntryState::Planned
+            && matches!(
+                transaction.entries[index].operation,
+                TransactionOperation::RenameMove
+            )
+            && started_over < START_OVER_LIMIT
+            && super::gate_pause::may_wait())
+        .then(|| {
+            let end = transaction.entries.len().min(index + WINDOW_ENTRIES);
+            transaction.entries[index..end].to_vec()
+        });
         start_entry(&mut transaction.entries[index]);
         #[cfg(target_os = "linux")]
         if let Some(result) = super::compact_recovery::fd_prepare_apply_entry(
@@ -902,8 +930,28 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             if windows_ok && finishing.is_none() && is_windowable(&transaction.entries[index]) {
                 window_end = open_window(transaction, index, &preflight_options);
             }
-            write_journal(&execution.journal_dir, transaction)
-                .map_err(|error| ApplyError::Journal(error.to_string()))?;
+            if let Err(error) = write_journal(&execution.journal_dir, transaction) {
+                let error = error.to_string();
+                let Some(before) =
+                    before_window.filter(|_| super::writer_gate::is_gate_refusal(&error))
+                else {
+                    return Err(ApplyError::Journal(error));
+                };
+                // The gate refused before anything was written, and none of
+                // these files moved. Give the library back, wait with nothing
+                // held, then start this file over: it and every file with it
+                // are checked again before they move.
+                transaction.entries[index..index + before.len()].clone_from_slice(&before);
+                window_end = index;
+                drop(catalogue);
+                if !super::gate_pause::wait_until_open() {
+                    return Err(ApplyError::Journal(error));
+                }
+                started_over += 1;
+                next = index;
+                continue;
+            }
+            started_over = 0;
         }
 
         // Mutation window: the rename syscall plus the filesystem
@@ -1032,7 +1080,8 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         {
             continue;
         }
-        write_journal(&execution.journal_dir, transaction)
+        // The library has this move and nothing is held: this may wait.
+        write_journal_waiting(&execution.journal_dir, transaction)
             .map_err(|error| ApplyError::Journal(error.to_string()))?;
     }
 
@@ -1053,7 +1102,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             super::exact_resume::set_state(transaction, super::model::ExactResumeState::Completed);
         }
     }
-    write_journal(&execution.journal_dir, transaction)
+    write_journal_waiting(&execution.journal_dir, transaction)
         .map_err(|error| ApplyError::Journal(error.to_string()))?;
 
     let summary = TransactionSummary::from_transaction(transaction);
@@ -1125,6 +1174,10 @@ pub(crate) fn windows_enabled() -> bool {
 /// is recorded `Applying` before any of them moves, which is what recovery
 /// already settles from the disk, one entry at a time.
 const WINDOW_ENTRIES: usize = 32;
+
+/// How often in a row one file is started over because the writer gate closed
+/// just before its checkpoint. Each time waits for the gate to open again.
+const START_OVER_LIMIT: usize = 10;
 
 /// A plain rename small enough that checking it first is quick, or any rename
 /// of a disc set (a set is checked whole before it starts either way).

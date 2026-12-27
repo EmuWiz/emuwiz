@@ -866,6 +866,33 @@ mod tests {
             .map(|c| c.stem)
     }
 
+    /// A game whose file already carries its exact catalogue name has nothing
+    /// to change: it is "No change needed", never a game to review.
+    #[test]
+    fn a_file_that_already_has_its_catalogue_name_changes_nothing() {
+        let named = |name: &str| {
+            NameSource::Candidate(CandidateName {
+                stem: name.into(),
+                label: "catalogue Made Up".into(),
+                status: CandidateStatus::Applicable,
+                audited: None,
+                disc_tracks: Vec::new(),
+            })
+        };
+        assert_eq!(
+            stem(
+                &named("Made Up Game (Europe)"),
+                "/g/Made Up Game (Europe).lha",
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            stem(&named("Made Up Game (Europe)"), "/g/made_up.lha", 1).as_deref(),
+            Some("Made Up Game (Europe)")
+        );
+    }
+
     #[test]
     fn find_and_replace_needs_no_catalogue_and_ignores_case_when_asked() {
         let find = |case_sensitive| NameSource::FindReplace {
