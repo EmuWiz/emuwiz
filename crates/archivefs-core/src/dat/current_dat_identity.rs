@@ -199,7 +199,12 @@ pub fn current_dat_names_for_items(
             let persisted = &identity.persisted;
             let whole = persisted.archive_member.is_some() || !persisted.disc_members.is_empty();
             let rom = persisted.canonical.canonical_rom_name.as_deref();
-            let name = super::release_names::file_stem_for(name.trim(), rom.filter(|_| !whole));
+            let name = super::release_names::proposed_stem(
+                name.trim(),
+                rom,
+                whole,
+                persisted.hash_evidence.matched_algorithm.as_deref(),
+            );
             let disc_tracks: Vec<DiscTrack> = persisted
                 .disc_members
                 .iter()
