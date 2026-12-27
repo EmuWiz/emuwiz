@@ -1,0 +1,722 @@
+//! "Clean up empty and moved folders": one list of the folders whose library
+//! records are out of date and of the empty folders on disk, ticked and
+//! cleaned up together with one confirmation, one History entry and one
+//! Undo. Opened from the card at the top of Library Cleanup and from the
+//! game folders page. All work runs on a worker thread through
+//! `archivefs_core::library_cleanup::folders`; this file only draws.
+//! Records only: no game file is ever deleted.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+
+use archivefs_core::library_cleanup::CleanupProgress;
+use archivefs_core::library_cleanup::folders::{
+    self as backend, FolderCleanup, FolderCleanupRun, FolderKind, FolderList, FolderUndo, Places,
+};
+use eframe::egui;
+
+enum Stage {
+    Closed,
+    Looking,
+    List,
+    Confirm,
+    Working,
+    Done(FolderCleanup),
+    Undone(FolderUndo),
+    Failed(String),
+}
+
+enum Msg {
+    Listed(Result<FolderList, String>),
+    Progress(CleanupProgress),
+    Cleaned(Result<FolderCleanup, String>),
+    Undone(Result<FolderUndo, String>),
+}
+
+struct State {
+    stage: Stage,
+    list: Option<FolderList>,
+    chosen: BTreeSet<String>,
+    /// Opened for one folder (from the game folders page): ticked first.
+    focus: Option<PathBuf>,
+    job: Option<Receiver<Msg>>,
+    cancel: Option<Arc<AtomicBool>>,
+    looked_at: Arc<AtomicUsize>,
+    progress: Option<CleanupProgress>,
+    reload: bool,
+    /// The look goes through every game folder, not only those games left.
+    everywhere: bool,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<T>(work: impl FnOnce(&mut State) -> T) -> T {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(|| State {
+        stage: Stage::Closed,
+        list: None,
+        chosen: BTreeSet::new(),
+        focus: None,
+        job: None,
+        cancel: None,
+        looked_at: Arc::new(AtomicUsize::new(0)),
+        progress: None,
+        reload: false,
+        everywhere: false,
+    });
+    work(state)
+}
+
+fn database_path() -> Result<PathBuf, String> {
+    archivefs_core::default_database_path().map_err(|e| e.to_string())
+}
+
+fn gate() -> archivefs_core::bounded_paths::PathGate {
+    archivefs_core::bounded_paths::PathGate::new()
+}
+
+fn start(
+    state: &mut State,
+    ctx: &egui::Context,
+    work: impl FnOnce(Arc<AtomicBool>, &dyn Fn(Msg)) + Send + 'static,
+) {
+    let (send, receive) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.cancel = Some(cancel.clone());
+    state.job = Some(receive);
+    state.progress = None;
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let say = |msg: Msg| {
+            let _ = send.send(msg);
+            ctx.request_repaint();
+        };
+        work(cancel, &say);
+    });
+}
+
+/// Looks at the records and, for empty folders, in the folders games left.
+fn look(state: &mut State, ctx: &egui::Context) {
+    look_with(state, ctx, false);
+}
+
+/// Looks at the records and through every library folder for empty ones.
+fn look_everywhere(state: &mut State, ctx: &egui::Context) {
+    look_with(state, ctx, true);
+}
+
+fn look_with(state: &mut State, ctx: &egui::Context, everywhere: bool) {
+    state.everywhere = everywhere;
+    state.stage = Stage::Looking;
+    state.looked_at.store(0, Ordering::Relaxed);
+    let looked_at = state.looked_at.clone();
+    let repaint = ctx.clone();
+    start(state, ctx, move |cancel, say| {
+        let result = (|| {
+            let places = Places::live()?;
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            let count = |count| {
+                looked_at.store(count, Ordering::Relaxed);
+                repaint.request_repaint();
+            };
+            if everywhere {
+                backend::folder_list_everywhere(&db, &gate(), &places, &cancel, &count)
+            } else {
+                backend::folder_list(&db, &gate(), &places, &cancel, &count)
+            }
+            .map_err(|e| e.to_string())
+        })();
+        say(Msg::Listed(result));
+    });
+}
+
+/// Opens the window and looks at the library and the game folders.
+pub(super) fn open(ctx: &egui::Context) {
+    open_for(ctx, None);
+}
+
+/// Opens the window with `folder`'s row ticked (from the game folders page).
+pub(super) fn open_for(ctx: &egui::Context, folder: Option<PathBuf>) {
+    with_state(|state| {
+        if state.job.is_some() {
+            return;
+        }
+        state.focus = folder;
+        look(state, ctx);
+    });
+}
+
+fn clean_up(state: &mut State, ctx: &egui::Context) {
+    let Some(list) = state.list.clone() else {
+        return;
+    };
+    let chosen = state.chosen.clone();
+    state.stage = Stage::Working;
+    start(state, ctx, move |cancel, say| {
+        let result = (|| {
+            let places = Places::live()?;
+            let mut db = archivefs_core::Database::open_existing(database_path()?)
+                .map_err(|e| e.to_string())?;
+            backend::clean_up_folders(
+                &mut db,
+                &gate(),
+                &places,
+                &list,
+                &chosen,
+                &mut |p| say(Msg::Progress(p)),
+                &cancel,
+            )
+            .map_err(|e| e.to_string())
+        })();
+        say(Msg::Cleaned(result));
+    });
+}
+
+fn undo(state: &mut State, ctx: &egui::Context, receipt: PathBuf) {
+    state.stage = Stage::Working;
+    start(state, ctx, move |cancel, say| {
+        let result = (|| {
+            let places = Places::live()?;
+            let mut db = archivefs_core::Database::open_existing(database_path()?)
+                .map_err(|e| e.to_string())?;
+            backend::undo_folder_cleanup(&mut db, &places, &receipt, &cancel)
+                .map_err(|e| e.to_string())
+        })();
+        say(Msg::Undone(result));
+    });
+}
+
+/// Every eligible row, except empty folders directly in a game folder (a
+/// system's folder waiting for its first game, perhaps).
+/// "Select all eligible": the folders whose clean-up is plain. Folders with
+/// records that may have moved (a game of the same name and size is
+/// elsewhere) and empty folders directly in a game folder (perhaps waiting
+/// for a system's first game) are ticked by hand or with their own button.
+fn select_all(list: &FolderList) -> BTreeSet<String> {
+    list.rows
+        .iter()
+        .filter(|row| row.eligible() && !by_hand(row))
+        .map(|row| row.key.clone())
+        .collect()
+}
+
+fn by_hand(row: &archivefs_core::library_cleanup::folders::FolderRow) -> bool {
+    (row.is_empty_folder() && row.top_level) || row.retired_possible_moves > 0
+}
+
+/// The eligible folders whose records may have moved.
+fn possible_moves(list: &FolderList) -> BTreeSet<String> {
+    list.rows
+        .iter()
+        .filter(|row| row.eligible() && row.retired_possible_moves > 0)
+        .map(|row| row.key.clone())
+        .collect()
+}
+
+fn poll(state: &mut State) {
+    let mut messages = Vec::new();
+    if let Some(job) = &state.job {
+        while let Ok(msg) = job.try_recv() {
+            messages.push(msg);
+        }
+    }
+    for msg in messages {
+        match msg {
+            Msg::Progress(progress) => state.progress = Some(progress),
+            Msg::Listed(Ok(list)) => {
+                state.chosen = match &state.focus {
+                    Some(folder) => list
+                        .rows
+                        .iter()
+                        .filter(|row| row.eligible() && row.folder.starts_with(folder))
+                        .map(|row| row.key.clone())
+                        .collect(),
+                    None => BTreeSet::new(),
+                };
+                state.list = Some(list);
+                state.stage = Stage::List;
+                state.job = None;
+            }
+            Msg::Cleaned(Ok(done)) => {
+                state.stage = Stage::Done(done);
+                state.job = None;
+                state.reload = true;
+            }
+            Msg::Undone(Ok(undone)) => {
+                state.stage = Stage::Undone(undone);
+                state.job = None;
+                state.reload = true;
+            }
+            Msg::Listed(Err(e)) | Msg::Cleaned(Err(e)) | Msg::Undone(Err(e)) => {
+                state.stage = Stage::Failed(e);
+                state.job = None;
+            }
+        }
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+const NO_FILES: &str = "No game files are deleted: only EmuWiz's own library records change, after one backup, and empty folders with nothing at all in them are removed. One Undo in History puts everything back.";
+
+/// Draws the window. True when the library should be read again.
+pub(super) fn show(ctx: &egui::Context) -> bool {
+    with_state(|state| {
+        if matches!(state.stage, Stage::Closed) {
+            return std::mem::take(&mut state.reload);
+        }
+        poll(state);
+        let mut close = false;
+        let mut action: Option<fn(&mut State, &egui::Context)> = None;
+        let mut next: Option<Stage> = None;
+        let mut undo_receipt: Option<PathBuf> = None;
+        egui::Window::new("Clean up empty and moved folders")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(760.0)
+            .default_height(560.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| match &state.stage {
+                Stage::Closed => {}
+                Stage::Looking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        let looked = state.looked_at.load(Ordering::Relaxed);
+                        ui.label(if looked == 0 {
+                            "Reading your library's records and where their games went… (on a \
+                             large library this takes a minute or two)"
+                                .to_string()
+                        } else if state.everywhere {
+                            format!(
+                                "Looking through every game folder for empty ones… ({} folders \
+                                 looked at; on large drives this takes a while)",
+                                state.looked_at.load(Ordering::Relaxed)
+                            )
+                        } else {
+                            format!(
+                                "Looking at your library's records and the folders games left… \
+                                 ({} folders looked at)",
+                                state.looked_at.load(Ordering::Relaxed)
+                            )
+                        });
+                    });
+                    if ui.button("Stop").clicked()
+                        && let Some(cancel) = &state.cancel
+                    {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                Stage::List => {
+                    let Some(list) = state.list.as_ref() else {
+                        return;
+                    };
+                    draw_list(ui, list, &mut state.chosen);
+                    ui.separator();
+                    let totals = list.totals(&state.chosen);
+                    ui.horizontal(|ui| {
+                        let plain = select_all(list).len();
+                        if ui
+                            .button(format!("Select all eligible ({plain})"))
+                            .on_hover_text(
+                                "Ticks the folders whose clean-up is plain. Folders whose games \
+                                 may have moved, and empty folders directly in a game folder, \
+                                 are ticked by hand.",
+                            )
+                            .clicked()
+                        {
+                            state.chosen = select_all(list);
+                        }
+                        let maybe = possible_moves(list);
+                        if !maybe.is_empty()
+                            && ui
+                                .button(format!(
+                                    "Also tick the {} whose games may have moved",
+                                    plural(maybe.len(), "folder", "folders")
+                                ))
+                                .on_hover_text(
+                                    "Their records are removed although a game of the same name \
+                                     and size is elsewhere; nothing of them is copied to it. \
+                                     Undo puts them back.",
+                                )
+                                .clicked()
+                        {
+                            state.chosen.extend(maybe);
+                        }
+                        if ui.button("Select none").clicked() {
+                            state.chosen.clear();
+                        }
+                        ui.label(format!("{} chosen", plural(totals.folders, "folder", "folders")));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(totals.folders > 0, egui::Button::new("Clean up…"))
+                            .clicked()
+                        {
+                            next = Some(Stage::Confirm);
+                        }
+                        if ui.button("Look again").clicked() {
+                            action = Some(look);
+                        }
+                        if !list.looked_everywhere
+                            && ui
+                                .button("Look through every folder too")
+                                .on_hover_text(
+                                    "Also finds empty folders that games did not leave. Every \
+                                     folder on your game drives is read, which takes a while on \
+                                     large drives.",
+                                )
+                                .clicked()
+                        {
+                            action = Some(look_everywhere);
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                Stage::Confirm => {
+                    let Some(list) = state.list.as_ref() else {
+                        return;
+                    };
+                    let t = list.totals(&state.chosen);
+                    ui.strong(format!(
+                        "Clean up {}?",
+                        plural(t.folders, "folder", "folders")
+                    ));
+                    ui.add_space(4.0);
+                    if t.combine > 0 {
+                        ui.label(format!(
+                            "• {} combined with the record of their new place (moved by EmuWiz or the same checksum). Their identity, details, collections and system choice go with them.",
+                            plural(t.combine, "moved game is", "moved games are")
+                        ));
+                    }
+                    if t.retire > 0 {
+                        ui.label(format!(
+                            "• {} removed from the library: their files are gone from where they were.",
+                            plural(t.retire, "old record is", "old records are")
+                        ));
+                    }
+                    if t.retired_possible_moves > 0 {
+                        ui.label(format!(
+                            "  {} of them may have moved: a game of the same name, size and system is elsewhere, but that is not checked by content. Nothing of the old record is copied to it.",
+                            t.retired_possible_moves
+                        ));
+                    }
+                    if t.retire > 0 {
+                        ui.label(format!(
+                            "  Of these: {} from folders whose games all left at once from a connected drive (cleaning up confirms they are gone); {} with several equally good matches elsewhere.",
+                            t.retired_whole_folder_loss, t.retired_unclear
+                        ));
+                    }
+                    if t.kept > 0 {
+                        ui.label(format!(
+                            "• {} kept: they hold an identity, details or a collection, or are listed for review. Missing games shows them.",
+                            plural(t.kept, "record is", "records are")
+                        ));
+                    }
+                    if t.empty_folders > 0 {
+                        ui.label(format!(
+                            "• {} removed from disk: they hold no file of any kind.",
+                            plural(t.empty_folders, "empty folder is", "empty folders are")
+                        ));
+                        egui::CollapsingHeader::new("Which empty folders")
+                            .id_salt("cleanup-folders-empty-names")
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .min_scrolled_height(60.0)
+                                    .max_height(160.0)
+                                    .show(ui, |ui| {
+                                    for row in list.rows.iter().filter(|row| {
+                                        row.is_empty_folder() && state.chosen.contains(&row.key)
+                                    }) {
+                                        ui.monospace(row.folder.display().to_string());
+                                    }
+                                });
+                            });
+                    }
+                    ui.add_space(6.0);
+                    ui.strong(NO_FILES);
+                    ui.horizontal(|ui| {
+                        if ui.button("Clean up").clicked() {
+                            action = Some(clean_up);
+                        }
+                        if ui.button("Back").clicked() {
+                            next = Some(Stage::List);
+                        }
+                    });
+                }
+                Stage::Working => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        match &state.progress {
+                            Some(p) if p.total > 0 => {
+                                ui.label(format!("{} ({} of {})", p.step, p.done, p.total))
+                            }
+                            Some(p) => ui.label(p.step),
+                            None => ui.label("Working…"),
+                        };
+                    });
+                    if ui.button("Stop after this step").clicked()
+                        && let Some(cancel) = &state.cancel
+                    {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                Stage::Done(done) => {
+                    ui.strong(if done.stopped.is_some() {
+                        "The clean-up stopped part-way"
+                    } else {
+                        "Cleaned up"
+                    });
+                    if done.combined > 0 {
+                        ui.label(format!("{} combined with their new place", plural(done.combined, "moved game", "moved games")));
+                    }
+                    if done.retired > 0 {
+                        ui.label(format!("{} removed", plural(done.retired, "old record", "old records")));
+                    }
+                    if done.folders_removed > 0 {
+                        ui.label(format!("{} removed", plural(done.folders_removed, "empty folder", "empty folders")));
+                    }
+                    for (folder, why) in done.folders_left.iter().take(10) {
+                        ui.weak(format!("Left: {} ({why})", folder.display()));
+                    }
+                    if let Some(why) = &done.stopped {
+                        ui.label(format!("{why} What was done can be undone in History."));
+                    }
+                    ui.label("Undo is in History, under Library clean-ups.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Undo now").clicked() {
+                            undo_receipt = Some(done.receipt.clone());
+                        }
+                        if ui.button("Look again").clicked() {
+                            action = Some(look);
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                Stage::Undone(undone) => {
+                    ui.strong("Undone");
+                    ui.label(format!(
+                        "{} put back, {} separated again, {} made again.",
+                        plural(undone.records_restored, "record", "records"),
+                        plural(undone.records_separated, "combined record", "combined records"),
+                        plural(undone.folders_made, "empty folder", "empty folders")
+                    ));
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                }
+                Stage::Failed(why) => {
+                    ui.label(format!("This did not work: {why}"));
+                    ui.horizontal(|ui| {
+                        if ui.button("Look again").clicked() {
+                            action = Some(look);
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            });
+        if let Some(stage) = next {
+            state.stage = stage;
+        }
+        if let Some(action) = action {
+            action(state, ctx);
+        }
+        if let Some(receipt) = undo_receipt {
+            undo(state, ctx, receipt);
+        }
+        if close {
+            state.stage = Stage::Closed;
+            state.list = None;
+            state.chosen.clear();
+        }
+        std::mem::take(&mut state.reload)
+    })
+}
+
+fn kind_text(kind: &FolderKind) -> String {
+    let words = kind.words();
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+
+fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>) {
+    let eligible = list.rows.iter().filter(|row| row.eligible()).count();
+    let hand = list
+        .rows
+        .iter()
+        .filter(|row| row.eligible() && by_hand(row))
+        .count();
+    if list.rows.is_empty() {
+        ui.strong("Nothing to clean up: no folder has out-of-date records, and no empty folders were found.");
+        return;
+    }
+    ui.label(format!(
+        "{} found, {} can be cleaned up. Tick the ones to clean up.",
+        plural(list.rows.len(), "folder", "folders"),
+        eligible
+    ));
+    if hand > 0 {
+        ui.weak(format!(
+            "{} of them are ticked by hand: their games may have moved, or they are empty \
+             folders directly in a game folder.",
+            hand
+        ));
+    }
+    if list.looked_everywhere {
+        ui.weak("Empty folders: every game folder was looked through.");
+    } else {
+        ui.weak(format!(
+            "Empty folders: looked for in the {} games left. \"Look through every folder too\" \
+             finds the rest.",
+            plural(list.folders_to_look_in, "folder", "folders")
+        ));
+    }
+    if list.stopped {
+        ui.weak("The look for empty folders was stopped before the end: some may not be listed.");
+    }
+    for folder in &list.not_there {
+        ui.weak(format!(
+            "{} is not there now; its drive may be disconnected. Nothing in it is listed or changed.",
+            folder.display()
+        ));
+    }
+    for folder in &list.drive_places {
+        ui.weak(format!(
+            "{} is where a drive belongs and it is not connected now: it is kept.",
+            folder.display()
+        ));
+    }
+    let row_height = ui.text_style_height(&egui::TextStyle::Body) * 3.2;
+    egui::ScrollArea::vertical()
+        .min_scrolled_height(120.0)
+        .max_height(380.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, list.rows.len(), |ui, range| {
+            for row in &list.rows[range] {
+                ui.horizontal(|ui| {
+                    let mut ticked = chosen.contains(&row.key);
+                    if ui
+                        .add_enabled(row.eligible(), egui::Checkbox::without_text(&mut ticked))
+                        .changed()
+                    {
+                        if ticked {
+                            chosen.insert(row.key.clone());
+                        } else {
+                            chosen.remove(&row.key);
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.strong(row.folder.display().to_string());
+                        let mut line = kind_text(&row.kind);
+                        if let Some(to) = &row.moved_to {
+                            line.push_str(&format!(" · moved to {}", to.display()));
+                        }
+                        if !row.is_empty_folder() {
+                            line.push_str(&format!(
+                                " · {}",
+                                plural(row.records, "record", "records")
+                            ));
+                        }
+                        ui.label(line);
+                        let mut what = Vec::new();
+                        if row.combine_count() > 0 {
+                            what.push(format!("{} to combine", row.combine_count()));
+                        }
+                        if row.retire_count() > 0 {
+                            what.push(format!("{} to remove", row.retire_count()));
+                        }
+                        if row.retired_possible_moves > 0 {
+                            what.push(format!(
+                                "{} may have moved (name and size only)",
+                                row.retired_possible_moves
+                            ));
+                        }
+                        if !row.kept.is_empty() {
+                            what.push(format!("{} kept", row.kept.len()));
+                        }
+                        let attached = &row.retired_with_them;
+                        if attached.platform_assignments
+                            + attached.dat_identities
+                            + attached.verified_identity_facts
+                            + attached.screenscraper_enrichments
+                            > 0
+                        {
+                            what.push(format!(
+                                "attached: {} system choices, {} identities, {} details",
+                                attached.platform_assignments,
+                                attached.dat_identities + attached.verified_identity_facts,
+                                attached.screenscraper_enrichments
+                            ));
+                        }
+                        match &row.why_not {
+                            Some(why) => {
+                                ui.weak(format!("Not now: {why}"));
+                            }
+                            None if !what.is_empty() => {
+                                ui.weak(what.join(" · "));
+                            }
+                            None => {}
+                        }
+                    });
+                });
+            }
+        });
+}
+
+/// History: every folder clean-up, newest first, with its one Undo.
+pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
+    for run in runs {
+        ui.horizontal(|ui| {
+            let mut text = if run.automatic {
+                format!(
+                    "{}: after a scan, EmuWiz combined {} (proven by its rename history or the same checksum)",
+                    run.created_at,
+                    plural(run.combined, "moved game with its new place", "moved games with their new place")
+                )
+            } else {
+                format!(
+                    "{}: folder clean-up of {}: {} combined, {} removed, {} empty folders removed",
+                    run.created_at,
+                    plural(run.folders, "folder", "folders"),
+                    run.combined,
+                    run.retired,
+                    run.empty_folders
+                )
+            };
+            if run.stopped.is_some() {
+                text.push_str(" (stopped part-way)");
+            }
+            if run.undone {
+                text.push_str(" (undone)");
+            }
+            ui.label(text);
+            if !run.undone && ui.button("Undo").clicked() {
+                let ctx = ui.ctx().clone();
+                let receipt = run.receipt.clone();
+                with_state(|state| {
+                    if state.job.is_none() {
+                        undo(state, &ctx, receipt);
+                    }
+                });
+            }
+        });
+    }
+}

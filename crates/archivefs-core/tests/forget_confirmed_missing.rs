@@ -984,3 +984,26 @@ fn a_missing_file_whose_name_emuwiz_renamed_into_a_listed_file_is_possibly_moved
     assert!(refused.contains("may have moved"), "{refused}");
     assert!(f.db.load_archives().unwrap().iter().any(|a| a.id == gone));
 }
+
+/// A file of the same name elsewhere, of another size, is weak evidence: it
+/// neither makes the record "moved" nor keeps it from Forget. The record is
+/// offered exactly as before (confirmed missing, with Undo), and the reason
+/// says the name was seen and why it proves nothing.
+#[test]
+fn a_same_named_file_of_another_size_is_only_mentioned_and_forget_still_applies() {
+    let (mut f, gone, _kept, _) = F::confirmed();
+    let other = f.roots[0].join("elsewhere/gone.zip");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, b"a different and longer file").unwrap();
+    f.scan();
+    let plan = f.plan();
+    let entry = plan.entries.iter().find(|e| e.archive_id == gone).unwrap();
+    assert_eq!(entry.classification, C::ConfirmedMissing);
+    assert!(entry.reason.contains("weak"), "{}", entry.reason);
+    assert_eq!(plan.removable().count(), 1, "still offered");
+    let result = f.db.apply_forget_confirmed_missing(&plan).unwrap();
+    assert_eq!(f.class(gone), None);
+    let receipt = result.receipt_path.unwrap();
+    assert_eq!(f.db.undo_forget_missing(&receipt).unwrap(), 1);
+    assert!(f.db.load_archives().unwrap().iter().any(|a| a.id == gone));
+}

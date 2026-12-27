@@ -213,6 +213,10 @@ pub struct ForgetMissingPlan {
     removed_sources: bool,
     /// Whether rows listed twice inside a game folder were asked for.
     set_members: bool,
+    /// Whether chosen records that may have moved (a successor by the
+    /// library's records, see [`crate::catalogue_supersession`]) are retired
+    /// too: the folder clean-up, after a confirmation naming the match.
+    retire_moves: bool,
     /// When set, only these archive ids may be forgotten: the plan is the
     /// ordinary reviewed plan narrowed to the chosen rows. Every eligibility
     /// rule, revalidation, journal and Undo applies unchanged to those rows.
@@ -279,6 +283,9 @@ impl ForgetMissingPlan {
         let mut hash = Sha256::new();
         hash.update(self.database_path.as_os_str().as_bytes());
         hash.update(self.epoch.to_le_bytes());
+        if self.retire_moves {
+            hash.update(b"retire-moves");
+        }
         for e in self.removable() {
             if let Some(by) = &e.replaced_by {
                 hash.update(b"duplicate");
@@ -453,6 +460,7 @@ impl Database {
             removed_sources,
             true,
             archive_ids.map(|ids| ids.iter().copied().collect()),
+            false,
         )
     }
 
@@ -469,6 +477,29 @@ impl Database {
             removed_sources,
             false,
             selection,
+            false,
+        )
+    }
+
+    /// The folder clean-up's retirement: [`Self::preview_forget_missing_selected`]
+    /// with removed sources, narrowed to `archive_ids`, in which a chosen
+    /// record that may have moved is retired as well. The person chose that
+    /// after a confirmation naming the match; nothing of the record is copied
+    /// to the matching game, and the receipt keeps all of it for Undo. Every
+    /// other rule (storage present, file absent, nothing kept on the record,
+    /// revalidation in the transaction) applies unchanged. Read-only.
+    pub fn preview_retire_chosen_records(
+        &self,
+        configured_roots: &[PathBuf],
+        archive_ids: &[i64],
+    ) -> Result<ForgetMissingPlan> {
+        self.preview_forget_missing_options(
+            configured_roots,
+            None,
+            true,
+            false,
+            Some(archive_ids.iter().copied().collect()),
+            true,
         )
     }
 
@@ -479,6 +510,7 @@ impl Database {
         removed_sources: bool,
         set_members: bool,
         selection: Option<BTreeSet<i64>>,
+        retire_moves: bool,
     ) -> Result<ForgetMissingPlan> {
         let report = preview_catalogue_health(self, configured_roots)?;
         let epoch = report.epoch.ok_or_else(|| {
@@ -679,13 +711,30 @@ impl Database {
                     "the file is present".to_string(),
                     None,
                 ),
-                CatalogueHealth::PossiblyMoved => (
-                    MissingClassification::PossiblyMoved,
-                    format!(
-                        "{} possible new location(s) found; review as a move, not a removal",
-                        row.move_candidates.len()
-                    ),
-                    None,
+                // A freshly checked checksum is evidence of a move. A file name,
+                // with or without the same size, is not on its own: the row is
+                // judged as missing, and the graded successors below say what
+                // the library's records show (a likely or unclear move is still
+                // kept for review; a name alone is only mentioned).
+                CatalogueHealth::PossiblyMoved
+                    if row.move_candidates.iter().any(|c| {
+                        c.evidence == crate::catalogue_health::MoveEvidence::VerifiedSha256
+                    }) =>
+                {
+                    (
+                        MissingClassification::PossiblyMoved,
+                        format!(
+                            "{} possible new location(s) found, one with the same checksum; review as a move, not a removal",
+                            row.move_candidates.len()
+                        ),
+                        None,
+                    )
+                }
+                CatalogueHealth::PossiblyMoved => classify_absent(
+                    a.last_verified_missing_at.as_deref(),
+                    true,
+                    auth,
+                    audited.contains(&a.id),
                 ),
                 CatalogueHealth::OrphanedSource if removed_sources => {
                     let (classification, reason, by) =
@@ -741,7 +790,32 @@ impl Database {
                     )
                 }
             };
-            let (classification, reason, evidence) = match (classification, unconfirmed.of(a.id)) {
+            // Chosen in the folder clean-up, where the person sees that many
+            // games left this folder at once: when the drive is connected and
+            // readable and the folder is gone or the games are not in it, that
+            // choice confirms they are gone. A drive away or unproven, or an
+            // empty folder where a drive may be connected, still holds them.
+            let chosen_here = retire_moves
+                && selection
+                    .as_ref()
+                    .is_some_and(|chosen| chosen.contains(&a.id));
+            let loss = unconfirmed.of(a.id).filter(|loss| {
+                !(chosen_here
+                    && matches!(
+                        loss.place,
+                        super::storage_away::LossPlace::FolderGone
+                            | super::storage_away::LossPlace::GamesGone
+                    ))
+            });
+            let reason = match (unconfirmed.of(a.id), loss) {
+                (Some(held), None) => format!(
+                    "{reason}. {}. You chose to clean up this folder, which confirms these games \
+                     are gone; Undo puts them back",
+                    held.describe()
+                ),
+                _ => reason,
+            };
+            let (classification, reason, evidence) = match (classification, loss) {
                 // A file that is present is not part of a loss.
                 (class, Some(loss))
                     if is_removable(class) && class != MissingClassification::SubsumedBySet =>
@@ -753,6 +827,30 @@ impl Database {
                             loss.describe()
                         ),
                         None,
+                    )
+                }
+                (
+                    MissingClassification::ConfirmedMissing
+                    | MissingClassification::RemovedSourceAbsent,
+                    None,
+                ) if retire_moves
+                    && selection
+                        .as_ref()
+                        .is_some_and(|chosen| chosen.contains(&a.id))
+                    && successors
+                        .get(&a.id)
+                        .is_some_and(|found| found.grade.protects()) =>
+                {
+                    // Chosen for retirement in the folder clean-up: removable
+                    // as its own scan evidence says, with the match named.
+                    (
+                        classification,
+                        format!(
+                            "{reason}; it may have moved ({}), and you chose to retire it: \
+                             nothing of it is copied to that game, and Undo puts it back",
+                            successors[&a.id].reason()
+                        ),
+                        evidence,
                     )
                 }
                 (
@@ -853,6 +951,7 @@ impl Database {
             removed_sources,
             set_members,
             selection,
+            retire_moves,
         })
     }
 
@@ -1076,6 +1175,7 @@ impl Database {
             plan.removed_sources,
             plan.set_members,
             plan.selection.clone(),
+            plan.retire_moves,
         )?;
         if fresh.epoch != plan.epoch || fresh.token() != plan.token() {
             return Err(stale(
@@ -1663,6 +1763,12 @@ pub(super) fn write_new_receipt(
         .and_then(|_| file.sync_all())
         .map_err(|e| receipt_error("write", e))?;
     Ok(path)
+}
+
+/// Whether the Forget receipt at `path` has been undone. An error when it
+/// cannot be read: then nobody can say, and the caller must not assume.
+pub(crate) fn forget_receipt_undone(path: &Path) -> Result<bool> {
+    Ok(read_receipt(path)?.state == ReceiptState::Undone)
 }
 
 fn read_receipt(path: &Path) -> Result<ForgetReceipt> {

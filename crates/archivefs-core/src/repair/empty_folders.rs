@@ -85,16 +85,22 @@ const NOT_GAMES: [&str; 16] = [
     "profile",
 ];
 
-fn is_saves_or_emulator(path: &Path, protected: &[PathBuf]) -> bool {
-    let name: String = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-    NOT_GAMES.contains(&name.as_str())
+/// By its own name, or by that of a folder around it in the library.
+fn is_saves_or_emulator(path: &Path, roots: &BTreeSet<PathBuf>, protected: &[PathBuf]) -> bool {
+    let named = |folder: &Path| {
+        let name: String = folder
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        NOT_GAMES.contains(&name.as_str())
+    };
+    path.ancestors()
+        .take_while(|around| !roots.contains(*around))
+        .any(named)
         || protected
             .iter()
             // The folder itself, one inside it, or one around it.
@@ -110,6 +116,11 @@ struct Look<'a> {
     cancel: &'a AtomicBool,
     progress: &'a dyn Fn(usize),
     found: Found,
+    /// Only whether a folder can go matters: the look ends at the first thing
+    /// in it that stays.
+    only_whole: bool,
+    /// Folders looked at before, and whether they can go.
+    known: BTreeMap<PathBuf, bool>,
 }
 
 /// Looks through the library folders `roots`. `protected`: the folders where
@@ -126,6 +137,100 @@ pub fn find(
     search(roots, protected, mounts, planned, cancel, progress)
 }
 
+/// As [`find`], for the folders `candidates` only: each that is empty, or
+/// holds only empty folders, with those. One that holds anything else is left
+/// at the first thing found, and an empty folder inside it is not named
+/// unless it is a candidate too. Candidates outside `library_roots` are
+/// passed over. `progress` counts candidates.
+pub fn find_within(
+    candidates: &[PathBuf],
+    library_roots: &[PathBuf],
+    protected: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize),
+) -> Found {
+    let mounts = mount_points();
+    let planned = planned_mounts(&mounts);
+    search_within(
+        candidates,
+        library_roots,
+        protected,
+        mounts,
+        planned,
+        cancel,
+        progress,
+    )
+}
+
+fn search_within(
+    candidates: &[PathBuf],
+    roots: &[PathBuf],
+    protected: &[PathBuf],
+    mounts: BTreeSet<PathBuf>,
+    planned: BTreeSet<PathBuf>,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize),
+) -> Found {
+    let protected = resolved(protected);
+    let quiet = |_: usize| {};
+    let mut look = Look::new(roots, &protected, mounts, planned, cancel, &quiet);
+    look.only_whole = true;
+    // As given and as it really is: a record may name its folder either way.
+    let mut places: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for root in roots {
+        if let Some(real) = look.usable_root(root) {
+            places.push((root.clone(), real.clone()));
+            places.push((real.clone(), real));
+        }
+    }
+    // The library folder nearest to a candidate first.
+    places.sort_by_key(|(given, _)| std::cmp::Reverse(given.components().count()));
+    let chosen: BTreeSet<(PathBuf, PathBuf)> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let (given, real) = places
+                .iter()
+                .find(|(given, _)| candidate.starts_with(given))?;
+            let inside = candidate.strip_prefix(given).ok()?;
+            inside
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                .then(|| (real.join(inside).components().collect(), real.clone()))
+        })
+        .collect();
+    // The folder inside before the one around it, so none is looked at twice.
+    for (done, (candidate, root)) in chosen.iter().rev().enumerate() {
+        if look.cancel.load(Ordering::Relaxed) {
+            look.found.stopped = true;
+            break;
+        }
+        match look.way_to(root, candidate) {
+            Ok(depth) => {
+                let before = look.found.empty.len();
+                if !look.folder(candidate, depth) {
+                    // Parts of something that stays are not named.
+                    for part in look.found.empty.split_off(before) {
+                        look.known.remove(&part.path);
+                    }
+                }
+            }
+            Err(Some(why)) => look.keep(candidate, why),
+            Err(None) => {}
+        }
+        progress(done + 1);
+    }
+    look.found
+}
+
+/// Each path as given and with its links followed.
+fn resolved(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .flat_map(|path| [Some(path.clone()), std::fs::canonicalize(path).ok()])
+        .flatten()
+        .collect()
+}
+
 fn search(
     roots: &[PathBuf],
     protected: &[PathBuf],
@@ -134,36 +239,12 @@ fn search(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize),
 ) -> Found {
-    let resolved = |paths: &[PathBuf]| -> Vec<PathBuf> {
-        paths
-            .iter()
-            .flat_map(|path| [Some(path.clone()), std::fs::canonicalize(path).ok()])
-            .flatten()
-            .collect()
-    };
     let protected = resolved(protected);
-    let mut look = Look {
-        roots: resolved(roots).into_iter().collect(),
-        protected: &protected,
-        mounts,
-        planned,
-        cancel,
-        progress,
-        found: Found::default(),
-    };
+    let mut look = Look::new(roots, &protected, mounts, planned, cancel, progress);
     let mut seen = BTreeSet::new();
     for root in roots {
-        let root = match std::fs::canonicalize(root) {
-            Ok(root) => root,
-            Err(error) => {
-                let why = if error.kind() == std::io::ErrorKind::NotFound {
-                    KeptBecause::NotThere
-                } else {
-                    KeptBecause::Unreadable
-                };
-                look.found.kept.push((root.clone(), why));
-                continue;
-            }
+        let Some(root) = look.usable_root(root) else {
+            continue;
         };
         // A library folder inside another one is reached from that one.
         if roots
@@ -172,16 +253,6 @@ fn search(
             .any(|other| other != root && root.starts_with(&other))
             || !seen.insert(root.clone())
         {
-            continue;
-        }
-        // The drive this library folder is on is away: what is there now is
-        // only the place it is connected at.
-        if look
-            .planned
-            .iter()
-            .any(|place| root.starts_with(place) && !look.mounts.contains(place))
-        {
-            look.found.kept.push((root, KeptBecause::MountPoint));
             continue;
         }
         look.folder(&root, 0);
@@ -308,6 +379,17 @@ fn autofs_places(master: &str, read: &dyn Fn(&Path) -> String) -> BTreeSet<PathB
     places
 }
 
+/// Places this computer is set up to connect a drive at (fstab, systemd,
+/// autofs) where nothing is connected now: an empty folder there, or a
+/// folder that seems gone below it, says nothing about the drive's games.
+pub(crate) fn drive_places_not_connected() -> BTreeSet<PathBuf> {
+    let mounts = mount_points();
+    planned_mounts(&mounts)
+        .into_iter()
+        .filter(|place| !mounts.contains(place))
+        .collect()
+}
+
 fn mount_points() -> BTreeSet<PathBuf> {
     std::fs::read_to_string("/proc/self/mountinfo")
         .unwrap_or_default()
@@ -324,9 +406,110 @@ fn mount_points() -> BTreeSet<PathBuf> {
 
 const DEEPEST: usize = 64;
 
-impl Look<'_> {
+impl<'a> Look<'a> {
+    fn new(
+        roots: &[PathBuf],
+        protected: &'a [PathBuf],
+        mounts: BTreeSet<PathBuf>,
+        planned: BTreeSet<PathBuf>,
+        cancel: &'a AtomicBool,
+        progress: &'a dyn Fn(usize),
+    ) -> Self {
+        Self {
+            roots: resolved(roots).into_iter().collect(),
+            protected,
+            mounts,
+            planned,
+            cancel,
+            progress,
+            found: Found::default(),
+            only_whole: false,
+            known: BTreeMap::new(),
+        }
+    }
+
+    /// Where the library folder really is; `None`, and why, when it cannot be
+    /// looked through now.
+    fn usable_root(&mut self, root: &Path) -> Option<PathBuf> {
+        let real = match std::fs::canonicalize(root) {
+            Ok(real) => real,
+            Err(error) => {
+                self.keep(
+                    root,
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        KeptBecause::NotThere
+                    } else {
+                        KeptBecause::Unreadable
+                    },
+                );
+                return None;
+            }
+        };
+        // The drive this library folder is on is away: what is there now is
+        // only the place it is connected at.
+        if self
+            .planned
+            .iter()
+            .any(|place| real.starts_with(place) && !self.mounts.contains(place))
+        {
+            self.keep(&real, KeptBecause::MountPoint);
+            return None;
+        }
+        Some(real)
+    }
+
+    /// Goes from the library folder down to `folder` with the checks of a
+    /// whole look, and says how deep it is; else why it is not looked at
+    /// (`None` for something that is no folder).
+    fn way_to(&self, root: &Path, folder: &Path) -> Result<usize, Option<KeptBecause>> {
+        use std::os::unix::fs::MetadataExt;
+        let unread = |error: std::io::Error| {
+            Some(if error.kind() == std::io::ErrorKind::NotFound {
+                KeptBecause::NotThere
+            } else {
+                KeptBecause::Unreadable
+            })
+        };
+        let mut around = std::fs::symlink_metadata(root).map_err(unread)?;
+        let mut at = root.to_path_buf();
+        let mut depth = 0;
+        for part in folder.strip_prefix(root).map_err(|_| None)?.components() {
+            at.push(part);
+            depth += 1;
+            let here = std::fs::symlink_metadata(&at).map_err(unread)?;
+            if here.is_symlink() {
+                return Err(Some(KeptBecause::Link));
+            }
+            if !here.is_dir() {
+                return Err(None);
+            }
+            if part.as_os_str().to_string_lossy().starts_with('.') {
+                return Err(Some(KeptBecause::HiddenFiles));
+            }
+            if self.mounts.contains(&at) || here.dev() != around.dev() {
+                return Err(Some(KeptBecause::OtherDrive));
+            }
+            if self.planned.contains(&at) {
+                return Err(Some(KeptBecause::MountPoint));
+            }
+            around = here;
+        }
+        Ok(depth)
+    }
+
     /// Whether the folder can go; notes it, or why it stays.
     fn folder(&mut self, folder: &Path, depth: usize) -> bool {
+        if let Some(known) = self.known.get(folder) {
+            return *known;
+        }
+        let goes = self.look_into(folder, depth);
+        if self.only_whole && !self.found.stopped {
+            self.known.insert(folder.to_path_buf(), goes);
+        }
+        goes
+    }
+
+    fn look_into(&mut self, folder: &Path, depth: usize) -> bool {
         use std::os::unix::fs::MetadataExt;
         if self.cancel.load(Ordering::Relaxed) {
             self.found.stopped = true;
@@ -346,7 +529,19 @@ impl Look<'_> {
             return false;
         };
         let (mut files, mut hidden, mut all_go) = (false, false, true);
+        // A file in it answers before any folder is entered.
+        if self.only_whole
+            && entries.iter().any(|entry| {
+                !entry.file_name().to_string_lossy().starts_with('.')
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+            })
+        {
+            return false;
+        }
         for entry in entries {
+            if self.only_whole && !all_go {
+                return false;
+            }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
                 all_go = false;
@@ -393,7 +588,7 @@ impl Look<'_> {
             Some(KeptBecause::LibraryRoot)
         } else if self.planned.iter().any(|place| place.starts_with(folder)) {
             Some(KeptBecause::MountPoint)
-        } else if is_saves_or_emulator(folder, self.protected) {
+        } else if is_saves_or_emulator(folder, &self.roots, self.protected) {
             Some(KeptBecause::SavesOrEmulator)
         } else {
             None

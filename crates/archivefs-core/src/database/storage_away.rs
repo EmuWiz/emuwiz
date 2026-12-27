@@ -285,7 +285,14 @@ impl SuddenLoss {
 
 /// What is at `folder` now, given its library folder's state (`None`: the
 /// recorded drive is there and the folder holds files).
-fn loss_place(gate: &PathGate, roots: &[LookedAtRoot], folder: &Path) -> LossPlace {
+/// `drive_places`: places a drive is connected at with nothing connected now
+/// (`crate::repair::empty_folders::drive_places_not_connected`).
+fn loss_place(
+    gate: &PathGate,
+    roots: &[LookedAtRoot],
+    drive_places: &std::collections::BTreeSet<PathBuf>,
+    folder: &Path,
+) -> LossPlace {
     let Some(looked) = roots
         .iter()
         .filter(|looked| folder.starts_with(&looked.root))
@@ -325,6 +332,16 @@ fn loss_place(gate: &PathGate, roots: &[LookedAtRoot], folder: &Path) -> LossPla
     }
     let device = expected.1;
     let (looked, root) = (folder.to_path_buf(), root.clone());
+    // A place a drive is connected at (fstab, systemd, autofs) with nothing
+    // connected now, on the way to this folder: its stub is on the library
+    // folder's own disk, so the folder only seems gone from it.
+    if looked
+        .ancestors()
+        .take_while(|place| place.starts_with(&root))
+        .any(|place| drive_places.contains(place))
+    {
+        return LossPlace::MaybeNotConnected;
+    }
     let found = gate.ask(folder, move || {
         // The nearest folder that is there must be on that very storage:
         // anything else (a drive that was never remembered, the disk under
@@ -537,8 +554,13 @@ impl Database {
                 nested,
             });
         }
+        let drive_places = if losses.is_empty() {
+            Default::default()
+        } else {
+            crate::repair::empty_folders::drive_places_not_connected()
+        };
         for loss in losses {
-            loss.place = loss_place(&gate, &roots, &loss.folder);
+            loss.place = loss_place(&gate, &roots, &drive_places, &loss.folder);
         }
         Ok(())
     }
@@ -650,6 +672,45 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's case: root/PS2 is where a drive is connected (fstab or
+    /// systemd), the drive is away, and root/PS2/USA held the games. The
+    /// stub PS2 is on the library folder's own disk, so USA only seems gone
+    /// from a connected drive: it is a drive that may not be connected, and
+    /// choosing it in the folder clean-up can never confirm it.
+    #[test]
+    fn a_folder_below_an_unconnected_drive_place_is_never_gone_from_a_connected_drive() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("games");
+        let stub = root.join("PS2");
+        fs::create_dir_all(&stub).unwrap();
+        let device = fs::metadata(&root).unwrap().dev();
+        let roots = [LookedAtRoot {
+            root: root.clone(),
+            state: None,
+            device: Some(device),
+            nested: Vec::new(),
+        }];
+        let gate = PathGate::new();
+        let folder = stub.join("USA");
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            loss_place(&gate, &roots, &none, &folder),
+            LossPlace::FolderGone,
+            "without a planned drive place it reads as a folder gone"
+        );
+        let planned = std::collections::BTreeSet::from([stub.clone()]);
+        assert_eq!(
+            loss_place(&gate, &roots, &planned, &folder),
+            LossPlace::MaybeNotConnected
+        );
+        assert_eq!(
+            loss_place(&gate, &roots, &planned, &stub),
+            LossPlace::MaybeNotConnected,
+            "nor the drive place itself"
+        );
+    }
     use crate::catalogue_health::{FolderState, MissingClassification, storage_findings};
     use crate::{Config, MissingCleanupTarget, scan_and_persist};
     use std::fs;

@@ -385,6 +385,17 @@ impl App {
         if let Some(error) = &self.library_folders.error {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
+        page_kit::card_frame(ui, |ui| {
+            ui.strong("Clean up empty and moved folders");
+            ui.label(
+                "Reorganised your storage? See folders you removed or moved and empty folders, \
+                 with how many library records each still has, and clean them up with one Undo. \
+                 No game files are deleted.",
+            );
+            if ui.button("Clean up folders…").clicked() {
+                super::cleanup_folders_ui::open(ui.ctx());
+            }
+        });
         // What comes next after a scan that found games; the buttons are here
         // so the person is never left on a result with nowhere to go.
         let mut next_step = None;
@@ -524,6 +535,13 @@ impl App {
                     .clicked()
             {
                 choice = Some(Some(folder.path.clone()));
+            }
+            if ui
+                .small_button("Clean up old records…")
+                .on_hover_text("Records of games no longer in this folder, and its empty folders")
+                .clicked()
+            {
+                super::cleanup_folders_ui::open_for(ui.ctx(), Some(folder.path.clone()));
             }
             page_kit::advanced_section(ui, ("folder-details", index), |ui| {
                 ui.label(folder.path.display().to_string());

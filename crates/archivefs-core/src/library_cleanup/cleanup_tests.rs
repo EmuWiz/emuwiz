@@ -330,7 +330,7 @@ fn games_moved_out_of_a_removed_folder_are_offered_only_while_it_can_be_read() {
 }
 
 /// A content digest of every ordinary table, row by row and column by column.
-fn content_digest(db: &Database) -> std::collections::BTreeMap<String, (i64, u64)> {
+pub(super) fn content_digest(db: &Database) -> std::collections::BTreeMap<String, (i64, u64)> {
     use std::hash::{Hash, Hasher};
     let conn = db.connection_for_tests();
     let mut names = conn

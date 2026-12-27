@@ -37,6 +37,7 @@
 //! exchange preserves the exact original at the staged source path. Both file
 //! identities are journalled and checked for publication, recovery and undo.
 
+pub(crate) mod applied_moves;
 pub mod copy;
 pub(crate) mod dirsync;
 #[cfg(unix)]

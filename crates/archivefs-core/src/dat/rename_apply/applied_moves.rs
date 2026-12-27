@@ -1,0 +1,179 @@
+//! Every move EmuWiz's rename journals record as applied, remembered for as
+//! long as this EmuWiz runs.
+//!
+//! The history of a large library is tens of megabytes, and every scan and
+//! several pages ask it where a missing game went. A journal is read again
+//! only when its file is another one than before. Where its folders are now is
+//! checked at every call, as a fresh read does.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use super::journal::{display_read, journal_files, list_journals, read_journal};
+use super::model::{EntryState, RenameTransaction, TransactionOperation};
+
+type Moves = Vec<(PathBuf, PathBuf)>;
+
+/// A journal file as it was when it was read. Every write replaces the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp([i64; 7]);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| {
+            Stamp([
+                meta.dev() as i64,
+                meta.ino() as i64,
+                meta.size() as i64,
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ])
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+struct Kept {
+    stamp: Stamp,
+    transaction_id: String,
+    moves: Moves,
+    /// The folders its moves went between, for the check at every call.
+    folders: Vec<PathBuf>,
+}
+
+static KEPT: LazyLock<Mutex<HashMap<PathBuf, Arc<Kept>>>> = LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static JOURNALS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn moves_of(transaction: &RenameTransaction) -> Moves {
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.state == EntryState::Applied
+                && matches!(entry.operation, TransactionOperation::RenameMove)
+        })
+        .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+        .collect()
+}
+
+/// The `(old path, new path)` of every applied move in `dir`, in the order of
+/// [`list_journals`]. A journal that cannot be read, or whose folders are
+/// redirected now or do not answer, is left out, as it is there.
+pub(crate) fn applied_moves(dir: &Path) -> Moves {
+    // A folder with compact records has readers of its own, and what they
+    // answer does not depend on the journal file alone.
+    #[cfg(target_os = "linux")]
+    if super::compact_recovery::discovery_path(dir).is_some() {
+        return list_journals(dir).0.iter().flat_map(moves_of).collect();
+    }
+    let (files, _problems) = journal_files(dir);
+    let mut answers: HashMap<PathBuf, bool> = HashMap::new();
+    let mut found: Vec<Arc<Kept>> = Vec::new();
+    for path in &files {
+        let before = stamp(path);
+        // Never held while a drive is asked.
+        let known = KEPT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .filter(|kept| Some(kept.stamp) == before)
+            .cloned();
+        if let Some(kept) = known {
+            if kept
+                .folders
+                .iter()
+                .all(|folder| in_place(folder, &mut answers))
+            {
+                found.push(kept);
+            }
+            continue;
+        }
+        #[cfg(test)]
+        JOURNALS_READ.with(|count| count.set(count.get() + 1));
+        let Ok(transaction) = read_journal(path) else {
+            continue;
+        };
+        let moves = moves_of(&transaction);
+        let folders: BTreeSet<&Path> = moves
+            .iter()
+            .flat_map(|(from, to)| [from.parent(), to.parent()])
+            .flatten()
+            .chain((!moves.is_empty()).then_some(Path::new(&transaction.source_scan_root)))
+            .collect();
+        let kept = Arc::new(Kept {
+            stamp: before.unwrap_or(Stamp([0; 7])),
+            folders: folders.into_iter().map(Path::to_path_buf).collect(),
+            transaction_id: transaction.transaction_id.clone(),
+            moves,
+        });
+        // Kept only when the file read is the file looked at, and only for an
+        // ordinary record: the others are proved against the disk each time.
+        if before.is_some() && before == stamp(path) && is_ordinary(dir, &transaction) {
+            KEPT.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(path.clone(), kept.clone());
+        }
+        found.push(kept);
+    }
+    // A journal removed from History is forgotten.
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|path, _| path.parent() != Some(dir) || files.binary_search(path).is_ok());
+    found.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
+    found
+        .iter()
+        .flat_map(|kept| kept.moves.iter().cloned())
+        .collect()
+}
+
+fn is_ordinary(dir: &Path, transaction: &RenameTransaction) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !super::compact_recovery::is_enrolled(dir, &transaction.transaction_id)
+            && !transaction
+                .entries
+                .iter()
+                .any(super::identity::fd_publication_probe::contract::enrolled)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, transaction);
+        true
+    }
+}
+
+/// Whether `folder` is no link to elsewhere now; one that is not there counts
+/// as in place, as in a fresh read. Asked once per call.
+fn in_place(folder: &Path, answers: &mut HashMap<PathBuf, bool>) -> bool {
+    if !folder.is_absolute() {
+        return true;
+    }
+    if let Some(answer) = answers.get(folder) {
+        return *answer;
+    }
+    let answer = match display_read::canonical(folder) {
+        Some(Ok(real)) => real == folder,
+        Some(Err(_)) => true,
+        None => false,
+    };
+    answers.insert(folder.to_path_buf(), answer);
+    answer
+}
+
+#[cfg(test)]
+#[path = "applied_moves_tests.rs"]
+mod tests;
