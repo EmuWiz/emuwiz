@@ -486,7 +486,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // history; the archive path sub-select is by that archive's own id.
     // 39 since the source-folder record removal moved to
     // database/source_records_removal.rs (its select and delete went with it).
-    ("database.rs", 39),
+    // +1: the places of the saved games of a check (read only, `games_now_share_a_place`, by
+    // path and id, installed games excluded).
+    ("database.rs", 40),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),

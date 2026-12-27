@@ -2605,7 +2605,14 @@ fn screen_pool(
         changed: Vec::new(),
     };
     let db = Database::open_read_only(database_path).map_err(|e| set_failure(e.to_string()))?;
-    let library = db.load_archives().map_err(|e| set_failure(e.to_string()))?;
+    // The places only: the saved identity reports are most of what a large
+    // library holds, and a preview never reads them.
+    let library = db
+        .load_archives_without_reports()
+        .map_err(|e| set_failure(e.to_string()))?;
+    // The size-of-the-library work of a preview, done once for the set's
+    // catalogues instead of once for each.
+    let library = super::library_verification::LibraryView::new(&library);
     reuse_saved_hashes(&db, rows, hash_cache);
     let by_path: HashMap<&Path, i64> = rows.iter().map(|(id, p)| (p.as_path(), *id)).collect();
     let mut screen = PoolScreen {
@@ -2866,6 +2873,20 @@ fn run_pool_set(
     // that fails leaves the others saved.
     let mut verified: BTreeSet<i64> = BTreeSet::new();
     let mut save_failed: BTreeMap<i64, String> = BTreeMap::new();
+    // The library is read once for the set's saves, not once for each
+    // catalogue saved (measured: that was 2.9 GB of reads for 100 games).
+    // Each save still checks the library against this view inside its own
+    // write transaction, so a change since then refuses that save.
+    let save_rows = (!to_save.is_empty())
+        .then(|| {
+            Database::open_read_only(database_path)
+                .and_then(|db| db.load_archives_without_reports())
+                .ok()
+        })
+        .flatten();
+    let save_view = save_rows
+        .as_deref()
+        .map(super::library_verification::LibraryView::new);
     for (index, chosen) in &to_save {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -2881,14 +2902,22 @@ fn run_pool_set(
             )
             .collect();
         let saved = resolve(&catalogue.source_id)
-            .and_then(|resolved| {
-                preview_rows_verification(
+            .and_then(|resolved| match &save_view {
+                Some(view) => preview_rows_verification_in(
                     resolved,
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     chosen.clone(),
                     remote_rows(group),
-                )
+                    view,
+                ),
+                None => preview_rows_verification(
+                    resolved,
+                    database_path.to_path_buf(),
+                    group.platform.clone(),
+                    chosen.clone(),
+                    remote_rows(group),
+                ),
             })
             .and_then(|preview| {
                 if preview.sha256 != screen.shas[*index] {

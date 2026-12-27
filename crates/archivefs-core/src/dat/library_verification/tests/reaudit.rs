@@ -634,6 +634,32 @@ fn a_run_only_touches_rows_in_its_plan() {
 
 #[test]
 fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
+    // The games the set would save keep changing: their system moves under
+    // the run. (Games added elsewhere in the library do not stop it: see the
+    // next test.)
+    let f = Fixture::legacy_library(2);
+    let report = f
+        .reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|p| {
+            if matches!(p, ReauditProgress::Audit(DatAuditProgress::Hashing { .. })) {
+                rusqlite::Connection::open(&f.db)
+                    .unwrap()
+                    .execute_batch("UPDATE platform_assignments SET platform = 'Amiga'")
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    assert!(
+        matches!(&report.stopped, Some(ReauditStop::Interrupted(reason)) if reason.contains("membership")),
+        "{report:?}"
+    );
+    assert_eq!((report.saved, report.not_reached), (0, 2));
+    assert!(f.statuses().values().all(|s| *s == Status::MissingProof));
+}
+
+/// Games added to the library outside the set during a run cannot harm what
+/// the set saves, so the set is saved as usual.
+#[test]
+fn games_added_elsewhere_in_the_library_during_a_run_do_not_stop_it() {
     let f = Fixture::legacy_library(2);
     let next = Cell::new(100);
     let report = f
@@ -644,12 +670,8 @@ fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
             }
         })
         .unwrap();
-    assert!(
-        matches!(&report.stopped, Some(ReauditStop::Interrupted(reason)) if reason.contains("membership")),
-        "{report:?}"
-    );
-    assert_eq!((report.saved, report.not_reached), (0, 2));
-    assert!(f.statuses().values().all(|s| *s == Status::MissingProof));
+    assert!(report.stopped.is_none(), "{report:?}");
+    assert_eq!(report.saved, 2, "{report:?}");
 }
 
 // ---- Eligible, not applicable, skipped: every saved result counted once ----

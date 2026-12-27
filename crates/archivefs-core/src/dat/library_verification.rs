@@ -1,6 +1,6 @@
 //! Bounded library verification over the existing catalogue resolver and audit engine.
 //! No platform discovery, folder-walk fallback, media conversion or set-completeness claim.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,22 +70,83 @@ fn membership(rows: &[PersistedArchive]) -> Vec<VerificationMember> {
     members
 }
 
+/// What a preview needs to know about the whole library, worked out once.
+/// Every catalogue of a set is previewed against the same library, and this
+/// is the part of that work that is the size of the library, not of the set:
+/// a pass over every row for its path count, a sorted copy of every row for
+/// the membership guard, and a scan for the set's own rows. Built once per
+/// set, it takes a preview of a small set from about 0.8 s to the time its own
+/// games need.
+pub struct LibraryView<'a> {
+    rows: &'a [PersistedArchive],
+    path_counts: BTreeMap<PathBuf, usize>,
+    members: std::sync::Arc<Vec<VerificationMember>>,
+    by_id: HashMap<i64, usize>,
+}
+
+impl<'a> LibraryView<'a> {
+    pub fn new(rows: &'a [PersistedArchive]) -> Self {
+        let mut path_counts = BTreeMap::new();
+        for row in rows {
+            *path_counts
+                .entry(row.absolute_path.clone())
+                .or_insert(0usize) += 1;
+        }
+        let mut by_id = HashMap::with_capacity(rows.len());
+        for (position, row) in rows.iter().enumerate() {
+            by_id.entry(row.id).or_insert(position);
+        }
+        Self {
+            rows,
+            path_counts,
+            members: std::sync::Arc::new(membership(rows)),
+            by_id,
+        }
+    }
+}
+
 /// A preview-bound membership guard; its fields cannot be widened by callers.
 #[derive(Debug)]
 pub struct VerificationScope {
-    members: Vec<VerificationMember>,
+    members: std::sync::Arc<Vec<VerificationMember>>,
+    /// For a check of chosen games: the id, place and system of exactly the
+    /// games that can receive a result. The save compares these rows, looked
+    /// up by id, and nothing else of the library: a game that is not saved
+    /// cannot be harmed by the save, so it is not read.
+    saved: Option<Vec<VerificationMember>>,
     eligible: BTreeMap<PathBuf, i64>,
     platform: String,
     source_id: String,
     pub(crate) catalogue_sha256: String,
 }
 impl VerificationScope {
+    /// The games a save of a check of chosen games writes to (their ids), when
+    /// only those need to be compared; `None` compares the whole library.
+    pub(crate) fn saved_ids(&self) -> Option<Vec<i64>> {
+        self.saved
+            .as_ref()
+            .map(|saved| saved.iter().map(|member| member.id).collect())
+    }
+
+    /// The places of those games.
+    pub(crate) fn saved_places(&self) -> Vec<(i64, PathBuf)> {
+        self.saved
+            .iter()
+            .flatten()
+            .map(|member| (member.id, member.path.clone()))
+            .collect()
+    }
+
     pub(crate) fn validate(
         &self,
         rows: &[PersistedArchive],
         outcome: &DatAuditOutcome,
     ) -> Result<(), String> {
-        if membership(rows) != self.members {
+        let unchanged = match &self.saved {
+            Some(saved) => membership(rows) == *saved,
+            None => membership(rows) == *self.members,
+        };
+        if !unchanged {
             return Err(
                 "Library membership changed. Preview again; no verification results were saved."
                     .into(),
@@ -482,7 +543,7 @@ pub fn preview_rows_verification_in(
     platform: String,
     rows: BTreeMap<i64, PathBuf>,
     remote: BTreeSet<i64>,
-    library: &[PersistedArchive],
+    library: &LibraryView<'_>,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
         resolved,
@@ -517,7 +578,7 @@ fn preview_verification(
     database_path: PathBuf,
     platform: String,
     population: VerificationPopulation,
-    library: Option<&[PersistedArchive]>,
+    library: Option<&LibraryView<'_>>,
 ) -> Result<VerificationPreview, String> {
     let collection = match &population {
         VerificationPopulation::Platform { collection, .. } => collection.clone(),
@@ -600,20 +661,20 @@ fn preview_verification(
     };
     let header_kind = super::header_match::header_kind_for_platform(&platform);
     let loaded;
-    let rows: &[PersistedArchive] = match library {
+    let built;
+    let view: &LibraryView<'_> = match library {
         Some(library) => library,
         None => {
             let db = Database::open_read_only(&database_path).map_err(|e| e.to_string())?;
-            loaded = db.load_archives().map_err(|e| e.to_string())?;
-            &loaded
+            loaded = db
+                .load_archives_without_reports()
+                .map_err(|e| e.to_string())?;
+            built = LibraryView::new(&loaded);
+            &built
         }
     };
-    let mut path_counts = BTreeMap::new();
-    for row in rows {
-        *path_counts
-            .entry(row.absolute_path.clone())
-            .or_insert(0usize) += 1;
-    }
+    let rows = view.rows;
+    let path_counts = &view.path_counts;
     let mut preview = VerificationPreview {
         platform: platform.clone(),
         catalogue_name: parsed
@@ -665,7 +726,8 @@ fn preview_verification(
         remote_skipped: RemoteCount::default(),
         remote_included: RemoteCount::default(),
         scope: VerificationScope {
-            members: membership(rows),
+            members: view.members.clone(),
+            saved: None,
             eligible: BTreeMap::new(),
             platform: platform.clone(),
             source_id: resolved.source_id.clone(),
@@ -685,7 +747,22 @@ fn preview_verification(
     let mut remote_files = BTreeSet::new();
     preview.request.dat_path = frozen;
     preview.request.platform = Some(platform);
-    for row in rows {
+    // A population of chosen rows looks at those rows only, in library order
+    // (the order the exclusions are reported in); any other population looks
+    // at every row.
+    let positions: Vec<usize> = match &chosen_rows {
+        Some(chosen) => {
+            let mut found: Vec<usize> = chosen
+                .keys()
+                .filter_map(|id| view.by_id.get(id).copied())
+                .collect();
+            found.sort_unstable();
+            found
+        }
+        None => (0..rows.len()).collect(),
+    };
+    for position in positions {
+        let row = &rows[position];
         if let Some((id, path)) = &single {
             if row.id != *id {
                 continue;
@@ -895,6 +972,26 @@ fn preview_verification(
             }
             preview.fingerprints.insert(path.clone(), metadata);
         }
+    }
+    if preview.rows_population {
+        let mut saved: Vec<VerificationMember> = Vec::new();
+        for id in preview.scope.eligible.values() {
+            // A game that can receive a result but is not in the library view
+            // cannot be guarded: refuse, never skip it.
+            let Some(position) = view.by_id.get(id) else {
+                return Err(
+                    "A game to be checked is no longer in the library. Nothing was checked.".into(),
+                );
+            };
+            let row = &view.rows[*position];
+            saved.push(VerificationMember {
+                id: row.id,
+                path: row.absolute_path.clone(),
+                platform: row.platform.clone(),
+            });
+        }
+        saved.sort();
+        preview.scope.saved = Some(saved);
     }
     Ok(preview)
 }
@@ -1117,8 +1214,13 @@ impl VerificationPreview {
         if self.reads_nothing() {
             return self.nothing_to_read(cancel);
         }
+        // No library read here before the audit: the save below checks the
+        // library's membership against this preview inside its own write
+        // transaction ([`VerificationScope::validate`]), which is the check
+        // that counts. Reading the whole library again first only failed
+        // earlier, and cost a read of it for every catalogue saved.
         let evaluated =
-            self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, true)?;
+            self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, false)?;
         for path in self.scope.eligible.keys() {
             let read = evaluated
                 .projection
@@ -1281,10 +1383,12 @@ impl VerificationPreview {
         check_membership: bool,
     ) -> Result<Evaluated, String> {
         self.validate_inputs(cancel)?;
-        if check_membership {
+        // A check of chosen games compares only the games it saves, inside the
+        // save's own transaction: no read of the whole library first.
+        if check_membership && self.scope.saved.is_none() {
             let db = Database::open_read_only(&self.database_path).map_err(|e| e.to_string())?;
             let rows = db.load_archives().map_err(|e| e.to_string())?;
-            if membership(&rows) != self.scope.members {
+            if membership(&rows) != *self.scope.members {
                 return Err("Library membership changed. Preview again.".into());
             }
         }

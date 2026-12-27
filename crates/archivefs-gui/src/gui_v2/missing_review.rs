@@ -287,6 +287,54 @@ fn group_number(n: usize) -> String {
 
 // ---- UI side -------------------------------------------------------------
 
+/// The games of one kind as a result card: counts by system, and the lines grouped
+/// by system so a long list can be searched and saved instead of scrolled through.
+fn missing_card(entries: &[&ForgetMissingEntry]) -> crate::ui::result_card::Summary {
+    use crate::ui::result_card::{Group, Summary};
+    let mut by_system: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for entry in entries {
+        let system = entry
+            .platform
+            .as_deref()
+            .map(|id| archivefs_core::platform::display_name_for(id).to_string())
+            .unwrap_or_else(|| "No system".to_string());
+        by_system.entry(system).or_default().push(format!(
+            "{} — {} ({} Storage: {}. Last seen in the catalogue {}.)",
+            entry.display_name,
+            entry.absolute_path.display(),
+            entry.reason,
+            source_state_label(entry.source_health),
+            entry.last_seen_at
+        ));
+    }
+    let mut systems: Vec<_> = by_system.into_iter().collect();
+    // The biggest first, then by name.
+    systems.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    Summary {
+        headline: format!(
+            "{} in {}",
+            plural(entries.len()),
+            systems_word(systems.len())
+        ),
+        outcomes: systems
+            .iter()
+            .map(|(system, lines)| (system.clone(), lines.len()))
+            .collect(),
+        groups: systems
+            .into_iter()
+            .map(|(title, lines)| Group { title, lines })
+            .collect(),
+    }
+}
+
+fn systems_word(count: usize) -> String {
+    if count == 1 {
+        "1 system".to_string()
+    } else {
+        format!("{count} systems")
+    }
+}
+
 /// What Forget on this page removes: confirmed missing entries and entries
 /// listed twice.
 pub(super) fn forgettable(plan: &ForgetMissingPlan) -> usize {
@@ -594,28 +642,10 @@ impl App {
                     .default_open(class == MissingClassification::ConfirmedMissing)
                     .show(ui, |ui| {
                         ui.label(why);
-                        for entry in &entries {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(&entry.display_name).strong());
-                                if let Some(platform) = &entry.platform {
-                                    ui.label(format!("· {}", archivefs_core::platform::display_name_for(platform)));
-                                }
-                            });
-                            ui.small(format!("Last known path: {}", entry.absolute_path.display()));
-                            ui.collapsing(format!("Why — {}", entry.display_name), |ui| {
-                                ui.label(&entry.reason);
-                                ui.label(format!("Source folder: {}", entry.source_path.display()));
-                                ui.label(format!("Last seen in catalogue: {}", entry.last_seen_at));
-                                ui.label(format!("Historically recorded missing: {}", entry.historical_missing_at.as_deref().unwrap_or("never")));
-                                ui.label(format!("Storage/scan observation: {}", source_state_label(entry.source_health)));
-                                if let Some(ev) = &entry.evidence {
-                                    ui.monospace(format!(
-                                        "scan #{} · source generation {} · recorded {}",
-                                        ev.scan_run_id, ev.source_generation, ev.missing_recorded_at
-                                    ));
-                                }
-                            });
-                        }
+                        // Counts by system, the games behind one collapsed disclosure that
+                        // can be searched and saved, never one endless list.
+                        let card = missing_card(&entries);
+                        crate::ui::result_card::show(ui, ("missing_card", title), &card, false);
                     });
             }
             let confirmed = forgettable(&plan);

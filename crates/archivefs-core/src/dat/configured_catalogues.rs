@@ -178,6 +178,7 @@ pub fn configured_catalogues_among(
             needs_system: false,
         });
     }
+    super::catalogue_selection::save_digests();
     rows
 }
 
