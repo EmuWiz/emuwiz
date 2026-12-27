@@ -2436,7 +2436,7 @@ mod tests {
                     true,
                     false,
                     &mut |_, _, _, _| None,
-                    &mut super::try_it_now::TryItNowState::default(),
+                    &mut super::super::try_it_now::TryItNowState::default(),
                 );
                 actions.preview |= found.preview;
                 actions.apply |= found.apply;
@@ -2474,7 +2474,7 @@ mod tests {
                             true,
                             false,
                             &mut |_, _, _, _| None,
-                            &mut super::try_it_now::TryItNowState::default(),
+                            &mut super::super::try_it_now::TryItNowState::default(),
                         );
                     });
             });
