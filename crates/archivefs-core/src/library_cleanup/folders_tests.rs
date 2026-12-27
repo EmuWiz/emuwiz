@@ -490,16 +490,11 @@ fn a_separate_copy_is_never_combined_as_a_move() {
         journal_dir: journals,
     };
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let last_scan = db.last_scan_run_id_for_tests();
     assert!(
-        reconcile_proven_moves_after_scan(
-            &mut db,
-            &gate,
-            &places,
-            db.last_scan_run_id_for_tests(),
-            &cancel
-        )
-        .unwrap()
-        .is_none()
+        reconcile_proven_moves_after_scan(&mut db, &gate, &places, last_scan, &cancel)
+            .unwrap()
+            .is_none()
     );
     assert_eq!(records(&db), 2);
     let list = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();
