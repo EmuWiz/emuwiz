@@ -1657,6 +1657,11 @@ impl App {
         if actions.undo {
             self.rename_rule.start_undo();
         }
+        if actions.refresh_romm {
+            self.start_romm_library_operation(
+                crate::gui_v2::romm_library::RommLibraryOperation::Refresh,
+            );
+        }
         if actions.finish_pending {
             self.rename_rule.start_finish_pending();
         }
@@ -1868,6 +1873,8 @@ pub(super) struct CardActions {
     pub rechoose: bool,
     /// "Finish pending artwork and game list updates".
     pub finish_pending: bool,
+    /// Read RomM's list again before renaming.
+    pub refresh_romm: bool,
     /// "Check these N games": check exactly the games waiting for a check.
     pub check_games: bool,
     /// "Open DAT Catalogues": no installed catalogue names these games.

@@ -27,6 +27,8 @@ pub(super) struct PermissionCheck {
     /// What they wait for, in words.
     pub waits_for: String,
     looked: Option<std::time::Instant>,
+    /// The day EmuWiz last read RomM's list, when it ever did.
+    pub romm_read_on: Option<String>,
     /// The waiting count was read once for this page.
     pub checked: bool,
 }
@@ -71,6 +73,10 @@ impl RuleState {
     pub(super) fn start_permission_check(&mut self) {
         let moves = moves_of(self);
         self.permissions.report = None;
+        self.permissions.romm_read_on = (!cfg!(test))
+            .then(follow::romm_list_read_at)
+            .flatten()
+            .map(archivefs_core::identity_source::romm::continuity::read_on);
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
         if cfg!(test) {
             // Tests need no worker: the check only reads.
@@ -216,6 +222,19 @@ pub(super) fn show_check(ui: &mut egui::Ui, state: &mut RuleState, files: &str) 
         format!("Rename {files} now, finish artwork and game lists later")
     };
     (label, true)
+}
+
+/// How old the RomM list is that a rename's RomM forecast is made from, with
+/// the choice to read it again first. `true` when that was chosen.
+pub(super) fn show_romm_age(ui: &mut egui::Ui, read_on: Option<&str>) -> bool {
+    let Some(day) = read_on else {
+        return false;
+    };
+    ui.add_space(6.0);
+    ui.label(format!(
+        "What RomM will do with these games is predicted from its list as EmuWiz read it on {day}. If games were renamed or RomM scanned since, refresh that list first."
+    ));
+    ui.button("Refresh RomM's list first").clicked()
 }
 
 /// "Finish pending updates" line for the result box.
