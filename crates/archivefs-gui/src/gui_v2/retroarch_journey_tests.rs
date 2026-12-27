@@ -231,6 +231,7 @@ fn child_entry() {
     };
     let scenario = std::env::var(SCENARIO).unwrap();
     let root = PathBuf::from(root);
+    archivefs_core::test_environment::assert_child_is_confined_to(&root);
     let fixture = VerifiedGameFixture::reopen(&root).unwrap();
     let cheats = root.join("cheats");
     let record = root.join("retroarch/record");
