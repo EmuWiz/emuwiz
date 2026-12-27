@@ -267,6 +267,12 @@ fn arcade_machine_verified_note(outcome: &DatAuditOutcome, local_path: &str) -> 
     }
     if let Some(found) = super::daphne_playability::check(path) {
         parts.push(found.line());
+    } else if outcome
+        .platform
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("daphne"))
+    {
+        parts.push(super::daphne_playability::nothing_found_line());
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }

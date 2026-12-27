@@ -96,7 +96,13 @@ fn parse_framefile(text: &str) -> (Option<String>, BTreeSet<String>) {
         let first = parts.next().unwrap_or("");
         let second = parts.next();
         match second {
-            Some(file) if first.chars().all(|c| c.is_ascii_digit()) => {
+            Some(file)
+                if first
+                    .trim_start_matches('-')
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                    && !first.trim_start_matches('-').is_empty() =>
+            {
                 names.insert(file.to_string());
             }
             None if i == 0 || dir.is_none() && names.is_empty() => {
@@ -106,6 +112,13 @@ fn parse_framefile(text: &str) -> (Option<String>, BTreeSet<String>) {
         }
     }
     (dir, names)
+}
+
+/// The line for a Daphne game that has no laserdisc folder and no framefile
+/// at all.
+pub fn nothing_found_line() -> String {
+    "ROM contents verified, but it may not start: no framefile and no video files found for it."
+        .into()
 }
 
 /// Read what a game's laserdisc files look like. `None` when the archive is
@@ -180,6 +193,12 @@ mod tests {
         let found = check(&root.join("roms/lair.zip")).unwrap();
         assert!(found.files_present(), "{found:?}");
         assert!(found.line().contains("Not yet confirmed to play"));
+    }
+
+    #[test]
+    fn a_negative_frame_number_still_names_its_video() {
+        let (_, names) = parse_framefile("-9 ace.m2v\n");
+        assert!(names.contains("ace.m2v"));
     }
 
     #[test]
