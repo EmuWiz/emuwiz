@@ -643,9 +643,7 @@ fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
             if matches!(p, ReauditProgress::Audit(DatAuditProgress::Hashing { .. })) {
                 rusqlite::Connection::open(&f.db)
                     .unwrap()
-                    .execute_batch(
-                        "UPDATE platform_assignments SET platform = 'Amiga'",
-                    )
+                    .execute_batch("UPDATE platform_assignments SET platform = 'Amiga'")
                     .unwrap();
             }
         })
