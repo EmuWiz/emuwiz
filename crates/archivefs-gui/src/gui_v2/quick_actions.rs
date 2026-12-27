@@ -233,7 +233,9 @@ fn quick_actions_menu_with(
             && super::library_cleanup_ui::available()
             && ui
                 .add(
+                    // Menus draw buttons without a frame unless asked.
                     egui::Button::new(egui::RichText::new("Clean Up Library").size(18.0))
+                        .frame(true)
                         .fill(palette::PRIMARY_ACTION)
                         .corner_radius(10)
                         .min_size(egui::vec2(width.min(320.0), 44.0)),

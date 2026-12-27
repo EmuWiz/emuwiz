@@ -291,7 +291,12 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                 Stage::Looking => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(if state.everywhere {
+                        let looked = state.looked_at.load(Ordering::Relaxed);
+                        ui.label(if looked == 0 {
+                            "Reading your library's records and where their games went… (on a \
+                             large library this takes a minute or two)"
+                                .to_string()
+                        } else if state.everywhere {
                             format!(
                                 "Looking through every game folder for empty ones… ({} folders \
                                  looked at; on large drives this takes a while)",
