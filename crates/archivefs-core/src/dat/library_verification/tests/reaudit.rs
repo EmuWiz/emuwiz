@@ -1178,6 +1178,7 @@ fn review_a_catalogue_that_fails_mid_group_accounts_for_every_row_once() {
     // keep the copy frozen at the start, so it is the file's digest that
     // refuses the next set, and the catalogue is looked up afresh after that.
     let catalogue_file = f.resolved().backing_path;
+    let catalogue_bytes = std::fs::read(&catalogue_file).unwrap();
     let report = run_reaudit(
         &f.db,
         &plan,
@@ -1202,6 +1203,9 @@ fn review_a_catalogue_that_fails_mid_group_accounts_for_every_row_once() {
         },
     )
     .unwrap();
+    // Put the file back: the checks below read the library's saved state
+    // against it.
+    std::fs::write(&catalogue_file, &catalogue_bytes).unwrap();
     assert_eq!(report.planned, 5);
     assert_eq!(
         (report.verified, report.saved, report.sets_saved),
@@ -1241,6 +1245,7 @@ fn review_rows_skipped_with_their_catalogue_keep_a_saved_reason() {
     // keep the copy frozen at the start, so it is the file's digest that
     // refuses the next set, and the catalogue is looked up afresh after that.
     let catalogue_file = f.resolved().backing_path;
+    let catalogue_bytes = std::fs::read(&catalogue_file).unwrap();
     let report = run_reaudit(
         &f.db,
         &plan,
@@ -1265,6 +1270,7 @@ fn review_rows_skipped_with_their_catalogue_keep_a_saved_reason() {
         },
     )
     .unwrap();
+    std::fs::write(&catalogue_file, &catalogue_bytes).unwrap();
     assert_eq!(report.not_checked.len(), 3, "{report:?}");
     let mut saved_reasons: Vec<i64> = f.notes().iter().map(|n| n.archive_id).collect();
     saved_reasons.sort();
