@@ -27,6 +27,17 @@ EVERYTHING_PREFIXES = (".cargo/", "assets/", "tests/", "scripts/", "third_party/
 NO_CRATE_PREFIXES = ("docs/", ".github/")
 
 
+def loose(text):
+    """The package name and every `path = "..."` of a Cargo.toml, found line by line (used only when tomllib cannot parse it)."""
+    import re
+    m = re.search(r'^\[package\]\s*$(.*?)(?=^\[|\Z)', text, re.M | re.S)
+    name = re.search(r'^name\s*=\s*"([^"]+)"', m.group(1) if m else text, re.M)
+    if not name:
+        sys.exit("affected-crates: cannot read a package name from a Cargo.toml")
+    deps = {f"p{i}": {"path": p} for i, p in enumerate(re.findall(r'\bpath\s*=\s*"([^"]+)"', text))}
+    return {"package": {"name": name.group(1)}, "dependencies": deps}
+
+
 def load_members(root):
     with open(os.path.join(root, "Cargo.toml"), "rb") as f:
         ws = tomllib.load(f).get("workspace", {})
@@ -36,7 +47,11 @@ def load_members(root):
             toml = os.path.join(d, "Cargo.toml")
             if os.path.isfile(toml):
                 with open(toml, "rb") as f:
-                    pkg = tomllib.load(f)
+                    raw = f.read()
+                try:
+                    pkg = tomllib.loads(raw.decode())
+                except tomllib.TOMLDecodeError:
+                    pkg = loose(raw.decode())  # cargo accepts newer TOML than tomllib: read only what we need
                 members[os.path.relpath(d, root)] = (pkg["package"]["name"], pkg)
     return members
 
