@@ -258,6 +258,35 @@ pub fn isolate_process_environment() {
     });
 }
 
+/// What a changed sentinel file does and does not show. The file changing is a
+/// fact; who changed it is not known here: tests run with `HOME` and the XDG and
+/// `EMUWIZ_*` folders redirected into a private tree, so a test would have to
+/// bypass that to reach the real file, while a running EmuWiz (renaming, scanning,
+/// saving settings) changes the same file in the ordinary way.
+fn changed_sentinel_notice(
+    path: &Path,
+    before: Option<(u64, std::time::SystemTime)>,
+    after: Option<(u64, std::time::SystemTime)>,
+) -> String {
+    let what = match (before, after) {
+        (None, Some((size, _))) => format!("appeared ({size} bytes)"),
+        (Some(_), None) => "was removed".to_string(),
+        (Some((was, _)), Some((now, _))) if was != now => {
+            format!("changed size, {was} to {now} bytes")
+        }
+        _ => "was written to (same size, newer modification time)".to_string(),
+    };
+    format!(
+        "!!! TEST ISOLATION NOTICE: {} {what} while the tests ran. This alone does NOT \
+         show that a test wrote to it: these tests use a private home and private \
+         EmuWiz folders, and an EmuWiz running at the same time changes this file in \
+         the ordinary way. To settle it, run the same tests where no EmuWiz is running \
+         (a disposable profile or CI); if this notice does not appear there, it was \
+         concurrent use.",
+        path.display()
+    )
+}
+
 extern "C" fn finish_isolation() {
     let Some(Some(isolation)) = ISOLATION.get() else {
         return;
@@ -266,13 +295,9 @@ extern "C" fn finish_isolation() {
         return;
     }
     for (path, before) in &isolation.sentinels {
-        if stat(path) != *before {
-            eprintln!(
-                "\n!!! TEST ISOLATION WARNING: {} changed while the tests ran. \
-                 Either a test reached the real home (a bug) or EmuWiz itself \
-                 was running at the same time.\n",
-                path.display()
-            );
+        let after = stat(path);
+        if after != *before {
+            eprintln!("\n{}\n", changed_sentinel_notice(path, *before, after));
         }
     }
     // Only ever remove the tree this process created: a real directory (never a
@@ -705,6 +730,23 @@ macro_rules! install_test_environment {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_changed_sentinel_is_reported_as_a_change_not_as_a_test_breach() {
+        let now = std::time::SystemTime::now();
+        let path = Path::new("/home/user/.local/share/archivefs/library.sqlite3");
+        let written = changed_sentinel_notice(path, Some((10, now)), Some((10, now)));
+        let grown = changed_sentinel_notice(path, Some((10, now)), Some((99, now)));
+        for text in [&written, &grown] {
+            assert!(text.contains("library.sqlite3"), "{text}");
+            assert!(text.contains("does NOT show that a test wrote"), "{text}");
+            assert!(text.contains("EmuWiz running at the same time"), "{text}");
+            assert!(!text.contains("(a bug)"), "{text}");
+        }
+        assert!(grown.contains("10 to 99 bytes"), "{grown}");
+        assert!(changed_sentinel_notice(path, None, Some((5, now))).contains("appeared"));
+        assert!(changed_sentinel_notice(path, Some((5, now)), None).contains("was removed"));
+    }
     use super::*;
     use std::path::Path;
 
