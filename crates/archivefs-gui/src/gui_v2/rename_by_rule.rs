@@ -521,6 +521,9 @@ pub(super) struct RuleState {
     pub with_folder: bool,
     /// History id of the last Apply on this page, for its one Undo.
     pub last_transaction: Vec<String>,
+    /// What that Apply renamed, in words, shown beside its Undo button so the
+    /// button always says which rename it puts back, whatever system is open.
+    pub last_rename_words: String,
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
@@ -953,6 +956,7 @@ impl RuleState {
                         self.undone_transactions
                             .extend(self.last_transaction.iter().cloned());
                         self.last_transaction.clear();
+                        self.last_rename_words.clear();
                         self.rows.clear();
                         return Some(std::mem::take(&mut self.last_paths));
                     }
@@ -986,6 +990,7 @@ impl RuleState {
             }
         }
         self.last_transaction = ids;
+        self.last_rename_words = self.describe_rename(&renamed);
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
@@ -1201,6 +1206,36 @@ impl RuleState {
         self.last_transaction
             .retain(|id| !undone.contains(id.as_str()));
         self.last_transaction.len() != before
+    }
+
+    /// "12 games on Commodore Amiga, renamed at 01:23": what an Undo of the
+    /// last Apply puts back.
+    fn describe_rename(&self, renamed: &[std::path::PathBuf]) -> String {
+        let systems: std::collections::BTreeSet<String> = renamed
+            .iter()
+            .map(|path| self.platform_of(path))
+            .filter(|platform| !platform.is_empty())
+            .map(archivefs_core::platform::display_name_for)
+            .collect();
+        let on = match systems.len() {
+            0 => String::new(),
+            1..=3 => format!(" on {}", systems.into_iter().collect::<Vec<_>>().join(", ")),
+            many => format!(" on {many} systems"),
+        };
+        let (now, zone) = match time::OffsetDateTime::now_local() {
+            Ok(now) => (now, ""),
+            Err(_) => (time::OffsetDateTime::now_utc(), " UTC"),
+        };
+        format!(
+            "{}{on}, renamed at {:02}:{:02}{zone}",
+            if renamed.len() == 1 {
+                "1 game".to_owned()
+            } else {
+                format!("{} games", renamed.len())
+            },
+            now.hour(),
+            now.minute()
+        )
     }
 
     pub fn start_undo(&mut self) {
@@ -1682,6 +1717,7 @@ impl super::App {
         }
         if undo {
             self.rename_rule.last_transaction = vec![shown.transaction_id.clone()];
+            self.rename_rule.last_rename_words = "the interrupted rename you chose".into();
             self.interrupted_renames.clear();
             self.interrupted_rename_shown = 0;
             self.interrupted_rename_undoing = true;

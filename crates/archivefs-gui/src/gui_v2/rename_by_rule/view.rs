@@ -266,6 +266,12 @@ fn progress_and_result(
                     actions.finish_pending = true;
                 }
                 if !state.last_transaction.is_empty() {
+                    if !state.last_rename_words.is_empty() {
+                        ui.label(format!(
+                            "Undo this rename puts back: {}. It covers every system in it, not only the one open now.",
+                            state.last_rename_words
+                        ));
+                    }
                     ui.add_enabled_ui(!busy, |ui| {
                         if page_kit::secondary_button(ui, "Undo this rename").clicked() {
                             actions.undo = true;
