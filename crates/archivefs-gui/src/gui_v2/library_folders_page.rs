@@ -396,6 +396,39 @@ impl App {
                 super::cleanup_folders_ui::open(ui.ctx());
             }
         });
+        // Links to folders elsewhere that the last scan did not follow: each
+        // can be added as a game folder of its own, in one click.
+        let mut add_linked = None;
+        if !self.library.folder_links_not_followed.is_empty() {
+            page_kit::card_frame(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Folders that lead somewhere else were not scanned")
+                        .size(page_kit::H3)
+                        .strong(),
+                );
+                ui.label(
+                    "These folders inside your game folders are links to folders in another \
+                     place. EmuWiz follows a link that is a system folder directly in a game \
+                     folder; these are deeper, so their games are not in your library yet. \
+                     Add the folder a link leads to as a game folder to include its games; \
+                     nothing is moved or copied.",
+                );
+                for (link, target) in &self.library.folder_links_not_followed {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{} leads to {}", link.display(), target.display()));
+                        if ui
+                            .button(format!("Add {} as a game folder", target.display()))
+                            .clicked()
+                        {
+                            add_linked = Some(target.clone());
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(folder) = add_linked {
+            self.add_folder(folder);
+        }
         // What comes next after a scan that found games; the buttons are here
         // so the person is never left on a result with nowhere to go.
         let mut next_step = None;

@@ -898,6 +898,9 @@ pub(super) struct Library {
     /// complete, only descriptions and pictures from it are left out.
     pub details_unavailable: bool,
     pub scan_warning: Option<String>,
+    /// `(link, folder it leads to)`: folder links the last scan did not
+    /// follow, each offered as a game folder of its own (Library Folders).
+    pub folder_links_not_followed: Vec<(std::path::PathBuf, std::path::PathBuf)>,
     pub verification: VerificationCounts,
     /// Informational scan detail (archive mounts read), not a warning.
     pub scan_note: Option<String>,

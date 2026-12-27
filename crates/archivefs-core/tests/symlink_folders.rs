@@ -150,7 +150,10 @@ fn games_in_a_linked_folder_on_another_drive_are_listed_under_the_link() {
 fn switched_off_a_folder_link_is_reported_with_its_destination_and_not_walked() {
     let f = Fixture::new();
     f.file("nvme/gb/One.gb", 1);
-    f.link("source/ps4", f.p("nvme/gb"));
+    // Deeper than a system folder (one directly in the game folder is always
+    // followed: tests/system_folder_links.rs).
+    fs::create_dir_all(f.p("source/sony")).unwrap();
+    f.link("source/sony/ps4", f.p("nvme/gb"));
     let config = f.config(&["source"]);
     let discovery = ArchiveScanner::new(&config)
         .with_folder_links(false)
@@ -160,7 +163,7 @@ fn switched_off_a_folder_link_is_reported_with_its_destination_and_not_walked() 
     assert_eq!(
         outcomes(&discovery),
         vec![(
-            f.p("source/ps4"),
+            f.p("source/sony/ps4"),
             LinkOutcome::LinkedFolder {
                 target: f.p("nvme/gb")
             }

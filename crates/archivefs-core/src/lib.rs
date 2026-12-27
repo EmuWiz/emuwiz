@@ -8425,7 +8425,16 @@ impl<'a> ArchiveScanner<'a> {
                 return Followed::File(stored_target, resolved.target);
             }
             Ok(resolved) if resolved.metadata.is_dir() => {
-                if !self.follow_folder_links {
+                // A system folder link directly in a source folder is always
+                // followed (resolved here, once); one found deeper only when
+                // the person switched following on.
+                let system_folder = real == alias
+                    && self
+                        .config
+                        .source_folders
+                        .iter()
+                        .any(|source| scan_links::is_system_folder_link(alias, source));
+                if !self.follow_folder_links && !system_folder {
                     scan_links::LinkOutcome::LinkedFolder {
                         target: resolved.target,
                     }

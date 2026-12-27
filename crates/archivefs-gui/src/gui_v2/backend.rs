@@ -1596,6 +1596,7 @@ pub(super) fn execute(
             let mut scan_note = None;
             let mut scan_stopped_at = None;
             let mut scan_stopped = None;
+            let mut folder_links_not_followed = Vec::new();
             let scan_warning = if scan {
                 let mut send = |progress| {
                     let _ = answers.send(Event::Progress { id, progress });
@@ -1632,6 +1633,9 @@ pub(super) fn execute(
                         Some(note) => format!("{note}\n{said}"),
                         None => said,
                     });
+                }
+                if let Some(done) = summary.as_ref() {
+                    folder_links_not_followed = done.folder_links_not_followed.clone();
                 }
                 summary.as_ref().and_then(scan_warning_text)
             } else {
@@ -1757,6 +1761,7 @@ pub(super) fn execute(
             library.catalogue_verdicts = verdicts;
             library.sources = sources;
             library.scan_warning = scan_warning;
+            library.folder_links_not_followed = folder_links_not_followed;
             library.scan_note = scan_note;
             library.scan_stopped_at = scan_stopped_at;
             library.scan_stopped = scan_stopped;
@@ -2651,6 +2656,22 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
             first.path.display(),
             first.detail.as_deref().unwrap_or("not read"),
             more_text(attention.len()),
+        ));
+    }
+    let links = &summary.folder_links_not_followed;
+    if let Some((link, target)) = links.first() {
+        parts.push(format!(
+            "{} folder{} inside your game folders {} a link to a folder somewhere else, and {} games {} not scanned. Add {} as a game folder on the Library Folders page to include {}. {} leads to {}{}",
+            links.len(),
+            if links.len() == 1 { "" } else { "s" },
+            if links.len() == 1 { "is" } else { "are" },
+            if links.len() == 1 { "its" } else { "their" },
+            if links.len() == 1 { "was" } else { "were" },
+            if links.len() == 1 { "that folder" } else { "those folders" },
+            if links.len() == 1 { "them" } else { "their games" },
+            link.display(),
+            target.display(),
+            more_text(links.len()),
         ));
     }
     if let Some(note) = &summary.arcade_check_note {

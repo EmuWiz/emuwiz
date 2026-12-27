@@ -4539,6 +4539,11 @@ pub struct ScanPersistSummary {
     /// their folder saved, and nothing of that folder marked missing this
     /// time. A further scan picks them up. Never persisted.
     pub changed_during_scan: Vec<PathBuf>,
+    /// `(link, folder it leads to)` for every link to a folder inside a game
+    /// folder that this scan did not follow (one deeper than a system folder,
+    /// with following switched off): its games are not in the library until
+    /// the folder is added as a game folder of its own. Never persisted.
+    pub folder_links_not_followed: Vec<(PathBuf, PathBuf)>,
     /// Direct images that stayed visible but did not receive the source's
     /// platform because that platform/format combination is incompatible.
     pub platform_assignment_warnings: Vec<(PathBuf, String)>,
@@ -12710,6 +12715,7 @@ fn scan_and_persist_folders_transaction(
     let mut counts = ScanRunCounts::default();
     let mut folder_errors = Vec::new();
     let mut changed_during_scan = Vec::new();
+    let mut folder_links_not_followed = Vec::new();
     let mut platform_assignment_warnings = Vec::new();
     let mut preservation_fingerprint_warnings = Vec::new();
     let mut nested_mounts = Vec::new();
@@ -12971,6 +12977,11 @@ fn scan_and_persist_folders_transaction(
                 folder.path.clone(),
                 discovery.links.iter().filter(broken).cloned().collect(),
             ));
+        }
+        for link in &discovery.links {
+            if let crate::scan_links::LinkOutcome::LinkedFolder { target } = &link.outcome {
+                folder_links_not_followed.push((link.link.clone(), target.clone()));
+            }
         }
         if !arcade_complete {
             counts.errors_count += 1;
@@ -13759,6 +13770,7 @@ fn scan_and_persist_folders_transaction(
         counts,
         folder_errors,
         changed_during_scan,
+        folder_links_not_followed,
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,

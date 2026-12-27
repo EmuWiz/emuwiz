@@ -1075,10 +1075,21 @@ pub fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
+/// Whether `link` is a system folder directly inside the source folder
+/// `source`: such a folder link is always followed (a person moving one
+/// system to a faster drive leaves a link in its place). A folder link found
+/// deeper is followed only when [`ScanLinkSettings::follow_folder_links`] is
+/// on. Only where the link is decides: what it leads to is checked by the
+/// ordinary rules (already listed, loops, the same folder twice).
+pub fn is_system_folder_link(link: &Path, source: &Path) -> bool {
+    link.parent() == Some(source)
+}
+
 /// Scanning options for links, kept in `scan_links.toml` in EmuWiz's config
 /// folder (`follow_folder_links = true`). A missing or unreadable file means
 /// the defaults: file links are always followed; folder links are followed
-/// only when switched on.
+/// only when switched on, except a system folder link directly inside a
+/// source folder ([`is_system_folder_link`]), which always is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanLinkSettings {
     pub follow_folder_links: bool,

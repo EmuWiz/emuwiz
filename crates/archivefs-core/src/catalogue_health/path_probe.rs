@@ -414,9 +414,13 @@ impl BoundRoot {
                 return Some(present);
             }
             // A link above the row is a followed folder link only while the
-            // person has following switched on; otherwise a folder that has
-            // become a link proves nothing about the games recorded under it.
-            if !resolved.metadata.is_dir() || !folder_links_followed() {
+            // person has following switched on, or when it is a system folder
+            // directly in the source folder (always followed by the scan);
+            // otherwise a folder that has become a link proves nothing about
+            // the games recorded under it.
+            let system_folder = budget == LINKED_ROOT_BUDGET
+                && crate::scan_links::is_system_folder_link(&prefix, &self.path);
+            if !resolved.metadata.is_dir() || !(system_folder || folder_links_followed()) {
                 return None;
             }
             let inner = BoundRoot::open(&resolved.target)?;
@@ -471,9 +475,13 @@ impl BoundRoot {
                 return Some(resolved.metadata);
             }
             // A link above the row is a followed folder link only while the
-            // person has following switched on; otherwise a folder that has
-            // become a link proves nothing about the games recorded under it.
-            if !resolved.metadata.is_dir() || !folder_links_followed() {
+            // person has following switched on, or when it is a system folder
+            // directly in the source folder (always followed by the scan);
+            // otherwise a folder that has become a link proves nothing about
+            // the games recorded under it.
+            let system_folder = budget == LINKED_ROOT_BUDGET
+                && crate::scan_links::is_system_folder_link(&prefix, &self.path);
+            if !resolved.metadata.is_dir() || !(system_folder || folder_links_followed()) {
                 return None;
             }
             let inner = BoundRoot::open(&resolved.target)?;
