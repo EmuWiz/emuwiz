@@ -484,7 +484,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // whether a scan reads an Xbox disc's title ID again.
     // 41st: a person's title choice keeps the result it was made from in
     // history; the archive path sub-select is by that archive's own id.
-    ("database.rs", 41),
+    // 42nd: the places of the saved games of a check (read only, `games_now_share_a_place`, by
+    // path and id, installed games excluded).
+    ("database.rs", 42),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),
