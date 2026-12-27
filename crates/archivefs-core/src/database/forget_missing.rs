@@ -543,6 +543,22 @@ impl Database {
             .values()
             .map(|archive| (archive.absolute_path.as_path(), *archive))
             .collect();
+        // File names EmuWiz itself renamed into a file the library lists: a
+        // missing entry of that name may be that file before its rename, so
+        // it is a possible move, never "confirmed missing".
+        let renamed_into_listed: HashMap<std::ffi::OsString, (PathBuf, PathBuf)> = self
+            .path
+            .parent()
+            .map(|dir| {
+                crate::catalogue_supersession::applied_renames_from_journals(
+                    &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+                )
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, to)| present_by_path.contains_key(to.as_path()))
+            .filter_map(|(from, to)| Some((from.file_name()?.to_os_string(), (from, to))))
+            .collect();
         let mut counts = ForgetMissingCounts::default();
         let mut entries = Vec::new();
         let mut unconfirmed =
@@ -733,6 +749,26 @@ impl Database {
                         format!(
                             "{}. Connect it and scan again, or confirm that these games are gone",
                             loss.describe()
+                        ),
+                        None,
+                    )
+                }
+                (MissingClassification::ConfirmedMissing, None)
+                    if a.absolute_path
+                        .file_name()
+                        .is_some_and(|name| renamed_into_listed.contains_key(name)) =>
+                {
+                    let (from, to) = a
+                        .absolute_path
+                        .file_name()
+                        .and_then(|name| renamed_into_listed.get(name))
+                        .expect("checked above");
+                    (
+                        MissingClassification::PossiblyMoved,
+                        format!(
+                            "EmuWiz renamed a file of this name ({} to {}), and the library lists that file; review it as a move, not a removal",
+                            from.display(),
+                            to.display()
                         ),
                         None,
                     )
