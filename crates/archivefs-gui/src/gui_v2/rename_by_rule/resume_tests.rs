@@ -353,7 +353,10 @@ fn a_resume_cut_short_anywhere_is_finished_by_the_next_one() {
         assert!(crash_at(&f, &games, Cut::Step(14)));
         let at_stop = tree(&f.root);
         for file in ["nes/d.nes", "nes/d_X.srm"] {
-            assert!(at_stop.contains_key(Path::new(file)), "{file}: {at_stop:?}");
+            assert!(
+                at_stop.contains_key(std::path::Path::new(file)),
+                "{file}: {at_stop:?}"
+            );
         }
         let id = open(&f)[0].id.clone();
         let db = archivefs_core::Database::open_existing(&f.database).unwrap();
