@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub enum KeptBecause {
     LibraryRoot,
     OtherDrive,
+    /// Where this computer connects a drive that is not there now.
+    MountPoint,
     Link,
     HiddenFiles,
     SavesOrEmulator,
@@ -28,8 +30,9 @@ pub enum KeptBecause {
 impl KeptBecause {
     pub fn words(self) -> &'static str {
         match self {
-            Self::LibraryRoot => "it is one of your library folders",
+            Self::LibraryRoot => "it is one of your library folders, or leads to one",
             Self::OtherDrive => "a drive or an archive is connected there",
+            Self::MountPoint => "a drive belongs here and is not connected now",
             Self::Link => "it is a link to another folder",
             Self::HiddenFiles => "it is hidden or holds hidden files",
             Self::SavesOrEmulator => "it belongs to saves or an emulator",
@@ -102,6 +105,8 @@ struct Look<'a> {
     roots: BTreeSet<PathBuf>,
     protected: &'a [PathBuf],
     mounts: BTreeSet<PathBuf>,
+    /// Where drives belong, connected or not.
+    planned: BTreeSet<PathBuf>,
     cancel: &'a AtomicBool,
     progress: &'a dyn Fn(usize),
     found: Found,
@@ -116,6 +121,19 @@ pub fn find(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize),
 ) -> Found {
+    let mounts = mount_points();
+    let planned = planned_mounts(&mounts);
+    search(roots, protected, mounts, planned, cancel, progress)
+}
+
+fn search(
+    roots: &[PathBuf],
+    protected: &[PathBuf],
+    mounts: BTreeSet<PathBuf>,
+    planned: BTreeSet<PathBuf>,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize),
+) -> Found {
     let resolved = |paths: &[PathBuf]| -> Vec<PathBuf> {
         paths
             .iter()
@@ -127,7 +145,8 @@ pub fn find(
     let mut look = Look {
         roots: resolved(roots).into_iter().collect(),
         protected: &protected,
-        mounts: mount_points(),
+        mounts,
+        planned,
         cancel,
         progress,
         found: Found::default(),
@@ -155,9 +174,138 @@ pub fn find(
         {
             continue;
         }
+        // The drive this library folder is on is away: what is there now is
+        // only the place it is connected at.
+        if look
+            .planned
+            .iter()
+            .any(|place| root.starts_with(place) && !look.mounts.contains(place))
+        {
+            look.found.kept.push((root, KeptBecause::MountPoint));
+            continue;
+        }
         look.folder(&root, 0);
     }
     look.found
+}
+
+/// Every place this computer is set up to connect a drive at (fstab, systemd,
+/// autofs). With the drive away such a folder looks empty, and removing it
+/// would break the next connection.
+fn planned_mounts(mounts: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let text = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+    let files_in = |folder: &Path, endings: &[&str]| -> Vec<PathBuf> {
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ending| endings.iter().any(|wanted| ending == *wanted))
+            })
+            .collect()
+    };
+    let mut places = fstab_places(&text(Path::new("/etc/fstab")));
+
+    // Not /usr/lib: the units there are the system's own (such as /tmp), and
+    // most are not in use.
+    let mut units: Vec<PathBuf> = [
+        "/etc/systemd/system",
+        "/etc/systemd/user",
+        "/run/systemd/system",
+        "/run/systemd/transient",
+        "/run/systemd/generator",
+        "/run/systemd/generator.early",
+        "/run/systemd/generator.late",
+        "/usr/local/lib/systemd/system",
+    ]
+    .map(PathBuf::from)
+    .to_vec();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = &home {
+        units.push(home.join(".config/systemd/user"));
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        units.extend(["user", "transient", "generator"].map(|n| runtime.join("systemd").join(n)));
+    }
+    for unit in units
+        .iter()
+        .flat_map(|folder| files_in(folder, &["mount", "automount"]))
+    {
+        places.extend(unit_places(&text(&unit), home.as_deref()));
+    }
+
+    let mut masters = vec![
+        PathBuf::from("/etc/auto.master"),
+        PathBuf::from("/etc/autofs/auto.master"),
+    ];
+    masters.extend(files_in(Path::new("/etc/auto.master.d"), &["autofs"]));
+    for master in masters {
+        places.extend(autofs_places(&text(&master), &text));
+    }
+
+    // Links on the way are followed only for a place where nothing is
+    // connected: a network drive that does not answer is never asked.
+    let resolved: Vec<PathBuf> = places
+        .iter()
+        .filter(|place| !mounts.contains(*place))
+        .filter_map(|place| std::fs::canonicalize(place).ok())
+        .collect();
+    places.extend(resolved);
+    places
+}
+
+fn fstab_places(text: &str) -> BTreeSet<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter(|place| place.starts_with('/'))
+        .map(|place| {
+            PathBuf::from(std::ffi::OsString::from_vec(
+                crate::catalogue_health::unescape_mount_field(place),
+            ))
+        })
+        .collect()
+}
+
+/// The `Where=` of a systemd mount or automount unit.
+fn unit_places(text: &str, home: Option<&Path>) -> BTreeSet<PathBuf> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("Where="))
+        .map(|place| match home {
+            Some(home) => place.trim().replace("%h", &home.to_string_lossy()),
+            None => place.trim().to_string(),
+        })
+        .filter(|place| place.starts_with('/'))
+        // Without a last slash, as every other path here.
+        .map(|place| PathBuf::from(place).components().collect())
+        .collect()
+}
+
+/// The places of an autofs master map; for a direct map (`/-`) those the map
+/// itself names.
+fn autofs_places(master: &str, read: &dyn Fn(&Path) -> String) -> BTreeSet<PathBuf> {
+    let first = |line: &str| -> Option<PathBuf> {
+        let word = line.split_whitespace().next()?;
+        word.starts_with('/')
+            .then(|| Path::new(word).components().collect())
+    };
+    let mut places = BTreeSet::new();
+    for line in master.lines() {
+        let Some(place) = first(line) else {
+            continue;
+        };
+        if place != Path::new("/-") {
+            places.insert(place);
+        } else if let Some(map) = line.split_whitespace().nth(1) {
+            let map = Path::new("/etc").join(map.strip_prefix("file:").unwrap_or(map));
+            places.extend(read(&map).lines().filter_map(first));
+        }
+    }
+    places
 }
 
 fn mount_points() -> BTreeSet<PathBuf> {
@@ -222,6 +370,11 @@ impl Look<'_> {
                 if other_drive {
                     self.keep(&path, KeptBecause::OtherDrive);
                     all_go = false;
+                } else if self.planned.contains(&path) {
+                    // Not entered either: anything in it is hidden while the
+                    // drive is connected.
+                    self.keep(&path, KeptBecause::MountPoint);
+                    all_go = false;
                 } else if depth >= DEEPEST || !self.folder(&path, depth + 1) {
                     all_go = false;
                 }
@@ -236,8 +389,10 @@ impl Look<'_> {
         }
         let why = if hidden {
             Some(KeptBecause::HiddenFiles)
-        } else if self.roots.contains(folder) {
+        } else if self.roots.iter().any(|root| root.starts_with(folder)) {
             Some(KeptBecause::LibraryRoot)
+        } else if self.planned.iter().any(|place| place.starts_with(folder)) {
+            Some(KeptBecause::MountPoint)
         } else if is_saves_or_emulator(folder, self.protected) {
             Some(KeptBecause::SavesOrEmulator)
         } else {
@@ -359,7 +514,8 @@ pub fn remove(
     save(journal_dir, &removal).map_err(|why| {
         format!("EmuWiz could not write down what it would remove ({why}), so nothing was changed.")
     })?;
-    let mounts = mount_points();
+    let mut mounts = mount_points();
+    mounts.extend(planned_mounts(&mounts));
     let mut outcome = Outcome::default();
     for folder in &removal.folders {
         if cancel.load(Ordering::Relaxed) {

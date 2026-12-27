@@ -117,6 +117,7 @@ fn a_mount_point_stays() {
         roots: BTreeSet::from([lib.root.clone()]),
         protected: &[],
         mounts: BTreeSet::from([archive.clone()]),
+        planned: BTreeSet::new(),
         cancel: &cancel,
         progress: &|_| {},
         found: Found::default(),
@@ -208,4 +209,79 @@ fn a_library_folder_that_is_not_there_is_named() {
         &|_| {},
     );
     assert_eq!(found.kept, [(away, KeptBecause::NotThere)]);
+}
+
+fn look_with_drives(roots: &[PathBuf], planned: &[PathBuf]) -> Found {
+    search(
+        roots,
+        &[],
+        mount_points(),
+        planned.iter().cloned().collect(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+}
+
+/// The place of a drive that is not connected looks empty; it is never
+/// offered, nor what lies in it, nor the folder that leads to it.
+#[test]
+fn the_place_of_a_disconnected_drive_is_never_offered() {
+    let lib = Lib::new();
+    let drive = lib.dir("drives/usb");
+    lib.dir("drives/usb/left behind");
+    let leads = lib.dir("network");
+    let empty = lib.dir("nes/old");
+    lib.file("nes/game.nes");
+    let planned = [drive.clone(), leads.join("not made yet")];
+    let found = look_with_drives(std::slice::from_ref(&lib.root), &planned);
+    assert_eq!(paths(&found), [empty.as_path()]);
+    let kept: BTreeMap<_, _> = found.kept.iter().cloned().collect();
+    assert_eq!(kept.get(&drive), Some(&KeptBecause::MountPoint));
+    assert_eq!(kept.get(&leads), Some(&KeptBecause::MountPoint));
+
+    // A library folder on that drive: nothing in it is looked at.
+    let on_drive = lib.dir("drives/usb/roms");
+    let found = look_with_drives(std::slice::from_ref(&on_drive), &planned);
+    assert_eq!(found.empty, []);
+    assert_eq!(found.kept, [(on_drive, KeptBecause::MountPoint)]);
+}
+
+/// A library folder that is away still keeps the empty folder that leads to it.
+#[test]
+fn a_folder_that_leads_to_a_library_folder_stays() {
+    let lib = Lib::new();
+    let leads = lib.dir("drives");
+    let found = look_with_drives(&[lib.root.clone(), leads.join("away")], &[]);
+    assert_eq!(found.empty, []);
+    let kept: BTreeMap<_, _> = found.kept.iter().cloned().collect();
+    assert_eq!(kept.get(&leads), Some(&KeptBecause::LibraryRoot));
+}
+
+#[test]
+fn the_places_of_drives_are_read_from_the_system() {
+    let set = |names: &[&str]| -> BTreeSet<PathBuf> { names.iter().map(PathBuf::from).collect() };
+    assert_eq!(
+        fstab_places(
+            "# UUID=0 /mnt/comment ext4\nUUID=1 /mnt/my\\040games ext4 noauto 0 2\n\n/swap none swap sw 0 0\n"
+        ),
+        set(&["/mnt/my games"])
+    );
+    assert_eq!(
+        unit_places(
+            "[Mount]\nWhat=/dev/sdx1\nWhere=/mnt/roms/\nWhere=%h/drive\n",
+            Some(Path::new("/home/user"))
+        ),
+        set(&["/mnt/roms", "/home/user/drive"])
+    );
+    let read = |path: &Path| {
+        assert_eq!(path, Path::new("/etc/auto.direct"));
+        "/mnt/direct -fstype=nfs server:/games\n# no\n".to_string()
+    };
+    assert_eq!(
+        autofs_places(
+            "#x\n/net -hosts\n/- file:auto.direct\n+auto.master\n",
+            &read
+        ),
+        set(&["/net", "/mnt/direct"])
+    );
 }
