@@ -210,6 +210,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
     let mut close = false;
     let mut next: Option<Next> = None;
     let mut cancel_job = false;
+    let mut open_folders = false;
     egui::Window::new("Clean Up Library")
         .collapsible(false)
         .resizable(true)
@@ -217,6 +218,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.set_max_width(560.0);
+            if matches!(state.stage, Stage::Summarising | Stage::Summary(_)) {
+                open_folders = folders_card(ui);
+                ui.add_space(8.0);
+            }
             match &state.stage {
                 Stage::Closed => {}
                 Stage::Summarising | Stage::Previewing | Stage::Undoing => {
@@ -403,6 +408,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
     if let Some(run) = next {
         run(&mut state, ctx);
     }
+    if open_folders {
+        close = true;
+        super::cleanup_folders_ui::open(ctx);
+    }
     if close {
         if let Some(cancel) = &state.cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -414,41 +423,66 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
     std::mem::take(&mut state.reload)
 }
 
+/// The card at the top of Library Cleanup. True when it is opened.
+fn folders_card(ui: &mut egui::Ui) -> bool {
+    egui::Frame::group(ui.style())
+        .show(ui, |ui| {
+            ui.strong("Clean up empty and moved folders");
+            ui.label(
+                "After you reorganise your storage: see removed, moved and empty folders, how many \
+                 library records each still has, and clean up the ones you tick, with one Undo. \
+                 No game files are deleted.",
+            );
+            ui.button("Show folders").clicked()
+        })
+        .inner
+}
+
 /// Earlier clean-ups, on the History page, each with its Undo.
 pub(super) fn history_section(ui: &mut egui::Ui) {
     let Ok(database) = database_path() else {
         return;
     };
-    let runs = backend::combine_runs(&database);
-    if runs.is_empty() {
+    let folder_runs = backend::folders::folder_cleanups(&database);
+    // A combine that is part of a folder clean-up is undone with it.
+    let in_folder_runs = backend::folders::folder_cleanup_backups(&database);
+    let runs: Vec<_> = backend::combine_runs(&database)
+        .into_iter()
+        .filter(|run| !in_folder_runs.contains(&run.backup))
+        .collect();
+    if runs.is_empty() && folder_runs.is_empty() {
         return;
     }
-    egui::CollapsingHeader::new(format!("Library clean-ups ({})", runs.len()))
-        .default_open(true)
-        .show(ui, |ui| {
-            for run in runs {
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "{}: {} moved games combined{}",
-                        run.created_at,
-                        run.records,
-                        if run.undone { " (undone)" } else { "" }
-                    ));
-                    if !run.undone && ui.button("Undo").clicked() {
-                        let ctx = ui.ctx().clone();
-                        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        if state.job.is_none() {
-                            let receipt = CleanupReceipt {
-                                path: run.receipt.clone(),
-                                backup: run.backup.clone(),
-                                removed: 0,
-                                merged: run.records,
-                                stopped: None,
-                            };
-                            undo(&mut state, &ctx, receipt);
-                        }
+    egui::CollapsingHeader::new(format!(
+        "Library clean-ups ({})",
+        runs.len() + folder_runs.len()
+    ))
+    .default_open(true)
+    .show(ui, |ui| {
+        super::cleanup_folders_ui::history_rows(ui, &folder_runs);
+        for run in runs {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{}: {} moved games combined{}",
+                    run.created_at,
+                    run.records,
+                    if run.undone { " (undone)" } else { "" }
+                ));
+                if !run.undone && ui.button("Undo").clicked() {
+                    let ctx = ui.ctx().clone();
+                    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.job.is_none() {
+                        let receipt = CleanupReceipt {
+                            path: run.receipt.clone(),
+                            backup: run.backup.clone(),
+                            removed: 0,
+                            merged: run.records,
+                            stopped: None,
+                        };
+                        undo(&mut state, &ctx, receipt);
                     }
-                });
-            }
-        });
+                }
+            });
+        }
+    });
 }

@@ -926,6 +926,9 @@ impl App {
         if super::library_cleanup_ui::show(context) {
             self.load(false);
         }
+        if super::cleanup_folders_ui::show(context) {
+            self.load(false);
+        }
         self.text_was_focused = context.text_edit_focused();
     }
 
