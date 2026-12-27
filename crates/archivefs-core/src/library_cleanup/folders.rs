@@ -243,15 +243,35 @@ pub fn folder_list_everywhere(
     folder_list_with(db, gate, places, true, cancel, progress)
 }
 
-/// The folders games left that are still folders on disk.
-fn folders_games_left(rows: &[FolderRow]) -> Vec<PathBuf> {
-    rows.iter()
+/// The folders games left that are still folders on disk, and the folders
+/// around them up to the game folder they are in: emptying a system's game
+/// folders can leave the system's folder empty too. A folder that still
+/// holds a game is answered from its own list of names, so this stays quick.
+fn folders_games_left(rows: &[FolderRow], library_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = BTreeSet::new();
+    for row in rows
+        .iter()
         .filter(|row| row.empty.is_none() && row.records > 0)
-        .map(|row| row.folder.clone())
-        .filter(|folder| fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    {
+        let Some(root) = library_roots
+            .iter()
+            .filter(|root| row.folder.starts_with(root) && row.folder != **root)
+            .max_by_key(|root| root.components().count())
+        else {
+            continue;
+        };
+        let mut folder = row.folder.as_path();
+        while folder != root.as_path() && folder.starts_with(root) {
+            if fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()) {
+                out.insert(folder.to_path_buf());
+            }
+            match folder.parent() {
+                Some(parent) => folder = parent,
+                None => break,
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn folder_list_with(
@@ -266,7 +286,7 @@ fn folder_list_with(
     let candidates = if everywhere {
         Vec::new()
     } else {
-        folders_games_left(&rows)
+        folders_games_left(&rows, &places.library_roots)
     };
     let found = if everywhere {
         empty_folders::find(&places.library_roots, &places.protected, cancel, progress)
