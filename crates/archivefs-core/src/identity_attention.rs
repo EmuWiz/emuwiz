@@ -45,6 +45,10 @@ pub struct ReferenceInventory {
     /// At least one enabled catalogue whose platform or ecosystem could not be
     /// determined. While true, "nothing is installed" can never be proven.
     pub has_unattributed: bool,
+    /// (lower-case canonical platform, ecosystem) of each enabled, usable
+    /// catalogue whose system and ecosystem are both known: a TOSEC list of a
+    /// system says nothing about whether its Redump list is there.
+    pub platform_ecosystems: std::collections::BTreeSet<(String, DatEcosystem)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

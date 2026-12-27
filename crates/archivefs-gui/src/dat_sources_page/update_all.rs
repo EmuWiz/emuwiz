@@ -20,7 +20,8 @@ type RunResult = Result<
 
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_support::{
-    CatalogueSupport, PlatformCatalogueSupport, platform_catalogue_support,
+    CatalogueSupport, NeededCatalogue, PlatformCatalogueSupport, needed_catalogue,
+    platform_catalogue_support,
 };
 
 /// One system in the person's library and what its catalogue situation is.
@@ -28,6 +29,9 @@ use archivefs_core::dat::catalogue_support::{
 pub(crate) struct CoverageRow {
     pub(crate) games: usize,
     pub(crate) support: PlatformCatalogueSupport,
+    /// The system's main list, when another list of it is there but not
+    /// that one (a disc system's Redump list, say).
+    pub(crate) needed: Option<NeededCatalogue>,
 }
 
 #[derive(Default)]
@@ -80,6 +84,7 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
         .map(|(platform, games)| CoverageRow {
             games,
             support: platform_catalogue_support(&platform, &inventory, &failed),
+            needed: needed_catalogue(&platform, &inventory),
         })
         .collect();
     rows.sort_by(|a, b| {

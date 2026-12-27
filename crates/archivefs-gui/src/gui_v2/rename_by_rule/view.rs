@@ -794,7 +794,13 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 .color(blue::SECONDARY_TEXT),
         );
     }
-    // The way out of a dead end sits right under the line that names it.
+    // The way out of a dead end sits right under the line that names it:
+    // first each system whose list is known by name, then any other.
+    if matches!(state.kind, super::RuleKind::Catalogue)
+        && let Some(asked) = super::catalogue_route::show(ui, state, busy)
+    {
+        state.route_asked = Some(asked);
+    }
     if matches!(state.kind, super::RuleKind::Catalogue)
         && super::check_games::show_no_catalogue(ui, state)
     {
@@ -1175,7 +1181,11 @@ fn row(
     let not_in_any_list = no_catalogue
         || matches!(
             state.check_games.outcome_of(&row.source),
-            Some(super::check_games::GameOutcome::NotInCatalogue)
+            Some(
+                super::check_games::GameOutcome::NotInCatalogue
+                    | super::check_games::GameOutcome::KindNotListed
+                    | super::check_games::GameOutcome::NotProvenByLists
+            )
         );
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::title_only(&row.source);

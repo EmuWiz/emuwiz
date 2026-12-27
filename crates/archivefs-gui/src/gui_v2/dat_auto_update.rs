@@ -79,6 +79,8 @@ enum Why {
     Asked,
     /// The person asked for this system's list on this game's page.
     ForGame(i64),
+    /// The person asked for a system's list on Rename Games.
+    ForRename,
 }
 
 /// What became of one list, told as soon as it is done: a page that is being
@@ -90,6 +92,8 @@ struct StepNews {
     change: Option<ListChange>,
     /// Whether the list a game's page asked for is there now, or why not.
     for_game: Option<(i64, Result<InList, String>)>,
+    /// The same for the list Rename Games asked for.
+    for_rename: Option<Result<InList, String>>,
     /// The catalogue whose system was filled in.
     used_for: Option<String>,
 }
@@ -101,9 +105,10 @@ impl Step {
                 let wish = match why {
                     Why::Downloaded | Why::Lost => Wish::Nobody,
                     Why::Asked => Wish::Answered,
-                    Why::ForGame(_) => Wish::Button,
+                    Why::ForGame(_) | Why::ForRename => Wish::Button,
                 };
                 let mut for_game = None;
+                let mut for_rename: Option<Result<InList, String>> = None;
                 for added in lists {
                     let outcome =
                         auto_catalogues::enter_in_list(&files.journal, &files.list, &added, wish);
@@ -111,18 +116,18 @@ impl Step {
                         // It may have been put in and taken out again.
                         crate::dat_catalogue_picker::note_check_finished(&files.list);
                     }
-                    if let Why::ForGame(id) = why {
-                        // One list that works is enough for the check.
-                        let result = match &outcome {
-                            Entered::Refused(reason) | Entered::Failed(reason) => {
-                                Err(reason.clone())
-                            }
-                            Entered::Added(_) => Ok(InList::New),
-                            Entered::Settled(_) => Ok(InList::Before),
-                        };
-                        if !matches!(for_game, Some((_, Ok(_)))) {
-                            for_game = Some((id, result));
-                        }
+                    // One list that works is enough for the check.
+                    let result = match &outcome {
+                        Entered::Refused(reason) | Entered::Failed(reason) => Err(reason.clone()),
+                        Entered::Added(_) => Ok(InList::New),
+                        Entered::Settled(_) => Ok(InList::Before),
+                    };
+                    if let Why::ForGame(id) = why
+                        && !matches!(for_game, Some((_, Ok(_))))
+                    {
+                        for_game = Some((id, result));
+                    } else if why == Why::ForRename && !matches!(for_rename, Some(Ok(_))) {
+                        for_rename = Some(result);
                     }
                     let change = match &outcome {
                         Entered::Added(change) => Some(change.clone()),
@@ -134,9 +139,10 @@ impl Step {
                         ..StepNews::default()
                     });
                 }
-                if for_game.is_some() {
+                if for_game.is_some() || for_rename.is_some() {
                     tell(StepNews {
                         for_game,
+                        for_rename,
                         ..StepNews::default()
                     });
                 }
@@ -207,11 +213,11 @@ fn entered_note(added: &AutoAdded, why: Why, outcome: Entered) -> Option<(&'stat
         Entered::Added(_) if why == Why::Downloaded => {
             Some(("Catalogue added automatically", added_text(added)))
         }
-        Entered::Added(_) if matches!(why, Why::ForGame(_)) => {
+        Entered::Added(_) if matches!(why, Why::ForGame(_) | Why::ForRename) => {
             Some(("Catalogue added", added_text(added)))
         }
-        // The game's own page says it.
-        _ if matches!(why, Why::ForGame(_)) => None,
+        // The page that asked says it.
+        _ if matches!(why, Why::ForGame(_) | Why::ForRename) => None,
         Entered::Added(_) => Some((
             "Catalogue added",
             format!(
@@ -849,6 +855,9 @@ impl super::App {
                     if let Some((id, result)) = news.for_game {
                         self.catalogue_entered(id, result);
                     }
+                    if let Some(result) = news.for_rename {
+                        self.rename_list_entered(result);
+                    }
                     if let Some((title, text)) = news.note {
                         self.note_catalogue(title, text);
                     }
@@ -868,6 +877,15 @@ impl super::App {
         {
             let why = "your catalogue list could not be changed";
             self.catalogue_entered(id, Err(why.into()));
+        }
+        let state = &self.dat_auto_update;
+        let for_rename = |step: &Step| matches!(step, Step::Enter(_, Why::ForRename));
+        if state.step.is_none()
+            && !state.steps.iter().any(for_rename)
+            && self.rename_rule.entering_list()
+        {
+            let why = "your catalogue list could not be changed";
+            self.rename_list_entered(Err(why.into()));
         }
         if self.dat_auto_update.step.is_some()
             || !std::mem::take(&mut self.dat_auto_update.list_changed)
@@ -892,6 +910,13 @@ impl super::App {
     pub(super) fn enter_catalogues_for_game(&mut self, id: i64, lists: Vec<AutoAdded>) {
         let steps = &mut self.dat_auto_update.steps;
         steps.push(Step::Enter(lists, Why::ForGame(id)));
+    }
+
+    /// The same for the list Rename Games asked for; `rename_list_entered`
+    /// hears when that is done.
+    pub(super) fn enter_catalogues_for_rename(&mut self, lists: Vec<AutoAdded>) {
+        let steps = &mut self.dat_auto_update.steps;
+        steps.push(Step::Enter(lists, Why::ForRename));
     }
 
     /// Has the system of a catalogue that verified a game saved, by a worker.

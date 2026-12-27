@@ -205,6 +205,48 @@ fn simple_mame_import_confirm_save_verify_survives_reload_without_executable() {
     assert_eq!(std::fs::read(games.join("game.bin")).unwrap(), b"abc");
 }
 
+/// Owner 26 Dec: a result is never shown for another selection. The check
+/// of one collection folder is not shown once another folder is chosen.
+#[test]
+fn a_check_result_is_not_shown_once_another_collection_is_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let dat = dir.path().join("unhelpful-name.dat");
+    std::fs::write(&dat, MAME).unwrap();
+    let games = dir.path().join("games");
+    std::fs::create_dir(&games).unwrap();
+    std::fs::write(games.join("game.bin"), b"abc").unwrap();
+    let mut state = page(dir.path());
+    let id = import(&mut state, &dat);
+    state.apply(DatSourcesPageAction::SetPlatform {
+        id,
+        platform: Some("Arcade".into()),
+    });
+    let mut ui = DatSourcesPageUi::default();
+    ui.simple.platform = Some("Arcade".into());
+    let action = click(&state.view(), &mut ui, "Save setup");
+    state.apply(action);
+    let action = click(&state.view(), &mut ui, "Verify Arcade Collection");
+    state.apply(action);
+    finish(&mut state);
+    let heading = |texts: Vec<String>| texts.iter().any(|t| t == "Verification results");
+    assert!(
+        heading(render(&state.view(), &mut ui)),
+        "the result of this selection is shown"
+    );
+    ui.simple
+        .folders
+        .insert("Arcade".into(), dir.path().join("another collection"));
+    assert!(
+        !heading(render(&state.view(), &mut ui)),
+        "the result of the other folder is not shown for this one"
+    );
+    ui.simple.folders.insert("Arcade".into(), games);
+    assert!(
+        heading(render(&state.view(), &mut ui)),
+        "back on the folder it was made for"
+    );
+}
+
 #[test]
 fn simple_mame_software_lists_and_filename_clues_never_become_arcade() {
     let dir = tempfile::tempdir().unwrap();
@@ -566,7 +608,11 @@ fn a_known_provider_page_is_offered_below_the_import_button() {
     );
     assert!(support.source_link.is_some());
     let publisher = support.ecosystems[0].label().to_string();
-    view.catalogue_coverage = vec![super::super::update_all::CoverageRow { games: 3, support }];
+    view.catalogue_coverage = vec![super::super::update_all::CoverageRow {
+        games: 3,
+        support,
+        needed: None,
+    }];
     let mut state = DatSourcesPageUi::default();
     state.simple.select_platform("AmigaCD32");
     let texts = render_placed(&view, &mut state);
