@@ -564,6 +564,8 @@ impl App {
                         if ui.button("Organise my games").clicked() {
                             open_organise_games = true;
                         }
+                        ui.label("Folders with nothing left in them can go afterwards.");
+                        self.empty_folders_link(ui);
                     });
                     ui.add_space(theme::SPACE_SM);
                     ui.collapsing("Advanced organisation options", |ui| {

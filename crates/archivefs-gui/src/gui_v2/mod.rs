@@ -47,6 +47,7 @@ mod duplicate_undo;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
+mod empty_folders;
 mod emulator_bulk_setup;
 mod emulator_centre;
 mod emulator_coverage_panel;
@@ -899,6 +900,7 @@ pub(super) struct App {
     equiv: equivalent_duplicates::EquivalentState,
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
+    empty_folders: empty_folders::State,
     folder_systems: confirmed_folders_page::State,
     /// The look at folder names is running now.
     folder_names_running: bool,
@@ -1112,6 +1114,7 @@ impl App {
             equiv: Default::default(),
             storage: Default::default(),
             reconcile: Default::default(),
+            empty_folders: Default::default(),
             folder_systems: Default::default(),
             folder_names_running: false,
             folder_names_reload: false,

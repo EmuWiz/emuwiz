@@ -379,6 +379,7 @@ impl App {
                 "The library changed. Wait for the new check before relying on space estimates.",
             );
         }
+        self.empty_folders_link(ui);
         ui.label("This review measures your catalogue and checks which files could be stored more compactly. Nothing is changed unless you choose an action and confirm it.");
         ui.horizontal_wrapped(|ui| {
             if self.storage.job.is_some() {

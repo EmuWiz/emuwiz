@@ -662,6 +662,13 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
                 Normal,
             ),
             action(
+                "empty-folders",
+                "Check for empty folders",
+                "Find folders with nothing in them. You choose what goes, with Undo.",
+                Route::EmptyFolders,
+                Normal,
+            ),
+            action(
                 "history",
                 "History",
                 "Review repair history and undo options.",
@@ -1091,6 +1098,8 @@ pub(super) enum Route {
     GameCheck(i64),
     /// Read-only comparison of the files in the game folders with the catalogue.
     LibraryFiles,
+    /// Folders of the library with nothing in them, and their removal.
+    EmptyFolders,
     /// Systems confirmed once for whole folders, with bulk confirmation.
     FolderSystems,
     /// Your game folders: rescan, add a folder, and each folder's games and drive state.
@@ -1122,7 +1131,7 @@ impl Route {
             Self::RenameGames => Section::Games,
             Self::PlatformCheck(_) => Section::Check,
             Self::GameCheck(_) => Section::Check,
-            Self::LibraryFiles => Section::Problems,
+            Self::LibraryFiles | Self::EmptyFolders => Section::Problems,
             Self::FolderSystems => Section::Check,
             Self::LibraryFolders => Section::Sources,
             Self::Tool(tool) => tool.home(),
@@ -1211,6 +1220,9 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
     }
     if matches!(route, Route::LibraryFolders) {
         return vec!["Library".into(), "Manage Existing Folders".into()];
+    }
+    if matches!(route, Route::EmptyFolders) {
+        return vec!["Problems & Repair".into(), "Empty folders".into()];
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];

@@ -822,6 +822,7 @@ impl App {
                         Route::PlatformCheck(platform) => self.platform_check(ui, &platform),
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
+                        Route::EmptyFolders => self.empty_folders_page(ui),
                         Route::FolderSystems => self.folder_systems_page(ui),
                         Route::LibraryFolders => self.library_folders_page(ui),
                         Route::Tool(tool) => self.tool_page(ui, tool),
@@ -980,7 +981,7 @@ impl App {
             } => GuidancePage::ArchiveInspector,
             Route::PlatformCheck(_) | Route::GameCheck(_) => GuidancePage::CheckGames,
             Route::LibraryFolders => GuidancePage::Sources,
-            Route::LibraryFiles => GuidancePage::ProblemsRepair,
+            Route::LibraryFiles | Route::EmptyFolders => GuidancePage::ProblemsRepair,
             // It explains what a catalogue is: for a person who has none.
             Route::Section(Section::Dat)
                 if !self
