@@ -523,17 +523,8 @@ pub fn storage_findings(
         for (folder, state) in database.linked_folder_states(&source.root, gate) {
             found.push(FolderFinding { folder, state });
         }
-        for (folder, expected) in database.remembered_nested_mounts(source.source_id, &root)? {
-            let (root, path) = (root.clone(), folder.clone());
-            let state = gate.ask(&folder, move || match root.nested_state(&path) {
-                Ok(state) if state.is_mount_root() => {
-                    (!same_nested_mount(expected.as_ref(), &state.binding))
-                        .then_some(FolderState::NotConfirmed)
-                }
-                Ok(_) if !is_empty_folder(&path) => Some(FolderState::NotConfirmed),
-                Ok(_) | Err(_) => Some(FolderState::Away),
-            });
-            if let Some(state) = state.unwrap_or(Some(FolderState::NotResponding)) {
+        for (folder, state) in nested_mount_states(database, source.source_id, &root, gate)? {
+            if let Err(state) = state {
                 found.push(FolderFinding { folder, state });
             }
         }
@@ -563,6 +554,34 @@ pub fn storage_findings(
         });
     }
     Ok(found)
+}
+
+/// Each mount remembered beneath a source whose own storage is proven: the
+/// device it has now when it is the remembered mount, else what is there.
+/// A mount with no identity recorded is never taken as proven.
+pub(crate) fn nested_mount_states(
+    database: &Database,
+    source: i64,
+    root: &std::sync::Arc<path_probe::BoundRoot>,
+    gate: &crate::bounded_paths::PathGate,
+) -> Result<Vec<(PathBuf, std::result::Result<u64, FolderState>)>> {
+    let mut states = Vec::new();
+    for (folder, expected) in database.remembered_nested_mounts(source, root)? {
+        let (root, path) = (root.clone(), folder.clone());
+        let state = gate.ask(&folder, move || match root.nested_state(&path) {
+            Ok(state) if state.is_mount_root() => {
+                if same_nested_mount(expected.as_ref(), &state.binding) {
+                    Ok(state.binding.device)
+                } else {
+                    Err(FolderState::NotConfirmed)
+                }
+            }
+            Ok(_) if !is_empty_folder(&path) => Err(FolderState::NotConfirmed),
+            Ok(_) | Err(_) => Err(FolderState::Away),
+        });
+        states.push((folder, state.unwrap_or(Err(FolderState::NotResponding))));
+    }
+    Ok(states)
 }
 
 /// Whether the mount found at a remembered nested-mount place is the one
