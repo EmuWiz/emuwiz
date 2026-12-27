@@ -193,6 +193,50 @@ pub(super) fn undo(receipt: &Path) -> Result<usize, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Heading over folders whose drive is away or not proven.
+pub(super) const STORAGE_CONNECTED_HEADING: &str = "Is this storage connected?";
+/// Heading over folders gone from a connected, readable drive.
+/// What "These games are really gone…" does, in plain words.
+pub(super) const REALLY_GONE_EXPLAINED: &str = "\"These games are really gone\" is your word that you deleted these games yourself, or moved them somewhere EmuWiz does not look. It removes nothing and touches no file: it only lets EmuWiz list them under Confirmed missing, where you review them before anything is forgotten. If the drive was only unplugged, do not use it.";
+/// What "Forget confirmed-missing games" does.
+pub(super) const FORGET_EXPLAINED: &str = "\"Forget\" removes these games' entries from EmuWiz's list. It deletes no file: game files, artwork, manuals, saves and save states stay exactly where they are, and play history is kept (it is stored apart from the list). Removed with each entry: its name and system as EmuWiz recorded them, its scan records, its catalogue match and any ScreenScraper details. Undo puts every entry and all of that back from the record EmuWiz writes before anything changes. Only games the latest full scan of a connected folder marked missing, with no likely new location, are included; that is checked again just before anything changes, and nothing is removed if the library or a drive changed since.";
+pub(super) const FOLDERS_CHANGED_HEADING: &str = "Folders that were renamed, moved or removed";
+pub(super) const FOLDERS_CHANGED_ADVICE: &str = "The drive is connected, so these games are not just unplugged. EmuWiz keeps them in your list and removes nothing: find where they went first (scan the folder they were moved to, or let Repair & Recovery look for moved games). Only if you deleted them yourself, say so below.";
+
+/// The Forget preview, line by line: how many entries by system, what goes
+/// with them, what stays, and how Undo works.
+pub(super) fn forget_preview_lines(plan: &ForgetMissingPlan) -> Vec<String> {
+    let mut systems: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut removed = (0, 0, 0, 0);
+    for entry in plan.confirmed() {
+        let system = entry
+            .platform
+            .as_deref()
+            .map(archivefs_core::platform::display_name_for)
+            .unwrap_or("No system")
+            .to_string();
+        *systems.entry(system).or_default() += 1;
+        removed.0 += entry.removes.scan_observations;
+        removed.1 += entry.removes.platform_assignments;
+        removed.2 += entry.removes.dat_identities + entry.removes.verified_identity_facts;
+        removed.3 += entry.removes.screenscraper_enrichments;
+    }
+    let by_system = systems
+        .iter()
+        .map(|(system, count)| format!("{system}: {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        format!("Entries: {} ({by_system}).", plural(plan.counts.confirmed_missing)),
+        format!(
+            "Removed with them: their recorded names and systems, {} scan record(s), {} system choice(s), {} catalogue match record(s), {} ScreenScraper record(s).",
+            removed.0, removed.1, removed.2, removed.3
+        ),
+        "No game file is touched. Artwork, manuals, saves, save states and play history stay as they are.".into(),
+        "Undo on this page restores every entry and record exactly as it was.".into(),
+    ]
+}
+
 // ---- UI side -------------------------------------------------------------
 
 fn plural(n: usize) -> String {
@@ -236,11 +280,23 @@ impl App {
             return;
         }
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong("Is this storage connected?");
+            // Only a drive that is away or unproven is asked about; a folder
+            // gone from a connected drive was renamed, moved or removed.
+            let maybe_away = losses.iter().any(SuddenLoss::maybe_not_connected);
+            ui.strong(if maybe_away {
+                STORAGE_CONNECTED_HEADING
+            } else {
+                FOLDERS_CHANGED_HEADING
+            });
             for loss in losses {
                 ui.label(format!("{}.", loss.describe()));
             }
-            ui.label("EmuWiz keeps these games in your list and offers no removal for them. Connect the storage and scan the folder again: the games come back by themselves.");
+            ui.label(if maybe_away {
+                "EmuWiz keeps these games in your list and offers no removal for them. Connect the storage and scan the folder again: the games come back by themselves."
+            } else {
+                FOLDERS_CHANGED_ADVICE
+            });
+            ui.label(RichText::new(REALLY_GONE_EXPLAINED).color(theme::muted(ui)));
             if ui
                 .add_enabled(
                     self.missing.job.is_none(),
@@ -518,6 +574,7 @@ impl App {
                     )
                 });
                 ui.add_space(6.0);
+                ui.label(FORGET_EXPLAINED);
                 ui.label(format!(
                     "Removing them also clears {} scan/platform record(s), {} identity record(s) and {} ScreenScraper record(s). You can undo this.",
                     removes.0, removes.1, removes.2
@@ -553,6 +610,9 @@ impl App {
                         "Remove {} from EmuWiz's catalogue? No game files are deleted, and you can undo this.",
                         plural(confirmed)
                     ));
+                    for line in forget_preview_lines(&plan) {
+                        ui.label(line);
+                    }
                     ui.label("The check is repeated just before anything changes. If the library changed since you reviewed it, nothing is removed.");
                     if ui.button("Cancel").clicked() {
                         self.missing.confirm = false;
@@ -884,6 +944,16 @@ mod tests {
             "the previous result was cleared"
         );
         assert!(visible_text(&output, "Undo — restore these entries"));
+        // Before applying: what goes, what stays, and Undo.
+        assert!(visible_text(&output, "Entries: 1 entry ("));
+        assert!(visible_text(
+            &output,
+            "No game file is touched. Artwork, manuals, saves, save states and play history stay as they are."
+        ));
+        assert!(visible_text(
+            &output,
+            "Undo on this page restores every entry and record exactly as it was."
+        ));
 
         click_text(&context, &mut app, "Cancel");
         assert!(!app.missing.confirm, "the dialog closed");

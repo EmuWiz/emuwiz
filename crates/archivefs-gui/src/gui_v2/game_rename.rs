@@ -7,8 +7,8 @@
 
 use archivefs_core::dat::reaudit::{GameRecheck, ReauditCatalogues, recheck_game};
 use archivefs_core::dat::rom_organisation::game_rename::{
-    ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, apply_game_rename, approve_preview,
-    preview_game_folder_rename, preview_game_rename, refuse_if_unfinished_rename,
+    ApprovalSurface, GameRenamePreview, RetroArchSaveLocations, UncertainSaveChoice,
+    apply_game_rename, approve_preview, preview_game_rename_asking, refuse_if_unfinished_rename,
 };
 use eframe::egui::{self, RichText};
 
@@ -25,6 +25,8 @@ pub(super) struct State {
     /// Also rename the game's own folder (only when it holds just this game).
     with_folder: bool,
     preview: Option<Result<GameRenamePreview, String>>,
+    /// The person ticked that a save EmuWiz cannot match is this game's.
+    uncertain_ticked: bool,
     outcome: Option<Result<String, String>>,
     generation: u64,
     /// Test seam: library database and History folder (default: the user's).
@@ -294,6 +296,7 @@ impl State {
         self.generation += 1;
         self.outcome = None;
         self.recheck_line = None;
+        self.uncertain_ticked = false;
         let result = self
             .database_path()
             .and_then(|path| {
@@ -306,17 +309,17 @@ impl State {
                     .saves
                     .clone()
                     .unwrap_or_else(RetroArchSaveLocations::discover);
-                if self.with_folder {
-                    preview_game_folder_rename(
-                        &database,
-                        source,
-                        &self.typed,
-                        self.generation,
-                        &saves,
-                    )
-                } else {
-                    preview_game_rename(&database, source, &self.typed, self.generation, &saves)
-                }
+                // A save whose owner cannot be told is shown with a choice
+                // (keep it, skip the game, or rename it after a tick)
+                // instead of refusing the rename outright.
+                preview_game_rename_asking(
+                    &database,
+                    source,
+                    &self.typed,
+                    self.generation,
+                    &saves,
+                    self.with_folder,
+                )
             })
             .and_then(|preview| {
                 // An unfinished earlier rename of this game shows now, with
@@ -569,7 +572,7 @@ impl App {
                 if ui.button("Preview").clicked() {
                     self.game_rename.preview_now(&game.archive.absolute_path);
                 }
-                let ready = matches!(self.game_rename.preview, Some(Ok(_)));
+                let ready = matches!(&self.game_rename.preview, Some(Ok(preview)) if !awaits_save_choice(preview));
                 // The library is being read: the list after a rename would
                 // not be read again, so the old name could stay on screen.
                 let loading = self.load_job.is_some();
@@ -582,6 +585,8 @@ impl App {
                         super::library::APPLY_AFTER_LOADING
                     } else if organising {
                         self.change_running_notice()
+                    } else if matches!(&self.game_rename.preview, Some(Ok(preview)) if awaits_save_choice(preview)) {
+                        CHOOSE_FOR_THE_SAVE_FIRST
                     } else {
                         "Preview first."
                     })
@@ -598,10 +603,21 @@ impl App {
             } else if self.catalogue_being_changed() {
                 ui.label(self.change_running_notice());
             }
+            let mut chosen = None;
+            let mut skipped = false;
             match &self.game_rename.preview {
                 Some(Ok(preview)) => {
                     // A short summary; everything else follows in Details.
                     ui.label(RichText::new(preview_summary(preview)).strong());
+                    if awaits_save_choice(preview) {
+                        uncertain_save_choice(
+                            ui,
+                            preview,
+                            &mut self.game_rename.uncertain_ticked,
+                            &mut chosen,
+                            &mut skipped,
+                        );
+                    }
                     egui::CollapsingHeader::new("Details: what else follows this rename")
                         .id_salt(("rename-preview-details", game.archive.id))
                         .default_open(false)
@@ -615,6 +631,16 @@ impl App {
                     ui.colored_label(theme::warning(ui), reason);
                 }
                 None => {}
+            }
+            if let Some(choice) = chosen
+                && let Some(Ok(preview)) = &mut self.game_rename.preview
+                && let Err(reason) = preview.choose_for_uncertain_saves(choice)
+            {
+                self.game_rename.preview = Some(Err(reason));
+            }
+            if skipped {
+                self.game_rename.preview = None;
+                self.game_rename.outcome = Some(Ok(SKIPPED.into()));
             }
             match &self.game_rename.outcome {
                 Some(Ok(message)) => {
@@ -665,6 +691,84 @@ impl App {
         if std::mem::take(&mut self.game_rename.scroll_pending) {
             framed.response.scroll_to_me(Some(egui::Align::Center));
         }
+    }
+}
+
+/// Said when the person skips a game whose save EmuWiz cannot match.
+pub(super) const SKIPPED: &str =
+    "Skipped: this game and its saves keep their names. Nothing was changed.";
+/// The Rename button's reason while a save still waits for a choice.
+pub(super) const CHOOSE_FOR_THE_SAVE_FIRST: &str =
+    "Choose what happens to the save EmuWiz cannot match to this game first.";
+
+/// Whether the preview lists a save whose owner cannot be told and the
+/// person has not chosen yet.
+pub(super) fn awaits_save_choice(preview: &GameRenamePreview) -> bool {
+    !preview.uncertain_saves.is_empty() && preview.uncertain_choice.is_none()
+}
+
+/// The three ways on for a save EmuWiz cannot match to this game: keep it
+/// where it is and rename the game, skip the game, or (after a tick)
+/// rename it with the game. All go through the same History and Undo.
+fn uncertain_save_choice(
+    ui: &mut egui::Ui,
+    preview: &GameRenamePreview,
+    ticked: &mut bool,
+    chosen: &mut Option<UncertainSaveChoice>,
+    skipped: &mut bool,
+) {
+    ui.add_space(theme::SPACE_SM);
+    ui.colored_label(
+        theme::warning(ui),
+        if preview.uncertain_saves.len() == 1 {
+            "EmuWiz cannot tell whether this save belongs to this game:"
+        } else {
+            "EmuWiz cannot tell whether these saves belong to this game:"
+        },
+    );
+    for save in &preview.uncertain_saves {
+        let name = save
+            .source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        ui.label(format!("• {name}: {}", save.why));
+    }
+    if ui
+        .button("Keep the save as it is and rename the game")
+        .on_hover_text("The save keeps its name and place. The game is renamed; Undo puts it back.")
+        .clicked()
+    {
+        *chosen = Some(UncertainSaveChoice::LeaveInPlace);
+    }
+    if ui
+        .button("Skip this game")
+        .on_hover_text("Nothing is renamed.")
+        .clicked()
+    {
+        *skipped = true;
+    }
+    let blocked = preview
+        .uncertain_saves
+        .iter()
+        .find_map(|save| save.rename.as_ref().err());
+    ui.checkbox(ticked, "I'm sure this save belongs to this game");
+    if ui
+        .add_enabled(
+            *ticked && blocked.is_none(),
+            egui::Button::new("Rename the save with the game"),
+        )
+        .on_disabled_hover_text(
+            blocked
+                .map(String::as_str)
+                .unwrap_or("Tick the box first if you are sure it is this game's save."),
+        )
+        .clicked()
+    {
+        *chosen = Some(UncertainSaveChoice::RenameWithGame);
+    }
+    if let Some(why) = blocked {
+        ui.label(RichText::new(why).color(theme::muted(ui)));
     }
 }
 

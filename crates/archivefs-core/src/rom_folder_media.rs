@@ -138,6 +138,8 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
     let mut folders: BTreeMap<PathBuf, BTreeMap<OsString, BTreeSet<OsString>>> = BTreeMap::new();
     // Folders above a game's own folder: other games sit in subfolders.
     let mut above = BTreeSet::new();
+    // Old name -> the extensions of the renamed files that had it.
+    let mut old_kinds: BTreeMap<OsString, BTreeSet<OsString>> = BTreeMap::new();
     for (old, new) in moves {
         let (Some(from), Some(to)) = (stem(old), stem(new)) else {
             continue;
@@ -145,6 +147,10 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
         if from == to {
             continue;
         }
+        old_kinds
+            .entry(from.clone())
+            .or_default()
+            .extend(old.extension().map(OsString::from));
         for base in bases(old, new) {
             if Some(base.as_path()) != old.parent() {
                 above.insert(base.clone());
@@ -214,6 +220,22 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
         for (old_name, files) in files_named {
             let new_names = &names[&old_name];
             let new_name = new_names.first().cloned().unwrap_or_default();
+            // Another game file of the same kind still has exactly the old
+            // name (a second copy, or a link beside a game's own folder):
+            // the media is named for that file and stays with it. Not this
+            // rename's to move, so not reported as left (hundreds of pictures
+            // and manuals of games that were never renamed were listed).
+            let twin = stranger(&old_name).is_some_and(|other| {
+                other.extension().is_some_and(|kind| {
+                    old_kinds
+                        .get(&old_name)
+                        .is_some_and(|kinds| kinds.contains(kind))
+                })
+            });
+            if twin && new_names.len() == 1 && stranger(&new_name).is_none() {
+                plan.not_ours += files.len();
+                continue;
+            }
             let why = if new_names.len() > 1 {
                 Some("two renamed games share this name".to_string())
             } else {

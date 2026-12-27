@@ -173,3 +173,49 @@ fn a_follow_that_did_not_complete_can_be_run_again() {
         list
     );
 }
+
+/// A game renamed inside its own folder while a second copy (or a link) of
+/// it with the old name sits in the system folder: the system folder's media
+/// is named for that copy and stays with it. It is not reported as left: the
+/// hundreds of such pictures and manuals were listed after a rename.
+/// Another kind of file with the name still refuses, as before.
+#[test]
+fn media_named_for_an_unrenamed_copy_stays_with_it_and_is_not_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let system = temp.path().join("computer");
+    write(
+        &system.join("Space Game (Maker)/Space Game (1990).zip"),
+        "renamed",
+    );
+    write(
+        &system.join("Space Game [FD].zip"),
+        "the copy beside the folder",
+    );
+    write(&system.join("covers/Space Game [FD].png"), "cover");
+    write(&system.join("manuals/Space Game [FD].pdf"), "manual");
+    let moves: BTreeMap<PathBuf, PathBuf> = [(
+        system.join("Space Game (Maker)/Space Game [FD].zip"),
+        system.join("Space Game (Maker)/Space Game (1990).zip"),
+    )]
+    .into();
+    let plan = super::plan(&moves);
+    assert!(plan.renames.is_empty(), "{:?}", plan.renames);
+    assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+    assert_eq!(plan.not_ours, 2);
+    assert!(system.join("covers/Space Game [FD].png").is_file());
+
+    // A file of another kind with the old name: still left, with why.
+    std::fs::remove_file(system.join("Space Game [FD].zip")).unwrap();
+    write(&system.join("Space Game [FD].txt"), "notes");
+    let plan = super::plan(&moves);
+    assert!(plan.renames.is_empty());
+    assert_eq!(plan.not_ours, 0);
+    assert!(
+        plan.refused
+            .iter()
+            .all(|(_, why)| why.contains("shares the name")),
+        "{:?}",
+        plan.refused
+    );
+    assert_eq!(plan.refused.len(), 2);
+}

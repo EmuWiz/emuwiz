@@ -489,8 +489,11 @@ impl Database {
             .collect();
         let mut counts = ForgetMissingCounts::default();
         let mut entries = Vec::new();
-        let unconfirmed =
+        let mut unconfirmed =
             super::storage_away::unconfirmed_losses(&self.connection, &self.path, None)?;
+        // Said with what is at each folder now: a folder gone from a
+        // connected drive is not "storage that is not connected".
+        self.look_at_loss_places(&mut unconfirmed.losses)?;
         let mut linked = super::storage_away::LinkedFolders::new(&self.path);
         let roots: HashMap<i64, _> = report
             .sources

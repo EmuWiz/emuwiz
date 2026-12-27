@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -225,17 +226,144 @@ pub struct SuddenLoss {
     pub before: usize,
     /// The catalogue time all of them were marked with.
     pub missing_since: String,
+    /// What is at the folder now ([`Database::sudden_losses`] looks).
+    pub place: LossPlace,
+}
+
+/// What is at a folder that lost most of its games at once. Only the drive
+/// itself being away or unproven reads as "not connected": a folder gone from
+/// a connected, readable drive was renamed, moved or removed (renamed
+/// folders on a mounted drive were shown as storage that is not connected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossPlace {
+    /// The drive is away, does not answer, or is not shown to be the one
+    /// scanned.
+    MaybeNotConnected,
+    /// The library folder's drive is connected and readable; this folder is
+    /// not on it any more.
+    FolderGone,
+    /// The folder is there and empty. A drive normally mounted there would be
+    /// away; otherwise its games were moved or removed.
+    FolderEmpty,
+    /// A folder inside a library folder is there with files in it, on the
+    /// drive scanned: these games were renamed, moved or removed.
+    GamesGone,
 }
 
 impl SuddenLoss {
     pub fn describe(&self) -> String {
-        format!(
-            "{} of {} games in {} disappeared at once. That is what storage that is not connected looks like",
+        let head = format!(
+            "{} of {} games in {} disappeared at once.",
             self.missing,
             self.before,
             self.folder.display()
+        );
+        match self.place {
+            LossPlace::MaybeNotConnected => {
+                format!("{head} That is what storage that is not connected looks like")
+            }
+            LossPlace::FolderGone => format!(
+                "{head} The drive is connected and readable, but this folder is not on it any more: it was renamed, moved or removed"
+            ),
+            LossPlace::FolderEmpty => format!(
+                "{head} The folder is there and empty: if a drive is normally connected there, it is not connected now; otherwise its games were moved or removed"
+            ),
+            LossPlace::GamesGone => format!(
+                "{head} The folder is there on the same drive, but these games are not in it: they were renamed, moved or removed"
+            ),
+        }
+    }
+
+    /// Whether the storage itself may be what is missing.
+    pub fn maybe_not_connected(&self) -> bool {
+        matches!(
+            self.place,
+            LossPlace::MaybeNotConnected | LossPlace::FolderEmpty
         )
     }
+}
+
+/// What is at `folder` now, given its library folder's state (`None`: the
+/// recorded drive is there and the folder holds files).
+fn loss_place(gate: &PathGate, roots: &[LookedAtRoot], folder: &Path) -> LossPlace {
+    let Some(looked) = roots
+        .iter()
+        .filter(|looked| folder.starts_with(&looked.root))
+        .max_by_key(|looked| looked.root.components().count())
+    else {
+        return LossPlace::MaybeNotConnected;
+    };
+    let root = &looked.root;
+    let device = match (&looked.state, looked.device) {
+        (None, Some(device)) => device,
+        (Some(FolderState::FolderEmpty), _) if folder == root => return LossPlace::FolderEmpty,
+        _ => return LossPlace::MaybeNotConnected,
+    };
+    // Most of a whole library folder gone: a drive mounted somewhere inside
+    // it may be what is away, so it is asked about as before.
+    if folder == root {
+        return LossPlace::MaybeNotConnected;
+    }
+    // A drive mounted inside the library folder, on the way to this folder,
+    // must be the remembered one and be there now; its empty mount point, or
+    // other storage in its place, proves nothing about these games.
+    let mut expected = (0, device);
+    // A loss is counted per folder directly in the library folder, so a
+    // drive remembered deeper inside it may have held these games too.
+    for (mount, state) in &looked.nested {
+        let on_the_way = folder.starts_with(mount);
+        if !on_the_way && !mount.starts_with(folder) {
+            continue;
+        }
+        match state {
+            Ok(device) if on_the_way => {
+                expected = expected.max((mount.components().count(), *device))
+            }
+            Ok(_) => {}
+            Err(_) => return LossPlace::MaybeNotConnected,
+        }
+    }
+    let device = expected.1;
+    let (looked, root) = (folder.to_path_buf(), root.clone());
+    let found = gate.ask(folder, move || {
+        // The nearest folder that is there must be on that very storage:
+        // anything else (a drive that was never remembered, the disk under
+        // an unplugged one) is not proof.
+        for (depth, place) in looked.ancestors().enumerate() {
+            if !place.starts_with(&root) {
+                return None;
+            }
+            match std::fs::symlink_metadata(place) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_dir() && meta.dev() == device => {
+                    if depth > 0 {
+                        return Some(LossPlace::FolderGone);
+                    }
+                    return Some(match std::fs::read_dir(place) {
+                        Ok(mut names) => match names.next() {
+                            None => LossPlace::FolderEmpty,
+                            Some(_) => LossPlace::GamesGone,
+                        },
+                        Err(_) => LossPlace::MaybeNotConnected,
+                    });
+                }
+                // A link, other storage, or an answer that is not "missing".
+                _ => return None,
+            }
+        }
+        None
+    });
+    found.flatten().unwrap_or(LossPlace::MaybeNotConnected)
+}
+
+/// A library folder looked at for its losses: what is wrong with it (`None`
+/// when it is the recorded storage, there and holding files), the device it
+/// has now, and the mounts remembered inside it.
+pub(super) struct LookedAtRoot {
+    root: PathBuf,
+    state: Option<FolderState>,
+    device: Option<u64>,
+    nested: Vec<(PathBuf, std::result::Result<u64, FolderState>)>,
 }
 
 /// The losses of `source` nobody has confirmed, and the archive ids in them.
@@ -344,6 +472,7 @@ pub(super) fn unconfirmed_losses(
                 missing: ids.len(),
                 before,
                 missing_since: since.clone(),
+                place: LossPlace::MaybeNotConnected,
             });
         }
     }
@@ -354,7 +483,57 @@ impl Database {
     /// Folders that lost most of their games in one scan, for which nobody
     /// has said yet that the games are really gone. Read-only.
     pub fn sudden_losses(&self) -> Result<Vec<SuddenLoss>> {
-        Ok(unconfirmed_losses(&self.connection, &self.path, None)?.losses)
+        let mut losses = unconfirmed_losses(&self.connection, &self.path, None)?.losses;
+        self.look_at_loss_places(&mut losses)?;
+        Ok(losses)
+    }
+
+    /// Sets each loss's [`LossPlace`] from what is at its folder now.
+    pub(super) fn look_at_loss_places(&self, losses: &mut [SuddenLoss]) -> Result<()> {
+        if losses.is_empty() {
+            return Ok(());
+        }
+        // Each library folder with the drive recorded at its scan, looked at
+        // now, bounded (a drive that hangs answers "not responding").
+        let gate = PathGate::new();
+        let mut roots: Vec<LookedAtRoot> = Vec::new();
+        for source in self.initial_scan_coverage(&[])? {
+            if source.state == crate::catalogue_health::ScanCoverageState::Removed {
+                continue;
+            }
+            let bound = self
+                .catalogue_source_binding(source.source_id)?
+                .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
+            let path = source.root.clone();
+            let (bound_root, state) = gate
+                .ask(&source.root, move || {
+                    let (root, state) = look_at_source(&path, bound.as_ref());
+                    (root.map(std::sync::Arc::new), state)
+                })
+                .unwrap_or((None, Some(FolderState::NotResponding)));
+            let (device, nested) = match &bound_root {
+                Some(bound_root) if state.is_none() => (
+                    Some(bound_root.binding.device),
+                    crate::catalogue_health::nested_mount_states(
+                        self,
+                        source.source_id,
+                        bound_root,
+                        &gate,
+                    )?,
+                ),
+                _ => (None, Vec::new()),
+            };
+            roots.push(LookedAtRoot {
+                root: source.root,
+                state,
+                device,
+                nested,
+            });
+        }
+        for loss in losses {
+            loss.place = loss_place(&gate, &roots, &loss.folder);
+        }
+        Ok(())
     }
 
     /// The person's word that the storage is connected and these games are
@@ -585,6 +764,150 @@ mod tests {
         assert!(library.db.sudden_losses().unwrap().is_empty());
         assert_eq!(library.removable(), 20);
         library.remove(&atari.join("atari2600 1.zip")).unwrap();
+    }
+
+    /// Folders renamed on a mounted drive were listed as
+    /// "what storage that is not connected looks like". The drive is
+    /// connected and readable, so the folder was renamed, moved or removed;
+    /// removal is still only offered after the person says so.
+    #[test]
+    fn a_folder_renamed_on_a_connected_drive_is_not_called_unconnected_storage() {
+        let mut library = Library::new();
+        let gameboy = library.games().join("gameboy");
+        library.fill(&gameboy, 20);
+        library.fill(&library.games().join("nes"), 60);
+        library.scan();
+        fs::rename(&gameboy, library.games().join("Nintendo Game Boy")).unwrap();
+        library.scan();
+        let losses = library.db.sudden_losses().unwrap();
+        let loss = losses
+            .iter()
+            .find(|loss| loss.folder == gameboy)
+            .expect("the renamed folder's loss");
+        assert_eq!(loss.place, LossPlace::FolderGone);
+        assert!(!loss.maybe_not_connected());
+        let said = loss.describe();
+        assert!(!said.contains("not connected"), "{said}");
+        assert!(said.contains("renamed, moved or removed"), "{said}");
+        // The page reads the losses from the cleanup preview: same answer.
+        let plan = library
+            .db
+            .preview_forget_confirmed_missing(&[library.games()])
+            .unwrap();
+        let listed = plan
+            .unconfirmed_losses
+            .iter()
+            .find(|loss| loss.folder == gameboy)
+            .unwrap();
+        assert_eq!(listed.place, LossPlace::FolderGone);
+        assert!(
+            plan.entries
+                .iter()
+                .all(|entry| !entry.reason.contains("not connected looks like")),
+            "{:?}",
+            plan.entries.iter().map(|e| &e.reason).collect::<Vec<_>>()
+        );
+        // Nothing is offered for removal before the person's word.
+        assert_eq!(library.removable(), 0);
+
+        // An empty folder in its place: a drive may normally be there.
+        fs::create_dir(&gameboy).unwrap();
+        let loss = library
+            .db
+            .sudden_losses()
+            .unwrap()
+            .into_iter()
+            .find(|loss| loss.folder == gameboy)
+            .unwrap();
+        assert_eq!(loss.place, LossPlace::FolderEmpty);
+        assert!(loss.maybe_not_connected());
+    }
+
+    /// A drive mounted inside the library folder decides, by its recorded
+    /// identity, whether games under it are gone: an unplugged drive leaves
+    /// its empty mount point, or nothing, or the disk beneath it, and none
+    /// of that may read as renamed, moved or removed, nor be offered.
+    #[test]
+    fn games_under_an_inner_drive_that_is_not_the_remembered_one_are_never_called_gone() {
+        let mut library = Library::new();
+        let psx = library.games().join("psx");
+        let europe = psx.join("Europe");
+        library.fill(&europe, 20);
+        library.fill(&library.games().join("nes"), 60);
+        library.scan();
+        let source: i64 = library
+            .db
+            .connection
+            .query_row("SELECT id FROM source_folders", [], |row| row.get(0))
+            .unwrap();
+        let other_disk = SourceRootBinding {
+            device: 1,
+            inode: 2,
+            filesystem_type: 0xef53,
+            filesystem_id: vec![9; 8],
+        };
+        let remember = |library: &Library, at: &str, identity: Option<&SourceRootBinding>| {
+            let json = identity.map(|identity| serde_json::to_string(identity).unwrap());
+            library
+                .db
+                .connection
+                .execute(
+                    "INSERT INTO source_nested_boundaries(source_folder_id,relative_path,binding_json) \
+                     VALUES(?1,?2,?3) ON CONFLICT(source_folder_id,relative_path) \
+                     DO UPDATE SET binding_json=excluded.binding_json",
+                    rusqlite::params![source, at.as_bytes(), json],
+                )
+                .unwrap();
+        };
+        let place = |library: &Library| {
+            let losses = library.db.sudden_losses().unwrap();
+            let loss = losses
+                .iter()
+                .find(|loss| loss.folder == psx)
+                .expect("the folder's loss");
+            let listed = library
+                .db
+                .preview_forget_confirmed_missing(&[library.games()])
+                .unwrap()
+                .unconfirmed_losses
+                .into_iter()
+                .find(|loss| loss.folder == psx)
+                .expect("asked about on the page");
+            assert_eq!(listed.place, loss.place);
+            assert_eq!(library.removable(), 0, "nothing offered for removal");
+            loss.place
+        };
+
+        // The drive was unplugged: its empty mount point is left behind.
+        fs::remove_dir_all(&europe).unwrap();
+        library.scan();
+        remember(&library, "psx", Some(&other_disk));
+        assert_eq!(place(&library), LossPlace::MaybeNotConnected);
+
+        // The mount point itself is gone, and no identity was recorded.
+        fs::remove_dir(&psx).unwrap();
+        remember(&library, "psx", None);
+        assert_eq!(place(&library), LossPlace::MaybeNotConnected);
+
+        // The same path now holds files of another filesystem (the disk
+        // beneath), not the remembered drive.
+        library.fill(&psx.join("Other"), 3);
+        remember(&library, "psx", Some(&other_disk));
+        assert_eq!(place(&library), LossPlace::MaybeNotConnected);
+
+        // Without a drive remembered there, it is the library's own disk and
+        // the games really went: said so, and still not offered.
+        library
+            .db
+            .connection
+            .execute("DELETE FROM source_nested_boundaries", [])
+            .unwrap();
+        assert_eq!(place(&library), LossPlace::GamesGone);
+
+        // A drive remembered deeper inside the folder, now away, may have
+        // held the games: asked about too.
+        remember(&library, "psx/Europe", Some(&other_disk));
+        assert_eq!(place(&library), LossPlace::MaybeNotConnected);
     }
 
     #[test]
