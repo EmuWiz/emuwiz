@@ -13567,8 +13567,12 @@ fn scan_and_persist_folders_transaction(
                         &archives,
                         persist_complete,
                         withheld_missing_kinds,
-                        (&settled_areas, control.cancel, &mut saving),
-                        &mut folder_changed,
+                        (
+                            &settled_areas,
+                            control.cancel,
+                            &mut saving,
+                            &mut folder_changed,
+                        ),
                     )
                 }),
             Ok(()) => persist_one_folder(
@@ -13578,8 +13582,12 @@ fn scan_and_persist_folders_transaction(
                 &archives,
                 persist_complete,
                 withheld_missing_kinds,
-                (&settled_areas, control.cancel, &mut saving),
-                &mut folder_changed,
+                (
+                    &settled_areas,
+                    control.cancel,
+                    &mut saving,
+                    &mut folder_changed,
+                ),
             ),
         };
         let persisted = persisted.and_then(|result| {
@@ -13944,15 +13952,15 @@ fn persist_one_folder(
     archives: &[Archive],
     complete: bool,
     withheld_missing_kinds: &[&str],
-    // The settled scan areas, Cancel for the disc reads after the rows, and
-    // whoever is told how many games are saved so far.
-    (areas, cancel, saving): (
+    // The settled scan areas, Cancel for the disc reads after the rows,
+    // whoever is told how many games are saved so far, and the games that
+    // disappeared between listing and saving (see the guard).
+    (areas, cancel, saving, changed_during_scan): (
         &nested_scan::SettledAreas,
         &std::sync::atomic::AtomicBool,
         &mut crate::ScanWatch<'_>,
+        &mut Vec<PathBuf>,
     ),
-    // Games that disappeared between listing and saving (see the guard).
-    changed_during_scan: &mut Vec<PathBuf>,
 ) -> Result<ScanRunCounts> {
     let mut counts = ScanRunCounts::default();
     let mut seen_archive_ids = Vec::with_capacity(archives.len());
