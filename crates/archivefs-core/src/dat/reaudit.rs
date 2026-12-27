@@ -2655,8 +2655,13 @@ fn screen_pool(
             of: group.pool.len(),
             catalogue: catalogue.display_name.clone(),
         });
+        let phase_started = std::time::Instant::now();
         let preview = resolve(&catalogue.source_id)
             .and_then(|resolved| {
+                let resolved_in = phase_started.elapsed();
+                if std::env::var_os("EMUWIZ_PHASE_TIMES").is_some() {
+                    eprintln!("PHASE resolve {:.3}s", resolved_in.as_secs_f64());
+                }
                 preview_rows_verification_in(
                     resolved,
                     database_path.to_path_buf(),
@@ -2675,12 +2680,25 @@ fn screen_pool(
         // The first catalogue's view of the files is the one every later
         // read is compared with, after the last of them.
         let watch = watch.get_or_insert_with(|| preview.input_watch());
+        if std::env::var_os("EMUWIZ_PHASE_TIMES").is_some() {
+            eprintln!(
+                "PHASE resolve+preview {:.3}s",
+                phase_started.elapsed().as_secs_f64()
+            );
+        }
+        let screen_started = std::time::Instant::now();
         let screened = preview
             .screen(trusted, cancel, hash_cache)
             .map_err(|reason| PoolFailure::Set {
                 reason,
                 changed: watch.changed(),
             })?;
+        if std::env::var_os("EMUWIZ_PHASE_TIMES").is_some() {
+            eprintln!(
+                "PHASE screen {:.3}s",
+                screen_started.elapsed().as_secs_f64()
+            );
+        }
         screen.shas.push(preview.sha256.clone());
         let mut this: BTreeMap<i64, Seen> = BTreeMap::new();
         for exclusion in &screened.unchecked {
