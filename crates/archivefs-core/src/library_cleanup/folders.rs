@@ -433,36 +433,23 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
     let sources = db.source_folder_places()?;
     // Where possible moves point, for "moved to".
     let mut unclear: HashSet<i64> = HashSet::new();
-    let successors = {
-        let archives = db.load_archives_without_reports()?;
-        let configured: HashSet<i64> = db
-            .list_source_folders()?
-            .into_iter()
-            .map(|source| source.id)
-            .collect();
-        let paths: HashMap<i64, PathBuf> = archives
-            .iter()
-            .map(|archive| (archive.id, archive.absolute_path.clone()))
-            .collect();
-        let found = crate::catalogue_supersession::successors(
-            &archives,
-            &crate::catalogue_supersession::rename_history(db.path()),
-            Some(&configured),
-            &db.reconciliation_row_hashes()?,
-        );
-        found
-            .into_iter()
-            .filter(|(_, found)| found.grade.protects())
-            .filter_map(|(id, found)| {
-                let to = found.candidates.first().and_then(|c| paths.get(c))?;
-                unclear.extend(
-                    (found.grade == crate::catalogue_supersession::SuccessorGrade::Ambiguous)
-                        .then_some(id),
-                );
-                Some((id, to.parent().map(Path::to_path_buf).unwrap_or_default()))
-            })
-            .collect::<HashMap<i64, PathBuf>>()
-    };
+    // Graded once, by Forget's plan above (the same records it classified).
+    let successors = plan
+        .successors
+        .iter()
+        .filter(|(_, found)| found.grade.protects())
+        .filter_map(|(id, found)| {
+            let to = found
+                .candidates
+                .first()
+                .and_then(|c| plan.successor_places.get(c))?;
+            unclear.extend(
+                (found.grade == crate::catalogue_supersession::SuccessorGrade::Ambiguous)
+                    .then_some(*id),
+            );
+            Some((*id, to.parent().map(Path::to_path_buf).unwrap_or_default()))
+        })
+        .collect::<HashMap<i64, PathBuf>>();
     // Folders whose games left all at once from a connected drive (choosing
     // them confirms the loss in the plan above).
     let whole_folder_losses: Vec<&Path> = plan

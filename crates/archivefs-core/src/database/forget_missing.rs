@@ -206,6 +206,13 @@ pub struct ForgetMissingPlan {
     /// Folder links that lead to other storage than was scanned, with games
     /// that were on it ([`Database::accept_linked_storage`]).
     pub other_storage: Vec<PathBuf>,
+    /// Where the records say each old row's game went, graded (see
+    /// [`crate::catalogue_supersession::successors`]), and the place of the
+    /// first candidate of each: read once here, so the folder clean-up does
+    /// not grade the whole library a second time. Display only: never part of
+    /// the selection token.
+    pub successors: BTreeMap<i64, crate::catalogue_supersession::Successor>,
+    pub successor_places: BTreeMap<i64, PathBuf>,
     database_path: PathBuf,
     epoch: i64,
     configured_roots: Vec<PathBuf>,
@@ -578,6 +585,11 @@ impl Database {
         // Where the records say each old row's game went (the library's rows
         // and EmuWiz's own rename history; no file is read). A row with any
         // successor, proven or not, is a possible move and is never removed.
+        let all_paths: HashMap<i64, PathBuf> = report
+            .rows
+            .iter()
+            .map(|row| (row.archive.id, row.archive.absolute_path.clone()))
+            .collect();
         let successors = {
             let archives: Vec<crate::PersistedArchive> =
                 report.rows.iter().map(|row| row.archive.clone()).collect();
@@ -944,6 +956,12 @@ impl Database {
             entries,
             unconfirmed_losses: unconfirmed.losses,
             other_storage: linked.on_other_storage(),
+            successor_places: successors
+                .values()
+                .filter_map(|found| found.candidates.first())
+                .filter_map(|id| Some((*id, all_paths.get(id)?.clone())))
+                .collect(),
+            successors,
             database_path: self.path.clone(),
             epoch,
             configured_roots: configured_roots.to_vec(),
