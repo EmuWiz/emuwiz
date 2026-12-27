@@ -770,7 +770,7 @@ fn run_parts(
             step: "Making a safe copy of your library database",
         });
         Some(
-            crate::database::create_verified_library_backup(db.path(), "folder clean-up")?
+            crate::database::create_verified_library_backup(db.path(), "folder-clean-up")?
                 .backup_path,
         )
     } else {

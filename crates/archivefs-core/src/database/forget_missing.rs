@@ -790,7 +790,32 @@ impl Database {
                     )
                 }
             };
-            let (classification, reason, evidence) = match (classification, unconfirmed.of(a.id)) {
+            // Chosen in the folder clean-up, where the person sees that many
+            // games left this folder at once: when the drive is connected and
+            // readable and the folder is gone or the games are not in it, that
+            // choice confirms they are gone. A drive away or unproven, or an
+            // empty folder where a drive may be connected, still holds them.
+            let chosen_here = retire_moves
+                && selection
+                    .as_ref()
+                    .is_some_and(|chosen| chosen.contains(&a.id));
+            let loss = unconfirmed.of(a.id).filter(|loss| {
+                !(chosen_here
+                    && matches!(
+                        loss.place,
+                        super::storage_away::LossPlace::FolderGone
+                            | super::storage_away::LossPlace::GamesGone
+                    ))
+            });
+            let reason = match (unconfirmed.of(a.id), loss) {
+                (Some(held), None) => format!(
+                    "{reason}. {}. You chose to clean up this folder, which confirms these games \
+                     are gone; Undo puts them back",
+                    held.describe()
+                ),
+                _ => reason,
+            };
+            let (classification, reason, evidence) = match (classification, loss) {
                 // A file that is present is not part of a loss.
                 (class, Some(loss))
                     if is_removable(class) && class != MissingClassification::SubsumedBySet =>

@@ -192,10 +192,27 @@ fn undo(state: &mut State, ctx: &egui::Context, receipt: PathBuf) {
 
 /// Every eligible row, except empty folders directly in a game folder (a
 /// system's folder waiting for its first game, perhaps).
+/// "Select all eligible": the folders whose clean-up is plain. Folders with
+/// records that may have moved (a game of the same name and size is
+/// elsewhere) and empty folders directly in a game folder (perhaps waiting
+/// for a system's first game) are ticked by hand or with their own button.
 fn select_all(list: &FolderList) -> BTreeSet<String> {
     list.rows
         .iter()
-        .filter(|row| row.eligible() && !(row.is_empty_folder() && row.top_level))
+        .filter(|row| row.eligible() && !by_hand(row))
+        .map(|row| row.key.clone())
+        .collect()
+}
+
+fn by_hand(row: &archivefs_core::library_cleanup::folders::FolderRow) -> bool {
+    (row.is_empty_folder() && row.top_level) || row.retired_possible_moves > 0
+}
+
+/// The eligible folders whose records may have moved.
+fn possible_moves(list: &FolderList) -> BTreeSet<String> {
+    list.rows
+        .iter()
+        .filter(|row| row.eligible() && row.retired_possible_moves > 0)
         .map(|row| row.key.clone())
         .collect()
 }
@@ -302,8 +319,33 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     ui.separator();
                     let totals = list.totals(&state.chosen);
                     ui.horizontal(|ui| {
-                        if ui.button("Select all eligible").clicked() {
+                        let plain = select_all(list).len();
+                        if ui
+                            .button(format!("Select all eligible ({plain})"))
+                            .on_hover_text(
+                                "Ticks the folders whose clean-up is plain. Folders whose games \
+                                 may have moved, and empty folders directly in a game folder, \
+                                 are ticked by hand.",
+                            )
+                            .clicked()
+                        {
                             state.chosen = select_all(list);
+                        }
+                        let maybe = possible_moves(list);
+                        if !maybe.is_empty()
+                            && ui
+                                .button(format!(
+                                    "Also tick the {} whose games may have moved",
+                                    plural(maybe.len(), "folder", "folders")
+                                ))
+                                .on_hover_text(
+                                    "Their records are removed although a game of the same name \
+                                     and size is elsewhere; nothing of them is copied to it. \
+                                     Undo puts them back.",
+                                )
+                                .clicked()
+                        {
+                            state.chosen.extend(maybe);
                         }
                         if ui.button("Select none").clicked() {
                             state.chosen.clear();
@@ -376,6 +418,17 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             "• {} removed from disk: they hold no file of any kind.",
                             plural(t.empty_folders, "empty folder is", "empty folders are")
                         ));
+                        egui::CollapsingHeader::new("Which empty folders")
+                            .id_salt("cleanup-folders-empty-names")
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                                    for row in list.rows.iter().filter(|row| {
+                                        row.is_empty_folder() && state.chosen.contains(&row.key)
+                                    }) {
+                                        ui.monospace(row.folder.display().to_string());
+                                    }
+                                });
+                            });
                     }
                     ui.add_space(6.0);
                     ui.strong(NO_FILES);
@@ -492,6 +545,11 @@ fn kind_text(kind: &FolderKind) -> String {
 
 fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>) {
     let eligible = list.rows.iter().filter(|row| row.eligible()).count();
+    let hand = list
+        .rows
+        .iter()
+        .filter(|row| row.eligible() && by_hand(row))
+        .count();
     if list.rows.is_empty() {
         ui.strong("Nothing to clean up: no folder has out-of-date records, and no empty folders were found.");
         return;
@@ -501,6 +559,13 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
         plural(list.rows.len(), "folder", "folders"),
         eligible
     ));
+    if hand > 0 {
+        ui.weak(format!(
+            "{} of them are ticked by hand: their games may have moved, or they are empty \
+             folders directly in a game folder.",
+            hand
+        ));
+    }
     if list.looked_everywhere {
         ui.weak("Empty folders: every game folder was looked through.");
     } else {

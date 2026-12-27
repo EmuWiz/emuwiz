@@ -623,3 +623,74 @@ fn empty_folders_are_looked_for_where_games_left_unless_everything_is_asked_for(
             .any(|folder| folder.starts_with(games.join("never-held-games")))
     );
 }
+
+/// A whole folder of games gone at once from a drive that is connected and
+/// readable is a reorganisation, not storage that is away: the folder
+/// clean-up offers it (choosing it confirms the games are gone), cleans it
+/// up with a backup of its own, and one Undo puts it back.
+#[test]
+fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(games.join("moved-away")).unwrap();
+    fs::create_dir_all(games.join("stays")).unwrap();
+    fs::write(games.join("stays").join("keeper.zip"), "keeper").unwrap();
+    for number in 0..6 {
+        fs::write(
+            games.join("moved-away").join(format!("title {number}.zip")),
+            format!("title {number}"),
+        )
+        .unwrap();
+    }
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    for number in 0..6 {
+        fs::remove_file(games.join("moved-away").join(format!("title {number}.zip"))).unwrap();
+    }
+    fs::remove_dir(games.join("moved-away")).unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    let places = Places {
+        library_roots: vec![games.clone()],
+        protected: Vec::new(),
+        journal_dir: root.join(RENAME_TRANSACTIONS_DIRECTORY),
+    };
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let before = super::super::tests::content_digest(&db);
+    let list = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();
+    let gone = row(&list, &games.join("moved-away"));
+    assert!(gone.eligible(), "{gone:#?}");
+    assert!(
+        !matches!(gone.kind, FolderKind::NotConnected(_)),
+        "a folder gone from a connected drive is not storage that is away: {gone:#?}"
+    );
+    assert_eq!(gone.retire_count(), 6);
+    let chosen = BTreeSet::from([gone.key.clone()]);
+    let done = clean_up_folders(
+        &mut db,
+        &gate,
+        &places,
+        &list,
+        &chosen,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!((done.retired, done.stopped.clone()), (6, None));
+    assert_eq!(records(&db), 1);
+    assert_eq!(
+        folder_cleanup_backups(db.path()).len(),
+        1,
+        "one backup of its own"
+    );
+    undo_folder_cleanup(&mut db, &places, &done.receipt, &cancel).unwrap();
+    assert_eq!(super::super::tests::content_digest(&db), before);
+}
