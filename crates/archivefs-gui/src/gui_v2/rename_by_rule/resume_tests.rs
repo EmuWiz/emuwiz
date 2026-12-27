@@ -42,7 +42,10 @@ fn library() -> (Fixture, Vec<RuleGame>) {
 }
 
 fn previewed(f: &Fixture, games: &[RuleGame]) -> RuleState {
-    let mut state = state_for(f);
+    previewed_in(state_for(f), games)
+}
+
+fn previewed_in(mut state: RuleState, games: &[RuleGame]) -> RuleState {
     state.kind = RuleKind::FindReplace;
     state.find = "_X".into();
     state.apply_chunk = 2;
@@ -52,12 +55,26 @@ fn previewed(f: &Fixture, games: &[RuleGame]) -> RuleState {
     state
 }
 
-/// Runs the rename on this thread and ends it, as a crash or a power cut
-/// would, just before its `at`th journal write. `false` when it finished.
-fn crash_at(f: &Fixture, games: &[RuleGame], at: usize) -> bool {
+/// Where a test ends the rename, as a crash or a power cut would.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// Just before its n-th journal write.
+    Write(usize),
+    /// Just before its n-th step of any kind: a journal write, one file
+    /// moving (forward or back) or one sheet being rewritten.
+    Step(usize),
+}
+
+/// Runs the rename on this thread and ends it at `cut`. `false` when it
+/// finished before.
+fn crash_at(f: &Fixture, games: &[RuleGame], cut: Cut) -> bool {
     let state = previewed(f, games);
+    crash_previewed(f, &state, cut)
+}
+
+fn crash_previewed(f: &Fixture, state: &RuleState, cut: Cut) -> bool {
     let db = archivefs_core::Database::open_existing(&f.database).unwrap();
-    crashing(at, || {
+    crashing(cut, || {
         apply_steps(
             &db,
             &state.rows,
@@ -71,17 +88,33 @@ fn crash_at(f: &Fixture, games: &[RuleGame], at: usize) -> bool {
     })
 }
 
-fn crashing(at: usize, work: impl FnOnce()) -> bool {
-    let mut writes = 0;
-    gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move || {
-            writes += 1;
-            assert!(writes != at, "the crash this test asks for");
-        }))
-    });
+fn crashing(cut: Cut, work: impl FnOnce()) -> bool {
+    let steps = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = |counts: bool| -> Option<Box<dyn FnMut()>> {
+        let steps = steps.clone();
+        let (Cut::Write(at) | Cut::Step(at)) = cut;
+        counts.then(|| {
+            Box::new(move || {
+                steps.set(steps.get() + 1);
+                assert!(steps.get() != at, "the crash this test asks for");
+            }) as Box<dyn FnMut()>
+        })
+    };
+    use gate_pause::hooks::{BEFORE_CHECKPOINT, BEFORE_FILE_CHANGE};
+    BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = counter(true));
+    BEFORE_FILE_CHANGE.with(|hook| *hook.borrow_mut() = counter(matches!(cut, Cut::Step(_))));
     let result = catch_unwind(AssertUnwindSafe(work));
-    gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+    BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+    BEFORE_FILE_CHANGE.with(|hook| *hook.borrow_mut() = None);
     result.is_err()
+}
+
+/// What some pages do when they are opened after a start: every journal that
+/// can be undone is settled from the disk on its own.
+fn pages_settle_the_journals(f: &Fixture) {
+    for mut part in list_journals(&journal(f)).0 {
+        let _ = archivefs_core::dat::rename_apply::reconcile_recovery(&mut part, &journal(f));
+    }
 }
 
 fn take_up(f: &Fixture, id: &str, choice: Choice) -> RuleState {
@@ -123,33 +156,46 @@ fn undo_everything(f: &Fixture) {
     .unwrap();
 }
 
-/// The rename is cut short before every one of its journal writes in turn.
-/// Each time Resume finishes it, every save stays with its game, nothing is
-/// left on offer, and one Undo restores every name and byte.
-#[test]
-fn a_rename_cut_short_anywhere_is_finished_by_resume_and_one_undo_restores_it() {
+/// Cuts the rename of `library` at every step in turn. Each time Resume
+/// finishes it, every save and disc stays with its game, nothing is left on
+/// offer, and one Undo restores every name and byte. `opened`: other pages
+/// settled the journals before Resume was pressed.
+fn cut_everywhere(library: impl Fn() -> (Fixture, Vec<RuleGame>, bool), opened: bool) {
+    let mut finished = false;
     let mut cuts = 0;
-    for at in 1..200 {
-        let (f, games) = library();
+    for at in 1..400 {
+        let (f, games, with_folder) = library();
         let before = tree(&f.root);
-        if !crash_at(&f, &games, at) {
+        let mut state = state_for(&f);
+        state.with_folder = with_folder;
+        let state = previewed_in(state, &games);
+        let wanted = wanted_tree(&before, &state, &f);
+        if !crash_previewed(&f, &state, Cut::Step(at)) {
             assert!(open(&f).is_empty(), "a finished rename offers nothing");
+            assert_eq!(tree(&f.root), wanted);
+            finished = true;
             break;
         }
         cuts += 1;
-        let offers = open(&f);
-        assert_eq!(offers.len(), 1, "cut {at}: {offers:?}");
-        assert_eq!(offers[0].total, 5, "cut {at}: the whole request is known");
-        let state = take_up(&f, &offers[0].id, Choice::Resume);
-        assert_all_renamed(&f, &before, &format!("cut {at}: {:?}", state.message));
-        if state.last_rename_words.contains("before it stopped") {
-            assert!(
-                state.last_rename_words.starts_with("5 games ("),
-                "cut {at}: Undo is described with every game it covers: {}",
-                state.last_rename_words
-            );
+        if opened {
+            pages_settle_the_journals(&f);
         }
-        assert!(open(&f).is_empty(), "cut {at}: nothing left to finish");
+        let offers = open(&f);
+        if offers.is_empty() {
+            // Only when everything was done but the last word of the record.
+            assert_eq!(tree(&f.root), wanted, "cut {at}: nothing on offer");
+        } else {
+            assert_eq!(offers.len(), 1, "cut {at}: {offers:?}");
+            assert_eq!(offers[0].total, games.len(), "cut {at}");
+            let state = take_up(&f, &offers[0].id, Choice::Resume);
+            assert_eq!(tree(&f.root), wanted, "cut {at}: {:?}", state.message);
+            assert_eq!(
+                folders(&f.root),
+                folders_of(&wanted),
+                "cut {at}: no empty folder"
+            );
+            assert!(open(&f).is_empty(), "cut {at}: nothing left to finish");
+        }
         undo_everything(&f);
         assert_eq!(tree(&f.root), before, "cut {at}: one Undo restores all");
         assert!(
@@ -157,7 +203,115 @@ fn a_rename_cut_short_anywhere_is_finished_by_resume_and_one_undo_restores_it() 
             "cut {at}: an undone rename is not offered"
         );
     }
-    assert!(cuts > 5, "the rename was cut short {cuts} times");
+    assert!(finished && cuts > 8, "cut short {cuts} times");
+}
+
+type Tree = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+
+/// The library as the finished rename leaves it, from the approved previews.
+fn wanted_tree(before: &Tree, state: &RuleState, f: &Fixture) -> Tree {
+    let inside = |path: &std::path::Path| path.strip_prefix(&f.root).unwrap().to_path_buf();
+    let mut names = std::collections::BTreeMap::new();
+    for row in &state.rows {
+        let preview = row.preview.as_ref().unwrap();
+        names.insert(inside(&preview.source), inside(&preview.destination));
+        for save in &preview.saves {
+            names.insert(inside(&save.source), inside(&save.destination));
+        }
+        for (old, new) in preview.disc_set.iter().flat_map(|set| &set.members) {
+            names.insert(inside(old), inside(new));
+        }
+    }
+    before
+        .iter()
+        .map(|(path, bytes)| {
+            let bytes = if path.extension().is_some_and(|e| e == "cue") {
+                String::from_utf8_lossy(bytes)
+                    .replace("_X", "")
+                    .into_bytes()
+            } else {
+                bytes.clone()
+            };
+            (names.get(path).unwrap_or(path).clone(), bytes)
+        })
+        .collect()
+}
+
+fn folders_of(tree: &Tree) -> std::collections::BTreeSet<PathBuf> {
+    tree.keys()
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn folders(root: &std::path::Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut waiting = vec![root.to_path_buf()];
+    while let Some(folder) = waiting.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.insert(path.strip_prefix(root).unwrap().to_path_buf());
+                waiting.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn plain() -> (Fixture, Vec<RuleGame>, bool) {
+    let (f, games) = library();
+    (f, games, false)
+}
+
+const SHEET: &str = "FILE \"Quest_X.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+
+fn with_disc_set() -> (Fixture, Vec<RuleGame>, bool) {
+    let (f, games) = fixture_with(
+        &[("", "Quest_X.cue"), ("", "a_X.nes")],
+        &[("Quest_X.cue", SHEET)],
+    );
+    std::fs::write(f.root.join("nes/Quest_X.bin"), vec![7u8; 2352]).unwrap();
+    (f, games, false)
+}
+
+fn in_folders() -> (Fixture, Vec<RuleGame>, bool) {
+    let (f, games) = fixture_with(
+        &[("a_X", "a_X.nes"), ("b_X", "b_X.nes"), ("c_X", "c_X.nes")],
+        &[],
+    );
+    (f, games, true)
+}
+
+#[test]
+fn games_with_saves_cut_short_at_any_step_are_finished_and_undone_whole() {
+    cut_everywhere(plain, false);
+}
+
+#[test]
+fn games_with_saves_are_finished_whole_after_other_pages_settled_them() {
+    cut_everywhere(plain, true);
+}
+
+#[test]
+fn a_disc_set_cut_short_at_any_step_is_finished_and_undone_whole() {
+    cut_everywhere(with_disc_set, false);
+}
+
+#[test]
+fn a_disc_set_is_finished_whole_after_other_pages_settled_it() {
+    cut_everywhere(with_disc_set, true);
+}
+
+#[test]
+fn games_renamed_with_their_folders_are_finished_and_undone_whole() {
+    cut_everywhere(in_folders, false);
+}
+
+#[test]
+fn games_renamed_with_their_folders_are_finished_after_other_pages_settled_them() {
+    cut_everywhere(in_folders, true);
 }
 
 /// Resume itself is cut short, before each of its journal writes in turn, and
@@ -165,13 +319,14 @@ fn a_rename_cut_short_anywhere_is_finished_by_resume_and_one_undo_restores_it() 
 #[test]
 fn a_resume_cut_short_anywhere_is_finished_by_the_next_one() {
     let mut cuts = 0;
-    for at in 1..200 {
+    for at in 1..400 {
         let (f, games) = library();
         let before = tree(&f.root);
-        assert!(crash_at(&f, &games, 6));
+        // The second part stopped between a game and its save.
+        assert!(crash_at(&f, &games, Cut::Step(12)));
         let id = open(&f)[0].id.clone();
         let db = archivefs_core::Database::open_existing(&f.database).unwrap();
-        let crashed = crashing(at, || {
+        let crashed = crashing(Cut::Step(at), || {
             let (found, _keep) = std::sync::mpsc::channel();
             resume::take_up(
                 &db,
@@ -206,7 +361,7 @@ fn a_resume_cut_short_anywhere_is_finished_by_the_next_one() {
 #[test]
 fn resume_leaves_the_finished_games_where_they_are() {
     let (f, games) = library();
-    assert!(crash_at(&f, &games, 7));
+    assert!(crash_at(&f, &games, Cut::Write(7)));
     let (journals, _) = list_journals(&journal(&f));
     let finished: Vec<(String, Vec<_>)> = journals
         .iter()
@@ -235,7 +390,7 @@ fn resume_leaves_the_finished_games_where_they_are() {
 fn a_taken_name_is_skipped_and_retried_and_never_overwritten() {
     let (f, games) = library();
     let before = tree(&f.root);
-    assert!(crash_at(&f, &games, 6));
+    assert!(crash_at(&f, &games, Cut::Write(6)));
     let nes = f.root.join("nes");
     let stranger = nes.join("e.nes");
     std::fs::write(&stranger, b"someone else's file").unwrap();
@@ -276,7 +431,7 @@ fn a_taken_name_is_skipped_and_retried_and_never_overwritten() {
 #[test]
 fn a_game_changed_since_its_approval_is_not_renamed() {
     let (f, games) = library();
-    assert!(crash_at(&f, &games, 6));
+    assert!(crash_at(&f, &games, Cut::Write(6)));
     std::fs::write(&games[4].path, b"NES\x1a another file altogether").unwrap();
     let id = open(&f)[0].id.clone();
     let state = take_up(&f, &id, Choice::Resume);
@@ -292,14 +447,14 @@ fn a_game_changed_since_its_approval_is_not_renamed() {
 fn an_undone_or_left_rename_is_not_offered_again() {
     let (f, games) = library();
     let before = tree(&f.root);
-    assert!(crash_at(&f, &games, 6));
+    assert!(crash_at(&f, &games, Cut::Write(6)));
     undo_everything(&f);
     assert_eq!(tree(&f.root), before);
     assert!(open(&f).is_empty());
 
     let (f, games) = library();
     let before = tree(&f.root);
-    assert!(crash_at(&f, &games, 6));
+    assert!(crash_at(&f, &games, Cut::Write(6)));
     let id = open(&f)[0].id.clone();
     take_up(&f, &id, Choice::LeaveAsItIs);
     assert!(open(&f).is_empty());
@@ -316,7 +471,7 @@ fn an_undone_or_left_rename_is_not_offered_again() {
 #[test]
 fn a_rename_without_a_request_is_finished_as_far_as_it_is_recorded() {
     let (f, games) = library();
-    assert!(crash_at(&f, &games, 4));
+    assert!(crash_at(&f, &games, Cut::Write(4)));
     std::fs::remove_dir_all(bulk_request::request_folder(&journal(&f))).unwrap();
     let offers = open(&f);
     assert_eq!(offers.len(), 1, "{offers:?}");
@@ -331,50 +486,12 @@ fn a_rename_without_a_request_is_finished_as_far_as_it_is_recorded() {
     );
 }
 
-/// A disc set cut short anywhere is finished whole: its discs, its sheets'
-/// names and their text.
-#[test]
-fn a_disc_set_cut_short_anywhere_is_finished_whole() {
-    let sheet = "FILE \"Quest_X.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
-    let set = || {
-        let (f, games) = fixture_with(
-            &[("", "Quest_X.cue"), ("", "a_X.nes")],
-            &[("Quest_X.cue", sheet)],
-        );
-        std::fs::write(f.root.join("nes/Quest_X.bin"), vec![7u8; 2352]).unwrap();
-        (f, games)
-    };
-    let mut cuts = 0;
-    for at in 1..200 {
-        let (f, games) = set();
-        let before = tree(&f.root);
-        if !crash_at(&f, &games, at) {
-            break;
-        }
-        cuts += 1;
-        let offers = open(&f);
-        assert_eq!(offers.len(), 1, "cut {at}");
-        let state = take_up(&f, &offers[0].id, Choice::Resume);
-        let nes = f.root.join("nes");
-        assert_eq!(
-            std::fs::read_to_string(nes.join("Quest.cue"))
-                .unwrap_or_else(|e| panic!("cut {at}: {e}: {:?}", state.message)),
-            sheet.replace("_X", ""),
-            "cut {at}"
-        );
-        assert!(nes.join("Quest.bin").exists() && nes.join("a.nes").exists());
-        undo_everything(&f);
-        assert_eq!(tree(&f.root), before, "cut {at}");
-    }
-    assert!(cuts > 2, "cut short {cuts} times");
-}
-
 /// The card itself, drawn: a stopped rename offers Resume beside Undo, a game
 /// in the way adds Skip and Continue, and a left-out game adds Retry Failed.
 #[test]
 fn the_card_offers_each_button_when_it_applies() {
     let (f, games) = library();
-    assert!(crash_at(&f, &games, 6));
+    assert!(crash_at(&f, &games, Cut::Write(6)));
     let nes = f.root.join("nes");
     std::fs::write(nes.join("e.nes"), b"someone else's file").unwrap();
     let context = egui::Context::default();
@@ -438,4 +555,179 @@ fn the_card_offers_each_button_when_it_applies() {
         "{shown:?}"
     );
     assert!(!has(&shown, "Resume"), "{shown:?}");
+}
+
+fn moved_count(f: &Fixture) -> usize {
+    tree(&f.root)
+        .keys()
+        .filter(|path| !path.to_string_lossy().contains("_X"))
+        .count()
+}
+
+/// An Undo that puts nothing back (a renamed game was changed since, so it
+/// refuses) leaves Resume on offer.
+#[test]
+fn an_undo_that_puts_nothing_back_keeps_resume() {
+    let (f, games) = library();
+    assert!(crash_at(&f, &games, Cut::Step(12)));
+    let id = open(&f)[0].id.clone();
+    let renamed = moved_count(&f);
+    for path in tree(&f.root).keys() {
+        if !path.to_string_lossy().contains("_X") {
+            std::fs::write(f.root.join(path), b"changed by something else").unwrap();
+        }
+    }
+    let (journals, _) = list_journals(&journal(&f));
+    let _ = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+        &journal(&f),
+        &journals[0].transaction_id,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    assert_eq!(moved_count(&f), renamed, "nothing went back");
+    assert_eq!(open(&f).first().map(|o| o.id.clone()), Some(id));
+}
+
+/// Another file takes a game's new name just before that game moves: the
+/// engine refuses it. Skip and Continue goes on without it; nothing is
+/// overwritten, and there is no dead end.
+#[test]
+fn a_name_taken_at_the_last_moment_can_be_skipped() {
+    let (f, games) = library();
+    let state = previewed(&f, &games);
+    let taken = f.root.join("nes/a.nes");
+    let mut first = true;
+    let path = taken.clone();
+    gate_pause::hooks::BEFORE_FILE_CHANGE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if std::mem::take(&mut first) {
+                std::fs::write(&path, b"someone else's file").unwrap();
+            }
+        }))
+    });
+    let db = archivefs_core::Database::open_existing(&f.database).unwrap();
+    apply_steps(
+        &db,
+        &state.rows,
+        false,
+        2,
+        &journal(&f),
+        &Default::default(),
+        &PreviewControl::default(),
+        &std::sync::OnceLock::new(),
+    );
+    gate_pause::hooks::BEFORE_FILE_CHANGE.with(|hook| *hook.borrow_mut() = None);
+    drop(db);
+    let offers = open(&f);
+    assert_eq!(offers.len(), 1, "{offers:?}");
+    let asked = take_up(&f, &offers[0].id, Choice::Resume);
+    assert!(asked.resume.asks.is_some(), "{:?}", asked.message);
+    let state = take_up(&f, &offers[0].id, Choice::SkipAndContinue);
+    let nes = f.root.join("nes");
+    assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's file");
+    assert!(nes.join("a_X.nes").exists());
+    for name in ["b", "c", "d", "e"] {
+        assert!(
+            nes.join(format!("{name}.nes")).exists(),
+            "{name}: {:?}",
+            state.message
+        );
+    }
+}
+
+/// A folder this account may not write to, and a name that differs from
+/// another file only by its letters' case, are named before anything moves.
+#[test]
+fn games_the_engine_would_refuse_are_named_instead_of_stopping_the_part() {
+    let (f, games) = library();
+    assert!(crash_at(&f, &games, Cut::Write(6)));
+    std::fs::write(f.root.join("nes/E.NES"), b"another file").unwrap();
+    let id = open(&f)[0].id.clone();
+    let state = take_up(&f, &id, Choice::Resume);
+    let (_, problems) = state.resume.asks.clone().expect("the card asks");
+    assert!(
+        problems.iter().any(|p| p.game.ends_with("e_X.nes")),
+        "{problems:?}"
+    );
+    take_up(&f, &id, Choice::SkipAndContinue);
+    assert!(f.root.join("nes/d.nes").exists());
+    assert!(f.root.join("nes/e_X.nes").exists());
+}
+
+/// A rename of one part from an EmuWiz that wrote no group: finished by
+/// Resume, and never offered again once it is undone.
+#[test]
+fn an_older_rename_of_one_part_is_resumed_and_undone_for_good() {
+    use archivefs_core::dat::rom_organisation::game_rename::{
+        ApprovalSurface, apply_game_rename_batch, approve_preview,
+    };
+    for undo_first in [false, true] {
+        for at in 1..12 {
+            let (f, games) = library();
+            let before = tree(&f.root);
+            let state = previewed(&f, &games);
+            let previews: Vec<_> = state
+                .rows
+                .iter()
+                .map(|row| row.preview.as_ref().unwrap())
+                .collect();
+            let approval = approve_preview(&previews, ApprovalSurface::RenamePageButton);
+            let db = archivefs_core::Database::open_existing(&f.database).unwrap();
+            std::fs::create_dir_all(journal(&f)).unwrap();
+            assert!(crashing(Cut::Step(at), || {
+                let _ = apply_game_rename_batch(
+                    &previews,
+                    &approval,
+                    &db,
+                    &journal(&f),
+                    &std::sync::atomic::AtomicBool::new(false),
+                    &Default::default(),
+                );
+            }));
+            drop(db);
+            let offers = open(&f);
+            let Some(offer) = offers.first() else {
+                assert_eq!(tree(&f.root), before, "cut {at}: nothing had moved");
+                continue;
+            };
+            assert_eq!(offers.len(), 1, "cut {at}: {offers:?}");
+            if undo_first {
+                // Resume was pressed once and stopped to ask.
+                std::fs::write(f.root.join("nes/e.nes"), b"in the way").unwrap();
+                take_up(&f, &offer.id, Choice::Resume);
+                std::fs::remove_file(f.root.join("nes/e.nes")).ok();
+                if moved_count(&f) == 0 {
+                    continue;
+                }
+            } else {
+                let state = take_up(&f, &offer.id, Choice::Resume);
+                assert_all_renamed(&f, &before, &format!("cut {at}: {:?}", state.message));
+            }
+            undo_everything(&f);
+            assert_eq!(tree(&f.root), before, "cut {at}");
+            assert!(open(&f).is_empty(), "cut {at}: undone is undone");
+        }
+    }
+}
+
+/// While another window finishes the rename, Undo here refuses and changes
+/// nothing, and the rename is not offered here either.
+#[test]
+fn undo_refuses_while_another_window_finishes_the_rename() {
+    let (f, games) = library();
+    assert!(crash_at(&f, &games, Cut::Write(6)));
+    let now = tree(&f.root);
+    let id = open(&f)[0].id.clone();
+    // The lock as the other window holds it.
+    let lock = std::fs::File::create(journal(&f).join(format!("{id}.live"))).unwrap();
+    lock.lock().unwrap();
+    assert!(open(&f).is_empty(), "it runs elsewhere");
+    let (journals, _) = list_journals(&journal(&f));
+    let _ = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+        &journal(&f),
+        &journals[0].transaction_id,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    assert_eq!(tree(&f.root), now, "nothing was undone");
+    drop(lock);
+    assert_eq!(open(&f)[0].id, id);
 }

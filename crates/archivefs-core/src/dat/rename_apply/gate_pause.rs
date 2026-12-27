@@ -204,6 +204,17 @@ pub(super) fn before_checkpoint() {
     });
 }
 
+/// Test seam: called before each file moves (forward or back) and before each
+/// sheet is rewritten.
+pub(crate) fn before_file_change() {
+    #[cfg(any(test, feature = "test-support"))]
+    hooks::BEFORE_FILE_CHANGE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 /// Calls `attempt` (one journal checkpoint); while it is refused by the
 /// writer gate and a pause is in force, waits and tries again.
 pub(crate) fn retry_while_gate_closed<T>(
@@ -283,6 +294,9 @@ pub mod hooks {
     thread_local! {
         /// Called before each journal checkpoint on this thread.
         pub static BEFORE_CHECKPOINT: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
+        /// Called before each file moves and each sheet is rewritten.
+        pub static BEFORE_FILE_CHANGE: RefCell<Option<Box<dyn FnMut()>>> =
             const { RefCell::new(None) };
         /// Called each time a paused checkpoint is about to look again.
         pub static ON_WAIT: RefCell<Option<Box<dyn FnMut()>>> =

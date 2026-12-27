@@ -211,10 +211,19 @@ fn group_in(transaction: &RenameTransaction) -> Option<RenameGroup> {
     .ok()
 }
 
+/// [`request_id_of`], and for a rename of one part by an EmuWiz that gave it
+/// no group: the id its rebuilt request gets.
+fn belongs_to(transaction: &RenameTransaction) -> Option<String> {
+    request_id_of(transaction).or_else(|| {
+        super::game_rename::is_rename_in_place(transaction)
+            .then(|| format!("bulk-of-{}", transaction.transaction_id))
+    })
+}
+
 fn parts_of<'a>(id: &str, journals: &'a [RenameTransaction]) -> Vec<&'a RenameTransaction> {
     journals
         .iter()
-        .filter(|journal| request_id_of(journal).as_deref() == Some(id))
+        .filter(|journal| belongs_to(journal).as_deref() == Some(id))
         .collect()
 }
 
@@ -240,13 +249,16 @@ pub struct OpenRequest {
     pub parts: Vec<String>,
 }
 
-/// Games recorded as renamed in these parts, by old path.
+/// Games recorded as renamed in these parts, by old path; whole ones only.
 fn renamed_games(parts: &[&RenameTransaction]) -> BTreeSet<PathBuf> {
     parts
         .iter()
-        .flat_map(|part| part.entries.iter())
-        .filter(|entry| entry.state == EntryState::Applied && !is_save(entry))
-        .map(|entry| entry.source_path.clone())
+        .flat_map(|part| {
+            let split = crate::dat::rename_apply::rollback::in_split_game(part);
+            part.entries.iter().zip(split)
+        })
+        .filter(|(entry, split)| entry.state == EntryState::Applied && !split && !is_save(entry))
+        .map(|(entry, _)| entry.source_path.clone())
         .collect()
 }
 
@@ -339,10 +351,7 @@ pub fn open_requests(journal_dir: &Path, journals: &[RenameTransaction]) -> Vec<
         if known.contains(&request.id) || !told.insert(request.id.clone()) {
             continue;
         }
-        let mut parts = parts_of(&request.id, journals);
-        if parts.is_empty() {
-            parts.push(transaction);
-        }
+        let parts = parts_of(&request.id, journals);
         if !running(journal_dir, &request.id, &parts) {
             found.push(describe(&request, &parts));
         }
@@ -372,10 +381,7 @@ fn rebuilt(transaction: &RenameTransaction, journals: &[RenameTransaction]) -> O
         // A rename of one part had no group: named after its journal.
         None => format!("bulk-of-{}", transaction.transaction_id),
     };
-    let mut parts = parts_of(&id, journals);
-    if parts.is_empty() {
-        parts.push(transaction);
-    }
+    let parts = parts_of(&id, journals);
     if parts.iter().any(|part| {
         matches!(
             part.state,
@@ -429,22 +435,33 @@ fn is_save(entry: &TransactionEntry) -> bool {
 /// any more. Written first, so an Undo that is itself cut short is never
 /// mistaken for a rename to finish. Returns the request, still open, when it
 /// was; `None` while its own run goes on (that run is putting a part back).
+/// Refuses while another window finishes this rename, and when it cannot be
+/// written down: the Undo would then be offered for finishing afterwards.
 pub(super) fn close_for_undo(
     journal_dir: &Path,
     transaction: &RenameTransaction,
-) -> Option<BulkRequest> {
-    let id = request_id_of(transaction)?;
+) -> Result<Option<BulkRequest>, String> {
+    let Some(id) = belongs_to(transaction) else {
+        return Ok(None);
+    };
     if journal::is_transaction_live(journal_dir, &id) {
-        return None;
+        return Ok(None);
     }
-    let mut request = BulkRequest::load(&request_path(journal_dir, &id)?)?;
-    if request.closed {
-        return None;
+    if journal::running_elsewhere(journal_dir, &id) {
+        return Err("Another EmuWiz window is finishing this rename now. Nothing was undone. Wait until it is done, or stop it there, then press Undo again.".into());
     }
+    let Some(mut request) = request_path(journal_dir, &id)
+        .and_then(|path| BulkRequest::load(&path))
+        .filter(|request| !request.closed)
+    else {
+        return Ok(None);
+    };
     request.closed = true;
-    request.save(journal_dir).ok()?;
+    request.save(journal_dir).map_err(|why| {
+        format!("EmuWiz could not write down that this rename is being undone ({why}). Nothing was undone.")
+    })?;
     request.closed = false;
-    Some(request)
+    Ok(Some(request))
 }
 
 /// The games of a request recorded with their new names now.
@@ -553,7 +570,7 @@ pub fn settle_and_check(
         .map_err(|why| format!("EmuWiz could not write down this rename ({why}), so it was not taken up. Nothing was changed."))?;
 
     // The parts, numbered as they ran.
-    let mut parts: Vec<(String, usize)> = parts_of(id, &journals)
+    let parts: Vec<(String, usize)> = parts_of(id, &journals)
         .iter()
         .map(|part| {
             (
@@ -562,12 +579,6 @@ pub fn settle_and_check(
             )
         })
         .collect();
-    if parts.is_empty()
-        && let Some(own) = id.strip_prefix("bulk-of-")
-        && journals.iter().any(|j| j.transaction_id == own)
-    {
-        parts.push((own.to_string(), 1));
-    }
     let last_part = parts.iter().map(|(_, step)| *step).max().unwrap_or(0);
     let total = request.games.len() + request.unknown_games;
     let mut settled = Vec::new();
@@ -643,6 +654,7 @@ pub fn settle_and_check(
         }
         ready.previews = previews;
         ready.problems = problems;
+        leave_out_unwritable(&mut ready);
     }
     ready.renamed = describe(&ready.request, &[]).renamed
         + ready
@@ -726,7 +738,68 @@ fn check_game(
         preview.keep_library_title();
     }
     super::game_rename::recheck_preview(&preview, database, journal_dir, save_locations)?;
+    engine_would_refuse(&preview)?;
     Ok(Some(preview))
+}
+
+/// The engine's own check of every file just before it moves, asked now: there
+/// a refusal puts the whole part back, here only this game is left out.
+fn engine_would_refuse(preview: &GameRenamePreview) -> Result<(), String> {
+    use crate::dat::rename_apply::preflight::{DirectoryPolicy, PreflightOptions, run_preflight};
+    // Its new folder does not exist yet; the preview refused a taken one.
+    if preview.folder.is_some() {
+        return Ok(());
+    }
+    let approved = preview.approved.iter().cloned().collect();
+    let planned =
+        super::transaction::build_organisation_transaction(&preview.plan, &approved, GENERATION)?;
+    let trusted = crate::safe_read::TrustedRoots::from_paths([preview.source_root.clone()]);
+    let options = PreflightOptions {
+        plan_generation: GENERATION,
+        current_generation: GENERATION,
+        approved_paths: &approved,
+        trusted: &trusted,
+        batch_destinations: &Default::default(),
+        directory_policy: DirectoryPolicy::SameFilesystem,
+        allow_symlink_source: false,
+    };
+    for entry in &planned.entries {
+        if let Err(failures) = run_preflight(entry, &options) {
+            let why: Vec<String> = failures.iter().map(|failure| failure.reason()).collect();
+            return Err(why.join("; "));
+        }
+    }
+    Ok(())
+}
+
+/// Games in folders this account may not change are named now, with why.
+fn leave_out_unwritable(ready: &mut Ready) {
+    use super::permission_preflight::check;
+    let moves = |preview: &GameRenamePreview| {
+        let mut moves = BTreeMap::from([(preview.source.clone(), preview.destination.clone())]);
+        if let Some(folder) = &preview.folder {
+            moves.insert(folder.old_dir.clone(), folder.new_dir.clone());
+        }
+        if let Some(set) = &preview.disc_set {
+            moves.extend(set.members.iter().cloned());
+        }
+        moves
+    };
+    let all = ready.previews.iter().flat_map(&moves).collect();
+    if !check(&all, None).blocks_games() {
+        return;
+    }
+    for preview in std::mem::take(&mut ready.previews) {
+        let report = check(&moves(&preview), None);
+        if report.blocks_games() {
+            ready.problems.push(Problem {
+                game: preview.source.clone(),
+                why: report.explanation(),
+            });
+        } else {
+            ready.previews.push(preview);
+        }
+    }
 }
 
 fn at_new_name(state: EntryState) -> bool {
@@ -739,11 +812,39 @@ fn needs_settling(transaction: &RenameTransaction) -> bool {
     match transaction.state {
         // Put back whole, or never moved anything: nothing of it holds a game.
         TransactionState::RolledBack => false,
-        TransactionState::Applied => transaction
-            .entries
-            .iter()
-            .any(|entry| !matches!(entry.state, EntryState::Applied | EntryState::Skipped)),
+        TransactionState::Applied => {
+            transaction
+                .entries
+                .iter()
+                .any(|entry| !matches!(entry.state, EntryState::Applied | EntryState::Skipped))
+                || crate::dat::rename_apply::rollback::in_split_game(transaction).contains(&true)
+                || transaction.entries.iter().any(sheet_waits)
+        }
         _ => true,
+    }
+}
+
+/// A sheet that has its new name but still names its files by their old ones.
+fn sheet_waits(entry: &TransactionEntry) -> bool {
+    use crate::dat::rename_apply::sheet_text;
+    entry.state == EntryState::Applied
+        && entry
+            .unknown
+            .get(sheet_text::SHEET_REWRITE_KEY)
+            .is_some_and(|recorded| sheet_text::rewrite_pending(&entry.destination_path, recorded))
+}
+
+/// Takes away the new folders a stopped part made and never filled, or its
+/// games could not be moved into folders of those names now. Only folders the
+/// part's own record says it made, and only empty ones.
+fn remove_unused_new_folders(part: &RenameTransaction) {
+    for folder in part.created_directories.iter().rev() {
+        if super::transaction::is_owned_platform_directory(
+            folder,
+            Path::new(&part.source_scan_root),
+        ) {
+            let _ = std::fs::remove_dir(folder);
+        }
     }
 }
 
@@ -765,6 +866,7 @@ fn settle_part(
     };
     let mut part = read()?;
     if !needs_settling(&part) {
+        remove_unused_new_folders(&part);
         // A finished rename of one part joins its new parts under one Undo.
         let alone = group_in(&part).is_none_or(|old| old.of < 2);
         if part.state == TransactionState::Applied && alone {
@@ -813,14 +915,18 @@ fn settle_part(
     for index in 0..part.entries.len() {
         members.entry(key(index)).or_default().push(index);
     }
+    // A file that was never moved because it is no longer there (a save
+    // deleted meanwhile) does not split its game.
+    let whole = |entry: &TransactionEntry| {
+        entry.state == EntryState::Applied
+            || entry.state == EntryState::Skipped
+                && std::fs::symlink_metadata(&entry.source_path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
     let mut keep = BTreeSet::new();
     let mut split = false;
     for indices in members.values() {
-        let new = indices
-            .iter()
-            .filter(|&&index| part.entries[index].state == EntryState::Applied)
-            .count();
-        if new == indices.len() {
+        if indices.iter().all(|&index| whole(&part.entries[index])) {
             keep.extend(
                 indices
                     .iter()
@@ -880,6 +986,7 @@ fn settle_part(
             let _ = std::fs::remove_dir(old);
         }
     }
+    remove_unused_new_folders(&part);
     crate::dat::rename_apply::rollback::end_stopped_part(&mut part, journal_dir, &stamp(group)?)?;
     Ok(true)
 }

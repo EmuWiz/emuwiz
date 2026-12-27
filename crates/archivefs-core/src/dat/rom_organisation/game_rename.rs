@@ -3742,6 +3742,7 @@ pub fn finish_sheet_rewrites(
             continue;
         };
         let path = entry.destination_path.clone();
+        crate::dat::rename_apply::gate_pause::before_file_change();
         sheet_text::finish_rewrite(&path, &recorded)?;
         entry.identity = crate::dat::rename_apply::identity::capture_identity(&path)
             .map_err(|error| format!("could not read the rewritten sheet: {error}"))?;
@@ -3770,6 +3771,7 @@ fn write_sheets(
             continue;
         };
         for rewrite in &set.rewrites {
+            crate::dat::rename_apply::gate_pause::before_file_change();
             let entry = transaction
                 .entries
                 .iter_mut()

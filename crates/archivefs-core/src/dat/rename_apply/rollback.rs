@@ -1432,6 +1432,7 @@ fn rollback_transaction_inner(
         // (`RollingBack`): the file may already be back at the source, so it
         // is neither retried nor reported as unchanged; a later reconcile
         // decides from the filesystem and re-attempts the sync first.
+        super::gate_pause::before_file_change();
         let attempted = rollback_mutation(&transaction.entries[index], trusted);
         match attempted {
             Ok(()) => {
@@ -2102,6 +2103,37 @@ fn receipt_facts(transaction: &RenameTransaction) -> RenameTransaction {
     facts
 }
 
+/// On a `Skipped` entry of a part that [`end_stopped_part`] ended.
+const SETTLED_KEY: &str = "emuwiz_stopped_part_settled_v1";
+
+/// Which entries belong to a game that is only partly at its new name by the
+/// record: some of its files are, others are not and were neither held back
+/// with a reason nor settled since. Recovery alone can leave a part `Applied`
+/// like that (a move that never happened is recorded as `Skipped`).
+pub(crate) fn in_split_game(transaction: &RenameTransaction) -> Vec<bool> {
+    let groups = undo_groups(transaction);
+    let mut at: std::collections::HashMap<&str, (bool, bool)> = std::collections::HashMap::new();
+    for (entry, group) in transaction.entries.iter().zip(&groups) {
+        let Some(group) = group else { continue };
+        let at = at.entry(group.as_str()).or_default();
+        match entry.state {
+            EntryState::Applied | EntryState::RollbackFailed => at.0 = true,
+            EntryState::Skipped
+                if entry.failure_reason.is_some() || entry.unknown.contains_key(SETTLED_KEY) => {}
+            _ => at.1 = true,
+        }
+    }
+    groups
+        .iter()
+        .map(|group| {
+            group
+                .as_deref()
+                .and_then(|group| at.get(group))
+                .is_some_and(|(new, old)| *new && *old)
+        })
+        .collect()
+}
+
 /// Ends the record of a rename that stopped part-way as what it is once every
 /// game is whole: a finished rename of the games that have their new names.
 /// The others (never reached, or put back) are `Skipped`: no Undo owes them
@@ -2120,15 +2152,23 @@ pub(crate) fn end_stopped_part(
     for entry in &mut ended.entries {
         entry.unknown.insert(stamp.0.into(), stamp.1.clone());
         match entry.state {
-            EntryState::Applied | EntryState::Skipped => {}
+            EntryState::Applied => continue,
+            EntryState::Skipped => {}
             EntryState::Planned | EntryState::PreflightPassed | EntryState::RolledBack => {
                 entry.state = EntryState::Skipped;
             }
-            // Refused before or while it moved: only where it is counts.
+            // Refused before it moved (another file may have its new name, or
+            // it is gone: neither is this rename's doing), or only where it
+            // is counts.
             EntryState::ApplyFailed
-                if std::fs::symlink_metadata(&entry.source_path).is_ok()
-                    && std::fs::symlink_metadata(&entry.destination_path)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                if entry
+                    .unknown
+                    .get(super::model::NOTHING_MOVED_KEY)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    || std::fs::symlink_metadata(&entry.source_path).is_ok()
+                        && std::fs::symlink_metadata(&entry.destination_path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
                 entry.state = EntryState::Skipped;
             }
@@ -2139,6 +2179,10 @@ pub(crate) fn end_stopped_part(
                 ));
             }
         }
+        // Skipped for good, not as recovery found it: this game is whole.
+        entry
+            .unknown
+            .insert(SETTLED_KEY.into(), serde_json::Value::Bool(true));
     }
     ended.state = TransactionState::Applied;
     persist_waiting(journal_dir, &mut ended, &mut fence)?;

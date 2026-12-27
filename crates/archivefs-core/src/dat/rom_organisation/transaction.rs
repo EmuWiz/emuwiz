@@ -1285,10 +1285,18 @@ pub fn rollback_organisation_transaction(
     master_root: &Path,
 ) -> Result<OrganisationRollbackOutcome, String> {
     // An Undo the person chose: from its start the rename is not offered for
-    // finishing any more; refused before any game went back, it is again. The
+    // finishing any more; when no game went back (refused, or every game was
+    // held), it is again. The
     // put-back of a run that failed is part of that run and decides nothing.
-    let open = super::bulk_request::close_for_undo(journal_dir, transaction);
-    let before = transaction.applied_count();
+    let open = super::bulk_request::close_for_undo(journal_dir, transaction)?;
+    let put_back = |transaction: &RenameTransaction| {
+        transaction
+            .entries
+            .iter()
+            .filter(|entry| entry.state == crate::dat::rename_apply::model::EntryState::RolledBack)
+            .count()
+    };
+    let before = put_back(transaction);
     let result = rollback_organisation_transaction_leaving(
         transaction,
         journal_dir,
@@ -1297,8 +1305,8 @@ pub fn rollback_organisation_transaction(
         &BTreeSet::new(),
     );
     if let Some(request) = open
-        && result.is_err()
-        && transaction.applied_count() == before
+        && put_back(transaction) == before
+        && transaction.state != crate::dat::rename_apply::model::TransactionState::RolledBack
     {
         let _ = request.save(journal_dir);
     }
@@ -1836,7 +1844,7 @@ fn refuse_to_separate_a_game_from_its_saves(
 
 /// A directory EmuWiz may remove on rollback (only when it created it and it
 /// is empty): one or two safe components beneath the master ROM root.
-fn is_owned_platform_directory(directory: &Path, master_root: &Path) -> bool {
+pub(super) fn is_owned_platform_directory(directory: &Path, master_root: &Path) -> bool {
     owned_depth(directory, master_root).is_some()
 }
 
