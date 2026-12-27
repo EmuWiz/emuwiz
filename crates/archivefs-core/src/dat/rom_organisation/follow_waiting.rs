@@ -120,11 +120,12 @@ pub(super) fn note(
             .take(5000)
             .collect(),
     };
-    // Best effort: without it only the reason is lost, never the mark.
+    // Into the mark itself, which is never away for a moment. Best effort: cut
+    // short, only the reason is lost (it no longer reads), never the mark.
     if let Ok(text) = serde_json::to_string(&note)
         && std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str())
     {
-        let _ = crate::atomic_write_text(&path, &text);
+        let _ = std::fs::write(&path, &text);
     }
 }
 
