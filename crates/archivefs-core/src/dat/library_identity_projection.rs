@@ -349,6 +349,17 @@ fn parent_representative_member<'a>(
         .sets
         .iter()
         .any(|set| set.archive_path == archive.archive_path && arcade_roms_complete(outcome, set));
+    // The one machine whose ROMs the archive holds in full: a ROM of another
+    // game that is also in the file is an extra, not a second game.
+    let whole_game: Option<&str> = {
+        let mut whole = outcome.sets.iter().filter(|set| {
+            set.archive_path == archive.archive_path && arcade_roms_complete(outcome, set)
+        });
+        match (whole.next(), whole.next()) {
+            (Some(only), None) => Some(only.identity.game_name.as_str()),
+            _ => None,
+        }
+    };
     let mut representative: Option<(&DatArchiveMemberAudit, &str)> = None;
     for member in &archive.members {
         let name = &member.evidence.member_name_display;
@@ -357,6 +368,8 @@ fn parent_representative_member<'a>(
         }
         match (&member.evidence.status, &member.verdict) {
             (ArchiveMemberStatus::EmptyFile, _) => {}
+            (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::Exact { game_name, .. }))
+                if whole_game.is_some_and(|whole| whole != game_name) => {}
             (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::Exact { game_name, .. })) => {
                 match representative {
                     Some((_, known)) if known != game_name => return None,

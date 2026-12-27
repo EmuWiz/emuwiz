@@ -802,7 +802,20 @@ fn settle_shared_chips_by_content(
         return;
     }
     let mut winners: Vec<(String, TouchedSet)> = Vec::new();
+    // A BIOS or a device is parts of other machines, never the game a file is.
+    let is_part = |name: &str| {
+        games.iter().any(|game| {
+            game.name == name
+                && [&game.is_bios, &game.is_device].iter().any(|flag| {
+                    flag.as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+                })
+        })
+    };
     for name in &candidates {
+        if is_part(name) {
+            continue;
+        }
         let mut keys: HashSet<DatMemberKey> = touched[name].verified_member_keys.clone();
         for member in &archive.members {
             let strong = matches!(
@@ -2628,6 +2641,39 @@ mod tests {
                 .iter()
                 .all(|resolution| resolution.state != SetState::Complete),
             "no machine is picked when two are whole: {resolutions:?}"
+        );
+    }
+
+    #[test]
+    fn a_bios_whose_manifest_is_inside_a_game_archive_never_makes_it_the_bios() {
+        let mut bios = game("neogeo", vec![sha_rom("a.6e", '1')]);
+        bios.is_bios = Some("yes".into());
+        let games = vec![
+            bios,
+            game("kof", vec![sha_rom("a.6e", '1'), sha_rom("b.6f", '2')]),
+        ];
+        let mut audit = archive(
+            vec![
+                keyed_member(0, vec![top_ref(0, &games[0], 0), top_ref(1, &games[1], 0)]),
+                keyed_member(1, vec![top_ref(1, &games[1], 1)]),
+            ],
+            complete_pass(),
+        );
+        audit.archive_path = "collection.zip".into();
+
+        let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
+
+        assert!(
+            resolutions
+                .iter()
+                .any(|set| set.identity.game_name == "kof" && set.state == SetState::Complete),
+            "{resolutions:?}"
+        );
+        assert!(
+            !resolutions
+                .iter()
+                .any(|set| set.identity.game_name == "neogeo" && set.state == SetState::Complete),
+            "the BIOS is not what this file is: {resolutions:?}"
         );
     }
 

@@ -1827,6 +1827,25 @@ fn an_archive_not_named_for_a_machine_is_verified_by_the_one_whole_manifest_it_h
 }
 
 #[test]
+fn a_whole_machine_plus_a_stray_chip_of_another_still_verifies_the_whole_machine() {
+    // pacman's whole manifest, and one of two chips of galaga: the stray chip
+    // is an extra of the file, not a second game and not a reason to refuse.
+    const GALAGA_1: &[u8] = b"galaga rom 1";
+    const GALAGA_2: &[u8] = b"galaga rom 2";
+    let dats = vec![
+        Dat::Set("pacman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
+        Dat::Set("galaga", vec![("g1.bin", GALAGA_1), ("g2.bin", GALAGA_2)]),
+    ];
+    let mut fx = Fixture::new(
+        Format::Zip,
+        &[("a.6e", CHIP_A), ("b.6f", CHIP_B), ("g1.bin", GALAGA_1)],
+        &dats,
+    );
+    let (_, row) = fx.run();
+    assert!(is_verified(&row), "{row:?}");
+}
+
+#[test]
 fn two_machines_with_identical_manifests_are_never_told_apart_by_the_file_name() {
     let twins = vec![
         Dat::Set("pacman", vec![("a.6e", CHIP_A), ("b.6f", CHIP_B)]),
