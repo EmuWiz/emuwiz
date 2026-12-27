@@ -644,7 +644,14 @@ fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
             if matches!(p, ReauditProgress::Audit(DatAuditProgress::Hashing { .. })) {
                 rusqlite::Connection::open(&f.db)
                     .unwrap()
-                    .execute_batch("DELETE FROM archives WHERE id = (SELECT MIN(id) FROM archives)")
+                    .execute_batch(
+                        "DELETE FROM screenscraper_enrichments WHERE archive_id = (SELECT MIN(id) FROM archives);
+                         DELETE FROM library_dat_identities WHERE archive_id = (SELECT MIN(id) FROM archives);
+                         DELETE FROM verified_identity_facts WHERE archive_id = (SELECT MIN(id) FROM archives);
+                         DELETE FROM platform_assignments WHERE archive_id = (SELECT MIN(id) FROM archives);
+                         DELETE FROM archive_scan_observations WHERE archive_id = (SELECT MIN(id) FROM archives);
+                         DELETE FROM archives WHERE id = (SELECT MIN(id) FROM archives);",
+                    )
                     .unwrap();
             }
         })
