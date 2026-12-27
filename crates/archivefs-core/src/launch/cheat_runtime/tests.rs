@@ -1608,6 +1608,60 @@ fn kept_notes(receipt: &CheatRuntimeReceipt) -> Vec<String> {
         .collect()
 }
 
+/// Runs one launch to its end while `arrives` writes into its folder at the
+/// last moment of every removal.
+fn end_with_late_files(
+    env: &Env,
+    id: &str,
+    arrives: impl FnMut(&Path) + 'static,
+) -> CheatRuntimeReceipt {
+    let (built, _) = build_with_system(env, id, None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(env, &built, &binding(), &fake);
+    BEFORE_OWN_FILES_GO.with(|hook| *hook.borrow_mut() = Some(Box::new(arrives)));
+    fake.exit_with(true);
+    let receipt = session.poll().clone();
+    BEFORE_OWN_FILES_GO.with(|hook| *hook.borrow_mut() = None);
+    receipt
+}
+
+/// A file that appears in the folder while it is removed does not make the end
+/// of a launch fail, and one the game stored is kept, not deleted.
+#[test]
+fn a_file_arriving_during_the_removal_does_not_fail_the_end_of_a_launch() {
+    let env = Env::new("late-file");
+    let mut once = true;
+    let receipt = end_with_late_files(&env, "lf", move |root| {
+        if std::mem::take(&mut once) {
+            fs::write(root.join("late.log"), b"late").unwrap();
+            let system = root.join("retroarch/profile/system");
+            fs::create_dir_all(&system).unwrap();
+            fs::write(system.join("memcard.srm"), b"progress").unwrap();
+        }
+    });
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    assert!(!env.root_for("lf").exists());
+    let kept = kept_path(&env, "lf");
+    assert_eq!(fs::read(kept.join("memcard.srm")).unwrap(), b"progress");
+    assert_eq!(kept_notes(&receipt).len(), 1);
+}
+
+/// While files keep arriving the folder stays, still known as EmuWiz's, so a
+/// later clean-up can remove it.
+#[test]
+fn a_folder_that_never_empties_keeps_its_label() {
+    let env = Env::new("late-files");
+    let receipt = end_with_late_files(&env, "ls", |root| {
+        fs::write(root.join("late.log"), b"late").unwrap();
+    });
+    assert!(
+        matches!(receipt.cleanup, CleanupOutcome::Failed { .. }),
+        "{:?}",
+        receipt.cleanup
+    );
+    assert!(verify_owned(&env.roots.approved_root, &env.root_for("ls")).is_ok());
+}
+
 #[test]
 fn a_file_the_game_stores_in_the_scratch_system_folder_survives_a_normal_end() {
     let env = Env::new("keep-normal");

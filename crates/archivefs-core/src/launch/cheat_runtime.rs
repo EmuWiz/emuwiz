@@ -1737,14 +1737,81 @@ fn same_tree(a: &Path, b: &Path) -> bool {
     is_real_dir(a) && is_real_dir(b) && listing(a).is_some_and(|left| listing(b) == Some(left))
 }
 
+/// Removes the workspace, the files that say whose it is last: whatever stops
+/// this leaves a folder that is still known as EmuWiz's and can be removed
+/// later. A file that arrives meanwhile is reported as `DirectoryNotEmpty`.
+fn remove_workspace_files(root: &Path) -> std::io::Result<()> {
+    let own = [PLACED_MANIFEST_NAME, WORKSPACE_MARKER_NAME];
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if own.iter().any(|name| entry.file_name() == *name) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    #[cfg(test)]
+    BEFORE_OWN_FILES_GO.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(root);
+        }
+    });
+    if fs::read_dir(root)?
+        .flatten()
+        .any(|entry| own.iter().all(|name| entry.file_name() != *name))
+    {
+        return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+    }
+    let marker = root.join(WORKSPACE_MARKER_NAME);
+    let label = fs::read(&marker)?;
+    match fs::remove_file(root.join(PLACED_MANIFEST_NAME)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::remove_file(&marker)?;
+    fs::remove_dir(root).inspect_err(|_| {
+        // Something arrived in between: the folder keeps its label.
+        let _ = private_file(&marker).and_then(|mut file| file.write_all(&label));
+    })
+}
+
+#[cfg(test)]
+type RemovalHook = Box<dyn FnMut(&Path)>;
+#[cfg(test)]
+thread_local! {
+    /// Runs when only EmuWiz's own files are left in a workspace being removed.
+    static BEFORE_OWN_FILES_GO: std::cell::RefCell<Option<RemovalHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Every route that removes a workspace goes through here, after its own
 /// ownership checks.
 fn remove_keeping_player_data(
     approved: &Path,
     root: &Path,
 ) -> Result<Option<PathBuf>, CleanupError> {
-    let kept = keep_player_data(approved, root)?;
-    match fs::remove_dir_all(root) {
+    let mut kept = None;
+    let mut tries = 0;
+    let removed = loop {
+        // Looked at again every time: a file that arrives while the folder is
+        // being removed may be the game's.
+        match keep_player_data(approved, root) {
+            Ok(more) => kept = more.or(kept),
+            Err(error) if kept.is_none() => return Err(error),
+            Err(error) => break Err(std::io::Error::other(format!("{error:?}"))),
+        }
+        tries += 1;
+        match remove_workspace_files(root) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && tries < 6 => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            done => break done,
+        }
+    };
+    match removed {
         Ok(()) => Ok(kept),
         Err(e) => Err(CleanupError::Failed(match &kept {
             Some(path) => format!("{e}. {}", kept_folder_note(path)),
