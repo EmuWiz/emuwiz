@@ -56,19 +56,41 @@ pub enum Seen {
 
 fn names_es_de(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    text.contains("es-de") || text.contains("emulationstation")
+    // The kernel keeps 15 letters of a program's name.
+    text.contains("es-de") || text.contains("emulationstatio")
 }
 
-/// Whether a process with this `comm`, executable path and command line is
-/// ES-DE. ES-DE's AppImage often shows as `AppRun`: then the executable path
-/// or command line decides, and when neither is readable it is `Unsure`.
+/// Whether the program at `path` is ES-DE by its own file name, or runs from
+/// ES-DE's mounted AppImage. A folder called ES-DE says nothing.
+fn program_is_es_de(path: &str) -> bool {
+    let path = path.trim_end_matches(" (deleted)");
+    let mut parts = path.rsplit('/');
+    parts.next().is_some_and(names_es_de)
+        || parts.any(|part| part.starts_with(".mount_") && names_es_de(part))
+}
+
+/// Whether a process with this `comm`, executable path and command line
+/// (its arguments separated by NUL, as `/proc` gives them) is ES-DE.
+///
+/// Only the program itself counts, never what it was asked to do: a shell, an
+/// editor, a search or a build whose arguments merely mention ES-DE is not
+/// ES-DE (such a command held the owner's artwork and lists back for minutes
+/// at a time on 2026-12-27, with ES-DE not started for weeks). ES-DE's
+/// AppImage often shows as `AppRun`: then its executable path or whole
+/// command line decides, and when neither is readable it is `Unsure`.
 pub fn classify(comm: &str, exe: Option<&str>, cmdline: Option<&str>) -> Seen {
-    if names_es_de(comm) || exe.is_some_and(names_es_de) || cmdline.is_some_and(names_es_de) {
+    let first = cmdline.and_then(|line| line.split('\0').next());
+    if names_es_de(comm) || exe.is_some_and(program_is_es_de) || first.is_some_and(program_is_es_de)
+    {
         return Seen::EsDe;
     }
-    let apprun = comm.trim().eq_ignore_ascii_case("AppRun");
-    if apprun && exe.is_none() && cmdline.is_none_or(str::is_empty) {
-        return Seen::Unsure;
+    if comm.trim().eq_ignore_ascii_case("AppRun") {
+        if exe.is_some_and(names_es_de) || cmdline.is_some_and(names_es_de) {
+            return Seen::EsDe;
+        }
+        if exe.is_none() && cmdline.is_none_or(str::is_empty) {
+            return Seen::Unsure;
+        }
     }
     Seen::NotEsDe
 }
@@ -93,7 +115,7 @@ pub fn es_de_may_be_running() -> bool {
             .map(|p| p.to_string_lossy().into_owned());
         let cmdline = std::fs::read(dir.join("cmdline"))
             .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "));
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
         classify(comm.trim(), exe.as_deref(), cmdline.as_deref()) != Seen::NotEsDe
     })
 }
