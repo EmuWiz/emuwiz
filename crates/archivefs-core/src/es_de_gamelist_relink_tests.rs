@@ -439,3 +439,50 @@ fn a_folder_two_systems_read_is_left() {
     );
     assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
 }
+
+/// A command that only mentions ES-DE is not ES-DE. On 2026-12-27 a shell
+/// command naming it in its arguments held every waiting artwork and game
+/// list update back, though ES-DE had not run for weeks.
+#[test]
+fn only_es_de_itself_counts_as_running_not_a_command_that_mentions_it() {
+    for (comm, exe, line) in [
+        (
+            "bash",
+            "/usr/bin/bash",
+            "/bin/bash\0-c\0ls ~/ES-DE/gamelists; grep es-de x",
+        ),
+        ("grep", "/usr/bin/grep", "grep\0emulationstation\0notes.md"),
+        (
+            "vim",
+            "/usr/bin/vim",
+            "vim\0/home/user/ES-DE/settings/es_settings.xml",
+        ),
+        (
+            "rustc",
+            "/home/user/ES-DE-work/rustc",
+            "rustc\0--crate-name\0es-de",
+        ),
+    ] {
+        assert_eq!(
+            classify(comm, Some(exe), Some(line)),
+            Seen::NotEsDe,
+            "{comm}"
+        );
+    }
+    for (comm, exe, line) in [
+        ("es-de", None, None),
+        ("emulationstatio", None, None),
+        ("main", Some("/usr/bin/es-de"), None),
+        ("main", None, Some("/opt/ES-DE_x64.AppImage\0--debug")),
+        ("main", Some("/tmp/.mount_ES-DEabc/usr/bin/main"), None),
+        (
+            "AppRun",
+            Some("/home/user/ES-DE/squashfs-root/AppRun"),
+            None,
+        ),
+        ("AppRun", None, Some("AppRun\0/home/user/ES-DE.AppImage")),
+        ("es-de", Some("/usr/bin/es-de (deleted)"), Some("es-de")),
+    ] {
+        assert_eq!(classify(comm, exe, line), Seen::EsDe, "{comm}");
+    }
+}
