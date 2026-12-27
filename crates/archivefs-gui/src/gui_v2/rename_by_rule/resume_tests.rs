@@ -1016,7 +1016,7 @@ fn renamed_in_one_part(f: &Fixture, games: &[RuleGame], with_folder: bool) {
         &db,
         &state.rows,
         false,
-        50,
+        500,
         &journal(f),
         &Default::default(),
         &PreviewControl::default(),
@@ -1026,8 +1026,27 @@ fn renamed_in_one_part(f: &Fixture, games: &[RuleGame], with_folder: bool) {
     assert_eq!(list_journals(&journal(f)).0.len(), 1);
 }
 
-/// Undo of the one part on this thread, under `cut`: whether it was cut off.
-fn undo_cut(f: &Fixture, cut: Cut) -> bool {
+/// One Undo of the one part on this thread, whatever it answers; `prepare`
+/// sets the hooks again before each try.
+fn undo_once(f: &Fixture, mut prepare: impl FnMut()) -> Result<String, String> {
+    let id = list_journals(&journal(f)).0[0].transaction_id.clone();
+    for _ in 0..600 {
+        prepare();
+        let said = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+            &journal(f),
+            &id,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        match said {
+            Err(why) if another_test_runs_retroarch(&why) => {}
+            said => return said,
+        }
+    }
+    panic!("RetroArch never closed");
+}
+
+/// [`undo_once`] under `cut`: `None` when it was cut off.
+fn undo_cut(f: &Fixture, cut: Cut) -> Option<Result<String, String>> {
     let id = list_journals(&journal(f)).0[0].transaction_id.clone();
     for _ in 0..600 {
         let mut said = None;
@@ -1042,8 +1061,10 @@ fn undo_cut(f: &Fixture, cut: Cut) -> bool {
         });
         match said {
             Some(Err(why)) if another_test_runs_retroarch(&why) => {}
-            Some(Err(why)) => panic!("{why}"),
-            _ => return crashed,
+            said => {
+                assert_eq!(crashed, said.is_none());
+                return said;
+            }
         }
     }
     panic!("RetroArch never closed");
@@ -1058,10 +1079,13 @@ fn undo_cut_everywhere(library: fn() -> (Fixture, Vec<RuleGame>, bool)) {
         let (f, games, with_folder) = library();
         let (before, listed) = (tree(&f.root), in_the_library(&f));
         renamed_in_one_part(&f, &games, with_folder);
-        let crashed = undo_cut(&f, Cut::Step(at));
+        let said = undo_cut(&f, Cut::Step(at));
+        let crashed = said.is_none();
         if crashed {
             cuts += 1;
             undo_everything(&f);
+        } else {
+            said.unwrap().unwrap();
         }
         assert_eq!(tree(&f.root), before, "cut {at}");
         assert_eq!(in_the_library(&f), listed, "cut {at}");
@@ -1083,36 +1107,151 @@ fn an_undo_of_a_disc_set_cut_short_at_any_step_is_finished_whole() {
     undo_cut_everywhere(with_disc_set);
 }
 
-/// Seven files (five games, two saves) used to cost more than one write of
-/// the whole record each; with hundreds of games that took minutes.
+/// The library after an Undo that had to leave game b where it is, because
+/// `stranger` has its old name.
+fn all_back_but_b(before: &Tree, stranger: &[u8]) -> Tree {
+    let mut wanted = before.clone();
+    for (old, new) in [("nes/b_X.nes", "nes/b.nes"), ("nes/b_X.srm", "nes/b.srm")] {
+        let bytes = wanted.remove(std::path::Path::new(old)).unwrap();
+        wanted.insert(new.into(), bytes);
+    }
+    wanted.insert("nes/b_X.nes".into(), stranger.to_vec());
+    wanted
+}
+
+fn nothing_in_flight(f: &Fixture, at: &str) {
+    use archivefs_core::dat::rename_apply::EntryState;
+    for entry in &list_journals(&journal(f)).0[0].entries {
+        assert!(
+            !matches!(entry.state, EntryState::RollingBack | EntryState::Applying),
+            "{at}: {} is {:?}",
+            entry.original_basename,
+            entry.state
+        );
+    }
+}
+
+/// Something has the old name of game b before Undo starts, in the middle of
+/// the files one write covers. Cut off at any step, the next Undo puts the
+/// others back, b stays whole with its save, and the other file is untouched.
+/// With the name free again, Undo finishes.
+#[test]
+fn a_game_held_back_among_the_others_stays_whole_wherever_undo_is_cut() {
+    let mut cuts = 0;
+    for at in 1..400 {
+        let (f, games) = library();
+        let (before, listed) = (tree(&f.root), in_the_library(&f));
+        renamed_in_one_part(&f, &games, false);
+        let taken = f.root.join("nes/b_X.nes");
+        std::fs::write(&taken, b"someone else's file").unwrap();
+        let crashed = undo_cut(&f, Cut::Step(at)).is_none();
+        if crashed {
+            cuts += 1;
+            let _ = undo_once(&f, || {});
+        }
+        let step = format!("cut {at}");
+        assert_eq!(
+            tree(&f.root),
+            all_back_but_b(&before, b"someone else's file"),
+            "{step}"
+        );
+        nothing_in_flight(&f, &step);
+        std::fs::remove_file(&taken).unwrap();
+        undo_everything(&f);
+        assert_eq!(tree(&f.root), before, "{step}");
+        assert_eq!(in_the_library(&f), listed, "{step}");
+        if !crashed {
+            assert!(cuts > 5, "cut short {cuts} times");
+            return;
+        }
+    }
+    panic!("Undo never finished");
+}
+
+/// The old name of game b is taken while Undo runs, after b was recorded with
+/// the others as in flight: it is refused, its save goes to it again, nothing
+/// is overwritten and no entry stays in flight.
+#[test]
+fn a_name_taken_while_undo_runs_is_refused_and_the_game_stays_whole() {
+    use gate_pause::hooks::BEFORE_FILE_CHANGE;
+    let (f, games) = library();
+    let (before, listed) = (tree(&f.root), in_the_library(&f));
+    renamed_in_one_part(&f, &games, false);
+    let taken = f.root.join("nes/b_X.nes");
+    let _ = undo_once(&f, || {
+        let taken = taken.clone();
+        BEFORE_FILE_CHANGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&taken, b"just arrived").unwrap();
+            }));
+        });
+    });
+    BEFORE_FILE_CHANGE.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(tree(&f.root), all_back_but_b(&before, b"just arrived"));
+    nothing_in_flight(&f, "refused");
+    std::fs::remove_file(&taken).unwrap();
+    undo_everything(&f);
+    assert_eq!(tree(&f.root), before);
+    assert_eq!(in_the_library(&f), listed);
+}
+
+/// The drive goes away after two files are back: nothing more moves, and with
+/// the drive there again the next Undo finishes.
+#[test]
+fn a_drive_lost_while_undo_runs_moves_nothing_more() {
+    use gate_pause::hooks::BEFORE_FILE_CHANGE;
+    let (f, games) = library();
+    let (before, listed) = (tree(&f.root), in_the_library(&f));
+    renamed_in_one_part(&f, &games, false);
+    let (folder, away) = (f.root.join("nes"), f.temp.path().join("away"));
+    let seen: std::rc::Rc<std::cell::RefCell<Option<Tree>>> = std::rc::Rc::default();
+    let _ = undo_once(&f, || {
+        let (folder, away, seen) = (folder.clone(), away.clone(), seen.clone());
+        let mut files = 0;
+        BEFORE_FILE_CHANGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                files += 1;
+                if files == 3 {
+                    *seen.borrow_mut() = Some(tree(&folder));
+                    std::fs::rename(&folder, &away).unwrap();
+                }
+            }));
+        });
+    });
+    BEFORE_FILE_CHANGE.with(|hook| *hook.borrow_mut() = None);
+    assert!(!folder.exists(), "nothing was made where the drive was");
+    assert_eq!(Some(tree(&away)), seen.borrow().clone());
+    std::fs::rename(&away, &folder).unwrap();
+    undo_everything(&f);
+    assert_eq!(tree(&f.root), before);
+    assert_eq!(in_the_library(&f), listed);
+}
+
+/// Sixty games with a save each, 120 files: the whole record used to be
+/// written more than once for every file, which took minutes for hundreds.
 #[test]
 fn undo_of_games_with_saves_does_not_rewrite_the_record_for_every_file() {
     use gate_pause::hooks::BEFORE_CHECKPOINT;
-    let (f, games) = library();
+    let names: Vec<String> = (0..60).map(|n| format!("game{n:02}_X.nes")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| ("", name.as_str())).collect();
+    let (f, games) = fixture_with(&files, &[]);
+    for name in &names {
+        let save = f.root.join("nes").join(name.replace(".nes", ".srm"));
+        std::fs::write(save, format!("save of {name}")).unwrap();
+    }
     let before = tree(&f.root);
     renamed_in_one_part(&f, &games, false);
     let writes = std::rc::Rc::new(std::cell::Cell::new(0));
-    let id = list_journals(&journal(&f)).0[0].transaction_id.clone();
-    loop {
+    let said = undo_once(&f, || {
         writes.set(0);
         let count = writes.clone();
         BEFORE_CHECKPOINT.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || count.set(count.get() + 1)));
         });
-        let said = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
-            &journal(&f),
-            &id,
-            &std::sync::atomic::AtomicBool::new(false),
-        );
-        BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
-        match said {
-            Err(why) if another_test_runs_retroarch(&why) => {}
-            said => {
-                said.unwrap();
-                break;
-            }
-        }
-    }
+    });
+    BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+    said.unwrap();
     assert_eq!(tree(&f.root), before);
-    assert!(writes.get() < 7, "{} writes for 7 files", writes.get());
+    // Four windows of 32 files and a few writes for each; per file it was 120.
+    assert!(writes.get() < 30, "{} writes for 120 files", writes.get());
 }

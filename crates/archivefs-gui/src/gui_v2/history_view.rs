@@ -701,7 +701,16 @@ fn advanced_of(
 ) -> Vec<(String, String)> {
     let mut rows = vec![
         ("Transaction ID".into(), transaction.transaction_id.clone()),
-        ("Recorded state".into(), transaction.state.label().into()),
+        (
+            "Recorded state".into(),
+            match transaction.state {
+                TransactionState::RollingBack => {
+                    "Undo was started and has not finished. Undo again completes it"
+                }
+                state => state.label(),
+            }
+            .into(),
+        ),
         (
             "Created (unix)".into(),
             transaction.created_at_unix.to_string(),
@@ -743,7 +752,13 @@ fn advanced_of(
         ));
         rows.push((
             format!("Item {} state", index + 1),
-            entry.state.label().into(),
+            match entry.state {
+                EntryState::RollingBack => {
+                    "Undo was moving this file; it may be back already. EmuWiz checks the disk at the next Undo"
+                }
+                state => state.label(),
+            }
+            .into(),
         ));
         if let Some(freshness) = &entry.identity.freshness {
             let hash: String = freshness
