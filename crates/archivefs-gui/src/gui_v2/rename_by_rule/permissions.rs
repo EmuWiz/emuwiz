@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use archivefs_core::dat::rom_organisation::follow_waiting;
 use archivefs_core::dat::rom_organisation::permission_preflight::{self, PreflightReport};
 use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 use eframe::egui;
@@ -23,6 +24,9 @@ pub(super) struct PermissionCheck {
     finishing: Option<Receiver<Option<String>>>,
     /// Renames whose artwork or game list updates are still waiting.
     pub pending: usize,
+    /// What they wait for, in words.
+    pub waits_for: String,
+    looked: Option<std::time::Instant>,
     /// The waiting count was read once for this page.
     pub checked: bool,
 }
@@ -57,6 +61,8 @@ impl PermissionCheck {
 
     pub fn refresh_pending(&mut self, journal: &std::path::Path) {
         self.pending = follow::pending_follow_count(journal);
+        self.waits_for = follow_waiting::waiting_words(journal);
+        self.looked = Some(std::time::Instant::now());
     }
 }
 
@@ -91,6 +97,16 @@ impl RuleState {
                 Err(TryRecvError::Disconnected) => self.permissions.running = None,
             }
         }
+        // EmuWiz finishes them by itself too: say so when it has.
+        if self.permissions.pending > 0
+            && self
+                .permissions
+                .looked
+                .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(5))
+            && let Ok((_, journal, _)) = self.locations()
+        {
+            self.permissions.refresh_pending(&journal);
+        }
         let receiver = self.permissions.finishing.as_ref()?;
         let result = match receiver.try_recv() {
             Ok(line) => line,
@@ -101,7 +117,11 @@ impl RuleState {
         if let Ok((_, journal, _)) = self.locations() {
             self.permissions.refresh_pending(&journal);
         }
-        Some(finish_words(result, self.permissions.pending))
+        Some(finish_words(
+            result,
+            self.permissions.pending,
+            &self.permissions.waits_for,
+        ))
     }
 
     /// "Finish pending artwork and game list updates": the same catch-up
@@ -123,15 +143,17 @@ impl RuleState {
 /// The first sentence follows the result, read again from the journal: it says
 /// "Finished" only when nothing is left waiting (a drive that does not answer
 /// leaves the lists waiting), and what happened comes after it.
-pub(super) fn finish_words(line: Option<String>, still_waiting: usize) -> String {
+pub(super) fn finish_words(line: Option<String>, still_waiting: usize, waits_for: &str) -> String {
     match (line, still_waiting) {
         (Some(line), 0) => format!("Finished the waiting artwork and game list updates. {line}"),
         (None, 0) => "Finished the waiting artwork and game list updates.".into(),
-        (Some(line), n) => format!(
-            "Not finished: {n} update{} still waiting. {line}",
-            if n == 1 { " is" } else { "s are" }
-        ),
-        (None, _) => "Some updates are still waiting. Close ES-DE and RetroArch, check the folder permissions, and try again.".into(),
+        (line, n) => format!(
+            "Not finished: {n} update{} still waiting. {waits_for} {}",
+            if n == 1 { " is" } else { "s are" },
+            line.unwrap_or_default()
+        )
+        .trim_end()
+        .to_string(),
     }
 }
 
@@ -206,11 +228,9 @@ pub(super) fn show_pending(ui: &mut egui::Ui, state: &mut RuleState, busy: bool)
         ui.label("Finishing the waiting updates…");
         return false;
     }
-    ui.label(format!(
-        "Artwork or game list updates for {} rename{} are still waiting (a folder could not be changed, or ES-DE or RetroArch was open).",
-        state.permissions.pending,
-        if state.permissions.pending == 1 { "" } else { "s" }
-    ));
+    ui.add(egui::Label::new(state.permissions.waits_for.as_str()).wrap());
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs(6));
     ui.add_enabled_ui(!busy, |ui| {
         if page_kit::secondary_button(ui, "Finish pending artwork and game list updates").clicked()
         {
@@ -227,22 +247,29 @@ mod finish_words_tests {
     #[test]
     fn finished_is_said_only_when_nothing_is_left_waiting() {
         assert_eq!(
-            finish_words(None, 0),
+            finish_words(None, 0, ""),
             "Finished the waiting artwork and game list updates."
         );
         assert_eq!(
-            finish_words(Some("3 lists were updated.".into()), 0),
+            finish_words(Some("3 lists were updated.".into()), 0, ""),
             "Finished the waiting artwork and game list updates. 3 lists were updated."
         );
     }
 
     #[test]
     fn lists_still_waiting_for_a_drive_are_not_called_finished() {
-        let said = finish_words(Some("The drive did not answer.".into()), 2);
+        let said = finish_words(
+            Some("The drive did not answer.".into()),
+            2,
+            "ES-DE is open.",
+        );
         assert!(!said.contains("Finished"), "{said}");
         assert!(said.starts_with("Not finished: 2 updates are still waiting."));
         assert!(said.ends_with("The drive did not answer."));
-        assert!(finish_words(Some("x".into()), 1).starts_with("Not finished: 1 update is still"));
-        assert!(!finish_words(None, 4).contains("Finished"));
+        assert!(
+            finish_words(Some("x".into()), 1, "").starts_with("Not finished: 1 update is still")
+        );
+        assert!(finish_words(None, 1, "ES-DE is open.").ends_with("ES-DE is open."));
+        assert!(!finish_words(None, 4, "").contains("Finished"));
     }
 }
