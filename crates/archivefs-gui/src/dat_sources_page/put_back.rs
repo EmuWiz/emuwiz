@@ -69,6 +69,7 @@ fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<
     entry.platform_recognised_from = before.platform_recognised_from.clone();
     entry.recognition_receipt = before.recognition_receipt.clone();
     entry.platform_chosen_by_person = before.platform_chosen_by_person;
+    entry.platform_from_suggestion = before.platform_from_suggestion;
     entry.automatic_system_declined = before.automatic_system_declined;
     if entry.path != before.path {
         entry.path = before.path.clone();

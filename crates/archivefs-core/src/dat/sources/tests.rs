@@ -1366,6 +1366,7 @@ fn bare_config_entry(id: &str, path: &str) -> DatSourceConfigEntry {
         platform_recognised_batch: None,
         platform_recognised_platform: None,
         platform_set_by: None,
+        platform_set_from: None,
         platform_automatic_declined: None,
         origin: None,
         added_unix_seconds: None,
@@ -4151,4 +4152,63 @@ fn every_change_of_a_list_gives_a_new_revision_and_a_copy_keeps_it() {
     let (read, _) = DatSourceRegistry::from_config(&list.to_config());
     is_new(&read);
     assert_eq!(read, list, "compared by what they hold");
+}
+
+#[test]
+fn a_system_from_a_suggestion_batch_is_saved_as_its_own_origin_and_still_as_the_persons() {
+    let dir = temp();
+    let path = write(dir.path(), "a.dat", LOGIQX);
+    let config_path = dir.path().join("dat_sources.toml");
+    let mut registry = DatSourceRegistry::new();
+    let new = entry_for(&path, DatSourceKind::File);
+    let id = new.id.clone();
+    registry.add(new).unwrap();
+    let entry = registry.get_mut(&id).unwrap();
+    entry.set_platform_by_person(Some("SNES".into()));
+    entry.platform_from_suggestion = true;
+    save_dat_sources_config_to(&config_path, &registry.to_config()).unwrap();
+
+    // Older builds read only `platform_set_by`: it must still say "person".
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(text.contains("platform_set_by = \"person\""), "{text}");
+    assert!(
+        text.contains("platform_set_from = \"suggestion batch\""),
+        "{text}"
+    );
+    let (reloaded, problems) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config_path).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+    let back = reloaded.get(&id).unwrap();
+    assert!(back.platform_chosen_by_person && back.platform_from_suggestion);
+
+    // A later choice for this catalogue alone is the person's own again.
+    let mut reloaded = reloaded;
+    reloaded
+        .get_mut(&id)
+        .unwrap()
+        .set_platform_by_person(Some("SNES".into()));
+    save_dat_sources_config_to(&config_path, &reloaded.to_config()).unwrap();
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(text.contains("platform_set_by = \"person\""), "{text}");
+    assert!(!text.contains("platform_set_from"), "{text}");
+}
+
+#[test]
+fn an_entry_saved_by_an_older_build_is_not_taken_for_a_suggestion() {
+    let dir = temp();
+    let path = write(dir.path(), "a.dat", LOGIQX);
+    let config_path = dir.path().join("dat_sources.toml");
+    let mut registry = DatSourceRegistry::new();
+    let new = entry_for(&path, DatSourceKind::File);
+    let id = new.id.clone();
+    registry.add(new).unwrap();
+    registry
+        .get_mut(&id)
+        .unwrap()
+        .set_platform_by_person(Some("SNES".into()));
+    save_dat_sources_config_to(&config_path, &registry.to_config()).unwrap();
+    let (reloaded, _) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config_path).unwrap());
+    let back = reloaded.get(&id).unwrap();
+    assert!(back.platform_chosen_by_person && !back.platform_from_suggestion);
 }

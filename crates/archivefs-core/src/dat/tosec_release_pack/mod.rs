@@ -2391,6 +2391,7 @@ fn register_dats_keeping(
                     platform_recognised_batch: None,
                     platform_recognised_platform: None,
                     platform_set_by: None,
+                    platform_set_from: None,
                     platform_automatic_declined: None,
                     origin: Some(provenance.summary()),
                     added_unix_seconds: Some(now_unix_seconds),
