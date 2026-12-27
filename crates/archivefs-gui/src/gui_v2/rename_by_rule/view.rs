@@ -1263,10 +1263,9 @@ fn row(
     let open = state.open.as_ref() == Some(&row.source);
     let keep_title = state.keep_title;
     // What the last check found for this game, in plain words.
-    let checked = state
-        .check_games
-        .outcome_of(&row.source)
-        .map(|outcome| outcome.row_text());
+    let checked = state.check_games.outcome_of(&row.source).map(|outcome| {
+        outcome.row_text_for((!platform.is_empty()).then(|| display_name_for(&platform)))
+    });
     // No installed catalogue covers this game's system: said on the row
     // before any check, which could only say the same.
     let no_catalogue = checked.is_none() && state.no_catalogue_for.contains(&platform);
