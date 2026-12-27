@@ -4531,6 +4531,11 @@ pub struct ScanPersistSummary {
     /// successfully - but archives under a listed folder are guaranteed
     /// untouched by this run (see [`scan_and_persist`]).
     pub folder_errors: Vec<(PathBuf, String)>,
+    /// Games listed by this scan that were gone when their folder was saved
+    /// (renamed or moved meanwhile): left as they were, everything else of
+    /// their folder saved, and nothing of that folder marked missing this
+    /// time. A further scan picks them up. Never persisted.
+    pub changed_during_scan: Vec<PathBuf>,
     /// Direct images that stayed visible but did not receive the source's
     /// platform because that platform/format combination is incompatible.
     pub platform_assignment_warnings: Vec<(PathBuf, String)>,
@@ -12726,6 +12731,7 @@ fn scan_and_persist_folders_transaction(
     )?;
     let mut counts = ScanRunCounts::default();
     let mut folder_errors = Vec::new();
+    let mut changed_during_scan = Vec::new();
     let mut platform_assignment_warnings = Vec::new();
     let mut preservation_fingerprint_warnings = Vec::new();
     let mut nested_mounts = Vec::new();
@@ -13547,6 +13553,7 @@ fn scan_and_persist_folders_transaction(
             && !scummvm_incomplete
             && discovery.timings.re_inspected == 0
             && non_archive_fingerprints.is_empty();
+        let mut folder_changed = Vec::new();
         let persisted = match identities_recorded {
             Err(error) => Err(error),
             Ok(()) if fully_reused => database
@@ -13561,6 +13568,7 @@ fn scan_and_persist_folders_transaction(
                         persist_complete,
                         withheld_missing_kinds,
                         (&settled_areas, control.cancel, &mut saving),
+                        &mut folder_changed,
                     )
                 }),
             Ok(()) => persist_one_folder(
@@ -13571,6 +13579,7 @@ fn scan_and_persist_folders_transaction(
                 persist_complete,
                 withheld_missing_kinds,
                 (&settled_areas, control.cancel, &mut saving),
+                &mut folder_changed,
             ),
         };
         let persisted = persisted.and_then(|result| {
@@ -13587,6 +13596,7 @@ fn scan_and_persist_folders_transaction(
         });
         match persisted {
             Ok(folder_counts) => {
+                changed_during_scan.append(&mut folder_changed);
                 // Inside the folder's write transaction, so a fingerprint
                 // commits or rolls back with its row; never by DAT audit.
                 for archive in archives
@@ -13759,6 +13769,7 @@ fn scan_and_persist_folders_transaction(
         scan_run_id,
         counts,
         folder_errors,
+        changed_during_scan,
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,
@@ -13908,6 +13919,14 @@ fn evict_scummvm_discovery_entry(
     }
 }
 
+/// How many listed games of a folder may disappear during its scan and be
+/// set aside (renamed or moved meanwhile) before the folder is refused whole:
+/// 1% of its games, at least 3 and at most 25. A source or drive going away
+/// shows as many more, or fails the root check before.
+pub(crate) fn changed_during_scan_allowed(listed: usize) -> usize {
+    (listed / 100).clamp(3, 25)
+}
+
 /// Upserts every archive discovered under one already-successfully-scanned
 /// source folder, records its observation and platform assignment, and
 /// reconciles unseen, absent archives only with complete source coverage.
@@ -13929,6 +13948,8 @@ fn persist_one_folder(
         &std::sync::atomic::AtomicBool,
         &mut crate::ScanWatch<'_>,
     ),
+    // Games that disappeared between listing and saving (see the guard).
+    changed_during_scan: &mut Vec<PathBuf>,
 ) -> Result<ScanRunCounts> {
     let mut counts = ScanRunCounts::default();
     let mut seen_archive_ids = Vec::with_capacity(archives.len());
@@ -13950,30 +13971,48 @@ fn persist_one_folder(
             .iter()
             .any(|root| archive.path.starts_with(root))
             || areas.is_dropped(&archive.path)
-            || !{
-                let directory = matches!(
-                    archive.kind,
-                    ArchiveKind::ArcadeSetDirectory
-                        | ArchiveKind::ScummVmDirectory
-                        | ArchiveKind::GameDirectory
-                );
-                crate::catalogue_health::observe_owned(
-                    owner_root,
-                    owner_identity,
-                    &archive.path,
-                    directory,
-                )
-                .is_present()
-                    || crate::catalogue_health::owned_link_row(
-                        owner_root,
-                        owner_identity,
-                        &archive.path,
-                        directory,
-                    )
-            }
         {
             return Err(ArchiveFsError::Database(
                 "positive observation outside safe source ownership".into(),
+            ));
+        }
+        let directory = matches!(
+            archive.kind,
+            ArchiveKind::ArcadeSetDirectory
+                | ArchiveKind::ScummVmDirectory
+                | ArchiveKind::GameDirectory
+        );
+        let observed = crate::catalogue_health::observe_owned(
+            owner_root,
+            owner_identity,
+            &archive.path,
+            directory,
+        );
+        if !observed.is_present()
+            && !crate::catalogue_health::owned_link_row(
+                owner_root,
+                owner_identity,
+                &archive.path,
+                directory,
+            )
+        {
+            // Only a file safely seen to be gone, through the still bound and
+            // unchanged root with two agreeing looks, is set aside: renamed or
+            // moved after it was listed. It gets no observation and its row
+            // stays as it was. Anything else, or more than a few (storage
+            // going away), refuses the whole folder as before.
+            let gone = observed.probe == crate::emulator_environment::FsProbe::Missing;
+            if gone && changed_during_scan.len() < changed_during_scan_allowed(archives.len()) {
+                changed_during_scan.push(archive.path.clone());
+                continue;
+            }
+            return Err(ArchiveFsError::Database(
+                if gone {
+                    "more games disappeared while this folder was scanned than a few renames explain; its storage may have changed or gone away. Nothing of this folder was saved: scan it again"
+                } else {
+                    "positive observation outside safe source ownership"
+                }
+                .into(),
             ));
         }
         crate::revalidate_archive_within(
@@ -14082,6 +14121,9 @@ fn persist_one_folder(
     }
     database.read_xbox_discs(folder, &xbox_discs, scan_run_id, cancel)?;
 
+    // A game set aside may have been renamed into a name this scan did not
+    // list: nothing is marked missing from this partial view.
+    let complete = complete && changed_during_scan.is_empty();
     if complete {
         counts.archives_missing = database.mark_unseen_archives_missing(
             scan_run_id,
@@ -18928,6 +18970,140 @@ mod tests {
             &mut control,
         )
         .unwrap();
+    }
+
+    /// A rescan whose `before_persist` step runs `action`, returning its
+    /// summary (the folder's error, if any, is in it).
+    fn rescan_with(
+        database: &mut Database,
+        config: &Config,
+        action: impl FnOnce() + 'static,
+    ) -> ScanPersistSummary {
+        let registered = database
+            .register_source_folders(&config.source_folders)
+            .unwrap();
+        nested_scan::test_hook::before_persist(action);
+        let cancel: &'static std::sync::atomic::AtomicBool =
+            Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut ignore = |_: crate::job_progress::JobProgress| {};
+        let mut control = crate::ScanControl::new(cancel, &mut ignore);
+        scan_and_persist_folders_controlled(
+            database,
+            &registered,
+            "test-scan",
+            &[],
+            &config.mount_root,
+            &mut control,
+        )
+        .unwrap()
+    }
+
+    /// `count` games in one folder, scanned once; one of them then changed
+    /// so the next scan takes the full (guarded) save path.
+    fn library_of(name: &str, count: usize) -> (PathBuf, Config, Database) {
+        let root = temp_dir(name);
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        for n in 0..count {
+            write_archive_file(&source, format!("games/game {n}.zip"), b"contents");
+        }
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        write_archive_file(&source, "games/game 0.zip", b"changed contents");
+        (source, config, database)
+    }
+
+    /// A game renamed between the listing and the save is set aside: the
+    /// rest of its folder is saved, the person is told, and nothing of the
+    /// folder is marked missing from this partial view. The next scan finds
+    /// the new name and only then marks the old row missing.
+    #[test]
+    fn a_game_renamed_while_its_folder_is_scanned_does_not_cost_the_folder() {
+        let (source, config, mut database) = library_of("scan-rename-midway", 10);
+        let old = source.join("games/game 5.zip");
+        let new = source.join("games/game 5 (renamed).zip");
+        let (from, to) = (old.clone(), new.clone());
+        let summary = rescan_with(&mut database, &config, move || {
+            fs::rename(&from, &to).unwrap();
+        });
+        assert!(
+            summary.folder_errors.is_empty(),
+            "{:?}",
+            summary.folder_errors
+        );
+        assert_eq!(summary.changed_during_scan, vec![old.clone()]);
+        assert_eq!(summary.counts.archives_seen, 9);
+        assert_eq!(summary.counts.archives_missing, 0);
+        let rows = database.load_archives().unwrap();
+        let kept = find_archive(&rows, "games/game 5.zip");
+        assert!(kept.last_verified_missing_at.is_none(), "left as it was");
+        assert!(
+            find_archive(&rows, "games/game 0.zip").size_bytes == Some(16),
+            "the changed game was saved"
+        );
+        // The next scan settles it.
+        let next = scan_and_persist(&mut database, &config, "next-scan").unwrap();
+        assert!(next.changed_during_scan.is_empty());
+        let rows = database.load_archives().unwrap();
+        assert!(
+            find_archive(&rows, "games/game 5.zip")
+                .last_verified_missing_at
+                .is_some()
+        );
+        assert!(rows.iter().any(|row| row.absolute_path == new));
+    }
+
+    /// Storage going away is not a few renames: more games gone than the
+    /// allowance (1% of the folder, at least 3) refuse the folder whole, as
+    /// before, and nothing of it is saved.
+    #[test]
+    fn many_games_gone_while_a_folder_is_scanned_still_refuse_the_folder() {
+        let (source, config, mut database) = library_of("scan-many-gone", 10);
+        assert_eq!(changed_during_scan_allowed(10), 3);
+        assert_eq!(changed_during_scan_allowed(5000), 25);
+        let gone: Vec<PathBuf> = (1..5)
+            .map(|n| source.join(format!("games/game {n}.zip")))
+            .collect();
+        let before = database.load_archives().unwrap();
+        let summary = rescan_with(&mut database, &config, move || {
+            for path in &gone {
+                fs::remove_file(path).unwrap();
+            }
+        });
+        assert_eq!(summary.folder_errors.len(), 1);
+        assert!(
+            summary.folder_errors[0]
+                .1
+                .contains("storage may have changed")
+        );
+        assert!(summary.changed_during_scan.is_empty());
+        assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
+    }
+
+    /// The ownership check is untouched: a game replaced by a link between
+    /// the listing and the save still refuses the folder whole.
+    #[test]
+    fn a_link_swapped_in_while_a_folder_is_scanned_still_refuses_the_folder() {
+        let (source, config, mut database) = library_of("scan-link-swapped", 10);
+        let game = source.join("games/game 5.zip");
+        let elsewhere = source.parent().unwrap().join("elsewhere.zip");
+        fs::write(&elsewhere, b"contents").unwrap();
+        let before = database.load_archives().unwrap();
+        let summary = rescan_with(&mut database, &config, move || {
+            fs::remove_file(&game).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &game).unwrap();
+        });
+        assert_eq!(summary.folder_errors.len(), 1);
+        assert!(
+            summary.folder_errors[0]
+                .1
+                .contains("outside safe source ownership"),
+            "{:?}",
+            summary.folder_errors
+        );
+        assert!(summary.changed_during_scan.is_empty());
+        assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
     }
 
     fn confirmed_reads() -> usize {
