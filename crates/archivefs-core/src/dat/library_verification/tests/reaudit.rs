@@ -634,9 +634,9 @@ fn a_run_only_touches_rows_in_its_plan() {
 
 #[test]
 fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
-    // The games the set would save keep changing: their recorded place moves
-    // under the run. (Games added elsewhere in the library do not stop it:
-    // see the next test.)
+    // The games the set would save keep changing: their system moves under
+    // the run. (Games added elsewhere in the library do not stop it: see the
+    // next test.)
     let f = Fixture::legacy_library(2);
     let report = f
         .reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|p| {
@@ -644,7 +644,7 @@ fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
                 rusqlite::Connection::open(&f.db)
                     .unwrap()
                     .execute_batch(
-                        "UPDATE archives SET absolute_path_cached = CAST('/elsewhere/' || id AS BLOB)",
+                        "UPDATE platform_assignments SET platform = 'Amiga'",
                     )
                     .unwrap();
             }
