@@ -184,6 +184,14 @@ fn platforms_compatible(old: &PersistedArchive, current: &PersistedArchive) -> b
     }
 }
 
+/// Whether the row's system is known at all.
+fn system_known(archive: &PersistedArchive) -> bool {
+    archive
+        .platform
+        .as_deref()
+        .is_some_and(|platform| !platform.trim().is_empty())
+}
+
 /// Both platforms known and equal (used when crossing source folders).
 fn platforms_known_equal(old: &PersistedArchive, current: &PersistedArchive) -> bool {
     let canonical = |platform: &Option<String>| {
@@ -484,12 +492,24 @@ pub struct Successor {
     pub candidates: Vec<i64>,
     pub evidence: SupersessionEvidence,
     pub grade: SuccessorGrade,
+    /// The system of the old row or of a candidate is not known, so the
+    /// systems could not be compared: said beside the reason.
+    pub system_unknown: bool,
 }
 
 impl Successor {
     /// Grade and evidence in words, for the reason shown beside the record.
     pub fn reason(&self) -> String {
-        format!("{}: {}", self.grade.describe(), self.evidence.describe())
+        let unknown = if self.system_unknown {
+            "; the system of one of them is not known, so it was not compared"
+        } else {
+            ""
+        };
+        format!(
+            "{}: {}{unknown}",
+            self.grade.describe(),
+            self.evidence.describe()
+        )
     }
 }
 
@@ -588,6 +608,11 @@ pub fn successors(
         let same_content = |id: i64| same_hash(sums(old.id), sums(id)) == Some(true);
         let grade_of = |candidates: Vec<i64>, evidence, grade| Successor {
             old_id: old.id,
+            system_unknown: candidates.iter().any(|id| {
+                by_id
+                    .get(id)
+                    .is_some_and(|candidate| !system_known(old) || !system_known(candidate))
+            }),
             candidates,
             evidence,
             grade,
@@ -873,6 +898,60 @@ mod tests {
             !result.contains_key(&2),
             "a current row is never superseded"
         );
+    }
+
+    /// The grades: a name alone (another size, or a name many games share)
+    /// is weak and protects nothing; a differing stored checksum contradicts;
+    /// the same stored checksum proves; the same name and size on a system
+    /// that is not known says so.
+    #[test]
+    fn successors_are_graded_by_their_evidence_and_a_name_alone_protects_nothing() {
+        use crate::catalogue_reconciliation::{StrongHash, StrongHashAlgorithm};
+        let sha = |c: char| {
+            StrongHash::new(StrongHashAlgorithm::Sha1, &c.to_string().repeat(40)).unwrap()
+        };
+        let rows = [
+            row(1, "old/Tetris.gb", 100, true, Some("Game Boy")),
+            row(2, "gb/Tetris.gb", 999, false, Some("Game Boy")),
+            row(3, "old/Disk 1.zip", 50, true, Some("Amiga")),
+            row(4, "a/Disk 1.zip", 60, false, Some("Amiga")),
+            row(5, "old/Elite.ssd", 70, true, Some("BBC Micro")),
+            row(6, "bbc/Elite.ssd", 70, false, Some("BBC Micro")),
+            row(7, "old/Exile.ssd", 80, true, Some("BBC Micro")),
+            row(8, "renamed/Exile (1988).ssd", 80, false, Some("BBC Micro")),
+            row(9, "old/Mystery.bin", 90, true, Some("NES")),
+            row(10, "new/Mystery.bin", 90, false, None),
+        ];
+        let checksums: StoredChecksums = [
+            (5, vec![sha('a')]),
+            (6, vec![sha('b')]),
+            (7, vec![sha('c')]),
+            (8, vec![sha('c')]),
+        ]
+        .into_iter()
+        .collect();
+        let graded = successors(&rows, &[], None, &checksums);
+        let grade = |id: i64| graded.get(&id).map(|s| s.grade);
+        assert_eq!(grade(1), Some(SuccessorGrade::Weak), "another size");
+        assert_eq!(
+            grade(3),
+            Some(SuccessorGrade::Weak),
+            "a name many games share"
+        );
+        assert_eq!(graded[&3].evidence, SupersessionEvidence::CommonNameOnly);
+        assert_eq!(grade(5), Some(SuccessorGrade::Contradicted));
+        assert_eq!(grade(7), Some(SuccessorGrade::Proven));
+        assert_eq!(grade(9), Some(SuccessorGrade::Likely));
+        assert!(
+            graded[&9].reason().contains("not known"),
+            "{}",
+            graded[&9].reason()
+        );
+        for id in [1, 3, 5] {
+            assert!(!graded[&id].grade.protects(), "{id} protects nothing");
+        }
+        assert!(graded[&7].grade.protects() && graded[&9].grade.protects());
+        assert!(!graded[&7].reason().contains("not known"));
     }
 
     #[test]
