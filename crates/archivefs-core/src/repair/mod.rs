@@ -41,6 +41,7 @@ pub mod duplicate;
 pub(crate) mod duplicate_dependencies;
 pub mod duplicate_scan;
 pub mod duplicate_storage;
+pub mod empty_folders;
 pub mod exact_duplicate;
 pub mod execute;
 mod identity;

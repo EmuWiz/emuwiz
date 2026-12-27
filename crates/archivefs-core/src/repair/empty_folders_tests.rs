@@ -1,0 +1,144 @@
+use super::*;
+
+struct Lib {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    journal: PathBuf,
+}
+
+impl Lib {
+    fn new() -> Self {
+        crate::test_environment::isolate_test_data();
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("games");
+        std::fs::create_dir(&root).unwrap();
+        Self {
+            journal: base.join("journal"),
+            _temp: temp,
+            root,
+        }
+    }
+    fn dir(&self, name: &str) -> PathBuf {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+    fn file(&self, name: &str) {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+    fn look(&self, protected: &[PathBuf]) -> Found {
+        find(
+            std::slice::from_ref(&self.root),
+            protected,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+    }
+    fn remove(&self, chosen: &[EmptyFolder]) -> Outcome {
+        remove(&self.journal, chosen, &AtomicBool::new(false)).unwrap()
+    }
+}
+
+fn paths(found: &Found) -> Vec<&Path> {
+    found.empty.iter().map(|f| f.path.as_path()).collect()
+}
+
+#[test]
+fn empty_folders_go_and_undo_makes_them_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let lib = Lib::new();
+    lib.file("snes/game.sfc");
+    let inner = lib.dir("nes/old/inner");
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let found = lib.look(&[]);
+    let (old, nes) = (lib.root.join("nes/old"), lib.root.join("nes"));
+    assert_eq!(paths(&found), [inner.as_path(), &old, &nes]);
+    assert_eq!(
+        found.empty.iter().map(|f| f.top_level).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert!(inner.is_dir(), "looking changes nothing");
+
+    let outcome = lib.remove(&found.empty);
+    assert_eq!(outcome.done.len(), 3, "{outcome:?}");
+    assert!(!nes.exists() && lib.root.join("snes/game.sfc").is_file());
+
+    let id = removals(&lib.journal)[0].id.clone();
+    undo(&lib.journal, &id).unwrap();
+    assert!(inner.is_dir());
+    let mode = std::fs::metadata(&inner).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o750);
+    assert!(undo(&lib.journal, &id).is_err(), "once");
+}
+
+/// Each kind of folder the owner named stays, with its own reason.
+#[test]
+fn protected_folders_stay_and_say_why() {
+    let lib = Lib::new();
+    let hidden = lib.dir("hidden");
+    lib.file("hidden/.keep");
+    let saves = lib.dir("psx/saves");
+    let emulator = lib.dir("retro/data");
+    let link = lib.root.join("linked");
+    std::os::unix::fs::symlink(lib._temp.path(), &link).unwrap();
+    let found = lib.look(std::slice::from_ref(&emulator));
+    assert_eq!(found.empty, []);
+    let kept: BTreeMap<_, _> = found.kept.iter().cloned().collect();
+    assert_eq!(kept.get(&hidden), Some(&KeptBecause::HiddenFiles));
+    assert_eq!(kept.get(&saves), Some(&KeptBecause::SavesOrEmulator));
+    assert_eq!(kept.get(&emulator), Some(&KeptBecause::SavesOrEmulator));
+    assert_eq!(kept.get(&link), Some(&KeptBecause::Link));
+}
+
+#[test]
+fn an_empty_library_folder_itself_stays() {
+    let lib = Lib::new();
+    let found = lib.look(&[]);
+    assert_eq!(found.empty, []);
+    assert_eq!(found.kept, [(lib.root.clone(), KeptBecause::LibraryRoot)]);
+}
+
+/// A place where something is mounted is not entered and never goes.
+#[test]
+fn a_mount_point_stays() {
+    let lib = Lib::new();
+    let archive = lib.dir("nes/archive");
+    let cancel = AtomicBool::new(false);
+    let mut look = Look {
+        roots: BTreeSet::from([lib.root.clone()]),
+        protected: &[],
+        mounts: BTreeSet::from([archive.clone()]),
+        cancel: &cancel,
+        progress: &|_| {},
+        found: Found::default(),
+    };
+    look.folder(&lib.root, 0);
+    assert_eq!(look.found.empty, []);
+    assert_eq!(
+        look.found.kept,
+        [(archive.clone(), KeptBecause::OtherDrive)]
+    );
+    // One mounted after the look is refused at the last moment too.
+    let folder = &lib.look(&[]).empty[0];
+    assert!(remove_one(folder, &BTreeSet::from([archive.clone()])).is_err());
+    assert!(archive.is_dir());
+}
+
+#[test]
+fn a_folder_that_changed_since_the_look_stays() {
+    let lib = Lib::new();
+    let (filled, replaced) = (lib.dir("a/filled"), lib.dir("a/replaced"));
+    let found = lib.look(&[]);
+    lib.file("a/filled/new.nes");
+    // Moved aside rather than removed, so its number is not given again.
+    std::fs::rename(&replaced, lib.journal.with_file_name("aside")).unwrap();
+    lib.dir("a/replaced");
+    let outcome = lib.remove(&found.empty);
+    assert_eq!(outcome.done, Vec::<PathBuf>::new());
+    assert_eq!(outcome.left.len(), 3);
+    assert!(filled.join("new.nes").is_file() && replaced.is_dir());
+    assert!(removals(&lib.journal)[0].undone, "nothing to undo");
+}
