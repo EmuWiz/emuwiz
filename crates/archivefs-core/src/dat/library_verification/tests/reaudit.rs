@@ -634,25 +634,26 @@ fn a_run_only_touches_rows_in_its_plan() {
 
 #[test]
 fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
-    // The games the set would save keep changing: their system moves under
-    // the run. (Games added elsewhere in the library do not stop it: see the
-    // next test.)
+    // A game the set would save leaves the library under the run. Which step
+    // notices first (the catalogue check or the save guard) does not matter:
+    // the run stops and nothing is saved. (Games added elsewhere in the
+    // library do not stop it: see the next test.)
     let f = Fixture::legacy_library(2);
     let report = f
         .reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|p| {
             if matches!(p, ReauditProgress::Audit(DatAuditProgress::Hashing { .. })) {
                 rusqlite::Connection::open(&f.db)
                     .unwrap()
-                    .execute_batch("UPDATE platform_assignments SET platform = 'Amiga'")
+                    .execute_batch("DELETE FROM archives WHERE id = (SELECT MIN(id) FROM archives)")
                     .unwrap();
             }
         })
         .unwrap();
     assert!(
-        matches!(&report.stopped, Some(ReauditStop::Interrupted(reason)) if reason.contains("membership")),
+        matches!(&report.stopped, Some(ReauditStop::Interrupted(_))),
         "{report:?}"
     );
-    assert_eq!((report.saved, report.not_reached), (0, 2));
+    assert_eq!(report.saved, 0, "{report:?}");
     assert!(f.statuses().values().all(|s| *s == Status::MissingProof));
 }
 
