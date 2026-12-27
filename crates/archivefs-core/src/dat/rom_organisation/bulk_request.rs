@@ -229,7 +229,11 @@ pub(super) fn any_renamed(journal_dir: &Path, id: &str) -> bool {
         .any(|entry| {
             matches!(
                 entry.state,
-                EntryState::Applied | EntryState::RollbackFailed
+                EntryState::Applied
+                    | EntryState::RollbackFailed
+                    // Where it is could not be told (its drive is away).
+                    | EntryState::Applying
+                    | EntryState::RollingBack
             )
         })
 }
@@ -605,7 +609,11 @@ pub fn settle_and_check(
             of: last_part + 1,
             games: total,
         };
-        if settle_part(database, journal_dir, part, &group, home)? {
+        // Also one that another page settled: its artwork and lists may still
+        // be owed.
+        if settle_part(database, journal_dir, part, &group, home)?
+            || playlist_follow::follow_is_pending(journal_dir, part)
+        {
             settled.push(part.clone());
         }
     }
@@ -946,12 +954,14 @@ fn settle_part(
         members.entry(key(index)).or_default().push(index);
     }
     // A file that was never moved because it is no longer there (a save
-    // deleted meanwhile) does not split its game.
+    // deleted meanwhile) does not split its game. One whose drive is away is
+    // not deleted: its game goes back and is tried again with it.
     let whole = |entry: &TransactionEntry| {
         entry.state == EntryState::Applied
             || entry.state == EntryState::Skipped
                 && std::fs::symlink_metadata(&entry.source_path)
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && super::game_rename::folder_is_connected(&entry.source_path)
     };
     let mut keep = BTreeSet::new();
     let mut split = false;

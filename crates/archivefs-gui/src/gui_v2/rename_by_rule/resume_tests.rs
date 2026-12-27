@@ -344,12 +344,17 @@ fn games_renamed_with_their_folders_are_finished_after_other_pages_settled_them(
 /// pressed again: the outcome is the same.
 #[test]
 fn a_resume_cut_short_anywhere_is_finished_by_the_next_one() {
+    let mut finished = false;
     let mut cuts = 0;
     for at in 1..400 {
         let (f, games) = library();
         let before = tree(&f.root);
         // The second part stopped between a game and its save.
-        assert!(crash_at(&f, &games, Cut::Step(12)));
+        assert!(crash_at(&f, &games, Cut::Step(14)));
+        let at_stop = tree(&f.root);
+        for file in ["nes/d.nes", "nes/d_X.srm"] {
+            assert!(at_stop.contains_key(Path::new(file)), "{file}: {at_stop:?}");
+        }
         let id = open(&f)[0].id.clone();
         let db = archivefs_core::Database::open_existing(&f.database).unwrap();
         let crashed = crashing(Cut::Step(at), || {
@@ -369,6 +374,7 @@ fn a_resume_cut_short_anywhere_is_finished_by_the_next_one() {
         drop(db);
         if !crashed {
             assert_all_renamed(&f, &before, "not cut");
+            finished = true;
             break;
         }
         cuts += 1;
@@ -380,6 +386,7 @@ fn a_resume_cut_short_anywhere_is_finished_by_the_next_one() {
         undo_everything(&f);
         assert_eq!(tree(&f.root), before, "cut {at}");
     }
+    assert!(finished, "every step of Resume was cut once");
     assert!(cuts > 3, "Resume was cut short {cuts} times");
 }
 
@@ -604,11 +611,12 @@ fn an_undo_that_puts_nothing_back_keeps_resume() {
         }
     }
     let (journals, _) = list_journals(&journal(&f));
-    let _ = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+    let refused = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
         &journal(&f),
         &journals[0].transaction_id,
         &std::sync::atomic::AtomicBool::new(false),
     );
+    assert!(refused.is_err(), "{refused:?}");
     assert_eq!(moved_count(&f), renamed, "nothing went back");
     assert_eq!(open(&f).first().map(|o| o.id.clone()), Some(id));
 }
@@ -754,11 +762,12 @@ fn undo_refuses_while_another_window_finishes_the_rename() {
     lock.lock().unwrap();
     assert!(open(&f).is_empty(), "it runs elsewhere");
     let (journals, _) = list_journals(&journal(&f));
-    let _ = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+    let refused = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
         &journal(&f),
         &journals[0].transaction_id,
         &std::sync::atomic::AtomicBool::new(false),
     );
+    assert!(refused.is_err(), "{refused:?}");
     assert_eq!(tree(&f.root), now, "nothing was undone");
     drop(lock);
     assert_eq!(open(&f)[0].id, id);

@@ -125,7 +125,7 @@ pub(super) fn note(
     if let Ok(text) = serde_json::to_string(&note)
         && std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str())
     {
-        let _ = std::fs::write(&path, &text);
+        super::playlist_follow::write_mark(history_id, &path, text.as_bytes());
     }
 }
 
@@ -223,6 +223,33 @@ mod tests {
         // A rename that finished meanwhile gets no new mark.
         note(&journal, "two", &Waiting::DriveAway, &moves());
         assert_eq!(pending_follow_count(&journal), 1);
+    }
+
+    /// An Undo marks its rename again while a catch-up still works from what
+    /// it read before: the catch-up may not take that mark away.
+    #[test]
+    fn a_mark_made_during_a_catch_up_stays() {
+        use super::super::playlist_follow::while_following;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        for id in ["undone-now", "quiet"] {
+            mark_follow_pending(&journal, id);
+        }
+        while_following(&journal, &["undone-now", "quiet"], || {
+            let other = journal.clone();
+            std::thread::spawn(move || mark_follow_pending(&other, "undone-now"))
+                .join()
+                .unwrap();
+            for id in ["undone-now", "quiet"] {
+                note(&journal, id, &Waiting::EsDeOpen, &moves());
+                super::super::playlist_follow::clear_follow_pending(&journal, id);
+            }
+        });
+        assert_eq!(
+            super::super::playlist_follow::pending_follows(&journal),
+            ["undone-now"]
+        );
+        assert_eq!(note_of(&journal, "undone-now"), None, "no old reason");
     }
 
     #[test]

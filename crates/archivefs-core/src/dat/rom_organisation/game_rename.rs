@@ -556,6 +556,23 @@ pub struct SaveDriveView {
     pub mounted: Vec<PathBuf>,
 }
 
+/// Whether the folder of `file` is there with its drive, so that a file
+/// missing from it is really gone and not only out of reach.
+pub(crate) fn folder_is_connected(file: &Path) -> bool {
+    use crate::bounded_paths::{Storage, storage_of};
+    use crate::emulator_environment::retroarch::SaveDirectoryStatus;
+    let Some(folder) = file.parent() else {
+        return false;
+    };
+    if storage_of(folder) != Storage::Present {
+        return false;
+    }
+    let prober = crate::source_availability::SourceProber::live();
+    resolve_links(&prober, folder).is_some_and(|folder| {
+        !SaveDriveView::read(&prober).drive_away(&folder, SaveDirectoryStatus::Usable)
+    })
+}
+
 const REMOVABLE_ROOTS: [&str; 3] = ["/mnt", "/media", "/run/media"];
 
 impl SaveDriveView {

@@ -1045,10 +1045,89 @@ pub fn mark_follow_pending(journal_dir: &Path, history_id: &str) {
 fn marked_follow_pending(journal_dir: &Path, history_id: &str) -> bool {
     let folder = record_folder(journal_dir);
     record_path(&folder, history_id).is_some_and(|path| {
-        std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(path.with_extension("pending"), b""))
-            .is_ok()
+        std::fs::create_dir_all(&folder).is_ok_and(|()| {
+            static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
+            // Never the same twice: see [`MARKS_READ`].
+            let text = format!(
+                "marked {now} {} {}",
+                std::process::id(),
+                MARKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            write_mark(history_id, &path.with_extension("pending"), text.as_bytes())
+        })
     })
+}
+
+thread_local! {
+    /// While [`finish_follows`] runs on this thread: each mark as it was
+    /// before the journals were read. A mark that differs now was written by
+    /// a rename or an Undo that began meanwhile, so what was read is out of
+    /// date for it: that mark is neither removed nor given a reason.
+    static MARKS_READ: std::cell::RefCell<Option<BTreeMap<String, Option<Vec<u8>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Ends [`MARKS_READ`] however its follow ends.
+struct MarksRead;
+
+impl MarksRead {
+    fn begin(journal_dir: &Path, ids: &[String]) -> Self {
+        let folder = record_folder(journal_dir);
+        let read = ids
+            .iter()
+            .filter_map(|id| {
+                let mark = record_path(&folder, id)?.with_extension("pending");
+                Some((id.clone(), std::fs::read(mark).ok()))
+            })
+            .collect();
+        MARKS_READ.with(|marks| *marks.borrow_mut() = Some(read));
+        Self
+    }
+}
+
+impl Drop for MarksRead {
+    fn drop(&mut self) {
+        MARKS_READ.with(|marks| *marks.borrow_mut() = None);
+    }
+}
+
+/// Runs `work` as [`finish_follows`] does its own, after reading the marks.
+#[cfg(test)]
+pub(super) fn while_following(journal_dir: &Path, ids: &[&str], work: impl FnOnce()) {
+    let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let _marks = MarksRead::begin(journal_dir, &ids);
+    work();
+}
+
+fn marked_again(history_id: &str, mark: &Path) -> bool {
+    MARKS_READ.with(|marks| {
+        marks
+            .borrow()
+            .as_ref()
+            .and_then(|marks| marks.get(history_id))
+            .is_some_and(|read| *read != std::fs::read(mark).ok())
+    })
+}
+
+/// Writes a mark, unless a rename or an Undo wrote it since it was read.
+pub(super) fn write_mark(history_id: &str, mark: &Path, text: &[u8]) -> bool {
+    if marked_again(history_id, mark) {
+        return true;
+    }
+    let written = std::fs::write(mark, text).is_ok();
+    MARKS_READ.with(|marks| {
+        if let Some(read) = marks
+            .borrow_mut()
+            .as_mut()
+            .and_then(|marks| marks.get_mut(history_id))
+        {
+            *read = std::fs::read(mark).ok();
+        }
+    });
+    written
 }
 
 /// Whether `history_id` still owes its lists and artwork.
@@ -1059,7 +1138,10 @@ pub(super) fn follow_is_pending(journal_dir: &Path, history_id: &str) -> bool {
 
 pub(super) fn clear_follow_pending(journal_dir: &Path, history_id: &str) {
     if let Some(path) = record_path(&record_folder(journal_dir), history_id) {
-        let _ = std::fs::remove_file(path.with_extension("pending"));
+        let mark = path.with_extension("pending");
+        if !marked_again(history_id, &mark) {
+            let _ = std::fs::remove_file(mark);
+        }
     }
 }
 
@@ -1137,7 +1219,8 @@ pub fn finish_follows(
     journal_dir: &Path,
     only: Option<&[String]>,
 ) -> Option<String> {
-    let _one_at_a_time = follow_turn(journal_dir)?;
+    let asked: Vec<&str> = only.into_iter().flatten().map(String::as_str).collect();
+    let _one_at_a_time = follow_turn_or_mark(journal_dir, &asked)?;
     let ids = match only {
         Some(ids) => ids.to_vec(),
         None => pending_follows(journal_dir),
@@ -1145,6 +1228,7 @@ pub fn finish_follows(
     if ids.is_empty() {
         return None;
     }
+    let _marks = MarksRead::begin(journal_dir, &ids);
     // Read as for display: each folder a journal names is looked at through
     // the storage gate, so a silent drive holds its rename back (its mark
     // stays, below) instead of holding the whole catch-up until it answers
@@ -1347,7 +1431,8 @@ fn moves_where_games_answer(transaction: &RenameTransaction) -> Option<GamesNow>
 
 /// Whether a renamed (or put back) game's whereabouts are not settled: its
 /// file is at neither its old nor its new name, or a different file is at
-/// each (something new saved under the old name). Renames that move a file
+/// each (something new saved under the old name), or its move is still under
+/// way or was cut short. Renames that move a file
 /// only, as [`moves_now_back`]: a link, or a name differing only in case on a
 /// drive that ignores case, is one file at both names and settles.
 fn at_neither_name(transaction: &RenameTransaction) -> bool {
@@ -1355,7 +1440,15 @@ fn at_neither_name(transaction: &RenameTransaction) -> bool {
     transaction
         .entries
         .iter()
-        .filter(|entry| matches!(entry.state, EntryState::Applied | EntryState::RolledBack))
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied
+                    | EntryState::RolledBack
+                    | EntryState::Applying
+                    | EntryState::RollingBack
+            )
+        })
         .filter(|entry| {
             matches!(
                 entry.operation,
@@ -1364,6 +1457,9 @@ fn at_neither_name(transaction: &RenameTransaction) -> bool {
         })
         .filter(|entry| entry.source_path != entry.destination_path)
         .any(|entry| {
+            if matches!(entry.state, EntryState::Applying | EntryState::RollingBack) {
+                return true;
+            }
             match (
                 std::fs::symlink_metadata(&entry.source_path),
                 std::fs::symlink_metadata(&entry.destination_path),
