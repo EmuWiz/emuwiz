@@ -196,6 +196,7 @@ mod quarantine_outcome;
 mod r2_rename;
 mod rename_by_rule;
 mod rename_games;
+mod missing_records;
 mod rename_scope;
 mod research_centre;
 mod rosetta_hub;
