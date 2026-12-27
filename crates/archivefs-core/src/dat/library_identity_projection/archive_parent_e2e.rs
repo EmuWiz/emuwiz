@@ -1814,14 +1814,16 @@ fn an_incomplete_arcade_set_never_verifies_even_when_named_for_a_machine() {
 }
 
 #[test]
-fn the_same_chips_in_an_archive_not_named_for_a_machine_stay_unverified() {
+fn an_archive_not_named_for_a_machine_is_verified_by_the_one_whole_manifest_it_holds() {
+    // Only one machine's whole manifest is in the file, so the file is that
+    // machine's set. The file name is not what decided it.
     let mut fx = Fixture::new(
         Format::Zip,
         &[("a.6e", CHIP_A), ("b.6f", CHIP_B)],
         &machines(),
     );
     let (_, row) = fx.run();
-    assert!(!is_verified(&row));
+    assert!(is_verified(&row), "{row:?}");
 }
 
 #[test]

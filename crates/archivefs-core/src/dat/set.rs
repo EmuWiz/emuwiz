@@ -2741,17 +2741,17 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_is_not_among_the_candidates_changes_nothing() {
+    fn a_name_that_is_not_among_the_candidates_is_not_used_the_content_decides() {
+        // Whatever the archive is called, the one machine whose whole
+        // manifest it holds is the set; the name never chooses.
         let games = shared_chip_games();
         for stem in ["collection", "Pacman", "pac man", "pacmanx"] {
             let mut audit = archive(shared_chip_members(&games, false), complete_pass());
             audit.archive_path = format!("{stem}.zip").into();
             let resolutions = classify_archive_sets(&audit, &[], true, &games, "mame");
-            assert!(
-                resolutions.iter().all(|r| r.state
-                    == SetState::NeedsReview(NeedsReviewReason::AmbiguousMemberAttribution)),
-                "{stem}: {resolutions:?}"
-            );
+            assert_eq!(resolutions.len(), 1, "{stem}: {resolutions:?}");
+            assert_eq!(resolutions[0].identity.game_name, "pacman", "{stem}");
+            assert_eq!(resolutions[0].state, SetState::Complete, "{stem}");
         }
     }
 
