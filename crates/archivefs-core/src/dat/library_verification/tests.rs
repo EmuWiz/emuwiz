@@ -237,6 +237,56 @@ fn changed_membership_cannot_use_stale_approval() {
             .is_err()
     );
 }
+/// A game whose record changed, moved to another system or left the library
+/// between the check and the save is given no result, and nothing is saved.
+/// The save's own check inside its write transaction is the only one: this
+/// fails if that check goes.
+#[test]
+fn a_game_that_changed_moved_or_left_after_the_check_gets_no_result() {
+    let changes: [(&str, &str); 3] = [
+        (
+            "moved to another system",
+            "UPDATE platform_assignments SET platform = 'Amiga' WHERE archive_id = 1",
+        ),
+        (
+            "changed its recorded place",
+            "UPDATE archives SET absolute_path_cached = CAST('/elsewhere/a.tap' AS BLOB) WHERE id = 1",
+        ),
+        (
+            "left the library",
+            "DELETE FROM platform_assignments WHERE archive_id = 1; DELETE FROM archives WHERE id = 1",
+        ),
+    ];
+    for (what, change) in changes {
+        let f = Fixture::new();
+        f.add(
+            1,
+            "a.tap",
+            Some(b"matching synthetic tape"),
+            Some("ZX Spectrum"),
+        );
+        f.add(2, "keep.tap", Some(b"other"), Some("ZX Spectrum"));
+        let preview = f.preview();
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        let refusal = preview
+            .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+            .expect_err(what);
+        assert!(
+            refusal.contains("Library membership changed"),
+            "{what}: {refusal}"
+        );
+        let db = Database::open_or_create(&f.db).unwrap();
+        for id in [1, 2] {
+            assert!(
+                db.library_dat_identities_for_item(id).unwrap().is_empty(),
+                "{what}: game {id} was given a result"
+            );
+        }
+    }
+}
 #[test]
 fn changed_rom_cannot_use_stale_approval() {
     let f = Fixture::new();
