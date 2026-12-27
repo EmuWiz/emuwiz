@@ -531,7 +531,7 @@ fn fold_title(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{compatible_release_names as same, plain_name};
+    use super::{compatible_release_names as same, file_stem_for, plain_name, proposed_stem};
 
     #[test]
     fn two_conventions_of_one_release_are_compatible() {
