@@ -68,10 +68,21 @@ pub(super) enum GameOutcome {
 impl GameOutcome {
     /// The row's plain sentence.
     pub fn row_text(&self) -> String {
+        self.row_text_for(None)
+    }
+
+    /// The row's sentence for a game of `system`. A game not found in the
+    /// lists of the system it was checked against is not proven absent: the
+    /// game may belong to another system, so the words never say "any".
+    pub fn row_text_for(&self, system: Option<&str>) -> String {
         match self {
-            Self::NotInCatalogue => {
-                "Checked: it is not in any installed catalogue, so it is not renamed".into()
-            }
+            Self::NotInCatalogue => match system {
+                Some(system) => format!(
+                    "Checked: not found in the {system} lists, so it is not renamed"
+                ),
+                None => "Checked: not found in the lists for its system, so it is not renamed"
+                    .into(),
+            },
             Self::InUnusedCatalogue(lists) => format!(
                 "Not named: the lists EmuWiz uses for this system do not have it. {} an installed list you have not chosen, so it may be named once you choose it in DAT Catalogues",
                 match lists.as_slice() {
@@ -819,7 +830,16 @@ mod tests {
                 .outcome_of(&none)
                 .unwrap()
                 .row_text()
-                .starts_with("Checked: it is not in any installed catalogue")
+                .starts_with("Checked: not found in the lists for its system")
+        );
+        assert_eq!(
+            GameOutcome::NotInCatalogue.row_text_for(Some("Microsoft Xbox")),
+            "Checked: not found in the Microsoft Xbox lists, so it is not renamed"
+        );
+        assert!(
+            !GameOutcome::NotInCatalogue
+                .row_text_for(Some("Microsoft Xbox"))
+                .contains("any")
         );
         assert!(checks.outcome_of(Path::new("/g/other.dsk")).is_none());
     }
@@ -852,6 +872,33 @@ mod tests {
         assert_eq!(
             left,
             vec![PathBuf::from("/g/b.gbc"), PathBuf::from("/g/c.gbc")]
+        );
+    }
+
+    /// A game the saved check already settled as "no catalogue could settle
+    /// it" is an answer: it is not counted in "Check all N unchecked games".
+    #[test]
+    fn a_game_checked_before_with_no_answer_is_not_waiting_for_a_check() {
+        use archivefs_core::dat::rom_organisation::name_sources::checked_no_answer;
+        let row = |name: &str, why: String| RuleRow {
+            source: PathBuf::from(name),
+            title: name.into(),
+            current: name.into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err(why),
+        };
+        let rows = vec![
+            row("/g/never.adf", NO_VERIFIED_NAME.into()),
+            row("/g/before.adf", checked_no_answer("2026-12-26")),
+        ];
+        let none = std::collections::HashSet::new();
+        let left = unchecked_paths(&rows, &none, &CheckGames::default());
+        assert_eq!(left, vec![PathBuf::from("/g/never.adf")]);
+        assert!(
+            checked_no_answer("2026-12-26").contains("checked 2026-12-26"),
+            "the reason carries the date"
         );
     }
 

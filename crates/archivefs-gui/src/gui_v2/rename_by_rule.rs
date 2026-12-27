@@ -456,6 +456,8 @@ pub(super) enum RowFilter {
     Yours,
     /// Has a name on offer to choose.
     Suggested,
+    /// Has a suggested name that no catalogue verified.
+    Guessed,
     /// Already named as the rule would name them.
     Unchanged,
     /// The file name stays: a verified game whose catalogue names no files, a
@@ -470,6 +472,9 @@ pub(super) type CoverPainter<'a> =
 
 #[derive(Default)]
 pub(super) struct RuleState {
+    /// Names suggested for games no catalogue verified, and the ones turned
+    /// down. Never identity, never saved.
+    pub(super) suggestions: suggestions::Suggestions,
     pub kind: RuleKind,
     pub filter: RowFilter,
     /// List only this system; empty lists all.
@@ -662,6 +667,23 @@ impl RuleState {
     fn shown_summary(&self) -> Option<&check_games::Summary> {
         self.check_games
             .summary_for(check_games::scope_key(&self.rows))
+    }
+
+    /// What the page is busy with, in the words the status bar uses after
+    /// "EmuWiz is changing your library (...)". A real rename is only an
+    /// apply or an Undo; a check of game names and the preview say what they are.
+    pub fn busy_reason(&self) -> Option<&'static str> {
+        if self.applying.is_some() {
+            Some("a rename")
+        } else if self.undoing.is_some() {
+            Some("an Undo of a rename")
+        } else if self.rechecking.is_some() || self.check_games.busy() {
+            Some(super::rename_scope::CHECKING)
+        } else if self.busy() {
+            Some(super::rename_scope::PREPARING)
+        } else {
+            None
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -1332,6 +1354,7 @@ impl RuleState {
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
+                        RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Unchanged => unchanged(row),
                         RowFilter::KeepsName => keeps_name(row),
                     }
@@ -1961,6 +1984,7 @@ impl super::App {
 mod catalogue_route;
 mod check_games;
 mod permissions;
+mod suggestions;
 pub(super) mod titles;
 mod view;
 pub(super) use view::{setup_open, show_rule_card};
