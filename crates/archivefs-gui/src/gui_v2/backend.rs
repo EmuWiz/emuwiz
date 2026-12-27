@@ -2882,14 +2882,15 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
     parts.begin("rows built and sorted (old-location looks)");
+    // Answers from an earlier read are used again for a folder that has not
+    // changed (see `old_location_looks`).
     let gate = archivefs_core::bounded_paths::PathGate::new();
+    let looks = super::old_location_looks::OldLocationLooks::new(&gate);
     let mut library =
         Library::with_history_retiring(archives, renames, Some(&configured), |path| {
-            let file = path.to_path_buf();
-            gate.ask(path, move || std::fs::symlink_metadata(file).err())
-                .flatten()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            looks.is_absent(path)
         });
+    drop(looks);
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
     parts.mark("rows built and sorted");
     // Storage is looked at in the second part: a drive or mount that is slow
@@ -2973,12 +2974,8 @@ pub(super) fn library_add_the_rest(
             recorded.for_display().len(),
             checked.len()
         );
-        library.split_again(&checked, Some(&configured), |path| {
-            let file = path.to_path_buf();
-            gate.ask(path, move || std::fs::symlink_metadata(file).err())
-                .flatten()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        });
+        let looks = super::old_location_looks::OldLocationLooks::new(&gate);
+        library.split_again(&checked, Some(&configured), |path| looks.is_absent(path));
     }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();

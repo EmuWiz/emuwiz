@@ -98,6 +98,7 @@ mod installed_retry;
 mod job_card;
 mod kept_cheat_files;
 mod known_discoveries_view;
+mod old_location_looks;
 #[cfg(test)]
 mod one_number_tests;
 mod research_coverage;
@@ -4937,14 +4938,18 @@ impl eframe::App for App {
         self.waiting_settings.poll_start(ui.ctx());
         self.waiting_settings
             .poll(&mut self.notice, &mut self.activity);
-        let mut reload_library = false;
+        let mut reasons: Vec<&'static str> = Vec::new();
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {
             workflows.prepare_blue_history(self.router.current.section() == Section::History);
             workflows.poll(ui.ctx(), &mut self.activity);
             if self.load_job.is_none() {
-                reload_library =
-                    workflows.take_source_library_reload() | workflows.take_dat_identity_reload();
+                if workflows.take_source_library_reload() {
+                    reasons.push("a source or scan job");
+                }
+                if workflows.take_dat_identity_reload() {
+                    reasons.push("catalogue identification saved");
+                }
             }
             if !self.artwork.index_loading {
                 reload_artwork = workflows.take_artwork_reload();
@@ -4967,7 +4972,7 @@ impl eframe::App for App {
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
             // Moved games have new paths: reload, and check again from fresh.
-            reload_library = true;
+            reasons.push("organise moved games");
             // The move (or its Undo) wrote an Organisation record: History
             // reads those only when asked, so ask now. Without this the
             // record first appeared in History after EmuWiz was reopened.
@@ -4983,35 +4988,39 @@ impl eframe::App for App {
         }
         self.hasheous_check.poll();
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
-            reload_library = true;
+            reasons.push("one-game catalogue check saved");
         }
         if self.load_job.is_none() && self.auto_identify.take_saved() {
-            reload_library = true;
+            reasons.push("automatic identification saved");
         }
         // A catalogue an automatic update changed: identification looks again.
         if self.load_job.is_none() && self.poll_dat_auto_update(ui.ctx()) {
-            reload_library = true;
+            reasons.push("catalogue updated automatically");
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
-            reload_library = true;
+            reasons.push("re-check saved");
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
-            reload_library = true;
+            reasons.push("games renamed");
         }
         // Whatever page is open, so a finished download reaches the library.
         self.tools.homebrew_browser.poll();
         if self.load_job.is_none() && self.tools.homebrew_browser.take_library_changed() {
-            reload_library = true;
+            reasons.push("homebrew download");
         }
         #[cfg(target_os = "linux")]
         {
             self.tools.relocation.poll();
             if self.load_job.is_none() && self.tools.relocation.take_library_changed() {
-                reload_library = true;
+                reasons.push("relocation");
             }
         }
-        reload_library |= self.take_later_catalogue_verdicts();
-        reload_library |= self.take_folder_names_reload();
+        if self.take_later_catalogue_verdicts() {
+            reasons.push("later catalogue verdicts");
+        }
+        if self.take_folder_names_reload() {
+            reasons.push("folder names gave systems");
+        }
         // Storage that comes back reads the library again quietly, and never
         // while a review a fresh library would throw away is open.
         let reviewing = self.reviewing_library_results();
@@ -5022,9 +5031,17 @@ impl eframe::App for App {
             reviewing,
         ) {
             self.quiet_reload = true;
-            reload_library = true;
+            reasons.push("storage came back");
         }
-        let reload_library = optical_patch_apply::take_reload_request(ui.ctx()) || reload_library;
+        if optical_patch_apply::take_reload_request(ui.ctx()) {
+            reasons.push("disc patch applied");
+        }
+        // Why the library is read again (r4 could not tell; a log line only).
+        if !reasons.is_empty() {
+            log::debug!("gui_v2 library: reload asked by {}", reasons.join(", "));
+        }
+        let reload_library = !reasons.is_empty();
+
         if self.library_reload_due(reload_library) {
             self.load(false);
         } else if self.library_reload_wanted {
