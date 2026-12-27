@@ -25,7 +25,6 @@ use super::library_identity_summary::{DatVerificationState, PersistedLibraryDatI
 use super::library_verification::{
     FrozenCatalogue, LibraryView, VerificationExclusion, VerificationFindingKind,
     VerificationTotals, preview_rows_verification, preview_rows_verification_frozen,
-    preview_rows_verification_in,
 };
 use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
@@ -1667,6 +1666,11 @@ impl RunReuse {
         Ok(kept)
     }
 
+    /// A failed set or a new group: nothing kept is carried over.
+    fn forget_all(&self) {
+        self.catalogues.borrow_mut().clear();
+    }
+
     /// After a failed attempt: nothing kept is trusted for the next one.
     fn forget(&self, source_id: &str) {
         self.catalogues.borrow_mut().remove(source_id);
@@ -2664,6 +2668,7 @@ fn screen_pool(
     progress: &dyn Fn(ReauditProgress),
     hash_cache: &Path,
     earlier: &HashMap<i64, u32>,
+    reuse: &RunReuse,
 ) -> Result<PoolScreen, PoolFailure> {
     let set_failure = |reason: String| PoolFailure::Set {
         reason,
@@ -2672,12 +2677,11 @@ fn screen_pool(
     let db = Database::open_read_only(database_path).map_err(|e| set_failure(e.to_string()))?;
     // The places only: the saved identity reports are most of what a large
     // library holds, and a preview never reads them.
-    let library = db
-        .load_archives_without_reports()
-        .map_err(|e| set_failure(e.to_string()))?;
+    // (Read once for the run: see [`RunReuse`].)
+    let library = reuse.library(database_path).map_err(set_failure)?;
     // The size-of-the-library work of a preview, done once for the set's
     // catalogues instead of once for each.
-    let library = super::library_verification::LibraryView::new(&library);
+    let library = super::library_verification::LibraryView::new(library);
     reuse_saved_hashes(&db, rows, hash_cache);
     let by_path: HashMap<&Path, i64> = rows.iter().map(|(id, p)| (p.as_path(), *id)).collect();
     let mut screen = PoolScreen {
@@ -2707,10 +2711,12 @@ fn screen_pool(
             of: group.pool.len(),
             catalogue: catalogue.display_name.clone(),
         });
-        let preview = resolve(&catalogue.source_id)
-            .and_then(|resolved| {
-                preview_rows_verification_in(
-                    resolved,
+        let preview = reuse
+            .catalogue(&catalogue.source_id, resolve)
+            .and_then(|kept| {
+                preview_rows_verification_frozen(
+                    &kept.0,
+                    &kept.1,
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     rows.clone(),
@@ -2794,6 +2800,7 @@ fn run_pool_set(
     progress: &dyn Fn(ReauditProgress),
     hash_cache: &Path,
     earlier: &HashMap<i64, u32>,
+    reuse: &RunReuse,
 ) -> SetOutcome {
     let mut rows: BTreeMap<i64, PathBuf> = set
         .iter()
@@ -2833,14 +2840,17 @@ fn run_pool_set(
             progress,
             hash_cache,
             earlier,
+            reuse,
         ) {
             Ok(screen) => break screen,
             Err(PoolFailure::Group(reason)) => {
+                reuse.forget_all();
                 outcome.group_only = Database::open_read_only(database_path).is_ok();
                 outcome.failure = Some(reason);
                 return outcome;
             }
             Err(PoolFailure::Set { reason, changed }) => {
+                reuse.forget_all();
                 if cancel.load(Ordering::Relaxed) {
                     outcome.failure = Some(reason);
                     return outcome;
@@ -2942,15 +2952,9 @@ fn run_pool_set(
     // catalogue saved (measured: that was 2.9 GB of reads for 100 games).
     // Each save still checks the library against this view inside its own
     // write transaction, so a change since then refuses that save.
-    let save_rows = (!to_save.is_empty())
-        .then(|| {
-            Database::open_read_only(database_path)
-                .and_then(|db| db.load_archives_without_reports())
-                .ok()
-        })
-        .flatten();
-    let save_view = save_rows
-        .as_deref()
+    let save_view = (!to_save.is_empty())
+        .then(|| reuse.library(database_path).ok())
+        .flatten()
         .map(super::library_verification::LibraryView::new);
     for (index, chosen) in &to_save {
         if cancel.load(Ordering::Relaxed) {
@@ -2966,10 +2970,12 @@ fn run_pool_set(
                 },
             )
             .collect();
-        let saved = resolve(&catalogue.source_id)
-            .and_then(|resolved| match &save_view {
-                Some(view) => preview_rows_verification_in(
-                    resolved,
+        let saved = reuse
+            .catalogue(&catalogue.source_id, resolve)
+            .and_then(|kept| match &save_view {
+                Some(view) => preview_rows_verification_frozen(
+                    &kept.0,
+                    &kept.1,
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     chosen.clone(),
@@ -2977,7 +2983,7 @@ fn run_pool_set(
                     view,
                 ),
                 None => preview_rows_verification(
-                    resolved,
+                    kept.0.clone(),
                     database_path.to_path_buf(),
                     group.platform.clone(),
                     chosen.clone(),
@@ -3178,6 +3184,9 @@ fn run_locked(
         None
     };
     'groups: for group in &plan.groups {
+        // The catalogues of one system are what its sets share; those of the
+        // last system are not held while the next one is read.
+        reuse.forget_all();
         let group_limits = if group.pool.is_empty() {
             limits
         } else {
@@ -3209,6 +3218,7 @@ fn run_locked(
                     progress,
                     &cache.path().join("loose-hashes.json"),
                     &earlier,
+                    &reuse,
                 ),
                 _ => run_set(
                     database_path,
