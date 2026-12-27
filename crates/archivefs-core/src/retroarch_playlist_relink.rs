@@ -236,14 +236,29 @@ pub fn playlists_listing(
     listed
 }
 
+/// Why an older (non-JSON) playlist is left as it is. RetroArch's own
+/// documentation calls the six-line format deprecated; EmuWiz does not rewrite it.
+pub const LEGACY_REASON: &str = "an older six-line (legacy) playlist, left exactly as it is";
+
+/// Why a playlist whose bytes are not valid UTF-8 is left as it is. Only what
+/// is known is said: part of the list is not readable text (in real lists, one
+/// header field, `base_content_directory`, holds junk bytes while every game
+/// line is valid text).
+pub const NOT_UTF8_REASON: &str =
+    "one part of this list is not readable text, so EmuWiz left it exactly as it is";
+
+/// Whether `bytes` contain `needle` (an old game path), without decoding.
+fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && bytes.windows(needle.len()).any(|window| window == needle)
+}
+
 /// Rewrites one playlist's text. `None` when nothing in it refers to a moved
 /// game; `Err` when it is not a JSON playlist.
 pub fn relink_text(
     text: &str,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<Option<(String, usize)>, String> {
-    let mut value: Value = serde_json::from_str(text)
-        .map_err(|_| "not a JSON playlist (legacy format)".to_string())?;
+    let mut value: Value = serde_json::from_str(text).map_err(|_| LEGACY_REASON.to_string())?;
     let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) else {
         return Err("JSON without an items list".into());
     };
@@ -402,10 +417,31 @@ pub fn relink_playlists_with(
                 report.skipped.push((file, "not a regular file".into()));
                 continue;
             }
-            let text = match std::fs::read_to_string(&file) {
-                Ok(text) => text,
+            let bytes = match std::fs::read(&file) {
+                Ok(bytes) => bytes,
                 Err(error) => {
-                    report.skipped.push((file, format!("unreadable: {error}")));
+                    report
+                        .skipped
+                        .push((file, format!("could not be read: {error}")));
+                    continue;
+                }
+            };
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(not_text) => {
+                    // Not text EmuWiz can read: never decoded loosely, never
+                    // rewritten, so the original stays byte for byte. It is
+                    // mentioned only when it names a game that moved (found
+                    // by comparing bytes, so a list in another encoding is
+                    // still judged); a list about other games is not news.
+                    use std::os::unix::ffi::OsStrExt;
+                    let bytes = not_text.into_bytes();
+                    if moves
+                        .keys()
+                        .any(|old| contains_bytes(&bytes, old.as_os_str().as_bytes()))
+                    {
+                        report.skipped.push((file, NOT_UTF8_REASON.to_string()));
+                    }
                     continue;
                 }
             };
@@ -639,6 +675,93 @@ mod tests {
             std::fs::read_to_string(&legacy).unwrap(),
             "/games/snes/Game (USA).zip\nG\n"
         );
+    }
+
+    /// Lists that are not valid UTF-8 (a file name or label in another text
+    /// encoding, as RetroArch writes what the file system holds): left byte for
+    /// byte, no backup made, said briefly and only when they name a moved game;
+    /// the readable lists beside them are still followed.
+    #[test]
+    fn a_playlist_that_is_not_valid_utf8_is_left_untouched_and_said_briefly() {
+        let dir = tempfile::tempdir().unwrap();
+        let readable = dir.path().join("Readable.lpl");
+        std::fs::write(
+            &readable,
+            r#"{"items":[{"path":"/games/snes/Game (USA).zip","label":"G"}]}"#,
+        )
+        .unwrap();
+        // JSON naming the moved game, plus a Latin-1 byte (0xE9) in a label.
+        let mut json_latin1 =
+            br#"{"items":[{"path":"/games/snes/Game (USA).zip","label":"Caf"#.to_vec();
+        json_latin1.extend_from_slice(&[0xE9, b'"', b'}', b']', b'}']);
+        let json_list = dir.path().join("Json latin1.lpl");
+        std::fs::write(&json_list, &json_latin1).unwrap();
+        // The older six-line shape in the same encoding, naming the game.
+        let mut six_latin1 = b"/games/snes/Game (USA).zip\nCaf".to_vec();
+        six_latin1.extend_from_slice(&[0xE9, b'\n']);
+        let six_list = dir.path().join("Six latin1.lpl");
+        std::fs::write(&six_list, &six_latin1).unwrap();
+        // Not valid UTF-8 and naming only other games: not worth a word.
+        let other_list = dir.path().join("Other latin1.lpl");
+        std::fs::write(&other_list, [b'/', b'o', b'k', 0xFF, 0xFE, b'\n']).unwrap();
+
+        let report = relink_playlists_with(&[dir.path().to_path_buf()], &moves(), false);
+        assert_eq!(report.items, 1, "the readable list is still followed");
+        assert_eq!(report.rewritten.len(), 1);
+        for (list, original) in [
+            (&json_list, json_latin1.as_slice()),
+            (&six_list, six_latin1.as_slice()),
+        ] {
+            assert_eq!(std::fs::read(list).unwrap(), original, "byte for byte");
+            assert!(
+                report
+                    .skipped
+                    .iter()
+                    .any(|(p, why)| p == list && why == NOT_UTF8_REASON),
+                "{list:?} is said"
+            );
+        }
+        assert!(
+            !report.skipped.iter().any(|(p, _)| p == &other_list),
+            "a list that names no moved game is not reported"
+        );
+        // No backup copy appears for a file EmuWiz did not change.
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("emuwiz-before"))
+            .count();
+        assert_eq!(backups, 1, "only the rewritten list has a backup");
+    }
+
+    /// The real shape: an ordinary JSON list whose only invalid bytes sit in
+    /// the `base_content_directory` header, every game line valid. Left
+    /// exactly as it is, said briefly, because it names a moved game.
+    #[test]
+    fn a_list_with_junk_only_in_its_header_field_is_left_exactly_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"{\n  \"version\": \"1.5\",\n  \"base_content_directory\": \"".to_vec();
+        bytes.extend_from_slice(&[0xC3, 0x28, 0xA0, 0xA1, 0xFF, b'x']);
+        bytes.extend_from_slice(
+            b"\",\n  \"items\": [\n    {\"path\": \"/games/snes/Game (USA).zip\", \"label\": \"G\"}\n  ]\n}\n",
+        );
+        let list = dir.path().join("Made up system.lpl");
+        std::fs::write(&list, &bytes).unwrap();
+        let report = relink_playlists_with(&[dir.path().to_path_buf()], &moves(), false);
+        assert_eq!(report.items, 0);
+        assert!(report.rewritten.is_empty());
+        assert_eq!(std::fs::read(&list).unwrap(), bytes, "byte for byte");
+        assert_eq!(
+            report.skipped,
+            vec![(list.clone(), NOT_UTF8_REASON.to_string())]
+        );
+        assert!(!NOT_UTF8_REASON.contains("encoding"));
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("emuwiz-before"))
+            .count();
+        assert_eq!(backups, 0, "nothing was changed, so no backup");
     }
 
     #[test]

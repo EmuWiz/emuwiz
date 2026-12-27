@@ -468,7 +468,10 @@ fn inspect_path(
     if state_type == PersistentStateType::SaveState {
         warnings.push(SAVE_STATE_VERSION_WARNING.into());
     }
-    add_record(root, path, container_path, state_type, warnings, inventory)
+    let before = inventory.records.len();
+    add_record(root, path, container_path, state_type, warnings, inventory)?;
+    note_recognition(inventory, before, FOLDER_PROVENANCE);
+    Ok(())
 }
 
 fn add_memory_card_records(
@@ -481,6 +484,7 @@ fn add_memory_card_records(
     if card.format == MemoryCardFormat::Unknown {
         warnings.push("bytes did not prove a supported card format".into());
     }
+    let before = inventory.records.len();
     add_record(
         root,
         path,
@@ -489,11 +493,30 @@ fn add_memory_card_records(
         warnings,
         inventory,
     )?;
+    note_recognition(
+        inventory,
+        before,
+        match card.format {
+            MemoryCardFormat::Ps1Raw => {
+                "recognised as a PS1 memory card by its own format mark and layout"
+            }
+            MemoryCardFormat::Ps2 => {
+                "recognised as a PS2 memory card by its own format mark and layout"
+            }
+            MemoryCardFormat::DreamcastVmu => {
+                "recognised as a Dreamcast VMU by its own format mark and layout"
+            }
+            MemoryCardFormat::Unknown => {
+                "kept in a memory-card place, but its contents did not prove a card format"
+            }
+        },
+    );
     for entry in card.entries {
         if inventory.records.len() >= MAX_INVENTORY_ENTRIES {
             break;
         }
         let identity = memory_card_identity(&entry.identity, path);
+        let before = inventory.records.len();
         add_record_with_identity(
             root,
             path,
@@ -503,6 +526,7 @@ fn add_memory_card_records(
             identity.into_iter().collect(),
             inventory,
         )?;
+        note_recognition(inventory, before, CARD_ENTRY_PROVENANCE);
     }
     if let Some(ps2) = card.ps2_inventory {
         for directory in ps2.save_directories {
@@ -527,6 +551,7 @@ fn add_ps2_directory_record(
         card_path,
         "PS2 card directory name; review evidence only",
     );
+    let before = inventory.records.len();
     add_record_with_identity(
         root,
         card_path,
@@ -538,7 +563,29 @@ fn add_ps2_directory_record(
         )],
         identity.into_iter().collect(),
         inventory,
-    )
+    )?;
+    note_recognition(inventory, before, PS2_CARD_DIRECTORY_PROVENANCE);
+    Ok(())
+}
+
+/// How a save inside a card was found: in the card's own directory.
+pub const CARD_ENTRY_PROVENANCE: &str =
+    "a save inside the memory card, read from the card's own directory";
+pub const PS2_CARD_DIRECTORY_PROVENANCE: &str =
+    "PS2 card save directory, read from the card's own directory";
+/// A file with no format mark EmuWiz checks: what it is comes from the
+/// emulator folder it is in and its name, and the record says so (owner
+/// 2026-12-26: use the emulator's folder as provenance, never a guess).
+pub const FOLDER_PROVENANCE: &str =
+    "recognised by the emulator folder it is in and its file name; its contents are not checked";
+
+/// Says, on the record just added (if one was), how EmuWiz knows what it is.
+fn note_recognition(inventory: &mut PersistentStateInventory, before: usize, how: &str) {
+    if inventory.records.len() > before
+        && let Some(record) = inventory.records.last_mut()
+    {
+        record.provenance = format!("{}; {how}", record.provenance);
+    }
 }
 
 fn add_record(
@@ -1178,6 +1225,62 @@ mod tests {
                 .iter()
                 .any(|r| r.path == sorted)
         );
+    }
+
+    /// Owner 2026-12-26: each record says how EmuWiz knows what it is. A
+    /// card by its own format marks (a VMU by its root block, not its size);
+    /// its saves by the card's directory, with no warning of their own; a
+    /// file with no mark EmuWiz checks by its emulator folder and name.
+    #[test]
+    fn each_record_says_how_it_was_recognised() {
+        let directory = tempdir().unwrap();
+        let save = directory.path().join("game.sav");
+        fs::write(&save, b"native-save").unwrap();
+        let ps1 = directory.path().join("card.mcd");
+        fs::write(&ps1, crate::memory_card_inventory::tests::fixture()).unwrap();
+        let vmu = directory.path().join("vmu_save_A1.bin");
+        fs::write(&vmu, crate::memory_card_manager::vmu::tests::test_card()).unwrap();
+        let roots = [
+            PersistentStateRoot::configured(StateEmulator::DuckStation, directory.path(), None),
+            PersistentStateRoot::configured(
+                StateEmulator::Flycast,
+                &vmu,
+                Some(PersistentStateType::MemoryCard),
+            ),
+        ];
+        let inventory = inventory_persistent_state(&roots);
+        let find = |path: &Path, state_type: PersistentStateType, inside: bool| {
+            inventory
+                .records
+                .iter()
+                .find(|record| {
+                    record.path == path
+                        && record.state_type == state_type
+                        && record.container_path.is_some() == inside
+                })
+                .unwrap_or_else(|| panic!("{path:?} {state_type:?}: {:?}", inventory.records))
+        };
+        let plain = find(&save, PersistentStateType::NativeSave, false);
+        assert!(
+            plain.provenance.ends_with(FOLDER_PROVENANCE),
+            "{}",
+            plain.provenance
+        );
+        let card = find(&ps1, PersistentStateType::MemoryCard, false);
+        assert!(
+            card.provenance
+                .contains("PS1 memory card by its own format mark")
+        );
+        assert!(card.warnings.is_empty(), "{:?}", card.warnings);
+        let entry = find(&ps1, PersistentStateType::NativeSave, true);
+        assert!(entry.provenance.ends_with(CARD_ENTRY_PROVENANCE));
+        let vmu_card = find(&vmu, PersistentStateType::MemoryCard, false);
+        assert!(
+            vmu_card
+                .provenance
+                .contains("Dreamcast VMU by its own format mark")
+        );
+        assert!(vmu_card.warnings.is_empty(), "{:?}", vmu_card.warnings);
     }
 
     #[test]

@@ -322,12 +322,12 @@ pub fn beside_offer_at(
             spec.display_name
         )),
         BesideProfile::Separate if matches!(spec.id, "pcsx2" | "rpcs3") => Err(format!(
-            "EmuWiz's own settings, patch and save tools for {} cannot yet tell two versions apart, so a second version with separate settings and saves is not offered yet.",
-            spec.display_name
+            "{} is an emulator EmuWiz knows, but a second version of it is not offered yet: EmuWiz's own settings, patch and save tools cannot yet tell two versions apart. Your current {} is unchanged and keeps working.",
+            spec.display_name, spec.display_name
         )),
         BesideProfile::Separate => Err(format!(
-            "EmuWiz has not shown that {} keeps everything in a folder of its own, so a second version with separate settings and saves is not offered.",
-            spec.display_name
+            "{} is an emulator EmuWiz knows, but a second version of it is not offered yet: EmuWiz has not yet shown that {} keeps its settings and saves in a folder of its own, so a separate copy could not be kept apart safely. Your current {} is unchanged and keeps working.",
+            spec.display_name, spec.display_name, spec.display_name
         )),
     }
 }

@@ -1074,9 +1074,20 @@ pub(super) fn checkpoint_journal(
         return result.map_err(|e| ArchiveFsError::io(dir, e));
     }
     // A gate closed by another EmuWiz program refuses before anything is
-    // written (seal::begin checks it first); a caller that can wait pauses
-    // and retries the same write (see gate_pause).
-    super::gate_pause::retry_while_gate_closed(|| write_journal(dir, tx))
+    // written (seal::begin checks it first).
+    super::gate_pause::before_checkpoint();
+    write_journal(dir, tx)
+}
+
+/// [`checkpoint_journal`] for a caller that holds no library transaction and
+/// checks the next file again before it moves: refused by the writer gate, it
+/// pauses and retries the same write, within the bound of the pause in force
+/// (see gate_pause).
+pub(super) fn checkpoint_journal_waiting(
+    dir: &Path,
+    tx: &mut RenameTransaction,
+) -> Result<(), ArchiveFsError> {
+    super::gate_pause::retry_while_gate_closed(|| checkpoint_journal(dir, tx))
 }
 
 #[cfg(all(test, unix))]

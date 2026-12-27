@@ -1477,40 +1477,65 @@ impl App {
         self.page_notices(ui);
     }
 
+    /// Puts the message at the top of the page away. Only the message goes:
+    /// what it speaks of (the journal, the interrupted-rename card in Rename
+    /// Games, History) is not touched.
+    pub(super) fn dismiss_notice(&mut self) {
+        self.notice = None;
+        self.notice_action = None;
+    }
+
     fn page_notices(&mut self, ui: &mut egui::Ui) {
         if let Some(notice) = &self.notice {
             let mut dismiss = false;
             let mut upgrade = false;
+            let mut open = None;
             let ready = self.library_upgrade_ready();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                // The button is in the first line: a long technical text below
-                // can make this box scroll, and it must never scroll away.
-                ui.horizontal(|ui| {
-                    ui.strong(if notice.done {
-                        "Done"
-                    } else {
-                        "Needs attention"
+            // The one button this notice offers, only while it is the notice
+            // the button was made for.
+            let action = notice_button(self.notice_action.as_ref(), &notice.message)
+                .map(|(label, route)| (label.to_owned(), route.clone()));
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    // One compact row: what it is, what to do, and the way to
+                    // put it away. The buttons are in the first line: a long
+                    // technical text below must never push them out of reach.
+                    // Putting the message away only hides it; the record it
+                    // speaks of (the journal) is not touched.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(if notice.done {
+                            "Done"
+                        } else {
+                            "Needs attention"
+                        });
+                        if let Some((label, route)) = &action
+                            && ui.button(label).clicked()
+                        {
+                            open = Some(route.clone());
+                        }
+                        dismiss = ui.button("Dismiss").clicked();
                     });
-                    dismiss = ui.button("Dismiss message").clicked();
+                    ui.label(&notice.message);
+                    // The notice's own words come first; a raw refusal behind
+                    // it that is really "upgrade the library" gets its button.
+                    let plain = super::error_summary::plain_error(&notice.technical);
+                    if plain.needs_upgrade
+                        && ui
+                            .add_enabled(ready, egui::Button::new("Upgrade library"))
+                            .clicked()
+                    {
+                        upgrade = true;
+                    }
+                    super::error_summary::details(ui, "notice_technical", &notice.technical);
                 });
-                ui.label(&notice.message);
-                // The notice's own words come first; a raw refusal behind it
-                // that is really "upgrade the library" gets its button.
-                let plain = super::error_summary::plain_error(&notice.technical);
-                if plain.needs_upgrade
-                    && ui
-                        .add_enabled(ready, egui::Button::new("Upgrade library"))
-                        .clicked()
-                {
-                    upgrade = true;
-                }
-                super::error_summary::details(ui, "notice_technical", &notice.technical);
-            });
             if upgrade {
                 self.notice = None;
                 self.begin_library_upgrade();
+            } else if let Some(route) = open {
+                self.go(route);
             } else if dismiss {
-                self.notice = None;
+                self.dismiss_notice();
             }
         }
         if let Some(status) = self.handoff_status.clone() {
@@ -5385,6 +5410,17 @@ fn game_columns(blue: bool, visible: f32) -> Option<(f32, f32, f32)> {
     Some((visible - right - gap, right, gap))
 }
 
+/// The button made for the notice that is showing: only while the notice's
+/// message is the one the button was made for.
+fn notice_button<'a>(
+    action: Option<&'a (String, Route, String)>,
+    shown_message: &str,
+) -> Option<(&'a str, &'a Route)> {
+    action
+        .filter(|(_, _, message)| message == shown_message)
+        .map(|(label, route, _)| (label.as_str(), route))
+}
+
 #[cfg(test)]
 mod game_columns_tests {
     use super::game_columns;
@@ -5577,11 +5613,28 @@ fn setup_game(
 
 #[cfg(test)]
 mod notice_dismiss_tests {
+    use super::notice_button;
+    use crate::gui_v2::routes::Route;
+    #[test]
+    fn a_notice_button_belongs_to_its_own_message_only() {
+        let made = (
+            "Open Rename Games".to_string(),
+            Route::RenameGames,
+            "one".to_string(),
+        );
+        assert_eq!(
+            notice_button(Some(&made), "one"),
+            Some(("Open Rename Games", &Route::RenameGames))
+        );
+        assert_eq!(notice_button(Some(&made), "another notice"), None);
+        assert_eq!(notice_button(None, "one"), None);
+    }
+
     #[test]
     fn the_notice_puts_its_dismiss_button_before_the_long_technical_text() {
         let source = include_str!("pages.rs");
         let code = source.split("#[cfg(test)]").next().unwrap();
-        let button = code.find("\"Dismiss message\"").unwrap();
+        let button = code.find("\"Dismiss\"").unwrap();
         let details = code.find("\"notice_technical\"").unwrap();
         assert!(button < details);
     }

@@ -6,7 +6,7 @@
 //! thread, and nothing changes until the person confirms.
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
+use archivefs_core::dat::rom_organisation::game_rename::{DETAILS_MARK, RetroArchSaveLocations};
 use archivefs_core::dat::rom_organisation::name_sources::{
     CandidateName, NAME_UNCHANGED, NameSource, PreviewControl, RuleGame, RuleRow,
     apply_by_rule_detailed, recheck_rule_candidate, rule_previews,
@@ -111,7 +111,7 @@ fn with_kept_line(
     if nothing_else {
         format!("{line} Nothing was renamed.")
     } else {
-        format!("{message} {line}")
+        archivefs_core::dat::rom_organisation::game_rename::summaries_first(&[message, line])
     }
 }
 
@@ -164,16 +164,26 @@ fn apply_message(
     }
     if !failed.is_empty() {
         let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
+        // Each game's sentence first; their technical details gathered last.
+        let joined = archivefs_core::dat::rom_organisation::game_rename::summaries_first(&shown);
+        let (said, details) = match joined.split_once(DETAILS_MARK) {
+            Some((said, details)) => (said, Some(details)),
+            None => (joined.as_str(), None),
+        };
         text.push_str(&format!(
             " {} could not be renamed: {}{}",
             plural(failed.len(), "game", "games"),
-            shown.join(" "),
+            said,
             if failed.len() > shown.len() {
                 format!(" (and {} more)", failed.len() - shown.len())
             } else {
                 String::new()
             }
         ));
+        if let Some(details) = details {
+            text.push_str(DETAILS_MARK);
+            text.push_str(details);
+        }
     } else if done.games > 0 {
         text.push_str(" One Undo in History puts them all back.");
     }
@@ -579,9 +589,19 @@ impl RuleState {
     pub fn start_check_games(&mut self) {
         let paths = check_games::unchecked_paths(&self.rows, &self.excluded, &self.check_games);
         match self.locations() {
-            Ok((database, _, _)) => self.check_games.start(database, paths),
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                self.check_games.start(database, paths, scope)
+            }
             Err(reason) => self.message = Some(reason),
         }
+    }
+
+    /// The last check's account, only while the games on the page are the ones
+    /// it was made for.
+    fn shown_summary(&self) -> Option<&check_games::Summary> {
+        self.check_games
+            .summary_for(check_games::scope_key(&self.rows))
     }
 
     pub fn busy(&self) -> bool {
@@ -737,7 +757,7 @@ impl RuleState {
         };
         let control = std::sync::Arc::new(PreviewControl::default());
         self.apply_control = Some(control.clone());
-        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::told();
         self.apply_gate = Some(gate.clone());
         self.apply_total = rows.iter().filter(|row| row.preview.is_ok()).count();
         self.apply_counts = rows
@@ -1008,7 +1028,10 @@ impl RuleState {
             );
         }
         if let Some(line) = self.apply_follow.get() {
-            message = format!("{message} {line}");
+            message = archivefs_core::dat::rom_organisation::game_rename::summaries_first(&[
+                message.as_str(),
+                line.as_str(),
+            ]);
         }
         self.message = Some(message);
         if let Ok((_, journal, _)) = self.locations() {
@@ -1135,7 +1158,7 @@ impl RuleState {
             }
         };
         let (sender, receiver) = std::sync::mpsc::channel();
-        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::told();
         self.apply_gate = Some(gate.clone());
         std::thread::spawn(move || {
             // The same Undo History uses: every batch, carrying on past one
@@ -1158,8 +1181,15 @@ impl RuleState {
                     .collect();
                 follow::finish_follows(home.as_deref(), &journal, Some(&all))
             };
+            // Both summaries first, all technical details last, so the line
+            // about what followed is never folded away with an error's details.
             let with_line = |message: String| match &line {
-                Some(line) => format!("{message} {line}"),
+                Some(line) => {
+                    archivefs_core::dat::rom_organisation::game_rename::summaries_first(&[
+                        message,
+                        line.clone(),
+                    ])
+                }
                 None => message,
             };
             let _ = sender.send(result.map(with_line).map_err(with_line));
@@ -1499,8 +1529,14 @@ impl super::App {
             && self.notice.is_none()
         {
             self.interrupted_rename_told = true;
+            let message = format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line);
+            self.notice_action = Some((
+                "Open Rename Games".into(),
+                super::routes::Route::RenameGames,
+                message.clone(),
+            ));
             self.notice = Some(super::Notice {
-                message: format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line),
+                message,
                 done: false,
                 technical: format!("Transaction {}", first.transaction_id),
             });
@@ -2867,7 +2903,7 @@ mod tests {
         let first = done[0].1.clone().unwrap_err();
         assert!(first.starts_with(PART_STOPPED), "{first}");
         assert!(
-            first.contains("another EmuWiz that is already running"),
+            first.contains("another EmuWiz that could write to this library's folders"),
             "{first}"
         );
         for (path, result) in &done[1..] {
@@ -4003,10 +4039,7 @@ mod tests {
         let state = apply(&f, games, "_X", "", 1);
         let message = state.message.clone().unwrap();
         assert!(message.contains("1 artwork or manual file(s)"), "{message}");
-        assert!(
-            message.contains("1 left with the previous name"),
-            "{message}"
-        );
+        assert!(message.contains("1 file was left as it is"), "{message}");
         assert!(message.contains("already exists"), "{message}");
         let journal = f.temp.path().join("journal");
         let context = egui::Context::default();

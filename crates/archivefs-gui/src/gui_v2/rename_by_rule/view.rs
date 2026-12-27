@@ -251,7 +251,7 @@ fn progress_and_result(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if let Some(message) = &state.message {
-                    ui.label(egui::RichText::new(message).size(page_kit::BODY));
+                    page_kit::result_with_details(ui, message, "rename-result-details");
                 }
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;
@@ -787,7 +787,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             );
         }
     }
-    if let Some(summary) = &state.check_games.summary {
+    if let Some(summary) = state.shown_summary() {
         ui.label(
             egui::RichText::new(summary.line())
                 .size(page_kit::SMALL)

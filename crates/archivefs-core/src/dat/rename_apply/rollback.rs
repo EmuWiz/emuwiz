@@ -48,7 +48,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::identity::{capture_identity, identity_matches};
-use super::journal::checkpoint_journal as write_journal;
+use super::journal::{
+    checkpoint_journal as write_journal, checkpoint_journal_waiting as write_journal_waiting,
+};
 use super::model::{
     EntryState, ObjectKind, RenameTransaction, RollbackResult, TransactionOperation,
     TransactionState,
@@ -1108,7 +1110,7 @@ fn rollback_transaction_inner(
     let review_journal = fence.is_some().then(|| Ok(transaction.clone()));
 
     transaction.state = TransactionState::RollingBack;
-    persist(journal_dir, transaction, &mut fence)?;
+    persist_waiting(journal_dir, transaction, &mut fence)?;
 
     let mut rolled_back: Vec<std::path::PathBuf> = Vec::new();
     let mut failed: Vec<(std::path::PathBuf, String)> = Vec::new();
@@ -1167,7 +1169,8 @@ fn rollback_transaction_inner(
                     for &member in &group.recorded {
                         mark_rolled_back(&mut transaction.entries[member]);
                     }
-                    persist(journal_dir, transaction, &mut fence)?;
+                    // The library was just committed: nothing is held.
+                    persist_waiting(journal_dir, transaction, &mut fence)?;
                 }
                 // Nothing was kept and nothing else wrote meanwhile, so the
                 // files go back to where the library has them.
@@ -1268,6 +1271,13 @@ fn rollback_transaction_inner(
                 }
                 continue;
             }
+        }
+
+        // Another EmuWiz in the way: wait here, before the library is taken
+        // for the next game, never while it is held. If it stays, the
+        // checkpoint below refuses as it always did.
+        if open.hold.is_none() && !windowed.contains(&index) {
+            super::gate_pause::wait_until_open();
         }
 
         // A refusal here changed nothing: the entry is reported, a set already
@@ -1583,7 +1593,11 @@ fn rollback_transaction_inner(
             unrecorded = true;
             continue;
         }
-        persist(journal_dir, transaction, &mut fence)?;
+        if open.hold.is_none() {
+            persist_waiting(journal_dir, transaction, &mut fence)?;
+        } else {
+            persist(journal_dir, transaction, &mut fence)?;
+        }
         unrecorded = false;
     }
     // A stop part way through a window: what it had not reached is as it was.
@@ -2258,10 +2272,31 @@ fn persist(
     transaction: &mut RenameTransaction,
     fence: &mut Option<JournalFence>,
 ) -> Result<(), String> {
+    persist_by(write_journal, journal_dir, transaction, fence)
+}
+
+/// [`persist`] where no library transaction is open and nothing is in flight
+/// that a wait could make stale: refused by the writer gate, it waits for it
+/// within the pause in force. The journal is sealed, so one that somebody else
+/// changed during the wait is still refused.
+fn persist_waiting(
+    journal_dir: &Path,
+    transaction: &mut RenameTransaction,
+    fence: &mut Option<JournalFence>,
+) -> Result<(), String> {
+    persist_by(write_journal_waiting, journal_dir, transaction, fence)
+}
+
+fn persist_by(
+    write: fn(&Path, &mut RenameTransaction) -> Result<(), crate::ArchiveFsError>,
+    journal_dir: &Path,
+    transaction: &mut RenameTransaction,
+    fence: &mut Option<JournalFence>,
+) -> Result<(), String> {
     if let Some(fence) = fence.as_ref() {
         fence.check()?;
     }
-    write_journal(journal_dir, transaction).map_err(|error| error.to_string())?;
+    write(journal_dir, transaction).map_err(|error| error.to_string())?;
     if let Some(fence) = fence.as_mut() {
         fence.advance(transaction)?;
     }

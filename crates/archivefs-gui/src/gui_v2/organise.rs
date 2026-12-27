@@ -2437,6 +2437,37 @@ mod tests {
         assert!(app.notice.is_none(), "gone once nothing is left");
     }
 
+    /// Owner's real-use test of dev.10.7: the banner must be dismissible, and
+    /// dismissing it must not delete the recovery record behind it.
+    #[test]
+    fn dismissing_the_interrupted_rename_notice_keeps_its_recovery_record() {
+        let journal = tempfile::tempdir().unwrap();
+        write(
+            journal.path(),
+            &interrupted_rename_in("1766000000090-dismiss", false),
+        );
+        let files_before = std::fs::read_dir(journal.path()).unwrap().count();
+        let found = interrupted_renames_in(journal.path());
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.notice = None;
+        app.interrupted_renames_read(found);
+        assert!(app.notice.is_some() && app.notice_action.is_some());
+        app.dismiss_notice();
+        assert!(app.notice.is_none() && app.notice_action.is_none());
+        assert_eq!(app.interrupted_renames.len(), 1, "the card's record stays");
+        assert_eq!(
+            std::fs::read_dir(journal.path()).unwrap().count(),
+            files_before,
+            "the journal is untouched"
+        );
+        // Told once per start: it does not come back by itself.
+        let again = interrupted_renames_in(journal.path());
+        app.interrupted_renames_read(again);
+        assert!(app.notice.is_none());
+        assert_eq!(app.interrupted_renames.len(), 1);
+    }
+
     /// Window demonstration 2026-12-25: a game the record shows in flight is
     /// counted on its own, never as renamed or not reached.
     #[test]

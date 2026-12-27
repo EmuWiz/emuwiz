@@ -412,7 +412,7 @@ impl RepairHistoryPageState {
 
         std::thread::spawn(move || {
             // Its journal writes pause for a closed writer gate as Rename
-            // Games' do (bounded at two minutes; this page has no Cancel).
+            // Games' do (a few seconds only; this page has no Cancel).
             let _paused = archivefs_core::dat::rename_apply::gate_pause::install(
                 archivefs_core::dat::rename_apply::gate_pause::GatePause::default(),
             );

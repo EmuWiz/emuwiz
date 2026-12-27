@@ -22,6 +22,81 @@ use std::path::{Path, PathBuf};
 mod confinement;
 mod profile;
 
+/// Why a running EmuWiz is not (yet) shown to be separate from this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    /// It can reach something of this process, or can never be shown not to:
+    /// the gate closes at once.
+    Conflict(&'static str),
+    /// This reading could not be completed, because something changed or was
+    /// closed meanwhile. That proves nothing either way: it may be read again
+    /// for a moment ([`SETTLE_BOUND`]), and still closes the gate after that.
+    Unsettled(&'static str),
+}
+
+impl Blocked {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Conflict(reason) | Self::Unsettled(reason) => reason,
+        }
+    }
+}
+
+/// How long one look at the process table may keep re-reading programs whose
+/// evidence would not hold still, all of them together, and how long it waits
+/// between two readings.
+const SETTLE_BOUND: std::time::Duration = std::time::Duration::from_millis(500);
+const SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// What a process is to this gate.
+enum Peer {
+    /// Not another EmuWiz, gone by now, or one that follows the same rules.
+    Harmless,
+    /// An EmuWiz shown to be separate from this one.
+    Separate,
+    /// An EmuWiz that could write journals behind this one's back.
+    Writer(PathBuf),
+}
+
+/// Judges one process; `trusted` says whether it is registered as a build that
+/// may share journals with this one. A process that ends, or becomes another
+/// program, while it is examined is looked at again: what it was then no
+/// longer says anything.
+fn judge(
+    root: &Path,
+    own: u32,
+    pid: u32,
+    trusted: fn(&Path, u32) -> bool,
+    settle_until: &mut Option<std::time::Instant>,
+) -> Result<Peer, String> {
+    loop {
+        let Some(executable) = candidate_executable(&root.join(pid.to_string()))? else {
+            return Ok(Peer::Harmless);
+        };
+        let name = executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .trim_end_matches(" (deleted)");
+        if !EMUWIZ_EXECUTABLES.contains(&name) || own_helper(root, own, pid) || trusted(root, pid) {
+            return Ok(Peer::Harmless);
+        }
+        let examined = profile::process_identity(root, pid);
+        let Err(blocked) = profile::separate(root, pid) else {
+            return Ok(Peer::Separate);
+        };
+        let same = examined.is_some() && profile::process_identity(root, pid) == examined;
+        if same && matches!(blocked, Blocked::Conflict(_)) {
+            return Ok(Peer::Writer(executable));
+        }
+        let now = std::time::Instant::now();
+        if now >= *settle_until.get_or_insert(now + SETTLE_BOUND) {
+            return Ok(Peer::Writer(executable));
+        }
+        std::thread::sleep(SETTLE_PAUSE);
+    }
+}
+
 /// Remembers a journal folder or a game folder this process is working on: an
 /// unregistered EmuWiz that could write there always closes the gate, however
 /// it is sandboxed.
@@ -47,8 +122,14 @@ pub fn sandbox_diagnostic(pid: u32, folders: &[std::path::PathBuf]) -> Option<&'
 pub const PROC_ROOT_ENV: &str = "EMUWIZ_WRITER_GATE_PROC_ROOT";
 /// Folder (in the data directory) holding sealing-writer registrations.
 pub const SEALED_WRITERS_DIR: &str = "sealed-writers";
-/// Prefix of the refusal while an older writer is running.
-pub const OLDER_WRITER_RUNNING: &str = "an older EmuWiz is running";
+/// Prefix of the refusal while another EmuWiz runs that is neither registered
+/// as sealing its Undo records nor shown to be separate. It says what was found
+/// and nothing about its version, which is not looked at.
+pub const OLDER_WRITER_RUNNING: &str =
+    "another EmuWiz that could write to this library's folders is running";
+
+/// Start of the refusal while a running process cannot be inspected.
+const CANNOT_INSPECT: &str = "cannot inspect running process";
 
 /// Executable names of EmuWiz builds that can write journals.
 const EMUWIZ_EXECUTABLES: &[&str] = &[
@@ -367,8 +448,7 @@ fn candidate_executable(process: &Path) -> Result<Option<PathBuf>, String> {
     use std::os::unix::fs::MetadataExt;
     let inspection_error = |error| {
         format!(
-            "cannot inspect running process {} ({}): {error}; journal work is disabled. Nothing \
-             was changed",
+            "{CANNOT_INSPECT} {} ({}): {error}; journal work is disabled. Nothing was changed",
             process.display(),
             describe_process(process)
         )
@@ -499,6 +579,113 @@ fn is_plain_python_flag(flag: &str) -> bool {
 /// its own that this gate inspects by itself.
 const BUILD_HOUSEKEEPING_SCRIPTS: &[&str] = &["emuwiz-cargo-retention", "emuwiz-cargo-maintain"];
 
+/// Where `scripts/emuwiz-cargo-stage-install` installs the build-cache
+/// maintenance for a system service, and the programs it puts there.
+const INSTALLED_HOUSEKEEPING_FOLDER: &str = "/usr/local/libexec/emuwiz-cargo-maintain";
+const INSTALLED_HOUSEKEEPING_SCRIPTS: &[&str] = &[
+    "emuwiz-cargo-maintain",
+    "emuwiz-cargo-retention",
+    "emuwiz-cargo-retire",
+];
+
+/// Whether a hidden process already shown to be a Python interpreter running
+/// `script` is the installed build-cache maintenance. Its system service starts
+/// it as root and it then works as this user, which is why the kernel hides its
+/// program. Every one of these must hold:
+///
+/// * the script is given by its exact installed path;
+/// * root started the process and still holds it (see [`lent_by_root`]), which
+///   no EmuWiz this user starts can show;
+/// * the script and every folder above it belong to root and nobody else can
+///   write to them, so the name cannot stand for another program;
+/// * the file is a Python script.
+fn is_installed_housekeeping_script(
+    process: &Path,
+    arguments: &[String],
+    name: &str,
+    script: &str,
+) -> bool {
+    INSTALLED_HOUSEKEEPING_SCRIPTS.contains(&name)
+        && script == format!("{INSTALLED_HOUSEKEEPING_FOLDER}/{name}")
+        && lent_by_root(process, arguments)
+        && only_root_can_change(Path::new(script))
+        && is_python_script(&on_system(Path::new(script)))
+}
+
+/// Whether root started this process and only lent it to this user: its real
+/// and saved user are root. A child it has just forked gives root up a moment
+/// before it starts its own program; until then it still shows its parent's
+/// command line, and the parent is the evidence.
+fn lent_by_root(process: &Path, arguments_of_process: &[String]) -> bool {
+    let held_by_root = |process: &Path| {
+        status_fields(process, "Uid:")
+            .is_some_and(|ids| ids.len() == 4 && ids[0] == "0" && ids[2] == "0")
+    };
+    held_by_root(process)
+        || parent_pid(process)
+            .zip(process.parent())
+            .map(|(pid, root)| root.join(pid.to_string()))
+            .is_some_and(|parent| {
+                held_by_root(&parent) && arguments(&parent).as_deref() == Some(arguments_of_process)
+            })
+}
+
+/// Whether the file at `path` and every folder above it are real (no links),
+/// belong to root and can be written by nobody else.
+fn only_root_can_change(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.is_absolute()
+        && path.ancestors().enumerate().all(|(above, part)| {
+            std::fs::symlink_metadata(on_system(part)).is_ok_and(|meta| {
+                let right_kind = if above == 0 {
+                    meta.is_file()
+                } else {
+                    meta.is_dir()
+                };
+                right_kind && meta.uid() == system_owner() && meta.mode() & 0o022 == 0
+            })
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's model of the system's own files: the folder that stands for
+    /// `/`, and the user id that stands for root.
+    static SYSTEM_FILES: std::cell::RefCell<Option<(PathBuf, u32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where a system path is looked up: itself, or inside a test's model.
+fn on_system(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = SYSTEM_FILES.with(|cell| cell.borrow().as_ref().map(|(r, _)| r.clone())) {
+        return root.join(path.strip_prefix("/").unwrap_or(path));
+    }
+    path.to_path_buf()
+}
+
+/// The user id that owns system files: root, or a test's stand-in.
+fn system_owner() -> u32 {
+    #[cfg(test)]
+    if let Some(owner) = SYSTEM_FILES.with(|cell| cell.borrow().as_ref().map(|(_, o)| *o)) {
+        return owner;
+    }
+    0
+}
+
+/// Whether the file's first line is a `#!` line naming Python.
+fn is_python_script(path: &Path) -> bool {
+    let mut head = [0u8; 128];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
+        .unwrap_or(0);
+    let first_line = head[..read]
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or(&[]);
+    python_shebang(first_line)
+}
+
 /// Whether a same-user process with an unreadable `exe` is a Python
 /// interpreter running one of [`BUILD_HOUSEKEEPING_SCRIPTS`]. The script's name
 /// is never enough on its own, because a misnamed or planted program must not
@@ -517,6 +704,9 @@ const BUILD_HOUSEKEEPING_SCRIPTS: &[&str] = &["emuwiz-cargo-retention", "emuwiz-
 /// * the file really is a Python script: its first line is a `#!` line naming
 ///   Python, so an EmuWiz binary or a shell wrapper renamed to the same
 ///   name does not qualify.
+///
+/// The copy installed for a system service is not in a checkout and is judged
+/// by [`is_installed_housekeeping_script`] instead.
 fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]) -> bool {
     let Some(interpreter) = arguments
         .first()
@@ -542,11 +732,14 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
     let Some(name) = Path::new(script).file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if !BUILD_HOUSEKEEPING_SCRIPTS.contains(&name) {
-        return false;
-    }
     // `comm` is at most 15 bytes: the interpreter, or the script's name cut off.
     if !(comm.starts_with("python") || (!comm.is_empty() && name.starts_with(comm))) {
+        return false;
+    }
+    if is_installed_housekeeping_script(process, arguments, name, script) {
+        return true;
+    }
+    if !BUILD_HOUSEKEEPING_SCRIPTS.contains(&name) {
         return false;
     }
     let path = if Path::new(script).is_absolute() {
@@ -590,15 +783,7 @@ fn is_build_housekeeping_script(process: &Path, comm: &str, arguments: &[String]
     if !metadata.is_file() || !only_owner_can_write(&real, &accounts) {
         return false;
     }
-    let mut head = [0u8; 128];
-    let read = std::fs::File::open(&real)
-        .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
-        .unwrap_or(0);
-    let first_line = head[..read]
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or(&[]);
-    python_shebang(first_line)
+    is_python_script(&real)
 }
 
 /// The group and passwd files used to prove a group private. A test's fake
@@ -978,6 +1163,7 @@ fn try_finalise_incompatible_writers() -> Result<Vec<OlderWriter>, String> {
     let own = std::process::id();
     let entries = process_entries(&root)?;
     let mut found = Vec::new();
+    let mut settle_until = None;
     for entry in entries {
         let entry = entry.map_err(|error| format!("cannot inspect running processes: {error}; journal work is disabled. Nothing was changed"))?;
         let Some(pid) = entry
@@ -990,18 +1176,8 @@ fn try_finalise_incompatible_writers() -> Result<Vec<OlderWriter>, String> {
         if pid == own {
             continue;
         }
-        let Some(executable) = candidate_executable(&entry.path())? else {
-            continue;
-        };
-        let name = executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .trim_end_matches(" (deleted)");
-        if EMUWIZ_EXECUTABLES.contains(&name)
-            && !own_helper(&root, own, pid)
-            && !finalise_capable(&root, pid)
-            && !profile::verified_isolated(&root, pid)
+        if let Peer::Writer(executable) =
+            judge(&root, own, pid, finalise_capable, &mut settle_until)?
         {
             found.push(OlderWriter { pid, executable });
         }
@@ -1072,8 +1248,10 @@ impl Drop for Registration {
         if let Ok(dir) = finalise_registrations_dir() {
             let _ = std::fs::remove_file(dir.join(&pid));
         }
-        if let Some(dir) = runtime_registry_in(&runtime_base(), FINALISE_WRITERS_DIR, false) {
-            let _ = std::fs::remove_file(dir.join(&pid));
+        for kind in [SEALED_WRITERS_DIR, FINALISE_WRITERS_DIR] {
+            if let Some(dir) = runtime_registry_in(&runtime_base(), kind, false) {
+                let _ = std::fs::remove_file(dir.join(&pid));
+            }
         }
     }
 }
@@ -1085,6 +1263,12 @@ pub fn register_at_startup() -> Result<Registration, String> {
     super::seal::self_check()?;
     register_self()?;
     register_finalise_self()?;
+    // The record in the data directory is seen only by an EmuWiz with the same
+    // data directory. This program seals its journals whatever its directory
+    // is, so it also says so where every EmuWiz of this user looks; without
+    // that, a copy with folders of its own looked like an older build to the
+    // installed one. Best effort: without it the other proofs still decide.
+    let _ = register_reader_at_startup().map(std::mem::forget);
     Ok(Registration {
         path: registrations_dir()?.join(std::process::id().to_string()),
     })
@@ -1170,6 +1354,7 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
     let own = std::process::id();
     let entries = process_entries(&root)?;
     let mut found = Vec::new();
+    let mut settle_until = None;
     let mut excluded_profile = false;
     for entry in entries {
         let entry = entry.map_err(|error| format!("cannot inspect running processes: {error}; journal work is disabled. Nothing was changed"))?;
@@ -1183,28 +1368,11 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
         if pid == own {
             continue;
         }
-        let Some(executable) = candidate_executable(&entry.path())? else {
-            continue;
-        };
-        let name = executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .trim_end_matches(" (deleted)");
-        if !EMUWIZ_EXECUTABLES.contains(&name) {
-            continue;
+        match judge(&root, own, pid, registered, &mut settle_until)? {
+            Peer::Harmless => {}
+            Peer::Separate => excluded_profile = true,
+            Peer::Writer(executable) => found.push(OlderWriter { pid, executable }),
         }
-        if own_helper(&root, own, pid) {
-            continue;
-        }
-        if registered(&root, pid) {
-            continue;
-        }
-        if profile::verified_isolated(&root, pid) {
-            excluded_profile = true;
-            continue;
-        }
-        found.push(OlderWriter { pid, executable });
     }
     found.sort_by_key(|writer| writer.pid);
     Ok((found, excluded_profile))
@@ -1213,6 +1381,16 @@ fn try_older_writers() -> Result<(Vec<OlderWriter>, bool), String> {
 /// Opens the gate for journal work, or explains which older EmuWiz must be
 /// closed first. Registers this process as a sealing writer when open.
 pub fn check() -> Result<(), String> {
+    let answer = check_unlogged();
+    // The only trace a refusal leaves: the journal it kept from being written
+    // cannot say why it stops there.
+    if let Err(refusal) = &answer {
+        log::warn!("Undo records cannot be written now: {refusal}");
+    }
+    answer
+}
+
+fn check_unlogged() -> Result<(), String> {
     static OPEN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let now = std::time::Instant::now();
     let cacheable = !process_root_overridden();
@@ -1245,14 +1423,23 @@ pub fn check() -> Result<(), String> {
         }
         return Ok(());
     }
+    for writer in &older {
+        if let Err(blocked) = profile::separate(&root, writer.pid) {
+            log::warn!(
+                "EmuWiz with PID {} is not shown to be separate: {}",
+                writer.pid,
+                blocked.reason()
+            );
+        }
+    }
     let list = older
         .iter()
         .map(|writer| format!("{} (PID {})", writer.executable.display(), writer.pid))
         .collect::<Vec<_>>()
         .join(", ");
     Err(format!(
-        "{OLDER_WRITER_RUNNING}: {list}. It does not seal its Undo records and could rewrite \
-         them, so organising, renaming and Undo are disabled here until it is closed. Nothing was \
+        "{OLDER_WRITER_RUNNING}: {list}. It could rewrite Undo records while they are being \
+         saved, so organising, renaming and Undo are disabled here until it is closed. Nothing was \
          changed"
     ))
 }
@@ -1260,6 +1447,14 @@ pub fn check() -> Result<(), String> {
 /// Whether an error is the older-writer refusal.
 pub fn is_older_writer_refusal(error: &str) -> bool {
     error.contains(OLDER_WRITER_RUNNING) || error.contains(HIDDEN_WRITER_RUNNING)
+}
+
+/// Whether an error is this gate refusing for any reason that may pass by
+/// itself: another EmuWiz, or a process that could not be inspected. Nothing
+/// was written then.
+pub fn is_gate_refusal(error: &str) -> bool {
+    is_older_writer_refusal(error)
+        || (error.contains(CANNOT_INSPECT) && error.contains("Nothing was changed"))
 }
 
 #[cfg(test)]
@@ -1346,6 +1541,77 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(check().is_err());
+    }
+
+    /// A separate copy whose evidence does not hold still at first is read
+    /// again; one that never settles closes the gate, and so does a real
+    /// conflict, which is never read again in the hope of a better answer.
+    #[test]
+    fn evidence_that_does_not_hold_still_is_read_again_within_a_bound() {
+        use std::time::{Duration, Instant};
+        let table = fake_table("emuwiz-gui", 4_800_009, "81");
+        set_process_root_for_this_thread(Some(table.path().to_path_buf()));
+        let _reset = Reset;
+        let (peer, ours) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for home in [peer.path(), ours.path()] {
+            for tail in [".config/emuwiz", ".local/share/emuwiz"] {
+                std::fs::create_dir_all(home.join(tail)).unwrap();
+            }
+        }
+        profile::tests::configure_process(table.path(), 4_800_009, peer.path());
+        let own = table.path().join(std::process::id().to_string());
+        add_process(table.path(), "emuwiz-gui", std::process::id(), "82");
+        let home = format!("HOME={}\0", ours.path().display());
+        std::fs::write(own.join("environ"), home).unwrap();
+        std::fs::write(own.join("cmdline"), b"emuwiz-gui\0").unwrap();
+        check().unwrap();
+
+        // Two names for one file, as in the middle of a safe replace.
+        let data = peer.path().join(".local/share/emuwiz");
+        std::fs::write(data.join("record.new"), b"record").unwrap();
+        std::fs::hard_link(data.join("record.new"), data.join("record")).unwrap();
+        let settle = {
+            let staging = data.join("record.new");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                std::fs::remove_file(staging).unwrap();
+            })
+        };
+        check().expect("read again until it held still");
+        settle.join().unwrap();
+
+        std::fs::hard_link(data.join("record"), data.join("record.new")).unwrap();
+        let started = Instant::now();
+        assert!(is_older_writer_refusal(&check().unwrap_err()));
+        assert!(started.elapsed() >= SETTLE_BOUND);
+        assert!(started.elapsed() < SETTLE_BOUND * 10);
+        std::fs::remove_file(data.join("record.new")).unwrap();
+        check().unwrap();
+
+        let journal = ours.path().join(".local/share/emuwiz/journal");
+        std::fs::write(&journal, b"journal").unwrap();
+        std::os::unix::fs::symlink(&journal, table.path().join("4800009/fd/3")).unwrap();
+        let started = Instant::now();
+        assert!(is_older_writer_refusal(&check().unwrap_err()));
+        assert!(
+            started.elapsed() < SETTLE_BOUND,
+            "a conflict answers at once"
+        );
+        std::fs::remove_file(table.path().join("4800009/fd/3")).unwrap();
+        check().unwrap();
+
+        // A second, unregistered EmuWiz on the very same profile.
+        std::fs::write(
+            table.path().join("4800009/environ"),
+            format!("HOME={}\0", ours.path().display()),
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert!(is_older_writer_refusal(&check().unwrap_err()));
+        assert!(
+            started.elapsed() < SETTLE_BOUND,
+            "the same profile refuses at once"
+        );
     }
 
     #[test]
@@ -2065,6 +2331,201 @@ pub(crate) mod tests {
         );
     }
 
+    const INSTALLED_MAINTAIN: &str =
+        "/usr/local/libexec/emuwiz-cargo-maintain/emuwiz-cargo-maintain";
+    /// How the system service starts it.
+    const MAINTAIN_LINE: &[u8] = b"/usr/bin/python3\0-I\0-S\0/usr/local/libexec/emuwiz-cargo-maintain/emuwiz-cargo-maintain\0--as-user\0me\0run\0";
+    /// Root started it; it works as this user.
+    const LENT_BY_ROOT: &str =
+        "Uid:\t0\t1000\t0\t1000\nGid:\t1000\t1000\t1000\t1000\nCapPrm:\t00000000000800c4\n";
+
+    /// A model of the system's files with the maintenance installed, used by
+    /// this thread until `Reset` drops.
+    fn installed_maintenance(content: &[u8]) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let system = tempfile::tempdir().unwrap();
+        let script = system.path().join(&INSTALLED_MAINTAIN[1..]);
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for folder in script.ancestors().skip(1) {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if folder == system.path() {
+                break;
+            }
+        }
+        system_files(system.path(), unsafe { libc::geteuid() });
+        system
+    }
+
+    fn system_files(root: &Path, owner: u32) {
+        SYSTEM_FILES.with(|cell| *cell.borrow_mut() = Some((root.to_path_buf(), owner)));
+    }
+
+    /// Regression: the build-cache maintenance a system service runs every few
+    /// minutes was taken for another EmuWiz, so a rename or Undo was refused, or
+    /// stopped part way, whenever one of its runs came along.
+    #[test]
+    fn the_installed_cargo_maintenance_service_closes_neither_gate() {
+        let _reset = Reset;
+        let _system = installed_maintenance(PYTHON_SCRIPT);
+        let table = tempfile::tempdir().unwrap();
+        // Two services on two caches, and a child one of them has just forked:
+        // it has given root up but not yet started its own program.
+        for pid in [4_900_201, 4_900_202] {
+            add_hidden(
+                table.path(),
+                pid,
+                1,
+                "python3",
+                Some(MAINTAIN_LINE),
+                LENT_BY_ROOT,
+            );
+        }
+        add_hidden(
+            table.path(),
+            4_900_203,
+            4_900_202,
+            "python3",
+            Some(MAINTAIN_LINE),
+            PLAIN,
+        );
+        gate(table.path()).unwrap();
+        assert_eq!(try_finalise_incompatible_writers().unwrap(), Vec::new());
+
+        // It vouches for itself only: an older EmuWiz beside it still refuses.
+        add_process(table.path(), "emuwiz-gui", 4_900_204, "77");
+        let refusal = gate(table.path()).unwrap_err();
+        assert!(refusal.contains("4900204"), "{refusal}");
+        assert!(!refusal.contains("4900201"), "{refusal}");
+    }
+
+    /// Without every piece of evidence the installed path is only a name.
+    #[test]
+    fn lookalikes_of_the_installed_cargo_maintenance_still_refuse() {
+        use std::os::unix::fs::PermissionsExt;
+        let _reset = Reset;
+        let refuses = |label: &str, comm: &str, line: &[u8], status: &str| {
+            let table = tempfile::tempdir().unwrap();
+            add_hidden(table.path(), 4_900_211, 1, comm, Some(line), status);
+            let refusal = gate(table.path()).expect_err(label);
+            assert!(
+                refusal.starts_with(HIDDEN_WRITER_RUNNING) && refusal.contains("PID 4900211"),
+                "{label}: {refusal}"
+            );
+            hide_executable_for_this_thread(None);
+        };
+        let system = installed_maintenance(PYTHON_SCRIPT);
+        let me = unsafe { libc::geteuid() };
+
+        // Not started by root, or only half of the evidence for it.
+        refuses("own process", "python3", MAINTAIN_LINE, PLAIN);
+        refuses("no status", "python3", MAINTAIN_LINE, "");
+        for ids in ["0\t1000\t1000\t1000", "1000\t1000\t0\t1000"] {
+            refuses("half", "python3", MAINTAIN_LINE, &format!("Uid:\t{ids}\n"));
+        }
+        // A child of the service that runs something else.
+        {
+            let table = tempfile::tempdir().unwrap();
+            add_hidden(
+                table.path(),
+                4_900_212,
+                1,
+                "python3",
+                Some(MAINTAIN_LINE),
+                LENT_BY_ROOT,
+            );
+            add_hidden(
+                table.path(),
+                4_900_213,
+                4_900_212,
+                "emuwiz-gui",
+                Some(b"/opt/emuwiz-gui\0"),
+                PLAIN,
+            );
+            let refusal = gate(table.path()).unwrap_err();
+            assert!(refusal.contains("PID 4900213"), "{refusal}");
+            hide_executable_for_this_thread(None);
+        }
+        // Another program, script, place or way of starting, lent by root too.
+        let folder = "/usr/local/libexec/emuwiz-cargo-maintain";
+        for (label, comm, line) in [
+            ("gui", "emuwiz-gui", "/usr/bin/emuwiz-gui\0".to_owned()),
+            (
+                "odd comm",
+                "emuwiz-gui",
+                String::from_utf8(MAINTAIN_LINE.to_vec()).unwrap(),
+            ),
+            (
+                "shell",
+                "sh",
+                format!("/bin/sh\0{INSTALLED_MAINTAIN}\0run\0"),
+            ),
+            (
+                "other script",
+                "python3",
+                format!("python3\0-I\0{folder}/emuwiz-launch.py\0"),
+            ),
+            (
+                "other place",
+                "python3",
+                "python3\0-I\0/opt/emuwiz-cargo-maintain\0run\0".to_owned(),
+            ),
+            (
+                "indirect path",
+                "python3",
+                format!("python3\0-I\0{folder}/../emuwiz-cargo-maintain/emuwiz-cargo-maintain\0"),
+            ),
+            (
+                "code before the script",
+                "python3",
+                format!("python3\0-c\0{INSTALLED_MAINTAIN}\0run\0"),
+            ),
+            (
+                "not installed",
+                "python3",
+                format!("python3\0-I\0{folder}/emuwiz-cargo-retire\0run\0"),
+            ),
+        ] {
+            refuses(label, comm, line.as_bytes(), LENT_BY_ROOT);
+        }
+        // Files that somebody other than root owns or can write to.
+        system_files(system.path(), me + 1);
+        refuses("not root's", "python3", MAINTAIN_LINE, LENT_BY_ROOT);
+        system_files(system.path(), me);
+        for part in [INSTALLED_MAINTAIN, folder, "/usr/local"] {
+            let real = system.path().join(&part[1..]);
+            let before = std::fs::metadata(&real).unwrap().permissions();
+            for mode in [0o775, 0o757] {
+                std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).unwrap();
+                refuses(part, "python3", MAINTAIN_LINE, LENT_BY_ROOT);
+            }
+            std::fs::set_permissions(&real, before).unwrap();
+        }
+        // The same files, put right again, do qualify: the cases above refused
+        // for the reason each one names.
+        let table = tempfile::tempdir().unwrap();
+        add_hidden(
+            table.path(),
+            4_900_214,
+            1,
+            "python3",
+            Some(MAINTAIN_LINE),
+            LENT_BY_ROOT,
+        );
+        gate(table.path()).unwrap();
+        hide_executable_for_this_thread(None);
+        // A link in its place, and a program that is not a Python script.
+        let script = system.path().join(&INSTALLED_MAINTAIN[1..]);
+        std::fs::rename(&script, script.with_file_name("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", &script).unwrap();
+        refuses("link", "python3", MAINTAIN_LINE, LENT_BY_ROOT);
+        for content in [&b"\x7fELF...."[..], &b"#!/bin/sh\nexec emuwiz-gui\n"[..]] {
+            let _system = installed_maintenance(content);
+            refuses("not Python", "python3", MAINTAIN_LINE, LENT_BY_ROOT);
+        }
+    }
+
     #[test]
     fn only_a_strict_python_shebang_qualifies() {
         for good in [
@@ -2278,6 +2739,7 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             set_process_root_for_this_thread(None);
             hide_executable_for_this_thread(None);
+            SYSTEM_FILES.with(|cell| *cell.borrow_mut() = None);
         }
     }
 

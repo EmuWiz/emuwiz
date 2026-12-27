@@ -2643,8 +2643,74 @@ impl Cause {
     }
 }
 
+/// Where a result's long account starts: the summary and the next step come
+/// before it, the full wording after.
+pub const DETAILS_MARK: &str = " Technical details: ";
+
+/// Several messages as one: every summary first, every account of details
+/// last, so a line that follows another message is never folded away with
+/// its details.
+pub fn summaries_first<S: AsRef<str>>(parts: &[S]) -> String {
+    let mut summaries: Vec<&str> = Vec::new();
+    let mut details: Vec<&str> = Vec::new();
+    for part in parts {
+        let part = part.as_ref().trim();
+        match part.split_once(DETAILS_MARK) {
+            Some((summary, detail)) => {
+                summaries.push(summary.trim());
+                details.push(detail.trim());
+            }
+            None => summaries.push(part),
+        }
+    }
+    summaries.retain(|summary| !summary.is_empty());
+    let mut out = summaries.join(" ");
+    for detail in details {
+        out.push_str(DETAILS_MARK);
+        out.push_str(detail);
+    }
+    out
+}
+
 fn plain_cause(cause: &str) -> Cause {
     let cause = cause.trim();
+    // A step that itself stopped part way has already said why: its cause
+    // only, not its counts again.
+    if cause.starts_with("Partly undone:")
+        && let Some(at) = cause.rfind("It stopped because ")
+    {
+        let rest = &cause[at + "It stopped because ".len()..];
+        let (words, detail) = match rest.split_once(DETAILS_MARK) {
+            Some((words, detail)) => (words, Some(detail.trim().to_string())),
+            None => (rest, None),
+        };
+        // The cause ends where the next sentence (it starts with a count)
+        // begins.
+        let end = words
+            .match_indices(". ")
+            .find(|(at, _)| {
+                words[at + 2..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_digit())
+            })
+            .map_or(words.len(), |(at, _)| at);
+        return Cause {
+            words: words[..end].trim().trim_end_matches('.').to_string(),
+            detail,
+        };
+    }
+    // A program EmuWiz could not look inside whose name looks like EmuWiz: it
+    // was never established to be an older EmuWiz, so it is not called one.
+    if cause.contains(crate::dat::rename_apply::writer_gate::HIDDEN_WRITER_RUNNING)
+        && !cause.contains(crate::dat::rename_apply::writer_gate::OLDER_WRITER_RUNNING)
+    {
+        return Cause {
+            words: "a program that looks like another EmuWiz was running, so EmuWiz stopped to protect your Undo records"
+                .into(),
+            detail: Some(cause.to_string()),
+        };
+    }
     if crate::dat::rename_apply::writer_gate::is_older_writer_refusal(cause) {
         let marker = format!(
             "{}: ",
@@ -2652,15 +2718,18 @@ fn plain_cause(cause: &str) -> Cause {
         );
         let list = cause.find(&marker).map(|start| {
             let rest = &cause[start + marker.len()..];
-            rest.split(". It does not")
+            rest.split(". It could rewrite")
                 .next()
                 .unwrap_or(rest)
                 .to_string()
         });
         return Cause {
-            words:
-                "another EmuWiz that is already running (an older version of EmuWiz) stayed open"
-                    .into(),
+            words: if list.is_some() {
+                "another EmuWiz that could write to this library's folders stayed open"
+            } else {
+                "another EmuWiz that cannot be checked stayed open"
+            }
+            .into(),
             detail: Some(list.unwrap_or_else(|| cause.to_string())),
         };
     }
@@ -2925,7 +2994,7 @@ fn apply_batch_inner(
     };
     let refused_by_gate = cause
         .as_deref()
-        .is_some_and(crate::dat::rename_apply::writer_gate::is_older_writer_refusal);
+        .is_some_and(crate::dat::rename_apply::writer_gate::is_gate_refusal);
     // The automatic put-back's outcome is kept and told (F3). Not while
     // another EmuWiz keeps the record from being written: the put-back
     // would wait for it all over again, so the rename stops part-way at
@@ -2956,9 +3025,16 @@ fn apply_batch_inner(
             // disk for any entry in flight. What the person meets next
             // depends on whether the record could be ended.
             return Err(match &put_back {
-                None => format!(
-                    "The rename did not complete ({cause}). Nothing was changed.{technical}"
-                ),
+                None => {
+                    // Nothing moved, so no list or picture has to follow.
+                    super::playlist_follow::clear_follow_pending(
+                        journal_dir,
+                        &transaction.transaction_id,
+                    );
+                    format!(
+                        "The rename did not complete ({cause}). Nothing was changed.{technical}"
+                    )
+                }
                 Some(Ok(done))
                     if done.rollback.result
                         == crate::dat::rename_apply::RollbackResult::FullyRolledBack =>
@@ -3081,6 +3157,9 @@ fn undo_one(
             .unknown
             .contains_key(crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY)
     });
+    let owed_before =
+        super::playlist_follow::follow_is_pending(journal_dir, &opened.transaction_id);
+    let states_before: Vec<_> = opened.entries.iter().map(|entry| entry.state).collect();
     super::playlist_follow::mark_follow_pending(journal_dir, &opened.transaction_id);
     let done = match super::rollback_organisation_transaction(
         &mut opened,
@@ -3103,6 +3182,17 @@ fn undo_one(
                 entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
             });
             if !some_back {
+                // Refused before the first file: only what the rename itself
+                // still owed, if anything, stays noted.
+                if !owed_before
+                    && now
+                        .entries
+                        .iter()
+                        .map(|entry| entry.state)
+                        .eq(states_before)
+                {
+                    super::playlist_follow::clear_follow_pending(journal_dir, transaction_id);
+                }
                 return Err(error);
             }
             let cause = plain_cause(&error);
@@ -3428,17 +3518,23 @@ fn undo_group(
         })
         .collect();
     steps.sort_by_key(|step| std::cmp::Reverse(step.0));
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures: Vec<(String, Cause)> = Vec::new();
     for (step, id, settled) in &steps {
         if *settled {
             continue;
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            failures.push(format!("Step {step} of {} was not started.", group.of));
+            failures.push((
+                format!("Step {step} of {}", group.of),
+                Cause {
+                    words: "you cancelled it".into(),
+                    detail: None,
+                },
+            ));
             continue;
         }
         if let Err(why) = undo_one(journal_dir, id, cancel, held) {
-            failures.push(format!("Step {step} of {}: {why}", group.of));
+            failures.push((format!("Step {step} of {}", group.of), plain_cause(&why)));
         }
     }
     if !failures.is_empty() {
@@ -3530,7 +3626,7 @@ pub fn never_changed(journal: &RenameTransaction) -> bool {
 
 /// What a group Undo that could not finish left behind, read from the
 /// journals as they are now.
-fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -> String {
+fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[(String, Cause)]) -> String {
     use crate::dat::rename_apply::model::EntryState;
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let (mut back, mut still, mut unsure) = (0, 0, 0);
@@ -3549,20 +3645,52 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
         }
     }
     let mut message = format!(
-        "Partly undone: {back} of {} games of this bulk rename are back under their old names; {still} are still renamed and stay in History, so Undo again does only the rest.",
+        "Partly undone: {back} of {} games are back under their old names.",
         back + still + unsure
     );
+    if let Some((_, first)) = failures.first() {
+        message.push_str(&format!(
+            " It stopped because {}.",
+            first.words.trim_end_matches('.')
+        ));
+    }
+    if still > 0 {
+        message.push_str(&format!(
+            " {} still {} new {}. Press Undo again to put {} back.",
+            count(still, "game", "games"),
+            if still == 1 { "has its" } else { "have their" },
+            if still == 1 { "name" } else { "names" },
+            if still == 1 { "it" } else { "them" },
+        ));
+    }
     if unsure > 0 {
         message.push_str(&format!(
             " {unsure} game(s) were interrupted mid-rename and need checking."
         ));
     }
-    for failure in failures.iter().take(3) {
-        message.push(' ');
-        message.push_str(failure);
-    }
-    if failures.len() > 3 {
-        message.push_str(&format!(" And {} more step(s).", failures.len() - 3));
+    // What stopped it: a short line to act on, the full wording under the
+    // technical details (the page shows them folded).
+    if !failures.is_empty() {
+        let mut lines: Vec<String> = failures
+            .iter()
+            .take(3)
+            .map(|(step, cause)| {
+                format!(
+                    "{step}: {}{}",
+                    cause.words,
+                    cause
+                        .detail
+                        .as_ref()
+                        .map(|detail| format!(" ({detail})"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        if failures.len() > 3 {
+            lines.push(format!("And {} more step(s).", failures.len() - 3));
+        }
+        message.push_str(" Technical details: ");
+        message.push_str(&lines.join(" "));
     }
     message
 }
@@ -5225,5 +5353,81 @@ mod mount_list_tests {
     fn the_real_mount_list_is_read_and_holds_the_root() {
         let points = read_mount_points().expect("/proc/self/mountinfo is readable");
         assert!(points.contains(Path::new("/")), "{points:?}");
+    }
+}
+
+#[cfg(test)]
+mod plain_words_tests {
+    use super::*;
+    use crate::dat::rename_apply::writer_gate::{HIDDEN_WRITER_RUNNING, OLDER_WRITER_RUNNING};
+
+    /// A program EmuWiz could not look inside is never called an older EmuWiz,
+    /// and the refusal's raw words (PID, program) stay as technical detail.
+    #[test]
+    fn a_hidden_program_is_not_called_an_older_emuwiz() {
+        let refusal = format!(
+            "{HIDDEN_WRITER_RUNNING} (PID 4242, \"python3\") and EmuWiz cannot look inside it. Close that EmuWiz window or terminal copy, then try again. Nothing was changed"
+        );
+        let cause = plain_cause(&refusal);
+        assert!(
+            cause.words.contains("looks like another EmuWiz"),
+            "{}",
+            cause.words
+        );
+        assert!(!cause.words.contains("older"), "{}", cause.words);
+        assert!(!cause.words.contains("4242"), "no PID in the sentence");
+        assert_eq!(cause.detail.as_deref(), Some(refusal.as_str()));
+    }
+
+    /// A line that follows an error is never folded away with the error's
+    /// details: every summary comes first, every account of details last.
+    #[test]
+    fn a_following_line_stays_in_the_summary_and_details_go_last() {
+        let error = format!(
+            "Partly undone: 34 of 114 games are back. It stopped because a program that looks like another EmuWiz was running. 80 games still have their new names. Press Undo again to put them back.{DETAILS_MARK}Step 2 of 12: (PID 4242)"
+        );
+        let follow = format!(
+            "Followed: 166 files. 24 files were left as they are (not changed).{DETAILS_MARK}a.lpl (not valid UTF-8); b.lpl (not valid UTF-8)."
+        );
+        let joined = summaries_first(&[error, follow]);
+        let (summary, details) = joined.split_once(DETAILS_MARK).unwrap();
+        assert!(summary.contains("were left as they are"), "{summary}");
+        assert!(summary.contains("Press Undo again"), "{summary}");
+        assert!(
+            !summary.contains("PID 4242") && !summary.contains(".lpl"),
+            "{summary}"
+        );
+        assert!(
+            details.contains("PID 4242") && details.contains("a.lpl"),
+            "{details}"
+        );
+        assert_eq!(summaries_first(&["One.", "Two."]), "One. Two.");
+    }
+
+    /// A step that stopped part way has said why already: its cause is taken
+    /// once, not wrapped in its counts a second time.
+    #[test]
+    fn a_stopped_step_is_not_wrapped_in_its_own_counts_again() {
+        let step = format!(
+            "Partly undone: 3 files are back. It stopped because the library was busy. 2 files still have their new names.{DETAILS_MARK}raw text"
+        );
+        let cause = plain_cause(&step);
+        assert_eq!(cause.words, "the library was busy");
+        assert_eq!(cause.detail.as_deref(), Some("raw text"));
+    }
+
+    /// A refusal that names the other EmuWiz says what was found, not a guess
+    /// at its version.
+    #[test]
+    fn a_named_emuwiz_is_said_without_guessing_its_version() {
+        let refusal = format!(
+            "{OLDER_WRITER_RUNNING}: /home/user/emuwiz (PID 7). It could rewrite Undo records while they are being saved"
+        );
+        let cause = plain_cause(&refusal);
+        assert_eq!(
+            cause.words,
+            "another EmuWiz that could write to this library's folders stayed open"
+        );
+        assert_eq!(cause.detail.as_deref(), Some("/home/user/emuwiz (PID 7)"));
     }
 }

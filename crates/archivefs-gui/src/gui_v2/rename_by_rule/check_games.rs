@@ -136,13 +136,34 @@ fn games(n: usize) -> String {
 #[derive(Default)]
 pub(super) struct CheckGames {
     running: Option<Running>,
-    pub summary: Option<Summary>,
+    /// What the last check found, with the selection it was made for. Read it
+    /// only through [`Self::summary_for`]: a result made for one selection
+    /// (a system, a set of games) is never shown for another.
+    summary: Option<(ScopeKey, Summary)>,
     /// What every check on this page found for each game that is still not
     /// named, so a later check of other games does not lose it.
     outcomes: std::collections::HashMap<PathBuf, GameOutcome>,
 }
 
+/// The selection a check was made for: the games on the page, as a set.
+pub(super) type ScopeKey = u64;
+
+/// The key of the selection `rows` are: the same games give the same key, any
+/// other selection a different one.
+pub(super) fn scope_key(rows: &[RuleRow]) -> ScopeKey {
+    key_of(rows.iter().map(|row| &row.source).collect())
+}
+
+fn key_of(mut sources: Vec<&PathBuf>) -> ScopeKey {
+    use std::hash::{Hash, Hasher};
+    sources.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    sources.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct Running {
+    scope: ScopeKey,
     asked: Vec<PathBuf>,
     receiver: Receiver<Result<Summary, String>>,
     cancel: Arc<AtomicBool>,
@@ -181,6 +202,15 @@ impl CheckGames {
         )
     }
 
+    /// What the last check found, only when it was made for the selection
+    /// `now` is.
+    pub fn summary_for(&self, now: ScopeKey) -> Option<&Summary> {
+        self.summary
+            .as_ref()
+            .filter(|(made_for, _)| *made_for == now)
+            .map(|(_, summary)| summary)
+    }
+
     pub fn cancel(&self) {
         if let Some(r) = &self.running {
             r.cancel.store(true, Ordering::Relaxed);
@@ -188,7 +218,7 @@ impl CheckGames {
     }
 
     /// Starts the check for exactly `paths` on a worker.
-    pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>) {
+    pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>, scope: ScopeKey) {
         if self.running.is_some() || paths.is_empty() {
             return;
         }
@@ -203,6 +233,7 @@ impl CheckGames {
             let _ = sender.send(check_now(&database, &paths, &c, &d));
         });
         self.running = Some(Running {
+            scope,
             asked,
             receiver,
             cancel,
@@ -221,7 +252,11 @@ impl CheckGames {
                 Err("The check stopped unexpectedly. Nothing new was confirmed.".into())
             }
         };
-        let asked = self.running.take().map(|running| running.asked);
+        let (scope, asked) = self
+            .running
+            .take()
+            .map(|running| (running.scope, running.asked))
+            .unzip();
         if let Ok(summary) = &result {
             for path in asked.iter().flatten() {
                 self.outcomes.remove(path);
@@ -229,7 +264,7 @@ impl CheckGames {
             for (path, outcome) in &summary.per_game {
                 self.outcomes.insert(path.clone(), outcome.clone());
             }
-            self.summary = Some(summary.clone());
+            self.summary = scope.map(|scope| (scope, summary.clone()));
         }
         Some(result)
     }
@@ -461,7 +496,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
 /// The systems whose games a finished check could not name because no
 /// installed catalogue covers them, in the words a person uses.
 pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
-    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+    let from_check = state.shown_summary().into_iter().flat_map(|summary| {
         summary
             .per_game
             .iter()
@@ -482,7 +517,7 @@ pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
 /// The first such system as the library stores it, to open the catalogue page
 /// on exactly that system.
 pub(super) fn first_system_without_catalogue(state: &RuleState) -> Option<String> {
-    let from_check = state.check_games.summary.iter().flat_map(|summary| {
+    let from_check = state.shown_summary().into_iter().flat_map(|summary| {
         summary
             .per_game
             .iter()
@@ -597,7 +632,7 @@ pub(super) fn no_catalogue_wizzy_line(unchecked: usize) -> String {
 }
 
 fn state_has_needs_catalogue(state: &RuleState) -> bool {
-    state.check_games.summary.as_ref().is_some_and(|summary| {
+    state.shown_summary().is_some_and(|summary| {
         summary
             .per_game
             .iter()
@@ -896,6 +931,49 @@ mod known_before_the_check_tests {
         assert!(
             !needs_a_catalogue(&state),
             "a system with a catalogue still gets its check"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(format!("/games/{name}"))
+    }
+
+    /// A check's account made for one selection is never shown for another
+    /// (the old account used to stay above the next system's games).
+    #[test]
+    fn a_result_made_for_one_selection_is_never_shown_for_another() {
+        let (a1, a2, b1) = (path("nes/a1.nes"), path("nes/a2.nes"), path("snes/b1.sfc"));
+        let for_a = key_of(vec![&a1, &a2]);
+        let for_b = key_of(vec![&b1]);
+        assert_ne!(for_a, for_b);
+        assert_eq!(for_a, key_of(vec![&a2, &a1]), "the same games, any order");
+        let checks = CheckGames {
+            summary: Some((
+                for_a,
+                Summary {
+                    asked: 2,
+                    verified: 2,
+                    ..Summary::default()
+                },
+            )),
+            ..CheckGames::default()
+        };
+        assert!(
+            checks.summary_for(for_a).is_some(),
+            "shown for its own games"
+        );
+        assert!(
+            checks.summary_for(for_b).is_none(),
+            "not shown once another system's games are on the page"
+        );
+        assert!(
+            checks.summary_for(key_of(vec![&a1])).is_none(),
+            "nor for a different set of games"
         );
     }
 }
