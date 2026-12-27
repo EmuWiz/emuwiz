@@ -155,6 +155,9 @@ pub struct CollectionCounts {
     /// parts above use (see [game_check](super::game_check)). Verified games,
     /// arcade sets and old locations are not listed.
     pub by_game: HashMap<i64, super::game_check::GameCheck>,
+    /// Every current game's whole state (where it stands and the separate
+    /// facts), the one decision the parts above are counted from.
+    pub states: HashMap<i64, super::game_check::GameState>,
     /// What only a person can decide: the titles behind `needs_choice`, and
     /// the folders behind the games that wait for a system.
     pub decisions: super::open_decisions::OpenDecisions,
@@ -499,6 +502,7 @@ fn count_gathered(
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default(),
         };
+        counts.states.insert(archive.id, game_state(&facts));
         place(&mut counts.all, &facts);
         let mut one = Buckets::default();
         place(&mut one, &facts);
@@ -697,7 +701,62 @@ pub fn plain_unsettled_reason(raw: &str) -> String {
     }
 }
 
-fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
+/// Where one current game stands: the single decision behind every count and
+/// every one-game answer. [place] adds it to the counts; [Placed::why] reads it
+/// as the one game's check. Nothing else decides this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// Its file is gone from this place: an old location.
+    FileMoved,
+    /// One saved exact match that is still current.
+    Verified,
+    /// A saved exact match whose content could not be confirmed by a look at
+    /// the file now.
+    VerifiedUnconfirmed,
+    /// Checked as an arcade set; whether the set is complete.
+    ArcadeSet { complete: bool },
+    /// Several titles fit its exact contents: a person can choose.
+    NeedsChoice,
+    /// Cannot be checked until something else is done.
+    Waiting(WaitingFor),
+    /// Several entries share its contents, so choosing would prove nothing.
+    UnsettledNoExactEntry,
+    /// Checked against the installed lists: none lists it.
+    NoMatch,
+    /// An earlier result no longer applies; whether a retry is waiting.
+    NeedsCheckingAgain { later: bool },
+    /// Checked and not settled, with the saved reason text.
+    Unsettled(String),
+    /// The last try did not finish; the next try waits.
+    TriedAgainLater,
+    /// A catalogue is ready: it can be checked now.
+    Ready,
+    /// Nothing placed it.
+    Unplaced,
+}
+
+impl Placed {
+    /// The game's check as a window shows it; [None] for a verified game, an
+    /// arcade set or a game nothing could place.
+    pub fn why(&self) -> Option<CheckWhy> {
+        Some(match self {
+            Self::Verified | Self::VerifiedUnconfirmed | Self::ArcadeSet { .. } => return None,
+            Self::Unplaced => return None,
+            Self::NoMatch => CheckWhy::NoMatch,
+            Self::Unsettled(reason) => CheckWhy::Unsettled(reason.clone()),
+            Self::UnsettledNoExactEntry => CheckWhy::Unsettled(REASON_NO_EXACT_ENTRY.to_string()),
+            Self::NeedsChoice => CheckWhy::NeedsChoice,
+            Self::FileMoved => CheckWhy::FileMoved,
+            Self::NeedsCheckingAgain { later: true } => CheckWhy::CheckedAgainLater,
+            Self::NeedsCheckingAgain { later: false } => CheckWhy::NeedsCheckingAgain,
+            Self::TriedAgainLater => CheckWhy::TriedAgainLater,
+            Self::Ready => CheckWhy::Ready,
+            Self::Waiting(wait) => CheckWhy::Waiting(*wait),
+        })
+    }
+}
+
+fn placed(facts: &Facts<'_>) -> Placed {
     use SavedDatEvidenceStatus as S;
     let Facts {
         id,
@@ -714,7 +773,6 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         ext,
     } = facts;
     let (id, rows, ready, plan, arcade, reason) = (*id, *rows, *ready, *plan, *arcade, *reason);
-    buckets.current_games += 1;
     // "Not in this list" is no answer from a list added since: such a game is
     // planned again, and the next pass reads it.
     let another_list_waits = ready.contains(&id)
@@ -727,62 +785,51 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     if *missing {
         // Its file is gone from this place: an old location, not a game the
         // person has here, whatever was once saved for it.
-        buckets.file_moved += 1;
+        Placed::FileMoved
     } else if current(&|v| v == "verified_single_match") {
-        buckets.verified += 1;
+        Placed::Verified
     } else if rows.iter().any(|row| {
         row.status == S::ContentUnconfirmed && row.saved_verdict == "verified_single_match"
     }) {
-        buckets.verified += 1;
-        buckets.verified_unconfirmed += 1;
+        Placed::VerifiedUnconfirmed
     } else if let Some(complete) = arcade {
-        buckets.arcade_sets_checked += 1;
-        buckets.arcade_sets_complete += usize::from(complete);
+        Placed::ArcadeSet { complete }
     } else if *can_choose {
-        buckets.needs_choice += 1;
+        Placed::NeedsChoice
     } else if *marked_gone {
         // Its storage is away: nobody can know whether it is gone, and nobody
         // is asked for the system of a game that is not here.
-        *buckets.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
+        Placed::Waiting(WaitingFor::FileAccess)
     } else if *no_system {
         // An older "in no catalogue" says nothing while the system is unknown:
         // the right catalogue was never asked.
-        *buckets.waiting.entry(WaitingFor::SystemKnown).or_insert(0) += 1;
+        Placed::Waiting(WaitingFor::SystemKnown)
     } else if current(&names_entries) {
         // Choosing would prove nothing, so nobody is asked to.
-        buckets.checked_unsettled += 1;
-        *buckets
-            .unsettled_reasons
-            .entry(REASON_NO_EXACT_ENTRY.to_string())
-            .or_insert(0) += 1;
+        Placed::UnsettledNoExactEntry
     } else if (current(&|v| v == "no_match") && !another_list_waits)
         || plan.not_listed_games.contains(&id)
     {
-        buckets.checked_no_match += 1;
+        Placed::NoMatch
     } else if rows.iter().any(|row| {
         matches!(
             row.status,
             S::MissingProof | S::FileChanged | S::ContentUnconfirmed | S::CatalogueChanged
         )
     }) {
-        buckets.needs_checking_again += 1;
-        buckets.checked_again_later += usize::from(*later);
+        Placed::NeedsCheckingAgain { later: *later }
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
-        *buckets.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
+        Placed::Waiting(WaitingFor::FileAccess)
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
-        *buckets.waiting.entry(WaitingFor::Catalogue).or_insert(0) += 1;
+        Placed::Waiting(WaitingFor::Catalogue)
     } else if plan.settled_before.contains(&id) {
-        buckets.checked_unsettled += 1;
-        *buckets
-            .unsettled_reasons
-            .entry(unsettled_text(reason.unwrap_or(""), ext))
-            .or_insert(0) += 1;
+        Placed::Unsettled(unsettled_text(reason.unwrap_or(""), ext))
     } else if plan.retry_later.contains(&id) {
-        buckets.tried_again_later += 1;
+        Placed::TriedAgainLater
     } else if ready.contains(&id) {
-        buckets.ready_to_check += 1;
+        Placed::Ready
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {
-        let key = match wait {
+        Placed::Waiting(match wait {
             FirstMatchWait::SystemUnknown => WaitingFor::SystemKnown,
             FirstMatchWait::NoCatalogue
             | FirstMatchWait::KindNotListed
@@ -790,13 +837,149 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
             | FirstMatchWait::NeedsChoice { .. } => WaitingFor::Catalogue,
             FirstMatchWait::FileUnavailable => WaitingFor::FileAccess,
             FirstMatchWait::RemoteStorage => WaitingFor::NetworkStorage,
-        };
-        *buckets.waiting.entry(key).or_insert(0) += 1;
+        })
     } else if !rows.is_empty() {
         // Only results that do not apply to this game: it needs its own.
-        buckets.needs_checking_again += 1;
+        Placed::NeedsCheckingAgain { later: false }
     } else {
-        buckets.unplaced += 1;
+        Placed::Unplaced
+    }
+}
+
+/// One game's whole state from everything stored for it. The facts it
+/// separates are filled where a source exists and left empty where none does.
+fn game_state(facts: &Facts<'_>) -> super::game_check::GameState {
+    use super::game_check::{GameFacts, GameState, StorageState};
+    let placed = placed(facts);
+    let storage = match placed {
+        Placed::FileMoved => StorageState::FolderMoved,
+        Placed::Waiting(WaitingFor::FileAccess) => StorageState::NotMounted,
+        _ => StorageState::Unknown,
+    };
+    GameState {
+        placed,
+        facts: GameFacts {
+            storage,
+            ..GameFacts::default()
+        },
+    }
+}
+
+fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
+    buckets.current_games += 1;
+    add_placed(buckets, placed(facts));
+}
+
+/// Adds one placed game to the parts. The only place a count is raised.
+pub(crate) fn add_placed(buckets: &mut Buckets, placed: Placed) {
+    match placed {
+        Placed::FileMoved => buckets.file_moved += 1,
+        Placed::Verified => buckets.verified += 1,
+        Placed::VerifiedUnconfirmed => {
+            buckets.verified += 1;
+            buckets.verified_unconfirmed += 1;
+        }
+        Placed::ArcadeSet { complete } => {
+            buckets.arcade_sets_checked += 1;
+            buckets.arcade_sets_complete += usize::from(complete);
+        }
+        Placed::NeedsChoice => buckets.needs_choice += 1,
+        Placed::Waiting(wait) => *buckets.waiting.entry(wait).or_insert(0) += 1,
+        Placed::UnsettledNoExactEntry => {
+            buckets.checked_unsettled += 1;
+            *buckets
+                .unsettled_reasons
+                .entry(REASON_NO_EXACT_ENTRY.to_string())
+                .or_insert(0) += 1;
+        }
+        Placed::NoMatch => buckets.checked_no_match += 1,
+        Placed::NeedsCheckingAgain { later } => {
+            buckets.needs_checking_again += 1;
+            buckets.checked_again_later += usize::from(later);
+        }
+        Placed::Unsettled(text) => {
+            buckets.checked_unsettled += 1;
+            *buckets.unsettled_reasons.entry(text).or_insert(0) += 1;
+        }
+        Placed::TriedAgainLater => buckets.tried_again_later += 1,
+        Placed::Ready => buckets.ready_to_check += 1,
+        Placed::Unplaced => buckets.unplaced += 1,
+    }
+}
+
+#[cfg(test)]
+mod placed_tests {
+    use super::super::game_check::{GameCheck, check_of};
+    use super::*;
+
+    fn every_placement() -> Vec<Placed> {
+        vec![
+            Placed::FileMoved,
+            Placed::Verified,
+            Placed::VerifiedUnconfirmed,
+            Placed::ArcadeSet { complete: true },
+            Placed::ArcadeSet { complete: false },
+            Placed::NeedsChoice,
+            Placed::Waiting(WaitingFor::SystemKnown),
+            Placed::Waiting(WaitingFor::Catalogue),
+            Placed::Waiting(WaitingFor::FileAccess),
+            Placed::Waiting(WaitingFor::NetworkStorage),
+            Placed::UnsettledNoExactEntry,
+            Placed::NoMatch,
+            Placed::NeedsCheckingAgain { later: false },
+            Placed::NeedsCheckingAgain { later: true },
+            Placed::Unsettled("the catalogues could not settle it".into()),
+            Placed::TriedAgainLater,
+            Placed::Ready,
+            Placed::Unplaced,
+        ]
+    }
+
+    /// The one-game check read from the counts and the state read directly
+    /// are the same answer for every placement, so a page that uses either
+    /// can never differ from the other.
+    #[test]
+    fn the_state_and_the_one_game_counts_give_the_same_check() {
+        for placed in every_placement() {
+            let mut one = Buckets::default();
+            add_placed(&mut one, placed.clone());
+            let from_counts = check_of(&one);
+            let from_state = placed.why().map(|why| GameCheck { why });
+            assert_eq!(from_counts, from_state, "{placed:?}");
+        }
+    }
+
+    /// Every placement raises exactly one part, so the parts still add up to
+    /// the current games.
+    #[test]
+    fn every_placement_is_counted_in_exactly_one_part() {
+        for placed in every_placement() {
+            let mut one = Buckets {
+                current_games: 1,
+                ..Default::default()
+            };
+            add_placed(&mut one, placed.clone());
+            assert_eq!(one.parts(), one.current_games, "{placed:?}: {one:?}");
+        }
+    }
+
+    /// A saved match whose content could not be confirmed is verified in the
+    /// counts and carries its own placement, so a page can word it apart from
+    /// a confirmed one instead of calling it "outdated".
+    #[test]
+    fn an_unconfirmed_match_and_an_arcade_set_keep_their_own_placement() {
+        let mut one = Buckets::default();
+        add_placed(&mut one, Placed::VerifiedUnconfirmed);
+        assert_eq!((one.verified, one.verified_unconfirmed), (1, 1));
+        let mut set = Buckets::default();
+        add_placed(&mut set, Placed::ArcadeSet { complete: false });
+        assert_eq!((set.arcade_sets_checked, set.arcade_sets_complete), (1, 0));
+        assert_eq!(Placed::VerifiedUnconfirmed.why(), None);
+        assert_ne!(
+            Placed::VerifiedUnconfirmed,
+            Placed::Verified,
+            "none may be upgraded into the other"
+        );
     }
 }
 
