@@ -303,6 +303,77 @@ pub struct GameFacts {
     pub emulator_compatibility: Option<String>,
     /// The owner confirmed it plays (no source yet).
     pub playability_confirmed: bool,
+    /// Evidence that the game belongs to another system than the one it is
+    /// filed under: which, why and how strong. One answer for Rename Games,
+    /// Repair, duplicates and catalogue assignment; see [`OtherSystem`].
+    pub other_system: Option<OtherSystem>,
+}
+
+/// How strong the evidence for another system is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherSystemStrength {
+    /// Only the name of a folder the game is filed in. Weak: a hint to offer
+    /// the move, never proof.
+    FolderHint,
+    /// A catalogue of that system lists the game's checksum.
+    CatalogueMatch,
+    /// The evidence does not point at one system (the sources disagree, or
+    /// the match is not one game on one system). Never acted on.
+    Ambiguous,
+}
+
+/// "This game belongs to another system": which one, why, how strongly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherSystem {
+    pub platform: String,
+    /// The reason, in words for the person.
+    pub why: String,
+    pub strength: OtherSystemStrength,
+}
+
+impl OtherSystem {
+    /// From the folder the game is filed in (the core folder reader).
+    pub fn from_folder(platform: &str, folder: &str) -> Self {
+        Self {
+            platform: platform.to_string(),
+            why: format!("it is filed in a folder named \"{folder}\""),
+            strength: OtherSystemStrength::FolderHint,
+        }
+    }
+
+    /// From a catalogue check of another system's lists (the wrong-system
+    /// check that Check Games' Platform Correction preview uses).
+    pub fn from_catalogue(candidate: &crate::PlatformCorrectionCandidate) -> Self {
+        let strength = match candidate.group {
+            crate::PlatformCorrectionGroup::Ambiguous => OtherSystemStrength::Ambiguous,
+            crate::PlatformCorrectionGroup::Ready | crate::PlatformCorrectionGroup::NeedsReview => {
+                OtherSystemStrength::CatalogueMatch
+            }
+        };
+        Self {
+            platform: candidate.proposed_platform.clone(),
+            why: candidate.reason.clone(),
+            strength,
+        }
+    }
+
+    /// The one answer when both sources were asked. A catalogue match beats
+    /// a folder hint; two sources that name different systems are ambiguous
+    /// and say so, never one picked quietly.
+    pub fn combine(catalogue: Option<Self>, folder: Option<Self>) -> Option<Self> {
+        match (catalogue, folder) {
+            (None, other) | (other, None) => other,
+            (Some(found), Some(hint)) if found.platform == hint.platform => Some(found),
+            (Some(found), Some(hint)) => Some(Self {
+                why: format!(
+                    "the catalogues point to {} but {}",
+                    found.platform, hint.why
+                ),
+                platform: found.platform,
+                strength: OtherSystemStrength::Ambiguous,
+            }),
+        }
+    }
 }
 
 /// One game's whole identification state: where it stands (the one decision
@@ -527,5 +598,37 @@ mod tests {
         assert_eq!(later.fix(), Some(CheckFix::CheckNow));
         assert_eq!(ready.fix(), Some(CheckFix::CheckNow));
         assert_eq!(again.fix(), Some(CheckFix::CheckNow));
+    }
+
+    #[test]
+    fn the_folder_and_the_catalogue_give_one_answer_about_another_system() {
+        let folder = OtherSystem::from_folder("Sega Mega Drive", "Mega Drive");
+        let found = OtherSystem {
+            platform: "Sega Mega Drive".into(),
+            why: "a Mega Drive catalogue lists its checksum".into(),
+            strength: OtherSystemStrength::CatalogueMatch,
+        };
+        assert_eq!(folder.strength, OtherSystemStrength::FolderHint);
+        assert!(folder.why.contains("Mega Drive"));
+        // One source alone is passed on as it is; none gives none.
+        assert_eq!(OtherSystem::combine(None, None), None);
+        assert_eq!(
+            OtherSystem::combine(None, Some(folder.clone())),
+            Some(folder.clone())
+        );
+        assert_eq!(
+            OtherSystem::combine(Some(found.clone()), None),
+            Some(found.clone())
+        );
+        // Both name the same system: the catalogue's stronger answer.
+        assert_eq!(
+            OtherSystem::combine(Some(found.clone()), Some(folder)),
+            Some(found.clone())
+        );
+        // They disagree: ambiguous, and the reason names both.
+        let elsewhere = OtherSystem::from_folder("Sega Saturn", "Saturn");
+        let answer = OtherSystem::combine(Some(found), Some(elsewhere)).unwrap();
+        assert_eq!(answer.strength, OtherSystemStrength::Ambiguous);
+        assert!(answer.why.contains("Sega Mega Drive") && answer.why.contains("Saturn"));
     }
 }
