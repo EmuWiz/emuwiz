@@ -560,6 +560,7 @@ pub(crate) fn show_not_added(ui: &mut egui::Ui, not_added: &[String]) {
             egui::ScrollArea::both()
                 .id_salt("pack-not-added-list")
                 .max_height(200.0)
+                .min_scrolled_height(200.0)
                 .show_rows(ui, row, not_added.len(), |ui, rows| {
                     for line in &not_added[rows] {
                         ui.add(egui::Label::new(line).extend());

@@ -569,6 +569,7 @@ fn render_missing_list(
         egui::ScrollArea::vertical()
             .id_salt(("coverage_missing_list", source_id))
             .max_height(240.0)
+            .min_scrolled_height(240.0)
             .show(ui, |ui| {
                 for name in &list.names {
                     ui.label(name);

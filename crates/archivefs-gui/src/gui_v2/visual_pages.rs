@@ -331,6 +331,7 @@ impl App {
         let mut check = None;
         let mut view = None;
         egui::ScrollArea::vertical()
+            .min_scrolled_height(200.0)
             .id_salt("v2_platforms")
             .auto_shrink([false, false])
             .show_rows(ui, PLATFORM_CARD_HEIGHT + 12.0, rows, |ui, visible| {

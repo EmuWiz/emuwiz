@@ -388,7 +388,7 @@ impl NativeWorkflows {
             } else if !available {
                 ui.label("Another library action is in progress. Scanning is unavailable.");
             }
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| review.show(ui));
+            egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show(ui, |ui| review.show(ui));
         });
         if cancel || response.should_close() {
             self.collection.review = None;

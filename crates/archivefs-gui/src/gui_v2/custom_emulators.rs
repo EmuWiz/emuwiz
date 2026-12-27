@@ -207,7 +207,7 @@ fn form(
             .id_salt("custom_emulator_systems")
             .max_height(160.0)
             .min_scrolled_height(160.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 for (id, name) in systems() {
                     if !wanted.is_empty() && !name.to_lowercase().contains(&wanted) {

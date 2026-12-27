@@ -148,6 +148,7 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt("rename-scope-platforms")
                     .max_height(220.0)
+                    .min_scrolled_height(220.0)
                     .show(ui, |ui| {
                         for name in library.platforms.keys() {
                             let mut on = picker.platforms.contains(name);

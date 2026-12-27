@@ -1140,6 +1140,7 @@ pub(crate) fn platform_picker(
         egui::ScrollArea::vertical()
             .id_salt(("platform_picker_scroll", &id_salt))
             .max_height(240.0)
+            .min_scrolled_height(240.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if filtered.is_empty() {

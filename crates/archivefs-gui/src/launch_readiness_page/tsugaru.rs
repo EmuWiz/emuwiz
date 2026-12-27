@@ -274,7 +274,7 @@ pub(super) fn show(ui: &mut egui::Ui, plan: &LaunchPlan, state: &mut StandaloneL
                 Err(mpsc::TryRecvError::Empty) => { ui.label("Checking…"); ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
             }
         }
-        egui::ScrollArea::vertical().id_salt("tsugaru-profile-results").max_height(180.).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("tsugaru-profile-results").max_height(180.).min_scrolled_height(180.).show(ui, |ui| {
         for (name, result) in &state.tsugaru.results {
             ui.small(name);
             match result {

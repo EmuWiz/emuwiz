@@ -139,6 +139,7 @@ impl App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
+                    .min_scrolled_height(180.0)
                     .show(ui, |ui| {
                         for row in &planned {
                             ui.small(format!("{} ({})", row.title, row.platform));

@@ -136,7 +136,7 @@ pub(super) fn show(
     }
     egui::ScrollArea::vertical()
         .id_salt(("local-catalogue-list", platform))
-        .max_height(320.0)
+        .max_height(320.0).min_scrolled_height(320.0)
         .show(ui, |ui| {
             for index in indices {
                 let row = &view.rows[index];

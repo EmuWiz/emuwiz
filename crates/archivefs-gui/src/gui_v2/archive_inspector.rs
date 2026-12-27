@@ -875,6 +875,7 @@ fn show_report(ui: &mut egui::Ui, inspection: &ArchiveInspection) {
     ui.collapsing(format!("All members ({})", report.entries.len()), |ui| {
         egui::ScrollArea::vertical()
             .max_height(280.0)
+            .min_scrolled_height(280.0)
             .show(ui, |ui| {
                 for (index, entry) in report.entries.iter().enumerate() {
                     show_entry(

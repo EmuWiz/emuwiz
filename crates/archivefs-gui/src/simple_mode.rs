@@ -123,52 +123,55 @@ pub(crate) fn show_shell(
             ui.heading("EmuWiz");
             ui.label("Simple Mode");
             ui.add_space(16.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (target, label) in [(MainView::Home, "Home"), (MainView::Library, "My Games")]
-                    .into_iter()
-                    .chain(TASKS.map(|(target, label, _)| (target, label)))
-                {
-                    if ui
-                        .add(
-                            egui::Button::selectable(
-                                view == target && overlay == ToolsOverlay::None,
-                                egui::RichText::new(label).size(18.0),
-                            )
-                            .min_size(egui::vec2(ui.available_width(), 44.0)),
-                        )
-                        .clicked()
+            egui::ScrollArea::vertical()
+                .min_scrolled_height(200.0)
+                .show(ui, |ui| {
+                    for (target, label) in
+                        [(MainView::Home, "Home"), (MainView::Library, "My Games")]
+                            .into_iter()
+                            .chain(TASKS.map(|(target, label, _)| (target, label)))
                     {
-                        request = Some(ShellRequest::Navigate(NavClick::View(target)));
-                    }
-                }
-                ui.add_space(20.0);
-                if ui.button("Set up emulators").clicked() {
-                    request = Some(ShellRequest::Navigate(NavClick::View(
-                        MainView::EmulatorSetup,
-                    )));
-                }
-                ui.menu_button("Advanced / More tools", |ui| {
-                    for (target, label) in [
-                        (MainView::DatSources, "DATs & Verification"),
-                        (MainView::IdentifyRename, "Identify & Rename"),
-                        (MainView::SourcesDiscovery, "Sources / Discovery"),
-                        (MainView::Settings, "Settings"),
-                    ] {
-                        if ui.button(label).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::selectable(
+                                    view == target && overlay == ToolsOverlay::None,
+                                    egui::RichText::new(label).size(18.0),
+                                )
+                                .min_size(egui::vec2(ui.available_width(), 44.0)),
+                            )
+                            .clicked()
+                        {
                             request = Some(ShellRequest::Navigate(NavClick::View(target)));
-                            ui.close();
                         }
                     }
-                    if ui.button("Advanced View — all tools").clicked() {
-                        request = Some(ShellRequest::GamerAdvanced);
-                        ui.close();
+                    ui.add_space(20.0);
+                    if ui.button("Set up emulators").clicked() {
+                        request = Some(ShellRequest::Navigate(NavClick::View(
+                            MainView::EmulatorSetup,
+                        )));
                     }
-                    if ui.button("Gamer View").clicked() {
-                        request = Some(ShellRequest::ReturnToGamerView);
-                        ui.close();
-                    }
+                    ui.menu_button("Advanced / More tools", |ui| {
+                        for (target, label) in [
+                            (MainView::DatSources, "DATs & Verification"),
+                            (MainView::IdentifyRename, "Identify & Rename"),
+                            (MainView::SourcesDiscovery, "Sources / Discovery"),
+                            (MainView::Settings, "Settings"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                request = Some(ShellRequest::Navigate(NavClick::View(target)));
+                                ui.close();
+                            }
+                        }
+                        if ui.button("Advanced View — all tools").clicked() {
+                            request = Some(ShellRequest::GamerAdvanced);
+                            ui.close();
+                        }
+                        if ui.button("Gamer View").clicked() {
+                            request = Some(ShellRequest::ReturnToGamerView);
+                            ui.close();
+                        }
+                    });
                 });
-            });
         });
     request
 }

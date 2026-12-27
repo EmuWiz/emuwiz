@@ -411,7 +411,7 @@ impl DatCataloguePickerState {
         let mut visible = 0usize;
         egui::ScrollArea::vertical()
             .id_salt(("dat-catalogue-picker", workflow.label()))
-            .max_height(280.0)
+            .max_height(280.0).min_scrolled_height(280.0)
             .show(ui, |ui| {
                 for index in indices {
                     let summary = &self.summaries[index];

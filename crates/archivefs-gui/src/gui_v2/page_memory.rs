@@ -139,7 +139,8 @@ mod tests {
                         .id_salt(super::super::simple_shell::page_scroll_salt(
                             route.section(),
                         ))
-                        .max_height(100.0);
+                        .max_height(100.0)
+                        .min_scrolled_height(100.0);
                     if let Some(target) = scroll_to {
                         area = area.vertical_scroll_offset(target);
                     }

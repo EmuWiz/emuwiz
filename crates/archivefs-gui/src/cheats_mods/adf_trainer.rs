@@ -491,6 +491,7 @@ pub(crate) fn show(
         egui::ScrollArea::vertical()
             .id_salt("adf_preview")
             .max_height(280.0)
+            .min_scrolled_height(280.0)
             .show(ui, |ui| {
                 ui.monospace(text);
             });

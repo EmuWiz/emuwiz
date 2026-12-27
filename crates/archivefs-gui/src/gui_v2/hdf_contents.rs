@@ -293,6 +293,7 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game) {
                 egui::ScrollArea::vertical()
                     .id_salt("hdf_directory_entries")
                     .max_height(320.0)
+                    .min_scrolled_height(320.0)
                     .show(ui, |ui| {
                         for entry in &page.entries {
                             ui.horizontal_wrapped(|ui| {

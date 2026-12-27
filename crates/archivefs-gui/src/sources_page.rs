@@ -401,7 +401,8 @@ pub(super) fn show_retroarch_catalogue_manager(
                                         &entry.source.source_id,
                                     ))
                                     .max_height(220.0)
-                                    .auto_shrink([false, false])
+                                    .min_scrolled_height(220.0)
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         for example in &entry.exclusion_examples {
                                             ui.label(format!(

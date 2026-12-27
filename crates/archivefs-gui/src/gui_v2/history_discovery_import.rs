@@ -147,6 +147,7 @@ impl State {
         egui::ScrollArea::vertical()
             .id_salt("discovery_import_history_pane")
             .max_height(440.0)
+            .min_scrolled_height(440.0)
             .show(ui, |ui| self.show_body(ui, database, busy, game))
             .inner
     }

@@ -399,7 +399,7 @@ pub(crate) fn show_cheat_archive_picker(
 
             ui.separator();
             ui.label(format!("{} matching archives", visible.len()));
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::vertical().min_scrolled_height(200.0)
                 .id_salt("cheat_archive_picker_rows")
                 .max_height((ui.available_height() * 0.52).max(160.0))
                 .auto_shrink([false, false])
