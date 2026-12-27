@@ -665,7 +665,7 @@ pub fn settle_and_check(
         request,
     };
     if take_up != TakeUp::Nothing {
-        let mut check = || {
+        let check = || {
             let mut taken = BTreeSet::new();
             let mut previews = Vec::new();
             let mut problems = Vec::new();
@@ -692,9 +692,9 @@ pub fn settle_and_check(
             (previews, problems, already)
         };
         let (previews, problems, already) =
-            match database.with_path_lookup(|| super::run_cache::scoped(&mut check)) {
+            match database.with_path_lookup(|| super::run_cache::scoped(check)) {
                 Ok(checked) => checked,
-                Err(_) => super::run_cache::scoped(&mut check),
+                Err(_) => super::run_cache::scoped(check),
             };
         for game in &mut ready.request.games {
             if already.contains(&game.source) {
@@ -834,7 +834,7 @@ fn leave_out_unwritable(ready: &mut Ready) {
         }
         moves
     };
-    let all = ready.previews.iter().flat_map(&moves).collect();
+    let all = ready.previews.iter().flat_map(moves).collect();
     if !check(&all, None).blocks_games() {
         return;
     }
