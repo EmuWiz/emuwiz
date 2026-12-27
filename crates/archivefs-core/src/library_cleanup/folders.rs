@@ -907,12 +907,42 @@ fn run_parts(
         )?;
         return Ok(done);
     }
-    if let Some(plan) = retire_plan {
+    if let Some(mut plan) = retire_plan {
         progress(super::CleanupProgress {
             done: 0,
             total: retiring,
             step: "Removing old records (kept in the receipt for Undo)",
         });
+        // Combining changed the library, so the plan made before it is out
+        // of date: plan the very same records again, and go on only if that
+        // removes exactly them (anything else: nothing is removed).
+        if done.combined > 0 {
+            let chosen: Vec<i64> = plan.removable().map(|e| e.archive_id).collect();
+            let again = db
+                .preview_retire_chosen_records(&places.library_roots, &chosen)
+                .map_err(|e| e.to_string())
+                .and_then(|again| {
+                    let same = again
+                        .removable()
+                        .map(|e| e.archive_id)
+                        .collect::<BTreeSet<_>>()
+                        == chosen.iter().copied().collect();
+                    same.then_some(again).ok_or_else(|| {
+                        "the library changed while combining; look again".to_string()
+                    })
+                });
+            match again {
+                Ok(again) => plan = again,
+                Err(why) => {
+                    stop(
+                        &mut receipt,
+                        &mut done,
+                        format!("Old records were not removed: {why}. Nothing else was changed."),
+                    )?;
+                    return Ok(done);
+                }
+            }
+        }
         match db.apply_forget_confirmed_missing(&plan) {
             Ok(result) => {
                 done.retired = result.forgotten;
