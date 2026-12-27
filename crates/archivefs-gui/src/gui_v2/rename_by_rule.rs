@@ -477,7 +477,7 @@ pub(super) type CoverPainter<'a> =
 pub(super) struct RuleState {
     /// Names suggested for games no catalogue verified, and the ones turned
     /// down. Never identity, never saved.
-    pub(super) suggestions: suggestions::Suggestions,
+    suggestions: suggestions::Suggestions,
     pub kind: RuleKind,
     pub filter: RowFilter,
     /// List only this system; empty lists all.
@@ -3326,7 +3326,7 @@ mod tests {
         card_frame(&ctx, &mut state, Vec::new());
         let (output, _) = card_frame(&ctx, &mut state, Vec::new());
         assert_eq!(
-            all_text_rects(&output, "Move it to Xbox 360").len(),
+            all_text_rects(&output, "Move it to Microsoft Xbox 360").len(),
             1,
             "offered once: on the misfiled game only"
         );
@@ -3335,7 +3335,7 @@ mod tests {
             "the evidence is named"
         );
 
-        click(&ctx, &mut state, "Move it to Xbox 360");
+        click(&ctx, &mut state, "Move it to Microsoft Xbox 360");
         assert_eq!(
             state.system_asked,
             Some(other_system::SystemAsk::Move {
@@ -3348,7 +3348,7 @@ mod tests {
         state.moved_system.insert(misfiled.clone(), "Xbox360");
         card_frame(&ctx, &mut state, Vec::new());
         let (output, _) = card_frame(&ctx, &mut state, Vec::new());
-        assert!(text_rect(&output, "Moved to Xbox 360.").is_some());
+        assert!(text_rect(&output, "Moved to Microsoft Xbox 360.").is_some());
         assert!(text_rect(&output, "Move it to").is_none());
         click(&ctx, &mut state, "Undo the move");
         assert_eq!(

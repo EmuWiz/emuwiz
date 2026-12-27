@@ -45,7 +45,10 @@ pub struct SourceRecordsRemoved {
     pub receipt_path: Option<PathBuf>,
 }
 
-const ASSOCIATED: [(&str, fn(&mut RelatedRows) -> &mut usize); 5] = [
+/// One associated table, and where its count goes in [`RelatedRows`].
+type Associated = (&'static str, fn(&mut RelatedRows) -> &mut usize);
+
+const ASSOCIATED: [Associated; 5] = [
     ("screenscraper_enrichments", |r| {
         &mut r.screenscraper_enrichments
     }),
@@ -82,6 +85,7 @@ impl Database {
             &archives,
             &crate::catalogue_supersession::rename_history(&self.path),
             Some(&configured),
+            &self.reconciliation_row_hashes()?,
         );
         let paths: HashMap<i64, &PathBuf> = archives
             .iter()
@@ -90,11 +94,11 @@ impl Database {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for id in all {
-            match successors.get(&id) {
+            match successors.get(&id).filter(|found| found.grade.protects()) {
                 Some(found) => kept.push(KeptElsewhere {
                     archive_id: id,
                     path: paths.get(&id).map(|p| (*p).clone()).unwrap_or_default(),
-                    reason: format!("{}: {}", found.grade.describe(), found.evidence.describe()),
+                    reason: found.reason(),
                 }),
                 None => removed.push(id),
             }

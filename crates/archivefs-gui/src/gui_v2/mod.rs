@@ -350,12 +350,25 @@ fn catch_up_follows_in_background() {
 /// whether what kept the rest waiting (an open ES-DE or RetroArch, a folder
 /// that may not be changed) is over, and finishes that too. Nothing is tried
 /// again while its reason is unchanged.
+/// Set once the first library read has ended, so start-up work that would
+/// compete with it for the disks waits until the library is on screen.
+static LIBRARY_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn finish_waiting_follows_when_possible() {
     use archivefs_core::dat::rom_organisation::follow_waiting::due;
     if cfg!(test) {
         return;
     }
     std::thread::spawn(|| {
+        // The library is shown first: these follows read and write the same
+        // disks, so they start once the first load has ended (or after ten
+        // minutes, so a load that never ends does not hold them back).
+        let waited = std::time::Instant::now();
+        while !LIBRARY_SHOWN.load(std::sync::atomic::Ordering::Acquire)
+            && waited.elapsed() < Duration::from_secs(600)
+        {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let mut starting = true;
         loop {
             if let Ok(journal) =
@@ -4061,6 +4074,7 @@ impl App {
                                 }
                                 Payload::Library(library) => {
                                     self.library_loaded(id, library);
+                                    LIBRARY_SHOWN.store(true, std::sync::atomic::Ordering::Release);
                                     // The library changed (a scan, a confirmation,
                                     // an Undo): the folder preview and any error
                                     // it showed are read again, ticks kept.

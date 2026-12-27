@@ -558,6 +558,7 @@ impl Database {
                 &archives,
                 &crate::catalogue_supersession::rename_history(&self.path),
                 Some(&configured),
+                &self.reconciliation_row_hashes()?,
             )
         };
         let mut counts = ForgetMissingCounts::default();
@@ -758,15 +759,29 @@ impl Database {
                     MissingClassification::ConfirmedMissing
                     | MissingClassification::RemovedSourceAbsent,
                     None,
-                ) if successors.contains_key(&a.id) => {
+                ) if successors
+                    .get(&a.id)
+                    .is_some_and(|found| found.grade.protects()) =>
+                {
                     let found = &successors[&a.id];
+                    let class = if found.grade
+                        == crate::catalogue_supersession::SuccessorGrade::Ambiguous
+                    {
+                        MissingClassification::ReviewRequired
+                    } else {
+                        MissingClassification::PossiblyMoved
+                    };
                     (
-                        MissingClassification::PossiblyMoved,
-                        format!(
-                            "{}: {}; review it as a move, not a removal",
-                            found.grade.describe(),
-                            found.evidence.describe()
-                        ),
+                        class,
+                        format!("{}; review it as a move, not a removal", found.reason()),
+                        None,
+                    )
+                }
+                (class, None) if successors.contains_key(&a.id) => {
+                    // Weak or contradicted: said beside the reason, nothing more.
+                    (
+                        class,
+                        format!("{reason} ({})", successors[&a.id].reason()),
                         None,
                     )
                 }

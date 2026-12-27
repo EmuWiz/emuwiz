@@ -175,6 +175,7 @@ fn remove_with_hooks(
             &archives,
             &crate::catalogue_supersession::rename_history(&database),
             Some(&configured),
+            &db.reconciliation_row_hashes()?,
         )
     };
     // Reserve the writer BEFORE reading any source, row or generation evidence.
@@ -190,11 +191,10 @@ fn remove_with_hooks(
     let mut ids = Vec::with_capacity(targets.len());
     for target in targets {
         let id = resolve_target(&tx, target)?;
-        if let Some(found) = successors.get(&id) {
+        if let Some(found) = successors.get(&id).filter(|found| found.grade.protects()) {
             return Err(refused(format!(
-                "archive id {id} may have moved ({}: {}); review it as a move, not a removal",
-                found.grade.describe(),
-                found.evidence.describe()
+                "archive id {id} may have moved ({}); review it as a move, not a removal",
+                found.reason()
             )));
         }
         if !ids.contains(&id) {

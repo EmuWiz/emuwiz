@@ -488,6 +488,13 @@ impl Database {
         Ok(losses)
     }
 
+    /// [`Self::sudden_losses`] without looking at where they are: every place
+    /// is `MaybeNotConnected`. For the Library load, which needs only which
+    /// folders lost games; looking at places goes over every source again.
+    pub fn sudden_losses_without_places(&self) -> Result<Vec<SuddenLoss>> {
+        Ok(unconfirmed_losses(&self.connection, &self.path, None)?.losses)
+    }
+
     /// Sets each loss's [`LossPlace`] from what is at its folder now.
     pub(super) fn look_at_loss_places(&self, losses: &mut [SuddenLoss]) -> Result<()> {
         if losses.is_empty() {

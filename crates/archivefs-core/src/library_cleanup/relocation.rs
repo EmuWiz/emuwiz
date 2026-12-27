@@ -94,7 +94,7 @@ pub struct Relocation {
     pub contradicted: usize,
 }
 
-fn same_hash(a: &[StrongHash], b: &[StrongHash]) -> Option<bool> {
+pub(crate) fn same_hash(a: &[StrongHash], b: &[StrongHash]) -> Option<bool> {
     let mut compared = false;
     for left in a {
         for right in b {

@@ -66,11 +66,6 @@ pub(super) enum GameOutcome {
 }
 
 impl GameOutcome {
-    /// The row's plain sentence.
-    pub fn row_text(&self) -> String {
-        self.row_text_for(None)
-    }
-
     /// The row's sentence for a game of `system`. A game not found in the
     /// lists of the system it was checked against is not proven absent: the
     /// game may belong to another system, so the words never say "any".
@@ -743,7 +738,7 @@ mod tests {
     #[test]
     fn a_game_an_unchosen_list_names_says_which_list() {
         let one = GameOutcome::InUnusedCatalogue(vec!["Amiga CD32 - Coverdiscs".into()]);
-        let text = one.row_text();
+        let text = one.row_text_for(None);
         assert!(
             text.contains(
                 "\u{201c}Amiga CD32 - Coverdiscs\u{201d} is an installed list you have not chosen"
@@ -849,14 +844,14 @@ mod tests {
             checks
                 .outcome_of(&missing)
                 .unwrap()
-                .row_text()
+                .row_text_for(None)
                 .contains("no catalogue is set up")
         );
         assert!(
             checks
                 .outcome_of(&none)
                 .unwrap()
-                .row_text()
+                .row_text_for(None)
                 .starts_with("Checked: not found in the lists for its system")
         );
         assert_eq!(
