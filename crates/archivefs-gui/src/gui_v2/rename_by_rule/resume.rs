@@ -528,6 +528,9 @@ impl App {
                 Ok(()) => {
                     self.interrupted_renames.remove(index);
                     self.interrupted_rename_shown = 0;
+                    // The notice that sent the person here goes with it.
+                    let rest = std::mem::take(&mut self.interrupted_renames);
+                    self.interrupted_renames_read(rest);
                     "Left as it is. Undo stays available in History.".into()
                 }
                 Err(why) => format!("That could not be remembered ({why}); nothing was changed."),

@@ -900,3 +900,42 @@ fn undo_until_retroarch_closed(state: &mut RuleState) {
     }
     panic!("RetroArch never closed");
 }
+
+/// The Undo that stays in History finishes one that was stopped, with no
+/// library folder set, for a rename of several parts and of one.
+#[test]
+fn history_finishes_a_stopped_undo_without_a_library_folder() {
+    for chunk in [2, 50] {
+        let (f, games) = library();
+        let before = tree(&f.root);
+        let mut state = previewed(&f, &games);
+        state.apply_chunk = chunk;
+        state.start_apply();
+        wait(&mut state);
+        let in_the_way = f.root.join("nes/a_X.nes");
+        std::fs::write(&in_the_way, b"someone else's file").unwrap();
+        undo_until_retroarch_closed(&mut state);
+        assert!(state.undo_unfinished, "{:?}", state.message);
+        std::fs::remove_file(&in_the_way).unwrap();
+
+        let (journals, _) = list_journals(&journal(&f));
+        let stopped = journals
+            .iter()
+            .find(|t| {
+                t.state == archivefs_core::dat::rename_apply::TransactionState::RollbackFailed
+            })
+            .unwrap();
+        for _ in 0..600 {
+            let mut page = crate::rom_organisation_page::RomOrganisationPageState::default();
+            page.configure_for_test(f.root.clone(), journal(&f));
+            page.clear_root_for_test();
+            page.select_history_transaction(stopped);
+            page.rollback();
+            if !another_test_runs_retroarch(page.error().unwrap_or_default()) {
+                assert_eq!(page.error(), None, "parts of {chunk}");
+                break;
+            }
+        }
+        assert_eq!(tree(&f.root), before, "parts of {chunk}");
+    }
+}
