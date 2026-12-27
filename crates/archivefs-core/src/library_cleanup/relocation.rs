@@ -287,7 +287,7 @@ pub(crate) fn load_rows(db: &crate::Database) -> crate::Result<Loaded> {
 
 /// [`load_rows`] for the given record ids only.
 pub(crate) fn load_rows_by_id(db: &crate::Database, ids: &[i64]) -> crate::Result<Loaded> {
-    let hashes = db.reconciliation_row_hashes()?;
+    let hashes = db.reconciliation_row_hashes_for(ids)?;
     let sources = db.reconciliation_sources()?;
     let active: HashSet<i64> = sources
         .iter()
@@ -298,7 +298,7 @@ pub(crate) fn load_rows_by_id(db: &crate::Database, ids: &[i64]) -> crate::Resul
         .into_iter()
         .map(|source| (source.id, source.path))
         .collect();
-    let guessed = db.folder_guessed_platform_ids()?;
+    let guessed = db.folder_guessed_platform_ids_for(ids)?;
     let rows = db
         .records_by_id_without_reports(ids)?
         .into_iter()

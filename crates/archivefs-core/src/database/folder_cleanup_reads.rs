@@ -168,4 +168,25 @@ impl Database {
             .query_row("SELECT MAX(id) FROM scan_runs", [], |row| row.get(0))
             .expect("a scan ran")
     }
+
+    /// Which of these records had their system taken from the folder name.
+    pub(crate) fn folder_guessed_platform_ids_for(&self, ids: &[i64]) -> Result<HashSet<i64>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT EXISTS (SELECT 1 FROM platform_assignments \
+                 WHERE archive_id = ?1 AND is_current = 1 AND source = 'folder_alias')",
+            )
+            .map_err(|error| db_error("read how a game's system was chosen", error))?;
+        let mut out = HashSet::new();
+        for id in ids {
+            if statement
+                .query_row([id], |row| row.get::<_, bool>(0))
+                .map_err(|error| db_error("read how a game's system was chosen", error))?
+            {
+                out.insert(*id);
+            }
+        }
+        Ok(out)
+    }
 }
