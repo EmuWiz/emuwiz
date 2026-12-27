@@ -624,6 +624,7 @@ pub fn apply_safe_matches(
             entry.platform = Some(item.platform.to_string());
             entry.platform_recognised_from = Some(item.header_name.clone());
             entry.platform_chosen_by_person = false;
+            entry.platform_from_suggestion = false;
             entry.automatic_system_declined = false;
             entry.recognition_receipt = Some(RecognitionReceipt {
                 batch: batch.clone(),

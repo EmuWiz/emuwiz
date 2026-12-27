@@ -525,10 +525,18 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
         assert!(said.contains(part), "{said}");
     }
     assert!(page.not_added()[0].contains("Altos - Systems"));
+    // A new catalogue that took an older one's place carries its id now, so
+    // what stayed is told by who the entry belongs to, not by its id.
     let stay: Vec<&str> = page
         .saved
         .entries()
         .iter()
+        .filter(|entry| {
+            entry
+                .ownership
+                .imported_tosec_release_pack()
+                .is_none_or(|(owner, _)| owner != pack.pack_id)
+        })
         .map(|entry| entry.id.as_str())
         .filter(|id| id.starts_with("earlier") || *id == "own")
         .collect();

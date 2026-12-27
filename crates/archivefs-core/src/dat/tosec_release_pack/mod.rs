@@ -2294,12 +2294,24 @@ fn register_dats_keeping(
                     tosec_header_name: imported.system_name.clone(),
                     tosec_version: imported.upstream_version.clone(),
                 };
-                let id = registration_id(pack, dat);
                 let absolute_text = absolute.to_string_lossy().into_owned();
                 let ownership = DatSourceOwnership::ImportedTosecReleasePack {
                     pack_id: pack.pack_id.clone(),
                     relative_path: dat.relative_path.clone(),
                 };
+                // An entry of this pack and path keeps the id it has: an
+                // update may have given it the id of the catalogue it took
+                // over (see supersede_pack_registrations), which saved matches
+                // name.
+                let id = sources
+                    .sources
+                    .iter()
+                    .flatten()
+                    .find(|existing| existing.ownership == ownership)
+                    .map_or_else(
+                        || registration_id(pack, dat),
+                        |existing| existing.id.clone(),
+                    );
                 let existing = sources
                     .sources
                     .iter()
@@ -2379,6 +2391,7 @@ fn register_dats_keeping(
                     platform_recognised_batch: None,
                     platform_recognised_platform: None,
                     platform_set_by: None,
+                    platform_set_from: None,
                     platform_automatic_declined: None,
                     origin: Some(provenance.summary()),
                     added_unix_seconds: Some(now_unix_seconds),
@@ -2460,12 +2473,31 @@ fn register_dats_keeping(
             let of = (entry.display_name.as_str(), path, entry.id.as_str());
             first_time.contains(&entry.id).then_some(of)
         }));
+        let mut took_over: BTreeMap<String, String> = BTreeMap::new();
         for from in &earlier {
             if let Some((_, path)) = from.ownership.imported_tosec_release_pack()
                 && let Some(id) = new.newer_version_of(&from.display_name, path)
                 && let Some(entry) = sources_list.iter_mut().find(|entry| entry.id == id)
             {
                 carry_choices(entry, from);
+                // A newer version that replaced a removed one keeps its id,
+                // so matches saved with the older one still name a catalogue
+                // in the list (see supersede_pack_registrations).
+                if outcome.removed.iter().any(|gone| gone.id == from.id) {
+                    took_over.insert(id.to_string(), from.id.clone());
+                }
+            }
+        }
+        for (new_id, old_id) in &took_over {
+            let taken = sources_list.iter().any(|entry| entry.id == *old_id);
+            if !taken && let Some(entry) = sources_list.iter_mut().find(|entry| entry.id == *new_id)
+            {
+                entry.id = old_id.clone();
+                for registered in &mut outcome.registered {
+                    if registered.entry.id == *new_id {
+                        registered.entry.id = old_id.clone();
+                    }
+                }
             }
         }
     }
@@ -2558,6 +2590,18 @@ pub fn supersede_pack_registrations(
     for (old, new) in &replaced {
         let old = list[*old].clone();
         carry_choices(&mut list[*new], &old);
+    }
+    // The newer catalogue takes over the older one's id as well, so that the
+    // matches saved with the older one still name a catalogue in the list:
+    // they are then "catalogue changed, check again" against it instead of
+    // matches whose catalogue is gone, which counted their games as having
+    // no list at all. When several older ones are replaced by one newer
+    // catalogue, the first keeps its id; the others go as before.
+    let mut adopted = BTreeSet::new();
+    for (old, new) in &replaced {
+        if adopted.insert(*new) {
+            list[*new].id = list[*old].id.clone();
+        }
     }
     let mut place = 0..;
     list.retain(|_| {

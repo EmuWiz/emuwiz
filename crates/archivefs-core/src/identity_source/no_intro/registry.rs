@@ -291,6 +291,7 @@ pub fn carry_over_pack_choices(
         let (platform, by_person, declined) = choice(first);
         entry.platform = platform;
         entry.platform_chosen_by_person = by_person;
+        entry.platform_from_suggestion = false;
         entry.automatic_system_declined = declined;
     }
     if same.iter().all(|old| switched_off(old)) {

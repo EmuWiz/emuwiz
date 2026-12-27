@@ -347,6 +347,7 @@ impl DatSourcesPageState {
                     declined_before: entry.automatic_system_declined || replaces,
                 });
                 entry.set_platform_by_person(Some(system.clone()));
+                entry.platform_from_suggestion = true;
             } else if let Some(entry) = self.saved.get(id) {
                 left.push(entry.display_name.clone());
             } else {
