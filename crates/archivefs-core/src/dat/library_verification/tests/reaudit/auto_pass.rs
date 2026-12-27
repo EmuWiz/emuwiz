@@ -1115,7 +1115,11 @@ fn a_one_game_check_that_settles_nothing_holds_only_for_this_file_and_catalogue(
         let totals = f.check_one(11, "unknown.tap");
         assert_eq!((totals.saved, totals.unchecked.len()), (0, 1), "{totals:?}");
         assert_eq!(f.checked_without_result(11, "unknown.tap"), Some(true));
-        assert_eq!(f.indexed(11, "unknown.tap"), Some(true), "the page's index agrees");
+        assert_eq!(
+            f.indexed(11, "unknown.tap"),
+            Some(true),
+            "the page's index agrees"
+        );
         f
     };
     let f = unsure();
