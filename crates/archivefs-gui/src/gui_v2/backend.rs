@@ -1596,6 +1596,7 @@ pub(super) fn execute(
             let mut scan_note = None;
             let mut scan_stopped_at = None;
             let mut scan_stopped = None;
+            let scan_started_at = archivefs_core::library_cleanup::folders::clock_now();
             let scan_warning = if scan {
                 let mut send = |progress| {
                     let _ = answers.send(Event::Progress { id, progress });
@@ -1617,6 +1618,20 @@ pub(super) fn execute(
                 });
                 let note = summary.as_ref().and_then(scan_mount_note);
                 scan_note = note;
+                // Proven moves among what this scan changed are combined by
+                // themselves; only after a scan that finished and that both
+                // found new games and marked some missing.
+                if scan_stopped_at.is_none()
+                    && let Some(done) = summary.as_ref()
+                    && done.counts.archives_added > 0
+                    && done.counts.archives_missing > 0
+                    && let Some(said) = reconcile_after_scan(&scan_started_at, &cancel)
+                {
+                    scan_note = Some(match scan_note {
+                        Some(note) => format!("{note}\n{said}"),
+                        None => said,
+                    });
+                }
                 summary.as_ref().and_then(scan_warning_text)
             } else {
                 None
@@ -2527,6 +2542,68 @@ fn member_keys_for(
 /// The Activity/notice text for a scan that saved but left folders, or
 /// archive mounts inside them, partly or wholly unread. Names the first real
 /// reason: "reconnect the drive" is wrong when the drive is present.
+/// Set when an automatic reconciliation failed: no further one this session.
+static RECONCILE_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// After a finished scan: combines the proven moves among what it changed
+/// (`archivefs_core::library_cleanup::folders::reconcile_proven_moves_after_scan`).
+/// What to tell the person, if anything was done or it failed.
+fn reconcile_after_scan(
+    scan_started_at: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    use archivefs_core::library_cleanup::folders;
+    use std::sync::atomic::Ordering;
+    if RECONCILE_STOPPED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let result = (|| -> Result<Option<folders::FolderCleanup>, String> {
+        let places = folders::Places::live()?;
+        let mut db = archivefs_core::Database::open_existing(
+            default_database_path().map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        folders::reconcile_proven_moves_after_scan(
+            &mut db,
+            &archivefs_core::bounded_paths::PathGate::new(),
+            &places,
+            scan_started_at,
+            cancel,
+        )
+        .map_err(|error| error.to_string())
+    })();
+    match result {
+        Ok(None) => None,
+        Ok(Some(done)) if done.stopped.is_none() => Some(format!(
+            "{} moved by EmuWiz or with the same checksum {} combined with {} new place. \
+             Undo is in History, under Library clean-ups.",
+            if done.combined == 1 {
+                "1 game".to_string()
+            } else {
+                format!("{} games", done.combined)
+            },
+            if done.combined == 1 { "was" } else { "were" },
+            if done.combined == 1 { "its" } else { "their" },
+        )),
+        Ok(Some(done)) => {
+            RECONCILE_STOPPED.store(true, Ordering::Relaxed);
+            Some(format!(
+                "Combining moved games stopped: {}. What was done can be undone in History; \
+                 EmuWiz will not try again until it is restarted.",
+                done.stopped.unwrap_or_default()
+            ))
+        }
+        Err(why) => {
+            RECONCILE_STOPPED.store(true, Ordering::Relaxed);
+            log::warn!("gui_v2 library: combining proven moves after the scan failed: {why}");
+            Some(format!(
+                "Moved games could not be combined after the scan ({why}). Anything done can be \
+                 undone in History; EmuWiz will not try again until it is restarted."
+            ))
+        }
+    }
+}
+
 pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) -> Option<String> {
     let mut parts = Vec::new();
     let folder_errors = &summary.folder_errors;

@@ -297,7 +297,10 @@ fn proven_pairs(db: &Database, gate: &PathGate) -> Result<Vec<Pair>> {
         ) else {
             continue;
         };
-        if new_first >= old_last {
+        // A copy that existed beside the old file is a separate copy whose
+        // twin was deleted, not a move: seen present in one scan with it, or
+        // first seen before the old one was last seen.
+        if new_first >= old_last && !db.seen_present_in_one_scan(pair.old, pair.twin)? {
             kept.push(pair);
         }
     }
@@ -522,6 +525,9 @@ struct Receipt {
     empty: Option<(PartState, String, usize)>,
     #[serde(default)]
     stopped: Option<String>,
+    /// Run by EmuWiz after a scan (proven moves only), not by the person.
+    #[serde(default)]
+    automatic: bool,
     undone: bool,
 }
 
@@ -627,10 +633,43 @@ pub fn clean_up_folders(
         Some(plan)
     };
 
+    let folders = picked.iter().map(|row| row.folder.clone()).collect();
+    run_parts(
+        db,
+        places,
+        folders,
+        combine,
+        retire_plan,
+        empty,
+        false,
+        progress,
+        cancel,
+    )
+}
+
+/// The parts of a clean-up, in order, each recorded as it completes: one
+/// verified backup when records change, the receipt, combine, retire, empty
+/// folders. `automatic`: run by EmuWiz after a scan, not by the person.
+#[allow(clippy::too_many_arguments)]
+fn run_parts(
+    db: &mut Database,
+    places: &Places,
+    folders: Vec<PathBuf>,
+    combine: Vec<Pair>,
+    retire_plan: Option<crate::catalogue_health::ForgetMissingPlan>,
+    empty: Vec<EmptyFolder>,
+    automatic: bool,
+    progress: &mut dyn FnMut(super::CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<FolderCleanup> {
+    let wants_records = !combine.is_empty() || retire_plan.is_some();
+    let retiring = retire_plan
+        .as_ref()
+        .map_or(0, |plan| plan.removable().count());
     let backup = if wants_records {
         progress(super::CleanupProgress {
             done: 0,
-            total: combine.len() + retire.len() + empty.len(),
+            total: combine.len() + retiring + empty.len(),
             step: "Making a safe copy of your library database",
         });
         Some(
@@ -657,7 +696,8 @@ pub fn clean_up_folders(
         created_at: crate::database::now_utc_string(),
         database_path: db.path().to_path_buf(),
         backup: backup.clone(),
-        folders: picked.iter().map(|row| row.folder.clone()).collect(),
+        folders,
+        automatic,
         combine: (!combine.is_empty()).then_some((PartState::Planned, None, 0)),
         retire: retire_plan
             .as_ref()
@@ -727,7 +767,7 @@ pub fn clean_up_folders(
     if let Some(plan) = retire_plan {
         progress(super::CleanupProgress {
             done: 0,
-            total: retire.len(),
+            total: retiring,
             step: "Removing old records (kept in the receipt for Undo)",
         });
         match db.apply_forget_confirmed_missing(&plan) {
@@ -784,6 +824,63 @@ pub fn clean_up_folders(
     Ok(done)
 }
 
+/// The library's clock, in the form its records use: take it before a scan
+/// and pass it to [`reconcile_proven_moves_after_scan`].
+pub fn clock_now() -> String {
+    crate::database::now_utc_string()
+}
+
+/// After a scan: combines the proven moves among the records that scan
+/// changed, by itself. Proven only (EmuWiz's rename history or the same
+/// stored checksum, exactly one current record, first seen no earlier than
+/// the old one was last seen, so a separate copy is never taken for a move),
+/// and only where the old record was marked missing, or the current one first
+/// seen, at or after `scan_started_at`. Nothing uncertain is touched: those
+/// stay in the folder clean-up for the person. One History entry with one
+/// Undo; `None` when there was nothing to do. Reads the library's records,
+/// never game files.
+pub fn reconcile_proven_moves_after_scan(
+    db: &mut Database,
+    gate: &PathGate,
+    places: &Places,
+    scan_started_at: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<FolderCleanup>> {
+    let mut pairs = Vec::new();
+    for pair in proven_pairs(db, gate)? {
+        let old_marked = db.record_marked_missing_at(pair.old)?;
+        let twin_first = db
+            .record_place_and_seen(pair.twin)?
+            .map(|(_, first, _)| first);
+        let changed_now =
+            |when: &Option<String>| when.as_deref().is_some_and(|when| when >= scan_started_at);
+        if changed_now(&old_marked) || changed_now(&twin_first) {
+            pairs.push(pair);
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let mut folders = BTreeSet::new();
+    for pair in &pairs {
+        if let Some((path, _, _)) = db.record_place_and_seen(pair.old)? {
+            folders.insert(path.parent().map(Path::to_path_buf).unwrap_or(path));
+        }
+    }
+    run_parts(
+        db,
+        places,
+        folders.into_iter().collect(),
+        pairs,
+        None,
+        Vec::new(),
+        true,
+        &mut |_| {},
+        cancel,
+    )
+    .map(Some)
+}
+
 /// One folder clean-up, for History.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderCleanupRun {
@@ -794,6 +891,8 @@ pub struct FolderCleanupRun {
     pub retired: usize,
     pub empty_folders: usize,
     pub stopped: Option<String>,
+    /// Run by EmuWiz after a scan (proven moves only).
+    pub automatic: bool,
     pub undone: bool,
 }
 
@@ -824,6 +923,7 @@ pub fn folder_cleanups(database: &Path) -> Vec<FolderCleanupRun> {
                 retired: receipt.retire.as_ref().map_or(0, |part| part.3),
                 empty_folders: receipt.empty.as_ref().map_or(0, |part| part.2),
                 stopped: receipt.stopped.clone(),
+                automatic: receipt.automatic,
                 undone: receipt.undone,
                 receipt: path,
             })

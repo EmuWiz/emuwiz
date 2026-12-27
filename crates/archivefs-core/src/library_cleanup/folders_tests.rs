@@ -401,3 +401,110 @@ fn undo_names_empty_folders_it_could_not_make_again() {
     );
     assert!(!folder_cleanups(lib.db.path())[0].undone);
 }
+
+/// After a scan, EmuWiz combines by itself the proven moves that scan
+/// changed, and nothing else: the games moved by hand (name and size only)
+/// and the deleted ones stay for the person's clean-up. One History entry
+/// marked automatic, one Undo. A second run finds nothing to do.
+#[test]
+fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let digest_before = super::super::tests::content_digest(&lib.db);
+    // Every record of the fixture's second scan counts as changed by it.
+    let since = "0000-00-00T00:00:00Z";
+    let done = reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since, &cancel)
+        .unwrap()
+        .expect("the game EmuWiz renamed is combined");
+    assert_eq!(
+        (done.combined, done.retired, done.folders_removed),
+        (1, 0, 0)
+    );
+    assert_eq!(done.stopped, None);
+    assert_eq!(records(&lib.db), 11);
+    let runs = folder_cleanups(lib.db.path());
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].automatic);
+    // The uncertain ones are still offered to the person.
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    assert_eq!(row(&list, &lib.games.join("old-name")).retire_count(), 3);
+    assert_eq!(row(&list, &lib.games.join("gone")).retire_count(), 2);
+    // Nothing more to do.
+    assert!(
+        reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since, &cancel)
+            .unwrap()
+            .is_none()
+    );
+    // A scan earlier than everything here changed nothing new: nothing to do.
+    undo_folder_cleanup(&mut lib.db, &lib.places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
+    assert!(
+        reconcile_proven_moves_after_scan(
+            &mut lib.db,
+            &gate,
+            &lib.places,
+            "9999-12-31T23:59:59Z",
+            &cancel
+        )
+        .unwrap()
+        .is_none(),
+        "only what the scan changed is looked at"
+    );
+}
+
+/// A copy that existed beside the old file (both seen in one scan) is a
+/// separate copy whose twin was deleted, not a move: never combined, even
+/// when EmuWiz's rename history names it.
+#[test]
+fn a_separate_copy_is_never_combined_as_a_move() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(&games).unwrap();
+    let (old, copy) = (games.join("pacman.zip"), games.join("Pac-Man (World).zip"));
+    fs::write(&old, "a game").unwrap();
+    fs::write(&copy, "a game").unwrap();
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    fs::remove_file(&old).unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    let journals = root.join(RENAME_TRANSACTIONS_DIRECTORY);
+    let record: crate::dat::rename_apply::model::RenameTransaction =
+        serde_json::from_value(serde_json::json!({
+            "transaction_id": "1-0", "plan_generation": 0, "created_at_unix": 1,
+            "source_scan_root": games, "state": "applied",
+            "entries": [{
+                "source_path": old, "destination_path": copy,
+                "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
+                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "state": "applied"
+            }]
+        }))
+        .unwrap();
+    write_journal(&journals, &record).unwrap();
+    let places = Places {
+        library_roots: vec![games.clone()],
+        protected: Vec::new(),
+        journal_dir: journals,
+    };
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    assert!(
+        reconcile_proven_moves_after_scan(&mut db, &gate, &places, "0000", &cancel)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(records(&db), 2);
+    let list = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();
+    assert!(
+        list.rows.iter().all(|row| row.combine_count() == 0),
+        "{list:#?}"
+    );
+}

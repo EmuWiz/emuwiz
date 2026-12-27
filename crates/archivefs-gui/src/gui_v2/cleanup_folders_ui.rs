@@ -260,10 +260,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             state.looked_at.load(Ordering::Relaxed)
                         ));
                     });
-                    if ui.button("Stop").clicked() {
-                        if let Some(cancel) = &state.cancel {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
+                    if ui.button("Stop").clicked()
+                        && let Some(cancel) = &state.cancel
+                    {
+                        cancel.store(true, Ordering::Relaxed);
                     }
                 }
                 Stage::List => {
@@ -359,10 +359,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             None => ui.label("Working…"),
                         };
                     });
-                    if ui.button("Stop after this step").clicked() {
-                        if let Some(cancel) = &state.cancel {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
+                    if ui.button("Stop after this step").clicked()
+                        && let Some(cancel) = &state.cancel
+                    {
+                        cancel.store(true, Ordering::Relaxed);
                     }
                 }
                 Stage::Done(done) => {
@@ -550,14 +550,22 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
 pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
     for run in runs {
         ui.horizontal(|ui| {
-            let mut text = format!(
-                "{}: folder clean-up of {}: {} combined, {} removed, {} empty folders removed",
-                run.created_at,
-                plural(run.folders, "folder", "folders"),
-                run.combined,
-                run.retired,
-                run.empty_folders
-            );
+            let mut text = if run.automatic {
+                format!(
+                    "{}: after a scan, EmuWiz combined {} (proven by its rename history or the same checksum)",
+                    run.created_at,
+                    plural(run.combined, "moved game with its new place", "moved games with their new place")
+                )
+            } else {
+                format!(
+                    "{}: folder clean-up of {}: {} combined, {} removed, {} empty folders removed",
+                    run.created_at,
+                    plural(run.folders, "folder", "folders"),
+                    run.combined,
+                    run.retired,
+                    run.empty_folders
+                )
+            };
             if run.stopped.is_some() {
                 text.push_str(" (stopped part-way)");
             }

@@ -67,4 +67,32 @@ impl Database {
             .optional()
             .map_err(|error| db_error("read when a game was seen", error))
     }
+
+    /// When a record was marked missing, if it is.
+    pub(crate) fn record_marked_missing_at(&self, id: i64) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT last_verified_missing_at FROM archives WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(|error| db_error("read when a game was marked missing", error))
+    }
+
+    /// Whether one scan saw both records present: then both files existed at
+    /// once, and the newer one is a separate copy, not the old one moved.
+    pub(crate) fn seen_present_in_one_scan(&self, a: i64, b: i64) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM archive_scan_observations x \
+                 JOIN archive_scan_observations y ON y.scan_run_id = x.scan_run_id \
+                 WHERE x.archive_id = ?1 AND y.archive_id = ?2 \
+                 AND x.observation <> 'missing' AND y.observation <> 'missing')",
+                [a, b],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("compare when two games were seen", error))
+    }
 }
