@@ -645,20 +645,26 @@ pub(crate) fn observe_owned(
 /// [`path_probe::BoundRoot::probe_row`] (the link object reached with the strict
 /// owned lookup, remote storage only through the resolver's checks) and the
 /// real object must be the expected kind.
+/// `nested`: `root` is a nested mount inside a game folder, not the game
+/// folder itself.
 pub(crate) fn owned_link_row(
     root: &Path,
     identity: Option<(u64, u64)>,
     path: &Path,
     directory: bool,
+    nested: bool,
 ) -> bool {
     if !path.starts_with(root) || path == root {
         return false;
     }
-    let Some(bound) = path_probe::BoundRoot::open(root) else {
+    let Some(mut bound) = path_probe::BoundRoot::open(root) else {
         return false;
     };
     if Some(bound.identity) != identity {
         return false;
+    }
+    if nested {
+        bound = bound.nested_mount();
     }
     let mut links = crate::scan_links::LinkResolver::live(None);
     links.trust_mount_of(root);

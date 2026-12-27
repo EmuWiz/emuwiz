@@ -9163,6 +9163,14 @@ pub(crate) fn revalidate_archive_within(
         ),
     };
     let root = catalogue_health::BoundRoot::open(owner)
+        .map(|root| {
+            // A nested mount is never where a system folder link sits.
+            if owner_mount.is_some() {
+                root.nested_mount()
+            } else {
+                root
+            }
+        })
         .filter(|root| root.identity == owner_identity)
         // Inside a nested mount: the very instance settlement proved.
         .filter(|root| owner_mount.is_none_or(|expected| root.mount_id().ok() == Some(expected)))

@@ -198,6 +198,26 @@ fn the_moved_system_is_saved_stays_present_and_a_deleted_game_there_is_missing()
         away.system_folder_links_away,
         vec![(f.p("source/ps3"), f.p("fast/ps3"))]
     );
+    // Nothing on the drive that is away can be offered for removal, even
+    // when the person picks every record.
+    let ids: Vec<i64> = db.load_archives().unwrap().iter().map(|a| a.id).collect();
+    let one = db
+        .load_archives()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.absolute_path == f.p("source/ps3/One.zip"))
+        .unwrap()
+        .id;
+    let plan = db
+        .preview_retire_chosen_records(&[f.p("source")], &ids)
+        .unwrap();
+    assert!(
+        plan.removable().all(|entry| entry.archive_id != one),
+        "{:?}",
+        plan.removable()
+            .map(|e| &e.absolute_path)
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         rows(&db),
         vec![

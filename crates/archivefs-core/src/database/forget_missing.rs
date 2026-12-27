@@ -770,6 +770,7 @@ impl Database {
                                 *identity,
                                 &a.absolute_path,
                                 crate::archive_kind_is_directory_item(&a.archive_kind),
+                                false,
                             )
                         }) =>
                 {

@@ -13777,6 +13777,18 @@ fn scan_and_persist_folders_transaction(
     // Attention all show the same persisted figures.
     counts.skip_reasons = database.scan_run_skip_counts(scan_run_id)?;
 
+    // Offered as game folders of their own only when that is possible: a
+    // folder inside a game folder, or one that holds one, is never offered.
+    let game_folders: Vec<PathBuf> = database
+        .list_source_folders()?
+        .into_iter()
+        .map(|source| source.path)
+        .collect();
+    folder_links_not_followed.retain(|(_, target)| {
+        !game_folders
+            .iter()
+            .any(|folder| target.starts_with(folder) || folder.starts_with(target))
+    });
     Ok(ScanPersistSummary {
         scummvm: scummvm_report,
         scan_run_id,
@@ -14009,6 +14021,7 @@ fn persist_one_folder(
                 owner_identity,
                 &archive.path,
                 directory,
+                owner.is_some(),
             )
         {
             // Only a file safely seen to be gone, through the still bound and
@@ -19095,6 +19108,54 @@ mod tests {
         );
         assert!(summary.changed_during_scan.is_empty());
         assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
+    }
+
+    /// A system folder link pointed somewhere else between the listing and
+    /// the save: nothing of the other folder is saved as the game, and none
+    /// of its other files become rows.
+    #[test]
+    fn a_system_folder_link_retargeted_while_it_is_scanned_saves_nothing_of_the_new_place() {
+        let root = temp_dir("system-link-retargeted");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        let (first, second) = (root.join("fast/first"), root.join("fast/second"));
+        fs::create_dir_all(&source).unwrap();
+        write_archive_file(&first, "Game.zip", b"first");
+        write_archive_file(&second, "Game.zip", b"the second place, longer");
+        write_archive_file(&second, "Other.zip", b"other");
+        std::os::unix::fs::symlink(&first, source.join("ps3")).unwrap();
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        let game = |database: &Database| {
+            database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .find(|a| a.absolute_path == source.join("ps3/Game.zip"))
+                .map(|a| a.size_bytes)
+        };
+        assert_eq!(game(&database), Some(Some(5)), "saved through the link");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        write_archive_file(&first, "Game.zip", b"first, changed");
+        let link = source.join("ps3");
+        let to = second.clone();
+        rescan_with(&mut database, &config, move || {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&to, &link).unwrap();
+        });
+        assert_ne!(
+            game(&database),
+            Some(Some(24)),
+            "the other place's file is never saved as the game"
+        );
+        assert!(
+            database
+                .load_archives()
+                .unwrap()
+                .iter()
+                .all(|a| !a.absolute_path.ends_with("Other.zip")),
+            "nothing else of the other place became a row"
+        );
     }
 
     /// Only a game safely seen to be gone is set aside. A game replaced by a

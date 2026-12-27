@@ -291,6 +291,10 @@ fn folder_links_followed() -> bool {
 pub(crate) struct BoundRoot {
     file: File,
     path: PathBuf,
+    /// Opened on a nested mount inside a game folder, not on the game folder
+    /// itself: a link directly in it is not a system folder link (the scan
+    /// follows those only directly in a configured game folder).
+    nested: bool,
     pub(crate) identity: (u64, u64),
     pub(crate) binding: SourceRootBinding,
 }
@@ -309,9 +313,15 @@ impl BoundRoot {
         Ok(Self {
             file,
             path: path.to_path_buf(),
+            nested: false,
             identity: id,
             binding,
         })
+    }
+    /// This root is a nested mount inside a game folder (see `nested`).
+    pub(crate) fn nested_mount(mut self) -> Self {
+        self.nested = true;
+        self
     }
     /// The root's own path.
     pub(crate) fn path(&self) -> &Path {
@@ -419,6 +429,7 @@ impl BoundRoot {
             // otherwise a folder that has become a link proves nothing about
             // the games recorded under it.
             let system_folder = budget == LINKED_ROOT_BUDGET
+                && !self.nested
                 && crate::scan_links::is_system_folder_link(&prefix, &self.path);
             if !resolved.metadata.is_dir() || !(system_folder || folder_links_followed()) {
                 return None;
@@ -480,6 +491,7 @@ impl BoundRoot {
             // otherwise a folder that has become a link proves nothing about
             // the games recorded under it.
             let system_folder = budget == LINKED_ROOT_BUDGET
+                && !self.nested
                 && crate::scan_links::is_system_folder_link(&prefix, &self.path);
             if !resolved.metadata.is_dir() || !(system_folder || folder_links_followed()) {
                 return None;
