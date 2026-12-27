@@ -2108,6 +2108,42 @@ pub fn checked_without_result(
         }))
 }
 
+/// The last check without a result of every game, read once. A page of
+/// thousands of games asks this for each of them, which must not be one query
+/// (and one pass over every note) per game.
+pub struct CheckedWithoutResultIndex {
+    latest: std::collections::HashMap<i64, crate::database::DatRecheckAttempt>,
+}
+
+impl CheckedWithoutResultIndex {
+    pub fn load(database: &Database) -> crate::Result<Self> {
+        let mut latest: std::collections::HashMap<i64, crate::database::DatRecheckAttempt> =
+            std::collections::HashMap::new();
+        for note in database.dat_recheck_attempts()? {
+            match latest.get(&note.archive_id) {
+                Some(kept) if kept.attempted_at >= note.attempted_at => {}
+                _ => {
+                    latest.insert(note.archive_id, note);
+                }
+            }
+        }
+        Ok(Self { latest })
+    }
+
+    /// Same answer as [`checked_without_result`] for this game.
+    pub fn get(&self, archive_id: i64, path: &Path) -> Option<CheckedWithoutResult> {
+        let note = self.latest.get(&archive_id)?;
+        (note.path == path && !changed_since(path, &note.attempted_at)).then(|| {
+            CheckedWithoutResult {
+                date: note.attempted_at.chars().take(10).collect(),
+                settled: reason_is_definitive(&note.reason),
+                source_id: note.dat_source_id.clone(),
+                reason: note.reason.clone(),
+            }
+        })
+    }
+}
+
 /// How one game of a set is settled from what every catalogue of its
 /// system's set said (`seen`, in set order, one per catalogue).
 #[derive(Clone, Debug, PartialEq, Eq)]

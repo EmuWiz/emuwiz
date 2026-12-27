@@ -22,7 +22,9 @@ use archivefs_core::dat::catalogue_support::{
 };
 use archivefs_core::dat::game_check::{CatalogueSupply, CheckState, NextStep};
 use archivefs_core::dat::model::DatEcosystem;
-use archivefs_core::dat::rom_organisation::name_sources::{NO_VERIFIED_NAME, RuleRow};
+use archivefs_core::dat::rom_organisation::name_sources::{
+    CHECKED_NO_ANSWER, NO_VERIFIED_NAME, RuleRow,
+};
 use archivefs_core::identity_attention::ReferenceInventory;
 use eframe::egui;
 
@@ -129,6 +131,16 @@ pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
             .is_some_and(|why| why == NO_VERIFIED_NAME) =>
         {
             CheckState::NotCheckedYet
+        }
+        // Checked before (the saved check says so) and no catalogue could
+        // settle it: an answer, not a game waiting for a check.
+        None if row
+            .preview
+            .as_ref()
+            .err()
+            .is_some_and(|why| why.starts_with(CHECKED_NO_ANSWER)) =>
+        {
+            CheckState::Inconclusive
         }
         None => return None,
         Some(GameOutcome::NeedsCatalogue(why)) if why == KIND_NOT_LISTED => {

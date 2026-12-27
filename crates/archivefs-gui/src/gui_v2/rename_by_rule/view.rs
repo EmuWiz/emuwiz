@@ -34,6 +34,7 @@ struct RowAsks {
     recheck: Option<(std::path::PathBuf, CandidateName)>,
     include: Option<(std::path::PathBuf, bool)>,
     edit_title: Option<(std::path::PathBuf, String)>,
+    suggestion: Option<super::suggestions::SuggestionAsk>,
 }
 
 fn setup_id() -> egui::Id {
@@ -343,6 +344,7 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                 RowFilter::Suggested => !row.candidates.is_empty(),
+                RowFilter::Guessed => state.suggestions.any(&row.source),
                 RowFilter::Unchanged => unchanged(row),
                 RowFilter::KeepsName => keeps_name(row),
             }
@@ -492,8 +494,13 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
             (RowFilter::Catalogue, "Catalogue match"),
             (RowFilter::Yours, "Your rule or name"),
             (RowFilter::Suggested, "Names on offer"),
+            (RowFilter::Guessed, "Suggested (not verified)"),
             (RowFilter::Review, review_word(state)),
         ] {
+            // Nothing to list yet: no empty group for a feature with no input.
+            if filter == RowFilter::Guessed && state.filter != filter && count(state, filter) == 0 {
+                continue;
+            }
             if side_entry(ui, word, count(state, filter), state.filter == filter) {
                 set_filter(state, filter);
             }
@@ -978,6 +985,22 @@ fn table(
                 rows(ui, state, &mut asks);
             });
     }
+    if let Some(ask) = asks.suggestion.take() {
+        use super::suggestions::SuggestionAsk;
+        match ask {
+            // The person's own choice of this name: a typed name, never a
+            // verified one, and not part of any "exact names" bulk action.
+            SuggestionAsk::Accept(path, name) if super::titles::title_only(&path) => {
+                state.titles.editing = Some((path, name));
+            }
+            SuggestionAsk::Accept(path, name) => {
+                state.overrides.insert(path, NameSource::Typed(name));
+                actions.rechoose = true;
+            }
+            SuggestionAsk::Reject(path, name) => state.suggestions.reject(&path, &name),
+            SuggestionAsk::ChooseAnother(path) => state.open = Some(path),
+        }
+    }
     if let Some(edit) = asks.edit_title.take() {
         state.titles.editing = Some(edit);
     }
@@ -1353,6 +1376,12 @@ fn row(
                             offer(ui, row, candidate, asks);
                         }
                     });
+                }
+                if needs_review(row)
+                    && let Some(ask) =
+                        super::suggestions::show(ui, &row.source, &state.suggestions, collection)
+                {
+                    asks.suggestion = Some(ask);
                 }
                 if open {
                     for line in row_facts(row, keep_title) {
@@ -1795,6 +1824,39 @@ mod empty_rule_and_bulk_names_tests {
         assert_eq!(state.effective_kind(), RuleKind::Catalogue);
         state.template = "{title}".into();
         assert_eq!(state.waiting_for_text(), None);
+    }
+
+    #[test]
+    fn a_suggested_name_is_a_group_of_its_own_and_never_an_exact_name() {
+        use super::super::suggestions::{NameSuggestion, SuggestionClass};
+        let mut state = RuleState {
+            kind: RuleKind::Cleanup,
+            ..Default::default()
+        };
+        state.rows = vec![game("fable_usa.iso", None), game("other.iso", None)];
+        assert_eq!(count(&state, RowFilter::Guessed), 0);
+        state.suggestions.set(std::collections::HashMap::from([(
+            std::path::PathBuf::from("/library/fable_usa.iso"),
+            vec![NameSuggestion {
+                name: "Fable (USA)".into(),
+                source_id: "redump-xbox".into(),
+                source_label: "Redump Xbox".into(),
+                reasons: vec!["same title apart from region".into()],
+                class: SuggestionClass::Likely,
+                system: None,
+            }],
+        )]));
+        assert_eq!(count(&state, RowFilter::Guessed), 1);
+        state.filter = RowFilter::Guessed;
+        assert_eq!(state.listed(), vec![0]);
+        // It is not a verified name: no bulk "exact names" action takes it.
+        assert!(exact_names_to_accept(&state).is_empty());
+        // Turning it down takes the game out of the group.
+        state.suggestions.reject(
+            std::path::Path::new("/library/fable_usa.iso"),
+            "Fable (USA)",
+        );
+        assert_eq!(count(&state, RowFilter::Guessed), 0);
     }
 
     #[test]

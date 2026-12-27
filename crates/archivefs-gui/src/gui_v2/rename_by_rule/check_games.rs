@@ -855,6 +855,33 @@ mod tests {
         );
     }
 
+    /// A game the saved check already settled as "no catalogue could settle
+    /// it" is an answer: it is not counted in "Check all N unchecked games".
+    #[test]
+    fn a_game_checked_before_with_no_answer_is_not_waiting_for_a_check() {
+        use archivefs_core::dat::rom_organisation::name_sources::checked_no_answer;
+        let row = |name: &str, why: String| RuleRow {
+            source: PathBuf::from(name),
+            title: name.into(),
+            current: name.into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err(why),
+        };
+        let rows = vec![
+            row("/g/never.adf", NO_VERIFIED_NAME.into()),
+            row("/g/before.adf", checked_no_answer("2026-12-26")),
+        ];
+        let none = std::collections::HashSet::new();
+        let left = unchecked_paths(&rows, &none, &CheckGames::default());
+        assert_eq!(left, vec![PathBuf::from("/g/never.adf")]);
+        assert!(
+            checked_no_answer("2026-12-26").contains("checked 2026-12-26"),
+            "the reason carries the date"
+        );
+    }
+
     #[test]
     fn wizzy_says_what_to_do() {
         let line = wizzy_line(32, Some("Dreamcast"));
