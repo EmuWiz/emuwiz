@@ -224,17 +224,48 @@ pub fn folder_list(
         .filter(|(_, why)| *why == empty_folders::KeptBecause::NotThere)
         .map(|(path, _)| path.clone())
         .collect();
+    // Storage (and mounts remembered in the library's storage history) that
+    // is away or not confirmed now: an empty folder there may be where a
+    // drive is mounted when it is connected, so it is never offered.
+    let findings = crate::catalogue_health::storage_findings_or_unconfirmed(db, gate);
     for folder in found.empty {
+        let away = crate::catalogue_health::finding_at(&folder.path, &findings)
+            .map(|(_, state)| state)
+            .filter(|state| {
+                !matches!(
+                    state,
+                    crate::catalogue_health::FolderState::FolderGone
+                        | crate::catalogue_health::FolderState::FolderEmpty
+                )
+            });
+        let holds_a_game_folder = places
+            .library_roots
+            .iter()
+            .any(|root| root.starts_with(&folder.path));
+        let (kind, why_not) = match away {
+            Some(_) => (
+                FolderKind::NotConnected("the drive it is on is not confirmed now".into()),
+                Some(
+                    "its storage is not connected or not confirmed; a drive may be mounted here"
+                        .to_string(),
+                ),
+            ),
+            None if holds_a_game_folder => (
+                FolderKind::EmptyOnDisk,
+                Some("it is one of your game folders, or holds one".to_string()),
+            ),
+            None => (FolderKind::EmptyOnDisk, None),
+        };
         rows.push(FolderRow {
             key: format!("empty:{}", hex(folder.path.as_os_str().as_bytes())),
             folder: folder.path.clone(),
-            kind: FolderKind::EmptyOnDisk,
+            kind,
             moved_to: None,
             records: 0,
             retired_with_them: RelatedRows::default(),
             kept: Vec::new(),
             retired_possible_moves: 0,
-            why_not: None,
+            why_not,
             top_level: folder.top_level,
             combine: Vec::new(),
             retire: Vec::new(),
@@ -831,19 +862,52 @@ pub fn undo_folder_cleanup(
         ));
     }
     let mut undone = FolderUndo::default();
-    // Empty folders: only a removal that was recorded did anything.
+    // A part that was only planned did nothing unless its own record says
+    // otherwise. A part that ran must be put back from its own record; when
+    // that record is gone or unreadable, or something could not be put
+    // back, Undo stops with an error and the part stays open, so History
+    // still offers it.
+    let not_found = |what: &str| {
+        ArchiveFsError::Config(format!(
+            "The record of the {what} of this clean-up cannot be found or read, so it cannot be \
+             undone. Nothing more was put back; History keeps this clean-up."
+        ))
+    };
+
+    // Empty folders: the engine writes its record, named by the clean-up,
+    // before it removes the first folder.
     if let Some(part) = receipt.empty.clone()
         && part.0 != PartState::Undone
     {
         let recorded = empty_folders::removals(&places.journal_dir)
             .into_iter()
             .find(|removal| removal.id == part.1);
-        if let Some(removal) = recorded
-            && !removal.undone
-        {
-            let outcome = empty_folders::undo(&places.journal_dir, &part.1)
-                .map_err(|why| ArchiveFsError::Config(format!("{why}. Nothing was put back.")))?;
-            undone.folders_made = outcome.done.len();
+        match recorded {
+            None if part.0 == PartState::Planned => {}
+            None => return Err(not_found("removed empty folders")),
+            Some(removal) => {
+                if !removal.undone {
+                    let outcome =
+                        empty_folders::undo(&places.journal_dir, &part.1).map_err(|why| {
+                            ArchiveFsError::Config(format!("{why}. Nothing was put back."))
+                        })?;
+                    undone.folders_made = outcome.done.len();
+                }
+                // Every folder of the removal must be there again.
+                let missing: Vec<String> = removal
+                    .folders
+                    .iter()
+                    .filter(|folder| fs::symlink_metadata(&folder.path).is_err())
+                    .map(|folder| folder.path.display().to_string())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(ArchiveFsError::Config(format!(
+                        "These empty folders could not be made again: {}. Nothing else was put \
+                         back; History keeps this clean-up so you can try again.",
+                        missing.join(", ")
+                    )));
+                }
+            }
         }
         receipt.empty = Some((PartState::Undone, part.1, part.2));
         write_receipt(receipt_path, &receipt)?;
@@ -860,8 +924,16 @@ pub fn undo_folder_cleanup(
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().ends_with(&format!("-{}.json", part.2))),
         });
-        if let Some(summary) = found {
-            undone.records_restored = db.undo_forget_missing(&summary.receipt_path)?;
+        match (found, &part.1) {
+            (Some(summary), _) => {
+                undone.records_restored = db.undo_forget_missing(&summary.receipt_path)?;
+            }
+            // Already undone on its own (from Missing games): nothing to do.
+            (None, Some(path))
+                if crate::database::forget_missing::forget_receipt_undone(path)
+                    .unwrap_or(false) => {}
+            (None, None) if part.0 == PartState::Planned => {}
+            (None, _) => return Err(not_found("removed records")),
         }
         receipt.retire = Some((PartState::Undone, part.1, part.2, part.3));
         write_receipt(receipt_path, &receipt)?;
@@ -875,10 +947,13 @@ pub fn undo_folder_cleanup(
             Some(path) => &run.receipt == path,
             None => receipt.backup.as_ref() == Some(&run.backup),
         });
-        if let Some(run) = found
-            && !run.undone
-        {
-            undone.records_separated = db.undo_combine_records(&run.receipt, cancel)?;
+        match found {
+            Some(run) if !run.undone => {
+                undone.records_separated = db.undo_combine_records(&run.receipt, cancel)?;
+            }
+            Some(_) => {}
+            None if part.0 == PartState::Planned => {}
+            None => return Err(not_found("combined records")),
         }
         receipt.combine = Some((PartState::Undone, part.1, part.2));
         write_receipt(receipt_path, &receipt)?;

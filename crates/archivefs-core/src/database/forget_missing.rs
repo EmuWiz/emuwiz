@@ -1740,6 +1740,12 @@ pub(super) fn write_new_receipt(
     Ok(path)
 }
 
+/// Whether the Forget receipt at `path` has been undone. An error when it
+/// cannot be read: then nobody can say, and the caller must not assume.
+pub(crate) fn forget_receipt_undone(path: &Path) -> Result<bool> {
+    Ok(read_receipt(path)?.state == ReceiptState::Undone)
+}
+
 fn read_receipt(path: &Path) -> Result<ForgetReceipt> {
     let bytes = fs::read(path).map_err(|e| receipt_error("read", e))?;
     serde_json::from_slice(&bytes).map_err(|e| receipt_error("parse", e))

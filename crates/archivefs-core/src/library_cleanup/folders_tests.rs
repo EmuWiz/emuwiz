@@ -331,3 +331,73 @@ fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
     );
     assert_eq!(records(&lib.db), before);
 }
+
+/// Undo never says it put something back that it could not: a part whose own
+/// record is gone stops Undo with an error, and History keeps the clean-up.
+#[test]
+fn undo_without_a_parts_record_fails_and_the_clean_up_stays_in_history() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let chosen = everything(&list);
+    clean_up_folders(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        &chosen,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    let path = lib.db.path().to_path_buf();
+    // The combine's own receipt goes missing.
+    for run in super::super::combine_runs(&path) {
+        fs::remove_file(&run.receipt).unwrap();
+    }
+    let runs = folder_cleanups(&path);
+    let error = undo_folder_cleanup(&mut lib.db, &lib.places, &runs[0].receipt, &cancel)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot be found"), "{error}");
+    assert!(
+        !folder_cleanups(&path)[0].undone,
+        "still offered in History"
+    );
+}
+
+/// Empty folders that cannot be made again (a file now stands where one of
+/// them was) are named, and the clean-up stays open for another try.
+#[test]
+fn undo_names_empty_folders_it_could_not_make_again() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let chosen: BTreeSet<String> = list
+        .rows
+        .iter()
+        .filter(|row| row.is_empty_folder() && row.eligible())
+        .map(|row| row.key.clone())
+        .collect();
+    assert_eq!(chosen.len(), 2);
+    let done = clean_up_folders(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        &chosen,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(done.folders_removed, 2);
+    fs::write(lib.games.join("empty"), b"a file where the folder was").unwrap();
+    let error = undo_folder_cleanup(&mut lib.db, &lib.places, &done.receipt, &cancel)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("could not be made again") || error.contains("Nothing was put back"),
+        "{error}"
+    );
+    assert!(!folder_cleanups(lib.db.path())[0].undone);
+}
