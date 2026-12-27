@@ -23,7 +23,8 @@ use super::catalogue_selection::{CatalogueResolveError, ResolvedCatalogue};
 use super::configured_catalogues::ConfiguredCatalogue;
 use super::library_identity_summary::{DatVerificationState, PersistedLibraryDatIdentity};
 use super::library_verification::{
-    VerificationExclusion, VerificationFindingKind, VerificationTotals, preview_rows_verification,
+    FrozenCatalogue, LibraryView, VerificationExclusion, VerificationFindingKind,
+    VerificationTotals, preview_rows_verification, preview_rows_verification_frozen,
     preview_rows_verification_in,
 };
 use super::sources::DatSourceKind;
@@ -1624,6 +1625,54 @@ fn remote_rows(group: &ReauditGroup) -> BTreeSet<i64> {
         .collect()
 }
 
+/// What the sets of one run share, so that a small set costs only its own
+/// games: the places of the library (read once), and each catalogue read,
+/// parsed and frozen once. A set is still checked and saved on its own; a
+/// catalogue or library that changed meanwhile is refused by the checks every
+/// set already makes (its saved rows, the catalogue's digest), and the next
+/// attempt then starts afresh.
+#[derive(Default)]
+struct RunReuse {
+    library: std::cell::OnceCell<Vec<crate::PersistedArchive>>,
+    catalogues:
+        std::cell::RefCell<HashMap<String, std::rc::Rc<(ResolvedCatalogue, FrozenCatalogue)>>>,
+}
+
+impl RunReuse {
+    fn library(&self, database_path: &Path) -> Result<&[crate::PersistedArchive], String> {
+        if self.library.get().is_none() {
+            let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+            let rows = db
+                .load_archives_without_reports()
+                .map_err(|e| e.to_string())?;
+            let _ = self.library.set(rows);
+        }
+        Ok(self.library.get().map_or(&[][..], Vec::as_slice))
+    }
+
+    fn catalogue(
+        &self,
+        source_id: &str,
+        resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    ) -> Result<std::rc::Rc<(ResolvedCatalogue, FrozenCatalogue)>, String> {
+        if let Some(kept) = self.catalogues.borrow().get(source_id) {
+            return Ok(kept.clone());
+        }
+        let resolved = resolve(source_id)?;
+        let frozen = FrozenCatalogue::freeze(&resolved)?;
+        let kept = std::rc::Rc::new((resolved, frozen));
+        self.catalogues
+            .borrow_mut()
+            .insert(source_id.to_string(), kept.clone());
+        Ok(kept)
+    }
+
+    /// After a failed attempt: nothing kept is trusted for the next one.
+    fn forget(&self, source_id: &str) {
+        self.catalogues.borrow_mut().remove(source_id);
+    }
+}
+
 struct SetOutcome {
     totals: Option<VerificationTotals>,
     /// Rows dropped before the saved attempt, with the reason.
@@ -1652,6 +1701,7 @@ fn run_set(
     cancel: &AtomicBool,
     progress: &dyn Fn(ReauditProgress),
     earlier: &HashMap<i64, u32>,
+    reuse: &RunReuse,
 ) -> SetOutcome {
     let mut rows: BTreeMap<i64, PathBuf> = set
         .iter()
@@ -1679,18 +1729,24 @@ fn run_set(
             outcome.failure = Some("Cancelled. No verification results saved.".into());
             return outcome;
         }
-        let attempt = resolve(&group.source_id).and_then(|resolved| {
-            preview_rows_verification(
-                resolved,
-                database_path.to_path_buf(),
-                group.platform.clone(),
-                rows.clone(),
-                remote_rows(group),
-            )
-        });
+        let attempt = reuse
+            .catalogue(&group.source_id, resolve)
+            .and_then(|catalogue| {
+                let view = LibraryView::new(reuse.library(database_path)?);
+                preview_rows_verification_frozen(
+                    &catalogue.0,
+                    &catalogue.1,
+                    database_path.to_path_buf(),
+                    group.platform.clone(),
+                    rows.clone(),
+                    remote_rows(group),
+                    &view,
+                )
+            });
         let preview = match attempt {
             Ok(preview) => preview,
             Err(reason) => {
+                reuse.forget(&group.source_id);
                 // A preview that fails while the library itself can still be
                 // read is about this catalogue or system. One that fails
                 // because the library cannot be read is everyone's problem.
@@ -1715,6 +1771,7 @@ fn run_set(
                 return outcome;
             }
             Err(reason) => {
+                reuse.forget(&group.source_id);
                 if cancel.load(Ordering::Relaxed) {
                     outcome.failure = Some(reason);
                     return outcome;
@@ -3104,6 +3161,7 @@ fn run_locked(
     };
     let mut done = 0usize;
     let earlier = earlier_timeouts(database_path);
+    let reuse = RunReuse::default();
     // Loose-file hashes shared by the catalogues of one set; private to this
     // run and removed with it.
     let hash_cache = if plan.groups.iter().any(|g| !g.pool.is_empty()) {
@@ -3153,6 +3211,7 @@ fn run_locked(
                     cancel,
                     progress,
                     &earlier,
+                    &reuse,
                 ),
             };
             let by_path: HashMap<&Path, &ReauditItem> =

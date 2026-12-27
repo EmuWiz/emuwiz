@@ -1174,6 +1174,10 @@ fn review_a_catalogue_that_fails_mid_group_accounts_for_every_row_once() {
     let f = Fixture::legacy_library(5);
     let plan = f.plan();
     let calls = Cell::new(0usize);
+    // The catalogue goes away once the first set is saved: the sets of a run
+    // keep the copy frozen at the start, so it is the file's digest that
+    // refuses the next set, and the catalogue is looked up afresh after that.
+    let catalogue_file = f.resolved().backing_path;
     let report = run_reaudit(
         &f.db,
         &plan,
@@ -1191,7 +1195,11 @@ fn review_a_catalogue_that_fails_mid_group_accounts_for_every_row_once() {
             max_games_per_set: 2,
             max_bytes_per_set: u64::MAX,
         },
-        &|_| {},
+        &|p| {
+            if matches!(p, ReauditProgress::SetSaved { .. }) {
+                let _ = std::fs::remove_file(&catalogue_file);
+            }
+        },
     )
     .unwrap();
     assert_eq!(report.planned, 5);
@@ -1229,6 +1237,10 @@ fn review_rows_skipped_with_their_catalogue_keep_a_saved_reason() {
     let f = Fixture::legacy_library(5);
     let plan = f.plan();
     let calls = Cell::new(0usize);
+    // The catalogue goes away once the first set is saved: the sets of a run
+    // keep the copy frozen at the start, so it is the file's digest that
+    // refuses the next set, and the catalogue is looked up afresh after that.
+    let catalogue_file = f.resolved().backing_path;
     let report = run_reaudit(
         &f.db,
         &plan,
@@ -1246,7 +1258,11 @@ fn review_rows_skipped_with_their_catalogue_keep_a_saved_reason() {
             max_games_per_set: 2,
             max_bytes_per_set: u64::MAX,
         },
-        &|_| {},
+        &|p| {
+            if matches!(p, ReauditProgress::SetSaved { .. }) {
+                let _ = std::fs::remove_file(&catalogue_file);
+            }
+        },
     )
     .unwrap();
     assert_eq!(report.not_checked.len(), 3, "{report:?}");
@@ -4582,4 +4598,32 @@ fn a_kept_title_choice_is_neither_a_contradiction_nor_a_game_needing_a_choice() 
     assert_eq!(report.ambiguous, 0);
     // And the choice is still what is saved for that game.
     assert_eq!(f.facts(1)["person_choice"]["title"], "Game 0000");
+}
+
+/// The sets of one run share the catalogue and the library's places: a small
+/// set costs its own games, not the whole catalogue and library again.
+#[test]
+fn the_sets_of_one_run_look_the_catalogue_up_once_and_all_save() {
+    let f = Fixture::legacy_library(5);
+    let plan = f.plan();
+    let calls = Cell::new(0usize);
+    let report = run_reaudit(
+        &f.db,
+        &plan,
+        &|_| {
+            calls.set(calls.get() + 1);
+            Ok(f.resolved())
+        },
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        ReauditLimits {
+            max_games_per_set: 2,
+            max_bytes_per_set: u64::MAX,
+        },
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!((report.verified, report.sets_saved), (5, 3), "{report:?}");
+    assert_eq!(calls.get(), 1, "one look-up for three sets");
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
 }

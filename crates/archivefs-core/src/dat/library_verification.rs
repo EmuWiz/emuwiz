@@ -212,7 +212,7 @@ pub struct VerificationPreview {
     // are not Library rows. Only scope.eligible may receive saved identities.
     targets: CatalogueAuditTargets,
     // Private catalogue bytes live through the run and are never a user write target.
-    _snapshot: tempfile::TempDir,
+    _snapshot: std::sync::Arc<tempfile::TempDir>,
     /// One selected game: its save touches only that game's evidence, so the
     /// library-wide disc-order rebuild is not run.
     single_game: bool,
@@ -482,13 +482,14 @@ pub fn preview_library_verification(
     collection: Option<PathBuf>,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
-        resolved,
+        &resolved,
         database_path,
         platform,
         VerificationPopulation::Platform {
             collection,
             include_remote: false,
         },
+        None,
         None,
     )
 }
@@ -504,13 +505,14 @@ pub fn preview_library_verification_with_remote(
     collection: Option<PathBuf>,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
-        resolved,
+        &resolved,
         database_path,
         platform,
         VerificationPopulation::Platform {
             collection,
             include_remote: true,
         },
+        None,
         None,
     )
 }
@@ -526,10 +528,11 @@ pub fn preview_rows_verification(
     remote: BTreeSet<i64>,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
-        resolved,
+        &resolved,
         database_path,
         platform,
         VerificationPopulation::Rows { rows, remote },
+        None,
         None,
     )
 }
@@ -546,11 +549,33 @@ pub fn preview_rows_verification_in(
     library: &LibraryView<'_>,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
+        &resolved,
+        database_path,
+        platform,
+        VerificationPopulation::Rows { rows, remote },
+        Some(library),
+        None,
+    )
+}
+
+/// [`preview_rows_verification_in`] for a catalogue already frozen for the run
+/// (see [`FrozenCatalogue`]): nothing of the catalogue is read again.
+pub fn preview_rows_verification_frozen(
+    resolved: &ResolvedCatalogue,
+    frozen: &FrozenCatalogue,
+    database_path: PathBuf,
+    platform: String,
+    rows: BTreeMap<i64, PathBuf>,
+    remote: BTreeSet<i64>,
+    library: &LibraryView<'_>,
+) -> Result<VerificationPreview, String> {
+    preview_verification(
         resolved,
         database_path,
         platform,
         VerificationPopulation::Rows { rows, remote },
         Some(library),
+        Some(frozen),
     )
 }
 
@@ -565,20 +590,76 @@ pub fn preview_game_verification(
     path: PathBuf,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
-        resolved,
+        &resolved,
         database_path,
         platform,
         VerificationPopulation::Game { archive_id, path },
         None,
+        None,
     )
 }
 
+/// A catalogue read, hashed, copied and parsed once, for the sets of one run:
+/// every set of a run is checked against the very bytes frozen here, and
+/// saves the digest of them. The copy lives as long as the longest preview
+/// that uses it.
+pub struct FrozenCatalogue {
+    snapshot: std::sync::Arc<tempfile::TempDir>,
+    frozen: PathBuf,
+    parsed: ParsedDat,
+    sha256: String,
+}
+
+impl FrozenCatalogue {
+    /// Reads `resolved`'s file once, refusing one that changed meanwhile.
+    pub fn freeze(resolved: &ResolvedCatalogue) -> Result<Self, String> {
+        let limits = DatLimits::default();
+        let snapshot = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let frozen = snapshot.path().join("catalogue.dat");
+        let mut bytes = Vec::new();
+        crate::safe_read::open_bounded_read(&resolved.backing_path, &TrustedRoots::none())
+            .map_err(|e| e.detail())?
+            .into_file()
+            .take(limits.max_file_size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > limits.max_file_size {
+            return Err("Catalogue exceeds the parser limit.".into());
+        }
+        let sha256 = hex(&Sha256::digest(&bytes));
+        std::fs::write(&frozen, bytes).map_err(|e| e.to_string())?;
+        let parsed = parse_dat_file(&frozen, limits)
+            .map_err(|e| e.to_string())?
+            .dat;
+        if parsed.source.ecosystem != resolved.ecosystem
+            || parsed.source.name != resolved.parsed.source.name
+            || digest(&resolved.backing_path)? != sha256
+        {
+            return Err("Catalogue changed while preparing the preview. Preview again.".into());
+        }
+        if let super::catalogue_selection::CatalogueRef::ManagedCurrent {
+            snapshot_sha256, ..
+        } = &resolved.reference
+            && snapshot_sha256 != &sha256
+        {
+            return Err("Managed catalogue snapshot changed.".into());
+        }
+        Ok(Self {
+            snapshot: std::sync::Arc::new(snapshot),
+            frozen,
+            parsed,
+            sha256,
+        })
+    }
+}
+
 fn preview_verification(
-    resolved: ResolvedCatalogue,
+    resolved: &ResolvedCatalogue,
     database_path: PathBuf,
     platform: String,
     population: VerificationPopulation,
     library: Option<&LibraryView<'_>>,
+    frozen: Option<&FrozenCatalogue>,
 ) -> Result<VerificationPreview, String> {
     let collection = match &population {
         VerificationPopulation::Platform { collection, .. } => collection.clone(),
@@ -608,37 +689,19 @@ fn preview_verification(
         return Err("Choose a canonical system.".into());
     }
     let limits = DatLimits::default();
-    let snapshot = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let frozen = snapshot.path().join("catalogue.dat");
-    let mut bytes = Vec::new();
-    crate::safe_read::open_bounded_read(&resolved.backing_path, &TrustedRoots::none())
-        .map_err(|e| e.detail())?
-        .into_file()
-        .take(limits.max_file_size + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > limits.max_file_size {
-        return Err("Catalogue exceeds the parser limit.".into());
-    }
-    let sha256 = hex(&Sha256::digest(&bytes));
-    std::fs::write(&frozen, bytes).map_err(|e| e.to_string())?;
-    let parsed = parse_dat_file(&frozen, limits)
-        .map_err(|e| e.to_string())?
-        .dat;
-    if parsed.source.ecosystem != resolved.ecosystem
-        || parsed.source.name != resolved.parsed.source.name
-        || digest(&resolved.backing_path)? != sha256
-    {
-        return Err("Catalogue changed while preparing the preview. Preview again.".into());
-    }
-    if let super::catalogue_selection::CatalogueRef::ManagedCurrent {
-        snapshot_sha256, ..
-    } = &resolved.reference
-        && snapshot_sha256 != &sha256
-    {
-        return Err("Managed catalogue snapshot changed.".into());
-    }
-    catalogue_fits(&resolved, &parsed, &platform)?;
+    let owned;
+    let cat = match frozen {
+        Some(frozen) => frozen,
+        None => {
+            owned = FrozenCatalogue::freeze(resolved)?;
+            &owned
+        }
+    };
+    let parsed = &cat.parsed;
+    let sha256 = cat.sha256.clone();
+    let frozen = cat.frozen.clone();
+    let snapshot = cat.snapshot.clone();
+    catalogue_fits(resolved, parsed, &platform)?;
     let formats: BTreeSet<_> = parsed
         .games
         .iter()
