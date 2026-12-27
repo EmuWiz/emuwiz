@@ -7,12 +7,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 mod nested_area;
 mod path_probe;
-pub use crate::database::SuddenLoss;
 pub use crate::database::forget_missing::{
     DuplicateProof, FORGET_PLAN_STALE, ForgetEvidence, ForgetMissingCounts, ForgetMissingEntry,
     ForgetMissingPlan, ForgetMissingReceiptSummary, ForgetMissingResult, MissingClassification,
     RelatedRows, ReplacedBy, list_undoable_forget_missing_receipts, proven_duplicates,
 };
+pub use crate::database::{LossPlace, SuddenLoss};
 pub use nested_area::StableAreaIdentity;
 pub(crate) use nested_area::is_supported_area_filesystem;
 pub(crate) use nested_area::unescape_mount_field;
