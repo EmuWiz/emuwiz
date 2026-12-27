@@ -38,7 +38,13 @@ impl Lib {
         )
     }
     fn remove(&self, chosen: &[EmptyFolder]) -> Outcome {
-        remove(&self.journal, chosen, &AtomicBool::new(false)).unwrap()
+        remove(
+            &self.journal,
+            &new_removal_id(),
+            chosen,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     }
 }
 
@@ -141,4 +147,65 @@ fn a_folder_that_changed_since_the_look_stays() {
     assert_eq!(outcome.left.len(), 3);
     assert!(filled.join("new.nes").is_file() && replaced.is_dir());
     assert!(removals(&lib.journal)[0].undone, "nothing to undo");
+}
+
+/// The folder a drive is connected at is there, the drive is not: folders made
+/// now would land on another drive.
+#[test]
+fn undo_waits_until_the_drive_is_connected_again() {
+    let lib = Lib::new();
+    let drive = lib.dir("drive");
+    let gone = lib.dir("drive/old");
+    let found = lib.look(&[]);
+    let id = new_removal_id();
+    let old = &found.empty[..1];
+    assert_eq!(old[0].path, gone);
+    remove(&lib.journal, &id, old, &AtomicBool::new(false)).unwrap();
+
+    let mut record = removals(&lib.journal).remove(0);
+    assert_eq!(record.id, id, "the name the caller gave");
+    let connected = std::mem::replace(&mut record.folders[0].drive, drive.clone());
+    save(&lib.journal, &record).unwrap();
+    let why = undo(&lib.journal, &id).unwrap_err();
+    assert!(why.contains("not connected"), "{why}");
+    assert!(drive.is_dir() && !gone.exists());
+
+    // Refused is not used up.
+    record.folders[0].drive = connected;
+    save(&lib.journal, &record).unwrap();
+    undo(&lib.journal, &id).unwrap();
+    assert!(gone.is_dir());
+}
+
+/// Cut short, the record still names folders that never went: Undo makes the
+/// missing ones and leaves the others, with what is in them now, alone.
+#[test]
+fn undo_after_a_removal_cut_short_makes_only_what_is_missing() {
+    let lib = Lib::new();
+    let (went, stayed) = (lib.dir("nes/went"), lib.dir("nes/stayed"));
+    let found = lib.look(&[]);
+    let record = Removal {
+        id: new_removal_id(),
+        at_unix: 1,
+        folders: found.empty.clone(),
+        undone: false,
+    };
+    save(&lib.journal, &record).unwrap();
+    std::fs::remove_dir(&went).unwrap();
+    lib.file("nes/stayed/new.nes");
+    undo(&lib.journal, &record.id).unwrap();
+    assert!(went.is_dir() && stayed.join("new.nes").is_file());
+}
+
+#[test]
+fn a_library_folder_that_is_not_there_is_named() {
+    let lib = Lib::new();
+    let away = lib.root.join("away");
+    let found = find(
+        std::slice::from_ref(&away),
+        &[],
+        &AtomicBool::new(false),
+        &|_| {},
+    );
+    assert_eq!(found.kept, [(away, KeptBecause::NotThere)]);
 }

@@ -21,6 +21,8 @@ pub enum KeptBecause {
     HiddenFiles,
     SavesOrEmulator,
     Unreadable,
+    /// A library folder that is not there now.
+    NotThere,
 }
 
 impl KeptBecause {
@@ -32,6 +34,7 @@ impl KeptBecause {
             Self::HiddenFiles => "it is hidden or holds hidden files",
             Self::SavesOrEmulator => "it belongs to saves or an emulator",
             Self::Unreadable => "EmuWiz may not look inside it",
+            Self::NotThere => "it is not there now; its drive may be disconnected",
         }
     }
 }
@@ -46,6 +49,8 @@ pub struct EmptyFolder {
     device: u64,
     inode: u64,
     mode: u32,
+    /// Where its drive is connected: Undo never makes it anywhere else.
+    drive: PathBuf,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -129,11 +134,17 @@ pub fn find(
     };
     let mut seen = BTreeSet::new();
     for root in roots {
-        let Ok(root) = std::fs::canonicalize(root) else {
-            look.found
-                .kept
-                .push((root.clone(), KeptBecause::Unreadable));
-            continue;
+        let root = match std::fs::canonicalize(root) {
+            Ok(root) => root,
+            Err(error) => {
+                let why = if error.kind() == std::io::ErrorKind::NotFound {
+                    KeptBecause::NotThere
+                } else {
+                    KeptBecause::Unreadable
+                };
+                look.found.kept.push((root.clone(), why));
+                continue;
+            }
         };
         // A library folder inside another one is reached from that one.
         if roots
@@ -244,6 +255,11 @@ impl Look<'_> {
             device: before.dev(),
             inode: before.ino(),
             mode: before.mode() & 0o7777,
+            drive: folder
+                .ancestors()
+                .find(|around| self.mounts.contains(*around))
+                .unwrap_or(Path::new("/"))
+                .to_path_buf(),
         });
         true
     }
@@ -310,23 +326,33 @@ fn nothing_else_runs(journal_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A name for one removal. A caller with a record of its own writes it there
+/// before [`remove`], so that a removal cut short can still be undone.
+pub fn new_removal_id() -> String {
+    crate::dat::rename_apply::journal::new_transaction_id(now())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// Removes the folders of `chosen`, each checked again just before. The
-/// record for Undo is written first.
+/// record for Undo, named `id`, is written first.
 pub fn remove(
     journal_dir: &Path,
+    id: &str,
     chosen: &[EmptyFolder],
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
     nothing_else_runs(journal_dir)?;
-    let at_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
     let mut folders = chosen.to_vec();
     // The deepest first, whatever order they were chosen in.
     folders.sort_by_key(|folder| std::cmp::Reverse(folder.path.components().count()));
     let mut removal = Removal {
-        id: crate::dat::rename_apply::journal::new_transaction_id(at_unix),
-        at_unix: i64::try_from(at_unix).unwrap_or(i64::MAX),
+        id: id.to_string(),
+        at_unix: i64::try_from(now()).unwrap_or(i64::MAX),
         folders,
         undone: false,
     };
@@ -372,7 +398,8 @@ fn remove_one(folder: &EmptyFolder, mounts: &BTreeSet<PathBuf>) -> Result<(), St
 }
 
 /// Makes the folders of removal `id` again. One that is there already is left
-/// as it is; nothing is ever replaced.
+/// as it is; nothing is ever replaced. While a drive they were on is not
+/// connected none is made: it would land on another drive.
 pub fn undo(journal_dir: &Path, id: &str) -> Result<Outcome, String> {
     use std::os::unix::fs::PermissionsExt;
     let mut removal = removals(journal_dir)
@@ -380,6 +407,18 @@ pub fn undo(journal_dir: &Path, id: &str) -> Result<Outcome, String> {
         .find(|removal| removal.id == id && !removal.undone)
         .ok_or("That removal is no longer on record, or was already undone.")?;
     nothing_else_runs(journal_dir)?;
+    let mounts = mount_points();
+    if let Some(away) = removal
+        .folders
+        .iter()
+        .map(|folder| &folder.drive)
+        .find(|drive| *drive != Path::new("/") && !mounts.contains(*drive))
+    {
+        return Err(format!(
+            "The drive of these folders is not connected ({}). Nothing was changed. Connect it and press Undo again.",
+            away.display()
+        ));
+    }
     let mut outcome = Outcome::default();
     let mut modes = BTreeMap::new();
     // The folder around first.
