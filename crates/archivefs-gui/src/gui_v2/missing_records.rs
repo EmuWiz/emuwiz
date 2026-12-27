@@ -110,6 +110,7 @@ pub(super) fn show(ui: &mut egui::Ui, library: &Library, systems: &BTreeSet<Stri
             egui::ScrollArea::vertical()
                 .id_salt("rename-missing-records-scroll")
                 .max_height(280.0)
+                .min_scrolled_height(200.0)
                 .show(ui, |ui| {
                     if !missing.is_empty() {
                         section(ui, "Still missing", &missing, |ui, line| {
