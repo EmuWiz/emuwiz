@@ -594,6 +594,93 @@ fn lead_disc_sets(games: &[RuleGame]) -> Vec<RuleGame> {
     out
 }
 
+/// Reads, ahead of the preview, the saved evidence of the games it has yet to
+/// reach, so the preview's own reads find those pages already in memory. A
+/// preview of thousands of games spent most of its time waiting for scattered
+/// reads of a large library one at a time; a few readers wait together.
+/// Results are discarded and nothing is written; a reader that cannot open the
+/// library simply does nothing.
+struct SavedChecksReadAhead {
+    at: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl SavedChecksReadAhead {
+    /// Below this many games the preview is quick without it.
+    const WORTH_IT: usize = 300;
+    const READERS: usize = 3;
+    /// The first game read ahead is this far past the preview.
+    const LEAD: usize = 20;
+    /// No reader goes further ahead than this, so what it read is still in
+    /// memory when the preview arrives.
+    const MAX_AHEAD: usize = 600;
+
+    fn start(database: &crate::Database, games: &[RuleGame]) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        if games.len() < Self::WORTH_IT {
+            return None;
+        }
+        let paths: std::sync::Arc<Vec<std::path::PathBuf>> =
+            std::sync::Arc::new(games.iter().map(|game| game.path.clone()).collect());
+        let at = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let cursor = std::sync::Arc::new(AtomicUsize::new(Self::LEAD));
+        let readers = (0..Self::READERS)
+            .map(|_| {
+                let (path, paths, at, stop, cursor) = (
+                    database.path().to_path_buf(),
+                    paths.clone(),
+                    at.clone(),
+                    stop.clone(),
+                    cursor.clone(),
+                );
+                std::thread::spawn(move || {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let Ok(database) = crate::Database::open_read_only(&path) else {
+                        return;
+                    };
+                    let none = HashMap::new();
+                    while !stop.load(Relaxed) {
+                        let next = cursor.fetch_add(1, Relaxed);
+                        if next >= paths.len() {
+                            return;
+                        }
+                        // Not too far ahead: wait for the preview to come on.
+                        while next > at.load(Relaxed) + Self::MAX_AHEAD && !stop.load(Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        // The preview is already past it: nothing to warm.
+                        if next < at.load(Relaxed) {
+                            continue;
+                        }
+                        if let Ok(Some(id)) =
+                            database.find_archive_id_by_absolute_path(&paths[next])
+                        {
+                            let _ = database.library_dat_identities_for_item(id);
+                            let _ = database.dat_name_decision(id, &none);
+                        }
+                    }
+                })
+            })
+            .collect();
+        Some(Self { at, stop, readers })
+    }
+
+    fn reached(&self, index: usize) {
+        self.at.store(index, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for SavedChecksReadAhead {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preview_by_rule_streaming_inner(
     database: &crate::Database,
@@ -613,7 +700,11 @@ fn preview_by_rule_streaming_inner(
     // Read once for the whole list. When it cannot be read, a game with no
     // verified name is simply said to be waiting for a check, as before.
     let checked = crate::dat::reaudit::CheckedWithoutResultIndex::load(database).ok();
+    let read_ahead = SavedChecksReadAhead::start(database, games);
     for (index, game) in games.iter().enumerate() {
+        if let Some(ahead) = &read_ahead {
+            ahead.reached(index);
+        }
         if let Some(control) = control {
             if control.cancel.load(Ordering::Relaxed) {
                 break;
