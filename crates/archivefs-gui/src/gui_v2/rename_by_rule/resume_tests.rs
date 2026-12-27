@@ -994,3 +994,125 @@ fn history_finishes_a_stopped_undo_without_a_library_folder() {
         assert_eq!(tree(&f.root), before, "parts of {chunk}");
     }
 }
+
+/// Every game of the library: where it is and what it is called.
+fn in_the_library(f: &Fixture) -> std::collections::BTreeSet<(PathBuf, String)> {
+    archivefs_core::Database::open_read_only(&f.database)
+        .unwrap()
+        .load_archives()
+        .unwrap()
+        .into_iter()
+        .map(|game| (game.absolute_path, game.display_name))
+        .collect()
+}
+
+/// The library renamed whole, in one part.
+fn renamed_in_one_part(f: &Fixture, games: &[RuleGame], with_folder: bool) {
+    let mut state = state_for(f);
+    state.with_folder = with_folder;
+    let state = previewed_in(state, games);
+    let db = archivefs_core::Database::open_existing(&f.database).unwrap();
+    let done = apply_steps(
+        &db,
+        &state.rows,
+        false,
+        50,
+        &journal(f),
+        &Default::default(),
+        &PreviewControl::default(),
+        &std::sync::OnceLock::new(),
+    );
+    assert!(done.iter().all(|(_, result)| result.is_ok()));
+    assert_eq!(list_journals(&journal(f)).0.len(), 1);
+}
+
+/// Undo of the one part on this thread, under `cut`: whether it was cut off.
+fn undo_cut(f: &Fixture, cut: Cut) -> bool {
+    let id = list_journals(&journal(f)).0[0].transaction_id.clone();
+    for _ in 0..600 {
+        let mut said = None;
+        let crashed = crashing(cut, || {
+            said = Some(
+                archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+                    &journal(f),
+                    &id,
+                    &std::sync::atomic::AtomicBool::new(false),
+                ),
+            );
+        });
+        match said {
+            Some(Err(why)) if another_test_runs_retroarch(&why) => {}
+            Some(Err(why)) => panic!("{why}"),
+            _ => return crashed,
+        }
+    }
+    panic!("RetroArch never closed");
+}
+
+/// Undo writes its record once for many files, so a cut can find several
+/// whole games back that the record still calls in flight. At every step in
+/// turn: the next Undo restores every name, byte and library entry.
+fn undo_cut_everywhere(library: fn() -> (Fixture, Vec<RuleGame>, bool)) {
+    let mut cuts = 0;
+    for at in 1..400 {
+        let (f, games, with_folder) = library();
+        let (before, listed) = (tree(&f.root), in_the_library(&f));
+        renamed_in_one_part(&f, &games, with_folder);
+        let crashed = undo_cut(&f, Cut::Step(at));
+        if crashed {
+            cuts += 1;
+            undo_everything(&f);
+        }
+        assert_eq!(tree(&f.root), before, "cut {at}");
+        assert_eq!(in_the_library(&f), listed, "cut {at}");
+        if !crashed {
+            assert!(cuts > 5, "cut short {cuts} times");
+            return;
+        }
+    }
+    panic!("Undo never finished");
+}
+
+#[test]
+fn an_undo_of_games_with_saves_cut_short_at_any_step_is_finished_whole() {
+    undo_cut_everywhere(plain);
+}
+
+#[test]
+fn an_undo_of_a_disc_set_cut_short_at_any_step_is_finished_whole() {
+    undo_cut_everywhere(with_disc_set);
+}
+
+/// Seven files (five games, two saves) used to cost more than one write of
+/// the whole record each; with hundreds of games that took minutes.
+#[test]
+fn undo_of_games_with_saves_does_not_rewrite_the_record_for_every_file() {
+    use gate_pause::hooks::BEFORE_CHECKPOINT;
+    let (f, games) = library();
+    let before = tree(&f.root);
+    renamed_in_one_part(&f, &games, false);
+    let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let id = list_journals(&journal(&f)).0[0].transaction_id.clone();
+    loop {
+        writes.set(0);
+        let count = writes.clone();
+        BEFORE_CHECKPOINT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || count.set(count.get() + 1)));
+        });
+        let said = archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+            &journal(&f),
+            &id,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+        match said {
+            Err(why) if another_test_runs_retroarch(&why) => {}
+            said => {
+                said.unwrap();
+                break;
+            }
+        }
+    }
+    assert_eq!(tree(&f.root), before);
+    assert!(writes.get() < 7, "{} writes for 7 files", writes.get());
+}
