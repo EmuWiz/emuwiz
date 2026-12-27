@@ -6799,6 +6799,30 @@ fn a_mark_stays_while_a_journal_cannot_be_read() {
     assert_eq!(pending_follow_count(&journal), 0);
 }
 
+/// Window demonstration 2026-12-27: after EmuWiz was ended in the middle of a
+/// rename, its waiting updates said games were "at neither their old nor
+/// their new name", which was not so.
+#[test]
+fn a_rename_cut_short_is_called_interrupted_and_not_lost_games() {
+    use super::follow_waiting::Waiting;
+    use super::playlist_follow::not_settled;
+    use crate::dat::rename_apply::model::EntryState;
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let mut renamed = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .unwrap()
+        .transaction;
+    assert_eq!(not_settled(&renamed), None);
+    for state in [EntryState::Applying, EntryState::RollingBack] {
+        renamed.entries[0].state = state;
+        assert_eq!(not_settled(&renamed), Some(Waiting::RenameUnfinished));
+    }
+    renamed.entries[0].state = EntryState::Applied;
+    std::fs::remove_file(&preview.destination).unwrap();
+    assert_eq!(not_settled(&renamed), Some(Waiting::GamesNotFound));
+}
+
 #[test]
 fn a_mark_stays_while_a_renamed_game_is_at_neither_name() {
     use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};

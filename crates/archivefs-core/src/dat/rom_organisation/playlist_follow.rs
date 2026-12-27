@@ -1254,7 +1254,7 @@ pub fn finish_follows(
     // Renames with a game whose whereabouts are not settled (at neither
     // name, or a different file at each): the others follow, the mark stays
     // and is never removed meanwhile.
-    let mut unsettled: Vec<&str> = Vec::new();
+    let mut unsettled: Vec<(&str, Waiting)> = Vec::new();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             // Gone for good only when every journal could be read: one that
@@ -1286,8 +1286,8 @@ pub fn finish_follows(
             );
             continue;
         };
-        if unsettled_here {
-            unsettled.push(id.as_str());
+        if let Some(why) = unsettled_here {
+            unsettled.push((id.as_str(), why));
         } else if forward.is_empty() && back.is_empty() {
             clear_follow_pending(journal_dir, id);
         }
@@ -1373,12 +1373,12 @@ struct GamesNow {
     forward: BTreeMap<PathBuf, PathBuf>,
     /// [`moves_now_back`].
     back: BTreeMap<PathBuf, PathBuf>,
-    /// [`at_neither_name`].
-    unsettled: bool,
+    /// [`not_settled`].
+    unsettled: Option<Waiting>,
 }
 
 /// [`applied_moves`] and [`moves_now_back`] of `transaction`, and whether a
-/// game is at neither name ([`at_neither_name`]), looked at through the
+/// game's whereabouts are not settled ([`not_settled`]), looked at through the
 /// storage gate. `None` when a renamed game's drive does not
 /// answer, is disconnected, or neither its old nor its new folder is there:
 /// then where the files are cannot be told (never taken as "nothing moved").
@@ -1417,27 +1417,28 @@ fn moves_where_games_answer(transaction: &RenameTransaction) -> Option<GamesNow>
             return Some(GamesNow {
                 forward: applied_moves(transaction),
                 back: moves_now_back(transaction),
-                unsettled: at_neither_name(transaction),
+                unsettled: not_settled(transaction),
             });
         };
         let owned = transaction.clone();
         crate::look_through_a_gate(&first, move || GamesNow {
             forward: applied_moves(&owned),
             back: moves_now_back(&owned),
-            unsettled: at_neither_name(&owned),
+            unsettled: not_settled(&owned),
         })
     })
 }
 
-/// Whether a renamed (or put back) game's whereabouts are not settled: its
+/// Why a renamed (or put back) game's whereabouts are not settled: its move
+/// is still under way or was cut short ([`Waiting::RenameUnfinished`]), or its
 /// file is at neither its old nor its new name, or a different file is at
-/// each (something new saved under the old name), or its move is still under
-/// way or was cut short. Renames that move a file
-/// only, as [`moves_now_back`]: a link, or a name differing only in case on a
+/// each (something new saved under the old name). `None`: settled. Renames
+/// that move a file only, as [`moves_now_back`]: a link, or a name differing only in case on a
 /// drive that ignores case, is one file at both names and settles.
-fn at_neither_name(transaction: &RenameTransaction) -> bool {
+pub(super) fn not_settled(transaction: &RenameTransaction) -> Option<Waiting> {
     use std::os::unix::fs::MetadataExt;
-    transaction
+    let mut lost = false;
+    for entry in transaction
         .entries
         .iter()
         .filter(|entry| {
@@ -1456,19 +1457,20 @@ fn at_neither_name(transaction: &RenameTransaction) -> bool {
             )
         })
         .filter(|entry| entry.source_path != entry.destination_path)
-        .any(|entry| {
-            if matches!(entry.state, EntryState::Applying | EntryState::RollingBack) {
-                return true;
-            }
-            match (
-                std::fs::symlink_metadata(&entry.source_path),
-                std::fs::symlink_metadata(&entry.destination_path),
-            ) {
-                (Err(_), Err(_)) => true,
-                (Ok(old), Ok(new)) => (old.dev(), old.ino()) != (new.dev(), new.ino()),
-                _ => false,
-            }
-        })
+    {
+        if matches!(entry.state, EntryState::Applying | EntryState::RollingBack) {
+            return Some(Waiting::RenameUnfinished);
+        }
+        lost |= match (
+            std::fs::symlink_metadata(&entry.source_path),
+            std::fs::symlink_metadata(&entry.destination_path),
+        ) {
+            (Err(_), Err(_)) => true,
+            (Ok(old), Ok(new)) => (old.dev(), old.ino()) != (new.dev(), new.ino()),
+            _ => false,
+        };
+    }
+    lost.then_some(Waiting::GamesNotFound)
 }
 
 /// Every follow event recorded for one History id, oldest first.
@@ -1835,7 +1837,7 @@ fn follow_in_home_locked(
     home: Option<&Path>,
     journal_dir: &Path,
     history_ids: &[&str],
-    keep: &[&str],
+    keep: &[(&str, Waiting)],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
@@ -1935,11 +1937,9 @@ fn follow_in_home_locked(
         }));
         let waits = what_still_waits(home, journal_dir, history_ids, kind, moves);
         for id in history_ids {
-            match &waits {
+            let kept = keep.iter().find(|(kept, _)| kept == id);
+            match waits.as_ref().or(kept.map(|(_, why)| why)) {
                 Some(why) => follow_waiting::note(journal_dir, id, why, moves),
-                None if keep.contains(id) => {
-                    follow_waiting::note(journal_dir, id, &Waiting::GamesNotFound, moves)
-                }
                 None => clear_follow_pending(journal_dir, id),
             }
         }

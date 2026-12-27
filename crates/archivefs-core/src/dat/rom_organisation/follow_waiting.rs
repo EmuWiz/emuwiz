@@ -25,6 +25,8 @@ pub enum Waiting {
     DriveAway,
     /// Some of the games are at neither their old nor their new name.
     GamesNotFound,
+    /// The rename (or its Undo) itself was cut short.
+    RenameUnfinished,
     /// An artwork change that stopped part-way is not settled yet.
     HalfDone,
 }
@@ -42,6 +44,7 @@ impl Waiting {
             | Self::Artwork(_)
             | Self::DriveAway
             | Self::GamesNotFound
+            | Self::RenameUnfinished
             | Self::HalfDone => false,
         }
     }
@@ -70,6 +73,9 @@ impl Waiting {
             }
             Self::GamesNotFound => {
                 "some of those games are at neither their old nor their new name".into()
+            }
+            Self::RenameUnfinished => {
+                "that rename was interrupted. They are finished once you have dealt with it on Rename Games".into()
             }
             Self::HalfDone => "an artwork change that was interrupted is not settled yet".into(),
         }

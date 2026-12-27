@@ -104,6 +104,33 @@ fn request_path(journal_dir: &Path, id: &str) -> Option<PathBuf> {
     safe.then(|| request_folder(journal_dir).join(format!("{id}.json")))
 }
 
+fn undo_left_mark(journal_dir: &Path, id: &str) -> Option<PathBuf> {
+    Some(request_path(journal_dir, id)?.with_extension("undo-left"))
+}
+
+/// Remembers that the person leaves an Undo that could not finish as it is.
+/// The journal, and with it Undo in History, stays.
+pub fn leave_undo(journal_dir: &Path, id: &str) -> std::io::Result<()> {
+    let mark = undo_left_mark(journal_dir, id)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    std::fs::create_dir_all(request_folder(journal_dir))?;
+    std::fs::write(mark, b"")
+}
+
+/// Whether [`leave_undo`] was chosen for this Undo. One pressed again since
+/// (its journal is newer) is not left.
+pub fn undo_left(journal_dir: &Path, id: &str) -> bool {
+    let changed = |path: PathBuf| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let Some(left) = undo_left_mark(journal_dir, id).and_then(changed) else {
+        return false;
+    };
+    changed(journal_dir.join(format!("{id}.json"))).is_some_and(|written| written <= left)
+}
+
 /// A new id for one press of Rename.
 pub fn new_request_id() -> String {
     format!(

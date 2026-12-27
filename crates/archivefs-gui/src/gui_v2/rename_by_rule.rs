@@ -1792,8 +1792,18 @@ impl super::App {
     /// say so once per start (never while a rename runs here).
     pub(super) fn interrupted_renames_read(
         &mut self,
-        found: Vec<super::organise::InterruptedRename>,
+        mut found: Vec<super::organise::InterruptedRename>,
     ) {
+        // An Undo pressed on this page that was stopped has its own box here,
+        // with the reasons and Undo; the card takes over after a restart.
+        if self.rename_rule.undo_unfinished {
+            let here = &self.rename_rule.last_transaction;
+            found.retain(|rename| {
+                rename.undo_stopped.is_none()
+                    || !(here.contains(&rename.transaction_id)
+                        || rename.batches.iter().any(|batch| here.contains(batch)))
+            });
+        }
         // Once nothing is left to undo, the message that sent the person
         // here goes too (window demonstration 2026-12-25: it stayed after
         // the card's Undo had put every name back).
@@ -1842,11 +1852,36 @@ fn games(n: usize) -> String {
 /// does, and that these games are not renamed again until then (EmuWiz
 /// never changes a part-way rename's games twice). Time as History shows it.
 pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRename) -> String {
+    if let Some(files) = &rename.undo_stopped {
+        let names: Vec<_> = files
+            .iter()
+            .take(3)
+            .filter_map(|file| Some(file.file_name()?.to_string_lossy()))
+            .collect();
+        let more = files.len().saturating_sub(names.len());
+        return format!(
+            "Still under {}: {}{}. Undo it tries again and says what is in the way. If a file is gone for good, choose Leave it as it is.",
+            if files.len() == 1 {
+                "its new name"
+            } else {
+                "their new names"
+            },
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            },
+        );
+    }
     let when = super::history_view::format_time(rename.stopped_at_unix);
     let has = |n: usize| if n == 1 { "has" } else { "have" };
     let name = |n: usize| if n == 1 { "name" } else { "names" };
     let mut text = format!("It stopped part-way on {when}.");
-    if rename.renamed > 0 {
+    // With Resume on offer its own line counts the whole rename; numbers of
+    // only the parts that were left open would not add up beside it.
+    let counts = rename.open.is_none();
+    if counts && rename.renamed > 0 {
         text.push_str(&format!(
             " {} {} the new {}.",
             games(rename.renamed),
@@ -1868,7 +1903,7 @@ pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRena
             },
         ));
     }
-    if rename.not_reached > 0 {
+    if counts && rename.not_reached > 0 {
         text.push_str(&format!(
             " {} {} not reached and still {} the old {}.",
             games(rename.not_reached),

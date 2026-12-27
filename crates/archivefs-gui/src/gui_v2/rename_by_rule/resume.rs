@@ -423,7 +423,7 @@ impl App {
             _ => Vec::new(),
         };
         let mut choice = None;
-        let (mut undo, mut history, mut next) = (false, false, false);
+        let (mut undo, mut leave_undo, mut history, mut next) = (false, false, false, false);
         ui.group(|ui| {
             if count > 1 {
                 ui.label(
@@ -497,6 +497,11 @@ impl App {
                 {
                     choice = Some(Choice::LeaveAsItIs);
                 }
+                leave_undo = shown.undo_stopped.is_some()
+                    && ui
+                        .button("Leave it as it is")
+                        .on_hover_text("Every game keeps the name it has now, and this is not shown here again. Undo stays in History.")
+                        .clicked();
                 history = ui.button("Look at it in History").clicked();
                 if count > 1 {
                     next = ui.button("Next unfinished rename").clicked();
@@ -510,6 +515,23 @@ impl App {
             self.interrupted_rename_undoing = true;
             self.rename_rule.start_resume(&open.id, choice);
             self.track_rename_activity();
+        }
+        if leave_undo {
+            let left = self.rename_rule.locations().and_then(|(_, journal, _)| {
+                shown
+                    .batches
+                    .iter()
+                    .try_for_each(|id| bulk_request::leave_undo(&journal, id))
+                    .map_err(|why| why.to_string())
+            });
+            self.rename_rule.message = Some(match left {
+                Ok(()) => {
+                    self.interrupted_renames.remove(index);
+                    self.interrupted_rename_shown = 0;
+                    "Left as it is. Undo stays available in History.".into()
+                }
+                Err(why) => format!("That could not be remembered ({why}); nothing was changed."),
+            });
         }
         if undo {
             self.undo_interrupted_rename(&shown.transaction_id);

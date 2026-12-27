@@ -577,6 +577,16 @@ fn the_card_offers_each_button_when_it_applies() {
         !shown.iter().any(|t| t.contains("until you press Undo")),
         "Undo is not called the only way: {shown:?}"
     );
+    assert!(
+        shown.iter().any(|t| t.contains(" finished and ")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|t| t.contains("not reached") || t.contains("the new name")),
+        "one count, of the whole rename: {shown:?}"
+    );
 
     let id = app.interrupted_renames[0].open.as_ref().unwrap().id.clone();
     app.rename_rule = take_up(&f, &id, Choice::Resume);
@@ -824,10 +834,40 @@ fn a_failed_undo_stays_on_the_page_after_hide_this() {
     let (journals, _) = list_journals(&journal(&f));
     let offered = super::super::organise::interrupted_renames(&journal(&f), &journals);
     assert_eq!(offered.len(), 1, "{offered:?}");
+    let words = super::super::rename_by_rule::interrupted_choice_words(&offered[0]);
+    assert!(
+        words.contains("a_X.nes") || words.contains("more"),
+        "{words}"
+    );
+    assert!(offered[0].open.is_none(), "an Undo is not resumed");
+
+    // Beside the page's own box the card is not shown twice.
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    std::mem::swap(&mut app.rename_rule, &mut state);
+    app.interrupted_renames_read(offered.clone());
+    assert!(app.interrupted_renames.is_empty());
+    std::mem::swap(&mut app.rename_rule, &mut state);
+    app.interrupted_renames_read(offered.clone());
+    assert_eq!(app.interrupted_renames.len(), 1);
+
+    // Left as it is: not offered again, until Undo is pressed again.
+    for id in &offered[0].batches {
+        bulk_request::leave_undo(&journal(&f), id).unwrap();
+    }
+    let offer = || {
+        let (journals, _) = list_journals(&journal(&f));
+        super::super::organise::interrupted_renames(&journal(&f), &journals).len()
+    };
+    assert_eq!(offer(), 0);
+    undo_until_retroarch_closed(&mut state);
+    assert!(state.undo_unfinished);
+    assert_eq!(offer(), 1);
 
     std::fs::remove_file(&in_the_way).unwrap();
     undo_until_retroarch_closed(&mut state);
     assert!(!state.undo_unfinished && !state.last_rename_shown());
+    assert_eq!(offer(), 0);
     assert_eq!(tree(&f.root), before);
 }
 
