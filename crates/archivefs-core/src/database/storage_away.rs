@@ -244,8 +244,8 @@ pub enum LossPlace {
     /// The folder is there and empty. A drive normally mounted there would be
     /// away; otherwise its games were moved or removed.
     FolderEmpty,
-    /// The folder is there with files in it, on the drive scanned: these
-    /// games were renamed, moved or removed.
+    /// A folder inside a library folder is there with files in it, on the
+    /// drive scanned: these games were renamed, moved or removed.
     GamesGone,
 }
 
@@ -301,8 +301,10 @@ fn loss_place(
         Some(FolderState::FolderEmpty) if folder == root => return LossPlace::FolderEmpty,
         Some(_) => return LossPlace::MaybeNotConnected,
     }
+    // Most of a whole library folder gone: a drive mounted somewhere inside
+    // it may be what is away, so it is asked about as before.
     if folder == root {
-        return LossPlace::GamesGone;
+        return LossPlace::MaybeNotConnected;
     }
     let looked = folder.to_path_buf();
     let found = gate.ask(folder, move || match std::fs::symlink_metadata(&looked) {
