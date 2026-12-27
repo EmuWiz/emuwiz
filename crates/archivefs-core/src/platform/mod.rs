@@ -38,6 +38,7 @@ use std::path::Path;
 
 pub mod detect;
 pub mod identity;
+pub mod other_system;
 
 #[cfg(test)]
 mod tests;
