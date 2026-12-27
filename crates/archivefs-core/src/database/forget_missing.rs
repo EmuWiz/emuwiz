@@ -213,6 +213,10 @@ pub struct ForgetMissingPlan {
     removed_sources: bool,
     /// Whether rows listed twice inside a game folder were asked for.
     set_members: bool,
+    /// Whether chosen records that may have moved (a successor by the
+    /// library's records, see [`crate::catalogue_supersession`]) are retired
+    /// too: the folder clean-up, after a confirmation naming the match.
+    retire_moves: bool,
     /// When set, only these archive ids may be forgotten: the plan is the
     /// ordinary reviewed plan narrowed to the chosen rows. Every eligibility
     /// rule, revalidation, journal and Undo applies unchanged to those rows.
@@ -279,6 +283,9 @@ impl ForgetMissingPlan {
         let mut hash = Sha256::new();
         hash.update(self.database_path.as_os_str().as_bytes());
         hash.update(self.epoch.to_le_bytes());
+        if self.retire_moves {
+            hash.update(b"retire-moves");
+        }
         for e in self.removable() {
             if let Some(by) = &e.replaced_by {
                 hash.update(b"duplicate");
@@ -453,6 +460,7 @@ impl Database {
             removed_sources,
             true,
             archive_ids.map(|ids| ids.iter().copied().collect()),
+            false,
         )
     }
 
@@ -469,6 +477,29 @@ impl Database {
             removed_sources,
             false,
             selection,
+            false,
+        )
+    }
+
+    /// The folder clean-up's retirement: [`Self::preview_forget_missing_selected`]
+    /// with removed sources, narrowed to `archive_ids`, in which a chosen
+    /// record that may have moved is retired as well. The person chose that
+    /// after a confirmation naming the match; nothing of the record is copied
+    /// to the matching game, and the receipt keeps all of it for Undo. Every
+    /// other rule (storage present, file absent, nothing kept on the record,
+    /// revalidation in the transaction) applies unchanged. Read-only.
+    pub fn preview_retire_chosen_records(
+        &self,
+        configured_roots: &[PathBuf],
+        archive_ids: &[i64],
+    ) -> Result<ForgetMissingPlan> {
+        self.preview_forget_missing_options(
+            configured_roots,
+            None,
+            true,
+            false,
+            Some(archive_ids.iter().copied().collect()),
+            true,
         )
     }
 
@@ -479,6 +510,7 @@ impl Database {
         removed_sources: bool,
         set_members: bool,
         selection: Option<BTreeSet<i64>>,
+        retire_moves: bool,
     ) -> Result<ForgetMissingPlan> {
         let report = preview_catalogue_health(self, configured_roots)?;
         let epoch = report.epoch.ok_or_else(|| {
@@ -759,6 +791,30 @@ impl Database {
                     MissingClassification::ConfirmedMissing
                     | MissingClassification::RemovedSourceAbsent,
                     None,
+                ) if retire_moves
+                    && selection
+                        .as_ref()
+                        .is_some_and(|chosen| chosen.contains(&a.id))
+                    && successors
+                        .get(&a.id)
+                        .is_some_and(|found| found.grade.protects()) =>
+                {
+                    // Chosen for retirement in the folder clean-up: removable
+                    // as its own scan evidence says, with the match named.
+                    (
+                        classification,
+                        format!(
+                            "{reason}; it may have moved ({}), and you chose to retire it: \
+                             nothing of it is copied to that game, and Undo puts it back",
+                            successors[&a.id].reason()
+                        ),
+                        evidence,
+                    )
+                }
+                (
+                    MissingClassification::ConfirmedMissing
+                    | MissingClassification::RemovedSourceAbsent,
+                    None,
                 ) if successors
                     .get(&a.id)
                     .is_some_and(|found| found.grade.protects()) =>
@@ -853,6 +909,7 @@ impl Database {
             removed_sources,
             set_members,
             selection,
+            retire_moves,
         })
     }
 
@@ -1076,6 +1133,7 @@ impl Database {
             plan.removed_sources,
             plan.set_members,
             plan.selection.clone(),
+            plan.retire_moves,
         )?;
         if fresh.epoch != plan.epoch || fresh.token() != plan.token() {
             return Err(stale(

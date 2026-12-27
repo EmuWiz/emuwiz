@@ -1,0 +1,909 @@
+//! Clean up empty and moved folders: one list of the folders whose library
+//! records are out of date, and of the folders on disk with nothing in them,
+//! for the person to clean up together with one confirmation and one Undo.
+//!
+//! What a row is:
+//! * **Removed from settings**: a folder no longer in the library's settings
+//!   whose records are still listed.
+//! * **Gone**: a folder of the library that is no longer on storage that is
+//!   connected (moved or deleted); **games missing**: a folder still there
+//!   with some of its games gone.
+//! * **Not connected** or **not fully scanned**: shown, never eligible; a
+//!   record is never removed because its drive is away.
+//! * **Empty on disk**: a folder with no file of any kind in it
+//!   ([`crate::repair::empty_folders`]), ticked separately.
+//!
+//! What cleaning up a row does, per record:
+//! * **Combined** when its move is proven (EmuWiz's own rename history or the
+//!   same stored checksum, exactly one current record, and that record first
+//!   seen no earlier than the old one was last seen: a copy that existed
+//!   beside it is a separate copy, not a move). Combining carries what the old
+//!   record holds to the current one ([`crate::database::combine_records`]).
+//! * **Retired** otherwise, when Forget's rules allow it: the storage is
+//!   there and the file is not, or the folder was removed from the settings,
+//!   and the record holds nothing kept (identity, metadata, collection). A
+//!   possible match by name and size is named in the confirmation, and nothing
+//!   of the record is copied to it. Forget's receipt keeps every row.
+//! * **Kept**, with the reason, in every other case.
+//!
+//! Records only: no game file is ever touched. An empty folder is removed
+//! with `rmdir`, which the system refuses for a folder that holds anything.
+//!
+//! One clean-up is one receipt beside the library database. It is written
+//! before the first part starts and records each part as it completes, so a
+//! clean-up that stops half-way shows as partly done and its Undo reverses
+//! exactly what was done: empty folders made again, retired records put
+//! back, combined records separated, in that order.
+//!
+//! Every function here is for a worker thread.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::bounded_paths::PathGate;
+use crate::catalogue_health::{MissingClassification, RelatedRows};
+use crate::database::combine_records::CombinePair as Pair;
+use crate::repair::empty_folders::{self, EmptyFolder};
+use crate::{ArchiveFsError, Database, Result};
+
+/// Where the list looks and where Undo records go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Places {
+    /// The library folders in the settings.
+    pub library_roots: Vec<PathBuf>,
+    /// Folders where saves and emulators are kept: never looked into for
+    /// empty folders.
+    pub protected: Vec<PathBuf>,
+    /// The rename journal folder; empty-folder removals are recorded beside
+    /// it and wait while a rename runs.
+    pub journal_dir: PathBuf,
+}
+
+impl Places {
+    /// The places of this computer's library.
+    pub fn live() -> std::result::Result<Self, String> {
+        use crate::dat::rom_organisation::game_rename::RetroArchSaveLocations;
+        let journal_dir = crate::dat::rename_apply::journal::default_rename_transaction_dir()
+            .map_err(|error| error.to_string())?;
+        let library_roots = crate::recovery::storage::library_folders()?;
+        let mut protected = RetroArchSaveLocations::discover().directories;
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            protected.extend([".var/app", ".config", ".local/share"].map(|name| home.join(name)));
+        }
+        Ok(Self {
+            library_roots,
+            protected,
+            journal_dir,
+        })
+    }
+}
+
+/// What a folder row is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderKind {
+    RemovedFromSettings,
+    /// The folder is not on its storage, which is connected.
+    Gone,
+    /// The folder is there; some of its games are not.
+    GamesMissing,
+    /// Its storage is not connected or not confirmed: why.
+    NotConnected(String),
+    ScanIncomplete,
+    EmptyOnDisk,
+}
+
+impl FolderKind {
+    pub fn words(&self) -> String {
+        match self {
+            Self::RemovedFromSettings => "removed from your game folders".into(),
+            Self::Gone => "no longer on its drive".into(),
+            Self::GamesMissing => "some games are no longer in it".into(),
+            Self::NotConnected(why) => format!("storage not connected: {why}"),
+            Self::ScanIncomplete => "not fully scanned yet".into(),
+            Self::EmptyOnDisk => "empty folder on disk".into(),
+        }
+    }
+}
+
+/// A record a clean-up of its folder leaves alone, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptRecord {
+    pub path: PathBuf,
+    pub why: String,
+}
+
+/// One row of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRow {
+    /// Stable for the same folder between looks: what a selection names.
+    pub key: String,
+    pub folder: PathBuf,
+    pub kind: FolderKind,
+    /// Where most of its moved games are now, when the records say so.
+    pub moved_to: Option<PathBuf>,
+    /// Out-of-date records of this folder.
+    pub records: usize,
+    /// Rows that go into the receipt with the retired records.
+    pub retired_with_them: RelatedRows,
+    pub kept: Vec<KeptRecord>,
+    /// Retired records with a possible, unproven match elsewhere.
+    pub retired_possible_moves: usize,
+    /// `None` when it can be cleaned up; otherwise why not.
+    pub why_not: Option<String>,
+    /// Directly in a library folder (empty folders): perhaps a system folder
+    /// waiting for its first game, so not chosen beforehand.
+    pub top_level: bool,
+    combine: Vec<Pair>,
+    retire: Vec<i64>,
+    empty: Option<EmptyFolder>,
+}
+
+impl FolderRow {
+    pub fn eligible(&self) -> bool {
+        self.why_not.is_none()
+    }
+    /// Records combined with their current record.
+    pub fn combine_count(&self) -> usize {
+        self.combine.len()
+    }
+    /// Records retired.
+    pub fn retire_count(&self) -> usize {
+        self.retire.len()
+    }
+    pub fn is_empty_folder(&self) -> bool {
+        self.empty.is_some()
+    }
+}
+
+/// The list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderList {
+    pub checked_at: String,
+    pub rows: Vec<FolderRow>,
+    /// Library folders that are not there now (their drive may be away).
+    pub not_there: Vec<PathBuf>,
+    /// The look for empty folders was stopped before the end.
+    pub stopped: bool,
+}
+
+/// What cleaning up the chosen rows does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderTotals {
+    pub folders: usize,
+    pub combine: usize,
+    pub retire: usize,
+    pub retired_possible_moves: usize,
+    pub kept: usize,
+    pub empty_folders: usize,
+    /// Identities, facts and metadata rows retired with the records (kept in
+    /// the receipt). Always 0 today: records holding them are kept.
+    pub retired_identities: usize,
+}
+
+impl FolderList {
+    pub fn totals(&self, chosen: &BTreeSet<String>) -> FolderTotals {
+        let mut totals = FolderTotals::default();
+        for row in self
+            .rows
+            .iter()
+            .filter(|row| row.eligible() && chosen.contains(&row.key))
+        {
+            totals.folders += 1;
+            totals.combine += row.combine.len();
+            totals.retire += row.retire.len();
+            totals.retired_possible_moves += row.retired_possible_moves;
+            totals.kept += row.kept.len();
+            totals.empty_folders += usize::from(row.empty.is_some());
+            totals.retired_identities += row.retired_with_them.dat_identities
+                + row.retired_with_them.verified_identity_facts
+                + row.retired_with_them.screenscraper_enrichments;
+        }
+        totals
+    }
+}
+
+/// Looks at the library and the library folders. Changes nothing.
+pub fn folder_list(
+    db: &Database,
+    gate: &PathGate,
+    places: &Places,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize),
+) -> Result<FolderList> {
+    let mut rows = record_rows(db, gate, places)?;
+    let found = empty_folders::find(&places.library_roots, &places.protected, cancel, progress);
+    let not_there = found
+        .kept
+        .iter()
+        .filter(|(_, why)| *why == empty_folders::KeptBecause::NotThere)
+        .map(|(path, _)| path.clone())
+        .collect();
+    for folder in found.empty {
+        rows.push(FolderRow {
+            key: format!("empty:{}", hex(folder.path.as_os_str().as_bytes())),
+            folder: folder.path.clone(),
+            kind: FolderKind::EmptyOnDisk,
+            moved_to: None,
+            records: 0,
+            retired_with_them: RelatedRows::default(),
+            kept: Vec::new(),
+            retired_possible_moves: 0,
+            why_not: None,
+            top_level: folder.top_level,
+            combine: Vec::new(),
+            retire: Vec::new(),
+            empty: Some(folder),
+        });
+    }
+    Ok(FolderList {
+        checked_at: crate::database::now_utc_string(),
+        rows,
+        not_there,
+        stopped: found.stopped,
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The proven moves that are combined: from Library cleanup's own proven
+/// pairs (same stored checksum, or EmuWiz's rename history), less any whose
+/// current record was already listed while the old one was still seen.
+fn proven_pairs(db: &Database, gate: &PathGate) -> Result<Vec<Pair>> {
+    let (pairs, _) = super::pairs_for(db, gate, super::CleanupGroup::RelocatedClear)?;
+    let mut kept = Vec::new();
+    for pair in pairs {
+        let (Some((_, _, old_last)), Some((_, new_first, _))) = (
+            db.record_place_and_seen(pair.old)?,
+            db.record_place_and_seen(pair.twin)?,
+        ) else {
+            continue;
+        };
+        if new_first >= old_last {
+            kept.push(pair);
+        }
+    }
+    Ok(kept)
+}
+
+/// The record rows: Forget's classification of every record, with the
+/// chosen-retirement rule, grouped by folder.
+fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<FolderRow>> {
+    let combine = proven_pairs(db, gate)?;
+    let combined: HashMap<i64, Pair> = combine.iter().map(|pair| (pair.old, *pair)).collect();
+    let all = db.all_record_ids()?;
+    let plan = db.preview_retire_chosen_records(&places.library_roots, &all)?;
+    // Sources: path, and whether removed from the settings.
+    let sources = db.source_folder_places()?;
+    // Where possible moves point, for "moved to".
+    let successors = {
+        let archives = db.load_archives_without_reports()?;
+        let configured: HashSet<i64> = db
+            .list_source_folders()?
+            .into_iter()
+            .map(|source| source.id)
+            .collect();
+        let paths: HashMap<i64, PathBuf> = archives
+            .iter()
+            .map(|archive| (archive.id, archive.absolute_path.clone()))
+            .collect();
+        let found = crate::catalogue_supersession::successors(
+            &archives,
+            &crate::catalogue_supersession::rename_history(db.path()),
+            Some(&configured),
+            &db.reconciliation_row_hashes()?,
+        );
+        found
+            .into_iter()
+            .filter(|(_, found)| found.grade.protects())
+            .filter_map(|(id, found)| {
+                let to = found.candidates.first().and_then(|c| paths.get(c))?;
+                Some((id, to.parent().map(Path::to_path_buf).unwrap_or_default()))
+            })
+            .collect::<HashMap<i64, PathBuf>>()
+    };
+    let mut twin_paths: HashMap<i64, PathBuf> = HashMap::new();
+    for pair in &combine {
+        if let Some((path, _, _)) = db.record_place_and_seen(pair.twin)? {
+            twin_paths.insert(pair.old, path);
+        }
+    }
+    let removable: HashSet<i64> = plan.removable().map(|e| e.archive_id).collect();
+
+    #[derive(Default)]
+    struct Group {
+        folder: PathBuf,
+        removed: bool,
+        records: usize,
+        combine: Vec<Pair>,
+        retire: Vec<i64>,
+        retired_possible_moves: usize,
+        retired_with_them: RelatedRows,
+        kept: Vec<KeptRecord>,
+        unavailable: Option<String>,
+        incomplete: bool,
+        to: BTreeMap<PathBuf, usize>,
+    }
+    let mut groups: BTreeMap<(i64, PathBuf), Group> = BTreeMap::new();
+    for entry in &plan.entries {
+        let (root, removed) = sources
+            .get(&entry.source_folder_id)
+            .cloned()
+            .unwrap_or_else(|| (entry.source_path.clone(), true));
+        let folder = if removed {
+            root
+        } else {
+            entry
+                .absolute_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(root)
+        };
+        let group = groups
+            .entry((entry.source_folder_id, folder.clone()))
+            .or_insert_with(|| Group {
+                folder,
+                removed,
+                ..Group::default()
+            });
+        group.records += 1;
+        if let Some(pair) = combined.get(&entry.archive_id) {
+            group.combine.push(*pair);
+            if let Some(to) = twin_paths.get(&entry.archive_id).and_then(|p| p.parent()) {
+                *group.to.entry(to.to_path_buf()).or_default() += 1;
+            }
+            continue;
+        }
+        if let Some(to) = successors.get(&entry.archive_id) {
+            *group.to.entry(to.clone()).or_default() += 1;
+        }
+        match entry.classification {
+            MissingClassification::SourceUnavailable => {
+                group
+                    .unavailable
+                    .get_or_insert_with(|| entry.reason.clone());
+                group.kept.push(KeptRecord {
+                    path: entry.absolute_path.clone(),
+                    why: entry.reason.clone(),
+                });
+            }
+            MissingClassification::ScanIncomplete => {
+                group.incomplete = true;
+                group.kept.push(KeptRecord {
+                    path: entry.absolute_path.clone(),
+                    why: entry.reason.clone(),
+                });
+            }
+            class
+                if removable.contains(&entry.archive_id)
+                    && class != MissingClassification::SubsumedBySet =>
+            {
+                group.retire.push(entry.archive_id);
+                if successors.contains_key(&entry.archive_id) {
+                    group.retired_possible_moves += 1;
+                }
+                let r = &mut group.retired_with_them;
+                r.platform_assignments += entry.removes.platform_assignments;
+                r.scan_observations += entry.removes.scan_observations;
+                r.dat_identities += entry.removes.dat_identities;
+                r.verified_identity_facts += entry.removes.verified_identity_facts;
+                r.screenscraper_enrichments += entry.removes.screenscraper_enrichments;
+            }
+            _ => group.kept.push(KeptRecord {
+                path: entry.absolute_path.clone(),
+                why: entry.reason.clone(),
+            }),
+        }
+    }
+    let mut rows = Vec::new();
+    for ((source, _), group) in groups {
+        if group.combine.is_empty() && group.retire.is_empty() && group.unavailable.is_none() {
+            // Nothing out of date that a clean-up could change, and nothing
+            // away: a folder of kept records only is Missing review's work.
+            if !group.removed && !group.incomplete {
+                continue;
+            }
+        }
+        let kind = if let Some(why) = &group.unavailable {
+            FolderKind::NotConnected(why.clone())
+        } else if group.incomplete {
+            FolderKind::ScanIncomplete
+        } else if group.removed {
+            FolderKind::RemovedFromSettings
+        } else if matches!(
+            fs::symlink_metadata(&group.folder),
+            Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            FolderKind::Gone
+        } else {
+            FolderKind::GamesMissing
+        };
+        let why_not = match &kind {
+            FolderKind::NotConnected(_) => Some(
+                "its storage is not connected or not confirmed: connect it and scan again".into(),
+            ),
+            FolderKind::ScanIncomplete => {
+                Some("it has not been fully scanned: scan it again first".into())
+            }
+            _ if group.combine.is_empty() && group.retire.is_empty() => {
+                Some("nothing in it can be cleaned up; its records are kept".into())
+            }
+            _ => None,
+        };
+        let moved_to = group
+            .to
+            .iter()
+            .max_by_key(|(_, count)| **count)
+            .map(|(to, _)| to.clone());
+        rows.push(FolderRow {
+            key: format!(
+                "records:{source}:{}",
+                hex(group.folder.as_os_str().as_bytes())
+            ),
+            folder: group.folder,
+            kind,
+            moved_to,
+            records: group.records,
+            retired_with_them: group.retired_with_them,
+            kept: group.kept,
+            retired_possible_moves: group.retired_possible_moves,
+            why_not,
+            top_level: false,
+            combine: group.combine,
+            retire: group.retire,
+            empty: None,
+        });
+    }
+    Ok(rows)
+}
+
+// ------------------------------------------------------------------ receipt
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PartState {
+    Planned,
+    Done,
+    /// Stopped part-way: what was done is in its own receipt.
+    Partly,
+    Undone,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Receipt {
+    version: u32,
+    id: String,
+    created_at: String,
+    database_path: PathBuf,
+    backup: Option<PathBuf>,
+    folders: Vec<PathBuf>,
+    combine: Option<(PartState, Option<PathBuf>, usize)>,
+    /// State, Forget's receipt, the token it is named by, count.
+    retire: Option<(PartState, Option<PathBuf>, String, usize)>,
+    /// State, the removal's id, folders removed.
+    empty: Option<(PartState, String, usize)>,
+    #[serde(default)]
+    stopped: Option<String>,
+    undone: bool,
+}
+
+fn receipt_error(what: &str, error: impl std::fmt::Display) -> ArchiveFsError {
+    ArchiveFsError::Database(format!("folder clean-up receipt: {what}: {error}"))
+}
+
+fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(receipt).map_err(|e| receipt_error("encode", e))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp).map_err(|e| receipt_error("create", e))?;
+    file.write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| receipt_error("write", e))?;
+    fs::rename(&tmp, path).map_err(|e| receipt_error("replace", e))?;
+    if let Some(dir) = path.parent().and_then(|dir| fs::File::open(dir).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn read_receipt(path: &Path) -> Result<Receipt> {
+    let bytes = fs::read(path).map_err(|e| receipt_error("read", e))?;
+    serde_json::from_slice(&bytes).map_err(|e| receipt_error("parse", e))
+}
+
+const RECEIPT_MARK: &str = ".folder-cleanup-";
+
+/// What a clean-up did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderCleanup {
+    pub receipt: PathBuf,
+    pub combined: usize,
+    pub retired: usize,
+    pub folders_removed: usize,
+    /// Empty folders left, each with why (something arrived, it changed).
+    pub folders_left: Vec<(PathBuf, String)>,
+    /// Why it stopped before the end; what was done can be undone.
+    pub stopped: Option<String>,
+}
+
+/// Cleans up the chosen rows of `list`. The library is looked at again first
+/// and nothing is changed when a chosen folder's records differ from what was
+/// shown. One verified backup, then the receipt, then combine, retire and
+/// empty folders, each recorded as it completes. Stops between parts when
+/// `cancel` is set.
+pub fn clean_up_folders(
+    db: &mut Database,
+    gate: &PathGate,
+    places: &Places,
+    list: &FolderList,
+    chosen: &BTreeSet<String>,
+    progress: &mut dyn FnMut(super::CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<FolderCleanup> {
+    let changed = || {
+        ArchiveFsError::Config(
+            "The library changed since you looked. Nothing was changed; look again.".into(),
+        )
+    };
+    let picked: Vec<&FolderRow> = list
+        .rows
+        .iter()
+        .filter(|row| row.eligible() && chosen.contains(&row.key))
+        .collect();
+    if picked.is_empty() {
+        return Err(ArchiveFsError::Config(
+            "No folder that can be cleaned up is chosen. Nothing was changed.".into(),
+        ));
+    }
+    let wants_records = picked.iter().any(|row| row.empty.is_none());
+    let fresh: HashMap<String, FolderRow> = if wants_records {
+        record_rows(db, gate, places)?
+            .into_iter()
+            .map(|row| (row.key.clone(), row))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut combine: Vec<Pair> = Vec::new();
+    let mut retire: Vec<i64> = Vec::new();
+    let mut empty: Vec<EmptyFolder> = Vec::new();
+    for row in &picked {
+        if let Some(folder) = &row.empty {
+            empty.push(folder.clone());
+            continue;
+        }
+        let now = fresh.get(&row.key).ok_or_else(changed)?;
+        if now.combine != row.combine || now.retire != row.retire || !now.eligible() {
+            return Err(changed());
+        }
+        combine.extend(row.combine.iter().copied());
+        retire.extend(row.retire.iter().copied());
+    }
+    let retire_plan = if retire.is_empty() {
+        None
+    } else {
+        let plan = db.preview_retire_chosen_records(&places.library_roots, &retire)?;
+        let removable: BTreeSet<i64> = plan.removable().map(|e| e.archive_id).collect();
+        if removable != retire.iter().copied().collect() {
+            return Err(changed());
+        }
+        Some(plan)
+    };
+
+    let backup = if wants_records {
+        progress(super::CleanupProgress {
+            done: 0,
+            total: combine.len() + retire.len() + empty.len(),
+            step: "Making a safe copy of your library database",
+        });
+        Some(
+            crate::database::create_verified_library_backup(db.path(), "folder clean-up")?
+                .backup_path,
+        )
+    } else {
+        None
+    };
+    let id = empty_folders::new_removal_id();
+    let name = db
+        .path()
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let unix = crate::database::now_utc_string().replace([':', '-'], "");
+    let receipt_path = db
+        .path()
+        .with_file_name(format!("{name}{RECEIPT_MARK}{unix}-{id}.json"));
+    let mut receipt = Receipt {
+        version: 1,
+        id: id.clone(),
+        created_at: crate::database::now_utc_string(),
+        database_path: db.path().to_path_buf(),
+        backup: backup.clone(),
+        folders: picked.iter().map(|row| row.folder.clone()).collect(),
+        combine: (!combine.is_empty()).then_some((PartState::Planned, None, 0)),
+        retire: retire_plan
+            .as_ref()
+            .map(|plan| (PartState::Planned, None, plan.token()[..12].to_string(), 0)),
+        empty: (!empty.is_empty()).then(|| (PartState::Planned, id.clone(), 0)),
+        stopped: None,
+        undone: false,
+    };
+    write_receipt(&receipt_path, &receipt)?;
+    let mut done = FolderCleanup {
+        receipt: receipt_path.clone(),
+        combined: 0,
+        retired: 0,
+        folders_removed: 0,
+        folders_left: Vec::new(),
+        stopped: None,
+    };
+    let stop = |receipt: &mut Receipt, done: &mut FolderCleanup, why: String| -> Result<()> {
+        receipt.stopped = Some(why.clone());
+        done.stopped = Some(why);
+        write_receipt(&receipt_path, receipt)
+    };
+
+    if let (Some(backup), false) = (&backup, combine.is_empty()) {
+        let total = combine.len();
+        let result = db.combine_records(
+            &combine,
+            backup,
+            &mut |n, _| {
+                progress(super::CleanupProgress {
+                    done: n,
+                    total,
+                    step: "Combining moved games with their new place",
+                })
+            },
+            cancel,
+        )?;
+        done.combined = result.combined;
+        let state = if result.combined == total {
+            PartState::Done
+        } else {
+            PartState::Partly
+        };
+        receipt.combine = Some((state, Some(result.receipt_path.clone()), result.combined));
+        write_receipt(&receipt_path, &receipt)?;
+        if let Some(why) = result.failed {
+            stop(&mut receipt, &mut done, why)?;
+            return Ok(done);
+        }
+        if result.cancelled {
+            stop(
+                &mut receipt,
+                &mut done,
+                "Stopped while combining moved games.".into(),
+            )?;
+            return Ok(done);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        stop(
+            &mut receipt,
+            &mut done,
+            "Stopped before removing old records.".into(),
+        )?;
+        return Ok(done);
+    }
+    if let Some(plan) = retire_plan {
+        progress(super::CleanupProgress {
+            done: 0,
+            total: retire.len(),
+            step: "Removing old records (kept in the receipt for Undo)",
+        });
+        match db.apply_forget_confirmed_missing(&plan) {
+            Ok(result) => {
+                done.retired = result.forgotten;
+                if let Some(part) = receipt.retire.as_mut() {
+                    part.0 = PartState::Done;
+                    part.1 = result.receipt_path;
+                    part.3 = result.forgotten;
+                }
+                write_receipt(&receipt_path, &receipt)?;
+            }
+            Err(error) => {
+                stop(
+                    &mut receipt,
+                    &mut done,
+                    format!("Old records were not removed: {error}"),
+                )?;
+                return Ok(done);
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) && !empty.is_empty() {
+        stop(
+            &mut receipt,
+            &mut done,
+            "Stopped before removing empty folders.".into(),
+        )?;
+        return Ok(done);
+    }
+    if !empty.is_empty() {
+        progress(super::CleanupProgress {
+            done: 0,
+            total: empty.len(),
+            step: "Removing empty folders",
+        });
+        match empty_folders::remove(&places.journal_dir, &id, &empty, cancel) {
+            Ok(outcome) => {
+                done.folders_removed = outcome.done.len();
+                done.folders_left = outcome.left;
+                receipt.empty = Some((PartState::Done, id.clone(), outcome.done.len()));
+                write_receipt(&receipt_path, &receipt)?;
+            }
+            Err(why) => {
+                stop(
+                    &mut receipt,
+                    &mut done,
+                    format!("Empty folders were not removed: {why}"),
+                )?;
+                return Ok(done);
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// One folder clean-up, for History.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderCleanupRun {
+    pub receipt: PathBuf,
+    pub created_at: String,
+    pub folders: usize,
+    pub combined: usize,
+    pub retired: usize,
+    pub empty_folders: usize,
+    pub stopped: Option<String>,
+    pub undone: bool,
+}
+
+/// Every folder clean-up of the library at `database`, newest first.
+pub fn folder_cleanups(database: &Path) -> Vec<FolderCleanupRun> {
+    let (Some(dir), Some(name)) = (database.parent(), database.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}{RECEIPT_MARK}", name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<FolderCleanupRun> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+        })
+        .filter_map(|path| {
+            let receipt = read_receipt(&path).ok()?;
+            (receipt.database_path == database).then(|| FolderCleanupRun {
+                created_at: receipt.created_at.clone(),
+                folders: receipt.folders.len(),
+                combined: receipt.combine.as_ref().map_or(0, |part| part.2),
+                retired: receipt.retire.as_ref().map_or(0, |part| part.3),
+                empty_folders: receipt.empty.as_ref().map_or(0, |part| part.2),
+                stopped: receipt.stopped.clone(),
+                undone: receipt.undone,
+                receipt: path,
+            })
+        })
+        .collect();
+    runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    runs
+}
+
+/// What an Undo put back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderUndo {
+    pub folders_made: usize,
+    pub records_restored: usize,
+    pub records_separated: usize,
+}
+
+/// Undoes a folder clean-up: exactly the parts it completed, in reverse
+/// order. Each part is marked as it is undone, so an Undo that stops (an
+/// empty folder's drive is away, say) can be repeated later.
+pub fn undo_folder_cleanup(
+    db: &mut Database,
+    places: &Places,
+    receipt_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<FolderUndo> {
+    let mut receipt = read_receipt(receipt_path)?;
+    if receipt.database_path != db.path() {
+        return Err(ArchiveFsError::Database(
+            "this clean-up belongs to another library".into(),
+        ));
+    }
+    if receipt.undone {
+        return Err(ArchiveFsError::Database(
+            "this clean-up was already undone".into(),
+        ));
+    }
+    let mut undone = FolderUndo::default();
+    // Empty folders: only a removal that was recorded did anything.
+    if let Some(part) = receipt.empty.clone()
+        && part.0 != PartState::Undone
+    {
+        let recorded = empty_folders::removals(&places.journal_dir)
+            .into_iter()
+            .find(|removal| removal.id == part.1);
+        if let Some(removal) = recorded
+            && !removal.undone
+        {
+            let outcome = empty_folders::undo(&places.journal_dir, &part.1)
+                .map_err(|why| ArchiveFsError::Config(format!("{why}. Nothing was put back.")))?;
+            undone.folders_made = outcome.done.len();
+        }
+        receipt.empty = Some((PartState::Undone, part.1, part.2));
+        write_receipt(receipt_path, &receipt)?;
+    }
+    // Retired records: Forget's receipt, by its path or by its name.
+    if let Some(part) = receipt.retire.clone()
+        && part.0 != PartState::Undone
+    {
+        let undoable = crate::catalogue_health::list_undoable_forget_missing_receipts(db.path());
+        let found = undoable.into_iter().find(|summary| match &part.1 {
+            Some(path) => &summary.receipt_path == path,
+            None => summary
+                .receipt_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(&format!("-{}.json", part.2))),
+        });
+        if let Some(summary) = found {
+            undone.records_restored = db.undo_forget_missing(&summary.receipt_path)?;
+        }
+        receipt.retire = Some((PartState::Undone, part.1, part.2, part.3));
+        write_receipt(receipt_path, &receipt)?;
+    }
+    // Combined records: Combine's receipt, by its path or by the backup.
+    if let Some(part) = receipt.combine.clone()
+        && part.0 != PartState::Undone
+    {
+        let runs = super::combine_runs(db.path());
+        let found = runs.into_iter().find(|run| match &part.1 {
+            Some(path) => &run.receipt == path,
+            None => receipt.backup.as_ref() == Some(&run.backup),
+        });
+        if let Some(run) = found
+            && !run.undone
+        {
+            undone.records_separated = db.undo_combine_records(&run.receipt, cancel)?;
+        }
+        receipt.combine = Some((PartState::Undone, part.1, part.2));
+        write_receipt(receipt_path, &receipt)?;
+    }
+    receipt.undone = true;
+    write_receipt(receipt_path, &receipt)?;
+    Ok(undone)
+}
+
+/// The backups of folder clean-ups, so Library cleanup's own list of
+/// combine runs can leave out the ones that are part of a folder clean-up.
+pub fn folder_cleanup_backups(database: &Path) -> HashSet<PathBuf> {
+    let (Some(dir), Some(name)) = (database.parent(), database.file_name()) else {
+        return HashSet::new();
+    };
+    let prefix = format!("{}{RECEIPT_MARK}", name.to_string_lossy());
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|entry| read_receipt(&entry.path()).ok()?.backup)
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "folders_tests.rs"]
+mod tests;

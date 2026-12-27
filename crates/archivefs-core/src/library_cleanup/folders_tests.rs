@@ -1,0 +1,333 @@
+//! Tests of the folder clean-up (a child module of `library_cleanup::folders`).
+
+use super::*;
+use crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY;
+use crate::dat::rename_apply::journal::write_journal;
+use crate::{Config, scan_and_persist};
+
+struct Library {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    games: PathBuf,
+    db: Database,
+    places: Places,
+}
+
+/// A library after a reorganisation:
+/// * `pacman.zip` renamed by EmuWiz (its rename history says so): a proven move;
+/// * `old-name/` renamed to `new-name/` by hand: three games matched by name
+///   and size only;
+/// * `gone/` deleted with its two games;
+/// * `empty/inner/`, folders with nothing in them.
+fn reorganised_library() -> Library {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(games.join("old-name")).unwrap();
+    fs::create_dir_all(games.join("gone")).unwrap();
+    fs::create_dir_all(games.join("kept")).unwrap();
+    fs::write(games.join("kept").join("pacman.zip"), "a game").unwrap();
+    for number in 0..3 {
+        fs::write(
+            games.join("old-name").join(format!("game {number}.zip")),
+            format!("game {number}"),
+        )
+        .unwrap();
+    }
+    fs::write(games.join("gone").join("lost one.zip"), "lost one").unwrap();
+    fs::write(games.join("gone").join("lost two.zip"), "lost two").unwrap();
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    let (from, to) = (
+        games.join("kept").join("pacman.zip"),
+        games.join("kept").join("Pac-Man (World).zip"),
+    );
+    fs::rename(&from, &to).unwrap();
+    fs::rename(games.join("old-name"), games.join("new-name")).unwrap();
+    for name in ["lost one.zip", "lost two.zip"] {
+        fs::remove_file(games.join("gone").join(name)).unwrap();
+    }
+    fs::remove_dir(games.join("gone")).unwrap();
+    fs::create_dir_all(games.join("empty").join("inner")).unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    db.connection_for_tests()
+        .execute(
+            "INSERT INTO platform_assignments (archive_id,platform,source,confidence,is_current,assigned_at) \
+             SELECT id,'gb','folder_alias','high',1,'t' FROM archives",
+            [],
+        )
+        .unwrap();
+    let journals = root.join(RENAME_TRANSACTIONS_DIRECTORY);
+    let record: crate::dat::rename_apply::model::RenameTransaction =
+        serde_json::from_value(serde_json::json!({
+            "transaction_id": "1-0", "plan_generation": 0, "created_at_unix": 1,
+            "source_scan_root": games.join("kept"), "state": "applied",
+            "entries": [{
+                "source_path": from, "destination_path": to,
+                "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
+                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "state": "applied"
+            }]
+        }))
+        .unwrap();
+    write_journal(&journals, &record).unwrap();
+    let places = Places {
+        library_roots: vec![games.clone()],
+        protected: Vec::new(),
+        journal_dir: journals,
+    };
+    Library {
+        _dir: dir,
+        root,
+        games,
+        db,
+        places,
+    }
+}
+
+fn records(db: &Database) -> i64 {
+    db.connection_for_tests()
+        .query_row("SELECT count(*) FROM archives", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Every file (not folder) under `dir`, so a test can show no game file was
+/// touched.
+fn files_under(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path);
+            } else {
+                out.insert(path);
+            }
+        }
+    }
+    out
+}
+
+fn row<'a>(list: &'a FolderList, folder: &Path) -> &'a FolderRow {
+    list.rows
+        .iter()
+        .find(|row| row.folder == folder)
+        .unwrap_or_else(|| panic!("no row for {}: {list:#?}", folder.display()))
+}
+
+fn everything(list: &FolderList) -> BTreeSet<String> {
+    list.rows
+        .iter()
+        .filter(|row| row.eligible())
+        .map(|row| row.key.clone())
+        .collect()
+}
+
+#[test]
+fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let digest_before = super::super::tests::content_digest(&lib.db);
+    let files_before = files_under(&lib.games);
+    assert_eq!(records(&lib.db), 12);
+
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    // The game EmuWiz renamed: combined, never retired.
+    let kept = row(&list, &lib.games.join("kept"));
+    assert_eq!(kept.kind, FolderKind::GamesMissing, "{kept:?}");
+    assert_eq!(
+        (kept.combine_count(), kept.retire_count()),
+        (1, 0),
+        "{kept:?}"
+    );
+    // Moved by hand: matched by name and size only, so retired, never
+    // combined, and said to be a possible move.
+    let old = row(&list, &lib.games.join("old-name"));
+    assert_eq!(old.kind, FolderKind::Gone, "{old:?}");
+    assert_eq!((old.combine_count(), old.retire_count()), (0, 3), "{old:?}");
+    assert_eq!(old.retired_possible_moves, 3);
+    assert_eq!(
+        old.moved_to.as_deref(),
+        Some(lib.games.join("new-name").as_path())
+    );
+    // Deleted: retired.
+    let gone = row(&list, &lib.games.join("gone"));
+    assert_eq!(
+        (gone.kind.clone(), gone.retire_count()),
+        (FolderKind::Gone, 2)
+    );
+    // Empty on disk: the outer folder and the one inside it.
+    let empty = row(&list, &lib.games.join("empty").join("inner"));
+    assert_eq!(empty.kind, FolderKind::EmptyOnDisk);
+    assert!(row(&list, &lib.games.join("empty")).top_level);
+
+    let chosen = everything(&list);
+    let totals = list.totals(&chosen);
+    assert_eq!((totals.combine, totals.retire), (1, 5), "{totals:?}");
+    assert_eq!(totals.empty_folders, 2);
+
+    let done = clean_up_folders(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        &chosen,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(done.stopped, None);
+    assert_eq!(
+        (done.combined, done.retired, done.folders_removed),
+        (1, 5, 2)
+    );
+    assert_eq!(records(&lib.db), 6);
+    assert!(!lib.games.join("empty").exists());
+    // Records only: every game file is still where it was.
+    assert_eq!(files_under(&lib.games), files_before);
+    // Nothing is left to clean up.
+    let again = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    assert!(again.rows.iter().all(|row| !row.eligible()), "{again:#?}");
+
+    // One History entry, one Undo, after a restart.
+    let path = lib.db.path().to_path_buf();
+    drop(lib.db);
+    let mut db = Database::open_or_create(&path).unwrap();
+    let runs = folder_cleanups(&path);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (runs[0].combined, runs[0].retired, runs[0].empty_folders),
+        (1, 5, 2)
+    );
+    let undone = undo_folder_cleanup(&mut db, &lib.places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(
+        (
+            undone.folders_made,
+            undone.records_restored,
+            undone.records_separated
+        ),
+        (2, 5, 1)
+    );
+    assert!(lib.games.join("empty").join("inner").is_dir());
+    assert_eq!(
+        super::super::tests::content_digest(&db),
+        digest_before,
+        "every record and everything attached to it is back exactly"
+    );
+    assert!(folder_cleanups(&path)[0].undone);
+    assert!(undo_folder_cleanup(&mut db, &lib.places, &runs[0].receipt, &cancel).is_err());
+    let _ = lib.root;
+}
+
+#[test]
+fn a_clean_up_stopped_after_its_first_part_is_listed_as_stopped_and_undone_exactly() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let digest_before = super::super::tests::content_digest(&lib.db);
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let chosen = everything(&list);
+    // Stop as soon as the combine part has done its work.
+    let done = clean_up_folders(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        &chosen,
+        &mut |p| {
+            if p.step.starts_with("Combining") && p.done == p.total && p.total > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        (done.combined, done.retired, done.folders_removed),
+        (1, 0, 0)
+    );
+    assert!(done.stopped.is_some());
+    assert!(lib.games.join("empty").join("inner").is_dir());
+
+    // A restart, then the one Undo.
+    let path = lib.db.path().to_path_buf();
+    drop(lib.db);
+    let mut db = Database::open_or_create(&path).unwrap();
+    let runs = folder_cleanups(&path);
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].stopped.is_some(), "listed as partly done: {runs:?}");
+    let undone = undo_folder_cleanup(
+        &mut db,
+        &lib.places,
+        &runs[0].receipt,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            undone.folders_made,
+            undone.records_restored,
+            undone.records_separated
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(super::super::tests::content_digest(&db), digest_before);
+}
+
+#[test]
+fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
+    use std::fs;
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    // A second game folder with a game, scanned, then its whole folder away.
+    let other = lib.root.join("usb");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("far away.zip"), "far away").unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![lib.games.clone(), other.clone()],
+        mount_root: lib.root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut lib.db, &config, "third").unwrap();
+    fs::rename(&other, lib.root.join("usb-unplugged")).unwrap();
+    let places = Places {
+        library_roots: vec![lib.games.clone(), other.clone()],
+        ..lib.places.clone()
+    };
+    let list = folder_list(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
+    let away: Vec<&FolderRow> = list
+        .rows
+        .iter()
+        .filter(|row| row.folder.starts_with(&other))
+        .collect();
+    assert!(!away.is_empty(), "the away folder is shown: {list:#?}");
+    for row in &away {
+        assert!(!row.eligible(), "{row:?}");
+        assert!(row.kind != FolderKind::Gone && row.kind != FolderKind::GamesMissing);
+    }
+    let before = records(&lib.db);
+    let chosen: BTreeSet<String> = away.iter().map(|row| row.key.clone()).collect();
+    assert!(
+        clean_up_folders(
+            &mut lib.db,
+            &gate,
+            &places,
+            &list,
+            &chosen,
+            &mut |_| {},
+            &cancel
+        )
+        .is_err()
+    );
+    assert_eq!(records(&lib.db), before);
+}

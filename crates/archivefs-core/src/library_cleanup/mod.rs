@@ -20,6 +20,7 @@
 //! * Every function here is for a worker thread; none belongs on the GUI
 //!   thread.
 
+pub mod folders;
 pub mod relocation;
 
 pub use crate::database::combine_records::{CombineRun, combine_runs};
