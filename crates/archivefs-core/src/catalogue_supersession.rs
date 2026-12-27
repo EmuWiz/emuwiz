@@ -391,14 +391,14 @@ impl<'a> RenameMoves<'a> {
         start: &Path,
         is_current: impl Fn(&Path) -> bool,
     ) -> Option<&'a Path> {
-        let mut at = start;
-        for _ in 0..MAX_JOURNAL_HOPS {
-            at = single(self.moves.get(at)?)?;
+        let mut at: &'a Path = single(self.moves.get(start)?)?;
+        for _ in 1..MAX_JOURNAL_HOPS {
             if is_current(at) {
                 return Some(at);
             }
+            at = single(self.moves.get(at)?)?;
         }
-        None
+        is_current(at).then_some(at)
     }
 
     /// Whether the history moves `from` to exactly `to`.
