@@ -255,24 +255,11 @@ pub fn derive_supersessions(
         }
     }
 
-    // Journal links, followed through multi-step renames. A source with two
-    // different final destinations is ambiguous and not used.
-    let mut moves: HashMap<&Path, Vec<&Path>> = HashMap::new();
-    for (from, to) in renames {
-        let entry = moves.entry(from.as_path()).or_default();
-        if !entry.contains(&to.as_path()) {
-            entry.push(to.as_path());
-        }
-    }
+    let moves = RenameMoves::new(renames);
     let journal_target = |start: &Path| -> Option<&PersistedArchive> {
-        let mut at = start;
-        for _ in 0..MAX_JOURNAL_HOPS {
-            at = single(moves.get(at)?)?;
-            if let Some(current) = by_absolute.get(at) {
-                return Some(*current);
-            }
-        }
-        None
+        moves
+            .destination(start, |at| by_absolute.contains_key(at))
+            .and_then(|at| by_absolute.get(at).copied())
     };
 
     let mut result = BTreeMap::new();
@@ -376,6 +363,48 @@ pub fn derive_supersessions(
         }
     }
     result
+}
+
+/// Applied moves indexed by where they started: the one way every caller
+/// follows EmuWiz's rename history through multi-step renames. A path moved
+/// to two different places is ambiguous and leads nowhere.
+pub struct RenameMoves<'a> {
+    moves: HashMap<&'a Path, Vec<&'a Path>>,
+}
+
+impl<'a> RenameMoves<'a> {
+    pub fn new(renames: &'a [(PathBuf, PathBuf)]) -> Self {
+        let mut moves: HashMap<&Path, Vec<&Path>> = HashMap::new();
+        for (from, to) in renames {
+            let entry = moves.entry(from.as_path()).or_default();
+            if !entry.contains(&to.as_path()) {
+                entry.push(to.as_path());
+            }
+        }
+        Self { moves }
+    }
+
+    /// The first path along `start`'s recorded moves that `is_current`
+    /// accepts, within a bounded number of hops.
+    pub fn destination(
+        &self,
+        start: &Path,
+        is_current: impl Fn(&Path) -> bool,
+    ) -> Option<&'a Path> {
+        let mut at = start;
+        for _ in 0..MAX_JOURNAL_HOPS {
+            at = single(self.moves.get(at)?)?;
+            if is_current(at) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Whether the history moves `from` to exactly `to`.
+    pub fn leads_to(&self, from: &Path, to: &Path) -> bool {
+        self.destination(from, |at| at == to).is_some()
+    }
 }
 
 /// The rename history of the library at `database_path`: every applied move

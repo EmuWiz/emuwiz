@@ -53,6 +53,9 @@ pub enum Basis {
     NameSizeDate,
     /// File name, size and platform equal and only one twin; dates differ.
     NameSizeSystem,
+    /// EmuWiz's own rename history moved this file to the twin's path, and
+    /// the sizes agree. Proof of a move, not of the content.
+    RenamedByEmuWiz,
 }
 
 impl Basis {
@@ -65,6 +68,7 @@ impl Basis {
             Self::NameSizeSystem => {
                 "probable: same file name, size and system (dates differ), not content-checked"
             }
+            Self::RenamedByEmuWiz => "moved: EmuWiz's own rename history records the move",
         }
     }
 }
@@ -119,6 +123,18 @@ fn same_system(old: &Row, twin: &Row) -> bool {
 /// Twins are present records in an `active` source; a record never twins
 /// itself.
 pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
+    classify_with_renames(rows, active, &[])
+}
+
+/// [`classify`], with EmuWiz's own rename history first: a missing record
+/// whose path the history moves to a present record of the same size is a
+/// proven move, whatever the names (unless stored checksums disagree).
+pub fn classify_with_renames(
+    rows: &[Row],
+    active: &HashSet<i64>,
+    renames: &[(PathBuf, PathBuf)],
+) -> Relocation {
+    let moves = crate::catalogue_supersession::RenameMoves::new(renames);
     let mut present: HashMap<(&std::ffi::OsStr, u64), Vec<&Row>> = HashMap::new();
     for row in rows
         .iter()
@@ -136,7 +152,27 @@ pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
         .filter(|r| r.missing && !r.installed)
         .collect();
     stale.sort_by_key(|r| r.id);
+    let by_path: HashMap<&std::path::Path, &Row> = rows
+        .iter()
+        .filter(|r| !r.missing && !r.installed && active.contains(&r.source_id))
+        .map(|r| (r.path.as_path(), r))
+        .collect();
     for old in stale {
+        if let Some(twin) = moves
+            .destination(&old.path, |at| by_path.contains_key(at))
+            .and_then(|at| by_path.get(at).copied())
+            && twin.id != old.id
+            && old.size.is_some()
+            && twin.size == old.size
+            && same_hash(&old.hashes, &twin.hashes) != Some(false)
+        {
+            out.clear.push(Match {
+                old: old.id,
+                twin: twin.id,
+                basis: Basis::RenamedByEmuWiz,
+            });
+            continue;
+        }
         // From a removed folder only a clear match is worth anything: the
         // rest is history nobody asked to have reported.
         let reported = active.contains(&old.source_id);

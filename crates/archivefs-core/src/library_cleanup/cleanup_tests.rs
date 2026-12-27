@@ -421,3 +421,85 @@ fn cleanup_trial_undo_after_restart_restores_all_content() {
         other => panic!("unknown phase {other}"),
     }
 }
+
+/// A game EmuWiz itself renamed leaves an old record under the old name: the
+/// rename history proves the move, so it is offered with the proven moves,
+/// combined with Undo, and refused once the history no longer records it.
+#[test]
+fn a_game_emuwiz_renamed_is_offered_as_a_proven_move_and_checked_again_when_combined() {
+    use crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY;
+    use crate::dat::rename_apply::journal::write_journal;
+    use crate::{Config, scan_and_persist};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(&games).unwrap();
+    fs::write(games.join("pacman.zip"), "a game").unwrap();
+    fs::write(games.join("other.zip"), "another game").unwrap();
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    let (from, to) = (games.join("pacman.zip"), games.join("Pac-Man (World).zip"));
+    fs::rename(&from, &to).unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let count = |db: &Database| -> i64 {
+        db.connection_for_tests()
+            .query_row("SELECT count(*) FROM archives", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&db), 3);
+    // Without the history the names differ: nothing is offered.
+    let before = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+    assert_eq!(before.relocated.clear + before.relocated.probable, 0);
+
+    let journals = root.join(RENAME_TRANSACTIONS_DIRECTORY);
+    let record: crate::dat::rename_apply::model::RenameTransaction =
+        serde_json::from_value(serde_json::json!({
+            "transaction_id": "1-0", "plan_generation": 0, "created_at_unix": 1,
+            "source_scan_root": games, "state": "applied",
+            "entries": [{
+                "source_path": from, "destination_path": to,
+                "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
+                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "state": "applied"
+            }]
+        }))
+        .unwrap();
+    write_journal(&journals, &record).unwrap();
+    let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+    assert_eq!(
+        (summary.relocated.clear, summary.relocated.probable),
+        (1, 0),
+        "{summary:?}"
+    );
+    let plan = preview_cleanup(&db, &gate, CleanupGroup::RelocatedClear, &cancel).unwrap();
+    assert_eq!(plan.counts.combine, 1);
+    assert!(
+        plan.sample[0].reason.contains("rename history"),
+        "{:?}",
+        plan.sample
+    );
+
+    let receipt = apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).unwrap();
+    assert_eq!((receipt.merged, count(&db)), (1, 2));
+    assert_eq!(undo_cleanup(&mut db, &receipt, &cancel).unwrap(), 1);
+    assert_eq!(count(&db), 3);
+
+    // The history no longer records the move: the reviewed plan is refused.
+    for entry in fs::read_dir(&journals).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    assert!(apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).is_err());
+    assert_eq!(count(&db), 3);
+}
