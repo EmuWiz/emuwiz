@@ -32,8 +32,9 @@ pub(super) struct MissingReviewState {
 }
 
 /// Groups shown, in display order. Only the first may be acted on.
-pub(super) const GROUPS: [MissingClassification; 5] = [
+pub(super) const GROUPS: [MissingClassification; 6] = [
     MissingClassification::ConfirmedMissing,
+    MissingClassification::SubsumedBySet,
     MissingClassification::PossiblyMoved,
     MissingClassification::SourceUnavailable,
     MissingClassification::ScanIncomplete,
@@ -45,6 +46,10 @@ pub(super) fn group_copy(class: MissingClassification) -> (&'static str, &'stati
         MissingClassification::ConfirmedMissing => (
             "Confirmed missing",
             "The recorded path was absent at preview time, and the latest complete scan recorded it missing with no move candidate. Removal is rechecked before applying.",
+        ),
+        MissingClassification::SubsumedBySet => (
+            "Listed twice",
+            "The file is still there, and the library also lists it inside a game folder (such as an arcade set) that counts as one game. Only this extra entry goes; the file and the game folder stay. Removal is rechecked before applying.",
         ),
         MissingClassification::PossiblyMoved => (
             "Possibly moved",
@@ -149,7 +154,9 @@ fn confirm_gone_at(
 
 fn preview_at(db: &Path, roots: &[PathBuf]) -> Result<ForgetMissingPlan, String> {
     Database::open_catalogue_health_read_only(db)
-        .and_then(|database| database.preview_forget_confirmed_missing(roots))
+        .and_then(|database| {
+            database.preview_forget_missing_with_set_members(roots, None, false, None)
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -165,7 +172,7 @@ fn apply_at(
 ) -> Result<ForgetMissingResult, String> {
     let mut database = Database::open_or_create(db).map_err(|e| e.to_string())?;
     let plan = database
-        .preview_forget_confirmed_missing(roots)
+        .preview_forget_missing_with_set_members(roots, None, false, None)
         .map_err(|e| e.to_string())?;
     if plan.token() != reviewed_token {
         return Err(format!(
@@ -208,7 +215,7 @@ pub(super) const FOLDERS_CHANGED_ADVICE: &str = "The drive is connected, so thes
 pub(super) fn forget_preview_lines(plan: &ForgetMissingPlan) -> Vec<String> {
     let mut systems: std::collections::BTreeMap<String, usize> = Default::default();
     let mut removed = (0, 0, 0, 0);
-    for entry in plan.confirmed() {
+    for entry in plan.removable() {
         let system = entry
             .platform
             .as_deref()
@@ -227,7 +234,7 @@ pub(super) fn forget_preview_lines(plan: &ForgetMissingPlan) -> Vec<String> {
         .collect::<Vec<_>>()
         .join(", ");
     vec![
-        format!("Entries: {} ({by_system}).", plural(plan.counts.confirmed_missing)),
+        format!("Entries: {} ({by_system}).", plural(forgettable(plan))),
         format!(
             "Removed with them: their recorded names and systems, {} scan record(s), {} system choice(s), {} catalogue match record(s), {} ScreenScraper record(s).",
             removed.0, removed.1, removed.2, removed.3
@@ -279,6 +286,12 @@ fn group_number(n: usize) -> String {
 }
 
 // ---- UI side -------------------------------------------------------------
+
+/// What Forget on this page removes: confirmed missing entries and entries
+/// listed twice.
+pub(super) fn forgettable(plan: &ForgetMissingPlan) -> usize {
+    plan.removable().count()
+}
 
 fn plural(n: usize) -> String {
     format!("{n} {}", if n == 1 { "entry" } else { "entries" })
@@ -568,7 +581,7 @@ impl App {
             for line in headline(&plan) {
                 ui.strong(line);
             }
-            ui.label("This preview combines recorded scan evidence with path and source checks made at preview time. Only confirmed-missing entries are eligible for removal, with another check before applying. Your game files, artwork, saves and manuals are never touched.");
+            ui.label("This preview combines recorded scan evidence with path and source checks made at preview time. Only confirmed-missing entries and entries listed twice are eligible for removal, with another check before applying. Your game files, artwork, saves and manuals are never touched.");
             for class in GROUPS {
                 let entries = entries_in(&plan, class);
                 if entries.is_empty() {
@@ -605,12 +618,12 @@ impl App {
                         }
                     });
             }
-            let confirmed = plan.counts.confirmed_missing;
+            let confirmed = forgettable(&plan);
             if confirmed == 0 {
                 ui.add_space(6.0);
                 ui.label("Nothing can be removed safely right now.");
             } else {
-                let removes = plan.confirmed().fold((0, 0, 0), |a, e| {
+                let removes = plan.removable().fold((0, 0, 0), |a, e| {
                     (
                         a.0 + e.removes.platform_assignments + e.removes.scan_observations,
                         a.1 + e.removes.dat_identities + e.removes.verified_identity_facts,
@@ -627,7 +640,12 @@ impl App {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(format!("Forget {confirmed} confirmed-missing games…")).strong(),
+                                RichText::new(if plan.counts.subsumed_by_set == 0 {
+                                    format!("Forget {confirmed} confirmed-missing games…")
+                                } else {
+                                    format!("Forget {}…", plural(confirmed))
+                                })
+                                .strong(),
                             )
                             .fill(theme::primary_action_fill(ui))
                             .min_size(egui::vec2(180.0, 44.0)),
@@ -642,7 +660,7 @@ impl App {
             }
         });
         if self.missing.confirm {
-            let confirmed = plan.counts.confirmed_missing;
+            let confirmed = forgettable(&plan);
             crate::ui::components::centered_window("Forget missing games?")
                 .collapsible(false)
                 .resizable(true)
