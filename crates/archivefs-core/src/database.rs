@@ -13596,6 +13596,9 @@ fn scan_and_persist_folders_transaction(
         });
         match persisted {
             Ok(folder_counts) => {
+                // Games that vanished during the scan and were set aside are
+                // not part of what the folder now holds.
+                let set_aside = folder_changed.len();
                 changed_during_scan.append(&mut folder_changed);
                 // Inside the folder's write transaction, so a fingerprint
                 // commits or rolls back with its row; never by DAT audit.
@@ -13632,7 +13635,7 @@ fn scan_and_persist_folders_transaction(
                         folder.id,
                         SourceScanStatus::Success,
                         None,
-                        Some(archives.len() as i64),
+                        Some(archives.len().saturating_sub(set_aside) as i64),
                     )?;
                 } else {
                     let message = folder_errors
