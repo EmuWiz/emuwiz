@@ -3823,12 +3823,9 @@ pub fn apply_game_rename(
 /// RetroArch save and save-state names beside the game: `<file stem>.<one
 /// of these>`, with numbered and auto states (`.state1`, `.state.auto`),
 /// their thumbnails, and numbered memory cards (`.1.mcr`).
-/// `nvr`: the CD32/CDTV NVRAM the Amiga core (PUAE) writes as
-/// `<game>.nvr` in the save folder; without it a CD32 game with a save was
-/// refused as "could belong to another game" (owner, dev.10.8-r1, Battletoads).
-const RETROARCH_SAVE_SUFFIXES: [&str; 16] = [
+const RETROARCH_SAVE_SUFFIXES: [&str; 15] = [
     "srm", "sav", "rtc", "ram", "eep", "fla", "mpk", "ldci", "state", "bsv", "dsv", "bkr", "bcr",
-    "smpc", "mcr", "nvr",
+    "smpc", "mcr",
 ];
 /// Bound on folders examined in one save folder; more refuses.
 const MAX_SAVE_SUBFOLDERS: usize = 4096;
