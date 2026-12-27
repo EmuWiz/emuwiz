@@ -379,6 +379,17 @@ fn autofs_places(master: &str, read: &dyn Fn(&Path) -> String) -> BTreeSet<PathB
     places
 }
 
+/// Places this computer is set up to connect a drive at (fstab, systemd,
+/// autofs) where nothing is connected now: an empty folder there, or a
+/// folder that seems gone below it, says nothing about the drive's games.
+pub(crate) fn drive_places_not_connected() -> BTreeSet<PathBuf> {
+    let mounts = mount_points();
+    planned_mounts(&mounts)
+        .into_iter()
+        .filter(|place| !mounts.contains(place))
+        .collect()
+}
+
 fn mount_points() -> BTreeSet<PathBuf> {
     std::fs::read_to_string("/proc/self/mountinfo")
         .unwrap_or_default()

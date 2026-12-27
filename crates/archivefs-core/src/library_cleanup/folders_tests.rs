@@ -697,6 +697,8 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
         "a folder gone from a connected drive is not storage that is away: {gone:#?}"
     );
     assert_eq!(gone.retire_count(), 6);
+    // All six left at once: the confirmation says so.
+    assert_eq!(gone.retired_whole_folder_loss, 6, "{:?}", gone.why_not);
     let chosen = BTreeSet::from([gone.key.clone()]);
     let done = clean_up_folders(
         &mut db,

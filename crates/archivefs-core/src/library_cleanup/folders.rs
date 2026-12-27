@@ -134,6 +134,11 @@ pub struct FolderRow {
     pub kept: Vec<KeptRecord>,
     /// Retired records with a possible, unproven match elsewhere.
     pub retired_possible_moves: usize,
+    /// Of those, records with several equally good matches (unclear).
+    pub retired_unclear: usize,
+    /// Retired records from a folder whose games left all at once from a
+    /// connected drive: choosing the folder confirms they are gone.
+    pub retired_whole_folder_loss: usize,
     /// `None` when it can be cleaned up; otherwise why not.
     pub why_not: Option<String>,
     /// Directly in a library folder (empty folders): perhaps a system folder
@@ -189,6 +194,8 @@ pub struct FolderTotals {
     pub combine: usize,
     pub retire: usize,
     pub retired_possible_moves: usize,
+    pub retired_unclear: usize,
+    pub retired_whole_folder_loss: usize,
     pub kept: usize,
     pub empty_folders: usize,
     /// Identities, facts and metadata rows retired with the records (kept in
@@ -208,6 +215,8 @@ impl FolderList {
             totals.combine += row.combine.len();
             totals.retire += row.retire.len();
             totals.retired_possible_moves += row.retired_possible_moves;
+            totals.retired_unclear += row.retired_unclear;
+            totals.retired_whole_folder_loss += row.retired_whole_folder_loss;
             totals.kept += row.kept.len();
             totals.empty_folders += usize::from(row.empty.is_some());
             totals.retired_identities += row.retired_with_them.dat_identities
@@ -282,7 +291,9 @@ fn folder_list_with(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize),
 ) -> Result<FolderList> {
+    let started = std::time::Instant::now();
     let mut rows = record_rows(db, gate, places)?;
+    let records_took = started.elapsed();
     let candidates = if everywhere {
         Vec::new()
     } else {
@@ -352,6 +363,8 @@ fn folder_list_with(
             retired_with_them: RelatedRows::default(),
             kept: Vec::new(),
             retired_possible_moves: 0,
+            retired_unclear: 0,
+            retired_whole_folder_loss: 0,
             why_not,
             top_level: folder.top_level,
             combine: Vec::new(),
@@ -367,6 +380,14 @@ fn folder_list_with(
         stopped: found.stopped,
         looked_everywhere: everywhere,
         folders_to_look_in: candidates.len(),
+    })
+    .inspect(|_| {
+        log::info!(
+            "folder clean-up list: records {} ms, empty-folder look {} ms ({} folders games left, everywhere {everywhere})",
+            records_took.as_millis(),
+            (started.elapsed() - records_took).as_millis(),
+            candidates.len()
+        )
     })
 }
 
@@ -411,6 +432,7 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
     // Sources: path, and whether removed from the settings.
     let sources = db.source_folder_places()?;
     // Where possible moves point, for "moved to".
+    let mut unclear: HashSet<i64> = HashSet::new();
     let successors = {
         let archives = db.load_archives_without_reports()?;
         let configured: HashSet<i64> = db
@@ -433,10 +455,22 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
             .filter(|(_, found)| found.grade.protects())
             .filter_map(|(id, found)| {
                 let to = found.candidates.first().and_then(|c| paths.get(c))?;
+                unclear.extend(
+                    (found.grade == crate::catalogue_supersession::SuccessorGrade::Ambiguous)
+                        .then_some(id),
+                );
                 Some((id, to.parent().map(Path::to_path_buf).unwrap_or_default()))
             })
             .collect::<HashMap<i64, PathBuf>>()
     };
+    // Folders whose games left all at once from a connected drive (choosing
+    // them confirms the loss in the plan above).
+    let whole_folder_losses: Vec<&Path> = plan
+        .unconfirmed_losses
+        .iter()
+        .filter(|loss| !loss.maybe_not_connected())
+        .map(|loss| loss.folder.as_path())
+        .collect();
     let mut twin_paths: HashMap<i64, PathBuf> = HashMap::new();
     for pair in &combine {
         if let Some((path, _, _)) = db.record_place_and_seen(pair.twin)? {
@@ -453,6 +487,8 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
         combine: Vec<Pair>,
         retire: Vec<i64>,
         retired_possible_moves: usize,
+        retired_unclear: usize,
+        retired_whole_folder_loss: usize,
         retired_with_them: RelatedRows,
         kept: Vec<KeptRecord>,
         unavailable: Option<String>,
@@ -516,6 +552,15 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
                 group.retire.push(entry.archive_id);
                 if successors.contains_key(&entry.archive_id) {
                     group.retired_possible_moves += 1;
+                }
+                if unclear.contains(&entry.archive_id) {
+                    group.retired_unclear += 1;
+                }
+                if whole_folder_losses
+                    .iter()
+                    .any(|folder| entry.absolute_path.starts_with(folder))
+                {
+                    group.retired_whole_folder_loss += 1;
                 }
                 let r = &mut group.retired_with_them;
                 r.platform_assignments += entry.removes.platform_assignments;
@@ -582,6 +627,8 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
             retired_with_them: group.retired_with_them,
             kept: group.kept,
             retired_possible_moves: group.retired_possible_moves,
+            retired_unclear: group.retired_unclear,
+            retired_whole_folder_loss: group.retired_whole_folder_loss,
             why_not,
             top_level: false,
             combine: group.combine,

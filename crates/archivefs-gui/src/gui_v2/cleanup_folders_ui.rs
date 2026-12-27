@@ -412,6 +412,18 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             t.retired_possible_moves
                         ));
                     }
+                    if t.retired_unclear > 0 {
+                        ui.label(format!(
+                            "  {} of them have several equally good matches elsewhere (unclear which, if any, is the same game).",
+                            t.retired_unclear
+                        ));
+                    }
+                    if t.retired_whole_folder_loss > 0 {
+                        ui.label(format!(
+                            "  {} of them are from folders whose games all left at once from a connected drive. Cleaning up confirms they are gone.",
+                            t.retired_whole_folder_loss
+                        ));
+                    }
                     if t.kept > 0 {
                         ui.label(format!(
                             "• {} kept: they hold an identity, details or a collection, or are listed for review. Missing games shows them.",
