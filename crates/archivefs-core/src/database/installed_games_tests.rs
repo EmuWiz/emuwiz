@@ -484,7 +484,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // whether a scan reads an Xbox disc's title ID again.
     // 41st: a person's title choice keeps the result it was made from in
     // history; the archive path sub-select is by that archive's own id.
-    ("database.rs", 41),
+    // 39 since the source-folder record removal moved to
+    // database/source_records_removal.rs (its select and delete went with it).
+    ("database.rs", 39),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),
@@ -508,6 +510,10 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // Two more, by archive id only: the re-check at apply of a file listed twice inside a game
     // folder, reading that row and its folder's row again before anything is taken off.
     ("database/forget_missing.rs", 9),
+    // Removing a source folder's records when the person chose it: the folder's own
+    // records are selected and deleted by source_folder_id (installed games have their
+    // own installer source, never a game folder); the other two are its test fixture.
+    ("database/source_records_removal.rs", 4),
     ("database/missing_cleanup.rs", 9),
     // The listed games of one scanned, enabled game folder (an installed game belongs to its own
     // `installed_games` source, never to one), split into those inside a folder just taken out.
@@ -525,8 +531,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // never puts an installed_game record on either side, and `still_a_pair` refuses a pair
     // where either record has archive_kind 'installed_game'. Statements: the pair re-read (3),
     // the twin's path/name/date sub-selects for the copies (4, by twin id), the delete of the
-    // old record (1) and Undo's collision checks (3, read only).
-    ("database/combine_records.rs", 11),
+    // old record (1) and Undo's collision checks (3, read only). 12th: a pair proven by
+    // EmuWiz's rename history re-reads both records' paths by their own ids.
+    ("database/combine_records.rs", 12),
     // Read-only: the count of games per system for the Catalogues page, and the file names of
     // one system's games (to learn which file formats the person owns); neither plans a change.
     ("database/library_platforms.rs", 2),
