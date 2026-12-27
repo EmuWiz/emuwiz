@@ -1375,3 +1375,31 @@ fn an_older_note_about_a_chd_no_longer_settles_it() {
     assert!(!note_predates_chd_file_rules(chd, "2026-12-27T08:00:00Z"));
     assert!(!note_predates_chd_file_rules(iso, "2026-12-26T15:00:00Z"));
 }
+
+#[test]
+fn the_ordinary_pass_reads_in_small_sets_so_a_stop_discards_little() {
+    use crate::dat::auto_identify::{BYTES_PER_SET, GAMES_PER_SET};
+    let defaults = AutoPassLimits::default().sets;
+    assert_eq!(defaults.max_games_per_set, GAMES_PER_SET);
+    assert_eq!(defaults.max_bytes_per_set, BYTES_PER_SET);
+    let f = Fixture::legacy_library(60);
+    let started: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let report = pass_with(
+        &f,
+        AutoPassLimits::default(),
+        &AtomicBool::new(false),
+        &|| Ok(()),
+        &|| false,
+        &|p| {
+            if let AutoPassProgress::Run(ReauditProgress::SetStarted { games, .. }) = p {
+                started.lock().unwrap().push(games);
+            }
+        },
+    );
+    let sets = started.into_inner().unwrap();
+    assert_eq!(sets.iter().sum::<usize>(), 60, "{sets:?}");
+    assert!(sets.len() >= 3, "{sets:?}");
+    assert!(sets.iter().all(|games| *games <= GAMES_PER_SET), "{sets:?}");
+    assert_eq!(report.recheck.as_ref().unwrap().sets_saved, sets.len());
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
+}

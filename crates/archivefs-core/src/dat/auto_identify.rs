@@ -45,13 +45,22 @@ pub struct AutoPassLimits {
     pub sets: ReauditLimits,
 }
 
+/// The most games one automatic set reads and saves together. A set stopped
+/// by the person's own work is given up whole, so this is the most finished
+/// reading one stop can discard (a game larger than [`BYTES_PER_SET`] is a
+/// set of its own, and is then the most it discards).
+pub const GAMES_PER_SET: usize = 25;
+/// The most bytes one automatic set reads: about three seconds of reading on
+/// an ordinary disk, so the work lost to a stop is seconds, not minutes.
+pub const BYTES_PER_SET: u64 = 256 * 1024 * 1024;
+
 impl Default for AutoPassLimits {
     fn default() -> Self {
         Self {
             games_per_pass: 1000,
             sets: ReauditLimits {
-                max_games_per_set: 100,
-                max_bytes_per_set: 2 * 1024 * 1024 * 1024,
+                max_games_per_set: GAMES_PER_SET,
+                max_bytes_per_set: BYTES_PER_SET,
             },
         }
     }
