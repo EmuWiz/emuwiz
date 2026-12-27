@@ -139,6 +139,7 @@ pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
 pub(crate) mod only_owner_writes;
+pub mod release_feed;
 pub mod research_launch;
 pub mod research_launch_mame;
 pub mod retroarch_game_options;

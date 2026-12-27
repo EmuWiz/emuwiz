@@ -644,6 +644,19 @@ fn a_check_that_could_not_reach_the_internet_never_says_up_to_date() {
 }
 
 #[test]
+fn the_hourly_limit_is_not_called_a_lost_connection() {
+    let mut limited = result_with(UpdateStatus::Offline);
+    limited.warning = Some(format!(
+        "{} (60 an hour). Try again in about 9 minutes.",
+        archivefs_core::release_feed::RATE_LIMITED_PREFIX
+    ));
+    let said = check_summary(&[limited, result_with(UpdateStatus::Offline)]);
+    assert!(said.contains("2 could not be checked"), "{said}");
+    assert!(said.contains("free hourly limit"), "{said}");
+    assert!(said.contains("no internet connection"), "{said}");
+}
+
+#[test]
 fn up_to_date_is_said_only_when_everything_was_checked() {
     assert_eq!(
         check_summary(&[result_with(UpdateStatus::UpToDate)]),
@@ -861,6 +874,36 @@ fn the_newest_file_with_another_number_of_its_own_is_no_missing_update() {
     result.status = UpdateStatus::UpdateAvailable;
     result.installed_version = Some("2.0".into());
     assert_eq!(versions_sentence(&result), "You have 2.0; newest is 2.6");
+}
+
+#[test]
+fn the_age_of_the_release_information_is_said_in_words() {
+    assert_eq!(checked_words(0, 5_000), None);
+    assert_eq!(
+        checked_words(4_990, 5_000).as_deref(),
+        Some("Release information read just now.")
+    );
+    assert_eq!(
+        checked_words(5_000 - 9 * 60, 5_000).as_deref(),
+        Some("Release information read 9 minutes ago.")
+    );
+    assert_eq!(
+        checked_words(20_000 - 3 * 3600, 20_000).as_deref(),
+        Some("Release information read 3 hours ago.")
+    );
+}
+
+#[test]
+fn an_unreadable_version_next_to_up_to_date_says_why() {
+    let mut result = result_with(UpdateStatus::UpToDate);
+    result.available_version = Some("2.6".into());
+    result.installed_version = None;
+    let said = versions_sentence(&result);
+    assert!(
+        said.contains("exactly the newest official release, 2.6"),
+        "{said}"
+    );
+    assert!(!said.contains("cannot read"), "{said}");
 }
 
 #[test]
