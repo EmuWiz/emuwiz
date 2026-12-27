@@ -231,7 +231,15 @@ fn quick_actions_menu_with(
         chosen = button_grid(ui, width);
         if with_cleanup
             && super::library_cleanup_ui::available()
-            && ui.button("Clean Up Library").clicked()
+            && ui
+                .add(
+                    egui::Button::new(egui::RichText::new("Clean Up Library").size(18.0))
+                        .fill(palette::PRIMARY_ACTION)
+                        .corner_radius(10)
+                        .min_size(egui::vec2(width.min(320.0), 44.0)),
+                )
+                .on_hover_text("Clean up moved and removed folders and their old records, with one Undo. Your files and saves are never deleted.")
+                .clicked()
         {
             chosen = Some(QuickTarget::CleanUp);
         }

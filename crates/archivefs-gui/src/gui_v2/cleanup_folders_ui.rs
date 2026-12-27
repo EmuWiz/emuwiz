@@ -47,6 +47,8 @@ struct State {
     looked_at: Arc<AtomicUsize>,
     progress: Option<CleanupProgress>,
     reload: bool,
+    /// The look goes through every game folder, not only those games left.
+    everywhere: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -63,6 +65,7 @@ fn with_state<T>(work: impl FnOnce(&mut State) -> T) -> T {
         looked_at: Arc::new(AtomicUsize::new(0)),
         progress: None,
         reload: false,
+        everywhere: false,
     });
     work(state)
 }
@@ -95,7 +98,18 @@ fn start(
     });
 }
 
+/// Looks at the records and, for empty folders, in the folders games left.
 fn look(state: &mut State, ctx: &egui::Context) {
+    look_with(state, ctx, false);
+}
+
+/// Looks at the records and through every library folder for empty ones.
+fn look_everywhere(state: &mut State, ctx: &egui::Context) {
+    look_with(state, ctx, true);
+}
+
+fn look_with(state: &mut State, ctx: &egui::Context, everywhere: bool) {
+    state.everywhere = everywhere;
     state.stage = Stage::Looking;
     state.looked_at.store(0, Ordering::Relaxed);
     let looked_at = state.looked_at.clone();
@@ -105,10 +119,15 @@ fn look(state: &mut State, ctx: &egui::Context) {
             let places = Places::live()?;
             let db = archivefs_core::Database::open_read_only(database_path()?)
                 .map_err(|e| e.to_string())?;
-            backend::folder_list(&db, &gate(), &places, &cancel, &|count| {
+            let count = |count| {
                 looked_at.store(count, Ordering::Relaxed);
                 repaint.request_repaint();
-            })
+            };
+            if everywhere {
+                backend::folder_list_everywhere(&db, &gate(), &places, &cancel, &count)
+            } else {
+                backend::folder_list(&db, &gate(), &places, &cancel, &count)
+            }
             .map_err(|e| e.to_string())
         })();
         say(Msg::Listed(result));
@@ -255,10 +274,19 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                 Stage::Looking => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!(
-                            "Looking at your library and game folders… ({} folders looked at)",
-                            state.looked_at.load(Ordering::Relaxed)
-                        ));
+                        ui.label(if state.everywhere {
+                            format!(
+                                "Looking through every game folder for empty ones… ({} folders \
+                                 looked at; on large drives this takes a while)",
+                                state.looked_at.load(Ordering::Relaxed)
+                            )
+                        } else {
+                            format!(
+                                "Looking at your library's records and the folders games left… \
+                                 ({} folders looked at)",
+                                state.looked_at.load(Ordering::Relaxed)
+                            )
+                        });
                     });
                     if ui.button("Stop").clicked()
                         && let Some(cancel) = &state.cancel
@@ -291,6 +319,18 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         }
                         if ui.button("Look again").clicked() {
                             action = Some(look);
+                        }
+                        if !list.looked_everywhere
+                            && ui
+                                .button("Look through every folder too")
+                                .on_hover_text(
+                                    "Also finds empty folders that games did not leave. Every \
+                                     folder on your game drives is read, which takes a while on \
+                                     large drives.",
+                                )
+                                .clicked()
+                        {
+                            action = Some(look_everywhere);
                         }
                         if ui.button("Close").clicked() {
                             close = true;
@@ -461,6 +501,15 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
         plural(list.rows.len(), "folder", "folders"),
         eligible
     ));
+    if list.looked_everywhere {
+        ui.weak("Empty folders: every game folder was looked through.");
+    } else {
+        ui.weak(format!(
+            "Empty folders: looked for in the {} games left. \"Look through every folder too\" \
+             finds the rest.",
+            plural(list.folders_to_look_in, "folder", "folders")
+        ));
+    }
     if list.stopped {
         ui.weak("The look for empty folders was stopped before the end: some may not be listed.");
     }

@@ -140,7 +140,7 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
     let files_before = files_under(&lib.games);
     assert_eq!(records(&lib.db), 12);
 
-    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     // The game EmuWiz renamed: combined, never retired.
     let kept = row(&list, &lib.games.join("kept"));
     assert_eq!(kept.kind, FolderKind::GamesMissing, "{kept:?}");
@@ -195,7 +195,7 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
     // Records only: every game file is still where it was.
     assert_eq!(files_under(&lib.games), files_before);
     // Nothing is left to clean up.
-    let again = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let again = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     assert!(again.rows.iter().all(|row| !row.eligible()), "{again:#?}");
 
     // One History entry, one Undo, after a restart.
@@ -233,7 +233,7 @@ fn a_clean_up_stopped_after_its_first_part_is_listed_as_stopped_and_undone_exact
     let mut lib = reorganised_library();
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
     let digest_before = super::super::tests::content_digest(&lib.db);
-    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     let chosen = everything(&list);
     // Stop as soon as the combine part has done its work.
     let done = clean_up_folders(
@@ -304,7 +304,7 @@ fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
         library_roots: vec![lib.games.clone(), other.clone()],
         ..lib.places.clone()
     };
-    let list = folder_list(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
     let away: Vec<&FolderRow> = list
         .rows
         .iter()
@@ -338,7 +338,7 @@ fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
 fn undo_without_a_parts_record_fails_and_the_clean_up_stays_in_history() {
     let mut lib = reorganised_library();
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
-    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     let chosen = everything(&list);
     clean_up_folders(
         &mut lib.db,
@@ -372,7 +372,7 @@ fn undo_without_a_parts_record_fails_and_the_clean_up_stays_in_history() {
 fn undo_names_empty_folders_it_could_not_make_again() {
     let mut lib = reorganised_library();
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
-    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     let chosen: BTreeSet<String> = list
         .rows
         .iter()
@@ -411,7 +411,7 @@ fn a_folder_deleted_after_undo_never_holds_back_the_records() {
     let mut lib = reorganised_library();
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
     let before = super::super::tests::content_digest(&lib.db);
-    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     let chosen: BTreeSet<String> = list
         .rows
         .iter()
@@ -482,7 +482,7 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
         "no backup file beside the library"
     );
     // The uncertain ones are still offered to the person.
-    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     assert_eq!(row(&list, &lib.games.join("old-name")).retire_count(), 3);
     assert_eq!(row(&list, &lib.games.join("gone")).retire_count(), 2);
     // Nothing more to do.
@@ -553,9 +553,71 @@ fn a_separate_copy_is_never_combined_as_a_move() {
             .is_none()
     );
     assert_eq!(records(&db), 2);
-    let list = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();
+    let list = folder_list_everywhere(&db, &gate, &places, &cancel, &|_| {}).unwrap();
     assert!(
         list.rows.iter().all(|row| row.combine_count() == 0),
         "{list:#?}"
+    );
+}
+
+/// By default the look for empty folders goes only into the folders games
+/// left, so it is quick on a large library; the whole walk is a choice.
+#[test]
+fn empty_folders_are_looked_for_where_games_left_unless_everything_is_asked_for() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(games.join("left").join("sub")).unwrap();
+    fs::create_dir_all(games.join("new")).unwrap();
+    fs::write(games.join("left").join("sub").join("a game.zip"), "a game").unwrap();
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    fs::rename(
+        games.join("left").join("sub").join("a game.zip"),
+        games.join("new").join("a game.zip"),
+    )
+    .unwrap();
+    fs::create_dir_all(games.join("never-held-games").join("inner")).unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    let places = Places {
+        library_roots: vec![games.clone()],
+        protected: Vec::new(),
+        journal_dir: root.join(RENAME_TRANSACTIONS_DIRECTORY),
+    };
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let empties = |list: &FolderList| -> Vec<PathBuf> {
+        list.rows
+            .iter()
+            .filter(|row| row.is_empty_folder())
+            .map(|row| row.folder.clone())
+            .collect()
+    };
+    let quick = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();
+    assert!(!quick.looked_everywhere);
+    assert_eq!(quick.folders_to_look_in, 1, "{quick:#?}");
+    assert!(
+        empties(&quick).contains(&games.join("left").join("sub")),
+        "{quick:#?}"
+    );
+    assert!(
+        !empties(&quick)
+            .iter()
+            .any(|folder| folder.starts_with(games.join("never-held-games"))),
+        "only folders games left are looked in"
+    );
+    let whole = folder_list_everywhere(&db, &gate, &places, &cancel, &|_| {}).unwrap();
+    assert!(whole.looked_everywhere);
+    assert!(
+        empties(&whole)
+            .iter()
+            .any(|folder| folder.starts_with(games.join("never-held-games")))
     );
 }

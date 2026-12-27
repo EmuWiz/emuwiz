@@ -246,7 +246,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                                 "{relocated} moved games can be combined with their new location"
                             ));
                         } else {
-                            ui.strong("Nothing can be cleaned up automatically yet");
+                            ui.strong(
+                                "No moved games to combine here: clean up old folders and their \
+                                 records with \"Show folders\" above",
+                            );
                         }
                         let listed = summary.missing_directories
                             + summary.missing_files
@@ -254,7 +257,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             + summary.empty_or_removed_sources;
                         if listed > 0 {
                             ui.add_space(4.0);
-                            ui.weak("Also found (listed only, not changed by this window yet):");
+                            ui.weak(
+                                "Also found (cleaned up by folder with \"Show folders\" above):",
+                            );
                         }
                         line(ui, summary.missing_directories, "folders that no longer exist");
                         line(ui, summary.missing_files, "game files that are really gone");

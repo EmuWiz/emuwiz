@@ -173,6 +173,13 @@ pub struct FolderList {
     pub drive_places: Vec<PathBuf>,
     /// The look for empty folders was stopped before the end.
     pub stopped: bool,
+    /// Folders the look for empty folders went through: only the folders
+    /// games left ([`folder_list`]), or every library folder
+    /// ([`folder_list_everywhere`]).
+    pub looked_everywhere: bool,
+    /// How many folders games left were looked in (the total progress
+    /// counts towards, when not everywhere).
+    pub folders_to_look_in: usize,
 }
 
 /// What cleaning up the chosen rows does.
@@ -211,7 +218,9 @@ impl FolderList {
     }
 }
 
-/// Looks at the library and the library folders. Changes nothing.
+/// Looks at the library's records and, for empty folders, only in the
+/// folders games left (that are still there): where reorganising leaves
+/// empty folders behind. Quick on any library; changes nothing.
 pub fn folder_list(
     db: &Database,
     gate: &PathGate,
@@ -219,8 +228,57 @@ pub fn folder_list(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize),
 ) -> Result<FolderList> {
+    folder_list_with(db, gate, places, false, cancel, progress)
+}
+
+/// [`folder_list`], looking through every library folder for empty folders
+/// (slow on large drives: every folder is read).
+pub fn folder_list_everywhere(
+    db: &Database,
+    gate: &PathGate,
+    places: &Places,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize),
+) -> Result<FolderList> {
+    folder_list_with(db, gate, places, true, cancel, progress)
+}
+
+/// The folders games left that are still folders on disk.
+fn folders_games_left(rows: &[FolderRow]) -> Vec<PathBuf> {
+    rows.iter()
+        .filter(|row| row.empty.is_none() && row.records > 0)
+        .map(|row| row.folder.clone())
+        .filter(|folder| fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn folder_list_with(
+    db: &Database,
+    gate: &PathGate,
+    places: &Places,
+    everywhere: bool,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize),
+) -> Result<FolderList> {
     let mut rows = record_rows(db, gate, places)?;
-    let found = empty_folders::find(&places.library_roots, &places.protected, cancel, progress);
+    let candidates = if everywhere {
+        Vec::new()
+    } else {
+        folders_games_left(&rows)
+    };
+    let found = if everywhere {
+        empty_folders::find(&places.library_roots, &places.protected, cancel, progress)
+    } else {
+        empty_folders::find_within(
+            &candidates,
+            &places.library_roots,
+            &places.protected,
+            cancel,
+            progress,
+        )
+    };
     let not_there = found
         .kept
         .iter()
@@ -287,6 +345,8 @@ pub fn folder_list(
         not_there,
         drive_places,
         stopped: found.stopped,
+        looked_everywhere: everywhere,
+        folders_to_look_in: candidates.len(),
     })
 }
 
