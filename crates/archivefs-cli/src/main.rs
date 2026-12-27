@@ -1609,11 +1609,12 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             let forget = extract_flag(&mut input_args, "--forget-confirmed");
             let duplicates = extract_flag(&mut input_args, "--with-proven-duplicates");
             let removed_sources = extract_flag(&mut input_args, "--with-removed-sources");
+            let set_members = extract_flag(&mut input_args, "--with-set-members");
             let token = extract_named_string_flag(&mut input_args, "--plan")?;
             let undo = extract_named_string_flag(&mut input_args, "--undo")?;
             let ids = extract_repeated_id_flags(&mut input_args)?;
             if !input_args.is_empty() {
-                return Err("library-forget-missing accepts only --json, --with-proven-duplicates, --with-removed-sources, --id <archive id> (repeatable, forgets only those eligible entries), --forget-confirmed --plan <token>, or --undo <receipt>".into());
+                return Err("library-forget-missing accepts only --json, --with-proven-duplicates, --with-removed-sources, --with-set-members, --id <archive id> (repeatable, forgets only those eligible entries), --forget-confirmed --plan <token>, or --undo <receipt>".into());
             }
             let database_path = default_database_path()?;
             if let Some(receipt) = undo {
@@ -1636,6 +1637,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     ForgetScope {
                         duplicates,
                         removed_sources,
+                        set_members,
                         ids,
                     },
                 )?;
@@ -5236,6 +5238,9 @@ struct ForgetScope {
     duplicates: bool,
     /// Absent, stateless records of removed source folders.
     removed_sources: bool,
+    /// Files still there that the library also lists inside a game folder
+    /// (an arcade set), marked missing by an earlier scan.
+    set_members: bool,
     /// Only these archive ids may be forgotten (empty: every eligible entry).
     ids: Vec<i64>,
 }
@@ -5248,6 +5253,9 @@ impl ForgetScope {
         }
         if self.removed_sources {
             flags.push_str(" --with-removed-sources");
+        }
+        if self.set_members {
+            flags.push_str(" --with-set-members");
         }
         let mut ids = self.ids.clone();
         ids.sort_unstable();
@@ -5293,7 +5301,15 @@ fn forget_plan(
     } else {
         None
     };
-    if scope.ids.is_empty() {
+    if scope.set_members {
+        let ids = (!scope.ids.is_empty()).then_some(scope.ids.as_slice());
+        Ok(database.preview_forget_missing_with_set_members(
+            roots,
+            proofs,
+            scope.removed_sources,
+            ids,
+        )?)
+    } else if scope.ids.is_empty() {
         Ok(database.preview_forget_missing_for_cleanup(roots, proofs, scope.removed_sources)?)
     } else {
         Ok(database.preview_forget_missing_selected(
@@ -5471,7 +5487,14 @@ fn run_library_forget_missing_with(
             c.removed_source_absent
         ));
     }
-    let removable = c.confirmed_missing + c.proven_duplicate + c.removed_source_absent;
+    if c.subsumed_by_set > 0 {
+        out.push_str(&format!(
+            "  plus {} files listed twice: still there and also inside a game folder (see --json)\n",
+            c.subsumed_by_set
+        ));
+    }
+    let removable =
+        c.confirmed_missing + c.proven_duplicate + c.removed_source_absent + c.subsumed_by_set;
     if removable > 0 {
         out.push_str(&format!(
             "To forget the {removable} eligible entries (files are never deleted):\n  emuwiz-cli library-forget-missing{} --forget-confirmed --plan {}\n",
