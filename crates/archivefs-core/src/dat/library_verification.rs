@@ -640,7 +640,9 @@ fn preview_verification(
         Some(library) => library,
         None => {
             let db = Database::open_read_only(&database_path).map_err(|e| e.to_string())?;
-            loaded = db.load_archives().map_err(|e| e.to_string())?;
+            loaded = db
+                .load_archives_without_reports()
+                .map_err(|e| e.to_string())?;
             built = LibraryView::new(&loaded);
             &built
         }
@@ -1165,8 +1167,13 @@ impl VerificationPreview {
         if self.reads_nothing() {
             return self.nothing_to_read(cancel);
         }
+        // No library read here before the audit: the save below checks the
+        // library's membership against this preview inside its own write
+        // transaction ([`VerificationScope::validate`]), which is the check
+        // that counts. Reading the whole library again first only failed
+        // earlier, and cost a read of it for every catalogue saved.
         let evaluated =
-            self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, true)?;
+            self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, false)?;
         for path in self.scope.eligible.keys() {
             let read = evaluated
                 .projection
