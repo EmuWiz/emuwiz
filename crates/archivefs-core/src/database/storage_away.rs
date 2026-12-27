@@ -308,8 +308,10 @@ fn loss_place(
     let found = gate.ask(folder, move || match std::fs::symlink_metadata(&looked) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(LossPlace::FolderGone),
         Ok(meta) if meta.is_dir() => Some(match std::fs::read_dir(&looked) {
-            Ok(mut names) if names.next().is_none() => LossPlace::FolderEmpty,
-            Ok(_) => LossPlace::GamesGone,
+            Ok(mut names) => match names.next() {
+                None => LossPlace::FolderEmpty,
+                Some(_) => LossPlace::GamesGone,
+            },
             Err(_) => LossPlace::MaybeNotConnected,
         }),
         // A link or anything else in its place: not proven either way.
