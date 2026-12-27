@@ -173,7 +173,7 @@ impl ExternalListing {
                 Outcome::MissingHashes => "missing hashes, a new entry",
                 Outcome::CrossPlatform => "moves to another platform, a new entry",
                 Outcome::OutsideRomm => "outside RomM's platform folders",
-                Outcome::NameTaken => "name already in RomM",
+                Outcome::NameTaken => "another entry had this name",
             };
             if let Some(labels) = self.by_game.get_mut(&prediction.old) {
                 labels.remove(ROMM);

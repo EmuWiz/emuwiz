@@ -37,8 +37,9 @@ pub enum Outcome {
     CrossPlatform,
     /// The new place is not a folder RomM reads as a platform.
     OutsideRomm,
-    /// RomM already lists a file at the new name: it keeps that entry, and
-    /// this one stays missing.
+    /// The last import still lists another game at the new name: unless RomM
+    /// has scanned since, it gives that entry the file, and this one is
+    /// reported missing.
     NameTaken,
 }
 
@@ -146,7 +147,13 @@ fn moved_to(path: &Path, moves: &BTreeMap<PathBuf, PathBuf>) -> Option<(PathBuf,
     let old = path.ancestors().find(|a| moves.contains_key(*a))?;
     let new = moves.get(old)?;
     let rest = path.strip_prefix(old).ok()?;
-    Some((old.to_path_buf(), new.join(rest)))
+    // Joining nothing would add a slash after the file's name.
+    let new = if rest.as_os_str().is_empty() {
+        new.clone()
+    } else {
+        new.join(rest)
+    };
+    Some((old.to_path_buf(), new))
 }
 
 /// The predicted RomM outcome of each moved game RomM lists, from `cache`
@@ -225,6 +232,7 @@ pub fn predict(cache: &IdentityCache, moves: &BTreeMap<PathBuf, PathBuf>) -> Vec
             &listed,
             files_of_game.get(game).copied().unwrap_or(1),
             &moved_hashes,
+            cache.imported_at_unix_seconds,
         );
         out.push(Prediction {
             old: old.clone(),
@@ -266,6 +274,7 @@ fn classify(
     listed: &BTreeMap<PathBuf, BTreeSet<&str>>,
     files: usize,
     moved_hashes: &HashCounts,
+    imported_at: i64,
 ) -> (Outcome, String) {
     let old_provider = PathBuf::from(&record.provider_path);
     let old_folder = parent(&old_provider);
@@ -312,7 +321,13 @@ fn classify(
     {
         return (
             Outcome::NameTaken,
-            "RomM already lists a file with the new name; it keeps that entry, and this one stays missing".into(),
+            format!(
+                "EmuWiz's copy of RomM's list, read on {}, still has another game under this name, though that name was free on disk. If RomM has not scanned since, it will show this game under that other entry, and this game's own entry (with its notes and collections) will be missing. Scan in RomM, then import its records again to see what it really did",
+                crate::database::format_unix_timestamp_utc(imported_at)
+                    .chars()
+                    .take(10)
+                    .collect::<String>()
+            ),
         );
     }
     if files > 1 {
@@ -399,7 +414,7 @@ pub fn prediction_line(prediction: &Prediction) -> String {
         Outcome::MissingHashes => "missing hashes",
         Outcome::CrossPlatform => "moves to another platform",
         Outcome::OutsideRomm => "outside RomM",
-        Outcome::NameTaken => "name already in RomM",
+        Outcome::NameTaken => "another entry had this name",
     };
     format!("RomM (predicted) {file}: {head}; {}", prediction.why)
 }

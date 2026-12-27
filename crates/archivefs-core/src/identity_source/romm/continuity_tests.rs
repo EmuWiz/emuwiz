@@ -164,6 +164,10 @@ fn each_case_rom_m_cannot_follow_is_named() {
         &moves(&[("/lib/snes/Taker.sfc", "/lib/snes/Taken.sfc")]),
     );
     assert_eq!(taken[0].outcome, Outcome::NameTaken);
+    // A forecast from an old list says how old, and claims nothing certain.
+    assert!(taken[0].why.contains("read on "), "{}", taken[0].why);
+    assert!(!taken[0].why.contains("stays missing"), "{}", taken[0].why);
+    assert!(!taken[0].new.to_string_lossy().ends_with('/'));
 
     // Two identical games moved together on one platform: ambiguous.
     let both = predict(
