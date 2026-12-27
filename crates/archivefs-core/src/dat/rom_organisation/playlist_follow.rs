@@ -1552,7 +1552,7 @@ fn home_list_left(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> Op
         }
     }
     if let Some(list) = crate::retroarch_playlist_relink::playlists_listing(&dirs, left)
-        .into_iter()
+        .into_keys()
         .next()
     {
         return Some(list);
@@ -1576,7 +1576,7 @@ fn home_list_left(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> Op
         &es_de::rom_roots(home),
         left,
     )
-    .into_iter()
+    .into_keys()
     .next()
 }
 
