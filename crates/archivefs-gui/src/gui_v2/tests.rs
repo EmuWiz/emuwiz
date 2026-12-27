@@ -234,6 +234,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,
+        try_it_now: Default::default(),
         game_cheats: Default::default(),
         cheats_centre: Default::default(),
         rosetta: Default::default(),

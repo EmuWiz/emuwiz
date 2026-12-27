@@ -428,6 +428,7 @@ pub mod editions;
 /// Read-only "Build Playing Library" 1G1R planner over authoritatively
 /// grouped DAT families. See the module documentation for the identity
 /// rule, election contract, and apply seam.
+pub mod playability_record;
 pub mod playing_library;
 
 /// Universal Library Publisher Profiles (Phase 1: read-only planning

@@ -290,6 +290,7 @@ mod thumbnail;
 mod title_fit;
 mod tool_pages;
 mod tosec_inventory;
+mod try_it_now;
 mod unknown_identify;
 mod update_check;
 #[cfg(test)]
@@ -810,6 +811,8 @@ pub(super) struct App {
     /// first ("Close the game window?").
     finder_leave: Option<FinderLeave>,
     native_workflows: Option<Box<native_workflows::NativeWorkflows>>,
+    /// The "Try it now" window and the answers it keeps.
+    try_it_now: try_it_now::TryItNowState,
     /// Stage B: the cheats card on Game Details.
     game_cheats: game_cheats::GameCheats,
     cheats_centre: cheats_centre::CheatsCentre,
@@ -1033,6 +1036,7 @@ impl App {
             mods: ModsPageState::default(),
             finder_leave: None,
             native_workflows: None,
+            try_it_now: Default::default(),
             game_cheats: Default::default(),
             cheats_centre: Default::default(),
             rosetta: Default::default(),
@@ -4837,6 +4841,7 @@ impl eframe::App for App {
                 .begin(|| format!("{section:?}"), action);
         }
         self.mods.poll();
+        self.show_try_it_now(ui.ctx());
         copy_button::deliver_pending(ui.ctx());
         // The Museum's cheat-list card: straight to this game's codes in
         // Cheats & Mods (the route the Cheats Centre's "Find codes" card
