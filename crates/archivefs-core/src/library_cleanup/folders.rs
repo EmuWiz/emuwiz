@@ -168,6 +168,9 @@ pub struct FolderList {
     pub rows: Vec<FolderRow>,
     /// Library folders that are not there now (their drive may be away).
     pub not_there: Vec<PathBuf>,
+    /// Empty folders where a drive is mounted when it is connected (the
+    /// system's mount list says so): never listed for removal.
+    pub drive_places: Vec<PathBuf>,
     /// The look for empty folders was stopped before the end.
     pub stopped: bool,
 }
@@ -224,6 +227,12 @@ pub fn folder_list(
         .filter(|(_, why)| *why == empty_folders::KeptBecause::NotThere)
         .map(|(path, _)| path.clone())
         .collect();
+    let drive_places = found
+        .kept
+        .iter()
+        .filter(|(_, why)| *why == empty_folders::KeptBecause::MountPoint)
+        .map(|(path, _)| path.clone())
+        .collect();
     // Storage (and mounts remembered in the library's storage history) that
     // is away or not confirmed now: an empty folder there may be where a
     // drive is mounted when it is connected, so it is never offered.
@@ -276,6 +285,7 @@ pub fn folder_list(
         checked_at: crate::database::now_utc_string(),
         rows,
         not_there,
+        drive_places,
         stopped: found.stopped,
     })
 }

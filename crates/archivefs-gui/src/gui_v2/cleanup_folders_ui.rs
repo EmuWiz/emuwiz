@@ -470,6 +470,12 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
             folder.display()
         ));
     }
+    for folder in &list.drive_places {
+        ui.weak(format!(
+            "{} is where a drive belongs and it is not connected now: it is kept.",
+            folder.display()
+        ));
+    }
     let row_height = ui.text_style_height(&egui::TextStyle::Body) * 3.2;
     egui::ScrollArea::vertical()
         .max_height(380.0)
