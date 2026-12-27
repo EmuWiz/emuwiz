@@ -70,8 +70,11 @@ impl Fixture {
         f.file("fast/unrelated/Loose.zip", "loose");
         f.file("fast/Beside.zip", "beside");
         f.link("source/ps3", f.p("fast/ps3"));
-        f.link("source/ps3 again", f.p("fast/ps3"));
+        f.link("source/playstation3", f.p("fast/ps3"));
         f.link("source/sony/deep", f.p("fast/deeper"));
+        // A folder link directly in the game folder whose name names no
+        // system: not a system folder, so reported, never followed.
+        f.link("source/escape", f.p("fast/unrelated"));
         f
     }
 }
@@ -108,7 +111,7 @@ fn a_system_folder_moved_to_another_drive_behind_a_link_is_scanned_once_and_noth
         ]
     };
     assert!(
-        listed == under("ps3") || listed == under("ps3 again"),
+        listed == under("ps3") || listed == under("playstation3"),
         "{listed:?} {:?}",
         discovery.links
     );
@@ -126,13 +129,22 @@ fn a_system_folder_moved_to_another_drive_behind_a_link_is_scanned_once_and_noth
         )),
         "the deeper link is reported, not followed: {outcomes:?}"
     );
+    assert!(
+        outcomes.contains(&(
+            f.p("source/escape"),
+            LinkOutcome::LinkedFolder {
+                target: f.p("fast/unrelated")
+            }
+        )),
+        "a link that names no system is reported, not followed: {outcomes:?}"
+    );
     assert_eq!(
         outcomes
             .iter()
             .filter(|(_, o)| matches!(o, LinkOutcome::FollowedFolder { .. }))
             .count(),
         1,
-        "one of the two links to the same folder is followed: {outcomes:?}"
+        "one of the two system links to the same folder is followed: {outcomes:?}"
     );
 }
 

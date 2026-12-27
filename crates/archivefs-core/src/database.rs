@@ -4540,8 +4540,8 @@ pub struct ScanPersistSummary {
     /// time. A further scan picks them up. Never persisted.
     pub changed_during_scan: Vec<PathBuf>,
     /// `(link, folder it leads to)` for every link to a folder inside a game
-    /// folder that this scan did not follow (one deeper than a system folder,
-    /// with following switched off): its games are not in the library until
+    /// folder that this scan did not follow (not a system folder: deeper, or
+    /// named for no system, with following switched off): its games are not in the library until
     /// the folder is added as a game folder of its own. Never persisted.
     pub folder_links_not_followed: Vec<(PathBuf, PathBuf)>,
     /// `(link, where it leads)` for every system folder link (directly in a

@@ -1076,13 +1076,19 @@ pub fn is_link(path: &Path) -> bool {
 }
 
 /// Whether `link` is a system folder directly inside the source folder
-/// `source`: such a folder link is always followed (a person moving one
-/// system to a faster drive leaves a link in its place). A folder link found
-/// deeper is followed only when [`ScanLinkSettings::follow_folder_links`] is
-/// on. Only where the link is decides: what it leads to is checked by the
-/// ordinary rules (already listed, loops, the same folder twice).
+/// `source`: its name names a system ("ps3", "xbox360", "Sony -
+/// PlayStation 3"...) and it sits directly in the game folder. Such a folder
+/// link is always followed (a person moving one system to a faster drive
+/// leaves a link in its place). Any other folder link (another name, or found
+/// deeper) is followed only when [`ScanLinkSettings::follow_folder_links`] is
+/// on, and is otherwise reported. Only the link decides here: what it leads to
+/// is checked by the ordinary rules (already listed, loops, the same folder
+/// twice).
 pub fn is_system_folder_link(link: &Path, source: &Path) -> bool {
     link.parent() == Some(source)
+        && link.file_name().is_some_and(|name| {
+            crate::platform::detect::platform_for_folder_name(&name.to_string_lossy()).is_some()
+        })
 }
 
 /// Scanning options for links, kept in `scan_links.toml` in EmuWiz's config

@@ -408,8 +408,9 @@ impl App {
                 );
                 ui.label(
                     "These folders inside your game folders are links to folders in another \
-                     place. EmuWiz follows a link that is a system folder directly in a game \
-                     folder; these are deeper, so their games are not in your library yet. \
+                     place. EmuWiz follows a link that is a system folder (named for a system, \
+                     such as ps3) directly in a game folder; these are not, so their games \
+                     are not in your library yet. \
                      Add the folder a link leads to as a game folder to include its games; \
                      nothing is moved or copied.",
                 );
