@@ -760,6 +760,7 @@ impl App {
                 super::routes::Section::OrganisationFamily,
             ));
         }
+        self.empty_folders_link(ui);
         crate::ui::page_kit::advanced_section(ui, "organise-explained", |ui| {
             ui.label("Select a folder by adding it as a source in Setup; EmuWiz then identifies the cartridge-system games and the games with no system by their content, shows where each one belongs, and moves only what you approve.");
             ui.small(READ_ONLY_NOTE);
