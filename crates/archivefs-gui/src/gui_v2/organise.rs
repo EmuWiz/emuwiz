@@ -2607,7 +2607,12 @@ mod tests {
         assert_eq!(batches, vec!["1766000000040-step2", "1766000000041-step3"]);
         assert_eq!(found[0].renamed, 2);
         let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
-        assert!(words.contains("2 games have the new names"), "{words}");
+        // How many are done is said once, by the line about Resume.
+        let open = found[0].open.as_ref().unwrap();
+        assert!(open.left > 0, "{open:?}");
+        let offer = super::super::rename_by_rule::resume::offer_words(open);
+        assert!(offer.contains(" still to do."), "{offer}");
+        assert!(!words.contains("new names"), "{words}");
         assert!(words.contains("the old names come back"), "{words}");
         assert!(
             words.contains("UTC"),

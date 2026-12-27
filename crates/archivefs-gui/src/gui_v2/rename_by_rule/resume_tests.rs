@@ -835,10 +835,7 @@ fn a_failed_undo_stays_on_the_page_after_hide_this() {
     let offered = super::super::organise::interrupted_renames(&journal(&f), &journals);
     assert_eq!(offered.len(), 1, "{offered:?}");
     let words = super::super::rename_by_rule::interrupted_choice_words(&offered[0]);
-    assert!(
-        words.contains("a_X.nes") || words.contains("more"),
-        "{words}"
-    );
+    assert!(words.contains("a.nes") || words.contains("more"), "{words}");
     assert!(offered[0].open.is_none(), "an Undo is not resumed");
 
     // Beside the page's own box the card is not shown twice.

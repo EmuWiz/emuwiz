@@ -1880,7 +1880,7 @@ pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRena
     let mut text = format!("It stopped part-way on {when}.");
     // With Resume on offer its own line counts the whole rename; numbers of
     // only the parts that were left open would not add up beside it.
-    let counts = rename.open.is_none();
+    let counts = rename.open.as_ref().is_none_or(|open| open.left == 0);
     if counts && rename.renamed > 0 {
         text.push_str(&format!(
             " {} {} the new {}.",
