@@ -3004,8 +3004,10 @@ impl App {
                 }
                 // Sized from its rows, never from the room left on the page: far down
                 // the page that room is nothing and the list became one clipped row.
-                let rows_height = (entries.len() as f32 * 96.0).min(480.0);
-                egui::ScrollArea::vertical().id_salt(("v2_problem_rows", category)).max_height(rows_height).min_scrolled_height(rows_height).show_rows(ui, 96.0, entries.len(), |ui, range| {
+                // A row is a framed title, three lines and a button row: taller than 96.
+                const PROBLEM_ROW_HEIGHT: f32 = 150.0;
+                let rows_height = (entries.len() as f32 * PROBLEM_ROW_HEIGHT).min(600.0);
+                egui::ScrollArea::vertical().id_salt(("v2_problem_rows", category)).max_height(rows_height).min_scrolled_height(rows_height).show_rows(ui, PROBLEM_ROW_HEIGHT, entries.len(), |ui, range| {
                     for index in range {
                         let problem = &summary.problems[entries[index]];
                         let is_selected = selected.as_deref() == Some(problem.id.as_str());
