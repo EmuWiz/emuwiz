@@ -974,20 +974,22 @@ fn preview_verification(
         }
     }
     if preview.rows_population {
-        let mut saved: Vec<VerificationMember> = preview
-            .scope
-            .eligible
-            .values()
-            .filter_map(|id| view.by_id.get(id))
-            .map(|position| {
-                let row = &view.rows[*position];
-                VerificationMember {
-                    id: row.id,
-                    path: row.absolute_path.clone(),
-                    platform: row.platform.clone(),
-                }
-            })
-            .collect();
+        let mut saved: Vec<VerificationMember> = Vec::new();
+        for id in preview.scope.eligible.values() {
+            // A game that can receive a result but is not in the library view
+            // cannot be guarded: refuse, never skip it.
+            let Some(position) = view.by_id.get(id) else {
+                return Err(
+                    "A game to be checked is no longer in the library. Nothing was checked.".into(),
+                );
+            };
+            let row = &view.rows[*position];
+            saved.push(VerificationMember {
+                id: row.id,
+                path: row.absolute_path.clone(),
+                platform: row.platform.clone(),
+            });
+        }
         saved.sort();
         preview.scope.saved = Some(saved);
     }
