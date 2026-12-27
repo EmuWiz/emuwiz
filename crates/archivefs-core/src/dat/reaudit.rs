@@ -2606,6 +2606,9 @@ fn screen_pool(
     };
     let db = Database::open_read_only(database_path).map_err(|e| set_failure(e.to_string()))?;
     let library = db.load_archives().map_err(|e| set_failure(e.to_string()))?;
+    // The size-of-the-library work of a preview, done once for the set's
+    // catalogues instead of once for each.
+    let library = super::library_verification::LibraryView::new(&library);
     reuse_saved_hashes(&db, rows, hash_cache);
     let by_path: HashMap<&Path, i64> = rows.iter().map(|(id, p)| (p.as_path(), *id)).collect();
     let mut screen = PoolScreen {
