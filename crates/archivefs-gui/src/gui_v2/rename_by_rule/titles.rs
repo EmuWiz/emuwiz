@@ -77,7 +77,7 @@ pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
 }
 
 /// The one catalogue name proved against the game's own file, if exactly one.
-fn verified_name(row: &RuleRow) -> Option<&CandidateName> {
+pub(super) fn verified_name(row: &RuleRow) -> Option<&CandidateName> {
     // The row's own recheck reads the file and hands back a proved candidate.
     if let Some(rechecked) = row
         .proposed
@@ -243,7 +243,12 @@ fn apply(
 
 impl RuleState {
     pub(super) fn start_title_changes(&mut self) {
-        let changes = pending(&self.rows, &self.excluded, self.kind, &self.titles);
+        let changes = pending(
+            &self.rows,
+            &self.excluded,
+            self.effective_kind(),
+            &self.titles,
+        );
         if changes.is_empty() || self.busy() {
             return;
         }
@@ -390,14 +395,20 @@ pub(super) const OWN_TITLE_HOVER: &str =
 
 /// The toolbar button, the typing box and the confirmation.
 pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
-    let count = pending(&state.rows, &state.excluded, state.kind, &state.titles).len();
+    let count = pending(
+        &state.rows,
+        &state.excluded,
+        state.effective_kind(),
+        &state.titles,
+    )
+    .len();
     let suggested: Vec<PathBuf> = state
         .rows
         .iter()
         .filter(|row| {
             inside_collection_archive(&row.source)
                 && !state.titles.accepted.contains(&row.source)
-                && new_title(row, state.kind, &state.titles).is_none()
+                && new_title(row, state.effective_kind(), &state.titles).is_none()
                 && suggestion(row).is_some()
         })
         .map(|row| row.source.clone())

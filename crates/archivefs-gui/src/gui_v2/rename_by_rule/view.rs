@@ -206,6 +206,15 @@ fn names_panel(
             .size(page_kit::SMALL)
             .color(blue::SECONDARY_TEXT),
     );
+    if let Some(ask) = state.waiting_for_text() {
+        ui.label(
+            egui::RichText::new(format!(
+                "{ask} Then press Check names. Until then, every game with one exact verified catalogue name is prepared for you."
+            ))
+            .size(page_kit::SMALL)
+            .color(blue::WARN),
+        );
+    }
     ui.horizontal_wrapped(|ui| {
         ui.radio_value(
             &mut state.keep_title,
@@ -698,6 +707,70 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
     }
 }
 
+/// The games whose one exact verified catalogue name is not what the rule
+/// now offers: accepting them all is one click, across every page. A game
+/// that keeps its file name (7z, RAR, in a collection archive) is not counted.
+pub(super) fn exact_names_to_accept(state: &RuleState) -> Vec<(std::path::PathBuf, CandidateName)> {
+    if matches!(state.effective_kind(), super::RuleKind::Catalogue) {
+        return Vec::new();
+    }
+    state
+        .rows
+        .iter()
+        .filter(|row| {
+            !state.excluded.contains(&row.source)
+                && !state.overrides.contains_key(&row.source)
+                && !super::titles::title_only(&row.source)
+        })
+        .filter_map(|row| {
+            let name = super::titles::verified_name(row)?;
+            let stem = row.source.file_stem()?.to_string_lossy();
+            (name.stem != stem).then(|| (row.source.clone(), name.clone()))
+        })
+        .collect()
+}
+
+/// "Check all N unchecked games" and "Accept all N exact catalogue names",
+/// each with the number of games it will touch, whatever page they are on.
+fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
+    let unchecked =
+        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games).len();
+    if unchecked > 0
+        && !super::check_games::needs_a_catalogue(state)
+        && ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(format!("Check all {unchecked} unchecked games")),
+            )
+            .on_hover_text("Compares them with your catalogue on every page. Nothing is renamed.")
+            .clicked()
+    {
+        actions.check_games = true;
+        ui.close();
+    }
+    let exact = exact_names_to_accept(state);
+    if !exact.is_empty()
+        && ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(format!("Accept all {} exact catalogue names", exact.len())),
+            )
+            .on_hover_text(
+                "Uses the one verified catalogue name for each of these games, on every page. Nothing is renamed until you press Rename.",
+            )
+            .clicked()
+    {
+        for (path, name) in exact {
+            state.overrides.insert(path, NameSource::Candidate(name));
+        }
+        actions.rechoose = true;
+        ui.close();
+    }
+    if unchecked > 0 || !exact_names_to_accept(state).is_empty() {
+        ui.separator();
+    }
+}
+
 /// How many are ready, bulk selection, and the one Rename button.
 fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
     let ready = state.ready_count();
@@ -714,6 +787,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                     }
                 }
             };
+            bulk_names(ui, state, busy, actions);
             if listed.len() > state.per_page() {
                 let page = on_page(state, &listed);
                 choices(
@@ -729,7 +803,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 choices(ui, state, &listed, "all listed");
             }
         });
-        if matches!(state.kind, super::RuleKind::Catalogue) {
+        if matches!(state.effective_kind(), super::RuleKind::Catalogue) {
             let unchecked = super::check_games::unchecked_paths(
                 &state.rows,
                 &state.excluded,
@@ -796,17 +870,17 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     }
     // The way out of a dead end sits right under the line that names it:
     // first each system whose list is known by name, then any other.
-    if matches!(state.kind, super::RuleKind::Catalogue)
+    if matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && let Some(asked) = super::catalogue_route::show(ui, state, busy)
     {
         state.route_asked = Some(asked);
     }
-    if matches!(state.kind, super::RuleKind::Catalogue)
+    if matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && super::check_games::show_no_catalogue(ui, state)
     {
         actions.open_catalogues = true;
     }
-    if matches!(state.kind, super::RuleKind::Catalogue)
+    if matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && super::check_games::show_tidy_alternative(ui, state)
     {
         actions.use_tidy = true;
@@ -1189,7 +1263,7 @@ fn row(
         );
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::title_only(&row.source);
-    let title = super::titles::new_title(row, state.kind, &state.titles);
+    let title = super::titles::new_title(row, state.effective_kind(), &state.titles);
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if !collection {
             proposed_name(ui, row, keep_title, checked);
@@ -1516,31 +1590,32 @@ fn advice(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
         ),
     };
     // Games only a check can name: say what to do and offer it.
-    let words = if unchecked.is_empty() || !matches!(state.kind, super::RuleKind::Catalogue) {
-        words
-    } else {
-        let systems: std::collections::BTreeSet<&str> = unchecked
-            .iter()
-            .map(|path| state.platform_of(path))
-            .filter(|platform| !platform.is_empty())
-            .collect();
-        let platform = (systems.len() == 1)
-            .then(|| systems.into_iter().next())
-            .flatten();
-        let platform = platform.map(display_name_for);
-        let line = if super::check_games::needs_a_catalogue(state) {
-            super::check_games::no_catalogue_wizzy_line(unchecked.len())
+    let words =
+        if unchecked.is_empty() || !matches!(state.effective_kind(), super::RuleKind::Catalogue) {
+            words
         } else {
-            super::check_games::wizzy_line(unchecked.len(), platform)
+            let systems: std::collections::BTreeSet<&str> = unchecked
+                .iter()
+                .map(|path| state.platform_of(path))
+                .filter(|platform| !platform.is_empty())
+                .collect();
+            let platform = (systems.len() == 1)
+                .then(|| systems.into_iter().next())
+                .flatten();
+            let platform = platform.map(display_name_for);
+            let line = if super::check_games::needs_a_catalogue(state) {
+                super::check_games::no_catalogue_wizzy_line(unchecked.len())
+            } else {
+                super::check_games::wizzy_line(unchecked.len(), platform)
+            };
+            if ready > 0 {
+                format!("I have new names for {}. {line}", games_word(ready))
+            } else {
+                line
+            }
         };
-        if ready > 0 {
-            format!("I have new names for {}. {line}", games_word(ready))
-        } else {
-            line
-        }
-    };
     neon::wiz_panel(ui, state.mascot, &words, None);
-    if matches!(state.kind, super::RuleKind::Catalogue)
+    if matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && !super::check_games::needs_a_catalogue(state)
         && super::check_games::show(ui, state, unchecked.len(), state.busy())
     {
@@ -1664,5 +1739,91 @@ mod offer_layout_tests {
             );
         }
         assert!(right <= room + 1.0, "the offer is {right} wide in {room}");
+    }
+}
+
+#[cfg(test)]
+mod empty_rule_and_bulk_names_tests {
+    use super::super::RuleKind;
+    use super::*;
+
+    fn name(stem: &str, status: CandidateStatus) -> CandidateName {
+        CandidateName {
+            stem: stem.into(),
+            label: "catalogue Made Up".into(),
+            status,
+            audited: None,
+            disc_tracks: Vec::new(),
+        }
+    }
+
+    fn game(file: &str, agreed: Option<CandidateName>) -> RuleRow {
+        RuleRow {
+            source: std::path::PathBuf::from(format!("/library/{file}")),
+            title: file.into(),
+            current: file.into(),
+            proposed: None,
+            agreed,
+            candidates: Vec::new(),
+            preview: Err("Not renamed.".into()),
+        }
+    }
+
+    #[test]
+    fn a_rule_with_no_text_asks_once_and_the_catalogue_name_is_used_meanwhile() {
+        let mut state = RuleState {
+            kind: RuleKind::FindReplace,
+            ..Default::default()
+        };
+        assert_eq!(state.waiting_for_text(), Some("Type the text to find."));
+        assert_eq!(state.effective_kind(), RuleKind::Catalogue);
+        assert!(matches!(state.source(), NameSource::Catalogue));
+        state.find = "_".into();
+        assert_eq!(state.waiting_for_text(), None);
+        assert_eq!(state.effective_kind(), RuleKind::FindReplace);
+        assert!(matches!(state.source(), NameSource::FindReplace { .. }));
+
+        state.kind = RuleKind::Template;
+        state.template = "  ".into();
+        assert!(state.waiting_for_text().is_some());
+        assert_eq!(state.effective_kind(), RuleKind::Catalogue);
+        state.template = "{title}".into();
+        assert_eq!(state.waiting_for_text(), None);
+    }
+
+    #[test]
+    fn accept_all_counts_only_exact_names_that_would_change_a_file() {
+        let exact = |stem: &str| Some(name(stem, CandidateStatus::Applicable));
+        let mut state = RuleState {
+            kind: RuleKind::Cleanup,
+            ..Default::default()
+        };
+        state.rows = vec![
+            game("one_game.zip", exact("One Game")),
+            game("Two Game.zip", exact("Two Game")),
+            game("three_game.zip", exact("Three Game")),
+            game(
+                "four_game.zip",
+                Some(name("Four Game", CandidateStatus::SuggestionOnly)),
+            ),
+            game("five_game.7z", exact("Five Game")),
+            game("six_game.zip", None),
+        ];
+        state.excluded.insert("/library/three_game.zip".into());
+        let found = exact_names_to_accept(&state);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].1.stem, "One Game");
+
+        // Once a name was chosen for it, it is not counted again.
+        state.overrides.insert(
+            found[0].0.clone(),
+            NameSource::Candidate(found[0].1.clone()),
+        );
+        assert!(exact_names_to_accept(&state).is_empty());
+
+        // The catalogue rule already uses the exact names: nothing to accept.
+        state.overrides.clear();
+        state.kind = RuleKind::Catalogue;
+        assert!(exact_names_to_accept(&state).is_empty());
     }
 }

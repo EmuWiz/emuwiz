@@ -588,8 +588,30 @@ pub(super) struct RuleState {
 }
 
 impl RuleState {
-    pub fn source(&self) -> NameSource {
+    /// What the chosen rule still needs typed before it can name any game.
+    /// One question for the rule, never one refusal per game.
+    pub fn waiting_for_text(&self) -> Option<&'static str> {
         match self.kind {
+            RuleKind::FindReplace if self.find.is_empty() => Some("Type the text to find."),
+            RuleKind::Template if self.template.trim().is_empty() => {
+                Some("Type a template, for example {title}.")
+            }
+            _ => None,
+        }
+    }
+
+    /// The rule that names the games now: the chosen one, or the verified
+    /// catalogue name while the chosen rule is still waiting for its text.
+    pub(super) fn effective_kind(&self) -> RuleKind {
+        if self.waiting_for_text().is_some() {
+            RuleKind::Catalogue
+        } else {
+            self.kind
+        }
+    }
+
+    pub fn source(&self) -> NameSource {
+        match self.effective_kind() {
             RuleKind::FindReplace => NameSource::FindReplace {
                 find: self.find.clone(),
                 replace: self.replace.clone(),
