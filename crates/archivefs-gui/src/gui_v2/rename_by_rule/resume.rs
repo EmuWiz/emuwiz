@@ -210,14 +210,15 @@ pub(super) fn take_up(
     if choice == Choice::LeaveAsItIs {
         say(Found::Ended(
             bulk_request::leave_as_it_is(db, journal, id, saves, home().as_deref()).map(|ready| {
+                let named = ready.renamed + ready.named_otherwise;
                 format!(
                     "Left as it is: {} the new {}, and every other game of this rename keeps its old name. Undo stays available in History.{}",
-                    if ready.renamed == 1 {
+                    if named == 1 {
                         "1 game has".to_string()
                     } else {
-                        format!("{} games have", ready.renamed)
+                        format!("{named} games have")
                     },
-                    if ready.renamed == 1 { "name" } else { "names" },
+                    if named == 1 { "name" } else { "names" },
                     ready
                         .followed
                         .map(|line| format!(" {line}"))
@@ -261,6 +262,12 @@ pub(super) fn take_up(
             if ready.renamed == 1 { "its" } else { "their" },
             if ready.renamed == 1 { "name" } else { "names" },
         ));
+    }
+    if ready.named_otherwise > 0 {
+        if !account.is_empty() {
+            account.push(' ');
+        }
+        account.push_str(&otherwise_words(ready.named_otherwise));
     }
     if !ready.problems.is_empty() {
         account.push_str(&format!(
@@ -318,19 +325,39 @@ pub(super) fn take_up(
     ))
 }
 
+/// Games that got their new names some other way: Undo has no record of them.
+fn otherwise_words(count: usize) -> String {
+    format!(
+        "{} the new {} already, but not from this rename: Undo leaves {} alone.",
+        if count == 1 {
+            "1 game had".to_string()
+        } else {
+            format!("{count} games had")
+        },
+        if count == 1 { "name" } else { "names" },
+        if count == 1 { "it" } else { "them" },
+    )
+}
+
 /// What an unfinished rename is and what each button does, before the press.
 pub(in crate::gui_v2) fn offer_words(open: &OpenRequest) -> String {
     let mut text = String::new();
+    let finished = open.renamed + open.named_otherwise;
     if open.left > 0 {
         text.push_str(&format!(
-            "{} of the {} {} finished and {} still to do. Resume keeps the finished ones, checks the others again and renames them. One Undo still covers them all.",
-            open.renamed,
+            "{} of the {} {} finished and {} still to do. Resume keeps the finished ones, checks the others again and renames them. {}",
+            finished,
             games(open.total),
-            if open.renamed == 1 { "is" } else { "are" },
+            if finished == 1 { "is" } else { "are" },
             if open.left == 1 {
                 "1 is".to_string()
             } else {
                 format!("{} are", open.left)
+            },
+            if open.named_otherwise == 0 {
+                "One Undo still covers them all.".to_string()
+            } else {
+                otherwise_words(open.named_otherwise)
             },
         ));
     }

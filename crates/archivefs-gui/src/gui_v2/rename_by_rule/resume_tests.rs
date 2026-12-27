@@ -479,6 +479,64 @@ fn a_game_changed_since_its_approval_is_not_renamed() {
     assert!(games[4].path.exists());
 }
 
+/// A record that does not say which file was approved proves nothing about the
+/// file there now: it keeps its name.
+#[test]
+fn a_game_without_a_recorded_identity_is_not_renamed() {
+    let (f, games) = library();
+    assert!(crash_at(&f, &games, Cut::Write(6)));
+    let id = open(&f)[0].id.clone();
+    let record = bulk_request::request_folder(&journal(&f)).join(format!("{id}.json"));
+    let mut request: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let game = &mut request["games"][4];
+    assert!(game["source"].as_str().unwrap().ends_with("e_X.nes"));
+    assert!(!game["identity"].is_null());
+    game["identity"] = serde_json::Value::Null;
+    std::fs::write(&record, request.to_string()).unwrap();
+
+    let state = take_up(&f, &id, Choice::Resume);
+    let (_, problems) = state.resume.asks.clone().expect("the card asks");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].why.contains("no record of which"),
+        "{problems:?}"
+    );
+    take_up(&f, &id, Choice::SkipAndContinue);
+    assert!(games[4].path.exists());
+    assert!(f.root.join("nes/d.nes").exists(), "the others go on");
+}
+
+/// A game the person gave its new name by hand is not renamed again, and no
+/// sentence says that Undo covers it: Undo leaves it as it is.
+#[test]
+fn a_game_named_by_hand_is_not_counted_among_those_undo_covers() {
+    let (f, games) = library();
+    assert!(crash_at(&f, &games, Cut::Write(6)));
+    let by_hand = f.root.join("nes/e.nes");
+    std::fs::rename(&games[4].path, &by_hand).unwrap();
+    let mut offer = open(&f)[0].clone();
+    assert!(offer_words(&offer).contains("One Undo still covers them all"));
+    offer.named_otherwise = 1;
+    let words = offer_words(&offer);
+    assert!(!words.contains("covers them all"), "{words}");
+    assert!(words.contains("Undo leaves it alone"), "{words}");
+
+    let state = take_up(&f, &offer.id, Choice::Resume);
+    let said = state.message.clone().unwrap_or_default();
+    assert!(said.contains("Undo leaves it alone"), "{said}");
+    assert!(
+        state.last_rename_words.starts_with("4 games"),
+        "{}",
+        state.last_rename_words
+    );
+    undo_everything(&f);
+    assert!(by_hand.exists());
+    for name in ["a", "b", "c", "d"] {
+        assert!(f.root.join(format!("nes/{name}_X.nes")).exists(), "{name}");
+    }
+}
+
 /// Undo of an unfinished rename takes it off offer; so does leaving it as it
 /// is, which settles the stopped part so its games can be renamed again.
 #[test]

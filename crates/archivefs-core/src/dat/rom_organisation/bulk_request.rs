@@ -282,6 +282,9 @@ pub struct OpenRequest {
     pub total: usize,
     /// Games recorded with their new names.
     pub renamed: usize,
+    /// Games that have their new names, though not by this rename: its Undo
+    /// has no record of them and leaves them alone.
+    pub named_otherwise: usize,
     /// Games still to rename (one caught in the middle counts here).
     pub left: usize,
     /// Games the person went on without, with why.
@@ -326,6 +329,7 @@ fn describe(request: &BulkRequest, parts: &[&RenameTransaction]) -> OpenRequest 
         created_at_unix: request.created_at_unix,
         total: request.games.len() + request.unknown_games,
         renamed: 0,
+        named_otherwise: 0,
         left: 0,
         left_out: Vec::new(),
         unknown_games: request.unknown_games,
@@ -338,7 +342,7 @@ fn describe(request: &BulkRequest, parts: &[&RenameTransaction]) -> OpenRequest 
     for game in &request.games {
         match &game.settled {
             _ if done.contains(&game.source) => open.renamed += 1,
-            Some(Settled::AlreadyNamed) => open.renamed += 1,
+            Some(Settled::AlreadyNamed) => open.named_otherwise += 1,
             Some(Settled::LeftOut(why)) => open.left_out.push((game.source.clone(), why.clone())),
             None => open.left += 1,
         }
@@ -557,8 +561,10 @@ pub struct Ready {
     pub previews: Vec<GameRenamePreview>,
     /// The games that cannot be renamed now.
     pub problems: Vec<Problem>,
-    /// Games that already have their new names.
+    /// Games this rename has given their new names already.
     pub renamed: usize,
+    /// As [`OpenRequest::named_otherwise`].
+    pub named_otherwise: usize,
     /// The number of the last part so far; new parts go on from it.
     pub last_part: usize,
     /// What the lists and artwork of the stopped parts did, if anything.
@@ -658,6 +664,7 @@ pub fn settle_and_check(
     }
     let mut ready = Ready {
         renamed: 0,
+        named_otherwise: 0,
         previews: Vec::new(),
         problems: Vec::new(),
         last_part,
@@ -705,13 +712,13 @@ pub fn settle_and_check(
         ready.problems = problems;
         leave_out_unwritable(&mut ready);
     }
-    ready.renamed = describe(&ready.request, &[]).renamed
-        + ready
-            .request
-            .games
-            .iter()
-            .filter(|game| done.contains(&game.source))
-            .count();
+    for game in &ready.request.games {
+        if done.contains(&game.source) {
+            ready.renamed += 1;
+        } else if game.settled == Some(Settled::AlreadyNamed) {
+            ready.named_otherwise += 1;
+        }
+    }
     ready.request.save(journal_dir).map_err(|why| {
         format!("EmuWiz could not write down this rename ({why}), so no further game was renamed.")
     })?;
@@ -748,7 +755,12 @@ fn check_game(
                 RequestKind::DiscSet => approved.size_bytes == now.size_bytes,
                 _ => same_file(approved, &now),
             };
-            if approved.is_some_and(|approved| !same(approved)) {
+            let Some(approved) = approved else {
+                return Err(
+                    "EmuWiz has no record of which file you approved here; preview it again".into(),
+                );
+            };
+            if !same(approved) {
                 return Err(
                     "the file changed since you approved its new name; preview it again".into(),
                 );
