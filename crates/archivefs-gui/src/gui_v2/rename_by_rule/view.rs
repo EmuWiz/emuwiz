@@ -751,6 +751,9 @@ pub(super) fn exact_names_to_accept(state: &RuleState) -> Vec<(std::path::PathBu
             !state.excluded.contains(&row.source)
                 && !state.overrides.contains_key(&row.source)
                 && !super::titles::title_only(&row.source)
+                // A game held back as "keeps its file name" (an arcade set, a
+                // 7z or RAR) is never offered a rename, verified or not.
+                && !keeps_name(row)
         })
         .filter_map(|row| {
             let name = super::titles::verified_name(row)?;
@@ -1952,6 +1955,14 @@ mod empty_rule_and_bulk_names_tests {
             ),
             game("five_game.7z", exact("Five Game")),
             game("six_game.zip", None),
+            {
+                // A verified arcade-style game the rename policy holds back.
+                let mut held = game("seven_game.zip", exact("Seven Game"));
+                held.preview = Err(
+                    archivefs_core::dat::rom_organisation::name_sources::KEEPS_ITS_NAME_ROW.into(),
+                );
+                held
+            },
         ];
         state.excluded.insert("/library/three_game.zip".into());
         let found = exact_names_to_accept(&state);
