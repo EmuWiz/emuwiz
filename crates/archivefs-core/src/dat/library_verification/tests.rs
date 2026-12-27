@@ -287,6 +287,97 @@ fn a_game_that_changed_moved_or_left_after_the_check_gets_no_result() {
         }
     }
 }
+/// A check of chosen games compares exactly the games it saves: a change to
+/// a game outside them does not refuse the save, a saved game that was removed
+/// and re-created under a new id, or whose place another game came to share,
+/// does.
+#[test]
+fn a_save_of_chosen_games_compares_only_the_games_it_saves() {
+    let rows_preview = |f: &Fixture| {
+        let rows = Database::open_read_only(&f.db)
+            .unwrap()
+            .load_archives()
+            .unwrap();
+        let view = LibraryView::new(&rows);
+        let chosen: BTreeMap<i64, PathBuf> = [(1, f.root.join("a.tap"))].into_iter().collect();
+        preview_rows_verification_in(
+            f.resolved(),
+            f.db.clone(),
+            "ZX Spectrum".into(),
+            chosen,
+            BTreeSet::new(),
+            &view,
+        )
+        .unwrap()
+    };
+    let fixture = || {
+        let f = Fixture::new();
+        f.add(
+            1,
+            "a.tap",
+            Some(b"matching synthetic tape"),
+            Some("ZX Spectrum"),
+        );
+        f.add(2, "b.tap", Some(b"other"), Some("ZX Spectrum"));
+        f
+    };
+    let sql = |f: &Fixture, text: &str| {
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    let run = |preview: VerificationPreview| {
+        preview.execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+    };
+
+    // A game outside the saved ones moves to another system: saved as usual.
+    let f = fixture();
+    let preview = rows_preview(&f);
+    sql(
+        &f,
+        "UPDATE platform_assignments SET platform = 'Amiga' WHERE archive_id = 2",
+    );
+    let totals = run(preview).expect("a change outside the saved games must not refuse the save");
+    assert_eq!(totals.saved, 1);
+    assert_eq!(
+        Database::open_or_create(&f.db)
+            .unwrap()
+            .library_dat_identities_for_item(1)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A saved game removed and created again under a new id: refused.
+    let f = fixture();
+    let preview = rows_preview(&f);
+    sql(
+        &f,
+        "DELETE FROM platform_assignments WHERE archive_id = 1; DELETE FROM archives WHERE id = 1",
+    );
+    f.add(7, "a.tap", None, Some("ZX Spectrum"));
+    let refusal = run(preview).unwrap_err();
+    assert!(refusal.contains("Library membership changed"), "{refusal}");
+    assert!(
+        Database::open_or_create(&f.db)
+            .unwrap()
+            .library_dat_identities_for_item(7)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Another game comes to share a saved game's place: refused.
+    let f = fixture();
+    let preview = rows_preview(&f);
+    sql(
+        &f,
+        "INSERT INTO archives(id,source_folder_id,relative_path,absolute_path_cached,file_name_cached,archive_kind,display_name,normalized_name,first_seen_at,last_seen_at,created_at,updated_at) \
+         SELECT 8,source_folder_id,CAST('dup.tap' AS BLOB),absolute_path_cached,file_name_cached,archive_kind,display_name,'dup',first_seen_at,last_seen_at,created_at,updated_at FROM archives WHERE id = 1",
+    );
+    let refusal = run(preview).unwrap_err();
+    assert!(refusal.contains("Library membership changed"), "{refusal}");
+}
 #[test]
 fn changed_rom_cannot_use_stale_approval() {
     let f = Fixture::new();

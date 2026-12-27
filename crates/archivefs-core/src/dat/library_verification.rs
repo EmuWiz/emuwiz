@@ -109,18 +109,44 @@ impl<'a> LibraryView<'a> {
 #[derive(Debug)]
 pub struct VerificationScope {
     members: std::sync::Arc<Vec<VerificationMember>>,
+    /// For a check of chosen games: the id, place and system of exactly the
+    /// games that can receive a result. The save compares these rows, looked
+    /// up by id, and nothing else of the library: a game that is not saved
+    /// cannot be harmed by the save, so it is not read.
+    saved: Option<Vec<VerificationMember>>,
     eligible: BTreeMap<PathBuf, i64>,
     platform: String,
     source_id: String,
     pub(crate) catalogue_sha256: String,
 }
 impl VerificationScope {
+    /// The games a save of a check of chosen games writes to (their ids), when
+    /// only those need to be compared; `None` compares the whole library.
+    pub(crate) fn saved_ids(&self) -> Option<Vec<i64>> {
+        self.saved
+            .as_ref()
+            .map(|saved| saved.iter().map(|member| member.id).collect())
+    }
+
+    /// The places of those games.
+    pub(crate) fn saved_places(&self) -> Vec<(i64, PathBuf)> {
+        self.saved
+            .iter()
+            .flatten()
+            .map(|member| (member.id, member.path.clone()))
+            .collect()
+    }
+
     pub(crate) fn validate(
         &self,
         rows: &[PersistedArchive],
         outcome: &DatAuditOutcome,
     ) -> Result<(), String> {
-        if membership(rows) != *self.members {
+        let unchanged = match &self.saved {
+            Some(saved) => membership(rows) == *saved,
+            None => membership(rows) == *self.members,
+        };
+        if !unchanged {
             return Err(
                 "Library membership changed. Preview again; no verification results were saved."
                     .into(),
@@ -701,6 +727,7 @@ fn preview_verification(
         remote_included: RemoteCount::default(),
         scope: VerificationScope {
             members: view.members.clone(),
+            saved: None,
             eligible: BTreeMap::new(),
             platform: platform.clone(),
             source_id: resolved.source_id.clone(),
@@ -945,6 +972,24 @@ fn preview_verification(
             }
             preview.fingerprints.insert(path.clone(), metadata);
         }
+    }
+    if preview.rows_population {
+        let mut saved: Vec<VerificationMember> = preview
+            .scope
+            .eligible
+            .values()
+            .filter_map(|id| view.by_id.get(id))
+            .map(|position| {
+                let row = &view.rows[*position];
+                VerificationMember {
+                    id: row.id,
+                    path: row.absolute_path.clone(),
+                    platform: row.platform.clone(),
+                }
+            })
+            .collect();
+        saved.sort();
+        preview.scope.saved = Some(saved);
     }
     Ok(preview)
 }
