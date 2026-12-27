@@ -55,11 +55,49 @@ const COMMODORE_64: &str = "Commodore 64";
 /// Prefix of the private folder a ZIP member is extracted to for one launch.
 pub const STAGE_PREFIX: &str = "emuwiz-zip-rom-";
 
+#[cfg(test)]
+thread_local! {
+    /// A test that counts staged folders gives its own thread a folder of its
+    /// own to stage in, so no other test or program sharing the temporary
+    /// folder can change its count.
+    static OWN_STAGING_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Stages in `root` on this thread until the guard is dropped (tests only).
+#[cfg(test)]
+pub(crate) struct OwnStagingRoot;
+
+#[cfg(test)]
+impl OwnStagingRoot {
+    pub(crate) fn use_folder(root: &Path) -> Self {
+        OWN_STAGING_ROOT.with(|own| *own.borrow_mut() = Some(root.to_path_buf()));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for OwnStagingRoot {
+    fn drop(&mut self) {
+        OWN_STAGING_ROOT.with(|own| *own.borrow_mut() = None);
+    }
+}
+
+/// The folder staged copies are made in: the temporary folder.
+fn staging_parent() -> PathBuf {
+    #[cfg(test)]
+    if let Some(own) = OWN_STAGING_ROOT.with(|own| own.borrow().clone()) {
+        return own;
+    }
+    std::env::temp_dir()
+}
+
 /// Whether `path` is inside such a folder: directly, or in the one folder
 /// [`StagedCartridge::in_folder_named`] makes there.
 pub(crate) fn is_staged_copy(path: &Path) -> bool {
+    let parent = staging_parent();
     path.ancestors().skip(1).take(2).any(|folder| {
-        folder.parent() == Some(std::env::temp_dir().as_path())
+        folder.parent() == Some(parent.as_path())
             && folder
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -538,7 +576,7 @@ pub(crate) fn private_folder() -> Result<tempfile::TempDir, String> {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
         .prefix(STAGE_PREFIX)
-        .tempdir()
+        .tempdir_in(staging_parent())
         .map_err(|error| format!("could not create the private directory: {error}"))?;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("could not secure the private directory: {error}"))?;
