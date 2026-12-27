@@ -1864,4 +1864,18 @@ mod empty_rule_and_bulk_names_tests {
         row.preview = Err("No verified catalogue name for this game yet.".into());
         assert!(super::super::needs_review(&row));
     }
+
+    #[test]
+    fn the_undo_button_says_how_many_games_on_which_system_and_when() {
+        let mut state = RuleState::default();
+        let a = std::path::PathBuf::from("/library/amiga/a.lha");
+        let b = std::path::PathBuf::from("/library/amiga/b.lha");
+        state.platforms.insert(a.clone(), "amiga".into());
+        state.platforms.insert(b.clone(), "amiga".into());
+        let words = state.describe_rename(&[a.clone(), b]);
+        assert!(words.starts_with("2 games on "), "{words}");
+        assert!(words.contains(", renamed at "), "{words}");
+        let one = state.describe_rename(&[a]);
+        assert!(one.starts_with("1 game on "), "{one}");
+    }
 }
