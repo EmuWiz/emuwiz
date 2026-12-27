@@ -555,7 +555,7 @@ pub(super) type CoverPainter<'a> =
 pub(super) struct RuleState {
     /// Names suggested for games no catalogue verified, and the ones turned
     /// down. Never identity, never saved.
-    pub(super) suggestions: suggestions::Suggestions,
+    suggestions: suggestions::Suggestions,
     pub kind: RuleKind,
     pub filter: RowFilter,
     /// List only this system; empty lists all.
@@ -585,6 +585,11 @@ pub(super) struct RuleState {
     entering: Option<String>,
     /// What the person pressed in a system's box, for the app to do.
     pub(super) route_asked: Option<catalogue_route::RouteAction>,
+    /// A game's system move (or its Undo) the person asked for on its row.
+    pub(super) system_asked: Option<other_system::SystemAsk>,
+    /// Games moved to another system from their row, and to which: the row
+    /// says so and offers Undo.
+    pub(super) moved_system: std::collections::HashMap<std::path::PathBuf, &'static str>,
     /// The list being downloaded for this system at the person's request.
     getting: Option<(String, Receiver<super::dat_auto_update::CatalogueRun>)>,
     /// Each game's library id, for its cover.
@@ -1741,6 +1746,26 @@ impl App {
         if let Some(asked) = self.rename_rule.route_asked.take() {
             self.rename_route(asked);
         }
+        if let Some(asked) = self.rename_rule.system_asked.take() {
+            use other_system::SystemAsk;
+            let path = match &asked {
+                SystemAsk::Move { path, .. } | SystemAsk::Undo { path } => path.clone(),
+            };
+            if let Some(id) = self.rename_rule.art_ids.get(&path).copied()
+                && self.review.assign_job.is_none()
+            {
+                match asked {
+                    SystemAsk::Move { platform, .. } => {
+                        self.start_system_assignment(id, platform);
+                        self.rename_rule.moved_system.insert(path, platform);
+                    }
+                    SystemAsk::Undo { .. } => {
+                        self.start_system_clear(id);
+                        self.rename_rule.moved_system.remove(&path);
+                    }
+                }
+            }
+        }
         if actions.open_catalogues {
             self.rename_rule.away_for_catalogues = true;
             match check_games::first_system_without_catalogue(&self.rename_rule) {
@@ -2109,7 +2134,7 @@ impl super::App {
 
 mod catalogue_route;
 mod check_games;
-mod other_system;
+pub(in crate::gui_v2) mod other_system;
 mod permissions;
 pub(super) mod resume;
 #[cfg(test)]
@@ -3367,6 +3392,64 @@ mod tests {
         let (output, _) = card_frame(&ctx, &mut state, Vec::new());
         assert!(text_rect(&output, "Needs review (1)").is_some());
         assert!(text_rect(&output, "25 games are verified and keep their file names.").is_some());
+    }
+
+    /// A game filed under one system inside a folder naming another is
+    /// offered the move on its row (the person decides; records only), and
+    /// pressing it asks the app for exactly that move. A game in its own
+    /// system's folder is offered nothing.
+    #[test]
+    fn a_game_in_a_folder_naming_another_system_is_offered_the_move_on_its_row() {
+        let misfiled =
+            std::path::PathBuf::from("/games/xbox/microsoft_xbox360_part1/Game Two (Europe).zip");
+        let at_home = std::path::PathBuf::from("/games/xbox/Game One (USA).iso");
+        let mut rows = Vec::new();
+        for (n, path) in [&misfiled, &at_home].into_iter().enumerate() {
+            let mut row = synthetic_row(n, Vec::new());
+            row.source = path.clone();
+            rows.push(row);
+        }
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows,
+            ..Default::default()
+        };
+        for path in [&misfiled, &at_home] {
+            state.platforms.insert(path.clone(), "Xbox".into());
+        }
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert_eq!(
+            all_text_rects(&output, "Move it to Microsoft Xbox 360").len(),
+            1,
+            "offered once: on the misfiled game only"
+        );
+        assert!(
+            text_rect(&output, "microsoft_xbox360_part1").is_some(),
+            "the evidence is named"
+        );
+
+        click(&ctx, &mut state, "Move it to Microsoft Xbox 360");
+        assert_eq!(
+            state.system_asked,
+            Some(other_system::SystemAsk::Move {
+                path: misfiled.clone(),
+                platform: "Xbox360",
+            })
+        );
+        // Once moved, the row says so and offers Undo instead.
+        state.system_asked = None;
+        state.moved_system.insert(misfiled.clone(), "Xbox360");
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Moved to Microsoft Xbox 360.").is_some());
+        assert!(text_rect(&output, "Move it to").is_none());
+        click(&ctx, &mut state, "Undo the move");
+        assert_eq!(
+            state.system_asked,
+            Some(other_system::SystemAsk::Undo { path: misfiled })
+        );
     }
 
     /// The owner's decision for 7z and RAR is no fault of the file either.

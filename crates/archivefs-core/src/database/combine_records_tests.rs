@@ -71,6 +71,7 @@ fn moved_library() -> (tempfile::TempDir, Database, Vec<CombinePair>, PathBuf) {
                 old: o.0,
                 twin: n.0,
                 date_may_differ: false,
+                renamed: false,
             }
         })
         .collect();

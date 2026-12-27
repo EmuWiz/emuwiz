@@ -488,6 +488,13 @@ impl Database {
         Ok(losses)
     }
 
+    /// [`Self::sudden_losses`] without looking at where they are: every place
+    /// is `MaybeNotConnected`. For the Library load, which needs only which
+    /// folders lost games; looking at places goes over every source again.
+    pub fn sudden_losses_without_places(&self) -> Result<Vec<SuddenLoss>> {
+        Ok(unconfirmed_losses(&self.connection, &self.path, None)?.losses)
+    }
+
     /// Sets each loss's [`LossPlace`] from what is at its folder now.
     pub(super) fn look_at_loss_places(&self, losses: &mut [SuddenLoss]) -> Result<()> {
         if losses.is_empty() {
@@ -770,6 +777,44 @@ mod tests {
     /// "what storage that is not connected looks like". The drive is
     /// connected and readable, so the folder was renamed, moved or removed;
     /// removal is still only offered after the person says so.
+    /// The Library load asks for storage findings once. With a folder that
+    /// lost its games, the findings must not go over the sources a second time
+    /// to word the loss (that is the Missing page's question): one look at the
+    /// one source. The Missing page still learns the place.
+    #[test]
+    fn storage_findings_look_at_each_source_once_even_with_a_sudden_loss() {
+        let mut library = Library::new();
+        let gameboy = library.games().join("gameboy");
+        library.fill(&gameboy, 20);
+        library.fill(&library.games().join("nes"), 60);
+        library.scan();
+        fs::rename(&gameboy, library.games().join("Nintendo Game Boy")).unwrap();
+        library.scan();
+        let looks = || {
+            crate::catalogue_health::SOURCES_LOOKED_AT
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|root| **root == library.games())
+                .count()
+        };
+        let before = looks();
+        let findings =
+            storage_findings(&library.db, &crate::bounded_paths::PathGate::new()).unwrap();
+        assert_eq!(
+            looks() - before,
+            1,
+            "one look at the one source: {findings:?}"
+        );
+        // The Missing page still has the place of the loss.
+        let losses = library.db.sudden_losses().unwrap();
+        assert!(
+            losses
+                .iter()
+                .any(|loss| loss.folder == gameboy && loss.place == LossPlace::FolderGone)
+        );
+    }
+
     #[test]
     fn a_folder_renamed_on_a_connected_drive_is_not_called_unconnected_storage() {
         let mut library = Library::new();

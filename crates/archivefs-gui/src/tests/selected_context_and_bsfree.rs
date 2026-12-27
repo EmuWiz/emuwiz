@@ -510,6 +510,7 @@ fn sources_context_menu_remove_source_defaults_to_keep_catalogue_entries() {
         path: sources[0].path.clone(),
         last_archive_count: sources[0].last_archive_count,
         keep_catalogue: true,
+        records_preview: Default::default(),
     });
 
     assert!(

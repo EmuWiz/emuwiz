@@ -34,7 +34,14 @@ pub(crate) struct SourcesRemoveDialogState {
     pub(crate) path: PathBuf,
     pub(crate) last_archive_count: Option<i64>,
     pub(crate) keep_catalogue: bool,
+    /// What removing the records would do, read on a worker once the person
+    /// chooses to remove them; removal is offered only after it is shown.
+    pub(crate) records_preview: RecordsPreviewSlot,
 }
+
+/// Filled by a worker thread; read by the dialog each frame.
+pub(crate) type RecordsPreviewSlot =
+    std::sync::Arc<std::sync::Mutex<Option<Result<archivefs_core::SourceRecordsPreview, String>>>>;
 
 /// Pending role selection for one source. The persisted role remains the
 /// source view's `role` until the user explicitly saves this draft.

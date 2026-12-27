@@ -415,10 +415,20 @@ fn nothing_there(
 
 /// A source folder as it is now. Its root is open only where there is
 /// something to look at inside it.
+/// Every source root [`look_at_source`] was asked about, for tests that
+/// count how often a path walks over the sources.
+#[cfg(test)]
+pub(crate) static SOURCES_LOOKED_AT: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 pub(crate) fn look_at_source(
     path: &Path,
     recorded: Option<&SourceRootBinding>,
 ) -> (Option<path_probe::BoundRoot>, Option<FolderState>) {
+    #[cfg(test)]
+    if let Ok(mut looked) = SOURCES_LOOKED_AT.lock() {
+        looked.push(path.to_path_buf());
+    }
     let root = match path_probe::BoundRoot::try_open(path) {
         Ok(root) => root,
         Err(error) => return (None, Some(folder_not_open(path, recorded, &error))),
@@ -529,7 +539,10 @@ pub fn storage_findings(
             }
         }
     }
-    for loss in database.sudden_losses()? {
+    // Which folders lost games is all this needs; their place (connected or
+    // not) is the Missing page's wording, and looking at it would go over
+    // every source a second time.
+    for loss in database.sudden_losses_without_places()? {
         if found.iter().any(|known| known.folder == loss.folder) {
             continue;
         }

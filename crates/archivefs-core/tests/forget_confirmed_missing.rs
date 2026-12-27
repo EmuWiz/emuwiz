@@ -928,3 +928,82 @@ fn retiring_removed_storage_records_and_undo_leave_cheat_history_byte_identical(
             .all(|id| f.db.load_archives().unwrap().iter().any(|a| a.id == *id))
     );
 }
+
+/// A missing file whose name EmuWiz itself renamed into a file the library
+/// lists may be that file before its rename (a real collection had 74 such
+/// entries offered as confirmed missing): it is a possible move, never
+/// offered for removal. A rename whose new file is not listed proves nothing.
+#[test]
+fn a_missing_file_whose_name_emuwiz_renamed_into_a_listed_file_is_possibly_moved() {
+    use archivefs_core::dat::rename_apply::journal::{
+        RENAME_TRANSACTIONS_DIRECTORY, write_journal,
+    };
+    use archivefs_core::dat::rename_apply::model::RenameTransaction;
+    let (mut f, gone, _kept, _) = F::confirmed();
+    assert_eq!(f.class(gone), Some(C::ConfirmedMissing));
+    let (_, listed) = f.add(0, "sys/Gone (1988)(Publisher).zip");
+    f.scan();
+    let journals = f.temp.path().join(RENAME_TRANSACTIONS_DIRECTORY);
+    let record = |id: &str, to: &Path| -> RenameTransaction {
+        serde_json::from_value(serde_json::json!({
+            "transaction_id": id, "plan_generation": 0, "created_at_unix": 1,
+            "source_scan_root": f.roots[0], "state": "applied",
+            "entries": [{
+                "source_path": f.roots[0].join("sys/gone.zip"),
+                "destination_path": to,
+                "original_basename": "gone.zip", "proposed_basename": "x",
+                "identity": {"size_bytes": 1, "modified_unix": 1, "kind": "regular_file"},
+                "state": "applied"
+            }]
+        }))
+        .unwrap()
+    };
+
+    // Renamed into a file that is not listed: nothing is proven.
+    write_journal(
+        &journals,
+        &record("1-0", &f.roots[0].join("sys/elsewhere.zip")),
+    )
+    .unwrap();
+    assert_eq!(f.class(gone), Some(C::ConfirmedMissing));
+
+    // Renamed into the listed file: a possible move, with why.
+    write_journal(&journals, &record("2-0", &listed)).unwrap();
+    let plan = f.plan();
+    let entry = plan.entries.iter().find(|e| e.archive_id == gone).unwrap();
+    assert_eq!(entry.classification, C::PossiblyMoved);
+    assert!(entry.reason.contains("EmuWiz renamed"), "{}", entry.reason);
+    assert_eq!(plan.counts.confirmed_missing, 0);
+    assert_eq!(plan.removable().count(), 0, "nothing offered for removal");
+
+    // The other way to remove a missing record refuses it the same way.
+    let refused =
+        f.db.remove_missing_archives(&[gone])
+            .unwrap_err()
+            .to_string();
+    assert!(refused.contains("may have moved"), "{refused}");
+    assert!(f.db.load_archives().unwrap().iter().any(|a| a.id == gone));
+}
+
+/// A file of the same name elsewhere, of another size, is weak evidence: it
+/// neither makes the record "moved" nor keeps it from Forget. The record is
+/// offered exactly as before (confirmed missing, with Undo), and the reason
+/// says the name was seen and why it proves nothing.
+#[test]
+fn a_same_named_file_of_another_size_is_only_mentioned_and_forget_still_applies() {
+    let (mut f, gone, _kept, _) = F::confirmed();
+    let other = f.roots[0].join("elsewhere/gone.zip");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, b"a different and longer file").unwrap();
+    f.scan();
+    let plan = f.plan();
+    let entry = plan.entries.iter().find(|e| e.archive_id == gone).unwrap();
+    assert_eq!(entry.classification, C::ConfirmedMissing);
+    assert!(entry.reason.contains("weak"), "{}", entry.reason);
+    assert_eq!(plan.removable().count(), 1, "still offered");
+    let result = f.db.apply_forget_confirmed_missing(&plan).unwrap();
+    assert_eq!(f.class(gone), None);
+    let receipt = result.receipt_path.unwrap();
+    assert_eq!(f.db.undo_forget_missing(&receipt).unwrap(), 1);
+    assert!(f.db.load_archives().unwrap().iter().any(|a| a.id == gone));
+}

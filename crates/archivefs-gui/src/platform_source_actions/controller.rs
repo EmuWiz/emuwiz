@@ -1142,8 +1142,16 @@ pub(crate) fn source_action_success_message(outcome: &SourceActionOutcome) -> St
         ),
         SourceActionOutcome::Removed(outcome) => match outcome.catalogue_rows_removed {
             Some(count) => format!(
-                "Source removed: {}. {count} catalogue row(s) removed.",
-                outcome.removed_source.path.display()
+                "Folder removed from the library: {}. No file was deleted. {count} library \
+                 record(s) removed; Undo is under Missing games.{}",
+                outcome.removed_source.path.display(),
+                match outcome.catalogue_rows_kept_elsewhere {
+                    0 => String::new(),
+                    kept => format!(
+                        " {kept} record(s) were kept because those games are in your library \
+                         elsewhere."
+                    ),
+                }
             ),
             None => format!(
                 "Source removed: {}. Catalogue entries were preserved.",

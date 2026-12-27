@@ -543,6 +543,24 @@ impl Database {
             .values()
             .map(|archive| (archive.absolute_path.as_path(), *archive))
             .collect();
+        // Where the records say each old row's game went (the library's rows
+        // and EmuWiz's own rename history; no file is read). A row with any
+        // successor, proven or not, is a possible move and is never removed.
+        let successors = {
+            let archives: Vec<crate::PersistedArchive> =
+                report.rows.iter().map(|row| row.archive.clone()).collect();
+            let configured: HashSet<i64> = self
+                .list_source_folders()?
+                .into_iter()
+                .map(|source| source.id)
+                .collect();
+            crate::catalogue_supersession::successors(
+                &archives,
+                &crate::catalogue_supersession::rename_history(&self.path),
+                Some(&configured),
+                &self.reconciliation_row_hashes()?,
+            )
+        };
         let mut counts = ForgetMissingCounts::default();
         let mut entries = Vec::new();
         let mut unconfirmed =
@@ -735,6 +753,38 @@ impl Database {
                             loss.describe()
                         ),
                         None,
+                    )
+                }
+                (
+                    MissingClassification::ConfirmedMissing
+                    | MissingClassification::RemovedSourceAbsent,
+                    None,
+                ) if successors
+                    .get(&a.id)
+                    .is_some_and(|found| found.grade.protects()) =>
+                {
+                    let found = &successors[&a.id];
+                    let class = if found.grade
+                        == crate::catalogue_supersession::SuccessorGrade::Ambiguous
+                    {
+                        MissingClassification::ReviewRequired
+                    } else {
+                        MissingClassification::PossiblyMoved
+                    };
+                    (
+                        class,
+                        format!("{}; review it as a move, not a removal", found.reason()),
+                        None,
+                    )
+                }
+                (class, None) if successors.contains_key(&a.id) => {
+                    // Weak or contradicted: said beside the reason, nothing more.
+                    // The note only: the classification and its scan
+                    // evidence stay exactly as they were.
+                    (
+                        class,
+                        format!("{reason} ({})", successors[&a.id].reason()),
+                        evidence,
                     )
                 }
                 other => (other.0, reason, evidence),
@@ -1200,7 +1250,7 @@ impl Database {
             .map_err(|e| db_error("commit forget missing", e))
     }
 
-    fn snapshot_rows(&self, ids: &[i64]) -> Result<Vec<TableSnapshot>> {
+    pub(super) fn snapshot_rows(&self, ids: &[i64]) -> Result<Vec<TableSnapshot>> {
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let mut out = vec![dump(&self.connection, "archives", "id", &list)?];
         for table in CHILD_TABLES {
@@ -1585,7 +1635,11 @@ fn receipt_error(what: &str, error: impl std::fmt::Display) -> ArchiveFsError {
     ArchiveFsError::Database(format!("forget receipt: could not {what}: {error}"))
 }
 
-fn write_new_receipt(db: &Path, token: &str, tables: &[TableSnapshot]) -> Result<PathBuf> {
+pub(super) fn write_new_receipt(
+    db: &Path,
+    token: &str,
+    tables: &[TableSnapshot],
+) -> Result<PathBuf> {
     let name = db.file_name().unwrap_or_default().to_string_lossy();
     let unix = now_utc_string().replace([':', '-'], "");
     let path = db.with_file_name(format!(
@@ -1624,7 +1678,7 @@ fn write_receipt_state(path: &Path, receipt: &ForgetReceipt) -> Result<()> {
         .map_err(|e| receipt_error("update", e))
 }
 
-fn set_receipt_state(path: &Path, state: ReceiptState) -> Result<()> {
+pub(super) fn set_receipt_state(path: &Path, state: ReceiptState) -> Result<()> {
     let mut receipt = read_receipt(path)?;
     receipt.state = state;
     write_receipt_state(path, &receipt)

@@ -1126,6 +1126,7 @@ fn sources_remove_dialog_defaults_to_keep_catalogue() {
         path: PathBuf::from("/mnt/usbdrive/retro"),
         last_archive_count: Some(87),
         keep_catalogue: true,
+        records_preview: Default::default(),
     };
     assert!(
         dialog.keep_catalogue,
@@ -1989,6 +1990,8 @@ fn source_action_success_messages_are_specific_per_variant() {
             created_at: None,
         },
         catalogue_rows_removed: None,
+        catalogue_rows_kept_elsewhere: 0,
+        catalogue_receipt: None,
     });
     assert!(source_action_success_message(&removed_keep).contains("preserved"));
 
@@ -1999,6 +2002,8 @@ fn source_action_success_messages_are_specific_per_variant() {
             created_at: None,
         },
         catalogue_rows_removed: Some(42),
+        catalogue_rows_kept_elsewhere: 0,
+        catalogue_receipt: None,
     });
     assert!(source_action_success_message(&removed_exact).contains("42"));
 }

@@ -55,6 +55,18 @@ pub enum SupersessionEvidence {
     /// Same extension and size, same name ignoring case and punctuation, and no
     /// current row with the exact file name.
     NormalisedNameAndSize,
+    /// EmuWiz renamed a file of this name at another path into a current row.
+    /// Never proof: the file there may be another copy. Given only by
+    /// [`successors`], never by [`derive_supersessions`].
+    NameInRenameHistory,
+    /// The same stored checksum: the same file.
+    SameStoredChecksum,
+    /// The same file name only (another size or system).
+    NameOnly,
+    /// A file name many games share ("Disk 1.zip"): says nothing by itself.
+    CommonNameOnly,
+    /// Stored checksums differ: another file with the same name.
+    ChecksumsDiffer,
 }
 
 impl SupersessionEvidence {
@@ -68,6 +80,13 @@ impl SupersessionEvidence {
             Self::NormalisedNameAndSize => {
                 "the same size and a matching name exist at the new location"
             }
+            Self::NameInRenameHistory => {
+                "EmuWiz renamed a file of this name in another folder into a listed file of the same size and system"
+            }
+            Self::SameStoredChecksum => "the same stored checksum",
+            Self::NameOnly => "the same file name only, at another size or for another system",
+            Self::CommonNameOnly => "only a file name many games share",
+            Self::ChecksumsDiffer => "the stored checksums differ",
         }
     }
 }
@@ -165,6 +184,14 @@ fn platforms_compatible(old: &PersistedArchive, current: &PersistedArchive) -> b
     }
 }
 
+/// Whether the row's system is known at all.
+fn system_known(archive: &PersistedArchive) -> bool {
+    archive
+        .platform
+        .as_deref()
+        .is_some_and(|platform| !platform.trim().is_empty())
+}
+
 /// Both platforms known and equal (used when crossing source folders).
 fn platforms_known_equal(old: &PersistedArchive, current: &PersistedArchive) -> bool {
     let canonical = |platform: &Option<String>| {
@@ -248,24 +275,11 @@ pub fn derive_supersessions(
         }
     }
 
-    // Journal links, followed through multi-step renames. A source with two
-    // different final destinations is ambiguous and not used.
-    let mut moves: HashMap<&Path, Vec<&Path>> = HashMap::new();
-    for (from, to) in renames {
-        let entry = moves.entry(from.as_path()).or_default();
-        if !entry.contains(&to.as_path()) {
-            entry.push(to.as_path());
-        }
-    }
+    let moves = RenameMoves::new(renames);
     let journal_target = |start: &Path| -> Option<&PersistedArchive> {
-        let mut at = start;
-        for _ in 0..MAX_JOURNAL_HOPS {
-            at = single(moves.get(at)?)?;
-            if let Some(current) = by_absolute.get(at) {
-                return Some(*current);
-            }
-        }
-        None
+        moves
+            .destination(start, |at| by_absolute.contains_key(at))
+            .and_then(|at| by_absolute.get(at).copied())
     };
 
     let mut result = BTreeMap::new();
@@ -367,6 +381,362 @@ pub fn derive_supersessions(
                 },
             );
         }
+    }
+    result
+}
+
+/// Applied moves indexed by where they started: the one way every caller
+/// follows EmuWiz's rename history through multi-step renames. A path moved
+/// to two different places is ambiguous and leads nowhere.
+pub struct RenameMoves<'a> {
+    moves: HashMap<&'a Path, Vec<&'a Path>>,
+}
+
+impl<'a> RenameMoves<'a> {
+    pub fn new(renames: &'a [(PathBuf, PathBuf)]) -> Self {
+        let mut moves: HashMap<&Path, Vec<&Path>> = HashMap::new();
+        for (from, to) in renames {
+            let entry = moves.entry(from.as_path()).or_default();
+            if !entry.contains(&to.as_path()) {
+                entry.push(to.as_path());
+            }
+        }
+        Self { moves }
+    }
+
+    /// The first path along `start`'s recorded moves that `is_current`
+    /// accepts, within a bounded number of hops.
+    pub fn destination(
+        &self,
+        start: &Path,
+        is_current: impl Fn(&Path) -> bool,
+    ) -> Option<&'a Path> {
+        let mut at: &'a Path = single(self.moves.get(start)?)?;
+        for _ in 1..MAX_JOURNAL_HOPS {
+            if is_current(at) {
+                return Some(at);
+            }
+            at = single(self.moves.get(at)?)?;
+        }
+        is_current(at).then_some(at)
+    }
+
+    /// Whether the history moves `from` to exactly `to`.
+    pub fn leads_to(&self, from: &Path, to: &Path) -> bool {
+        self.destination(from, |at| at == to).is_some()
+    }
+}
+
+/// The rename history of the library at `database_path`: every applied move
+/// EmuWiz's own rename journals record, beside the database. The one loader
+/// for every page and command that asks where a missing game went.
+pub fn rename_history(database_path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    database_path
+        .parent()
+        .map(|dir| {
+            applied_renames_from_journals(
+                &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// How sure the library is that an old row's game is at a current row.
+/// Only `Proven`, `Likely` and `Ambiguous` protect a record from removal; a
+/// weak or contradicted candidate is reported with its reason and nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SuccessorGrade {
+    /// The same stored checksum, EmuWiz's own rename of this very path, or a
+    /// member of a current arcade set: may be reconciled, with Undo.
+    Proven,
+    /// One current row with the same name and size on a compatible system, or
+    /// one EmuWiz renamed a file of this name into elsewhere, of the same size.
+    /// The person confirms it.
+    Likely,
+    /// Several rows are equally good candidates: reviewed one at a time.
+    Ambiguous,
+    /// A file name alone (another size or system, or a name many games use):
+    /// not evidence that the game moved. Said, never acted on.
+    Weak,
+    /// A candidate whose stored checksum differs: another file.
+    Contradicted,
+}
+
+impl SuccessorGrade {
+    /// Whether this grade keeps a record from being removed.
+    pub fn protects(self) -> bool {
+        matches!(self, Self::Proven | Self::Likely | Self::Ambiguous)
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Proven => "moved (proven)",
+            Self::Likely => "probably moved (likely, not proven)",
+            Self::Ambiguous => "unclear (several files could be it)",
+            Self::Weak => {
+                "a file of the same name exists elsewhere (weak: a name alone proves nothing)"
+            }
+            Self::Contradicted => {
+                "a file of the same name exists elsewhere, but its checksum differs"
+            }
+        }
+    }
+}
+
+/// What the records say about where an old row's game went. A missing row
+/// without one is genuinely missing as far as the records tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Successor {
+    pub old_id: i64,
+    /// The current rows it may be.
+    pub candidates: Vec<i64>,
+    pub evidence: SupersessionEvidence,
+    pub grade: SuccessorGrade,
+    /// The system of the old row or of a candidate is not known, so the
+    /// systems could not be compared: said beside the reason.
+    pub system_unknown: bool,
+}
+
+impl Successor {
+    /// Grade and evidence in words, for the reason shown beside the record.
+    pub fn reason(&self) -> String {
+        let unknown = if self.system_unknown {
+            "; the system of one of them is not known, so it was not compared"
+        } else {
+            ""
+        };
+        format!(
+            "{}: {}{unknown}",
+            self.grade.describe(),
+            self.evidence.describe()
+        )
+    }
+}
+
+/// Stored checksums of rows, by row id (from the catalogue's own index).
+pub type StoredChecksums = HashMap<i64, Vec<crate::catalogue_reconciliation::StrongHash>>;
+
+/// A file name too common to say anything by itself: shared by several
+/// current rows, or a disk/side/part label or a very short name.
+fn generic_name(name: &OsStr, rows_with_name: usize) -> bool {
+    if rows_with_name >= 3 {
+        return true;
+    }
+    let name = name.to_string_lossy().to_lowercase();
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(stem, _)| stem);
+    let letters: String = stem.chars().filter(|c| c.is_alphanumeric()).collect();
+    if letters.len() <= 3 || letters.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let word = letters.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'a' || c == 'b');
+    matches!(
+        word,
+        "disk"
+            | "disc"
+            | "side"
+            | "cd"
+            | "dvd"
+            | "track"
+            | "part"
+            | "tape"
+            | "game"
+            | "rom"
+            | "install"
+            | "setup"
+            | "data"
+            | "boot"
+    )
+}
+
+/// Every old row (missing, or of a source no longer configured) with what
+/// the records say about where its game went, graded. Reads no file: the
+/// rows, the rename history and the stored checksums only. Rows it leaves
+/// out have no candidate at all. [`derive_supersessions`] is unchanged.
+pub fn successors(
+    archives: &[PersistedArchive],
+    renames: &[(PathBuf, PathBuf)],
+    configured_sources: Option<&HashSet<i64>>,
+    checksums: &StoredChecksums,
+) -> BTreeMap<i64, Successor> {
+    use crate::library_cleanup::relocation::same_hash;
+    let configured = |archive: &PersistedArchive| {
+        configured_sources.is_none_or(|sources| sources.contains(&archive.source_folder_id))
+    };
+    let is_old = |archive: &PersistedArchive| is_missing(archive) || !configured(archive);
+    if !archives.iter().any(is_old) {
+        return BTreeMap::new();
+    }
+    let none = Vec::new();
+    let sums = |id: i64| checksums.get(&id).unwrap_or(&none);
+    let by_id: HashMap<i64, &PersistedArchive> = archives.iter().map(|a| (a.id, a)).collect();
+    let current: Vec<&PersistedArchive> = archives.iter().filter(|a| !is_old(a)).collect();
+    let by_absolute: HashMap<&Path, i64> = current
+        .iter()
+        .map(|archive| (archive.absolute_path.as_path(), archive.id))
+        .collect();
+    let mut name_any: HashMap<&OsStr, Vec<&PersistedArchive>> = HashMap::new();
+    for archive in &current {
+        name_any
+            .entry(file_name(archive))
+            .or_default()
+            .push(archive);
+    }
+    let mut by_checksum: HashMap<&str, Vec<i64>> = HashMap::new();
+    for archive in &current {
+        for sum in sums(archive.id) {
+            by_checksum
+                .entry(sum.hex.as_str())
+                .or_default()
+                .push(archive.id);
+        }
+    }
+    let mut renamed_into: HashMap<&OsStr, Vec<i64>> = HashMap::new();
+    for (from, to) in renames {
+        if let (Some(name), Some(id)) = (from.file_name(), by_absolute.get(to.as_path())) {
+            let ids = renamed_into.entry(name).or_default();
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+    }
+    let links = derive_supersessions(archives, renames, configured_sources);
+    let mut result = BTreeMap::new();
+    for old in archives.iter().filter(|a| is_old(a)) {
+        let differs = |id: i64| same_hash(sums(old.id), sums(id)) == Some(false);
+        let same_content = |id: i64| same_hash(sums(old.id), sums(id)) == Some(true);
+        let grade_of = |candidates: Vec<i64>, evidence, grade| Successor {
+            old_id: old.id,
+            system_unknown: candidates.iter().any(|id| {
+                by_id
+                    .get(id)
+                    .is_some_and(|candidate| !system_known(old) || !system_known(candidate))
+            }),
+            candidates,
+            evidence,
+            grade,
+        };
+        // 1. A link the strong rules found, checked against stored checksums.
+        if let Some(link) = links.get(&old.id) {
+            let found = if differs(link.current_id) {
+                grade_of(
+                    vec![link.current_id],
+                    SupersessionEvidence::ChecksumsDiffer,
+                    SuccessorGrade::Contradicted,
+                )
+            } else if same_content(link.current_id) {
+                grade_of(
+                    vec![link.current_id],
+                    SupersessionEvidence::SameStoredChecksum,
+                    SuccessorGrade::Proven,
+                )
+            } else {
+                let grade = match link.evidence {
+                    SupersessionEvidence::JournalRename | SupersessionEvidence::ArcadeSetMember => {
+                        SuccessorGrade::Proven
+                    }
+                    _ => SuccessorGrade::Likely,
+                };
+                grade_of(vec![link.current_id], link.evidence, grade)
+            };
+            result.insert(old.id, found);
+            continue;
+        }
+        // 2. The same stored checksum on a current row.
+        let mut same: Vec<i64> = sums(old.id)
+            .iter()
+            .flat_map(|sum| {
+                by_checksum
+                    .get(sum.hex.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+            .filter(|id| *id != old.id && same_content(*id))
+            .collect();
+        same.sort_unstable();
+        same.dedup();
+        if !same.is_empty() {
+            let grade = if same.len() == 1 {
+                SuccessorGrade::Proven
+            } else {
+                SuccessorGrade::Ambiguous
+            };
+            result.insert(
+                old.id,
+                grade_of(same, SupersessionEvidence::SameStoredChecksum, grade),
+            );
+            continue;
+        }
+        let name = file_name(old);
+        let named = name_any.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let fits = |id: i64| {
+            by_id.get(&id).is_some_and(|c| {
+                c.id != old.id
+                    && old.size_bytes.is_some()
+                    && c.size_bytes == old.size_bytes
+                    && platforms_compatible(old, c)
+                    && !differs(c.id)
+            })
+        };
+        // 3. EmuWiz renamed a file of this name elsewhere into a listed row of
+        //    the same size and a compatible system.
+        let renamed: Vec<i64> = renamed_into
+            .get(name)
+            .map(|ids| ids.iter().copied().filter(|id| fits(*id)).collect())
+            .unwrap_or_default();
+        if !renamed.is_empty() {
+            let grade = if renamed.len() == 1 {
+                SuccessorGrade::Likely
+            } else {
+                SuccessorGrade::Ambiguous
+            };
+            result.insert(
+                old.id,
+                grade_of(renamed, SupersessionEvidence::NameInRenameHistory, grade),
+            );
+            continue;
+        }
+        // 4. The same name: same size and system (several: ambiguous), or
+        //    weak, or contradicted.
+        let others: Vec<&PersistedArchive> =
+            named.iter().copied().filter(|c| c.id != old.id).collect();
+        if others.is_empty() {
+            continue;
+        }
+        let fitting: Vec<i64> = others.iter().map(|c| c.id).filter(|id| fits(*id)).collect();
+        let found = if fitting.len() > 1 {
+            grade_of(
+                fitting,
+                SupersessionEvidence::SameNameAndSize,
+                SuccessorGrade::Ambiguous,
+            )
+        } else if let [only] = fitting.as_slice() {
+            grade_of(
+                vec![*only],
+                SupersessionEvidence::SameNameAndSize,
+                SuccessorGrade::Likely,
+            )
+        } else if others.iter().all(|c| differs(c.id)) {
+            grade_of(
+                others.iter().map(|c| c.id).collect(),
+                SupersessionEvidence::ChecksumsDiffer,
+                SuccessorGrade::Contradicted,
+            )
+        } else {
+            let evidence = if generic_name(name, others.len()) {
+                SupersessionEvidence::CommonNameOnly
+            } else {
+                SupersessionEvidence::NameOnly
+            };
+            grade_of(
+                others.iter().map(|c| c.id).collect(),
+                evidence,
+                SuccessorGrade::Weak,
+            )
+        };
+        result.insert(old.id, found);
     }
     result
 }
@@ -528,6 +898,60 @@ mod tests {
             !result.contains_key(&2),
             "a current row is never superseded"
         );
+    }
+
+    /// The grades: a name alone (another size, or a name many games share)
+    /// is weak and protects nothing; a differing stored checksum contradicts;
+    /// the same stored checksum proves; the same name and size on a system
+    /// that is not known says so.
+    #[test]
+    fn successors_are_graded_by_their_evidence_and_a_name_alone_protects_nothing() {
+        use crate::catalogue_reconciliation::{StrongHash, StrongHashAlgorithm};
+        let sha = |c: char| {
+            StrongHash::new(StrongHashAlgorithm::Sha1, &c.to_string().repeat(40)).unwrap()
+        };
+        let rows = [
+            row(1, "old/Tetris.gb", 100, true, Some("Game Boy")),
+            row(2, "gb/Tetris.gb", 999, false, Some("Game Boy")),
+            row(3, "old/Disk 1.zip", 50, true, Some("Amiga")),
+            row(4, "a/Disk 1.zip", 60, false, Some("Amiga")),
+            row(5, "old/Elite.ssd", 70, true, Some("BBC Micro")),
+            row(6, "bbc/Elite.ssd", 70, false, Some("BBC Micro")),
+            row(7, "old/Exile.ssd", 80, true, Some("BBC Micro")),
+            row(8, "renamed/Exile (1988).ssd", 80, false, Some("BBC Micro")),
+            row(9, "old/Mystery.bin", 90, true, Some("NES")),
+            row(10, "new/Mystery.bin", 90, false, None),
+        ];
+        let checksums: StoredChecksums = [
+            (5, vec![sha('a')]),
+            (6, vec![sha('b')]),
+            (7, vec![sha('c')]),
+            (8, vec![sha('c')]),
+        ]
+        .into_iter()
+        .collect();
+        let graded = successors(&rows, &[], None, &checksums);
+        let grade = |id: i64| graded.get(&id).map(|s| s.grade);
+        assert_eq!(grade(1), Some(SuccessorGrade::Weak), "another size");
+        assert_eq!(
+            grade(3),
+            Some(SuccessorGrade::Weak),
+            "a name many games share"
+        );
+        assert_eq!(graded[&3].evidence, SupersessionEvidence::CommonNameOnly);
+        assert_eq!(grade(5), Some(SuccessorGrade::Contradicted));
+        assert_eq!(grade(7), Some(SuccessorGrade::Proven));
+        assert_eq!(grade(9), Some(SuccessorGrade::Likely));
+        assert!(
+            graded[&9].reason().contains("not known"),
+            "{}",
+            graded[&9].reason()
+        );
+        for id in [1, 3, 5] {
+            assert!(!graded[&id].grade.protects(), "{id} protects nothing");
+        }
+        assert!(graded[&7].grade.protects() && graded[&9].grade.protects());
+        assert!(!graded[&7].reason().contains("not known"));
     }
 
     #[test]

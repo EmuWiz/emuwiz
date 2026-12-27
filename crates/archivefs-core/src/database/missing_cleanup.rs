@@ -161,6 +161,23 @@ fn remove_with_hooks(
         return Err(refused("at least one archive id or path is required"));
     }
     let database = db.path.clone();
+    // Where the records say each missing row's game went (rows and EmuWiz's
+    // own rename history, no file read), as Forget and the Missing page see
+    // it: a row with any successor is a possible move and is never removed.
+    let successors = {
+        let archives = db.load_archives_without_reports()?;
+        let configured: HashSet<i64> = db
+            .list_source_folders()?
+            .into_iter()
+            .map(|source| source.id)
+            .collect();
+        crate::catalogue_supersession::successors(
+            &archives,
+            &crate::catalogue_supersession::rename_history(&database),
+            Some(&configured),
+            &db.reconciliation_row_hashes()?,
+        )
+    };
     // Reserve the writer BEFORE reading any source, row or generation evidence.
     let tx = db
         .connection
@@ -174,6 +191,12 @@ fn remove_with_hooks(
     let mut ids = Vec::with_capacity(targets.len());
     for target in targets {
         let id = resolve_target(&tx, target)?;
+        if let Some(found) = successors.get(&id).filter(|found| found.grade.protects()) {
+            return Err(refused(format!(
+                "archive id {id} may have moved ({}); review it as a move, not a removal",
+                found.reason()
+            )));
+        }
         if !ids.contains(&id) {
             ids.push(id);
         }
