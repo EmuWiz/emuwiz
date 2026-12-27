@@ -543,16 +543,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
         if ui
             .add_enabled(!busy, egui::Button::new(label))
             .on_hover_text(
-                "Reads only these games and compares them with your catalogue. Nothing is renamed.",
+                "Reads only these games and compares them with your catalogue, the same matching as Identify Games. A game is named only when its content matches an entry exactly. Nothing is renamed.",
             )
             .clicked()
         {
             pressed = true;
         }
     }
-    page_kit::advanced_section(ui, "check-games-details", |ui| {
-        ui.label("The check uses the same catalogue matching as Identify Games. A game is named only when its content matches a catalogue entry exactly.");
-    });
     pressed
 }
 

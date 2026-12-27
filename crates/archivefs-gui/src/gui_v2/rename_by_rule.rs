@@ -532,6 +532,11 @@ pub(super) struct RuleState {
     /// What that Apply renamed, in words, shown beside its Undo button so the
     /// button always says which rename it puts back, whatever system is open.
     pub last_rename_words: String,
+    /// The systems that rename touched (stored names). Its card is shown on a
+    /// page of one of them, not pinned on every other system's page.
+    pub last_rename_systems: std::collections::BTreeSet<String>,
+    /// The person hid the card. History still holds the rename and its Undo.
+    pub last_rename_hidden: bool,
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
@@ -1016,6 +1021,13 @@ impl RuleState {
         }
         self.last_transaction = ids;
         self.last_rename_words = self.describe_rename(&renamed);
+        self.last_rename_systems = renamed
+            .iter()
+            .map(|path| self.platform_of(path))
+            .filter(|platform| !platform.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.last_rename_hidden = false;
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
@@ -1235,6 +1247,20 @@ impl RuleState {
 
     /// "12 games on Commodore Amiga, renamed at 01:23": what an Undo of the
     /// last Apply puts back.
+    /// Whether the last rename's card (words and Undo) belongs on the page now:
+    /// not hidden, and the open games include a system it touched (or nothing
+    /// is open, or the systems are not known).
+    pub(super) fn last_rename_shown(&self) -> bool {
+        !self.last_transaction.is_empty()
+            && !self.last_rename_hidden
+            && (self.last_rename_systems.is_empty()
+                || self.rows.is_empty()
+                || self.rows.iter().any(|row| {
+                    self.last_rename_systems
+                        .contains(self.platform_of(&row.source))
+                }))
+    }
+
     pub(super) fn describe_rename(&self, renamed: &[std::path::PathBuf]) -> String {
         let systems: std::collections::BTreeSet<&str> = renamed
             .iter()

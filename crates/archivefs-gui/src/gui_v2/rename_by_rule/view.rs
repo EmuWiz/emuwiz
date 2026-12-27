@@ -249,10 +249,7 @@ fn progress_and_result(
     busy: bool,
     actions: &mut CardActions,
 ) {
-    if state.message.is_some()
-        || !state.last_transaction.is_empty()
-        || state.permissions.pending > 0
-    {
+    if state.message.is_some() || state.last_rename_shown() || state.permissions.pending > 0 {
         egui::Frame::new()
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.7)))
@@ -266,16 +263,26 @@ fn progress_and_result(
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;
                 }
-                if !state.last_transaction.is_empty() {
+                if state.last_rename_shown() {
                     if !state.last_rename_words.is_empty() {
                         ui.label(format!(
                             "The last rename: {}. Undo covers every system in it, not only the one open now.",
                             state.last_rename_words
                         ));
                     }
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if page_kit::secondary_button(ui, "Undo this rename").clicked() {
-                            actions.undo = true;
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if page_kit::secondary_button(ui, "Undo this rename").clicked() {
+                                actions.undo = true;
+                            }
+                        });
+                        if page_kit::secondary_button(ui, "Hide this")
+                            .on_hover_text(
+                                "Only hides this card. The rename and its Undo stay in History.",
+                            )
+                            .clicked()
+                        {
+                            state.last_rename_hidden = true;
                         }
                     });
                 }
@@ -1994,6 +2001,31 @@ mod empty_rule_and_bulk_names_tests {
         assert!(super::super::unchanged(&row));
         row.preview = Err("No verified catalogue name for this game yet.".into());
         assert!(super::super::needs_review(&row));
+    }
+
+    #[test]
+    fn the_last_rename_card_follows_its_systems_and_can_be_hidden() {
+        let pico = std::path::PathBuf::from("/library/pico/a.bin");
+        let scumm = std::path::PathBuf::from("/library/scummvm/b");
+        let mut state = RuleState::default();
+        state.platforms.insert(pico.clone(), "sega-pico".into());
+        state.platforms.insert(scumm.clone(), "scummvm".into());
+        state.last_transaction = vec!["t1".into()];
+        state.last_rename_systems = ["sega-pico".to_owned()].into();
+        // Nothing open yet: the card shows.
+        assert!(state.last_rename_shown());
+        // The Pico games are open: it shows.
+        state.rows = vec![game("a.bin", None)];
+        state.rows[0].source = pico;
+        assert!(state.last_rename_shown());
+        // ScummVM is open: another system's rename is not pinned here.
+        state.rows[0].source = scumm;
+        assert!(!state.last_rename_shown());
+        // Hidden, it stays hidden on its own system's page; History keeps it.
+        state.rows[0].source = std::path::PathBuf::from("/library/pico/a.bin");
+        state.last_rename_hidden = true;
+        assert!(!state.last_rename_shown());
+        assert_eq!(state.last_transaction, ["t1"], "the Undo is still held");
     }
 
     #[test]
