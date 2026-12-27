@@ -321,6 +321,50 @@ fn arcade_sets_keep_their_names() {
 }
 
 #[test]
+fn every_arcade_machine_system_keeps_its_file_names_wherever_the_file_sits() {
+    // By the game's system, never by its folder: a file with an unusual name
+    // in an ordinary folder is held as well as a tidy one, and nothing moves.
+    for system in ["Arcade", "NeoGeo", "NeoGeo64", "Daphne"] {
+        for file in ["cliffhgr.zip", "Cliff Hanger (copy).zip", "neogeo.zip"] {
+            let lib = Lib::new(file, Some(system));
+            let error =
+                preview_game_rename(&lib.db, &lib.game, "Friendly", 1, &none()).expect_err(system);
+            assert!(
+                error.contains("must keep their set name"),
+                "{system}: {error}"
+            );
+            assert!(lib.game.exists(), "{system} {file}: nothing moved");
+        }
+    }
+}
+
+#[test]
+fn neo_geo_cd_is_a_disc_system_and_can_still_be_renamed() {
+    let lib = Lib::new("Game.nes", Some("Neo Geo CD"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "Friendly", 1, &none()).unwrap();
+    assert_eq!(
+        preview.name_policy(),
+        crate::dat::rename_policy::NamePolicy::MayRename
+    );
+}
+
+#[test]
+fn a_preview_for_an_arcade_machine_game_keeps_its_name_at_apply_too() {
+    // An old preview or saved approval must not rename after an update: the
+    // apply side asks the same question with the game's system.
+    let lib = Lib::new("Old.nes", Some("nes"));
+    let mut preview = preview_game_rename(&lib.db, &lib.game, "New", 1, &none()).unwrap();
+    for entry in &mut preview.plan.entries {
+        entry.platform = Some("Daphne".into());
+    }
+    assert_eq!(
+        preview.name_policy(),
+        crate::dat::rename_policy::NamePolicy::KeepsItsName
+    );
+    assert!(preview.keeps_its_name().is_some());
+}
+
+#[test]
 fn a_library_folder_removed_after_preview_refuses_the_apply() {
     let lib = Lib::new("Old.nes", Some("nes"));
     let preview = preview_game_rename(&lib.db, &lib.game, "New", 1, &none()).unwrap();

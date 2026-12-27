@@ -325,7 +325,7 @@ pub const BUILD_CANCELLED: &str = "the apply was cancelled before any file was c
 /// file name: such an entry is never part of a built transaction.
 fn entry_keeps_its_name(entry: &OrganisationPlanEntry) -> bool {
     entry.destination_path.file_name() != entry.source_path.file_name()
-        && crate::dat::rename_policy::name_policy(&entry.source_path)
+        && crate::dat::rename_policy::name_policy_for(&entry.source_path, entry.platform.as_deref())
             == crate::dat::rename_policy::NamePolicy::KeepsItsName
 }
 
@@ -555,7 +555,10 @@ pub fn prepare_organisation_catalogue_with_platforms(
         // many thousands). A 7z or RAR under a plain name is found at Apply.
         if entry.status == OrganisationStatus::Suggested
             && entry.destination_path.file_name() != entry.source_path.file_name()
-            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&entry.source_path)
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+                &entry.source_path,
+                entry.platform.as_deref(),
+            )
         {
             entry.status = OrganisationStatus::Unsupported;
             entry.reason = Some(format!(

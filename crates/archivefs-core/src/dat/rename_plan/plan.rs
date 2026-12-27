@@ -492,8 +492,10 @@ fn derive_proposal(
     // row that would really change the name is refused: one already named
     // right stays "correct".
     if proposed_basename.is_some()
-        && let Some(why) =
-            crate::dat::rename_policy::keeps_its_name_by_name(Path::new(&entry.local_path))
+        && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+            Path::new(&entry.local_path),
+            context.platform,
+        )
     {
         state = ProposalState::Unsupported;
         proposed_basename = None;
@@ -718,8 +720,10 @@ fn derive_outer_archive_proposals(
         // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
         // stays visible and counted. One already named right stays "correct".
         if proposed_basename.is_some()
-            && let Some(why) =
-                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+                &archive.archive_path,
+                context.platform,
+            )
         {
             state = ProposalState::Unsupported;
             proposed_basename = None;
@@ -868,8 +872,10 @@ fn derive_combined_archive_proposals(
         // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
         // stays visible and counted. One already named right stays "correct".
         if proposed_basename.is_some()
-            && let Some(why) =
-                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
+                &archive.archive_path,
+                context.platform,
+            )
         {
             state = ProposalState::Unsupported;
             proposed_basename = None;
@@ -2633,6 +2639,69 @@ mod tests {
                 .iter()
                 .any(|b| b.contains("keep the file name"))
         );
+    }
+
+    #[test]
+    fn a_verified_arcade_machine_game_gets_a_plan_with_no_file_move() {
+        // Every arcade-machine system, at every place a plan names a file: a
+        // complete set zip (outer archive) and a loose file. Only the
+        // library title may change, so no proposal carries a new file name.
+        for system in ["Arcade", "NeoGeo", "NeoGeo64", "Daphne"] {
+            let dir = temp();
+            let archive = write(dir.path(), "cliffhgr.zip");
+            let loose = write(dir.path(), "laser.hdf");
+            let mut out = outcome(
+                dir.path(),
+                vec![entry_for(&loose, "laser.hdf", exact("Friendly Title.hdf"))],
+                Vec::new(),
+                Some(system.into()),
+                false,
+            );
+            out.archives = vec![archive_audit(
+                &archive,
+                complete_pass(),
+                "Friendly Title",
+                3,
+            )];
+            out.sets = vec![set_resolution(
+                &archive,
+                "Friendly Title",
+                SetState::Complete,
+                3,
+            )];
+            let plan = build_rename_plan(&out, &RenamePlanContext { generation: 1 }, &no_cancel())
+                .unwrap();
+            assert!(!plan.proposals.is_empty(), "{system}");
+            for proposal in &plan.proposals {
+                assert_eq!(proposal.proposed_basename, None, "{system}: {proposal:?}");
+                assert!(!proposal.actionable, "{system}");
+                assert_eq!(proposal.state, ProposalState::Unsupported, "{system}");
+            }
+        }
+    }
+
+    #[test]
+    fn neo_geo_cd_still_gets_a_rename_proposal() {
+        let dir = temp();
+        let archive = write(dir.path(), "old.zip");
+        let mut out = outcome(
+            dir.path(),
+            Vec::new(),
+            Vec::new(),
+            Some("Neo Geo CD".into()),
+            false,
+        );
+        out.archives = vec![archive_audit(&archive, complete_pass(), "Game (World)", 1)];
+        out.sets = vec![set_resolution(
+            &archive,
+            "Game (World)",
+            SetState::Complete,
+            1,
+        )];
+        let plan =
+            build_rename_plan(&out, &RenamePlanContext { generation: 1 }, &no_cancel()).unwrap();
+        assert_eq!(plan.proposals.len(), 1);
+        assert!(plan.proposals[0].proposed_basename.is_some());
     }
 
     #[test]

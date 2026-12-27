@@ -367,12 +367,17 @@ pub const IN_COLLECTION_ARCHIVE: &str =
 pub const KEEPS_ITS_NAME_ROW: &str =
     "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
 
+/// Why an arcade machine game is not renamed: the emulator finds it by its file name.
+pub const ARCADE_KEEPS_ITS_NAME_ROW: &str =
+    "Title only, the file keeps its name (arcade machine games are found by their file name)";
+
 /// Whether a row's reason says that the file simply keeps its name: nothing is
 /// wrong with it, nothing is waited for, and no check would change that.
 pub fn keeps_its_file_name(why: &str) -> bool {
     [
         IN_COLLECTION_ARCHIVE,
         KEEPS_ITS_NAME_ROW,
+        ARCADE_KEEPS_ITS_NAME_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)
@@ -687,10 +692,19 @@ fn preview_by_rule_streaming_inner(
                 (Some(candidate), Err(IN_COLLECTION_ARCHIVE.into()))
             }
             Ok(Some(candidate))
-                if crate::dat::rename_policy::name_policy_by_name(&game.path)
-                    == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
+                if crate::dat::rename_policy::name_policy_by_name_for(
+                    &game.path,
+                    Some(&game.platform[..]),
+                ) == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
             {
-                (Some(candidate), Err(KEEPS_ITS_NAME_ROW.into()))
+                let why =
+                    if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..]))
+                    {
+                        ARCADE_KEEPS_ITS_NAME_ROW
+                    } else {
+                        KEEPS_ITS_NAME_ROW
+                    };
+                (Some(candidate), Err(why.into()))
             }
             Ok(Some(candidate)) => {
                 let file_only = || {
