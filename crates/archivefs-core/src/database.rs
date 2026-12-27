@@ -9411,6 +9411,52 @@ impl Database {
             .map_err(|error| db_error("failed to read archives", error))
     }
 
+    /// [`Self::load_archives_without_reports`] for the games with these ids
+    /// only (a game that is no longer a library row is not in the answer).
+    pub(crate) fn load_archives_by_id_without_reports(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<PersistedArchive>> {
+        let select = ARCHIVE_SELECT.replace("a.identity_report_json", "NULL");
+        let wanted = serde_json::to_string(ids).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to list the games to look up: {error}"))
+        })?;
+        let mut stmt = self
+            .connection
+            .prepare(&format!(
+                "{select} WHERE a.archive_kind <> '{}' \
+                 AND a.id IN (SELECT value FROM json_each(?1)) ORDER BY a.id",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
+            .map_err(|error| db_error("failed to prepare the lookup of some games", error))?;
+        stmt.query_map(params![wanted], persisted_archive_from_row)
+            .and_then(Iterator::collect)
+            .map_err(|error| db_error("failed to read some games", error))
+    }
+
+    /// Whether any other library game has come to share the place of one of
+    /// these games `(id, place)`; a place is a check's evidence only while it
+    /// belongs to one game.
+    pub(crate) fn games_now_share_a_place(&self, games: &[(i64, PathBuf)]) -> Result<bool> {
+        let mut stmt = self
+            .connection
+            .prepare(&format!(
+                "SELECT 1 FROM archives WHERE absolute_path_cached = ?1 AND id <> ?2 \
+                 AND archive_kind <> '{}' LIMIT 1",
+                installed_games::INSTALLED_GAME_ARCHIVE_KIND
+            ))
+            .map_err(|error| db_error("failed to prepare the places check", error))?;
+        for (id, path) in games {
+            if stmt
+                .exists(params![path.as_os_str().as_bytes(), id])
+                .map_err(|error| db_error("failed to check the places of some games", error))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// [`Self::load_archives`] without the saved identity reports, which are
     /// most of what a large library holds: for a question about places.
     pub(crate) fn load_archives_without_reports(&self) -> Result<Vec<PersistedArchive>> {
@@ -10484,8 +10530,25 @@ impl Database {
             // Membership is each game's id, place and system. The saved
             // identity reports are no part of it and are not read here,
             // where the library's write lock is already held.
+            //
+            // A check of chosen games compares exactly the games that are
+            // about to receive a result, looked up by id, and that no other
+            // game has come to share one of their places: a game that is not
+            // saved cannot be harmed by the save, so it is not read.
+            let rows = match scope.saved_ids() {
+                Some(ids) => {
+                    if self.games_now_share_a_place(&scope.saved_places())? {
+                        return Err(ArchiveFsError::Database(
+                            "Library membership changed. Preview again; no verification results were saved."
+                                .into(),
+                        ));
+                    }
+                    self.load_archives_by_id_without_reports(&ids)?
+                }
+                None => self.load_archives_without_reports()?,
+            };
             scope
-                .validate(&self.load_archives_without_reports()?, outcome)
+                .validate(&rows, outcome)
                 .map_err(ArchiveFsError::Database)?;
         }
         let now = now_utc_string();

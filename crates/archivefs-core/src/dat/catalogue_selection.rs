@@ -1284,6 +1284,13 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
     {
         return Ok(digest.clone());
     }
+    #[cfg(test)]
+    READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_path_buf())
+        .and_modify(|n| *n += 1)
+        .or_insert(1);
     let mut reader = file.take(max_bytes.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -1321,6 +1328,7 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
             cache.clear();
         }
         cache.insert(path.to_path_buf(), (key, hex.clone()));
+        DIGESTS_UNSAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(hex)
 }
@@ -1333,9 +1341,109 @@ type HashKey = (u64, u64, u64, i64, i64, i64, i64, u64);
 const HASHES_KEPT: usize = 65_536;
 
 /// Digests of catalogue files already hashed, by path; see [`bounded_sha256`].
+/// Digests saved by an earlier run are the starting point, so a restart does
+/// not read every installed list again: a list whose identity, size or change
+/// times differ from what was saved is read and hashed again on its own.
 static HASH_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, (HashKey, String)>>,
-> = std::sync::LazyLock::new(Default::default);
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(saved_digests()));
+
+/// How many times each list was actually read to be hashed (tests only).
+#[cfg(test)]
+static READS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Digests added since the last save.
+static DIGESTS_UNSAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedDigest {
+    path: String,
+    key: HashKey,
+    sha256: String,
+}
+
+/// Where the digests are kept between runs (none in unit tests, which must
+/// never touch a real profile).
+fn digest_file() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::app_dirs::data_path("catalogue-digests.json").ok()
+}
+
+fn saved_digests() -> std::collections::HashMap<PathBuf, (HashKey, String)> {
+    digest_file()
+        .map(|file| load_digests_from(&file))
+        .unwrap_or_default()
+}
+
+/// The digests in `file`; a missing, unreadable or older-format file gives
+/// none (every list is then read and hashed, as without the file).
+fn load_digests_from(file: &Path) -> std::collections::HashMap<PathBuf, (HashKey, String)> {
+    let Ok(text) = std::fs::read(file) else {
+        return Default::default();
+    };
+    let Ok(saved) = serde_json::from_slice::<Vec<SavedDigest>>(&text) else {
+        return Default::default();
+    };
+    saved
+        .into_iter()
+        .filter(|entry| {
+            entry.sha256.len() == 64 && entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|entry| (PathBuf::from(entry.path), (entry.key, entry.sha256)))
+        .take(HASHES_KEPT)
+        .collect()
+}
+
+/// Saves the digests worked out since the last save, for the next run. A save
+/// that cannot be made loses nothing but that speed-up.
+pub(crate) fn save_digests() {
+    use std::sync::atomic::Ordering;
+    let Some(file) = digest_file() else {
+        return;
+    };
+    if DIGESTS_UNSAVED.swap(0, Ordering::Relaxed) == 0 {
+        return;
+    }
+    save_digests_to(&file);
+}
+
+fn save_digests_to(file: &Path) {
+    let saved: Vec<SavedDigest> = HASH_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(path, (key, sha256))| {
+            Some(SavedDigest {
+                path: path.to_str()?.to_string(),
+                key: *key,
+                sha256: sha256.clone(),
+            })
+        })
+        .collect();
+    let Ok(bytes) = serde_json::to_vec(&saved) else {
+        return;
+    };
+    let temporary = file.with_extension("json.tmp");
+    let written = {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)
+            .and_then(|mut out| out.write_all(&bytes))
+    };
+    if written.is_ok() {
+        let _ = std::fs::rename(&temporary, file);
+    } else {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
 
 /// Resolve one explicit [`CatalogueRef`] to revalidated, parsed bytes.
 ///
@@ -1652,5 +1760,70 @@ mod hash_cache_tests {
         assert_ne!(first, second);
         // The limit is part of the question.
         assert!(bounded_sha256(&path, 4).is_err());
+    }
+
+    fn reads(path: &Path) -> usize {
+        READS.lock().unwrap().get(path).copied().unwrap_or_default()
+    }
+
+    /// A run that starts from the digests an earlier run saved does not read
+    /// an unchanged list again; a list changed in content with the same size
+    /// is read again, on its own.
+    #[test]
+    fn saved_digests_spare_unchanged_lists_after_a_restart_and_only_those() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, changed) = (dir.path().join("kept.dat"), dir.path().join("changed.dat"));
+        std::fs::write(&kept, b"<datafile>one</datafile>").unwrap();
+        std::fs::write(&changed, b"<datafile>two</datafile>").unwrap();
+        let first_kept = bounded_sha256(&kept, 1 << 20).unwrap();
+        let first_changed = bounded_sha256(&changed, 1 << 20).unwrap();
+        assert_eq!((reads(&kept), reads(&changed)), (1, 1));
+
+        // Saved, then the process "restarts": nothing in memory but the file.
+        let file = dir.path().join("digests.json");
+        save_digests_to(&file);
+        {
+            let mut cache = HASH_CACHE.lock().unwrap();
+            cache.remove(&kept);
+            cache.remove(&changed);
+            cache.extend(
+                load_digests_from(&file)
+                    .into_iter()
+                    .filter(|(path, _)| path == &kept || path == &changed),
+            );
+        }
+        assert_eq!(bounded_sha256(&kept, 1 << 20).unwrap(), first_kept);
+        assert_eq!(bounded_sha256(&changed, 1 << 20).unwrap(), first_changed);
+        assert_eq!(
+            (reads(&kept), reads(&changed)),
+            (1, 1),
+            "an unchanged list was read again after the restart"
+        );
+
+        // One list changes in content, not in size: only it is read again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&changed, b"<datafile>six</datafile>").unwrap();
+        assert_ne!(bounded_sha256(&changed, 1 << 20).unwrap(), first_changed);
+        assert_eq!(bounded_sha256(&kept, 1 << 20).unwrap(), first_kept);
+        assert_eq!((reads(&kept), reads(&changed)), (1, 2));
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_digest_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_digests_from(&dir.path().join("none.json")).is_empty());
+        for bytes in [&b"not json"[..], b"[{\"path\": 1}]", b"", b"{}"] {
+            let file = dir.path().join("bad.json");
+            std::fs::write(&file, bytes).unwrap();
+            assert!(load_digests_from(&file).is_empty());
+        }
+        // An entry whose digest is not a digest is dropped.
+        let file = dir.path().join("odd.json");
+        std::fs::write(
+            &file,
+            br#"[{"path":"/a.dat","key":[1,2,3,4,5,6,7,8],"sha256":"zz"}]"#,
+        )
+        .unwrap();
+        assert!(load_digests_from(&file).is_empty());
     }
 }
