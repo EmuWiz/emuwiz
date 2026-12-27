@@ -714,8 +714,9 @@ fn a_selected_plan_goes_stale_when_the_library_changes() {
 fn listed_twice() -> (F, i64, i64, PathBuf) {
     let mut f = F::new(&["arcade"]);
     let (member, mp) = f.add(0, "hotrod/disk.img");
-    // A set folder is one game only with two or more files in it.
-    f.add(0, "hotrod/hotrod.u1");
+    // A set folder is one game only with two or more files in it. This one
+    // is a ROM chip, which the library never lists on its own.
+    fs::write(f.roots[0].join("hotrod/hotrod.u1"), b"chip").unwrap();
     f.scan();
     f.db.set_source_role(&f.roots[0], archivefs_core::SourceRole::ArcadeRomset)
         .unwrap();
