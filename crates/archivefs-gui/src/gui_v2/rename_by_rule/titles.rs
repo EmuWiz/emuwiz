@@ -242,6 +242,14 @@ fn apply(
 }
 
 impl RuleState {
+    /// This read-only game has a new library title ready (verified, made by
+    /// the rule, typed, or a suggestion the person accepted).
+    pub(super) fn title_ready(&self, row: &RuleRow) -> bool {
+        title_only(&row.source)
+            && !self.excluded.contains(&row.source)
+            && new_title(row, self.effective_kind(), &self.titles).is_some()
+    }
+
     pub(super) fn start_title_changes(&mut self) {
         let changes = pending(
             &self.rows,

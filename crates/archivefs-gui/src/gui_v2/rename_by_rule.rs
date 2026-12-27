@@ -458,6 +458,9 @@ pub(super) enum RowFilter {
     Suggested,
     /// Has a suggested name that no catalogue verified.
     Guessed,
+    /// A game that is read in place (a collection archive, a 7z or RAR) with a
+    /// new library title ready: the file keeps its name.
+    Titles,
     /// Already named as the rule would name them.
     Unchanged,
     /// The file name stays: a verified game whose catalogue names no files, a
@@ -1355,6 +1358,7 @@ impl RuleState {
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Guessed => self.suggestions.any(&row.source),
+                        RowFilter::Titles => self.title_ready(row),
                         RowFilter::Unchanged => unchanged(row),
                         RowFilter::KeepsName => keeps_name(row),
                     }

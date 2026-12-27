@@ -345,6 +345,7 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                 RowFilter::Suggested => !row.candidates.is_empty(),
                 RowFilter::Guessed => state.suggestions.any(&row.source),
+                RowFilter::Titles => state.title_ready(row),
                 RowFilter::Unchanged => unchanged(row),
                 RowFilter::KeepsName => keeps_name(row),
             }
@@ -422,6 +423,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             }
         }
         for (filter, word) in [
+            (RowFilter::Titles, "Title changes"),
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::Unchanged, "No change needed"),
         ] {
@@ -449,6 +451,9 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             if picked != state.system {
                 state.system = picked;
                 state.page = 0;
+                if state.waiting_for_text().is_some() {
+                    state.kind = RuleKind::Catalogue;
+                }
             }
         }
     });
@@ -530,6 +535,11 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
         if picked != state.system {
             state.system = picked;
             state.page = 0;
+            // Another system's games: a rule chosen but never filled in goes
+            // back to the catalogue name here too, not only on a new scope.
+            if state.waiting_for_text().is_some() {
+                state.kind = RuleKind::Catalogue;
+            }
         }
     });
 }
@@ -1083,6 +1093,21 @@ fn chip_for(row: &RuleRow, left_out: bool, no_catalogue: bool) -> (&'static str,
     }
 }
 
+/// The row's chip. A read-only game with a library title ready says so: it
+/// is ready for a title change, not waiting for review.
+fn chip_of(
+    row: &RuleRow,
+    left_out: bool,
+    no_catalogue: bool,
+    title_ready: bool,
+) -> (&'static str, Chip) {
+    if title_ready && !left_out {
+        ("Title ready", Chip::Good)
+    } else {
+        chip_for(row, left_out, no_catalogue)
+    }
+}
+
 /// What the list of games the person must look at is called: when the only
 /// thing missing is a catalogue, that is what it says.
 fn review_word(state: &RuleState) -> &'static str {
@@ -1342,7 +1367,8 @@ fn row(
                             }
                         });
                         middle(ui, STATUS, |ui| {
-                            let (word, tone) = chip_for(row, left_out, no_catalogue);
+                            let (word, tone) =
+                                chip_of(row, left_out, no_catalogue, collection && title.is_some());
                             page_kit::status_chip(ui, word, tone);
                         });
                         toggle =
@@ -1352,7 +1378,12 @@ fn row(
                             current_name(ui, row, size);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
-                                let (word, tone) = chip_for(row, left_out, no_catalogue);
+                                let (word, tone) = chip_of(
+                                    row,
+                                    left_out,
+                                    no_catalogue,
+                                    collection && title.is_some(),
+                                );
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {
                                     pill_label(ui, display_name_for(&platform));
@@ -1823,6 +1854,45 @@ mod empty_rule_and_bulk_names_tests {
         assert_eq!(state.effective_kind(), RuleKind::Catalogue);
         state.template = "{title}".into();
         assert_eq!(state.waiting_for_text(), None);
+    }
+
+    #[test]
+    fn a_verified_read_only_game_is_ready_for_a_title_change_not_waiting_for_review() {
+        let mut row = game(
+            "Alone in the Dark (Europe).zip",
+            Some(name(
+                "Alone in the Dark (Europe) (En,Fr)",
+                CandidateStatus::Applicable,
+            )),
+        );
+        row.source = std::path::PathBuf::from("/ratarmount/saturn/Alone in the Dark (Europe).zip");
+        row.preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::IN_COLLECTION_ARCHIVE.into());
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            ..Default::default()
+        };
+        state.rows = vec![row.clone(), game("never_checked.zip", None)];
+        assert!(
+            state.title_ready(&state.rows[0]),
+            "verified name differs from the title"
+        );
+        assert!(!state.title_ready(&state.rows[1]));
+        // Not a file rename and not a review: the file keeps its name.
+        assert!(!needs_review(&state.rows[0]) && keeps_name(&state.rows[0]));
+        assert_eq!(
+            state.ready_count(),
+            0,
+            "the Rename button counts files only"
+        );
+        assert_eq!(count(&state, RowFilter::Titles), 1);
+        assert_eq!(
+            chip_of(&state.rows[0], false, false, true),
+            ("Title ready", Chip::Good)
+        );
+        // Left out, it is no longer ready.
+        state.excluded.insert(state.rows[0].source.clone());
+        assert_eq!(count(&state, RowFilter::Titles), 0);
     }
 
     #[test]
