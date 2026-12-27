@@ -9,7 +9,7 @@ including dev- and build-dependencies, followed transitively). Prints which crat
 then one line `cargo-args: -p a -p b` for `cargo test`.
 
 Exit status: 0 an affected set was found; 3 the change touches something that affects every
-crate (the workspace manifest, lockfile, toolchain or cargo config, or a top-level folder the
+crate, or a manifest cannot be read reliably (the workspace manifest, lockfile, toolchain or cargo config, or a top-level folder the
 tests read), so only a FULL run is meaningful; 4 no crate is affected (documents only).
 This only chooses tests; it never weakens a check, and it never calls itself a full run.
 """
@@ -27,15 +27,8 @@ EVERYTHING_PREFIXES = (".cargo/", "assets/", "tests/", "scripts/", "third_party/
 NO_CRATE_PREFIXES = ("docs/", ".github/")
 
 
-def loose(text):
-    """The package name and every `path = "..."` of a Cargo.toml, found line by line (used only when tomllib cannot parse it)."""
-    import re
-    m = re.search(r'^\[package\]\s*$(.*?)(?=^\[|\Z)', text, re.M | re.S)
-    name = re.search(r'^name\s*=\s*"([^"]+)"', m.group(1) if m else text, re.M)
-    if not name:
-        sys.exit("affected-crates: cannot read a package name from a Cargo.toml")
-    deps = {f"p{i}": {"path": p} for i, p in enumerate(re.findall(r'\bpath\s*=\s*"([^"]+)"', text))}
-    return {"package": {"name": name.group(1)}, "dependencies": deps}
+class Unreadable(Exception):
+    pass
 
 
 def load_members(root):
@@ -50,8 +43,9 @@ def load_members(root):
                     raw = f.read()
                 try:
                     pkg = tomllib.loads(raw.decode())
-                except tomllib.TOMLDecodeError:
-                    pkg = loose(raw.decode())  # cargo accepts newer TOML than tomllib: read only what we need
+                except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+                    # Cannot read a manifest reliably: never guess which crates it affects, ask for a FULL run.
+                    raise Unreadable(f"{os.path.relpath(toml, root)}: {e}")
                 members[os.path.relpath(d, root)] = (pkg["package"]["name"], pkg)
     return members
 
@@ -93,7 +87,12 @@ def main():
     ap.add_argument("--root", default=".")
     a = ap.parse_args()
     root = os.path.abspath(a.root)
-    members = load_members(root)
+    try:
+        members = load_members(root)
+    except (Unreadable, KeyError, OSError) as e:
+        print(f"cannot interpret the workspace manifests reliably ({e})")
+        print("verdict: this change needs a FULL run; --affected cannot narrow it")
+        return 3
     files = changed_files(root, a.base, a.head)
     why, wide = {}, []
     for f in files:

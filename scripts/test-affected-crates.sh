@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Tests for scripts/affected-crates.py on a throwaway workspace under /tmp: crates a <- b <- c
-# (b depends on a; c has a dev-dependency on b). It builds nothing and deletes nothing outside its own temp folder.
+# (b depends on a; c has a dev-dependency on b). It builds nothing and deletes nothing.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 tool="$here/affected-crates.py"
 tmp=$(mktemp -d /tmp/emuwiz-affected-test.XXXXXX)
 case "$tmp" in /tmp/emuwiz-affected-test.??????) ;; *) echo "unexpected test directory: $tmp" >&2; exit 2 ;; esac
-trap 'rm -rf -- "${tmp:?}"' EXIT
+# Nothing is deleted here: the folder is left under /tmp for the system's own clean-up (no recursive delete in this script).
+echo "test workspace: $tmp"
 pass=0; fail=0
 ok() { pass=$((pass + 1)); echo "ok   - $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL - $1" >&2; }
@@ -47,6 +48,12 @@ change Cargo.lock
 out=$(run "$base"); rc=$?
 check "a lockfile change needs a full run (exit 3)" test "$rc" = 3
 check "it says a full run is needed" grep -q 'needs a FULL run' <<<"$out"
+
+git reset -q --hard "$base"
+printf '[package]\nname = "a"\nx = {\n  y = 1,\n}\n[bad' > crates/a/Cargo.toml; git add -A; git commit -q -m broken
+out=$(run "$base"); rc=$?
+check "an unreadable manifest defaults to a full run (exit 3)" test "$rc" = 3
+check "it says why" grep -q 'cannot interpret' <<<"$out"
 
 echo; echo "affected-crates tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
