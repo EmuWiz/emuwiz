@@ -615,6 +615,9 @@ pub(super) struct RuleState {
     pub last_rename_systems: std::collections::BTreeSet<String>,
     /// The person hid the card. History still holds the rename and its Undo.
     pub last_rename_hidden: bool,
+    /// The last Undo of it did not finish: the card with its Undo is then
+    /// needed to recover, so neither hiding it nor the open system matters.
+    pub undo_unfinished: bool,
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
@@ -1052,10 +1055,14 @@ impl RuleState {
                             .extend(self.last_transaction.iter().cloned());
                         self.last_transaction.clear();
                         self.last_rename_words.clear();
+                        self.undo_unfinished = false;
                         self.rows.clear();
                         return Some(std::mem::take(&mut self.last_paths));
                     }
-                    Err(why) => self.message = Some(why),
+                    Err(why) => {
+                        self.message = Some(why);
+                        self.undo_unfinished = true;
+                    }
                 }
             }
         }
@@ -1106,6 +1113,7 @@ impl RuleState {
             self.last_rename_systems.clear();
         }
         self.last_rename_hidden = false;
+        self.undo_unfinished = false;
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
@@ -1329,14 +1337,14 @@ impl RuleState {
     /// not hidden, and the open games include a system it touched (or nothing
     /// is open, or the systems are not known).
     pub(super) fn last_rename_shown(&self) -> bool {
-        !self.last_transaction.is_empty()
-            && !self.last_rename_hidden
+        let wanted_here = !self.last_rename_hidden
             && (self.last_rename_systems.is_empty()
                 || self.rows.is_empty()
                 || self.rows.iter().any(|row| {
                     self.last_rename_systems
                         .contains(self.platform_of(&row.source))
-                }))
+                }));
+        !self.last_transaction.is_empty() && (self.undo_unfinished || wanted_here)
     }
 
     pub(super) fn describe_rename(&self, renamed: &[std::path::PathBuf]) -> String {

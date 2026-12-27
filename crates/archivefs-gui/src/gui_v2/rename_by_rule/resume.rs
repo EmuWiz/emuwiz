@@ -398,6 +398,16 @@ fn problem_lines<'a>(problems: impl ExactSizeIterator<Item = (&'a Path, &'a str)
 }
 
 impl App {
+    /// "Undo it" on the card.
+    pub(super) fn undo_interrupted_rename(&mut self, transaction_id: &str) {
+        self.rename_rule.last_transaction = vec![transaction_id.to_string()];
+        self.rename_rule.last_rename_words = "the interrupted rename you chose".into();
+        self.interrupted_renames.clear();
+        self.interrupted_rename_shown = 0;
+        self.interrupted_rename_undoing = true;
+        self.rename_rule.start_undo();
+    }
+
     /// The card at the top of Rename Games for a rename that is not finished:
     /// what the journal says, Resume and its two companions, Undo, and
     /// History.
@@ -502,14 +512,7 @@ impl App {
             self.track_rename_activity();
         }
         if undo {
-            self.rename_rule.last_transaction = vec![shown.transaction_id.clone()];
-            self.rename_rule.last_rename_words = "the interrupted rename you chose".into();
-            self.rename_rule.last_rename_systems.clear();
-            self.rename_rule.last_rename_hidden = false;
-            self.interrupted_renames.clear();
-            self.interrupted_rename_shown = 0;
-            self.interrupted_rename_undoing = true;
-            self.rename_rule.start_undo();
+            self.undo_interrupted_rename(&shown.transaction_id);
         }
         if history {
             self.go(super::super::Route::Section(super::super::Section::History));

@@ -777,3 +777,86 @@ fn undo_refuses_while_another_window_finishes_the_rename() {
     drop(lock);
     assert_eq!(open(&f)[0].id, id);
 }
+
+/// A game of another system open on the page, and the card hidden earlier.
+fn look_elsewhere(state: &mut RuleState) {
+    state.last_rename_hidden = true;
+    state.last_rename_systems = ["snes".to_owned()].into();
+    let game = PathBuf::from("/games/nes/other.nes");
+    state.platforms.insert(game.clone(), "nes".into());
+    state.rows = vec![
+        archivefs_core::dat::rom_organisation::name_sources::RuleRow {
+            source: game,
+            title: "other".into(),
+            current: "other.nes".into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err("Not renamed.".into()),
+        },
+    ];
+}
+
+/// An Undo that could not finish keeps its Undo button on the page, whatever
+/// was hidden before and whichever system is open; once it has finished the
+/// card goes. A restart in between offers the recovery again.
+#[test]
+fn a_failed_undo_stays_on_the_page_after_hide_this() {
+    let (f, games) = library();
+    let before = tree(&f.root);
+    let mut state = previewed(&f, &games);
+    state.start_apply();
+    wait(&mut state);
+    look_elsewhere(&mut state);
+    assert!(
+        !state.last_rename_shown(),
+        "a finished rename may be hidden"
+    );
+
+    let in_the_way = f.root.join("nes/a_X.nes");
+    std::fs::write(&in_the_way, b"someone else's file").unwrap();
+    undo_until_retroarch_closed(&mut state);
+    assert!(state.undo_unfinished, "{:?}", state.message);
+    look_elsewhere(&mut state);
+    assert!(state.last_rename_shown());
+
+    // EmuWiz closed and started again.
+    let (journals, _) = list_journals(&journal(&f));
+    let offered = super::super::organise::interrupted_renames(&journal(&f), &journals);
+    assert_eq!(offered.len(), 1, "{offered:?}");
+
+    std::fs::remove_file(&in_the_way).unwrap();
+    undo_until_retroarch_closed(&mut state);
+    assert!(!state.undo_unfinished && !state.last_rename_shown());
+    assert_eq!(tree(&f.root), before);
+}
+
+/// The same for "Undo it" on the card of an interrupted rename.
+#[test]
+fn a_failed_undo_of_an_interrupted_rename_stays_after_hide_this() {
+    let (f, games) = library();
+    assert!(crash_at(&f, &games, Cut::Write(6)));
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    let (journals, _) = list_journals(&journal(&f));
+    app.interrupted_renames = super::super::organise::interrupted_renames(&journal(&f), &journals);
+    let id = app.interrupted_renames[0].transaction_id.clone();
+    app.rename_rule = state_for(&f);
+    look_elsewhere(&mut app.rename_rule);
+    std::fs::write(f.root.join("nes/a_X.nes"), b"someone else's file").unwrap();
+    app.undo_interrupted_rename(&id);
+    wait(&mut app.rename_rule);
+    assert!(app.rename_rule.undo_unfinished);
+    assert!(app.rename_rule.last_rename_shown());
+}
+
+fn undo_until_retroarch_closed(state: &mut RuleState) {
+    for _ in 0..600 {
+        state.start_undo();
+        wait(state);
+        if !another_test_runs_retroarch(state.message.as_deref().unwrap_or_default()) {
+            return;
+        }
+    }
+    panic!("RetroArch never closed");
+}

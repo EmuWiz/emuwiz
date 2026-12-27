@@ -276,11 +276,13 @@ fn progress_and_result(
                                 actions.undo = true;
                             }
                         });
-                        if page_kit::secondary_button(ui, "Hide this")
-                            .on_hover_text(
-                                "Only hides this card. The rename and its Undo stay in History.",
-                            )
-                            .clicked()
+                        // Not while its Undo is needed to recover.
+                        if !state.undo_unfinished
+                            && page_kit::secondary_button(ui, "Hide this")
+                                .on_hover_text(
+                                    "Only hides this card. The rename and its Undo stay in History.",
+                                )
+                                .clicked()
                         {
                             state.last_rename_hidden = true;
                         }
