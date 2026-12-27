@@ -58,6 +58,10 @@ pub struct MediaPlan {
     /// Each rename's file identity (device, inode, size), in order.
     pub identities: Vec<(u64, u64, u64)>,
     pub refused: Vec<(PathBuf, String)>,
+    /// Media named for another game file that still has the old name (and
+    /// so is that file's, not the renamed game's): never moved, not a
+    /// refusal.
+    pub not_ours: usize,
 }
 
 /// A file's identity: device, inode and size. A rename keeps all three.
@@ -587,6 +591,7 @@ pub fn prepare_following_tags(
             .map(|&at| plan.identities.get(at).copied().unwrap_or_default())
             .collect(),
         refused,
+        not_ours: plan.not_ours,
     };
     prep
 }
