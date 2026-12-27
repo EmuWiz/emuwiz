@@ -167,6 +167,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         check_platform: None,
         activity_attention_only: false,
         reconcile: Default::default(),
+        empty_folders: Default::default(),
         folder_systems: Default::default(),
         folder_names_running: false,
         folder_names_reload: false,
