@@ -3341,8 +3341,12 @@ mod tests {
             assert!(shown("Title only, the file keeps its name"), "{chosen}");
             assert!(shown("Needs review (0)"), "{chosen}");
             assert!(shown("Keeps its name (1)"), "{chosen}");
-            // The filter and the row's own chip.
-            assert_eq!(all_text_rects(&output, "Keeps its name").len(), 2);
+            // The filter only: the row's own chip now says its title is ready
+            // (a verified read-only game is ready for a title change), and the
+            // games with a title ready have a list of their own.
+            assert_eq!(all_text_rects(&output, "Keeps its name").len(), 1);
+            assert!(shown("Title changes (1)"), "{chosen}");
+            assert_eq!(all_text_rects(&output, "Title ready").len(), 1);
             // The filter and the suggestions beside the list, and no chip.
             assert_eq!(all_text_rects(&output, "Needs review").len(), 2);
             assert!(!state.rows.iter().any(needs_review));
