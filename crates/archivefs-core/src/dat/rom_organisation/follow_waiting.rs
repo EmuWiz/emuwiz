@@ -25,6 +25,8 @@ pub enum Waiting {
     DriveAway,
     /// Some of the games are at neither their old nor their new name.
     GamesNotFound,
+    /// The rename (or its Undo) itself was cut short.
+    RenameUnfinished,
     /// An artwork change that stopped part-way is not settled yet.
     HalfDone,
 }
@@ -42,6 +44,7 @@ impl Waiting {
             | Self::Artwork(_)
             | Self::DriveAway
             | Self::GamesNotFound
+            | Self::RenameUnfinished
             | Self::HalfDone => false,
         }
     }
@@ -70,6 +73,9 @@ impl Waiting {
             }
             Self::GamesNotFound => {
                 "some of those games are at neither their old nor their new name".into()
+            }
+            Self::RenameUnfinished => {
+                "that rename was interrupted. They are finished once you have dealt with it on Rename Games".into()
             }
             Self::HalfDone => "an artwork change that was interrupted is not settled yet".into(),
         }
@@ -125,7 +131,7 @@ pub(super) fn note(
     if let Ok(text) = serde_json::to_string(&note)
         && std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str())
     {
-        let _ = std::fs::write(&path, &text);
+        super::playlist_follow::write_mark(history_id, &path, text.as_bytes());
     }
 }
 
@@ -223,6 +229,33 @@ mod tests {
         // A rename that finished meanwhile gets no new mark.
         note(&journal, "two", &Waiting::DriveAway, &moves());
         assert_eq!(pending_follow_count(&journal), 1);
+    }
+
+    /// An Undo marks its rename again while a catch-up still works from what
+    /// it read before: the catch-up may not take that mark away.
+    #[test]
+    fn a_mark_made_during_a_catch_up_stays() {
+        use super::super::playlist_follow::while_following;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        for id in ["undone-now", "quiet"] {
+            mark_follow_pending(&journal, id);
+        }
+        while_following(&journal, &["undone-now", "quiet"], || {
+            let other = journal.clone();
+            std::thread::spawn(move || mark_follow_pending(&other, "undone-now"))
+                .join()
+                .unwrap();
+            for id in ["undone-now", "quiet"] {
+                note(&journal, id, &Waiting::EsDeOpen, &moves());
+                super::super::playlist_follow::clear_follow_pending(&journal, id);
+            }
+        });
+        assert_eq!(
+            super::super::playlist_follow::pending_follows(&journal),
+            ["undone-now"]
+        );
+        assert_eq!(note_of(&journal, "undone-now"), None, "no old reason");
     }
 
     #[test]

@@ -653,6 +653,23 @@ pub struct SaveDriveView {
     pub mounted: Vec<PathBuf>,
 }
 
+/// Whether the folder of `file` is there with its drive, so that a file
+/// missing from it is really gone and not only out of reach.
+pub(crate) fn folder_is_connected(file: &Path) -> bool {
+    use crate::bounded_paths::{Storage, storage_of};
+    use crate::emulator_environment::retroarch::SaveDirectoryStatus;
+    let Some(folder) = file.parent() else {
+        return false;
+    };
+    if storage_of(folder) != Storage::Present {
+        return false;
+    }
+    let prober = crate::source_availability::SourceProber::live();
+    resolve_links(&prober, folder).is_some_and(|folder| {
+        !SaveDriveView::read(&prober).drive_away(&folder, SaveDirectoryStatus::Usable)
+    })
+}
+
 const REMOVABLE_ROOTS: [&str; 3] = ["/mnt", "/media", "/run/media"];
 
 impl SaveDriveView {
@@ -2495,7 +2512,7 @@ fn require_folder_holds_only(folder: &Path, source: &Path) -> Result<(), String>
 /// Everything a confirmed preview is re-checked against before it may be
 /// applied (live library, disk, saves, History). `Err` refuses with nothing
 /// changed.
-fn recheck_preview(
+pub(super) fn recheck_preview(
     preview: &GameRenamePreview,
     database: &crate::Database,
     journal_dir: &Path,
@@ -2682,14 +2699,17 @@ pub struct RenameGroup {
 /// Journal marker holding the [`RenameGroup`] on every entry of a step.
 pub const RENAME_GROUP_KEY: &str = "emuwiz_rename_group_v1";
 
-/// The group a journalled rename step belongs to, if any.
+/// The group a journalled rename step belongs to, if any. A rename of one part
+/// is no group: it is told and undone as the one rename it is (see
+/// [`super::bulk_request::request_id_of`] for the request it came from).
 pub fn rename_group_of(transaction: &RenameTransaction) -> Option<RenameGroup> {
     transaction
         .entries
         .first()?
         .unknown
         .get(RENAME_GROUP_KEY)
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .and_then(|value| serde_json::from_value::<RenameGroup>(value.clone()).ok())
+        .filter(|group| group.of > 1)
 }
 
 /// [`apply_game_rename_batch`] stamping the step's group on its journal.
@@ -3183,7 +3203,7 @@ fn apply_batch_inner(
                     )
                 }
                 Some(_) => format!(
-                    "The rename did not complete ({cause}). Every game still has its old name, but EmuWiz could not finish its History record, so these games are not renamed again until you press Undo on the card at the top of Rename Games.{technical}"
+                    "The rename did not complete ({cause}). Every game still has its old name, but EmuWiz could not finish its History record, so these games are not renamed again until you press Resume or Undo on the card at the top of Rename Games.{technical}"
                 ),
             });
         }
@@ -3198,7 +3218,7 @@ fn apply_batch_inner(
             None => String::new(),
         };
         let message = format!(
-            "The rename stopped part-way: {} and {} (they keep their old names). Why: {cause}.{back} These games are not renamed again until you press Undo on the card at the top of Rename Games: the old names come back.{technical}",
+            "The rename stopped part-way: {} and {} (they keep their old names). Why: {cause}.{back} On the card at the top of Rename Games, Resume finishes the rename and Undo brings the old names back; until then these games are not renamed again.{technical}",
             count(
                 renamed.len(),
                 "game has its new name",
@@ -3870,10 +3890,15 @@ pub fn finish_sheet_rewrites(
 ) -> Result<(), String> {
     use crate::dat::rename_apply::sheet_text;
     for entry in &mut transaction.entries {
+        // A set that is not renamed (put back, or never reached) keeps its text.
+        if entry.state != crate::dat::rename_apply::model::EntryState::Applied {
+            continue;
+        }
         let Some(recorded) = entry.unknown.get(sheet_text::SHEET_REWRITE_KEY).cloned() else {
             continue;
         };
         let path = entry.destination_path.clone();
+        crate::dat::rename_apply::gate_pause::before_file_change();
         sheet_text::finish_rewrite(&path, &recorded)?;
         entry.identity = crate::dat::rename_apply::identity::capture_identity(&path)
             .map_err(|error| format!("could not read the rewritten sheet: {error}"))?;
@@ -3902,6 +3927,7 @@ fn write_sheets(
             continue;
         };
         for rewrite in &set.rewrites {
+            crate::dat::rename_apply::gate_pause::before_file_change();
             let entry = transaction
                 .entries
                 .iter_mut()
@@ -4540,7 +4566,7 @@ pub fn moved_nothing(transaction: &RenameTransaction) -> bool {
 /// Rename Games shows exactly these; Organise Library lists the moves.
 pub fn is_rename_in_place(transaction: &RenameTransaction) -> bool {
     super::is_organisation_transaction(transaction)
-        && (rename_group_of(transaction).is_some()
+        && (super::bulk_request::request_id_of(transaction).is_some()
             || transaction
                 .entries
                 .iter()

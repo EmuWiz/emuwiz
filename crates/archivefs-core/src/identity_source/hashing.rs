@@ -55,6 +55,43 @@ pub const HASH_CHUNK_BYTES: usize = 256 * 1024;
 /// above this is refused with a reason and left to an explicit request.
 pub const MAX_AUTOMATIC_HASH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+/// How large a file may be for one read of the whole of it.
+///
+/// Automatic work keeps [`MAX_AUTOMATIC_HASH_BYTES`]; a check the person asked
+/// for reads a file of any size (it shows its progress and can be stopped).
+/// Size is only ever a courtesy: the read is streamed in both cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashAllowance {
+    maximum: Option<u64>,
+}
+
+impl HashAllowance {
+    /// For work nobody asked for at this moment.
+    pub fn automatic() -> Self {
+        Self {
+            maximum: Some(MAX_AUTOMATIC_HASH_BYTES),
+        }
+    }
+
+    /// For a check of exactly these games that the person asked for.
+    pub fn asked() -> Self {
+        Self { maximum: None }
+    }
+
+    /// The most it lets through, in bytes; `None` for any size.
+    pub fn maximum(self) -> Option<u64> {
+        self.maximum
+    }
+
+    /// Whether a file of this size may be read, or why not.
+    pub fn permits(self, bytes: u64) -> Result<(), HashRefusal> {
+        match self.maximum {
+            Some(maximum) if bytes > maximum => Err(HashRefusal::TooLarge { bytes, maximum }),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Why a hash could not be computed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "reason")]
@@ -567,6 +604,25 @@ pub fn hash_file_reporting(
     cancel: Option<&AtomicBool>,
     on_progress: &dyn Fn(HashProgress),
 ) -> Result<LocalHashes, HashRefusal> {
+    hash_file_allowing(
+        path,
+        trusted,
+        cancel,
+        HashAllowance::automatic(),
+        on_progress,
+    )
+}
+
+/// [`hash_file_reporting`] of a file as large as `allowance` lets through.
+/// Only a file read to its end has a result: a stopped read leaves nothing
+/// that could be taken for one.
+pub fn hash_file_allowing(
+    path: &Path,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+    allowance: HashAllowance,
+    on_progress: &dyn Fn(HashProgress),
+) -> Result<LocalHashes, HashRefusal> {
     note_interface_thread_read();
     use md5::Md5;
     use sha1::Sha1;
@@ -577,12 +633,7 @@ pub fn hash_file_reporting(
         code: "unreadable",
         detail: format!("{} is not a readable regular file", path.display()),
     })?;
-    if before.size_bytes > MAX_AUTOMATIC_HASH_BYTES {
-        return Err(HashRefusal::TooLarge {
-            bytes: before.size_bytes,
-            maximum: MAX_AUTOMATIC_HASH_BYTES,
-        });
-    }
+    allowance.permits(before.size_bytes)?;
     if cancelled(cancel) {
         return Err(HashRefusal::Cancelled);
     }

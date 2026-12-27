@@ -1463,6 +1463,33 @@ fn a_partly_undone_or_stopped_bulk_rename_says_what_is_back() {
     );
 }
 
+/// Resume renames in a later part what the stopped part never reached or had
+/// to put back first: each game counts once, renamed and undone.
+#[test]
+fn a_resumed_bulk_rename_counts_each_game_once() {
+    let resumed = |last: EntryState| {
+        let mut stopped = bulk_step("bulk-1", "a", 1, last);
+        for (id, state) in [("b", EntryState::Skipped), ("c", EntryState::RolledBack)] {
+            stopped
+                .entries
+                .extend(bulk_step("bulk-1", id, 1, state).entries);
+        }
+        let mut rest = bulk_step("bulk-1", "b", 2, last);
+        rest.entries
+            .extend(bulk_step("bulk-1", "c", 2, last).entries);
+        let steps = [stopped, rest];
+        let mut rows = build_entries(&sources(&steps, &[]), None);
+        assert_eq!(rows.len(), 1);
+        rows.remove(0)
+    };
+    let renamed = resumed(EntryState::Applied);
+    assert!(renamed.summary.contains("3 files"), "{}", renamed.summary);
+    assert_eq!(renamed.outcome, Outcome::Completed);
+    let undone = resumed(EntryState::RolledBack);
+    assert!(undone.summary.contains("3 files"), "{}", undone.summary);
+    assert_eq!(undone.outcome, Outcome::Undone);
+}
+
 #[test]
 fn unrelated_renames_are_never_grouped() {
     let apart = [

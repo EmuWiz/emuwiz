@@ -1223,10 +1223,7 @@ impl<'a> BulkRenames<'a> {
             // Every step's files, so counts, games, the Undo preview and its
             // confirmation are those of the whole bulk rename.
             let mut whole = (*representative).clone();
-            whole.entries = steps
-                .iter()
-                .flat_map(|(_, step)| step.entries.iter().cloned())
-                .collect();
+            whole.entries = each_file_once(steps);
             let states = |wanted| steps.iter().any(|(_, step)| step.state == wanted);
             whole.state = if states(TransactionState::RollbackFailed) {
                 TransactionState::RollbackFailed
@@ -1280,6 +1277,31 @@ impl<'a> BulkRenames<'a> {
         }
         entries
     }
+}
+
+/// The files of a bulk rename as the last part that renamed each left it. A
+/// part that stopped also records the games it never reached, and Resume
+/// renames those (and one it had to put back first) in a later part: counted
+/// again they made 500 games "521", and a whole Undo "500 of 521 games back"
+/// (window demonstration 2026-12-27).
+fn each_file_once(
+    steps: &[(usize, &RenameTransaction)],
+) -> Vec<archivefs_core::dat::rename_apply::TransactionEntry> {
+    let every = || steps.iter().flat_map(|(_, step)| step.entries.iter());
+    let mut last: HashMap<&Path, usize> = HashMap::new();
+    for (at, entry) in every().enumerate() {
+        if entry.state != EntryState::Skipped {
+            last.insert(&entry.source_path, at);
+        }
+    }
+    if last.is_empty() {
+        return every().cloned().collect();
+    }
+    every()
+        .enumerate()
+        .filter(|(at, entry)| last.get(entry.source_path.as_path()) == Some(at))
+        .map(|(_, entry)| entry.clone())
+        .collect()
 }
 
 fn attach_games(entries: &mut [HistoryEntry], library: &Library) {

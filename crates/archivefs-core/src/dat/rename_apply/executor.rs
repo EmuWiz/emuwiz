@@ -954,6 +954,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
             started_over = 0;
         }
 
+        super::gate_pause::before_file_change();
         // Mutation window: the rename syscall plus the filesystem
         // confirmation. Nothing else runs while the file is in flight.
         #[cfg(target_os = "linux")]

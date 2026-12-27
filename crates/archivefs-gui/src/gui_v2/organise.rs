@@ -1175,7 +1175,7 @@ fn list_stopped_in(journal: &Path, skip: &[String]) -> Vec<StoppedRun> {
                 // Only a real organisation (games change folder): never a
                 // rename in place or a step of a bulk rename.
                 && archivefs_core::dat::rom_organisation::is_organisation_transaction(t)
-                && archivefs_core::dat::rom_organisation::game_rename::rename_group_of(t).is_none()
+                && archivefs_core::dat::rom_organisation::bulk_request::request_id_of(t).is_none()
                 && t.entries.iter().any(|e| e.source_path.parent() != e.destination_path.parent())
                 // The person has already decided about it.
                 && t.recovery_resolution.is_none()
@@ -1231,10 +1231,19 @@ pub(crate) struct InterruptedRename {
     /// Games EmuWiz was renaming when it stopped: the record cannot say
     /// whether each has its new name or its old one (Undo checks each).
     pub in_flight: usize,
+    /// Its Undo ran and was stopped by something in the way: the games that
+    /// still have their new names.
+    pub undo_stopped: Option<Vec<PathBuf>>,
+    /// The whole rename as it was approved, when it can be finished instead
+    /// of undone (never for an Undo that was interrupted).
+    pub open: Option<archivefs_core::dat::rom_organisation::bulk_request::OpenRequest>,
 }
 
 /// The card's first line for an Undo that was itself interrupted.
 pub(crate) const INTERRUPTED_UNDO: &str = "An Undo of a rename was interrupted.";
+
+/// The card's first line for an Undo that something stopped.
+pub(crate) const STOPPED_UNDO: &str = "An Undo of a rename could not finish.";
 
 /// The general sentence when the journal cannot say which games or saves.
 pub(crate) const INTERRUPTED_RENAME_GENERAL: &str =
@@ -1270,6 +1279,24 @@ pub(crate) fn interrupted_renames(
     };
     // ORACLE F1: a rename in place only, in both halves (an Organise move
     // is listed by Organise Library, where rename_lock sends it).
+    // Window demonstration 2026-12-27: after a restart Rename Games said
+    // nothing of an Undo that another file had stopped; only History did.
+    let still_renamed = |e: &archivefs_core::dat::rename_apply::TransactionEntry| {
+        matches!(
+            e.state,
+            EntryState::Applied | EntryState::RollingBack | EntryState::RollbackFailed
+        )
+    };
+    let undo_stopped = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
+        t.state == T::RollbackFailed
+            && is_rename_in_place(t)
+            && t.recovery_resolution.is_none()
+            && t.entries.iter().any(still_renamed)
+            && !archivefs_core::dat::rom_organisation::bulk_request::undo_left(
+                journal,
+                &t.transaction_id,
+            )
+    };
     let unfinished = |t: &archivefs_core::dat::rename_apply::RenameTransaction| {
         rename_lock(t).is_some_and(|(_, way)| way == WayOut::Card)
             || (is_rename_in_place(t)
@@ -1278,10 +1305,11 @@ pub(crate) fn interrupted_renames(
                 && t.entries
                     .iter()
                     .any(|e| is_game_entry(e) && e.state == EntryState::Planned))
+            || undo_stopped(t)
     };
     // A bulk rename is told once, however many of its steps were left.
     let mut groups_told: std::collections::BTreeSet<String> = Default::default();
-    transactions
+    let mut found: Vec<InterruptedRename> = transactions
         .iter()
         .filter(|t| {
             unfinished(t)
@@ -1308,6 +1336,7 @@ pub(crate) fn interrupted_renames(
             let left: Vec<_> = batches.iter().filter(|b| unfinished(b)).collect();
             let entries = || batches.iter().flat_map(|b| b.entries.iter());
             let undo_interrupted = left.iter().any(|b| b.state == T::RollingBack);
+            let stopped = !undo_interrupted && left.iter().any(|b| undo_stopped(b));
             let finished_renamed = batches
                 .iter()
                 .filter(|b| !unfinished(b))
@@ -1317,10 +1346,27 @@ pub(crate) fn interrupted_renames(
             InterruptedRename {
                 line: if undo_interrupted {
                     INTERRUPTED_UNDO.into()
+                } else if stopped {
+                    STOPPED_UNDO.into()
                 } else {
                     interrupted_rename_line(&batches)
                 },
                 undo_interrupted,
+                undo_stopped: stopped.then(|| {
+                    let mut files: Vec<PathBuf> = entries()
+                        .filter(|e| is_game_entry(e) && still_renamed(e))
+                        .map(|e| e.destination_path.clone())
+                        .collect();
+                    if files.is_empty() {
+                        // Every game is back; saves of some are not.
+                        files.extend(
+                            entries()
+                                .filter(|e| still_renamed(e))
+                                .map(|e| e.destination_path.clone()),
+                        );
+                    }
+                    files
+                }),
                 finished_renamed,
                 transaction_id: t.transaction_id.clone(),
                 batches: left.iter().map(|b| b.transaction_id.clone()).collect(),
@@ -1342,9 +1388,47 @@ pub(crate) fn interrupted_renames(
                     .flatten()
                     .max()
                     .unwrap_or(t.created_at_unix),
+                open: None,
             }
         })
-        .collect()
+        .collect();
+    // What can be finished: with the stopped part it belongs to, or on its own
+    // (the run was cancelled between parts, or some games were left out).
+    for open in archivefs_core::dat::rom_organisation::bulk_request::open_requests(journal, read) {
+        if let Some(rename) = found
+            .iter_mut()
+            .find(|rename| open.parts.contains(&rename.transaction_id))
+        {
+            if !rename.undo_interrupted && rename.undo_stopped.is_none() {
+                rename.open = Some(open);
+            }
+            continue;
+        }
+        let parts: Vec<_> = transactions
+            .iter()
+            .filter(|t| open.parts.contains(&t.transaction_id))
+            .collect();
+        let with_games = parts.iter().find(|t| t.applied_count() > 0);
+        found.push(InterruptedRename {
+            transaction_id: with_games.map_or_else(String::new, |t| t.transaction_id.clone()),
+            line: String::new(),
+            batches: Vec::new(),
+            renamed: open.renamed,
+            not_reached: open.left,
+            stopped_at_unix: parts
+                .iter()
+                .flat_map(|t| t.entries.iter())
+                .filter_map(|e| e.applied_at_unix)
+                .max()
+                .unwrap_or(open.created_at_unix),
+            undo_interrupted: false,
+            undo_stopped: None,
+            finished_renamed: open.renamed,
+            in_flight: 0,
+            open: Some(open),
+        });
+    }
+    found
 }
 
 /// What the journal can say about an interrupted rename. Counts only what it
@@ -2523,7 +2607,12 @@ mod tests {
         assert_eq!(batches, vec!["1766000000040-step2", "1766000000041-step3"]);
         assert_eq!(found[0].renamed, 2);
         let words = super::super::rename_by_rule::interrupted_choice_words(&found[0]);
-        assert!(words.contains("2 games have the new names"), "{words}");
+        // How many are done is said once, by the line about Resume.
+        let open = found[0].open.as_ref().unwrap();
+        assert!(open.left > 0, "{open:?}");
+        let offer = super::super::rename_by_rule::resume::offer_words(open);
+        assert!(offer.contains(" still to do."), "{offer}");
+        assert!(!words.contains("new names"), "{words}");
         assert!(words.contains("the old names come back"), "{words}");
         assert!(
             words.contains("UTC"),

@@ -1287,6 +1287,45 @@ pub fn rollback_organisation_transaction(
     cancel: &AtomicBool,
     master_root: &Path,
 ) -> Result<OrganisationRollbackOutcome, String> {
+    // An Undo the person chose: from its start the rename is not offered for
+    // finishing any more; when no game went back (refused, or every game was
+    // held) and some still have their new names, it is again. The put-back of
+    // a run that failed is part of that run and decides nothing.
+    let open = super::bulk_request::close_for_undo(journal_dir, transaction)?;
+    let put_back = |transaction: &RenameTransaction| {
+        transaction
+            .entries
+            .iter()
+            .filter(|entry| entry.state == crate::dat::rename_apply::model::EntryState::RolledBack)
+            .count()
+    };
+    let before = put_back(transaction);
+    let result = rollback_organisation_transaction_leaving(
+        transaction,
+        journal_dir,
+        cancel,
+        master_root,
+        &BTreeSet::new(),
+    );
+    if let Some(request) = open
+        && put_back(transaction) == before
+        && super::bulk_request::any_renamed(journal_dir, &request.id)
+    {
+        let _ = request.save(journal_dir);
+    }
+    result
+}
+
+/// [`rollback_organisation_transaction`] of only some games: every entry whose
+/// new path is in `leave` stays exactly as it is, renamed and covered by a
+/// later Undo. `leave` holds whole games (a game, its saves and its set).
+pub(crate) fn rollback_organisation_transaction_leaving(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    master_root: &Path,
+    leave: &BTreeSet<PathBuf>,
+) -> Result<OrganisationRollbackOutcome, String> {
     // Two Undos of the same transaction (a double click, or two windows) must
     // not race each other's journal fence and seal: both could fail closed and
     // leave a healthy transaction needing a reviewed recovery. The second waits
@@ -1342,6 +1381,33 @@ pub fn rollback_organisation_transaction(
         transaction,
         &super::game_rename::live_save_locations(),
     )?;
+    if !leave.is_empty() {
+        // Nothing of a game that stays is looked after here: its newer saves
+        // are its next Undo's to carry.
+        let staying: BTreeSet<&Path> = transaction
+            .entries
+            .iter()
+            .filter(|entry| leave.contains(&entry.destination_path))
+            .flat_map(|entry| {
+                [
+                    entry.source_path.as_path(),
+                    entry.destination_path.as_path(),
+                ]
+            })
+            .collect();
+        first_save.carry.retain(|save| {
+            save.unknown
+                .get(crate::database::organisation_paths::SAVE_KEY)
+                .and_then(|value| value.get("game"))
+                .and_then(|value| value.as_str())
+                .is_none_or(|game| !staying.contains(Path::new(game)))
+        });
+        first_save
+            .refresh
+            .retain(|(save, _, _)| !leave.contains(save));
+        first_save.held.retain(|held| !leave.contains(&held.game));
+        first_save.keep.extend(leave.iter().cloned());
+    }
     if !first_save.carry.is_empty() || !first_save.refresh.is_empty() {
         carry_newer_saves_into_journal(transaction, journal_dir, &mut first_save)?;
     }
@@ -1781,7 +1847,7 @@ fn refuse_to_separate_a_game_from_its_saves(
 
 /// A directory EmuWiz may remove on rollback (only when it created it and it
 /// is empty): one or two safe components beneath the master ROM root.
-fn is_owned_platform_directory(directory: &Path, master_root: &Path) -> bool {
+pub(super) fn is_owned_platform_directory(directory: &Path, master_root: &Path) -> bool {
     owned_depth(directory, master_root).is_some()
 }
 

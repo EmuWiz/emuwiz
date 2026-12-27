@@ -1,0 +1,413 @@
+//! Empty folders in the game library: what is really empty, why the others
+//! that look empty stay, and a removal the person can undo.
+//!
+//! Looking changes nothing. A removal takes only the folders the person chose
+//! from that look, checks each again at the last moment and uses `rmdir`,
+//! which the system itself refuses for a folder that holds anything. Undo
+//! makes the folders again.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+/// Why a folder without games in it stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum KeptBecause {
+    LibraryRoot,
+    OtherDrive,
+    Link,
+    HiddenFiles,
+    SavesOrEmulator,
+    Unreadable,
+}
+
+impl KeptBecause {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::LibraryRoot => "it is one of your library folders",
+            Self::OtherDrive => "a drive or an archive is connected there",
+            Self::Link => "it is a link to another folder",
+            Self::HiddenFiles => "it is hidden or holds hidden files",
+            Self::SavesOrEmulator => "it belongs to saves or an emulator",
+            Self::Unreadable => "EmuWiz may not look inside it",
+        }
+    }
+}
+
+/// A folder with nothing in it but other such folders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmptyFolder {
+    pub path: PathBuf,
+    /// Directly in a library folder: perhaps a system's folder waiting for
+    /// its first game, so it is not chosen beforehand.
+    pub top_level: bool,
+    device: u64,
+    inode: u64,
+    mode: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The folder inside before the one around it.
+    pub empty: Vec<EmptyFolder>,
+    pub kept: Vec<(PathBuf, KeptBecause)>,
+    pub looked_at: usize,
+    pub stopped: bool,
+}
+
+/// Folder names that hold saves, states or an emulator's own files.
+const NOT_GAMES: [&str; 16] = [
+    "save",
+    "saves",
+    "savedata",
+    "savefiles",
+    "savestates",
+    "states",
+    "sram",
+    "memcard",
+    "memcards",
+    "memorycards",
+    "bios",
+    "system",
+    "firmware",
+    "nand",
+    "config",
+    "profile",
+];
+
+fn is_saves_or_emulator(path: &Path, protected: &[PathBuf]) -> bool {
+    let name: String = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    NOT_GAMES.contains(&name.as_str())
+        || protected
+            .iter()
+            // The folder itself, one inside it, or one around it.
+            .any(|other| path.starts_with(other) || other.starts_with(path))
+}
+
+struct Look<'a> {
+    roots: BTreeSet<PathBuf>,
+    protected: &'a [PathBuf],
+    mounts: BTreeSet<PathBuf>,
+    cancel: &'a AtomicBool,
+    progress: &'a dyn Fn(usize),
+    found: Found,
+}
+
+/// Looks through the library folders `roots`. `protected`: the folders where
+/// saves and emulators are kept. Links are never followed and other drives or
+/// mounted archives never entered.
+pub fn find(
+    roots: &[PathBuf],
+    protected: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize),
+) -> Found {
+    let resolved = |paths: &[PathBuf]| -> Vec<PathBuf> {
+        paths
+            .iter()
+            .flat_map(|path| [Some(path.clone()), std::fs::canonicalize(path).ok()])
+            .flatten()
+            .collect()
+    };
+    let protected = resolved(protected);
+    let mut look = Look {
+        roots: resolved(roots).into_iter().collect(),
+        protected: &protected,
+        mounts: mount_points(),
+        cancel,
+        progress,
+        found: Found::default(),
+    };
+    let mut seen = BTreeSet::new();
+    for root in roots {
+        let Ok(root) = std::fs::canonicalize(root) else {
+            look.found
+                .kept
+                .push((root.clone(), KeptBecause::Unreadable));
+            continue;
+        };
+        // A library folder inside another one is reached from that one.
+        if roots
+            .iter()
+            .filter_map(|other| std::fs::canonicalize(other).ok())
+            .any(|other| other != root && root.starts_with(&other))
+            || !seen.insert(root.clone())
+        {
+            continue;
+        }
+        look.folder(&root, 0);
+    }
+    look.found
+}
+
+fn mount_points() -> BTreeSet<PathBuf> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(|point| {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(
+                crate::catalogue_health::unescape_mount_field(point),
+            ))
+        })
+        .collect()
+}
+
+const DEEPEST: usize = 64;
+
+impl Look<'_> {
+    /// Whether the folder can go; notes it, or why it stays.
+    fn folder(&mut self, folder: &Path, depth: usize) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.cancel.load(Ordering::Relaxed) {
+            self.found.stopped = true;
+            return false;
+        }
+        self.found.looked_at += 1;
+        (self.progress)(self.found.looked_at);
+        let Ok(before) = std::fs::symlink_metadata(folder) else {
+            return false;
+        };
+        let entries: Result<Vec<_>, _> = match std::fs::read_dir(folder) {
+            Ok(entries) => entries.collect(),
+            Err(error) => Err(error),
+        };
+        let Ok(entries) = entries else {
+            self.keep(folder, KeptBecause::Unreadable);
+            return false;
+        };
+        let (mut files, mut hidden, mut all_go) = (false, false, true);
+        for entry in entries {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                all_go = false;
+                continue;
+            };
+            if kind.is_symlink() {
+                all_go = false;
+                if path.is_dir() {
+                    self.keep(&path, KeptBecause::Link);
+                }
+                files = true;
+            } else if kind.is_dir() {
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    self.keep(&path, KeptBecause::HiddenFiles);
+                    all_go = false;
+                    continue;
+                }
+                let other_drive = self.mounts.contains(&path)
+                    || std::fs::symlink_metadata(&path)
+                        .is_ok_and(|inside| inside.dev() != before.dev());
+                if other_drive {
+                    self.keep(&path, KeptBecause::OtherDrive);
+                    all_go = false;
+                } else if depth >= DEEPEST || !self.folder(&path, depth + 1) {
+                    all_go = false;
+                }
+            } else if entry.file_name().to_string_lossy().starts_with('.') {
+                hidden = true;
+            } else {
+                files = true;
+            }
+        }
+        if self.found.stopped || files || !all_go {
+            return false;
+        }
+        let why = if hidden {
+            Some(KeptBecause::HiddenFiles)
+        } else if self.roots.contains(folder) {
+            Some(KeptBecause::LibraryRoot)
+        } else if is_saves_or_emulator(folder, self.protected) {
+            Some(KeptBecause::SavesOrEmulator)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.keep(folder, why);
+            return false;
+        }
+        self.found.empty.push(EmptyFolder {
+            path: folder.to_path_buf(),
+            top_level: folder
+                .parent()
+                .is_some_and(|parent| self.roots.contains(parent)),
+            device: before.dev(),
+            inode: before.ino(),
+            mode: before.mode() & 0o7777,
+        });
+        true
+    }
+
+    fn keep(&mut self, folder: &Path, why: KeptBecause) {
+        self.found.kept.push((folder.to_path_buf(), why));
+    }
+}
+
+/// One removal, as recorded for its Undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removal {
+    pub id: String,
+    pub at_unix: i64,
+    /// The folder inside before the one around it.
+    pub folders: Vec<EmptyFolder>,
+    pub undone: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub done: Vec<PathBuf>,
+    /// Left as they were, each with why.
+    pub left: Vec<(PathBuf, String)>,
+}
+
+fn records(journal_dir: &Path) -> PathBuf {
+    let mut name = journal_dir.file_name().unwrap_or_default().to_os_string();
+    name.push("-empty-folders");
+    journal_dir.with_file_name(name)
+}
+
+fn save(journal_dir: &Path, removal: &Removal) -> Result<(), String> {
+    let folder = records(journal_dir);
+    let text = serde_json::to_string_pretty(removal).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    crate::atomic_write_text(&folder.join(format!("{}.json", removal.id)), &text)
+        .map_err(|error| error.to_string())
+}
+
+/// Every removal on record, the newest first.
+pub fn removals(journal_dir: &Path) -> Vec<Removal> {
+    let mut found: Vec<Removal> = std::fs::read_dir(records(journal_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+        .filter_map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok())
+        .collect();
+    found.sort_by(|a, b| (b.at_unix, &b.id).cmp(&(a.at_unix, &a.id)));
+    found
+}
+
+/// Another change to the library that is going on now would find a folder it
+/// just made (or is about to use) gone.
+fn nothing_else_runs(journal_dir: &Path) -> Result<(), String> {
+    crate::dat::rename_apply::writer_gate::check()?;
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    if journals.iter().any(|journal| {
+        crate::dat::rename_apply::journal::is_transaction_live(journal_dir, &journal.transaction_id)
+    }) {
+        return Err("EmuWiz is renaming or moving games now. Nothing was changed. Try again when that is done.".into());
+    }
+    Ok(())
+}
+
+/// Removes the folders of `chosen`, each checked again just before. The
+/// record for Undo is written first.
+pub fn remove(
+    journal_dir: &Path,
+    chosen: &[EmptyFolder],
+    cancel: &AtomicBool,
+) -> Result<Outcome, String> {
+    nothing_else_runs(journal_dir)?;
+    let at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let mut folders = chosen.to_vec();
+    // The deepest first, whatever order they were chosen in.
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.path.components().count()));
+    let mut removal = Removal {
+        id: crate::dat::rename_apply::journal::new_transaction_id(at_unix),
+        at_unix: i64::try_from(at_unix).unwrap_or(i64::MAX),
+        folders,
+        undone: false,
+    };
+    save(journal_dir, &removal).map_err(|why| {
+        format!("EmuWiz could not write down what it would remove ({why}), so nothing was changed.")
+    })?;
+    let mounts = mount_points();
+    let mut outcome = Outcome::default();
+    for folder in &removal.folders {
+        if cancel.load(Ordering::Relaxed) {
+            outcome.left.push((folder.path.clone(), "stopped".into()));
+            continue;
+        }
+        match remove_one(folder, &mounts) {
+            Ok(()) => outcome.done.push(folder.path.clone()),
+            Err(why) => outcome.left.push((folder.path.clone(), why)),
+        }
+    }
+    removal
+        .folders
+        .retain(|folder| outcome.done.contains(&folder.path));
+    removal.undone = removal.folders.is_empty();
+    // Not written: the record still names every folder, and Undo leaves those
+    // that are there alone.
+    let _ = save(journal_dir, &removal);
+    Ok(outcome)
+}
+
+fn remove_one(folder: &EmptyFolder, mounts: &BTreeSet<PathBuf>) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let now =
+        std::fs::symlink_metadata(&folder.path).map_err(|_| "it is no longer there".to_string())?;
+    if !now.is_dir()
+        || (now.dev(), now.ino()) != (folder.device, folder.inode)
+        || mounts.contains(&folder.path)
+    {
+        return Err("it is no longer the folder that was checked".into());
+    }
+    std::fs::remove_dir(&folder.path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::DirectoryNotEmpty => "something is in it now".into(),
+        _ => error.to_string(),
+    })
+}
+
+/// Makes the folders of removal `id` again. One that is there already is left
+/// as it is; nothing is ever replaced.
+pub fn undo(journal_dir: &Path, id: &str) -> Result<Outcome, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut removal = removals(journal_dir)
+        .into_iter()
+        .find(|removal| removal.id == id && !removal.undone)
+        .ok_or("That removal is no longer on record, or was already undone.")?;
+    nothing_else_runs(journal_dir)?;
+    let mut outcome = Outcome::default();
+    let mut modes = BTreeMap::new();
+    // The folder around first.
+    for folder in removal.folders.iter().rev() {
+        match std::fs::create_dir(&folder.path) {
+            Ok(()) => {
+                modes.insert(&folder.path, folder.mode);
+                outcome.done.push(folder.path.clone());
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && folder.path.is_dir() =>
+            {
+                outcome.done.push(folder.path.clone());
+            }
+            Err(error) => outcome.left.push((folder.path.clone(), error.to_string())),
+        }
+    }
+    // Rights last: a folder that may not be written to still gets its own.
+    for (path, mode) in modes.into_iter().rev() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    if outcome.left.is_empty() {
+        removal.undone = true;
+        save(journal_dir, &removal)?;
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+#[path = "empty_folders_tests.rs"]
+mod tests;

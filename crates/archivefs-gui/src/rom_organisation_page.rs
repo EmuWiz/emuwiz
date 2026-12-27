@@ -1684,6 +1684,21 @@ impl RomOrganisationPageState {
             Some(root) => root,
             None => match recorded_organisation_root(&transaction) {
                 Ok(root) => root,
+                // A rename in place needs no library folder: its Undo is the
+                // one of Rename Games, which proves each file itself (its
+                // saves lie outside the recorded folder anyway).
+                Err(_)
+                    if archivefs_core::dat::rom_organisation::game_rename::is_rename_in_place(
+                        &transaction,
+                    ) && matches!(
+                        transaction.state,
+                        archivefs_core::dat::rename_apply::model::TransactionState::Applied
+                            | archivefs_core::dat::rename_apply::model::TransactionState::RollbackFailed
+                    ) =>
+                {
+                    self.rollback_bulk_rename(transaction);
+                    return;
+                }
                 Err(reason) => {
                     self.applied = Some(transaction);
                     self.error = Some(format!(
@@ -1847,7 +1862,8 @@ impl RomOrganisationPageState {
 }
 
 impl RomOrganisationPageState {
-    /// Undo of a whole bulk rename, last step first, from the sealed journals.
+    /// Undo of a whole bulk rename, last step first, from the sealed journals
+    /// (or of a rename that was one step, which records no group).
     fn rollback_bulk_rename(
         &mut self,
         transaction: archivefs_core::dat::rename_apply::RenameTransaction,
@@ -1861,7 +1877,10 @@ impl RomOrganisationPageState {
         let group = rename_group_of(&transaction).map(|group| group.id);
         let steps = || {
             let mut steps = list_journals(&journal).0;
-            steps.retain(|other| rename_group_of(other).map(|g| g.id) == group);
+            steps.retain(|other| match &group {
+                Some(id) => rename_group_of(other).is_some_and(|g| g.id == *id),
+                None => other.transaction_id == transaction.transaction_id,
+            });
             steps
         };
         let before = steps();
@@ -3015,12 +3034,27 @@ pub(crate) fn recorded_organisation_root(
                 return Err("a folder in this change now leads outside the recorded folder");
             }
         }
-        if entry.state == EntryState::Applied {
-            let same_file = std::fs::symlink_metadata(&entry.destination_path).is_ok_and(|now| {
+        let same_file_at = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|now| {
                 entry.identity.ino != 0
                     && now.ino() == entry.identity.ino
                     && now.dev() == entry.identity.dev
-            });
+            })
+        };
+        // An Undo that something stopped leaves its file recorded as being
+        // put back, at one of its two names. The very same file proves the
+        // folder as well as a renamed one; one that is not there proves
+        // nothing (window demonstration 2026-12-27: with every other game
+        // back, History refused to finish the Undo).
+        if matches!(
+            entry.state,
+            EntryState::RollingBack | EntryState::RollbackFailed
+        ) && (same_file_at(&entry.destination_path) || same_file_at(&entry.source_path))
+        {
+            proven += 1;
+        }
+        if entry.state == EntryState::Applied {
+            let same_file = same_file_at(&entry.destination_path);
             if !same_file
                 && let Some(reason) = archivefs_core::dat::rename_apply::unproven_drive(entry)
             {

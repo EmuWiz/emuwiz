@@ -6,7 +6,7 @@
 //! duplicated; genuinely new limits are defined and documented here.
 
 use crate::game_identity::MAX_ARCHIVE_MEMBERS;
-use crate::identity_source::hashing::{HASH_CHUNK_BYTES, MAX_AUTOMATIC_HASH_BYTES};
+use crate::identity_source::hashing::{HASH_CHUNK_BYTES, HashAllowance, MAX_AUTOMATIC_HASH_BYTES};
 
 /// Per-member streamed hash chunk size. Reused from the loose-file hasher so
 /// memory stays flat regardless of member size.
@@ -170,6 +170,26 @@ pub struct ArchiveLimits {
     pub max_encoded_header_decode_millis: u64,
 }
 
+impl ArchiveLimits {
+    /// The default limits with the size of what is read set by `allowance`.
+    /// Only sizes change: the compression ratio, the number of members, the
+    /// headers and the memory a decoder may use protect the computer from a
+    /// hostile archive, whoever asked for the check.
+    pub fn allowing(allowance: HashAllowance) -> Self {
+        let defaults = Self::default();
+        if allowance == HashAllowance::automatic() {
+            return defaults;
+        }
+        let maximum = allowance.maximum().unwrap_or(u64::MAX);
+        Self {
+            max_member_logical_bytes: maximum,
+            max_archive_logical_bytes: maximum.max(defaults.max_archive_logical_bytes),
+            max_solid_decode_bytes: maximum.max(defaults.max_solid_decode_bytes),
+            ..defaults
+        }
+    }
+}
+
 impl Default for ArchiveLimits {
     fn default() -> Self {
         Self {
@@ -205,6 +225,25 @@ mod tests {
             assert_eq!(with_commas(number), text);
         }
         assert!(too_many_files().contains("4,096"));
+    }
+
+    #[test]
+    fn a_check_somebody_asked_for_lifts_sizes_and_no_other_protection() {
+        let (plain, asked) = (
+            ArchiveLimits::default(),
+            ArchiveLimits::allowing(HashAllowance::asked()),
+        );
+        assert_eq!(asked.max_member_logical_bytes, u64::MAX);
+        assert_eq!(
+            ArchiveLimits {
+                max_member_logical_bytes: plain.max_member_logical_bytes,
+                max_archive_logical_bytes: plain.max_archive_logical_bytes,
+                max_solid_decode_bytes: plain.max_solid_decode_bytes,
+                ..asked
+            },
+            plain
+        );
+        assert_eq!(ArchiveLimits::allowing(HashAllowance::automatic()), plain);
     }
 
     #[test]

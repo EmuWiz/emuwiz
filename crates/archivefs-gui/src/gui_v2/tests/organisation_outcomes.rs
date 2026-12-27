@@ -752,6 +752,19 @@ fn undo_without_a_configured_folder_recovers_through_the_verified_recorded_folde
         crate::rom_organisation_page::recorded_organisation_root(&transaction),
         Ok(fixture.root.clone())
     );
+    // An Undo that was stopped: one game back, the other caught on its way.
+    let mut stopped = transaction.clone();
+    stopped.entries[0].state = EntryState::RolledBack;
+    stopped.entries[1].state = EntryState::RollingBack;
+    assert_eq!(
+        crate::rom_organisation_page::recorded_organisation_root(&stopped),
+        Ok(fixture.root.clone())
+    );
+    stopped.entries[1].identity.ino += 1;
+    assert!(
+        crate::rom_organisation_page::recorded_organisation_root(&stopped).is_err(),
+        "another file proves nothing"
+    );
     let id = undo_without_a_folder(&mut app);
     assert_eq!(
         app.activity.jobs[&id].phase,
