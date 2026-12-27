@@ -3045,3 +3045,93 @@ fn an_iigs_list_verifies_only_apple_iigs_and_survives_the_move_and_its_undo() {
         .unwrap();
     assert_eq!(kept, 1);
 }
+
+/// The library-sized work of a preview is done once per set (`LibraryView`)
+/// and the set's rows are looked up by id. A set inside a library that holds
+/// other rows must give exactly what a scan of every row gives for those
+/// rows: the same eligible games and the same exclusions, in library order,
+/// with a row that is no longer in the library reported last.
+#[test]
+fn a_set_looked_up_by_id_gets_what_a_full_scan_gets_for_its_rows() {
+    let f = Fixture::new();
+    f.add(1, "a.tap", Some(b"one"), Some("ZX Spectrum"));
+    f.add(2, "b.tap", Some(b"two"), Some("ZX Spectrum"));
+    f.add(3, "c.tap", None, Some("ZX Spectrum"));
+    f.add(4, "d.tap", Some(b"four"), Some("Game Boy"));
+    f.add(5, "e.tap", Some(b"five"), None);
+    // The set: games 3 and 1 (asked for out of order), game 4 (another
+    // system) and game 99 (not in the library). Games 2 and 5 are rows of
+    // the library outside the set.
+    let set: BTreeMap<i64, PathBuf> = [
+        (3, f.root.join("c.tap")),
+        (1, f.root.join("a.tap")),
+        (4, f.root.join("d.tap")),
+        (99, f.root.join("gone.tap")),
+    ]
+    .into_iter()
+    .collect();
+    let rows = Database::open_read_only(&f.db)
+        .unwrap()
+        .load_archives()
+        .unwrap();
+    let view = LibraryView::new(&rows);
+    let by_id = preview_rows_verification_in(
+        f.resolved(),
+        f.db.clone(),
+        "ZX Spectrum".into(),
+        set.clone(),
+        BTreeSet::new(),
+        &view,
+    )
+    .unwrap();
+    // Reference: the whole library scanned (the platform population), read
+    // for the same four paths only.
+    let scan = f.preview();
+    let in_set = |path: &Path| set.values().any(|chosen| chosen == path);
+    let reason_of = |preview: &VerificationPreview, path: &Path| {
+        preview
+            .exclusions
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.reason.clone())
+    };
+    // The same games are eligible, none from outside the set.
+    let from_set: BTreeSet<&Path> = by_id.eligible_paths().collect();
+    let from_scan: BTreeSet<&Path> = scan.eligible_paths().filter(|p| in_set(p)).collect();
+    assert_eq!(from_set, from_scan);
+    assert_eq!(from_set, BTreeSet::from([f.root.join("a.tap").as_path()]));
+    // The same reason for the rows both can see.
+    assert_eq!(
+        reason_of(&by_id, &f.root.join("c.tap")),
+        reason_of(&scan, &f.root.join("c.tap"))
+    );
+    assert_eq!(
+        reason_of(&by_id, &f.root.join("c.tap")).as_deref(),
+        Some("Unavailable file")
+    );
+    // Order: library order for the rows found, the missing row last, and
+    // nothing from the rows outside the set.
+    let order: Vec<(PathBuf, String)> = by_id
+        .exclusions
+        .iter()
+        .map(|e| (e.path.clone(), e.reason.clone()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (f.root.join("c.tap"), "Unavailable file".to_string()),
+            (
+                f.root.join("d.tap"),
+                "No longer assigned to ZX Spectrum".to_string()
+            ),
+            (
+                f.root.join("gone.tap"),
+                "No longer in the library".to_string()
+            ),
+        ]
+    );
+    // Four rows of the set were looked at (a, c, d and the one gone); the
+    // library's other rows, 2 and 5, were not.
+    assert_eq!(by_id.selected_games, 4);
+    assert_eq!(by_id.eligible_games, 1);
+}
