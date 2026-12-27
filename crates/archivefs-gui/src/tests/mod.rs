@@ -1566,6 +1566,8 @@ fn skipped_files_summary(
 ) -> ScanPersistSummary {
     ScanPersistSummary {
         changed_during_scan: Vec::new(),
+        folder_links_not_followed: Vec::new(),
+        system_folder_links_away: Vec::new(),
         arcade_check_note: None,
         scummvm: Default::default(),
         scan_run_id: 1,

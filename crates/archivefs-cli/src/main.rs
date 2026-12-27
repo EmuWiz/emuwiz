@@ -8901,6 +8901,8 @@ mod tests {
     fn library_scan_report_shows_each_stored_skip_reason_apart() {
         let summary = ScanPersistSummary {
             changed_during_scan: Vec::new(),
+            folder_links_not_followed: Vec::new(),
+            system_folder_links_away: Vec::new(),
             arcade_check_note: None,
             scummvm: Default::default(),
             scan_run_id: 211,

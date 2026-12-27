@@ -3473,6 +3473,8 @@ fn collection_discovery_panel_speaks_plain_language_not_internal_type_names() {
 
     let summary = ScanPersistSummary {
         changed_during_scan: Vec::new(),
+        folder_links_not_followed: Vec::new(),
+        system_folder_links_away: Vec::new(),
         arcade_check_note: None,
         scummvm: Default::default(),
         scan_run_id: 1,

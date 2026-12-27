@@ -905,6 +905,8 @@ fn heuristic_and_unknown_provenance_are_clear_and_never_show_raw_sources() {
 fn scan_completion_and_activity_use_every_truthful_non_overlapping_count() {
     let summary = ScanPersistSummary {
         changed_during_scan: Vec::new(),
+        folder_links_not_followed: Vec::new(),
+        system_folder_links_away: Vec::new(),
         arcade_check_note: None,
         scummvm: Default::default(),
         scan_run_id: 42,
@@ -1079,6 +1081,8 @@ fn skipped_files_window_redirects_to_collection_discovery_instead_of_duplicating
     };
     let summary = ScanPersistSummary {
         changed_during_scan: Vec::new(),
+        folder_links_not_followed: Vec::new(),
+        system_folder_links_away: Vec::new(),
         arcade_check_note: None,
         scummvm: Default::default(),
         scan_run_id: 1,
