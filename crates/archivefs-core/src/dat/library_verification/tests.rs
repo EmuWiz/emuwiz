@@ -367,6 +367,30 @@ fn a_save_of_chosen_games_compares_only_the_games_it_saves() {
             .is_empty()
     );
 
+    // A saved game moved to another system, or its recorded place changed
+    // (same id): refused, and nothing is saved.
+    for change in [
+        "UPDATE platform_assignments SET platform = 'Amiga' WHERE archive_id = 1",
+        "UPDATE archives SET absolute_path_cached = CAST('/elsewhere/a.tap' AS BLOB) WHERE id = 1",
+    ] {
+        let f = fixture();
+        let preview = rows_preview(&f);
+        sql(&f, change);
+        let refusal = run(preview).unwrap_err();
+        assert!(
+            refusal.contains("Library membership changed"),
+            "{change}: {refusal}"
+        );
+        assert!(
+            Database::open_or_create(&f.db)
+                .unwrap()
+                .library_dat_identities_for_item(1)
+                .unwrap()
+                .is_empty(),
+            "{change}"
+        );
+    }
+
     // Another game comes to share a saved game's place: refused.
     let f = fixture();
     let preview = rows_preview(&f);
