@@ -915,6 +915,14 @@ fn a_failed_undo_stays_on_the_page_after_hide_this() {
         super::super::organise::interrupted_renames(&journal(&f), &journals).len()
     };
     assert_eq!(offer(), 0);
+    // Pressed again, it is offered again, also when that Undo was refused
+    // before it wrote anything.
+    let id = &offered[0].batches[0];
+    let lock = std::fs::File::create(journal(&f).join(format!("{id}.live"))).unwrap();
+    lock.lock().unwrap();
+    undo_until_retroarch_closed(&mut state);
+    drop(lock);
+    assert_eq!(offer(), 1);
     undo_until_retroarch_closed(&mut state);
     assert!(state.undo_unfinished);
     assert_eq!(offer(), 1);

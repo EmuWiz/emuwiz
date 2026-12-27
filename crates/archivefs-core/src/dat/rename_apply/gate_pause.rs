@@ -190,8 +190,13 @@ pub(super) fn may_wait() -> bool {
 /// The caller holds no library transaction, and checks again whatever it is
 /// about to move.
 pub(super) fn wait_until_open() -> bool {
+    open_or_refused().is_ok()
+}
+
+/// [`wait_until_open`], with the gate's refusal when it stays closed. An open
+/// gate is looked at again only every two seconds, so asking is cheap.
+pub(super) fn open_or_refused() -> Result<(), crate::ArchiveFsError> {
     retry_while_gate_closed(|| super::writer_gate::check().map_err(crate::ArchiveFsError::Config))
-        .is_ok()
 }
 
 /// Test seam: called before each journal checkpoint.

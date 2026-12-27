@@ -3372,6 +3372,13 @@ fn undo_one(
                         && entry.state != crate::dat::rename_apply::model::EntryState::Planned
                 })
                 .count();
+            if left == 0 {
+                return Err(format!(
+                    "Every file is back under its old name, but this Undo is not finished. Press Undo again to finish it. It stopped because {}.{}",
+                    cause.words.trim_end_matches('.'),
+                    cause.technical()
+                ));
+            }
             return Err(format!(
                 "Partly undone: {} {} back under {} old {}; {} still {} the new {}. Press Undo again to put {} back. It stopped because {}.{}",
                 count(back, "file", "files"),
@@ -3632,6 +3639,9 @@ fn undo_group(
             .filter(|journal| !never_changed(journal))
             .collect(),
     };
+    for journal in &targets {
+        super::bulk_request::take_up_undo(journal_dir, &journal.transaction_id);
+    }
     let moved: Vec<String> = targets
         .iter()
         .flat_map(|journal| planned_but_already_moved(journal))

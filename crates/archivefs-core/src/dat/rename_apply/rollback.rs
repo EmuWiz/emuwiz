@@ -1285,6 +1285,12 @@ fn rollback_transaction_inner(
         // checkpoint below refuses as it always did.
         if open.hold.is_none() && !windowed.contains(&index) {
             super::gate_pause::wait_until_open();
+        } else if open.lead.is_none() {
+            // Between two games of a window nothing is written, so nothing
+            // else would notice an EmuWiz that could rewrite the record: no
+            // further game moves while one is there. Recovery finds on the
+            // disk what is back already.
+            super::gate_pause::open_or_refused().map_err(|error| error.to_string())?;
         }
 
         // A refusal here changed nothing: the entry is reported, a set already

@@ -117,6 +117,16 @@ pub fn leave_undo(journal_dir: &Path, id: &str) -> std::io::Result<()> {
     std::fs::write(mark, b"")
 }
 
+/// Undo was pressed again: whatever becomes of it, it is offered again.
+pub(super) fn take_up_undo(journal_dir: &Path, id: &str) {
+    if let Some(mark) = undo_left_mark(journal_dir, id)
+        && let Err(error) = std::fs::remove_file(&mark)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("{}: {error}", mark.display());
+    }
+}
+
 /// Whether [`leave_undo`] was chosen for this Undo. One pressed again since
 /// (its journal is newer) is not left.
 pub fn undo_left(journal_dir: &Path, id: &str) -> bool {
