@@ -9505,7 +9505,9 @@ impl Database {
     ) -> Result<Vec<PersistedArchive>> {
         let select = ARCHIVE_SELECT.replace("a.identity_report_json", "NULL");
         let wanted = serde_json::to_string(ids)
-            .map_err(|error| db_error("failed to list the games to look up", error))?;
+            .map_err(|error| {
+                ArchiveFsError::Database(format!("failed to list the games to look up: {error}"))
+            })?;
         let mut stmt = self
             .connection
             .prepare(&format!(
