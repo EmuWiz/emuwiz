@@ -358,7 +358,8 @@ pub fn record_romm_predictions(
         .filter(|p| p.outcome == continuity::Outcome::Continues)
         .count();
     let mut line = format!(
-        "RomM (predicted, nothing sent to RomM): {kept} of {} entr{} kept at RomM's next scan; History confirms it after the next import of RomM's records.",
+        "RomM (predicted, nothing sent to RomM, from its list as EmuWiz read it on {}): {kept} of {} entr{} kept at RomM's next scan; History confirms it after the next import of RomM's records.",
+        continuity::read_on(cache.imported_at_unix_seconds),
         predictions.len(),
         if predictions.len() == 1 { "y" } else { "ies" }
     );
@@ -377,6 +378,14 @@ pub fn record_romm_predictions(
         ));
     }
     Some(line)
+}
+
+/// When EmuWiz last read RomM's list; `None` when it never did.
+pub fn romm_list_read_at() -> Option<i64> {
+    use crate::identity_source::cache::IdentityCacheLocation;
+    use crate::identity_source::model::IdentityProvider;
+    let root = crate::identity_source::settings::default_identity_root().ok()?;
+    IdentityCacheLocation::new(&root, IdentityProvider::Romm).imported_at()
 }
 
 /// EmuWiz's last import of RomM's records, when there is a usable one.

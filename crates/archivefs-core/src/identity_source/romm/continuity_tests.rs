@@ -406,3 +406,20 @@ fn only_the_same_rom_m_server_confirms() {
     );
     assert_eq!(found[0].server_id.as_deref(), Some("server"));
 }
+
+/// The age of RomM's list is read from the first lines of what is on disk.
+#[test]
+fn the_day_the_list_was_read_comes_from_the_published_import() {
+    use crate::identity_source::cache::IdentityCacheLocation;
+    use crate::identity_source::model::IdentityProvider;
+    let root = tempfile::tempdir().unwrap();
+    let place = IdentityCacheLocation::new(root.path(), IdentityProvider::Romm);
+    assert_eq!(place.imported_at(), None);
+    std::fs::create_dir_all(place.directory()).unwrap();
+    let head = r#"{"format_version":1,"imported_at_unix_seconds":1796314280,"records":["#;
+    std::fs::write(place.cache_path(), head).unwrap();
+    assert_eq!(
+        place.imported_at().map(read_on).as_deref(),
+        Some("2026-12-03")
+    );
+}

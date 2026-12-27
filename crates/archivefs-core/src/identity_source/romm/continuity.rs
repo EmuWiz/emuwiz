@@ -77,6 +77,14 @@ pub enum Confirmation {
     OtherServer,
 }
 
+/// The day (UTC) RomM's list was read, as `2026-12-03`.
+pub fn read_on(imported_at: i64) -> String {
+    crate::database::format_unix_timestamp_utc(imported_at)
+        .chars()
+        .take(10)
+        .collect()
+}
+
 fn hashes(record: &ExternalIdentityRecord) -> Option<(String, String, String)> {
     let get = |algorithm| {
         record
@@ -323,10 +331,7 @@ fn classify(
             Outcome::NameTaken,
             format!(
                 "EmuWiz's copy of RomM's list, read on {}, still has another game under this name, though that name was free on disk. If RomM has not scanned since, it will show this game under that other entry, and this game's own entry (with its notes and collections) will be missing. Scan in RomM, then import its records again to see what it really did",
-                crate::database::format_unix_timestamp_utc(imported_at)
-                    .chars()
-                    .take(10)
-                    .collect::<String>()
+                read_on(imported_at)
             ),
         );
     }
