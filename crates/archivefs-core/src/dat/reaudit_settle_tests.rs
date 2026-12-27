@@ -172,3 +172,37 @@ fn describe(settled: &Settled) -> String {
         Settled::Unsettled(why) => format!("unsettled: {why}"),
     }
 }
+
+/// A pass of 100-game sets parsed every catalogue of a 116-list system again
+/// for each 100 games. Sets read against a catalogue set are cut larger, the
+/// byte limit still applies, and a group with one catalogue is unchanged.
+#[test]
+fn a_set_read_against_a_catalogue_set_holds_a_pass_worth_of_games() {
+    let small = ReauditLimits {
+        max_games_per_set: 100,
+        max_bytes_per_set: 2 * 1024 * 1024 * 1024,
+    };
+    let pooled = limits_for_group(small, true);
+    assert_eq!(pooled.max_games_per_set, MIN_GAMES_PER_POOL_SET);
+    assert_eq!(pooled.max_bytes_per_set, MAX_BYTES_PER_POOL_SET);
+    // A larger configured set is kept; one catalogue is cut as before.
+    let large = ReauditLimits {
+        max_games_per_set: 5000,
+        ..small
+    };
+    assert_eq!(limits_for_group(large, true).max_games_per_set, 5000);
+    assert_eq!(limits_for_group(small, false), small);
+    // 2,500 small games form three sets, not twenty-five.
+    let items: Vec<ReauditItem> = (0..2500)
+        .map(|n| ReauditItem {
+            archive_id: n,
+            path: PathBuf::from(format!("/games/{n}.tap")),
+            size_bytes: Some(40_000),
+            saved_verdict: String::new(),
+            status: None,
+            remote: false,
+        })
+        .collect();
+    assert_eq!(sets(&items, pooled).len(), 3);
+    assert_eq!(sets(&items, small).len(), 25);
+}

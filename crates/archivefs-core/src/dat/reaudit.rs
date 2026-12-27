@@ -90,6 +90,26 @@ pub const MAX_CATALOGUES_PER_SYSTEM: usize = 512;
 /// served from memory after the first read.
 pub const MAX_BYTES_PER_POOL_SET: u64 = 512 * 1024 * 1024;
 
+/// A set read against a catalogue set holds at least this many games unless
+/// the byte limit stops it first. Every set parses each catalogue of the
+/// system again (116 lists for ZX Spectrum, about a second each), so a set of
+/// 100 games spent nearly all its time reading lists, not matching games.
+/// This equals the games one background pass reads, so a pass parses each
+/// list once. A run that stops loses the set it was in; nothing is saved
+/// for it (one changed file sends the whole set back).
+pub const MIN_GAMES_PER_POOL_SET: usize = 1000;
+
+/// The limits one group's sets are cut with.
+fn limits_for_group(limits: ReauditLimits, pooled: bool) -> ReauditLimits {
+    if !pooled {
+        return limits;
+    }
+    ReauditLimits {
+        max_games_per_set: limits.max_games_per_set.max(MIN_GAMES_PER_POOL_SET),
+        max_bytes_per_set: limits.max_bytes_per_set.min(MAX_BYTES_PER_POOL_SET),
+    }
+}
+
 /// The key re-check notes for a system's catalogue set are kept under.
 pub fn catalogue_set_key(platform: &str) -> String {
     format!("catalogue-set:{platform}")
@@ -3083,14 +3103,7 @@ fn run_locked(
         None
     };
     'groups: for group in &plan.groups {
-        let group_limits = if group.pool.is_empty() {
-            limits
-        } else {
-            ReauditLimits {
-                max_bytes_per_set: limits.max_bytes_per_set.min(MAX_BYTES_PER_POOL_SET),
-                ..limits
-            }
-        };
+        let group_limits = limits_for_group(limits, !group.pool.is_empty());
         for set in sets(&group.items, group_limits) {
             if cancel.load(Ordering::Relaxed) {
                 report.stopped = Some(ReauditStop::Cancelled);
