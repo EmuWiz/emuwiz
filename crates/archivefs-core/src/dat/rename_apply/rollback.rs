@@ -2102,6 +2102,50 @@ fn receipt_facts(transaction: &RenameTransaction) -> RenameTransaction {
     facts
 }
 
+/// Ends the record of a rename that stopped part-way as what it is once every
+/// game is whole: a finished rename of the games that have their new names.
+/// The others (never reached, or put back) are `Skipped`: no Undo owes them
+/// anything, so their names are free again. `stamp` is written on every entry.
+/// Refuses, changing nothing, while any file could be out of place. Verified
+/// and fenced like every write of an Undo.
+pub(crate) fn end_stopped_part(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    stamp: &(&'static str, serde_json::Value),
+) -> Result<(), String> {
+    let _serial = super::journal::serialise_undo(journal_dir, &transaction.transaction_id);
+    let _live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id)?;
+    let mut fence = JournalFence::validate(transaction, journal_dir)?;
+    let mut ended = transaction.clone();
+    for entry in &mut ended.entries {
+        entry.unknown.insert(stamp.0.into(), stamp.1.clone());
+        match entry.state {
+            EntryState::Applied | EntryState::Skipped => {}
+            EntryState::Planned | EntryState::PreflightPassed | EntryState::RolledBack => {
+                entry.state = EntryState::Skipped;
+            }
+            // Refused before or while it moved: only where it is counts.
+            EntryState::ApplyFailed
+                if std::fs::symlink_metadata(&entry.source_path).is_ok()
+                    && std::fs::symlink_metadata(&entry.destination_path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                entry.state = EntryState::Skipped;
+            }
+            _ => {
+                return Err(format!(
+                    "{} is not settled yet, so the rename was not taken up. Press Undo, or look at it in History.",
+                    entry.original_basename
+                ));
+            }
+        }
+    }
+    ended.state = TransactionState::Applied;
+    persist_waiting(journal_dir, &mut ended, &mut fence)?;
+    *transaction = ended;
+    Ok(())
+}
+
 /// Explicit recovery route for a caller whose policy is to re-enter recovery
 /// reconciliation for entries whose earlier undo failed. It first proves the
 /// journal on disk still equals this session's record, then durably records

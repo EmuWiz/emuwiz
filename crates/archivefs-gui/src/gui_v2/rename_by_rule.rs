@@ -34,7 +34,8 @@ const KEPT_MARK: &str = "\u{1f}kept:";
 const PART_RENAMED: &str = "\u{1f}part-renamed:";
 /// How the start notice about an interrupted rename ends: it is cleared by
 /// this once nothing is left to undo.
-const INTERRUPTED_NOTICE_TAIL: &str = "Open Rename Games to undo it, or look at it in History.";
+const INTERRUPTED_NOTICE_TAIL: &str =
+    "Open Rename Games to finish or undo it, or look at it in History.";
 /// A part that stopped as a whole: its one account is told once, never once
 /// per game.
 const PART_STOPPED: &str = "\u{1f}part-stopped:";
@@ -205,23 +206,66 @@ pub(super) fn apply_steps(
     control: &PreviewControl,
     followed: &std::sync::OnceLock<String>,
 ) -> Vec<(std::path::PathBuf, Result<String, String>)> {
+    use archivefs_core::dat::rom_organisation::bulk_request::{BulkRequest, new_request_id};
+    // The person pressed Apply on the preview shown: the
+    // approval is for exactly those previews.
+    let previews = rule_previews(rows, keep_title);
+    let request = BulkRequest::new(new_request_id(), &previews);
+    let refused = |why: String| {
+        previews
+            .iter()
+            .map(|preview| (preview.source.clone(), Err(format!("{PART_STOPPED}{why}"))))
+            .collect()
+    };
+    // The whole request is on record before the first file moves, so a run
+    // that stops anywhere can be finished later.
+    if let Err(why) = request.save(journal) {
+        return refused(format!(
+            "The rename was not started, because EmuWiz could not write down what it was going to do. Check that the drive with your EmuWiz data has room and is connected. Nothing was changed. Technical details: {why}"
+        ));
+    }
+    let _running =
+        match archivefs_core::dat::rename_apply::mark_transaction_live(journal, &request.id) {
+            Ok(guard) => guard,
+            Err(why) => return refused(why),
+        };
+    let run = Run {
+        id: request.id,
+        parts_before: 0,
+        games: previews.len(),
+    };
+    apply_parts(db, previews, &run, chunk, journal, saves, control, followed)
+}
+
+/// Which request the parts of a run belong to.
+struct Run {
+    id: String,
+    /// Parts it already has: the new ones are numbered on from them.
+    parts_before: usize,
+    /// Games in the whole request.
+    games: usize,
+}
+
+/// The parts of one run, new or taken up again. The caller holds the request.
+#[allow(clippy::too_many_arguments)]
+fn apply_parts(
+    db: &archivefs_core::Database,
+    previews: Vec<archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview>,
+    run: &Run,
+    chunk: usize,
+    journal: &std::path::Path,
+    saves: &archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations,
+    control: &PreviewControl,
+    followed: &std::sync::OnceLock<String>,
+) -> Vec<(std::path::PathBuf, Result<String, String>)> {
     use archivefs_core::dat::rom_organisation::game_rename::{ApprovalSurface, approve_preview};
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 
-    // The person pressed Apply on the preview shown: the
-    // approval is for exactly those previews, one transaction.
-    let previews = rule_previews(rows, keep_title);
     let mut done = Vec::with_capacity(previews.len());
     let mut applied = 0;
     let mut lines = Vec::new();
     let mut followed_ids: Vec<String> = Vec::new();
     let steps = previews.len().div_ceil(chunk);
-    let group_id = format!(
-        "bulk-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    );
     control
         .steps
         .store(steps, std::sync::atomic::Ordering::Relaxed);
@@ -267,15 +311,14 @@ pub(super) fn apply_steps(
         let batch = batch.as_slice();
         let refs: Vec<_> = batch.iter().collect();
         let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
-        let group =
-            (steps > 1).then(
-                || archivefs_core::dat::rom_organisation::game_rename::RenameGroup {
-                    id: group_id.clone(),
-                    step: step + 1,
-                    of: steps,
-                    games: previews.len(),
-                },
-            );
+        // Every part carries its request; one part alone is shown and undone
+        // as the single rename it is.
+        let group = archivefs_core::dat::rom_organisation::game_rename::RenameGroup {
+            id: run.id.clone(),
+            step: run.parts_before + step + 1,
+            of: run.parts_before + steps,
+            games: run.games,
+        };
         let sources: std::collections::HashSet<std::path::PathBuf> =
             batch.iter().map(|preview| preview.source.clone()).collect();
         let live = control.renamed_now.clone();
@@ -301,7 +344,7 @@ pub(super) fn apply_steps(
                     journal,
                     &std::sync::atomic::AtomicBool::new(false),
                     saves,
-                    group.as_ref(),
+                    Some(&group),
                 )
             });
         if detailed.is_ok() {
@@ -387,7 +430,42 @@ pub(super) fn apply_steps(
     if let Some(text) = said {
         let _ = followed.set(text);
     }
+    let kept: Vec<std::path::PathBuf> = done
+        .iter()
+        .filter(|(_, result)| result.as_ref().is_err_and(|why| why.starts_with(KEPT_NAME)))
+        .map(|(path, _)| path.clone())
+        .collect();
+    archivefs_core::dat::rom_organisation::bulk_request::run_ended(journal, &run.id, &kept);
     done
+}
+
+/// What each game's rename changes, for the result message.
+fn rename_counts<'a>(
+    previews: impl Iterator<
+        Item = &'a archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview,
+    >,
+) -> std::collections::HashMap<
+    std::path::PathBuf,
+    archivefs_core::dat::rom_organisation::game_rename::RenameCounts,
+> {
+    previews
+        .map(|preview| {
+            (
+                preview.source.clone(),
+                archivefs_core::dat::rom_organisation::game_rename::RenameCounts {
+                    games: 1,
+                    disc_files: preview.disc_set.as_ref().map_or(0, |set| set.members.len()),
+                    saves: preview.saves.len(),
+                    sheets: preview
+                        .disc_set
+                        .as_ref()
+                        .map_or(0, |set| set.rewrites.len()),
+                    folders: usize::from(preview.folder.is_some()),
+                    carried_on_undo: 0,
+                },
+            )
+        })
+        .collect()
 }
 
 /// What the preview worker sends the page.
@@ -556,6 +634,8 @@ pub(super) struct RuleState {
     /// Set while an expired preview is rebuilt for Apply: what it looked like.
     revalidating: Option<u64>,
     applying: Option<Receiver<Vec<AppliedRow>>>,
+    /// An unfinished rename being taken up again (see [`resume`]).
+    pub(super) resume: resume::Resume,
     pub message: Option<String>,
     /// Test seam: library database, History folder and save locations.
     pub paths: Option<(
@@ -581,7 +661,7 @@ impl RuleState {
 
     /// A rename or its Undo is saving changes to the library.
     pub fn writing(&self) -> bool {
-        self.applying.is_some() || self.undoing.is_some()
+        self.applying.is_some() || self.undoing.is_some() || self.resume.busy()
     }
 
     /// Checks exactly the games waiting for a check, on a worker. The
@@ -607,6 +687,7 @@ impl RuleState {
     pub fn busy(&self) -> bool {
         self.previewing.is_some()
             || self.applying.is_some()
+            || self.resume.busy()
             || self.undoing.is_some()
             || self.rechecking.is_some()
             || self.permissions.busy()
@@ -760,26 +841,7 @@ impl RuleState {
         let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::told();
         self.apply_gate = Some(gate.clone());
         self.apply_total = rows.iter().filter(|row| row.preview.is_ok()).count();
-        self.apply_counts = rows
-            .iter()
-            .filter_map(|row| row.preview.as_ref().ok())
-            .map(|preview| {
-                (
-                    preview.source.clone(),
-                    archivefs_core::dat::rom_organisation::game_rename::RenameCounts {
-                        games: 1,
-                        disc_files: preview.disc_set.as_ref().map_or(0, |set| set.members.len()),
-                        saves: preview.saves.len(),
-                        sheets: preview
-                            .disc_set
-                            .as_ref()
-                            .map_or(0, |set| set.rewrites.len()),
-                        folders: usize::from(preview.folder.is_some()),
-                        carried_on_undo: 0,
-                    },
-                )
-            })
-            .collect();
+        self.apply_counts = rename_counts(rows.iter().filter_map(|row| row.preview.as_ref().ok()));
         let (sender, receiver) = std::sync::mpsc::channel();
         self.apply_follow = Default::default();
         let followed = self.apply_follow.clone();
@@ -876,6 +938,9 @@ impl RuleState {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.rechecking = None,
             }
+        }
+        if let Some(changed) = self.poll_resume() {
+            return Some(changed);
         }
         if let Some(receiver) = &self.undoing {
             let finished = match receiver.try_recv() {
@@ -1033,7 +1098,7 @@ impl RuleState {
                 line.as_str(),
             ]);
         }
-        self.message = Some(message);
+        self.message = Some(self.resume.with_account(message));
         if let Ok((_, journal, _)) = self.locations() {
             self.permissions.refresh_pending(&journal);
         }
@@ -1523,7 +1588,8 @@ impl super::App {
         {
             self.notice = None;
         }
-        if let Some(first) = found.first()
+        // Games left out by choice are on the card, never announced again.
+        if let Some(first) = found.first().filter(|first| !first.line.is_empty())
             && !self.interrupted_rename_told
             && !self.rename_rule.busy()
             && self.notice.is_none()
@@ -1542,51 +1608,6 @@ impl super::App {
             });
         }
         self.interrupted_renames = found;
-    }
-
-    /// The card at the top of Rename Games for a rename EmuWiz ended in the
-    /// middle of: what the journal says, Undo, and History.
-    fn interrupted_rename_card(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let count = self.interrupted_renames.len();
-        if count == 0 || busy {
-            return;
-        }
-        let index = self.interrupted_rename_shown.min(count - 1);
-        let shown = self.interrupted_renames[index].clone();
-        let (mut undo, mut history, mut next) = (false, false, false);
-        ui.group(|ui| {
-            if count > 1 {
-                ui.label(
-                    egui::RichText::new(format!("Interrupted rename {} of {count}", index + 1))
-                        .strong(),
-                );
-            }
-            ui.label(&shown.line);
-            ui.label(interrupted_choice_words(&shown));
-            ui.horizontal_wrapped(|ui| {
-                undo = ui
-                    .button("Undo it")
-                    .on_hover_text("The old names come back.")
-                    .clicked();
-                history = ui.button("Look at it in History").clicked();
-                if count > 1 {
-                    next = ui.button("Next interrupted rename").clicked();
-                }
-            });
-        });
-        if next {
-            self.interrupted_rename_shown = (index + 1) % count;
-        }
-        if undo {
-            self.rename_rule.last_transaction = vec![shown.transaction_id.clone()];
-            self.interrupted_renames.clear();
-            self.interrupted_rename_shown = 0;
-            self.interrupted_rename_undoing = true;
-            self.rename_rule.start_undo();
-        }
-        if history {
-            self.go(super::Route::Section(super::Section::History));
-        }
     }
 }
 
@@ -1643,9 +1664,13 @@ pub(super) fn interrupted_choice_words(rename: &super::organise::InterruptedRena
             rename.finished_renamed
         ));
     }
-    text.push_str(
-        " These games are not renamed again until you press Undo: the old names come back and they can be renamed again.",
-    );
+    if rename.open.is_none() {
+        text.push_str(
+            " These games are not renamed again until you press Undo: the old names come back and they can be renamed again.",
+        );
+    } else {
+        text.push_str(" If you press Undo instead, the old names come back.");
+    }
     text
 }
 
@@ -1735,6 +1760,9 @@ fn keeps_name(row: &RuleRow) -> bool {
 
 mod check_games;
 mod permissions;
+pub(super) mod resume;
+#[cfg(test)]
+mod resume_tests;
 pub(super) mod titles;
 mod view;
 pub(super) use view::{setup_open, show_rule_card};
@@ -1830,10 +1858,10 @@ mod tests {
         );
     }
 
-    struct Fixture {
-        temp: tempfile::TempDir,
-        root: std::path::PathBuf,
-        database: std::path::PathBuf,
+    pub(super) struct Fixture {
+        pub(super) temp: tempfile::TempDir,
+        pub(super) root: std::path::PathBuf,
+        pub(super) database: std::path::PathBuf,
     }
 
     /// A library with one game per `(folder, file)` (the folder inside `nes`).
@@ -1842,7 +1870,10 @@ mod tests {
     }
 
     /// As [`fixture`], with given text for some files (sheets) written first.
-    fn fixture_with(games: &[(&str, &str)], contents: &[(&str, &str)]) -> (Fixture, Vec<RuleGame>) {
+    pub(super) fn fixture_with(
+        games: &[(&str, &str)],
+        contents: &[(&str, &str)],
+    ) -> (Fixture, Vec<RuleGame>) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("games");
         std::fs::create_dir_all(root.join("nes")).unwrap();
@@ -1902,7 +1933,7 @@ mod tests {
         )
     }
 
-    fn wait(state: &mut RuleState) -> Option<Vec<std::path::PathBuf>> {
+    pub(super) fn wait(state: &mut RuleState) -> Option<Vec<std::path::PathBuf>> {
         for _ in 0..2400 {
             let done = state.poll();
             if !state.busy() {
@@ -2032,7 +2063,7 @@ mod tests {
         assert!(seven.exists() && rar.exists() && plain.exists());
     }
 
-    fn state_for(f: &Fixture) -> RuleState {
+    pub(super) fn state_for(f: &Fixture) -> RuleState {
         RuleState {
             paths: Some((
                 f.database.clone(),
@@ -3802,7 +3833,9 @@ mod tests {
     }
 
     /// Every file under `root`, with its bytes.
-    fn tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    pub(super) fn tree(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
         let mut out = std::collections::BTreeMap::new();
         let mut folders = vec![root.to_path_buf()];
         while let Some(folder) = folders.pop() {

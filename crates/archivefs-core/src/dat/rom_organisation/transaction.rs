@@ -1284,6 +1284,37 @@ pub fn rollback_organisation_transaction(
     cancel: &AtomicBool,
     master_root: &Path,
 ) -> Result<OrganisationRollbackOutcome, String> {
+    // An Undo the person chose: from its start the rename is not offered for
+    // finishing any more; refused before any game went back, it is again. The
+    // put-back of a run that failed is part of that run and decides nothing.
+    let open = super::bulk_request::close_for_undo(journal_dir, transaction);
+    let before = transaction.applied_count();
+    let result = rollback_organisation_transaction_leaving(
+        transaction,
+        journal_dir,
+        cancel,
+        master_root,
+        &BTreeSet::new(),
+    );
+    if let Some(request) = open
+        && result.is_err()
+        && transaction.applied_count() == before
+    {
+        let _ = request.save(journal_dir);
+    }
+    result
+}
+
+/// [`rollback_organisation_transaction`] of only some games: every entry whose
+/// new path is in `leave` stays exactly as it is, renamed and covered by a
+/// later Undo. `leave` holds whole games (a game, its saves and its set).
+pub(crate) fn rollback_organisation_transaction_leaving(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    master_root: &Path,
+    leave: &BTreeSet<PathBuf>,
+) -> Result<OrganisationRollbackOutcome, String> {
     // Two Undos of the same transaction (a double click, or two windows) must
     // not race each other's journal fence and seal: both could fail closed and
     // leave a healthy transaction needing a reviewed recovery. The second waits
@@ -1339,6 +1370,33 @@ pub fn rollback_organisation_transaction(
         transaction,
         &super::game_rename::live_save_locations(),
     )?;
+    if !leave.is_empty() {
+        // Nothing of a game that stays is looked after here: its newer saves
+        // are its next Undo's to carry.
+        let staying: BTreeSet<&Path> = transaction
+            .entries
+            .iter()
+            .filter(|entry| leave.contains(&entry.destination_path))
+            .flat_map(|entry| {
+                [
+                    entry.source_path.as_path(),
+                    entry.destination_path.as_path(),
+                ]
+            })
+            .collect();
+        first_save.carry.retain(|save| {
+            save.unknown
+                .get(crate::database::organisation_paths::SAVE_KEY)
+                .and_then(|value| value.get("game"))
+                .and_then(|value| value.as_str())
+                .is_none_or(|game| !staying.contains(Path::new(game)))
+        });
+        first_save
+            .refresh
+            .retain(|(save, _, _)| !leave.contains(save));
+        first_save.held.retain(|held| !leave.contains(&held.game));
+        first_save.keep.extend(leave.iter().cloned());
+    }
     if !first_save.carry.is_empty() || !first_save.refresh.is_empty() {
         carry_newer_saves_into_journal(transaction, journal_dir, &mut first_save)?;
     }

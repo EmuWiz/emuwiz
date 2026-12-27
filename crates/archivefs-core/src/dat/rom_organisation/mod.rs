@@ -31,6 +31,7 @@
 //! organise an existing symlink object only, or build a linked library from
 //! untouched regular sources.
 
+pub mod bulk_request;
 pub mod disc_set_rename;
 pub mod disc_sets;
 mod game_groups;
