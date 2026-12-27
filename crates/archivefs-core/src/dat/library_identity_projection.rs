@@ -343,6 +343,12 @@ fn parent_representative_member<'a>(
     {
         return None;
     }
+    // An arcade-machine archive whose set has every ROM: a file the set does
+    // not list (a laserdisc game's added data) is an extra, not a second game.
+    let extras_are_fine = outcome
+        .sets
+        .iter()
+        .any(|set| set.archive_path == archive.archive_path && arcade_roms_complete(outcome, set));
     let mut representative: Option<(&DatArchiveMemberAudit, &str)> = None;
     for member in &archive.members {
         let name = &member.evidence.member_name_display;
@@ -361,7 +367,7 @@ fn parent_representative_member<'a>(
             (
                 ArchiveMemberStatus::HashComplete,
                 Some(AuditVerdict::NotInDat | AuditVerdict::NoUsableEvidence),
-            ) if is_ancillary_name(name) => {}
+            ) if is_ancillary_name(name) || extras_are_fine => {}
             _ => return None,
         }
     }
