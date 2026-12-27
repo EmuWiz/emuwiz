@@ -7,6 +7,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 iso="$here/cargo-iso"
 tmp=$(mktemp -d /tmp/emuwiz-cargo-iso-test.XXXXXX)
+case "$tmp" in /tmp/emuwiz-cargo-iso-test.??????) ;; *) echo "unexpected test directory: $tmp" >&2; exit 2 ;; esac
 trap 'rm -rf -- "${tmp:?}"' EXIT
 pass=0
 fail=0
@@ -564,6 +565,11 @@ check "an unopenable slot file never blocks the build" test "$rc" = 0
 check "it builds without a slot" test "$(logged slot)" = "<unset>"
 check "it says the limit is unavailable" grep -q 'build-slot limit unavailable' "$tmp/err"
 rmdir "$slots/slot-0.lock" && mv "$tmp/slot-0.saved" "$slots/slot-0.lock"
+
+# ---- the personal bundle script builds with release priority and the personal-dev profile
+bundle_script="$here/personal-bundle.sh"
+check "the personal bundle build takes the priority queue" grep -q 'EMUWIZ_CARGO_PRIORITY=1 scripts/cargo-iso --incremental build' "$bundle_script"
+check "the personal bundle build uses the personal-dev profile" grep -q -- '--profile personal-dev' "$bundle_script"
 
 # ---- never deletes
 mkdir -p "$t1/debug" && : >"$t1/debug/precious-artifact"

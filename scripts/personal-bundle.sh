@@ -36,7 +36,9 @@ if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
 fi
 
 start=$(date +%s)
-scripts/cargo-iso --incremental build --locked --profile personal-dev -p archivefs-gui -p archivefs-cli --bins
+# The integration build is the one build the owner's next install waits for: it takes the
+# next free slot and is not overtaken by ordinary builds (existing cargo-iso priority queue).
+EMUWIZ_CARGO_PRIORITY=1 scripts/cargo-iso --incremental build --locked --profile personal-dev -p archivefs-gui -p archivefs-cli --bins
 target=$(scripts/cargo-iso --print-target | sed -n 's/^target: *//p')
 [ -n "$target" ] && [ -d "$target/personal-dev" ] || { echo "personal-bundle: no personal-dev target found" >&2; exit 4; }
 built=$(date +%s)
@@ -59,3 +61,4 @@ end=$(date +%s)
 echo "personal-bundle: commit $head"
 echo "personal-bundle: folder $folder"
 echo "personal-bundle: build $((built - start))s, package $((end - built))s, total $((end - start))s"
+echo "personal-bundle: carries no software inventory (SBOM) and no release-candidate security validation; for personal testing only. Gold candidates use the GitLab/GitHub release route."
