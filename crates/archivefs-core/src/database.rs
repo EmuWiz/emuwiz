@@ -19143,10 +19143,12 @@ mod tests {
             fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(&to, &link).unwrap();
         });
-        assert_ne!(
-            game(&database),
-            Some(Some(24)),
-            "the other place's file is never saved as the game"
+        // The row is as it was (5 bytes), took the first place's changed
+        // file (14 bytes), or was not kept: never the second place's file.
+        let after = game(&database);
+        assert!(
+            matches!(after, Some(Some(5)) | Some(Some(14)) | None),
+            "the other place's file is never saved as the game: {after:?}"
         );
         assert!(
             database
