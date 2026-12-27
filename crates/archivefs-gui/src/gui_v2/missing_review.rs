@@ -237,6 +237,47 @@ pub(super) fn forget_preview_lines(plan: &ForgetMissingPlan) -> Vec<String> {
     ]
 }
 
+/// The one number the page leads with, and what it is made of. Every listed
+/// entry is in exactly one group, so the groups add up to it; it is split by
+/// whether a scan ever marked the entry missing, because entries on storage
+/// that could not be checked were often never marked missing at all.
+pub(super) fn headline(plan: &ForgetMissingPlan) -> Vec<String> {
+    let listed: Vec<&ForgetMissingEntry> = plan
+        .entries
+        .iter()
+        .filter(|e| e.classification != MissingClassification::NotMissing)
+        .collect();
+    let marked = listed
+        .iter()
+        .filter(|e| e.historical_missing_at.is_some())
+        .count();
+    let mut lines = vec![format!(
+        "{} library entries are not confirmed where EmuWiz last saw them. Each is in exactly one group below, and the groups add up to this number.",
+        group_number(listed.len())
+    )];
+    if marked != listed.len() {
+        lines.push(format!(
+            "{} of them were marked missing by a scan. The other {} were never marked missing: EmuWiz could not check their folder now, so it does not know.",
+            group_number(marked),
+            group_number(listed.len() - marked)
+        ));
+    }
+    lines
+}
+
+/// A count with thousands separators, as on the rest of the page.
+fn group_number(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 // ---- UI side -------------------------------------------------------------
 
 fn plural(n: usize) -> String {
@@ -524,6 +565,9 @@ impl App {
         }
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.heading("Missing games");
+            for line in headline(&plan) {
+                ui.strong(line);
+            }
             ui.label("This preview combines recorded scan evidence with path and source checks made at preview time. Only confirmed-missing entries are eligible for removal, with another check before applying. Your game files, artwork, saves and manuals are never touched.");
             for class in GROUPS {
                 let entries = entries_in(&plan, class);
@@ -738,6 +782,69 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| app.missing_review_panel(ui));
             },
         )
+    }
+
+    #[test]
+    fn the_page_leads_with_one_number_its_groups_add_up_to_and_says_which_were_never_marked() {
+        let (mut f, _) = fixture();
+        // A second folder with an entry that no scan ever marked missing,
+        // whose storage is then away.
+        let away = f.temp.path().join("away");
+        fs::create_dir_all(&away).unwrap();
+        f.db.register_source_folders(&[f.roots[0].clone(), away.clone()])
+            .unwrap();
+        let sid =
+            f.db.list_source_folders()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.path == away)
+                .unwrap()
+                .id;
+        let p = away.join("never-marked.zip");
+        fs::write(&p, b"rom bytes").unwrap();
+        let a = Archive::from_path_in_root(&p, &away).unwrap();
+        f.db.upsert_archive(sid, &away, &a).unwrap();
+        fs::remove_file(&p).unwrap();
+        fs::remove_dir(&away).unwrap();
+        f.roots.push(away);
+        let plan = f.db.preview_forget_confirmed_missing(&f.roots).unwrap();
+        let listed = plan
+            .entries
+            .iter()
+            .filter(|e| e.classification != MissingClassification::NotMissing)
+            .count();
+        let grouped: usize = GROUPS.iter().map(|c| entries_in(&plan, *c).len()).sum();
+        let other = plan
+            .entries
+            .iter()
+            .filter(|e| {
+                e.classification != MissingClassification::NotMissing
+                    && !GROUPS.contains(&e.classification)
+            })
+            .count();
+        assert_eq!(other, 0, "the page shows a group for every listed entry");
+        assert_eq!(grouped, listed, "every entry is in exactly one group");
+        let lines = headline(&plan);
+        assert!(
+            lines[0].starts_with(&format!("{listed} library entries")),
+            "{lines:?}"
+        );
+        let marked = plan
+            .entries
+            .iter()
+            .filter(|e| e.historical_missing_at.is_some())
+            .count();
+        assert!(marked >= 1 && marked < listed, "{marked} of {listed}");
+        assert!(
+            lines[1].starts_with(&format!("{marked} of them were marked missing"))
+                && lines[1].contains(&format!(
+                    "The other {} were never marked missing",
+                    listed - marked
+                )),
+            "{lines:?}"
+        );
+        assert_eq!(group_number(37356), "37,356");
+        assert_eq!(group_number(999), "999");
     }
 
     #[test]
