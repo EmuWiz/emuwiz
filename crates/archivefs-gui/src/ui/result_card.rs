@@ -118,8 +118,15 @@ pub(crate) fn show_with(
     });
     if !summary.outcomes.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            for (label, count) in summary.outcomes.iter().take(OUTCOMES_SHOWN) {
-                ui.label(format!("{count} {label}"));
+            // Each count is one piece: a long system name moves to the next line whole
+            // instead of leaving its number at the end of the line above.
+            for (position, (label, count)) in
+                summary.outcomes.iter().take(OUTCOMES_SHOWN).enumerate()
+            {
+                if position > 0 {
+                    ui.weak("·");
+                }
+                ui.add(egui::Label::new(format!("{count} {label}")).extend());
             }
             let more = summary.outcomes.len().saturating_sub(OUTCOMES_SHOWN);
             if more > 0 {

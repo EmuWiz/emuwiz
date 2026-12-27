@@ -292,10 +292,10 @@ fn missing_card(entries: &[&ForgetMissingEntry]) -> crate::ui::result_card::Summ
             .map(|id| archivefs_core::platform::display_name_for(id).to_string())
             .unwrap_or_else(|| "No system".to_string());
         by_system.entry(system).or_default().push(format!(
-            "{} — {} ({} Storage: {}. Last seen in the catalogue {}.)",
+            "{} — {} ({}. Storage: {}. Last seen in the catalogue {}.)",
             entry.display_name,
             entry.absolute_path.display(),
-            entry.reason,
+            entry.reason.trim_end().trim_end_matches('.'),
             source_state_label(entry.source_health),
             entry.last_seen_at
         ));
