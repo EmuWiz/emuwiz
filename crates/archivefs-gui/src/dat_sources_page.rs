@@ -8094,6 +8094,7 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.platform_from_suggestion = saved.platform_from_suggestion;
                 draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
@@ -8152,6 +8153,7 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.platform_from_suggestion = saved.platform_from_suggestion;
                 draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }

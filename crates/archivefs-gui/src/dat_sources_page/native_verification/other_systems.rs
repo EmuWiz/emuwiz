@@ -484,6 +484,7 @@ mod tests {
         );
         entry.platform = Some("NES".into());
         entry.platform_chosen_by_person = true;
+        entry.platform_from_suggestion = false;
         entry.health.state = Some(DatHealthState::Valid);
         let mut local_registry = DatSourceRegistry::default();
         local_registry.add(entry).unwrap();
