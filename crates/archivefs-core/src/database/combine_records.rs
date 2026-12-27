@@ -67,6 +67,9 @@ pub struct CombinePair {
     pub twin: i64,
     /// A probable match whose two records carry different file dates.
     pub date_may_differ: bool,
+    /// EmuWiz's rename history moved the old path to the twin's path: the
+    /// names differ, and the history is checked again when combining.
+    pub renamed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,7 +174,11 @@ type PairRow = (Option<String>, Option<i64>, Vec<u8>, bool, String);
 /// Re-reads both records inside the transaction: the old one still marked
 /// missing, the twin present, both in a source that is in the library, with
 /// the same file name and size.
-fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
+fn still_a_pair(
+    tx: &Transaction<'_>,
+    pair: CombinePair,
+    moves: &crate::catalogue_supersession::RenameMoves<'_>,
+) -> Result<()> {
     // A stored checksum that differs shows two different files: never combine.
     let hashes = |id: i64| -> Result<(String, String)> {
         tx.query_row(
@@ -218,7 +225,25 @@ fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
     if !twin.3 {
         return Err(stale("a source was taken out of the library"));
     }
-    if old.1 != twin.1 || old.2 != twin.2 {
+    if pair.renamed {
+        let path = |id: i64| -> Result<PathBuf> {
+            tx.query_row(
+                "SELECT absolute_path_cached FROM archives WHERE id=?1",
+                [id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .map(|bytes| {
+                PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&bytes))
+            })
+            .map_err(|e| db_error("read a record's path", e))
+        };
+        if old.1 != twin.1 {
+            return Err(stale("a moved pair no longer has the same size"));
+        }
+        if !moves.leads_to(&path(pair.old)?, &path(pair.twin)?) {
+            return Err(stale("EmuWiz's rename history no longer records that move"));
+        }
+    } else if old.1 != twin.1 || old.2 != twin.2 {
         return Err(stale("a pair no longer has the same name and size"));
     }
     let modified = |id: i64| -> Result<Option<i64>> {
@@ -229,7 +254,7 @@ fn still_a_pair(tx: &Transaction<'_>, pair: CombinePair) -> Result<()> {
         )
         .map_err(|e| db_error("read a modification date", e))
     };
-    if !pair.date_may_differ && modified(pair.old)? != modified(pair.twin)? {
+    if !pair.date_may_differ && !pair.renamed && modified(pair.old)? != modified(pair.twin)? {
         return Err(stale("a pair no longer has the same date"));
     }
     if old.4 == "installed_game" || twin.4 == "installed_game" {
@@ -425,6 +450,8 @@ impl Database {
             copied: Vec::new(),
             pending: None,
         };
+        let renames = crate::catalogue_supersession::rename_history(&self.path);
+        let moves = crate::catalogue_supersession::RenameMoves::new(&renames);
         let (mut combined, mut carried, mut cancelled) = (0, 0, false);
         for chunk in pairs.chunks(chunk_size) {
             if cancel.load(Ordering::Relaxed) {
@@ -475,7 +502,7 @@ impl Database {
                     has.insert(table, ids);
                 }
                 for pair in chunk {
-                    still_a_pair(&tx, *pair)?;
+                    still_a_pair(&tx, *pair, &moves)?;
                     for table in COPIED_WHEN_TWIN_LACKS {
                         for rowid in copy_rows(&tx, table, *pair, false, &mut has)? {
                             copied.push((table.to_string(), rowid));

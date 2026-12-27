@@ -74,7 +74,7 @@ impl Suggestions {
     pub(super) fn set(&mut self, found: HashMap<PathBuf, Vec<NameSuggestion>>) {
         self.by_game = found;
         for list in self.by_game.values_mut() {
-            list.sort_by(|a, b| b.class.cmp(&a.class));
+            list.sort_by_key(|suggestion| std::cmp::Reverse(suggestion.class));
         }
     }
 

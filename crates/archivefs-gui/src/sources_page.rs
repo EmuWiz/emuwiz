@@ -1641,6 +1641,7 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
                                     path: view.path.clone(),
                                     last_archive_count: view.last_archive_count,
                                     keep_catalogue: true,
+                                    records_preview: Default::default(),
                                 });
                             }
                             ui.menu_button("More", |ui| {
@@ -1838,31 +1839,79 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
         let mut confirmed = false;
         let mut cancel = false;
         let mut keep_catalogue = dialog.keep_catalogue;
-        crate::ui::components::centered_window("Remove this source from EmuWiz?")
+        let preview = dialog
+            .records_preview
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        crate::ui::components::centered_window("Remove this folder from the library?")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ui.ctx(), |ui| {
-                ui.label("EmuWiz will not delete the folder or any files inside it.");
-                ui.add_space(4.0);
                 ui.strong(dialog.path.display().to_string());
+                ui.add_space(4.0);
+                ui.label("• Scan location: EmuWiz stops looking in this folder.");
+                ui.label(
+                    "• Files: nothing is deleted or moved. The folder and every file in it stay \
+                     exactly where they are.",
+                );
+                ui.label("• Library records: your choice below.");
                 ui.add_space(4.0);
                 ui.radio_value(
                     &mut keep_catalogue,
                     true,
-                    "Keep catalogue entries (recommended)",
+                    "Keep its library records (recommended): games, identities and history stay, \
+                     and adding the folder again brings them back",
                 );
                 let remove_label = match dialog.last_archive_count {
-                    Some(count) => {
-                        format!("Remove catalogue entries belonging to this source ({count} rows)")
-                    }
-                    None => "Remove catalogue entries belonging to this source".to_string(),
+                    Some(count) => format!("Also remove its library records (about {count})"),
+                    None => "Also remove its library records".to_string(),
                 };
                 ui.radio_value(&mut keep_catalogue, false, remove_label);
+                if !keep_catalogue {
+                    ui.add_space(4.0);
+                    match &preview {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Working out exactly what would be removed...");
+                            });
+                        }
+                        Some(Err(error)) => {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("EmuWiz could not work out what would be removed: {error}"),
+                            );
+                        }
+                        Some(Ok(preview)) => {
+                            for line in records_removal_lines(preview) {
+                                ui.label(line);
+                            }
+                            if !preview.kept_elsewhere.is_empty() {
+                                ui.collapsing("Show the records that are kept", |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .min_scrolled_height(60.0)
+                                        .max_height(160.0)
+                                        .show(ui, |ui| {
+                                            for kept in &preview.kept_elsewhere {
+                                                ui.label(format!(
+                                                    "{} ({})",
+                                                    kept.path.display(),
+                                                    kept.reason
+                                                ));
+                                            }
+                                        });
+                                });
+                            }
+                        }
+                    }
+                }
                 ui.add_space(4.0);
+                let ready = keep_catalogue || matches!(preview, Some(Ok(_)));
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Remove Source"))
+                        .add_enabled(!busy && ready, egui::Button::new("Remove folder"))
                         .clicked()
                     {
                         confirmed = true;
@@ -1882,6 +1931,25 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
         } else if cancel || !open {
             *remove_dialog = None;
         } else if let Some(current) = remove_dialog.as_mut() {
+            // Choosing to remove records starts the one read-only preview.
+            if !keep_catalogue
+                && current.keep_catalogue
+                && current
+                    .records_preview
+                    .lock()
+                    .is_ok_and(|slot| slot.is_none())
+            {
+                let (slot, path) = (current.records_preview.clone(), current.path.clone());
+                let context = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let result = archivefs_core::preview_source_records_removal_default(&path)
+                        .map_err(|error| error.to_string());
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
+                    }
+                    context.request_repaint();
+                });
+            }
             current.keep_catalogue = keep_catalogue;
         }
     }
@@ -3276,6 +3344,29 @@ impl ArchiveFsApp {
         ui.add_space(theme::SECTION_GAP);
         show_sources_recent_activity(ui, &self.history);
     }
+}
+
+/// The plain-language summary of removing a folder's library records.
+pub(crate) fn records_removal_lines(preview: &archivefs_core::SourceRecordsPreview) -> Vec<String> {
+    let a = &preview.associated;
+    let mut lines = vec![format!(
+        "{} library record(s) would be removed, with {} identification(s), {} system \
+         choice(s), {} catalogue match(es) and {} scan history entr(ies).",
+        preview.records,
+        a.verified_identity_facts + a.screenscraper_enrichments,
+        a.platform_assignments,
+        a.dat_identities,
+        a.scan_observations
+    )];
+    if !preview.kept_elsewhere.is_empty() {
+        lines.push(format!(
+            "{} record(s) are kept: those games are in your library elsewhere, so their \
+             identities and history stay.",
+            preview.kept_elsewhere.len()
+        ));
+    }
+    lines.push("A receipt keeps everything removed; Undo is under Missing games.".to_string());
+    lines
 }
 
 #[cfg(test)]

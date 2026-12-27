@@ -35,6 +35,7 @@ struct RowAsks {
     include: Option<(std::path::PathBuf, bool)>,
     edit_title: Option<(std::path::PathBuf, String)>,
     suggestion: Option<super::suggestions::SuggestionAsk>,
+    system: Option<super::other_system::SystemAsk>,
 }
 
 fn setup_id() -> egui::Id {
@@ -1035,6 +1036,9 @@ fn table(
             SuggestionAsk::ChooseAnother(path) => state.open = Some(path),
         }
     }
+    if let Some(ask) = asks.system.take() {
+        state.system_asked = Some(ask);
+    }
     if let Some(edit) = asks.edit_title.take() {
         state.titles.editing = Some(edit);
     }
@@ -1353,6 +1357,13 @@ fn row(
             asks.edit_title = Some((row.source.clone(), text.to_owned()));
         }
     };
+    // Worked out before the row borrows the page state for its own use.
+    let system_offer = needs_review(row).then(|| {
+        (
+            state.moved_system.get(&row.source).copied(),
+            super::other_system::other_system_hint(state, row),
+        )
+    });
     let mut toggle = false;
     ui.push_id(&row.source, |ui| {
         let edge = if needs_review(row) {
@@ -1441,6 +1452,11 @@ fn row(
                 {
                     asks.suggestion = Some(ask);
                 }
+                if let Some((moved, hint)) = &system_offer
+                    && let Some(ask) = other_system_offer(ui, row, *moved, hint.as_ref())
+                {
+                    asks.system = Some(ask);
+                }
                 if open {
                     for line in row_facts(row, keep_title) {
                         ui.label(egui::RichText::new(line).size(page_kit::SMALL));
@@ -1467,6 +1483,49 @@ fn row(
         let path = state.rows[index].source.clone();
         state.open = (!open).then_some(path);
     }
+}
+
+/// A game whose evidence names another system: the evidence, and the move
+/// for the person to choose (records only, never a file), or, once moved,
+/// its Undo.
+fn other_system_offer(
+    ui: &mut egui::Ui,
+    row: &RuleRow,
+    moved: Option<&'static str>,
+    hint: Option<&super::other_system::OtherSystem>,
+) -> Option<super::other_system::SystemAsk> {
+    use super::other_system::SystemAsk;
+    if let Some(platform) = moved {
+        let mut ask = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Moved to {}.", display_name_for(platform)));
+            if ui.button("Undo the move").clicked() {
+                ask = Some(SystemAsk::Undo {
+                    path: row.source.clone(),
+                });
+            }
+        });
+        return ask;
+    }
+    let hint = hint?;
+    let mut ask = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(&hint.why).size(page_kit::SMALL));
+        let words = format!("Move it to {}", display_name_for(hint.platform));
+        if ui
+            .button(&words)
+            .on_hover_text(
+                "Changes the system in your library only; no file is moved. Undo is here.",
+            )
+            .clicked()
+        {
+            ask = Some(SystemAsk::Move {
+                path: row.source.clone(),
+                platform: hint.platform,
+            });
+        }
+    });
+    ask
 }
 
 /// The one checkbox at a row's left; a row that cannot be renamed keeps the

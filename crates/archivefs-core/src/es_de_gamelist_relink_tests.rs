@@ -122,8 +122,8 @@ fn nothing_is_written_while_es_de_may_be_open() {
     assert!(summary_line(&report).unwrap().contains("ES-DE may be open"));
 }
 
-/// ES-DE's AppImage shows as `AppRun`: its program path or command line
-/// decides, and when neither can be read it counts as possibly ES-DE.
+// ES-DE's AppImage shows as `AppRun`: its program path or command line
+// decides, and when neither can be read it counts as possibly ES-DE.
 
 /// The ROM folder may be reached through a link: an entry matched under the
 /// resolved folder is rewritten relative to it all the same.

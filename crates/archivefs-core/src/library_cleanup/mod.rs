@@ -163,7 +163,8 @@ pub fn summarize_library_cleanup(
     use std::sync::atomic::Ordering;
 
     let (rows, active, roots) = relocation::load_rows(db)?;
-    let mut found = relocation::classify(&rows, &active);
+    let renames = crate::catalogue_supersession::rename_history(db.path());
+    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
 
@@ -193,7 +194,9 @@ pub fn summarize_library_cleanup(
             conflicting += 1;
         } else {
             match found_match.basis {
-                relocation::Basis::SameChecksum => verified += 1,
+                relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz => {
+                    verified += 1
+                }
                 _ => probable += 1,
             }
             kept.push(found_match);
@@ -339,6 +342,7 @@ fn pair_of(found: &relocation::Match) -> crate::database::combine_records::Combi
         old: found.old,
         twin: found.twin,
         date_may_differ: found.basis == relocation::Basis::NameSizeSystem,
+        renamed: found.basis == relocation::Basis::RenamedByEmuWiz,
     }
 }
 
@@ -360,7 +364,8 @@ fn pairs_for(
         ));
     }
     let (rows, active, roots) = relocation::load_rows(db)?;
-    let mut found = relocation::classify(&rows, &active);
+    let renames = crate::catalogue_supersession::rename_history(db.path());
+    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
@@ -380,9 +385,11 @@ fn pairs_for(
     let wanted_checked = group == CleanupGroup::RelocatedClear;
     let mut kept = Vec::new();
     for found_match in std::mem::take(&mut found.clear) {
-        if (found_match.basis == relocation::Basis::SameChecksum) == wanted_checked
-            && !db.combine_conflicts(pair_of(&found_match))?
-        {
+        let proven = matches!(
+            found_match.basis,
+            relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz
+        );
+        if proven == wanted_checked && !db.combine_conflicts(pair_of(&found_match))? {
             kept.push(found_match);
         }
     }
