@@ -411,8 +411,8 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
     let mut lib = reorganised_library();
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
     let digest_before = super::super::tests::content_digest(&lib.db);
-    // Every record of the fixture's second scan counts as changed by it.
-    let since = "0000-00-00T00:00:00Z";
+    // The fixture's last scan.
+    let since = lib.db.last_scan_run_id_for_tests();
     let done = reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since, &cancel)
         .unwrap()
         .expect("the game EmuWiz renamed is combined");
@@ -435,19 +435,13 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
             .unwrap()
             .is_none()
     );
-    // A scan earlier than everything here changed nothing new: nothing to do.
+    // A scan that added nothing: nothing to do.
     undo_folder_cleanup(&mut lib.db, &lib.places, &runs[0].receipt, &cancel).unwrap();
     assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
     assert!(
-        reconcile_proven_moves_after_scan(
-            &mut lib.db,
-            &gate,
-            &lib.places,
-            "9999-12-31T23:59:59Z",
-            &cancel
-        )
-        .unwrap()
-        .is_none(),
+        reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since + 1000, &cancel)
+            .unwrap()
+            .is_none(),
         "only what the scan changed is looked at"
     );
 }
@@ -497,9 +491,15 @@ fn a_separate_copy_is_never_combined_as_a_move() {
     };
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
     assert!(
-        reconcile_proven_moves_after_scan(&mut db, &gate, &places, "0000", &cancel)
-            .unwrap()
-            .is_none()
+        reconcile_proven_moves_after_scan(
+            &mut db,
+            &gate,
+            &places,
+            db.last_scan_run_id_for_tests(),
+            &cancel
+        )
+        .unwrap()
+        .is_none()
     );
     assert_eq!(records(&db), 2);
     let list = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();

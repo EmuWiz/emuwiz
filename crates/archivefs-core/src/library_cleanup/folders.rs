@@ -287,20 +287,24 @@ fn hex(bytes: &[u8]) -> String {
 /// The proven moves that are combined: from Library cleanup's own proven
 /// pairs (same stored checksum, or EmuWiz's rename history), less any whose
 /// current record was already listed while the old one was still seen.
+/// A copy that existed beside the old file is a separate copy whose twin was
+/// deleted, not a move: seen present in one scan with it, or first seen
+/// before the old one was last seen. Unknown dates count as a copy.
+fn separate_copy(db: &Database, pair: &Pair) -> Result<bool> {
+    let (Some((_, _, old_last)), Some((_, new_first, _))) = (
+        db.record_place_and_seen(pair.old)?,
+        db.record_place_and_seen(pair.twin)?,
+    ) else {
+        return Ok(true);
+    };
+    Ok(new_first < old_last || db.seen_present_in_one_scan(pair.old, pair.twin)?)
+}
+
 fn proven_pairs(db: &Database, gate: &PathGate) -> Result<Vec<Pair>> {
     let (pairs, _) = super::pairs_for(db, gate, super::CleanupGroup::RelocatedClear)?;
     let mut kept = Vec::new();
     for pair in pairs {
-        let (Some((_, _, old_last)), Some((_, new_first, _))) = (
-            db.record_place_and_seen(pair.old)?,
-            db.record_place_and_seen(pair.twin)?,
-        ) else {
-            continue;
-        };
-        // A copy that existed beside the old file is a separate copy whose
-        // twin was deleted, not a move: seen present in one scan with it, or
-        // first seen before the old one was last seen.
-        if new_first >= old_last && !db.seen_present_in_one_scan(pair.old, pair.twin)? {
+        if !separate_copy(db, &pair)? {
             kept.push(pair);
         }
     }
@@ -824,45 +828,70 @@ fn run_parts(
     Ok(done)
 }
 
-/// The library's clock, in the form its records use: take it before a scan
-/// and pass it to [`reconcile_proven_moves_after_scan`].
-pub fn clock_now() -> String {
-    crate::database::now_utc_string()
-}
-
 /// After a scan: combines the proven moves among the records that scan
 /// changed, by itself. Proven only (EmuWiz's rename history or the same
-/// stored checksum, exactly one current record, first seen no earlier than
-/// the old one was last seen, so a separate copy is never taken for a move),
-/// and only where the old record was marked missing, or the current one first
-/// seen, at or after `scan_started_at`. Nothing uncertain is touched: those
-/// stay in the folder clean-up for the person. One History entry with one
-/// Undo; `None` when there was nothing to do. Reads the library's records,
-/// never game files.
+/// stored checksum, exactly one current record, and never a separate copy:
+/// both seen present in one scan, or the copy first seen before the old one
+/// was last seen). Only the scan run `scan_run_id`'s added records, the
+/// records sharing a file name with them, and the old places EmuWiz's rename
+/// history names for them are read: never the whole library, never a game
+/// file. Nothing uncertain is touched: those stay in the folder clean-up
+/// for the person. One History entry with one Undo; `None` when there was
+/// nothing to do.
 pub fn reconcile_proven_moves_after_scan(
     db: &mut Database,
     gate: &PathGate,
     places: &Places,
-    scan_started_at: &str,
+    scan_run_id: i64,
     cancel: &AtomicBool,
 ) -> Result<Option<FolderCleanup>> {
-    let mut pairs = Vec::new();
-    for pair in proven_pairs(db, gate)? {
-        let old_marked = db.record_marked_missing_at(pair.old)?;
-        let twin_first = db
-            .record_place_and_seen(pair.twin)?
-            .map(|(_, first, _)| first);
-        let changed_now =
-            |when: &Option<String>| when.as_deref().is_some_and(|when| when >= scan_started_at);
-        if changed_now(&old_marked) || changed_now(&twin_first) {
-            pairs.push(pair);
+    let renames = crate::catalogue_supersession::rename_history(db.path());
+    let near = {
+        let first = db.records_near_scan(scan_run_id, &[])?;
+        let added: HashSet<PathBuf> = db
+            .records_by_id_without_reports(&first)?
+            .into_iter()
+            .map(|archive| archive.absolute_path)
+            .collect();
+        // Old places EmuWiz renamed into a record of this scan, through any
+        // number of renames.
+        let mut reach: HashSet<PathBuf> = added;
+        loop {
+            let before = reach.len();
+            for (from, to) in &renames {
+                if reach.contains(to) {
+                    reach.insert(from.clone());
+                }
+            }
+            if reach.len() == before {
+                break;
+            }
         }
+        let from: Vec<PathBuf> = reach.into_iter().collect();
+        db.records_near_scan(scan_run_id, &from)?
+    };
+    if near.is_empty() {
+        return Ok(None);
     }
-    if pairs.is_empty() {
+    let (pairs, _) =
+        super::pairs_among(db, gate, super::CleanupGroup::RelocatedClear, Some(&near))?;
+    let added: HashSet<i64> = db.records_added_by_scan(scan_run_id)?.into_iter().collect();
+    let mut kept = Vec::new();
+    for pair in pairs {
+        // The current record must be one this scan added.
+        if !added.contains(&pair.twin) {
+            continue;
+        }
+        if separate_copy(db, &pair)? {
+            continue;
+        }
+        kept.push(pair);
+    }
+    if kept.is_empty() {
         return Ok(None);
     }
     let mut folders = BTreeSet::new();
-    for pair in &pairs {
+    for pair in &kept {
         if let Some((path, _, _)) = db.record_place_and_seen(pair.old)? {
             folders.insert(path.parent().map(Path::to_path_buf).unwrap_or(path));
         }
@@ -871,7 +900,7 @@ pub fn reconcile_proven_moves_after_scan(
         db,
         places,
         folders.into_iter().collect(),
-        pairs,
+        kept,
         None,
         Vec::new(),
         true,

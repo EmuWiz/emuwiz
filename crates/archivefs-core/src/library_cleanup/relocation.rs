@@ -285,6 +285,39 @@ pub(crate) fn load_rows(db: &crate::Database) -> crate::Result<Loaded> {
     Ok((rows, active, roots))
 }
 
+/// [`load_rows`] for the given record ids only.
+pub(crate) fn load_rows_by_id(db: &crate::Database, ids: &[i64]) -> crate::Result<Loaded> {
+    let hashes = db.reconciliation_row_hashes()?;
+    let sources = db.reconciliation_sources()?;
+    let active: HashSet<i64> = sources
+        .iter()
+        .filter(|source| source.games_role && !source.removed_from_config)
+        .map(|source| source.id)
+        .collect();
+    let roots = sources
+        .into_iter()
+        .map(|source| (source.id, source.path))
+        .collect();
+    let guessed = db.folder_guessed_platform_ids()?;
+    let rows = db
+        .records_by_id_without_reports(ids)?
+        .into_iter()
+        .map(|archive| Row {
+            id: archive.id,
+            source_id: archive.source_folder_id,
+            path: archive.absolute_path,
+            size: archive.size_bytes,
+            modified: archive.modified_time_unix_seconds,
+            platform_from_folder: guessed.contains(&archive.id),
+            platform: archive.platform,
+            missing: archive.last_verified_missing_at.is_some(),
+            hashes: hashes.get(&archive.id).cloned().unwrap_or_default(),
+            installed: archive.archive_kind == "installed_game",
+        })
+        .collect();
+    Ok((rows, active, roots))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

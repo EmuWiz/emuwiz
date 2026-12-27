@@ -357,6 +357,21 @@ fn pairs_for(
     Vec<crate::database::combine_records::CombinePair>,
     Vec<CombinePair>,
 )> {
+    pairs_among(db, gate, group, None)
+}
+
+/// [`pairs_for`] among the given records only (`None`: all of them). The
+/// records must include, for each old record, every current record that
+/// shares its file name, so "one twin" means the same as over the library.
+fn pairs_among(
+    db: &Database,
+    gate: &PathGate,
+    group: CleanupGroup,
+    only: Option<&[i64]>,
+) -> Result<(
+    Vec<crate::database::combine_records::CombinePair>,
+    Vec<CombinePair>,
+)> {
     use crate::database::combine_records::CombinePair as Pair;
     if !group_available(group) {
         return Err(ArchiveFsError::Config(
@@ -364,7 +379,10 @@ fn pairs_for(
                 .into(),
         ));
     }
-    let (rows, active, roots) = relocation::load_rows(db)?;
+    let (rows, active, roots) = match only {
+        None => relocation::load_rows(db)?,
+        Some(ids) => relocation::load_rows_by_id(db, ids)?,
+    };
     let renames = crate::catalogue_supersession::rename_history(db.path());
     let mut found = relocation::classify_with_renames(&rows, &active, &renames);
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);

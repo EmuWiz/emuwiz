@@ -1596,7 +1596,6 @@ pub(super) fn execute(
             let mut scan_note = None;
             let mut scan_stopped_at = None;
             let mut scan_stopped = None;
-            let scan_started_at = archivefs_core::library_cleanup::folders::clock_now();
             let scan_warning = if scan {
                 let mut send = |progress| {
                     let _ = answers.send(Event::Progress { id, progress });
@@ -1625,7 +1624,7 @@ pub(super) fn execute(
                     && let Some(done) = summary.as_ref()
                     && done.counts.archives_added > 0
                     && done.counts.archives_missing > 0
-                    && let Some(said) = reconcile_after_scan(&scan_started_at, &cancel)
+                    && let Some(said) = reconcile_after_scan(done.scan_run_id, &cancel)
                 {
                     scan_note = Some(match scan_note {
                         Some(note) => format!("{note}\n{said}"),
@@ -2549,7 +2548,7 @@ static RECONCILE_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// (`archivefs_core::library_cleanup::folders::reconcile_proven_moves_after_scan`).
 /// What to tell the person, if anything was done or it failed.
 fn reconcile_after_scan(
-    scan_started_at: &str,
+    scan_run_id: i64,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Option<String> {
     use archivefs_core::library_cleanup::folders;
@@ -2567,7 +2566,7 @@ fn reconcile_after_scan(
             &mut db,
             &archivefs_core::bounded_paths::PathGate::new(),
             &places,
-            scan_started_at,
+            scan_run_id,
             cancel,
         )
         .map_err(|error| error.to_string())
