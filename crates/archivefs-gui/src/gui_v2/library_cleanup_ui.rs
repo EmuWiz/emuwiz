@@ -448,7 +448,13 @@ pub(super) fn history_section(ui: &mut egui::Ui) {
     let in_folder_runs = backend::folders::folder_cleanup_backups(&database);
     let runs: Vec<_> = backend::combine_runs(&database)
         .into_iter()
-        .filter(|run| !in_folder_runs.contains(&run.backup))
+        .filter(|run| {
+            run.part_of.is_none()
+                && run
+                    .backup
+                    .as_ref()
+                    .is_none_or(|backup| !in_folder_runs.contains(backup))
+        })
         .collect();
     if runs.is_empty() && folder_runs.is_empty() {
         return;
@@ -474,7 +480,7 @@ pub(super) fn history_section(ui: &mut egui::Ui) {
                     if state.job.is_none() {
                         let receipt = CleanupReceipt {
                             path: run.receipt.clone(),
-                            backup: run.backup.clone(),
+                            backup: run.backup.clone().unwrap_or_default(),
                             removed: 0,
                             merged: run.records,
                             stopped: None,

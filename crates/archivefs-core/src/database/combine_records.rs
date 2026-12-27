@@ -13,8 +13,10 @@
 //! old record and its child rows are removed. Before each chunk the old
 //! rows are written to a receipt, and the copies made are listed in it, so
 //! Undo puts the old records back exactly and removes only the copies.
-//! One verified database backup is taken by the caller and named in the
-//! receipt.
+//! When the person combines, the caller takes one verified database backup
+//! first and it is named in the receipt. EmuWiz's own combining after a scan
+//! takes none: the receipt alone puts back exactly what it changed, and it
+//! names the clean-up it is part of instead.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -91,7 +93,13 @@ struct CombineReceipt {
     state: ReceiptState,
     database_path: PathBuf,
     created_at: String,
-    backup_path: PathBuf,
+    /// The full backup taken first, when one was (never by EmuWiz's own
+    /// combining after a scan: the receipt alone is enough to undo it).
+    #[serde(default)]
+    backup_path: Option<PathBuf>,
+    /// The folder clean-up this combine is part of, when it is.
+    #[serde(default)]
+    part_of: Option<String>,
     pairs: Vec<(i64, i64)>,
     tables: Vec<TableSnapshot>,
     /// `(table, rowid)` of every row copied to a twin.
@@ -414,13 +422,28 @@ impl Database {
         progress: &mut dyn FnMut(usize, usize),
         cancel: &AtomicBool,
     ) -> Result<CombineResult> {
-        self.combine_records_in_chunks(pairs, backup, progress, cancel, CHUNK)
+        self.combine_records_in_chunks(pairs, Some(backup), None, progress, cancel, CHUNK)
+    }
+
+    /// [`Self::combine_records`] without a full backup, for EmuWiz's own
+    /// combining of proven moves after a scan: the receipt holds every row
+    /// it removes and every copy it makes, so Undo puts back exactly what it
+    /// changed. `part_of` names the clean-up it belongs to.
+    pub fn combine_records_part_of(
+        &mut self,
+        pairs: &[CombinePair],
+        part_of: &str,
+        progress: &mut dyn FnMut(usize, usize),
+        cancel: &AtomicBool,
+    ) -> Result<CombineResult> {
+        self.combine_records_in_chunks(pairs, None, Some(part_of), progress, cancel, CHUNK)
     }
 
     fn combine_records_in_chunks(
         &mut self,
         pairs: &[CombinePair],
-        backup: &Path,
+        backup: Option<&Path>,
+        part_of: Option<&str>,
         progress: &mut dyn FnMut(usize, usize),
         cancel: &AtomicBool,
         chunk_size: usize,
@@ -444,7 +467,8 @@ impl Database {
             state: ReceiptState::Pending,
             database_path: self.path.clone(),
             created_at: now_utc_string(),
-            backup_path: backup.to_path_buf(),
+            backup_path: backup.map(Path::to_path_buf),
+            part_of: part_of.map(str::to_string),
             pairs: Vec::new(),
             tables: Vec::new(),
             copied: Vec::new(),
@@ -770,7 +794,10 @@ impl Database {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CombineRun {
     pub receipt: PathBuf,
-    pub backup: PathBuf,
+    /// The full backup taken first, when one was.
+    pub backup: Option<PathBuf>,
+    /// The folder clean-up it is part of, when it is.
+    pub part_of: Option<String>,
     pub created_at: String,
     pub records: usize,
     pub undone: bool,
@@ -798,6 +825,7 @@ pub fn combine_runs(database: &Path) -> Vec<CombineRun> {
                 records: receipt.pairs.len(),
                 undone: receipt.state == ReceiptState::Undone,
                 backup: receipt.backup_path,
+                part_of: receipt.part_of,
                 created_at: receipt.created_at,
             })
         })

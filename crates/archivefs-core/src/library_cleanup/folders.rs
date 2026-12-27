@@ -680,7 +680,10 @@ fn run_parts(
     let retiring = retire_plan
         .as_ref()
         .map_or(0, |plan| plan.removable().count());
-    let backup = if wants_records {
+    // A full backup only when the person cleans up records: EmuWiz's own
+    // combining after a scan is undone from its receipt alone, so it never
+    // makes one (and nothing at all is written when nothing is to be done).
+    let backup = if wants_records && !automatic {
         progress(super::CleanupProgress {
             done: 0,
             total: combine.len() + retiring + empty.len(),
@@ -735,20 +738,19 @@ fn run_parts(
         write_receipt(&receipt_path, receipt)
     };
 
-    if let (Some(backup), false) = (&backup, combine.is_empty()) {
+    if !combine.is_empty() {
         let total = combine.len();
-        let result = db.combine_records(
-            &combine,
-            backup,
-            &mut |n, _| {
-                progress(super::CleanupProgress {
-                    done: n,
-                    total,
-                    step: "Combining moved games with their new place",
-                })
-            },
-            cancel,
-        )?;
+        let mut step = |n: usize, _: usize| {
+            progress(super::CleanupProgress {
+                done: n,
+                total,
+                step: "Combining moved games with their new place",
+            })
+        };
+        let result = match &backup {
+            Some(backup) => db.combine_records(&combine, backup, &mut step, cancel)?,
+            None => db.combine_records_part_of(&combine, &id, &mut step, cancel)?,
+        };
         done.combined = result.combined;
         let state = if result.combined == total {
             PartState::Done
@@ -1092,7 +1094,10 @@ pub fn undo_folder_cleanup(
         let runs = super::combine_runs(db.path());
         let found = runs.into_iter().find(|run| match &part.1 {
             Some(path) => &run.receipt == path,
-            None => receipt.backup.as_ref() == Some(&run.backup),
+            None => {
+                run.part_of.as_deref() == Some(receipt.id.as_str())
+                    || (receipt.backup.is_some() && receipt.backup == run.backup)
+            }
         });
         match found {
             Some(run) if !run.undone => {

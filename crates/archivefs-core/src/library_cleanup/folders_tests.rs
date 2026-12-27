@@ -467,6 +467,20 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
     let runs = folder_cleanups(lib.db.path());
     assert_eq!(runs.len(), 1);
     assert!(runs[0].automatic);
+    // No full copy of the library: the receipt alone undoes it.
+    assert!(folder_cleanup_backups(lib.db.path()).is_empty());
+    let combined = crate::library_cleanup::combine_runs(lib.db.path());
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].backup, None);
+    assert!(combined[0].part_of.is_some());
+    let library_dir = lib.db.path().parent().unwrap().to_path_buf();
+    assert!(
+        !fs::read_dir(&library_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains("backup")),
+        "no backup file beside the library"
+    );
     // The uncertain ones are still offered to the person.
     let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     assert_eq!(row(&list, &lib.games.join("old-name")).retire_count(), 3);

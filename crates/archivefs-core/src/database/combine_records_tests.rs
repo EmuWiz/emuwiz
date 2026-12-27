@@ -214,7 +214,14 @@ fn a_failure_after_earlier_chunks_returns_the_receipt_so_undo_stays_possible() {
     let before = count(&db, "SELECT count(*) FROM archives");
     let cancel = AtomicBool::new(false);
     let result = db
-        .combine_records_in_chunks(&pairs, Path::new("b"), &mut |_, _| {}, &cancel, 1)
+        .combine_records_in_chunks(
+            &pairs,
+            Some(Path::new("b")),
+            None,
+            &mut |_, _| {},
+            &cancel,
+            1,
+        )
         .unwrap();
     assert_eq!(result.combined, 2);
     assert!(result.failed.as_deref().unwrap().contains("Stopped early"));
