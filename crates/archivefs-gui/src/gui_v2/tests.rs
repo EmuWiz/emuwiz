@@ -8962,6 +8962,36 @@ fn real_catalogue_supersession_counts() {
     }
 }
 
+/// A row the rename history and a moved twin explain is matched to its new
+/// place only when its old path is confirmed gone: a file still there is a
+/// separate copy and stays listed (owner: genuine copies are never hidden).
+#[test]
+fn a_journalled_rename_then_moved_row_folds_only_when_its_old_file_is_gone() {
+    let mut old = moved_row(1, "snes/Banana (Japan).zip", 25239, true);
+    old.platform = Some("SNES".into());
+    let mut twin = moved_row(2, "nes/Banana (Japan) (En).zip", 25239, false);
+    twin.platform = Some("NES".into());
+    let renames = [(
+        std::path::PathBuf::from("/fixture/snes/Banana (Japan).zip"),
+        std::path::PathBuf::from("/fixture/snes/Banana (Japan) (En).zip"),
+    )];
+    let gone =
+        Library::with_history_retiring(vec![old.clone(), twin.clone()], &renames, None, |_| true);
+    let listed: Vec<i64> = gone.games.iter().map(|g| g.archive.id).collect();
+    assert_eq!(listed, vec![2], "matched to its new place");
+    assert_eq!(gone.historical.len(), 1, "kept as history, not deleted");
+
+    let still_there = Library::with_history_retiring(vec![old, twin], &renames, None, |_| false);
+    let mut listed: Vec<i64> = still_there.games.iter().map(|g| g.archive.id).collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed,
+        vec![1, 2],
+        "a file still at its old path is never folded"
+    );
+    assert!(still_there.historical.is_empty());
+}
+
 #[test]
 fn absent_rows_of_a_removed_source_are_retired_not_listed_and_not_organised() {
     use archivefs_core::catalogue_supersession::Retirement;

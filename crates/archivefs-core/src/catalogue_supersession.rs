@@ -55,6 +55,11 @@ pub enum SupersessionEvidence {
     /// Same extension and size, same name ignoring case and punctuation, and no
     /// current row with the exact file name.
     NormalisedNameAndSize,
+    /// EmuWiz's own applied rename journal records the rename, and the file
+    /// was then moved (outside EmuWiz) to another folder of the same source:
+    /// exactly one current row there has the journal's file name and the old
+    /// row's size. Only for a row whose old path is gone (the caller checks).
+    JournalThenMoved,
 }
 
 impl SupersessionEvidence {
@@ -67,6 +72,9 @@ impl SupersessionEvidence {
             Self::CaseOnlyDifference => "the same file exists with different capital letters",
             Self::NormalisedNameAndSize => {
                 "the same size and a matching name exist at the new location"
+            }
+            Self::JournalThenMoved => {
+                "EmuWiz's own rename history records the rename, and the file now sits in another folder with that same name and size"
             }
         }
     }
@@ -267,6 +275,25 @@ pub fn derive_supersessions(
         }
         None
     };
+    // Where the journal leaves a path, current or not.
+    let journal_end = |start: &Path| -> Option<&Path> {
+        let mut at = single(moves.get(start)?)?;
+        for _ in 1..MAX_JOURNAL_HOPS {
+            match moves.get(at) {
+                Some(next) => at = single(next)?,
+                None => break,
+            }
+        }
+        Some(at)
+    };
+    // Journal sources by file name: a folder renamed outside EmuWiz leaves the
+    // old row's path, while the journal names the file in the new folder.
+    let mut journal_by_name: HashMap<&OsStr, Vec<&Path>> = HashMap::new();
+    for from in moves.keys() {
+        if let Some(name) = from.file_name() {
+            journal_by_name.entry(name).or_default().push(from);
+        }
+    }
 
     let mut result = BTreeMap::new();
     for old in archives.iter().filter(|a| is_old(a)) {
@@ -354,6 +381,46 @@ pub fn derive_supersessions(
                     })
                     .collect();
                 single(&similar).map(|c| (c, SupersessionEvidence::NormalisedNameAndSize))
+            })
+            .or_else(|| {
+                // The journal renamed it, and it was moved afterwards: the
+                // one current row of the same source with the name the journal
+                // gave it and the old row's size. A system change is allowed
+                // here (the folder it was moved to decides), only on this route.
+                let size = old.size_bytes?;
+                let in_source = |c: &&PersistedArchive| {
+                    c.size_bytes == Some(size) && (cross || c.source_folder_id == source)
+                };
+                let mut ends: Vec<&Path> = Vec::new();
+                if let Some(end) = journal_end(&old.absolute_path) {
+                    ends.push(end);
+                }
+                // The folder was renamed first, then the journal renamed the
+                // file inside it: a journal source with the old row's name.
+                for from in journal_by_name.get(file_name(old)).into_iter().flatten() {
+                    if *from != old.absolute_path.as_path()
+                        && let Some(end) = journal_end(from)
+                    {
+                        ends.push(end);
+                    }
+                }
+                let mut found: Vec<&PersistedArchive> = Vec::new();
+                for end in ends {
+                    let candidates: Vec<&PersistedArchive> = match by_absolute.get(end) {
+                        Some(current) => vec![*current],
+                        None => end
+                            .file_name()
+                            .and_then(|name| name_any.get(name))
+                            .map(|rows| rows.iter().copied().filter(in_source).collect())
+                            .unwrap_or_default(),
+                    };
+                    for candidate in candidates.into_iter().filter(|c| in_source(c)) {
+                        if !found.iter().any(|f| f.id == candidate.id) {
+                            found.push(candidate);
+                        }
+                    }
+                }
+                single(&found).map(|c| (c, SupersessionEvidence::JournalThenMoved))
             });
         if let Some((current, evidence)) = found
             && current.id != old.id
@@ -669,6 +736,82 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[&1].current_id, 2);
         assert_eq!(result[&1].evidence, SupersessionEvidence::ArcadeSetMember);
+    }
+
+    /// The owner's SNES case: EmuWiz renamed snes/X.zip to snes/X (En).zip
+    /// (journal), then the file was moved to nes/ outside EmuWiz. The fold
+    /// follows the journal and finds the one moved file of that name and size.
+    #[test]
+    fn a_journalled_rename_then_a_move_elsewhere_is_followed() {
+        let rows = [
+            row(1, "snes/Binary Land (Japan).zip", 11291, true, Some("SNES")),
+            row(
+                2,
+                "nes/Binary Land (Japan) (En).zip",
+                11291,
+                false,
+                Some("NES"),
+            ),
+            // Same name in another system's folder, other size: not it.
+            row(3, "msx/Binary Land (Japan).zip", 6252, false, Some("MSX")),
+        ];
+        let renames = [(
+            PathBuf::from("/games/snes/Binary Land (Japan).zip"),
+            PathBuf::from("/games/snes/Binary Land (Japan) (En).zip"),
+        )];
+        let result = derive_supersessions(&rows, &renames, None);
+        assert_eq!(result[&1].current_id, 2);
+        assert_eq!(result[&1].evidence, SupersessionEvidence::JournalThenMoved);
+    }
+
+    /// The Electron case: the folder was renamed outside EmuWiz, then the
+    /// journal renamed the file inside the new folder.
+    #[test]
+    fn a_folder_renamed_first_then_a_journalled_rename_is_followed() {
+        let rows = [
+            row(
+                1,
+                "electron/Cops (1987)(Atlantis Software).zip",
+                7883,
+                true,
+                None,
+            ),
+            row(
+                2,
+                "acorn-electron/Cops (1987)(Atlantis).zip",
+                7883,
+                false,
+                None,
+            ),
+        ];
+        let renames = [(
+            PathBuf::from("/games/acorn-electron/Cops (1987)(Atlantis Software).zip"),
+            PathBuf::from("/games/acorn-electron/Cops (1987)(Atlantis).zip"),
+        )];
+        let result = derive_supersessions(&rows, &renames, None);
+        assert_eq!(result[&1].current_id, 2);
+        assert_eq!(result[&1].evidence, SupersessionEvidence::JournalThenMoved);
+    }
+
+    /// Two files with the journal's name and size: never chosen for the person.
+    #[test]
+    fn a_journalled_rename_with_two_moved_candidates_never_folds() {
+        let rows = [
+            row(1, "snes/Pooyan (Japan).zip", 15638, true, Some("SNES")),
+            row(2, "nes/Pooyan (Japan) (En).zip", 15638, false, Some("NES")),
+            row(
+                3,
+                "famicom/Pooyan (Japan) (En).zip",
+                15638,
+                false,
+                Some("NES"),
+            ),
+        ];
+        let renames = [(
+            PathBuf::from("/games/snes/Pooyan (Japan).zip"),
+            PathBuf::from("/games/snes/Pooyan (Japan) (En).zip"),
+        )];
+        assert!(derive_supersessions(&rows, &renames, None).is_empty());
     }
 
     #[test]

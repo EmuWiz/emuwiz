@@ -1146,7 +1146,18 @@ impl Library {
         is_absent: impl Fn(&std::path::Path) -> bool,
     ) -> Self {
         use archivefs_core::catalogue_supersession as supersession;
-        let links = supersession::derive_supersessions(&archives, renames, configured_sources);
+        let mut links = supersession::derive_supersessions(&archives, renames, configured_sources);
+        // A file still at its old path is a separate copy: the rename history
+        // plus a moved twin never hides it (owner: genuine copies are never
+        // merged or hidden). Only a path confirmed gone counts.
+        let old_paths: HashMap<i64, &std::path::Path> = archives
+            .iter()
+            .map(|archive| (archive.id, archive.absolute_path.as_path()))
+            .collect();
+        links.retain(|id, link| {
+            link.evidence != supersession::SupersessionEvidence::JournalThenMoved
+                || old_paths.get(id).is_some_and(|path| is_absent(path))
+        });
         let retired_reasons: HashMap<i64, supersession::Retirement> = configured_sources
             .map(|configured| {
                 supersession::retire_absent_old_location_rows(
