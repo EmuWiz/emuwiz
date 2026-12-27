@@ -1357,6 +1357,13 @@ fn row(
             asks.edit_title = Some((row.source.clone(), text.to_owned()));
         }
     };
+    // Worked out before the row borrows the page state for its own use.
+    let system_offer = needs_review(row).then(|| {
+        (
+            state.moved_system.get(&row.source).copied(),
+            super::other_system::other_system_hint(state, row),
+        )
+    });
     let mut toggle = false;
     ui.push_id(&row.source, |ui| {
         let edge = if needs_review(row) {
@@ -1445,8 +1452,8 @@ fn row(
                 {
                     asks.suggestion = Some(ask);
                 }
-                if needs_review(row)
-                    && let Some(ask) = other_system_offer(ui, state, row)
+                if let Some((moved, hint)) = &system_offer
+                    && let Some(ask) = other_system_offer(ui, row, *moved, hint.as_ref())
                 {
                     asks.system = Some(ask);
                 }
@@ -1483,11 +1490,12 @@ fn row(
 /// its Undo.
 fn other_system_offer(
     ui: &mut egui::Ui,
-    state: &RuleState,
     row: &RuleRow,
+    moved: Option<&'static str>,
+    hint: Option<&super::other_system::OtherSystem>,
 ) -> Option<super::other_system::SystemAsk> {
     use super::other_system::SystemAsk;
-    if let Some(platform) = state.moved_system.get(&row.source) {
+    if let Some(platform) = moved {
         let mut ask = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Moved to {}.", display_name_for(platform)));
@@ -1499,7 +1507,7 @@ fn other_system_offer(
         });
         return ask;
     }
-    let hint = super::other_system::other_system_hint(state, row)?;
+    let hint = hint?;
     let mut ask = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(&hint.why).size(page_kit::SMALL));
