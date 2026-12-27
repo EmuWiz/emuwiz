@@ -1483,10 +1483,10 @@ fn a_resumed_bulk_rename_counts_each_game_once() {
         rows.remove(0)
     };
     let renamed = resumed(EntryState::Applied);
-    assert!(renamed.summary.contains("3 games"), "{}", renamed.summary);
+    assert!(renamed.summary.contains("3 files"), "{}", renamed.summary);
     assert_eq!(renamed.outcome, Outcome::Completed);
     let undone = resumed(EntryState::RolledBack);
-    assert!(undone.summary.contains("3 games"), "{}", undone.summary);
+    assert!(undone.summary.contains("3 files"), "{}", undone.summary);
     assert_eq!(undone.outcome, Outcome::Undone);
 }
 
