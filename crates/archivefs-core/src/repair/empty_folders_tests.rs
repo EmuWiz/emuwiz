@@ -121,6 +121,8 @@ fn a_mount_point_stays() {
         cancel: &cancel,
         progress: &|_| {},
         found: Found::default(),
+        only_whole: false,
+        known: BTreeMap::new(),
     };
     look.folder(&lib.root, 0);
     assert_eq!(look.found.empty, []);
@@ -284,4 +286,140 @@ fn the_places_of_drives_are_read_from_the_system() {
         ),
         set(&["/net", "/mnt/direct"])
     );
+}
+
+fn within(lib: &Lib, candidates: &[PathBuf], protected: &[PathBuf]) -> Found {
+    find_within(
+        candidates,
+        std::slice::from_ref(&lib.root),
+        protected,
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+}
+
+/// Only the folders asked for are looked at, each once, and nothing beside
+/// them is named.
+#[test]
+fn only_the_named_folders_are_looked_at() {
+    let lib = Lib::new();
+    let (inner, old) = (lib.dir("nes/old/inner"), lib.root.join("nes/old"));
+    lib.dir("nes/other");
+    lib.dir("snes/beside/deep");
+    lib.file("nes/game.nes");
+    let counted = std::cell::RefCell::new(Vec::new());
+    let found = find_within(
+        &[old.clone(), inner.clone(), old.clone()],
+        std::slice::from_ref(&lib.root),
+        &[],
+        &AtomicBool::new(false),
+        &|done| counted.borrow_mut().push(done),
+    );
+    assert_eq!(paths(&found), [inner.as_path(), &old]);
+    assert!(found.empty.iter().all(|folder| !folder.top_level));
+    assert_eq!(found.looked_at, 2, "each once");
+    assert_eq!(*counted.borrow(), [1, 2], "candidates, one named twice");
+    // The same folders a look through everything names.
+    let all = lib.look(&[]);
+    assert!(found.empty.iter().all(|folder| all.empty.contains(folder)));
+    assert_eq!(lib.remove(&found.empty).done.len(), 2);
+
+    let nes = lib.root.join("nes");
+    let found = within(&lib, std::slice::from_ref(&nes), &[]);
+    assert_eq!(found.empty, [], "it holds a game");
+    assert_eq!(found.looked_at, 1, "nothing in it was entered");
+}
+
+/// A folder that stays names none of its parts, except one asked for itself.
+#[test]
+fn a_named_folder_that_stays_does_not_name_its_parts() {
+    let lib = Lib::new();
+    let (nes, a, b) = (lib.root.join("nes"), lib.dir("nes/a"), lib.dir("nes/b"));
+    lib.dir("nes/c");
+    lib.file("nes/d/game.nes");
+    assert_eq!(within(&lib, std::slice::from_ref(&nes), &[]).empty, []);
+    let found = within(&lib, &[nes, b.clone(), a.clone()], &[]);
+    let named: BTreeSet<_> = paths(&found).into_iter().collect();
+    assert_eq!(named, BTreeSet::from([a.as_path(), &b]));
+}
+
+#[test]
+fn a_named_top_folder_is_marked_and_a_library_folder_stays() {
+    let lib = Lib::new();
+    let nes = lib.dir("nes");
+    let found = within(&lib, &[nes.clone(), lib.root.clone()], &[]);
+    assert_eq!(paths(&found), [nes.as_path()]);
+    assert!(found.empty[0].top_level);
+    assert_eq!(found.kept, [(lib.root.clone(), KeptBecause::LibraryRoot)]);
+}
+
+/// Asking for a folder directly gets round none of the protections that
+/// apply to a folder around it.
+#[test]
+fn a_named_folder_is_protected_by_what_is_around_it() {
+    let lib = Lib::new();
+    let hidden = lib.dir(".trash/old");
+    let saves = lib.dir("psx/saves/slot");
+    let emulator = lib.dir("retro/data/inside");
+    let outside = lib._temp.path().join("elsewhere/empty");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(outside.parent().unwrap(), lib.root.join("link")).unwrap();
+    let linked = lib.root.join("link/empty");
+    let gone = lib.root.join("nes/gone");
+    let found = within(
+        &lib,
+        &[
+            hidden.clone(),
+            saves.clone(),
+            emulator.clone(),
+            linked.clone(),
+            gone.clone(),
+            outside.clone(),
+            lib.root.join("../elsewhere/empty"),
+        ],
+        &[lib.root.join("retro/data")],
+    );
+    assert_eq!(found.empty, []);
+    let kept: BTreeMap<_, _> = found.kept.iter().cloned().collect();
+    assert_eq!(kept.len(), 5, "{kept:?}");
+    assert_eq!(kept.get(&hidden), Some(&KeptBecause::HiddenFiles));
+    assert_eq!(kept.get(&saves), Some(&KeptBecause::SavesOrEmulator));
+    assert_eq!(kept.get(&emulator), Some(&KeptBecause::SavesOrEmulator));
+    assert_eq!(kept.get(&linked), Some(&KeptBecause::Link));
+    assert_eq!(kept.get(&gone), Some(&KeptBecause::NotThere));
+    assert_eq!(
+        lib.look(&[])
+            .empty
+            .iter()
+            .filter(|f| f.path == saves)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_named_folder_on_a_drive_that_is_away_or_mounted_there_stays() {
+    let lib = Lib::new();
+    let (away, mounted) = (lib.dir("away/nes"), lib.dir("archive/nes"));
+    let cancel = AtomicBool::new(false);
+    let look = |root: &Path, planned: &Path| {
+        search_within(
+            &[away.clone(), mounted.clone()],
+            &[root.to_path_buf()],
+            &[],
+            BTreeSet::from([lib.root.join("archive")]),
+            BTreeSet::from([planned.to_path_buf()]),
+            &cancel,
+            &|_| {},
+        )
+    };
+    let found = look(&lib.root, &lib.root.join("away"));
+    assert_eq!(found.empty, []);
+    let kept: BTreeMap<_, _> = found.kept.iter().cloned().collect();
+    assert_eq!(kept.get(&away), Some(&KeptBecause::MountPoint));
+    assert_eq!(kept.get(&mounted), Some(&KeptBecause::OtherDrive));
+    // The whole library folder is on a drive that is away.
+    let found = look(&lib.root, &lib.root);
+    assert_eq!(found.empty, []);
+    assert_eq!(found.kept, [(lib.root.clone(), KeptBecause::MountPoint)]);
 }
