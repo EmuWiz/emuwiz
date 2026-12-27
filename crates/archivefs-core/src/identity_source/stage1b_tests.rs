@@ -478,6 +478,28 @@ fn an_oversized_file_is_refused_for_automatic_hashing() {
     drop(file);
     let refusal = hash_file(&path, &tree.trusted(), None).expect_err("refused");
     assert_eq!(refusal.code(), "too_large");
+
+    // Asked for, the same file is read; stopped, it gives no result at all.
+    use crate::identity_source::hashing::{HashAllowance, hash_file_allowing};
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let seen = std::cell::Cell::new(0);
+    let stopped = hash_file_allowing(
+        &path,
+        &tree.trusted(),
+        Some(&stop),
+        HashAllowance::asked(),
+        &|progress| {
+            assert_eq!(progress.total_bytes, MAX_AUTOMATIC_HASH_BYTES + 1);
+            seen.set(progress.bytes_read);
+            stop.store(
+                progress.bytes_read > 0,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        },
+    )
+    .expect_err("stopped");
+    assert_eq!(stopped.code(), "cancelled");
+    assert!(seen.get() > 0, "it was being read");
 }
 
 // --- Normalisation --------------------------------------------------------
