@@ -164,6 +164,10 @@ fn each_case_rom_m_cannot_follow_is_named() {
         &moves(&[("/lib/snes/Taker.sfc", "/lib/snes/Taken.sfc")]),
     );
     assert_eq!(taken[0].outcome, Outcome::NameTaken);
+    // A forecast from an old list says how old, and claims nothing certain.
+    assert!(taken[0].why.contains("read on "), "{}", taken[0].why);
+    assert!(!taken[0].why.contains("stays missing"), "{}", taken[0].why);
+    assert!(!taken[0].new.to_string_lossy().ends_with('/'));
 
     // Two identical games moved together on one platform: ambiguous.
     let both = predict(
@@ -401,4 +405,21 @@ fn only_the_same_rom_m_server_confirms() {
         &moves(&[("/lib/snes/Game.sfc", "/lib/snes/Game (USA).sfc")]),
     );
     assert_eq!(found[0].server_id.as_deref(), Some("server"));
+}
+
+/// The age of RomM's list is read from the first lines of what is on disk.
+#[test]
+fn the_day_the_list_was_read_comes_from_the_published_import() {
+    use crate::identity_source::cache::IdentityCacheLocation;
+    use crate::identity_source::model::IdentityProvider;
+    let root = tempfile::tempdir().unwrap();
+    let place = IdentityCacheLocation::new(root.path(), IdentityProvider::Romm);
+    assert_eq!(place.imported_at(), None);
+    std::fs::create_dir_all(place.directory()).unwrap();
+    let head = r#"{"format_version":1,"imported_at_unix_seconds":1796314280,"records":["#;
+    std::fs::write(place.cache_path(), head).unwrap();
+    assert_eq!(
+        place.imported_at().map(read_on).as_deref(),
+        Some("2026-12-03")
+    );
 }

@@ -1,0 +1,243 @@
+//! Why the artwork and lists of a rename are still waiting.
+//!
+//! A rename that could not finish them leaves a mark (`<id>.pending`, see
+//! [`super::playlist_follow`]). The mark says what was really in the way, so
+//! the person reads the one true reason instead of a list of guesses, and
+//! EmuWiz tries again when that reason is over, not again and again before.
+use super::playlist_follow::record_folder;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// What keeps a rename's artwork and lists waiting.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Waiting {
+    EsDeOpen,
+    RetroArchOpen,
+    /// This account may not change this folder.
+    Folder(PathBuf),
+    /// This list could not be read, or still names old files.
+    List(PathBuf),
+    /// This picture or manual still has its old name.
+    Artwork(PathBuf),
+    /// A drive the games or lists are on did not answer.
+    DriveAway,
+    /// Some of the games are at neither their old nor their new name.
+    GamesNotFound,
+    /// An artwork change that stopped part-way is not settled yet.
+    HalfDone,
+}
+
+impl Waiting {
+    /// Whether it is over now, so trying again can help. Reads only.
+    fn is_over(&self) -> bool {
+        match self {
+            Self::EsDeOpen => !crate::es_de_gamelist_relink::es_de_may_be_running(),
+            Self::RetroArchOpen => !crate::retroarch_playlist_relink::retroarch_is_running(),
+            Self::Folder(folder) => may_change(folder),
+            // Nothing tells when these are over: tried at the next start, by
+            // the button, and (a drive) when it answers again.
+            Self::List(_)
+            | Self::Artwork(_)
+            | Self::DriveAway
+            | Self::GamesNotFound
+            | Self::HalfDone => false,
+        }
+    }
+
+    fn words(&self) -> String {
+        match self {
+            Self::EsDeOpen => {
+                "ES-DE is open. EmuWiz finishes them by itself once it is closed".into()
+            }
+            Self::RetroArchOpen => {
+                "RetroArch is open. EmuWiz finishes them by itself once it is closed".into()
+            }
+            Self::Folder(folder) => format!(
+                "your account may not change the folder {}. EmuWiz finishes them by itself once it may",
+                folder.display()
+            ),
+            Self::List(list) => {
+                format!(
+                    "the game list {} could not be read or changed",
+                    list.display()
+                )
+            }
+            Self::Artwork(file) => format!("{} could not be renamed", file.display()),
+            Self::DriveAway => {
+                "a drive did not answer. EmuWiz finishes them once it is back".into()
+            }
+            Self::GamesNotFound => {
+                "some of those games are at neither their old nor their new name".into()
+            }
+            Self::HalfDone => "an artwork change that was interrupted is not settled yet".into(),
+        }
+    }
+}
+
+/// What a mark says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingNote {
+    pub why: Waiting,
+    /// Games (and saves) of the rename.
+    pub games: usize,
+    /// The folders those games are in, as their names.
+    pub places: BTreeSet<String>,
+}
+
+pub(super) fn may_change(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that lives over the call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+fn mark(journal_dir: &Path, history_id: &str) -> PathBuf {
+    record_folder(journal_dir).join(format!("{history_id}.pending"))
+}
+
+/// Writes why `history_id` still waits into its mark. Only a mark that is
+/// there is changed: whether something waits is decided elsewhere.
+pub(super) fn note(
+    journal_dir: &Path,
+    history_id: &str,
+    why: &Waiting,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) {
+    let path = mark(journal_dir, history_id);
+    if !path.is_file() {
+        return;
+    }
+    let note = WaitingNote {
+        why: why.clone(),
+        games: moves.len(),
+        places: moves
+            .values()
+            .filter_map(|new| Some(new.parent()?.file_name()?.to_string_lossy().into_owned()))
+            .take(5000)
+            .collect(),
+    };
+    // Into the mark itself, which is never away for a moment. Best effort: cut
+    // short, only the reason is lost (it no longer reads), never the mark.
+    if let Ok(text) = serde_json::to_string(&note)
+        && std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str())
+    {
+        let _ = std::fs::write(&path, &text);
+    }
+}
+
+/// The note in `history_id`'s mark; `None` when it has none (the rename is
+/// under way, was cut short, or an older EmuWiz made the mark).
+pub fn note_of(journal_dir: &Path, history_id: &str) -> Option<WaitingNote> {
+    serde_json::from_slice(&std::fs::read(mark(journal_dir, history_id)).ok()?).ok()
+}
+
+/// The waiting renames worth trying now: those whose reason is over, and with
+/// `starting` also those only a new try can settle. One that waits for an app
+/// that is still open, or for a folder that still may not be changed, is left
+/// alone.
+pub fn due(journal_dir: &Path, starting: bool) -> Vec<String> {
+    let mut over: BTreeMap<Waiting, bool> = BTreeMap::new();
+    super::playlist_follow::pending_follows(journal_dir)
+        .into_iter()
+        .filter(|id| match note_of(journal_dir, id) {
+            Some(note) => {
+                let over = *over
+                    .entry(note.why.clone())
+                    .or_insert_with(|| note.why.is_over());
+                over || starting
+                    && !matches!(
+                        note.why,
+                        Waiting::EsDeOpen | Waiting::RetroArchOpen | Waiting::Folder(_)
+                    )
+            }
+            None => starting,
+        })
+        .collect()
+}
+
+/// What is waiting and why, one sentence for each reason. Empty when nothing
+/// waits.
+pub fn waiting_words(journal_dir: &Path) -> String {
+    let mut by_reason: BTreeMap<Option<Waiting>, (usize, usize, BTreeSet<String>)> =
+        BTreeMap::new();
+    for id in super::playlist_follow::pending_follows(journal_dir) {
+        let note = note_of(journal_dir, &id);
+        let at = by_reason
+            .entry(note.as_ref().map(|note| note.why.clone()))
+            .or_default();
+        at.0 += 1;
+        if let Some(note) = note {
+            at.1 += note.games;
+            at.2.extend(note.places);
+        }
+    }
+    let mut said = Vec::new();
+    for (why, (renames, games, places)) in by_reason {
+        let Some(why) = why else {
+            said.push(format!(
+                "The artwork and game lists of {renames} rename{} not finished yet.",
+                if renames == 1 { " were" } else { "s were" }
+            ));
+            continue;
+        };
+        let more = places.len().saturating_sub(3);
+        let mut place: Vec<String> = places.into_iter().take(3).collect();
+        if more > 0 {
+            place.push(format!("{more} more"));
+        }
+        said.push(format!(
+            "Artwork and game lists for {games} renamed file{} ({}) are waiting: {}.",
+            if games == 1 { "" } else { "s" },
+            place.join(", "),
+            why.words()
+        ));
+    }
+    said.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::playlist_follow::{mark_follow_pending, pending_follow_count};
+    use super::*;
+
+    fn moves() -> BTreeMap<PathBuf, PathBuf> {
+        BTreeMap::from([("/g/snes/a.zip".into(), "/g/snes/b.zip".into())])
+    }
+
+    #[test]
+    fn the_real_reason_is_said_and_only_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        assert_eq!(waiting_words(&journal), "");
+        mark_follow_pending(&journal, "one");
+        assert!(waiting_words(&journal).contains("1 rename were not finished"));
+        note(&journal, "one", &Waiting::EsDeOpen, &moves());
+        let said = waiting_words(&journal);
+        assert!(said.contains("1 renamed file (snes)"), "{said}");
+        assert!(said.contains("ES-DE is open"), "{said}");
+        assert!(!said.contains("RetroArch"), "{said}");
+        // A rename that finished meanwhile gets no new mark.
+        note(&journal, "two", &Waiting::DriveAway, &moves());
+        assert_eq!(pending_follow_count(&journal), 1);
+    }
+
+    #[test]
+    fn an_unchanged_reason_is_not_tried_again_and_an_ended_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        for id in ["drive", "folder", "gone", "under-way"] {
+            mark_follow_pending(&journal, id);
+        }
+        note(&journal, "drive", &Waiting::DriveAway, &moves());
+        let may = dir.path().to_path_buf();
+        note(&journal, "folder", &Waiting::Folder(may), &moves());
+        let may_not = Waiting::Folder(dir.path().join("not there"));
+        note(&journal, "gone", &may_not, &moves());
+        assert_eq!(due(&journal, false), ["folder"]);
+        assert_eq!(due(&journal, true), ["drive", "folder", "under-way"]);
+    }
+}

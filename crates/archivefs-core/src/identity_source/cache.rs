@@ -76,6 +76,26 @@ impl IdentityCacheLocation {
         self.directory.join(CACHE_FILE_NAME)
     }
 
+    /// When the published cache was imported, from its first lines alone (the
+    /// whole of it can hold every game of a server).
+    pub fn imported_at(&self) -> Option<i64> {
+        use std::io::Read;
+        let mut head = Vec::new();
+        fs::File::open(self.cache_path())
+            .ok()?
+            .take(4096)
+            .read_to_end(&mut head)
+            .ok()?;
+        let head = String::from_utf8_lossy(&head);
+        let (_, after) = head.split_once("\"imported_at_unix_seconds\":")?;
+        let digits: String = after
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    }
+
     /// The size of the published cache on disk, for a status view.
     pub fn cache_size_bytes(&self) -> Option<u64> {
         fs::metadata(self.cache_path()).ok().map(|meta| meta.len())

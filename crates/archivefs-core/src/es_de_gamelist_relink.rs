@@ -54,30 +54,107 @@ pub enum Seen {
     Unsure,
 }
 
-fn names_es_de(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("es-de") || text.contains("emulationstation")
+/// The names ES-DE's program has: `es-de`, the older `emulationstation`, and
+/// its AppImages (`ES-DE_x64.AppImage`). A script called `es-de-backup.sh`
+/// is not ES-DE.
+fn is_es_de_name(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        // The kernel keeps 15 letters of a program's name.
+        "es-de" | "emulationstation" | "emulationstatio" | "emulationstation-de"
+    ) || (name.starts_with("es-de") || name.starts_with("emulationstation"))
+        && name.ends_with(".appimage")
 }
 
-/// Whether a process with this `comm`, executable path and command line is
-/// ES-DE. ES-DE's AppImage often shows as `AppRun`: then the executable path
-/// or command line decides, and when neither is readable it is `Unsure`.
-pub fn classify(comm: &str, exe: Option<&str>, cmdline: Option<&str>) -> Seen {
-    if names_es_de(comm) || exe.is_some_and(names_es_de) || cmdline.is_some_and(names_es_de) {
+fn mentions_es_de(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("es-de") || text.contains("es_de") || text.contains("emulationstation")
+}
+
+/// Whether the program file at `path` is ES-DE by its own name, or runs from
+/// ES-DE's mounted AppImage. A folder called ES-DE says nothing.
+fn program_is_es_de(path: &str) -> bool {
+    let path = path.trim_end_matches(" (deleted)");
+    let mut parts = path.rsplit('/');
+    parts.next().is_some_and(is_es_de_name)
+        || parts.any(|part| part.starts_with(".mount_") && mentions_es_de(part))
+}
+
+/// Whether the system put the process in the scope of ES-DE's Flatpak
+/// (`app-flatpak-org.es_de.frontend-123.scope`).
+fn in_es_de_flatpak(cgroup: &str) -> bool {
+    cgroup
+        .split(['/', '\n'])
+        .any(|part| part.starts_with("app-flatpak-") && mentions_es_de(part))
+}
+
+/// What `/proc` shows of one process.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Process<'a> {
+    pub comm: &'a str,
+    /// Its program file.
+    pub exe: Option<&'a str>,
+    /// Its arguments, separated by NUL.
+    pub cmdline: Option<&'a str>,
+    pub cgroup: Option<&'a str>,
+}
+
+/// Whether a process is ES-DE, by what it *is*: its program file, its name,
+/// or its Flatpak.
+///
+/// Its arguments never decide: a shell, an editor, a search or a build that
+/// merely mentions ES-DE is not ES-DE (such commands held a person's artwork
+/// and lists back for minutes at a time, with ES-DE not started for weeks).
+/// Only for an AppImage's `AppRun` whose program file cannot be read do they
+/// count, on the careful side; with nothing readable it is `Unsure`.
+pub fn classify(process: Process<'_>) -> Seen {
+    let Process {
+        comm,
+        exe,
+        cmdline,
+        cgroup,
+    } = process;
+    // The name it was started under, as a path.
+    let started_as = cmdline.and_then(|line| line.split('\0').next());
+    if is_es_de_name(comm)
+        || exe.is_some_and(program_is_es_de)
+        || started_as.is_some_and(program_is_es_de)
+        || cgroup.is_some_and(in_es_de_flatpak)
+    {
         return Seen::EsDe;
     }
-    let apprun = comm.trim().eq_ignore_ascii_case("AppRun");
-    if apprun && exe.is_none() && cmdline.is_none_or(str::is_empty) {
-        return Seen::Unsure;
+    match exe {
+        // `AppRun` in a folder ES-DE's AppImage was unpacked to.
+        Some(exe) if comm.trim().eq_ignore_ascii_case("AppRun") && mentions_es_de(exe) => {
+            Seen::EsDe
+        }
+        Some(_) => Seen::NotEsDe,
+        // Its program file cannot be read: its cut-off name may still tell.
+        None if comm.len() >= 15 && mentions_es_de(comm) => Seen::Unsure,
+        None if comm.trim().eq_ignore_ascii_case("AppRun") => match cmdline {
+            Some(line) if mentions_es_de(line) => Seen::EsDe,
+            None | Some("") => Seen::Unsure,
+            Some(_) => Seen::NotEsDe,
+        },
+        None => Seen::NotEsDe,
     }
-    Seen::NotEsDe
 }
 
 /// Whether ES-DE may be running: any process that is ES-DE, or that cannot
 /// be told apart from it (read-only `/proc` scan).
 pub fn es_de_may_be_running() -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
+    es_de_may_be_running_in(Path::new("/proc"))
+}
+
+fn es_de_may_be_running_in(processes: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(processes) else {
         return false;
+    };
+    let text = |path: PathBuf| {
+        std::fs::read(path)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
     entries.flatten().any(|entry| {
         let name = entry.file_name();
@@ -85,16 +162,18 @@ pub fn es_de_may_be_running() -> bool {
             return false;
         }
         let dir = entry.path();
-        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
+        let Some(comm) = text(dir.join("comm")) else {
             return false;
         };
         let exe = std::fs::read_link(dir.join("exe"))
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        let cmdline = std::fs::read(dir.join("cmdline"))
-            .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "));
-        classify(comm.trim(), exe.as_deref(), cmdline.as_deref()) != Seen::NotEsDe
+        classify(Process {
+            comm: comm.trim(),
+            exe: exe.as_deref(),
+            cmdline: text(dir.join("cmdline")).as_deref(),
+            cgroup: text(dir.join("cgroup")).as_deref(),
+        }) != Seen::NotEsDe
     })
 }
 

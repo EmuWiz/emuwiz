@@ -124,31 +124,6 @@ fn nothing_is_written_while_es_de_may_be_open() {
 
 /// ES-DE's AppImage shows as `AppRun`: its program path or command line
 /// decides, and when neither can be read it counts as possibly ES-DE.
-#[test]
-fn the_running_check_sees_the_appimage_and_fails_closed() {
-    assert_eq!(classify("es-de", None, None), Seen::EsDe);
-    assert_eq!(
-        classify("AppRun", Some("/tmp/.mount_ES-DE_x/AppRun"), None),
-        Seen::EsDe
-    );
-    assert_eq!(
-        classify(
-            "AppRun",
-            None,
-            Some("/home/u/Applications/ES-DE_x64.AppImage")
-        ),
-        Seen::EsDe
-    );
-    assert_eq!(classify("AppRun", None, None), Seen::Unsure);
-    assert_eq!(
-        classify("AppRun", Some("/tmp/.mount_Other/AppRun"), Some("other")),
-        Seen::NotEsDe
-    );
-    assert_eq!(
-        classify("bash", Some("/usr/bin/bash"), Some("bash")),
-        Seen::NotEsDe
-    );
-}
 
 /// The ROM folder may be reached through a link: an entry matched under the
 /// resolved folder is rewritten relative to it all the same.
@@ -438,4 +413,163 @@ fn a_folder_two_systems_read_is_left() {
         "{report:?}"
     );
     assert_eq!(std::fs::read_to_string(&s.gamelist).unwrap(), GAMELIST);
+}
+
+fn seen(comm: &str, exe: Option<&str>, cmdline: Option<&str>, cgroup: Option<&str>) -> Seen {
+    classify(Process {
+        comm,
+        exe,
+        cmdline,
+        cgroup,
+    })
+}
+
+/// On 2026-12-27 a shell command naming ES-DE in its arguments held every
+/// waiting artwork and game list update back, though ES-DE was not running.
+#[test]
+fn a_program_that_only_mentions_es_de_is_not_es_de() {
+    for (comm, exe, line) in [
+        (
+            "bash",
+            "/usr/bin/bash",
+            "/bin/bash\0-c\0ls ~/ES-DE/gamelists; grep es-de x",
+        ),
+        ("grep", "/usr/bin/grep", "grep\0emulationstation\0notes.md"),
+        (
+            "vim",
+            "/usr/bin/vim",
+            "vim\0/home/user/ES-DE/settings/es_settings.xml",
+        ),
+        (
+            "rustc",
+            "/home/user/ES-DE-work/rustc",
+            "rustc\0--crate-name\0es-de",
+        ),
+        (
+            "es-de-backup.sh",
+            "/usr/bin/bash",
+            "/bin/bash\0/home/user/es-de-backup.sh",
+        ),
+        ("AppRun", "/tmp/.mount_Other/AppRun", "other\0--with\0es-de"),
+        ("bash", "/usr/bin/bash", "bash"),
+    ] {
+        let shell = Some("0::/user.slice/app-org.kde.konsole-12.scope\n");
+        assert_eq!(
+            seen(comm, Some(exe), Some(line), shell),
+            Seen::NotEsDe,
+            "{comm}"
+        );
+        assert_eq!(
+            seen(
+                if comm == "AppRun" { "other" } else { "bash" },
+                None,
+                Some(line),
+                None
+            ),
+            Seen::NotEsDe,
+            "{comm}, its program unreadable"
+        );
+    }
+}
+
+#[test]
+fn es_de_itself_counts_however_it_is_installed() {
+    let flatpak = "0::/user.slice/app.slice/app-flatpak-org.es_de.frontend-4711.scope\n";
+    for (what, comm, exe, line, cgroup) in [
+        ("installed", "es-de", Some("/usr/bin/es-de"), None, None),
+        ("nothing but its name readable", "es-de", None, None, None),
+        ("the older name", "emulationstatio", None, None, None),
+        (
+            "a thread's name",
+            "main",
+            Some("/usr/bin/es-de"),
+            None,
+            None,
+        ),
+        (
+            "updated while running",
+            "main",
+            Some("/usr/bin/es-de (deleted)"),
+            None,
+            None,
+        ),
+        ("AppImage", "x", Some("/opt/ES-DE_x64.AppImage"), None, None),
+        (
+            "AppImage by its start",
+            "x",
+            None,
+            Some("/opt/ES-DE_x64.AppImage\0--debug"),
+            None,
+        ),
+        (
+            "mounted AppImage",
+            "AppRun",
+            Some("/tmp/.mount_ES-DE_x/AppRun"),
+            None,
+            None,
+        ),
+        (
+            "its program inside",
+            "x",
+            Some("/tmp/.mount_ES-DEabc/usr/bin/x"),
+            None,
+            None,
+        ),
+        (
+            "unpacked AppImage",
+            "AppRun",
+            Some("/g/ES-DE/squashfs-root/AppRun"),
+            None,
+            None,
+        ),
+        (
+            "AppRun by its start",
+            "AppRun",
+            None,
+            Some("AppRun\0/g/ES-DE.AppImage"),
+            None,
+        ),
+        (
+            "Flatpak",
+            "bwrap",
+            Some("/usr/bin/bwrap"),
+            Some("bwrap\0--args"),
+            Some(flatpak),
+        ),
+        (
+            "in the Flatpak",
+            "es-de",
+            Some("/app/bin/es-de"),
+            Some("es-de"),
+            Some(flatpak),
+        ),
+    ] {
+        assert_eq!(seen(comm, exe, line, cgroup), Seen::EsDe, "{what}");
+    }
+    // Nothing readable that could tell: never taken as closed.
+    assert_eq!(seen("AppRun", None, None, None), Seen::Unsure);
+    assert_eq!(seen("ES-DE_x64.AppIm", None, None, None), Seen::Unsure);
+}
+
+/// The same through a made-up process table, as the real one is read.
+#[test]
+fn the_process_table_is_read_for_the_program_not_its_arguments() {
+    let table = tempfile::tempdir().unwrap();
+    let process = |pid: &str, comm: &str, exe: &str, line: &str| {
+        let dir = table.path().join(pid);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(dir.join("cmdline"), line).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/user.slice\n").unwrap();
+        std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+    };
+    process(
+        "10",
+        "bash",
+        "/usr/bin/bash",
+        "bash\0-c\0sleep 99; ls ~/ES-DE",
+    );
+    assert!(!es_de_may_be_running_in(table.path()));
+    process("11", "es-de", "/usr/bin/es-de", "es-de\0");
+    assert!(es_de_may_be_running_in(table.path()));
 }

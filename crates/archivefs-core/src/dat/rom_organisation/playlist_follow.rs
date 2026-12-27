@@ -12,6 +12,7 @@
 //! updated is reported, and never stops, rolls back or blocks the game's own
 //! rename, move or Undo.
 
+use super::follow_waiting::{self, Waiting};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -224,6 +225,19 @@ pub(super) fn append_event(
         history_id: history_id.to_string(),
         events: Vec::new(),
     });
+    // An app that is still open says nothing new: the first time is enough.
+    if event.retroarch_running
+        && record
+            .events
+            .iter()
+            .rev()
+            .find(|earlier| earlier.target == event.target)
+            .is_some_and(|last| {
+                last.retroarch_running && last.kind == event.kind && last.moves == event.moves
+            })
+    {
+        return Ok(());
+    }
     record.events.push(event.clone());
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
@@ -344,7 +358,8 @@ pub fn record_romm_predictions(
         .filter(|p| p.outcome == continuity::Outcome::Continues)
         .count();
     let mut line = format!(
-        "RomM (predicted, nothing sent to RomM): {kept} of {} entr{} kept at RomM's next scan; History confirms it after the next import of RomM's records.",
+        "RomM (predicted, nothing sent to RomM, from its list as EmuWiz read it on {}): {kept} of {} entr{} kept at RomM's next scan; History confirms it after the next import of RomM's records.",
+        continuity::read_on(cache.imported_at_unix_seconds),
         predictions.len(),
         if predictions.len() == 1 { "y" } else { "ies" }
     );
@@ -363,6 +378,14 @@ pub fn record_romm_predictions(
         ));
     }
     Some(line)
+}
+
+/// When EmuWiz last read RomM's list; `None` when it never did.
+pub fn romm_list_read_at() -> Option<i64> {
+    use crate::identity_source::cache::IdentityCacheLocation;
+    use crate::identity_source::model::IdentityProvider;
+    let root = crate::identity_source::settings::default_identity_root().ok()?;
+    IdentityCacheLocation::new(&root, IdentityProvider::Romm).imported_at()
 }
 
 /// EmuWiz's last import of RomM's records, when there is a usable one.
@@ -1045,7 +1068,7 @@ pub fn pending_follow_count(journal_dir: &Path) -> usize {
     pending_follows(journal_dir).len()
 }
 
-fn pending_follows(journal_dir: &Path) -> Vec<String> {
+pub(super) fn pending_follows(journal_dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(record_folder(journal_dir)) else {
         return Vec::new();
     };
@@ -1167,6 +1190,16 @@ pub fn finish_follows(
         }) = moves_where_games_answer(transaction)
         else {
             games_away = true;
+            follow_waiting::note(
+                journal_dir,
+                id,
+                &Waiting::DriveAway,
+                &transaction
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.source_path.clone(), entry.destination_path.clone()))
+                    .collect(),
+            );
             continue;
         };
         if unsettled_here {
@@ -1385,7 +1418,7 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     }
     if held > 0 {
         said.push(format!(
-            "ES-DE or RetroArch was open {held} time(s), so those files were not changed; close it and EmuWiz finishes them when it next starts."
+            "ES-DE or RetroArch was open {held} time(s), so those files were not changed; EmuWiz finishes them by itself once it is closed."
         ));
     }
     left.sort();
@@ -1414,31 +1447,41 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     (!said.is_empty()).then(|| format!("{}{details}", said.join(" ")))
 }
 
-/// Whether nothing is left to do for `moves`: no list is being held by an open
-/// app, and no file or gamelist beside the games still has the other name.
-fn follow_is_complete(
+/// What is left to do for `moves`, if anything: a list held by an open app, or
+/// a file or gamelist beside the games that still has the other name.
+fn what_still_waits(
     home: Option<&Path>,
     journal_dir: &Path,
     history_ids: &[&str],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
-) -> bool {
+) -> Option<Waiting> {
     use crate::es_de_gamelist_relink as es_de;
-    if let Some(home) = home
-        && ((es_de::es_de_root(home).join("gamelists").is_dir() && es_de::es_de_may_be_running())
-            || (!playlist_dirs(home).is_empty() && retroarch_is_running()))
-    {
-        return false;
+    if let Some(home) = home {
+        if es_de::es_de_root(home).join("gamelists").is_dir() && es_de::es_de_may_be_running() {
+            return Some(Waiting::EsDeOpen);
+        }
+        if !playlist_dirs(home).is_empty() && retroarch_is_running() {
+            return Some(Waiting::RetroArchOpen);
+        }
     }
     if super::playlist_follow_tags::open_steps(journal_dir, history_ids) > 0 {
-        return false;
+        return Some(Waiting::HalfDone);
     }
+    // A list or picture that could not be changed, by its folder when that is
+    // why.
+    let held = |file: &Path, otherwise: Waiting| match file.parent() {
+        Some(folder) if folder.is_dir() && !follow_waiting::may_change(folder) => {
+            Waiting::Folder(folder.to_path_buf())
+        }
+        _ => otherwise,
+    };
     // The person's own RetroArch playlists and ES-DE gamelists: done only
     // when each could be read and none still names a path these moves left.
     if let Some(home) = home
-        && !home_lists_settled(home, &moves.keys().cloned().collect())
+        && let Some(list) = home_list_left(home, &moves.keys().cloned().collect())
     {
-        return false;
+        return Some(held(&list, Waiting::List(list.clone())));
     }
     let mut pointed = moves.clone();
     pointed.extend(crate::rom_folder_media::folder_moves(moves));
@@ -1450,25 +1493,28 @@ fn follow_is_complete(
             moves,
         )),
     };
-    if !left.renames.is_empty() {
-        return false;
+    if let Some((file, _)) = left.renames.first() {
+        return Some(held(file, Waiting::Artwork(file.clone())));
     }
-    lists_beside(moves).iter().all(|list| {
-        let Ok(text) = std::fs::read_to_string(list) else {
-            return false;
-        };
-        let folder = list.parent().unwrap_or(Path::new(""));
-        matches!(list_text(list, &text, folder, &pointed), Ok(None))
-    })
+    lists_beside(moves)
+        .into_iter()
+        .find(|list| {
+            let Ok(text) = std::fs::read_to_string(list) else {
+                return true;
+            };
+            let folder = list.parent().unwrap_or(Path::new(""));
+            !matches!(list_text(list, &text, folder, &pointed), Ok(None))
+        })
+        .map(|list| held(&list, Waiting::List(list.clone())))
 }
 
-/// Whether every RetroArch playlist and ES-DE gamelist under `home` could be
-/// opened and none still names a path in `left` (what these moves left
+/// The first RetroArch playlist or ES-DE gamelist under `home` that could not
+/// be opened or still names a path in `left` (what these moves left
 /// behind). A list that never named these games does not hold the mark.
-fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> bool {
+fn home_list_left(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> Option<PathBuf> {
     use crate::es_de_gamelist_relink as es_de;
     if left.is_empty() {
-        return true;
+        return None;
     }
     let opens = |file: &Path| std::fs::File::open(file).is_ok();
     let dirs = playlist_dirs(home);
@@ -1481,7 +1527,7 @@ fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -
         .collect();
     for dir in &dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
+            return Some(dir.clone());
         };
         for file in entries.flatten().map(|entry| entry.path()) {
             if !file
@@ -1492,7 +1538,7 @@ fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -
                 continue;
             }
             let Ok(bytes) = std::fs::read(&file) else {
-                return false;
+                return Some(file);
             };
             let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
@@ -1500,13 +1546,16 @@ fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -
             if !parsed {
                 let text = String::from_utf8_lossy(&bytes);
                 if names.iter().any(|name| text.contains(name.as_str())) {
-                    return false;
+                    return Some(file);
                 }
             }
         }
     }
-    if !crate::retroarch_playlist_relink::playlists_listing(&dirs, left).is_empty() {
-        return false;
+    if let Some(list) = crate::retroarch_playlist_relink::playlists_listing(&dirs, left)
+        .into_keys()
+        .next()
+    {
+        return Some(list);
     }
     let root = es_de::es_de_root(home);
     match std::fs::read_dir(root.join("gamelists")) {
@@ -1514,20 +1563,21 @@ fn home_lists_settled(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -
             let unopened = systems
                 .flatten()
                 .map(|system| system.path().join("gamelist.xml"))
-                .any(|list| list.is_file() && !opens(&list));
-            if unopened {
-                return false;
+                .find(|list| list.is_file() && !opens(list));
+            if unopened.is_some() {
+                return unopened;
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(root.join("gamelists")),
     }
     crate::emulator_environment::es_de_metadata::gamelists_listing(
         &root,
         &es_de::rom_roots(home),
         left,
     )
-    .is_empty()
+    .into_keys()
+    .next()
 }
 
 /// Every gamelist entry recorded as moved to another system for
@@ -1712,6 +1762,9 @@ fn follow_in_home_locked(
         let marked = history_ids
             .iter()
             .all(|id| marked_follow_pending(journal_dir, id));
+        for id in history_ids {
+            follow_waiting::note(journal_dir, id, &Waiting::DriveAway, moves);
+        }
         return Some(
             match (kind, marked) {
                 (FollowKind::Undo, true) => HOME_LISTS_WAIT_UNDO,
@@ -1784,10 +1837,14 @@ fn follow_in_home_locked(
                 record_romm_predictions(&cache, journal_dir, recorded_under, kind, moves)
             })
         }));
-        let complete = follow_is_complete(home, journal_dir, history_ids, kind, moves);
-        if complete {
-            for id in history_ids.iter().filter(|id| !keep.contains(id)) {
-                clear_follow_pending(journal_dir, id);
+        let waits = what_still_waits(home, journal_dir, history_ids, kind, moves);
+        for id in history_ids {
+            match &waits {
+                Some(why) => follow_waiting::note(journal_dir, id, why, moves),
+                None if keep.contains(id) => {
+                    follow_waiting::note(journal_dir, id, &Waiting::GamesNotFound, moves)
+                }
+                None => clear_follow_pending(journal_dir, id),
             }
         }
         if kind == FollowKind::Undo {

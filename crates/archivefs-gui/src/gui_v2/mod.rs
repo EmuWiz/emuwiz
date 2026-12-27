@@ -343,16 +343,48 @@ fn catch_up_follows_in_background() {
     if cfg!(test) {
         return;
     }
+    let _ = catch_up_follows(None);
+}
+
+/// At the start: finishes what can be finished now, then looks every so often
+/// whether what kept the rest waiting (an open ES-DE or RetroArch, a folder
+/// that may not be changed) is over, and finishes that too. Nothing is tried
+/// again while its reason is unchanged.
+fn finish_waiting_follows_when_possible() {
+    use archivefs_core::dat::rom_organisation::follow_waiting::due;
+    if cfg!(test) {
+        return;
+    }
     std::thread::spawn(|| {
+        let mut starting = true;
+        loop {
+            if let Ok(journal) =
+                archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+            {
+                let ids = due(&journal, starting);
+                if !ids.is_empty()
+                    && let Ok(worker) = catch_up_follows(Some(ids))
+                {
+                    let _ = worker.join();
+                }
+            }
+            starting = false;
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    });
+}
+
+fn catch_up_follows(only: Option<Vec<String>>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().spawn(move || {
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         if let Ok(journal) =
             archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
             && let Some(line) =
-                follow::finish_follows(follow::home_folder().as_deref(), &journal, None)
+                follow::finish_follows(follow::home_folder().as_deref(), &journal, only.as_deref())
         {
             eprintln!("EmuWiz: {line}");
         }
-    });
+    })
 }
 
 /// Run the native EmuWiz GUI v2 application.
@@ -446,8 +478,9 @@ pub fn run() -> eframe::Result<()> {
         return Ok(());
     }
     // A rename or Undo that was stopped, or met an open ES-DE or RetroArch,
-    // may still owe its playlists, gamelists and artwork: finish those now.
-    catch_up_follows_in_background();
+    // may still owe its playlists, gamelists and artwork: finish those now,
+    // or as soon as what they wait for is over.
+    finish_waiting_follows_when_possible();
     let handoff = args.iter().position(|arg| arg == "--legacy").map(|index| {
         let section = args
             .get(index + 1)
