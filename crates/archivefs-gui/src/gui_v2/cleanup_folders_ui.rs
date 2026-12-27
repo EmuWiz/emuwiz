@@ -412,16 +412,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             t.retired_possible_moves
                         ));
                     }
-                    if t.retired_unclear > 0 {
+                    if t.retire > 0 {
                         ui.label(format!(
-                            "  {} of them have several equally good matches elsewhere (unclear which, if any, is the same game).",
-                            t.retired_unclear
-                        ));
-                    }
-                    if t.retired_whole_folder_loss > 0 {
-                        ui.label(format!(
-                            "  {} of them are from folders whose games all left at once from a connected drive. Cleaning up confirms they are gone.",
-                            t.retired_whole_folder_loss
+                            "  Of these: {} from folders whose games all left at once from a connected drive (cleaning up confirms they are gone); {} with several equally good matches elsewhere.",
+                            t.retired_whole_folder_loss, t.retired_unclear
                         ));
                     }
                     if t.kept > 0 {
