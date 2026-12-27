@@ -37,6 +37,9 @@ fn reorganised_library() -> Library {
     }
     fs::write(games.join("gone").join("lost one.zip"), "lost one").unwrap();
     fs::write(games.join("gone").join("lost two.zip"), "lost two").unwrap();
+    // Games that stay where they are: without them, six of the library's
+    // games gone in one scan would rightly look like a drive taken away.
+    stays(&games, 7);
     let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
     let config = Config {
         configured_source_roots: None,
@@ -93,6 +96,19 @@ fn reorganised_library() -> Library {
     }
 }
 
+/// `count` games in `games/stays` that never move.
+fn stays(games: &Path, count: usize) {
+    let folder = games.join("stays");
+    std::fs::create_dir_all(&folder).unwrap();
+    for number in 0..count {
+        std::fs::write(
+            folder.join(format!("stays {number}.zip")),
+            format!("stays {number}"),
+        )
+        .unwrap();
+    }
+}
+
 fn records(db: &Database) -> i64 {
     db.connection_for_tests()
         .query_row("SELECT count(*) FROM archives", [], |r| r.get(0))
@@ -138,8 +154,9 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
     let digest_before = super::super::tests::content_digest(&lib.db);
     let files_before = files_under(&lib.games);
-    // Six games at the first scan, four new places at the second.
-    assert_eq!(records(&lib.db), 10);
+    // Thirteen games at the first scan (seven stay), four new places at the
+    // second.
+    assert_eq!(records(&lib.db), 17);
 
     let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     // The game EmuWiz renamed: combined, never retired.
@@ -191,7 +208,7 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
         (done.combined, done.retired, done.folders_removed),
         (1, 5, 2)
     );
-    assert_eq!(records(&lib.db), 4);
+    assert_eq!(records(&lib.db), 11);
     assert!(!lib.games.join("empty").exists());
     // Records only: every game file is still where it was.
     assert_eq!(files_under(&lib.games), files_before);
@@ -479,7 +496,7 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
         (1, 0, 0)
     );
     assert_eq!(done.stopped, None);
-    assert_eq!(records(&lib.db), 9);
+    assert_eq!(records(&lib.db), 16);
     let runs = folder_cleanups(lib.db.path());
     assert_eq!(runs.len(), 1);
     assert!(runs[0].automatic);
@@ -651,8 +668,9 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     let root = dir.path().canonicalize().unwrap();
     let games = root.join("games");
     fs::create_dir_all(games.join("moved-away")).unwrap();
-    fs::create_dir_all(games.join("stays")).unwrap();
-    fs::write(games.join("stays").join("keeper.zip"), "keeper").unwrap();
+    // Seven games stay: the six that go are a whole folder, not most of the
+    // library (that would look like a drive taken away, and is held).
+    stays(&games, 7);
     for number in 0..6 {
         fs::write(
             games.join("moved-away").join(format!("title {number}.zip")),
@@ -711,7 +729,7 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     )
     .unwrap();
     assert_eq!((done.retired, done.stopped.clone()), (6, None));
-    assert_eq!(records(&db), 1);
+    assert_eq!(records(&db), 7);
     assert_eq!(
         folder_cleanup_backups(db.path()).len(),
         1,
