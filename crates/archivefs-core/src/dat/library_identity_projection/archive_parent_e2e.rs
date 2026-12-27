@@ -1841,8 +1841,22 @@ fn a_whole_machine_plus_a_stray_chip_of_another_still_verifies_the_whole_machine
         &[("a.6e", CHIP_A), ("b.6f", CHIP_B), ("g1.bin", GALAGA_1)],
         &dats,
     );
+    fx.catalogue_system = "Daphne".to_string();
+    let id = fx.archive_id();
+    fx.database
+        .assign_platform(id, Some("Daphne"), "folder_alias")
+        .unwrap();
     let (_, row) = fx.run();
     assert!(is_verified(&row), "{row:?}");
+    // Not an arcade-machine system: the same file stays unverified (a second
+    // game's ROM in an ordinary game list is a second game).
+    let mut other = Fixture::new(
+        Format::Zip,
+        &[("a.6e", CHIP_A), ("b.6f", CHIP_B), ("g1.bin", GALAGA_1)],
+        &dats,
+    );
+    let (_, row) = other.run();
+    assert!(!is_verified(&row), "{row:?}");
 }
 
 #[test]
