@@ -1940,7 +1940,11 @@ fn zipped_ready(label: &str, members: &[(&str, &[u8])]) -> (ReadyFixture, PathBu
 }
 
 fn staged_dirs() -> Vec<PathBuf> {
-    fs::read_dir(std::env::temp_dir())
+    staged_dirs_in(&std::env::temp_dir())
+}
+
+fn staged_dirs_in(folder: &Path) -> Vec<PathBuf> {
+    fs::read_dir(folder)
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -2160,7 +2164,12 @@ fn zipped_cartridge_refusals_launch_nothing_and_leave_no_staging() {
 fn zipped_cartridge_symlink_member_and_oversize_are_refused() {
     use std::io::Write as _;
     let _serial = STAGING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let before = staged_dirs();
+    // Stages in a folder of its own: the shared temporary folder also holds
+    // what other tests and programs stage meanwhile, which is not this
+    // test's to count.
+    let own = tempfile::tempdir().unwrap();
+    let _own_root = crate::zip_cartridge_stage::OwnStagingRoot::use_folder(own.path());
+    let before = staged_dirs_in(own.path());
     let (ready, zip, _) = zipped_ready("zip-symlink", &[("a.md", b"x")]);
     let mut writer = zip::write::ZipWriter::new(fs::File::create(&zip).unwrap());
     writer
@@ -2206,7 +2215,7 @@ fn zipped_cartridge_symlink_member_and_oversize_are_refused() {
         )
         .is_err()
     );
-    assert_eq!(staged_dirs(), before);
+    assert_eq!(staged_dirs_in(own.path()), before);
 }
 
 #[test]
