@@ -295,12 +295,20 @@ impl SetResolution {
     /// the set's disks (a laserdisc game's video is not in its ROM archive):
     /// that is playability, kept apart from what the ROM file holds.
     pub(crate) fn roms_complete(&self) -> bool {
+        // A disk the catalogue lists as undumped (`nodump`) is nothing a file
+        // could hold: it does not make the ROMs less whole. A known bad dump
+        // does, and so does a ROM borrowed from a parent set (that set's file
+        // would be needed).
         !self.members_required.is_empty()
             && self.members_verified.len() == self.members_required.len()
-            && self.members_bad.is_empty()
+            && self.members_borrowed.is_empty()
+            && self
+                .members_bad
+                .iter()
+                .all(|bad| bad.reason == BadMetadataReason::NoDump)
             && !matches!(
                 self.state,
-                SetState::BadMetadata(_)
+                SetState::BadMetadata(BadMetadataReason::BadDump)
                     | SetState::NeedsReview(
                         NeedsReviewReason::AmbiguousMemberAttribution
                             | NeedsReviewReason::DuplicateArchiveEvidence

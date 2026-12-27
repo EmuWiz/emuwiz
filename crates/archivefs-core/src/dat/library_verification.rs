@@ -260,6 +260,15 @@ fn arcade_machine_set_reason(
         return Some(NO_LIST_COVERS_SET.into());
     }
     sets.sort_by_key(|set| std::cmp::Reverse(set.members_verified.len()));
+    if let Some(set) = sets.iter().find(|set| {
+        !set.members_borrowed.is_empty() && set.members_verified.len() == set.members_required.len()
+    }) {
+        return Some(format!(
+            "It holds its own files of the set \"{}\", but that set also needs {} file(s) from its parent set; no title is applied. Keep the parent set in the library.",
+            set.identity.game_name,
+            set.members_borrowed.len()
+        ));
+    }
     let named = |set: &super::set::SetResolution| {
         format!(
             "\"{}\" ({} of {} files)",
