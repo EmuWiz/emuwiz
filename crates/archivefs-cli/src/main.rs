@@ -3856,7 +3856,9 @@ struct LibraryScanReport {
     skipped_identical_copies: Option<u64>,
     folder_errors: Vec<FolderErrorView>,
     /// Games gone when their folder was saved (renamed or moved meanwhile):
-    /// left as they were; scan again to include them.
+    /// left as they were; scan again to include them. Written only when
+    /// there are some, so the usual JSON keeps its fields.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     changed_during_scan: Vec<PathBuf>,
 }
 

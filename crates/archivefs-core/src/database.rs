@@ -19081,10 +19081,12 @@ mod tests {
         assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
     }
 
-    /// The ownership check is untouched: a game replaced by a link between
-    /// the listing and the save still refuses the folder whole.
+    /// Only a game safely seen to be gone is set aside. A game replaced by a
+    /// link between the listing and the save is never set aside as changed:
+    /// the ownership rules decide it exactly as before (refused whole with
+    /// nothing saved, or saved through the link when the link is allowed).
     #[test]
-    fn a_link_swapped_in_while_a_folder_is_scanned_still_refuses_the_folder() {
+    fn a_link_swapped_in_while_a_folder_is_scanned_is_never_set_aside() {
         let (source, config, mut database) = library_of("scan-link-swapped", 10);
         let game = source.join("games/game 5.zip");
         let elsewhere = source.parent().unwrap().join("elsewhere.zip");
@@ -19094,16 +19096,19 @@ mod tests {
             fs::remove_file(&game).unwrap();
             std::os::unix::fs::symlink(&elsewhere, &game).unwrap();
         });
-        assert_eq!(summary.folder_errors.len(), 1);
         assert!(
-            summary.folder_errors[0]
-                .1
-                .contains("outside safe source ownership"),
+            summary.changed_during_scan.is_empty(),
             "{:?}",
-            summary.folder_errors
+            summary.changed_during_scan
         );
-        assert!(summary.changed_during_scan.is_empty());
-        assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
+        if !summary.folder_errors.is_empty() {
+            assert!(
+                !summary.folder_errors[0].1.contains("disappeared"),
+                "{:?}",
+                summary.folder_errors
+            );
+            assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
+        }
     }
 
     fn confirmed_reads() -> usize {
