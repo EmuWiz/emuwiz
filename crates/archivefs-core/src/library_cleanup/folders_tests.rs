@@ -602,11 +602,13 @@ fn empty_folders_are_looked_for_where_games_left_unless_everything_is_asked_for(
     };
     let quick = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();
     assert!(!quick.looked_everywhere);
-    assert_eq!(quick.folders_to_look_in, 1, "{quick:#?}");
+    // The folder the game left, and the one around it (left empty by it).
+    assert_eq!(quick.folders_to_look_in, 2, "{quick:#?}");
     assert!(
         empties(&quick).contains(&games.join("left").join("sub")),
         "{quick:#?}"
     );
+    assert!(empties(&quick).contains(&games.join("left")), "{quick:#?}");
     assert!(
         !empties(&quick)
             .iter()
