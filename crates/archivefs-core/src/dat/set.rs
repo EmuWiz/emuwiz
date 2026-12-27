@@ -289,6 +289,26 @@ pub struct SetBadMember {
     pub reason: BadMetadataReason,
 }
 
+impl SetResolution {
+    /// Every required ROM of the set is present and verified by checksum, none
+    /// is bad, and nothing makes the evidence ambiguous. Says nothing about
+    /// the set's disks (a laserdisc game's video is not in its ROM archive):
+    /// that is playability, kept apart from what the ROM file holds.
+    pub(crate) fn roms_complete(&self) -> bool {
+        !self.members_required.is_empty()
+            && self.members_verified.len() == self.members_required.len()
+            && self.members_bad.is_empty()
+            && !matches!(
+                self.state,
+                SetState::BadMetadata(_)
+                    | SetState::NeedsReview(
+                        NeedsReviewReason::AmbiguousMemberAttribution
+                            | NeedsReviewReason::DuplicateArchiveEvidence
+                    )
+            )
+    }
+}
+
 /// One catalogue set's storage resolution, scoped to a single archive (R7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetResolution {
@@ -805,7 +825,8 @@ fn settle_shared_chips_by_content(
             ambiguous: false,
             duplicate_evidence: false,
         };
-        if classify(name, &hypothetical).is_some_and(|set| set.state == SetState::Complete)
+        if classify(name, &hypothetical)
+            .is_some_and(|set| set.state == SetState::Complete || set.roms_complete())
             && !has_identical_manifest_rival(games, name)
         {
             winners.push((name.clone(), hypothetical));
@@ -2523,6 +2544,34 @@ mod tests {
 
         assert_eq!(resolutions.len(), 1);
         assert_eq!(resolutions[0].state, SetState::Incomplete);
+    }
+
+    #[test]
+    fn a_set_with_every_rom_but_not_its_disk_has_its_roms_complete() {
+        // A laserdisc game: the ROM archive is whole, the disk is elsewhere.
+        let mut resolution = SetResolution {
+            identity: SetIdentity {
+                source_id: "mame".into(),
+                game_name: "cliffhgr".into(),
+            },
+            archive_path: "cliff.zip".into(),
+            state: SetState::Incomplete,
+            members_required: vec!["a".into(), "b".into()],
+            members_verified: vec!["a".into(), "b".into()],
+            members_bad: Vec::new(),
+            members_optional: Vec::new(),
+            members_borrowed: Vec::new(),
+            disks_required: vec!["cliffhgr".into()],
+            disks_identity_matched: Vec::new(),
+            disks_parent_required: Vec::new(),
+            dependencies: SetDependencyReport::not_evaluated(),
+        };
+        assert!(resolution.roms_complete());
+        resolution.members_verified.pop();
+        assert!(!resolution.roms_complete(), "a ROM missing");
+        resolution.members_verified.push("b".into());
+        resolution.state = SetState::NeedsReview(NeedsReviewReason::AmbiguousMemberAttribution);
+        assert!(!resolution.roms_complete(), "ambiguous evidence");
     }
 
     #[test]
