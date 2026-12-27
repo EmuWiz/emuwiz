@@ -211,11 +211,18 @@ struct ReportJson {
     saved: usize,
     sets_saved: usize,
     not_checked: Vec<NoteJson>,
+    verified_notes: Vec<VerifiedNoteJson>,
     no_longer_matching: Vec<NoteJson>,
     not_reached: usize,
     stopped: Option<String>,
     warnings: Vec<String>,
     seconds: f64,
+}
+
+#[derive(Serialize)]
+struct VerifiedNoteJson {
+    path: String,
+    note: String,
 }
 
 #[derive(Serialize)]
@@ -349,6 +356,14 @@ fn report_json(report: &ReauditReport, plan: &ReauditPlan, seconds: f64) -> Repo
                 source_id: note.source_id.clone(),
                 path: note.path.display().to_string(),
                 reason: note.reason.clone(),
+            })
+            .collect(),
+        verified_notes: report
+            .verified_notes
+            .iter()
+            .map(|(path, note)| VerifiedNoteJson {
+                path: path.display().to_string(),
+                note: note.clone(),
             })
             .collect(),
         no_longer_matching: report
@@ -918,6 +933,15 @@ fn print_outcome(output: &ReportJson) {
         );
         for note in output.no_longer_matching.iter().take(20) {
             println!("  {}: {}", note.path, note.reason);
+        }
+    }
+    if !output.verified_notes.is_empty() {
+        println!(
+            "{} verified games have a note:",
+            output.verified_notes.len()
+        );
+        for note in output.verified_notes.iter().take(40) {
+            println!("  {}: {}", note.path, note.note);
         }
     }
     if !output.not_checked.is_empty() {

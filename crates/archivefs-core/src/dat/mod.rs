@@ -35,6 +35,7 @@
 pub mod acquisition;
 pub mod amiga_adf_identity;
 pub mod arcade_member_hashes;
+pub mod daphne_playability;
 pub mod archive;
 pub mod archive_mounts;
 pub mod audit;

@@ -1406,6 +1406,9 @@ pub struct ReauditReport {
     pub saved: usize,
     pub sets_saved: usize,
     pub not_checked: Vec<ReauditNote>,
+    /// Verified arcade-machine games with a line to show beside the result
+    /// (extra files; laserdisc framefile and video presence).
+    pub verified_notes: Vec<(PathBuf, String)>,
     pub contradictions: Vec<ReauditContradiction>,
     /// Planned games the run never reached because it stopped.
     pub not_reached: usize,
@@ -3099,6 +3102,9 @@ fn run_locked(
                 report.ambiguous += totals.ambiguous;
                 report.saved += totals.saved;
                 report.sets_saved += 1;
+                report
+                    .verified_notes
+                    .extend(totals.notes.iter().map(|(p, n)| (p.clone(), n.clone())));
                 for finding in &totals.findings {
                     if let Some(item) = by_path.get(finding.path.as_path())
                         && item.saved_verdict == "verified_single_match"

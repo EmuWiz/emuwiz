@@ -244,6 +244,33 @@ pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 /// it. `None` for any other system (their wording is unchanged), and when
 /// the archive's files are not all read. Never a title: only a complete set
 /// is verified, by what it holds and never by its name.
+/// For a verified arcade-machine game: how many files in the archive the set
+/// does not list, and for a laserdisc game whether its framefile and video
+/// files are there. Contents only; never "playable".
+fn arcade_machine_verified_note(outcome: &DatAuditOutcome, local_path: &str) -> Option<String> {
+    if !is_arcade_machine_system(outcome.platform.as_deref()?) {
+        return None;
+    }
+    let path = Path::new(local_path);
+    let archive = outcome.archives.iter().find(|a| a.archive_path == path)?;
+    let set = outcome.sets.iter().find(|s| {
+        s.archive_path == path && (s.state == super::set::SetState::Complete || s.roms_complete())
+    })?;
+    let listed = set.members_verified.len() + set.members_optional.len();
+    let extra = archive.total_members.saturating_sub(listed);
+    let mut parts = Vec::new();
+    if extra > 0 {
+        parts.push(format!(
+            "plus {extra} file(s) the set \"{}\" does not list",
+            set.identity.game_name
+        ));
+    }
+    if let Some(found) = super::daphne_playability::check(path) {
+        parts.push(found.line());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 fn arcade_machine_set_reason(
     outcome: &DatAuditOutcome,
     archive: &super::sources::audit_run::DatArchiveAudit,
@@ -905,6 +932,10 @@ pub struct VerificationTotals {
     pub catalogue_sha256: String,
     pub unchecked: Vec<VerificationExclusion>,
     pub verified: usize,
+    /// A plain line per verified arcade-machine game: files the set does not
+    /// list, and (laserdisc games) framefile and video presence. Never a
+    /// statement that the game plays.
+    pub notes: BTreeMap<PathBuf, String>,
     pub no_match: usize,
     pub ambiguous: usize,
     /// Every selected game without a definitive result, whatever the reason.
@@ -1406,6 +1437,9 @@ impl VerificationPreview {
                         path: PathBuf::from(&item.local_path),
                         kind: VerificationFindingKind::Verified,
                     });
+                    if let Some(note) = arcade_machine_verified_note(&outcome, &item.local_path) {
+                        totals.notes.insert(PathBuf::from(&item.local_path), note);
+                    }
                     totals.not_checked -= 1;
                     definitive.insert(item.local_path.as_str());
                 }
