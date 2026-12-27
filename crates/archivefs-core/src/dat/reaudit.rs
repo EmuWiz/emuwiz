@@ -1632,21 +1632,26 @@ fn remote_rows(group: &ReauditGroup) -> BTreeSet<i64> {
 /// attempt then starts afresh.
 #[derive(Default)]
 struct RunReuse {
-    library: std::cell::OnceCell<Vec<crate::PersistedArchive>>,
+    library: std::cell::RefCell<Option<std::rc::Rc<Vec<crate::PersistedArchive>>>>,
     catalogues:
         std::cell::RefCell<HashMap<String, std::rc::Rc<(ResolvedCatalogue, FrozenCatalogue)>>>,
 }
 
 impl RunReuse {
-    fn library(&self, database_path: &Path) -> Result<&[crate::PersistedArchive], String> {
-        if self.library.get().is_none() {
-            let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
-            let rows = db
-                .load_archives_without_reports()
-                .map_err(|e| e.to_string())?;
-            let _ = self.library.set(rows);
+    fn library(
+        &self,
+        database_path: &Path,
+    ) -> Result<std::rc::Rc<Vec<crate::PersistedArchive>>, String> {
+        if let Some(kept) = self.library.borrow().as_ref() {
+            return Ok(kept.clone());
         }
-        Ok(self.library.get().map_or(&[][..], Vec::as_slice))
+        let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+        let rows = std::rc::Rc::new(
+            db.load_archives_without_reports()
+                .map_err(|e| e.to_string())?,
+        );
+        *self.library.borrow_mut() = Some(rows.clone());
+        Ok(rows)
     }
 
     fn catalogue(
@@ -1669,11 +1674,14 @@ impl RunReuse {
     /// A failed set or a new group: nothing kept is carried over.
     fn forget_all(&self) {
         self.catalogues.borrow_mut().clear();
+        *self.library.borrow_mut() = None;
     }
 
     /// After a failed attempt: nothing kept is trusted for the next one.
     fn forget(&self, source_id: &str) {
         self.catalogues.borrow_mut().remove(source_id);
+        // A set that failed may have failed because the library changed.
+        *self.library.borrow_mut() = None;
     }
 }
 
@@ -1741,7 +1749,8 @@ fn run_set(
                 reason
             })
             .and_then(|catalogue| {
-                let view = LibraryView::new(reuse.library(database_path)?);
+                let places = reuse.library(database_path)?;
+                let view = LibraryView::new(&places);
                 preview_rows_verification_frozen(
                     &catalogue.0,
                     &catalogue.1,
@@ -2678,10 +2687,10 @@ fn screen_pool(
     // The places only: the saved identity reports are most of what a large
     // library holds, and a preview never reads them.
     // (Read once for the run: see [`RunReuse`].)
-    let library = reuse.library(database_path).map_err(set_failure)?;
+    let places = reuse.library(database_path).map_err(set_failure)?;
     // The size-of-the-library work of a preview, done once for the set's
     // catalogues instead of once for each.
-    let library = super::library_verification::LibraryView::new(library);
+    let library = super::library_verification::LibraryView::new(&places);
     reuse_saved_hashes(&db, rows, hash_cache);
     let by_path: HashMap<&Path, i64> = rows.iter().map(|(id, p)| (p.as_path(), *id)).collect();
     let mut screen = PoolScreen {
@@ -2952,10 +2961,12 @@ fn run_pool_set(
     // catalogue saved (measured: that was 2.9 GB of reads for 100 games).
     // Each save still checks the library against this view inside its own
     // write transaction, so a change since then refuses that save.
-    let save_view = (!to_save.is_empty())
+    let save_places = (!to_save.is_empty())
         .then(|| reuse.library(database_path).ok())
-        .flatten()
-        .map(super::library_verification::LibraryView::new);
+        .flatten();
+    let save_view = save_places
+        .as_ref()
+        .map(|places| super::library_verification::LibraryView::new(places));
     for (index, chosen) in &to_save {
         if cancel.load(Ordering::Relaxed) {
             break;
