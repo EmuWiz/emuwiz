@@ -640,19 +640,49 @@ pub(super) fn needs_a_catalogue(state: &RuleState) -> bool {
     state_has_needs_catalogue(state) || known_without_catalogue(state)
 }
 
+/// A catalogue has already named this game: a saved check offers its name
+/// (a lookup service's suggestion does not count). Such a game never needs a
+/// catalogue, whatever is known about its system.
+pub(super) fn has_verified_name(row: &RuleRow) -> bool {
+    use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
+    row.agreed.is_some()
+        || row
+            .candidates
+            .iter()
+            .any(|candidate| candidate.status != CandidateStatus::SuggestionOnly)
+}
+
+/// This game waits only for a catalogue: none covers its system and no
+/// catalogue has named it.
+pub(super) fn waits_for_catalogue(state: &RuleState, row: &RuleRow) -> bool {
+    state
+        .no_catalogue_for
+        .contains(state.platform_of(&row.source))
+        && !has_verified_name(row)
+}
+
 /// What is installed already says that no catalogue covers any of these
-/// games' systems: said before the check, which could only say the same.
+/// games' systems: said before the check, which could only say the same. A
+/// game a catalogue has named already is never counted.
 fn known_without_catalogue(state: &RuleState) -> bool {
+    let named: std::collections::HashSet<&PathBuf> = state
+        .rows
+        .iter()
+        .filter(|row| has_verified_name(row))
+        .map(|row| &row.source)
+        .collect();
     // Games whose system is not known yet cannot have a catalogue named for
     // them: they are left out of the count either way.
     let mut known = state
         .platforms
-        .values()
-        .filter(|platform| {
-            !platform.is_empty() && *platform != crate::gui_v2::library::UNKNOWN_PLATFORM
+        .iter()
+        .filter(|(path, platform)| {
+            !platform.is_empty()
+                && *platform != crate::gui_v2::library::UNKNOWN_PLATFORM
+                && !named.contains(path)
         })
         .peekable();
-    known.peek().is_some() && known.all(|platform| state.no_catalogue_for.contains(platform))
+    known.peek().is_some() && known.all(|(_, platform)| state.no_catalogue_for.contains(platform))
 }
 
 /// Mr Wizzy's line for that dead end: it agrees with what the check just said.
@@ -969,6 +999,48 @@ mod known_before_the_check_tests {
             !needs_a_catalogue(&state),
             "a system with a catalogue still gets its check"
         );
+    }
+    #[test]
+    fn a_game_a_catalogue_has_named_never_needs_a_catalogue() {
+        use archivefs_core::dat::rom_organisation::name_sources::{CandidateName, CandidateStatus};
+        let path = std::path::PathBuf::from("/g/Club Drive (World).j64");
+        let mut state = RuleState::default();
+        state
+            .platforms
+            .insert(path.clone(), "Atari Jaguar".to_owned());
+        state.no_catalogue_for.insert("Atari Jaguar".to_owned());
+        let mut row = RuleRow {
+            source: path,
+            title: "Club Drive".into(),
+            current: "Club Drive (World)".into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err("Type the text to find.".into()),
+        };
+        state.rows.push(row.clone());
+        assert!(waits_for_catalogue(&state, &row));
+        assert!(needs_a_catalogue(&state));
+        // A lookup service's suggestion is not a catalogue's name.
+        let suggestion = CandidateName {
+            stem: "Club Drive (World)".into(),
+            label: "suggestion".into(),
+            status: CandidateStatus::SuggestionOnly,
+            audited: None,
+            disc_tracks: Vec::new(),
+        };
+        row.candidates.push(suggestion.clone());
+        state.rows = vec![row.clone()];
+        assert!(waits_for_catalogue(&state, &row));
+        // A name a saved check offers: verified, never "needs a catalogue".
+        row.candidates.push(CandidateName {
+            status: CandidateStatus::Applicable,
+            label: "catalogue No-Intro".into(),
+            ..suggestion
+        });
+        state.rows = vec![row.clone()];
+        assert!(!waits_for_catalogue(&state, &row));
+        assert!(!needs_a_catalogue(&state));
     }
 }
 

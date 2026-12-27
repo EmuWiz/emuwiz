@@ -1246,7 +1246,7 @@ fn row(
         .map(|outcome| outcome.row_text());
     // No installed catalogue covers this game's system: said on the row
     // before any check, which could only say the same.
-    let no_catalogue = checked.is_none() && state.no_catalogue_for.contains(&platform);
+    let no_catalogue = checked.is_none() && super::check_games::waits_for_catalogue(state, row);
     let checked = if no_catalogue {
         Some("Needs a catalogue: none is installed for this game's system".to_string())
     } else {
