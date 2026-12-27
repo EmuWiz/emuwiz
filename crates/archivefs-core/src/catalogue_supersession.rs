@@ -50,6 +50,9 @@ pub enum SupersessionEvidence {
     ArcadeSetMember,
     /// Same file name and size as exactly one current row.
     SameNameAndSize,
+    /// The same file name and size, recorded for another system: more than a
+    /// name, so it is kept for review, but not a likely move either.
+    SameNameAndSizeOtherSystem,
     /// Same path apart from letter case, same size, one current row.
     CaseOnlyDifference,
     /// Same extension and size, same name ignoring case and punctuation, and no
@@ -76,6 +79,9 @@ impl SupersessionEvidence {
             Self::JournalRename => "EmuWiz's own rename history records the move",
             Self::ArcadeSetMember => "this file is now part of an arcade game set",
             Self::SameNameAndSize => "the same file name and size exist at the new location",
+            Self::SameNameAndSizeOtherSystem => {
+                "the same file name and size exist elsewhere, recorded for another system"
+            }
             Self::CaseOnlyDifference => "the same file exists with different capital letters",
             Self::NormalisedNameAndSize => {
                 "the same size and a matching name exist at the new location"
@@ -718,6 +724,23 @@ pub fn successors(
                 SupersessionEvidence::SameNameAndSize,
                 SuccessorGrade::Likely,
             )
+        } else if let other_system @ [_, ..] = others
+            .iter()
+            .filter(|c| {
+                old.size_bytes.is_some() && c.size_bytes == old.size_bytes && !differs(c.id)
+            })
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            // Same name and size, but another recorded system (a regional
+            // name of the same console, perhaps, or another game): kept for
+            // review, never offered on a system label alone.
+            grade_of(
+                other_system.to_vec(),
+                SupersessionEvidence::SameNameAndSizeOtherSystem,
+                SuccessorGrade::Ambiguous,
+            )
         } else if others.iter().all(|c| differs(c.id)) {
             grade_of(
                 others.iter().map(|c| c.id).collect(),
@@ -921,6 +944,8 @@ mod tests {
             row(8, "renamed/Exile (1988).ssd", 80, false, Some("BBC Micro")),
             row(9, "old/Mystery.bin", 90, true, Some("NES")),
             row(10, "new/Mystery.bin", 90, false, None),
+            row(11, "old/Bonk.pce", 40, true, Some("PC Engine")),
+            row(12, "tg16/Bonk.pce", 40, false, Some("ZX Spectrum")),
         ];
         let checksums: StoredChecksums = [
             (5, vec![sha('a')]),
@@ -946,6 +971,12 @@ mod tests {
             graded[&9].reason().contains("not known"),
             "{}",
             graded[&9].reason()
+        );
+        // Same name and size, recorded for another system: kept for review.
+        assert_eq!(grade(11), Some(SuccessorGrade::Ambiguous));
+        assert_eq!(
+            graded[&11].evidence,
+            SupersessionEvidence::SameNameAndSizeOtherSystem
         );
         for id in [1, 3, 5] {
             assert!(!graded[&id].grade.protects(), "{id} protects nothing");
