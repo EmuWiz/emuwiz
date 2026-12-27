@@ -35,8 +35,6 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::PersistedArchive;
-use crate::dat::rename_apply::journal::list_journals;
-use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
 
 const MAX_JOURNAL_HOPS: usize = 8;
 const ARCADE_SET_KIND: &str = "arcade_set_directory";
@@ -101,18 +99,10 @@ pub struct Supersession {
 
 /// The `(old path, new path)` of every applied move recorded by the rename
 /// journals in `dir`. Unreadable journals are skipped here (they are reported
-/// by the History pages), and nothing is modified.
+/// by the History pages), and nothing is modified. Only a journal that changed
+/// since the last call is read again.
 pub fn applied_renames_from_journals(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let (transactions, _problems) = list_journals(dir);
-    transactions
-        .into_iter()
-        .flat_map(|transaction| transaction.entries)
-        .filter(|entry| {
-            entry.state == EntryState::Applied
-                && matches!(entry.operation, TransactionOperation::RenameMove)
-        })
-        .map(|entry| (entry.source_path, entry.destination_path))
-        .collect()
+    crate::dat::rename_apply::applied_moves::applied_moves(dir)
 }
 
 /// The applied moves the rename journals RECORD, read without looking at any

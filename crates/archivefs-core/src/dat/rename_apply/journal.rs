@@ -795,7 +795,7 @@ pub mod display_read {
 
     /// `path` canonicalized: `None` when, in a display read, it did not
     /// answer in time. Outside a display read it is always asked directly.
-    pub(super) fn canonical(path: &Path) -> Answer {
+    pub(in crate::dat::rename_apply) fn canonical(path: &Path) -> Answer {
         SCOPE.with(|scope| {
             let mut scope = scope.borrow_mut();
             let Some(scope) = scope.as_mut() else {
