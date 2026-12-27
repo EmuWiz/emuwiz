@@ -3337,9 +3337,17 @@ fn undo_one(
                 .into_iter()
                 .find(|journal| journal.transaction_id == transaction_id)
                 .unwrap_or(opened);
-            let some_back = now.entries.iter().any(|entry| {
-                entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
-            });
+            // The record is written once for many files: one it still calls
+            // in flight may be back already, and only the disk says so.
+            let is_back = |entry: &crate::dat::rename_apply::TransactionEntry| match entry.state {
+                crate::dat::rename_apply::model::EntryState::RolledBack => true,
+                crate::dat::rename_apply::model::EntryState::RollingBack => {
+                    std::fs::symlink_metadata(&entry.source_path).is_ok()
+                        && std::fs::symlink_metadata(&entry.destination_path).is_err()
+                }
+                _ => false,
+            };
+            let some_back = now.entries.iter().any(is_back);
             if !some_back {
                 // Refused before the first file: only what the rename itself
                 // still owed, if anything, stays noted.
@@ -3355,24 +3363,22 @@ fn undo_one(
                 return Err(error);
             }
             let cause = plain_cause(&error);
-            let back = now
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
-                })
-                .count();
+            let back = now.entries.iter().filter(|entry| is_back(entry)).count();
             let left = now
                 .entries
                 .iter()
                 .filter(|entry| {
-                    !matches!(
-                        entry.state,
-                        crate::dat::rename_apply::model::EntryState::RolledBack
-                            | crate::dat::rename_apply::model::EntryState::Planned
-                    )
+                    !is_back(entry)
+                        && entry.state != crate::dat::rename_apply::model::EntryState::Planned
                 })
                 .count();
+            if left == 0 {
+                return Err(format!(
+                    "Every file is back under its old name, but this Undo is not finished. Press Undo again to finish it. It stopped because {}.{}",
+                    cause.words.trim_end_matches('.'),
+                    cause.technical()
+                ));
+            }
             return Err(format!(
                 "Partly undone: {} {} back under {} old {}; {} still {} the new {}. Press Undo again to put {} back. It stopped because {}.{}",
                 count(back, "file", "files"),
@@ -3633,6 +3639,9 @@ fn undo_group(
             .filter(|journal| !never_changed(journal))
             .collect(),
     };
+    for journal in &targets {
+        super::bulk_request::take_up_undo(journal_dir, &journal.transaction_id);
+    }
     let moved: Vec<String> = targets
         .iter()
         .flat_map(|journal| planned_but_already_moved(journal))

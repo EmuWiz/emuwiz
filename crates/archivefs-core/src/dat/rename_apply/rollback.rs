@@ -1169,8 +1169,15 @@ fn rollback_transaction_inner(
                     for &member in &group.recorded {
                         mark_rolled_back(&mut transaction.entries[member]);
                     }
-                    // The library was just committed: nothing is held.
-                    persist_waiting(journal_dir, transaction, &mut fence)?;
+                    // The next file is on record as in flight already, and so
+                    // is this game: cut off here, recovery finds both on the
+                    // disk. The next write records it as put back.
+                    if index.is_some_and(|next| windowed.contains(&next)) {
+                        unrecorded = true;
+                    } else {
+                        // The library was just committed: nothing is held.
+                        persist_waiting(journal_dir, transaction, &mut fence)?;
+                    }
                 }
                 // Nothing was kept and nothing else wrote meanwhile, so the
                 // files go back to where the library has them.
@@ -1278,6 +1285,12 @@ fn rollback_transaction_inner(
         // checkpoint below refuses as it always did.
         if open.hold.is_none() && !windowed.contains(&index) {
             super::gate_pause::wait_until_open();
+        } else if open.lead.is_none() {
+            // Between two games of a window nothing is written, so nothing
+            // else would notice an EmuWiz that could rewrite the record: no
+            // further game moves while one is there. Recovery finds on the
+            // disk what is back already.
+            super::gate_pause::open_or_refused().map_err(|error| error.to_string())?;
         }
 
         // A refusal here changed nothing: the entry is reported, a set already
@@ -1412,7 +1425,12 @@ fn rollback_transaction_inner(
             {
                 for &next in order[position + 1..].iter().take(UNDO_WINDOW_ENTRIES - 1) {
                     let entry = &mut transaction.entries[next];
-                    if !in_scope(&*entry)
+                    // A game that stays whole where it is was never started.
+                    let stays = groups[next]
+                        .as_ref()
+                        .is_some_and(|lead| held.contains_key(lead) || stopped_sets.contains(lead));
+                    if stays
+                        || !in_scope(&*entry)
                         || entry.state != EntryState::Applied
                         || !matches!(entry.operation, TransactionOperation::RenameMove)
                     {
@@ -1573,18 +1591,22 @@ fn rollback_transaction_inner(
             }
         }
         // Between two plain renames the next entry's `RollingBack` checkpoint
-        // records this one as put back, as Apply does.
+        // records this one as put back, as Apply does. Inside a window that
+        // holds for the files of a game too: the next one is on record.
+        let next = order.get(position + 1).copied();
+        let put_back = transaction.entries[index].state == EntryState::RolledBack
+            || open.recorded.contains(&index);
         let covered = !coordinated
-            && groups[index].is_none()
-            && transaction.entries[index].state == EntryState::RolledBack
+            && put_back
             && matches!(
                 transaction.entries[index].operation,
                 TransactionOperation::RenameMove
             )
-            && order.get(position + 1).is_some_and(|&next| {
+            && next.is_some_and(|next| {
                 let entry = &transaction.entries[next];
                 windowed.contains(&next)
-                    || groups[next].is_none()
+                    || groups[index].is_none()
+                        && groups[next].is_none()
                         && in_scope(entry)
                         && entry.is_eligible_for_rollback()
                         && matches!(entry.operation, TransactionOperation::RenameMove)

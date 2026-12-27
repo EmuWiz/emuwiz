@@ -38,7 +38,13 @@ impl Lib {
         )
     }
     fn remove(&self, chosen: &[EmptyFolder]) -> Outcome {
-        remove(&self.journal, chosen, &AtomicBool::new(false)).unwrap()
+        remove(
+            &self.journal,
+            &new_removal_id(),
+            chosen,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     }
 }
 
@@ -111,6 +117,7 @@ fn a_mount_point_stays() {
         roots: BTreeSet::from([lib.root.clone()]),
         protected: &[],
         mounts: BTreeSet::from([archive.clone()]),
+        planned: BTreeSet::new(),
         cancel: &cancel,
         progress: &|_| {},
         found: Found::default(),
@@ -141,4 +148,140 @@ fn a_folder_that_changed_since_the_look_stays() {
     assert_eq!(outcome.left.len(), 3);
     assert!(filled.join("new.nes").is_file() && replaced.is_dir());
     assert!(removals(&lib.journal)[0].undone, "nothing to undo");
+}
+
+/// The folder a drive is connected at is there, the drive is not: folders made
+/// now would land on another drive.
+#[test]
+fn undo_waits_until_the_drive_is_connected_again() {
+    let lib = Lib::new();
+    let drive = lib.dir("drive");
+    let gone = lib.dir("drive/old");
+    let found = lib.look(&[]);
+    let id = new_removal_id();
+    let old = &found.empty[..1];
+    assert_eq!(old[0].path, gone);
+    remove(&lib.journal, &id, old, &AtomicBool::new(false)).unwrap();
+
+    let mut record = removals(&lib.journal).remove(0);
+    assert_eq!(record.id, id, "the name the caller gave");
+    let connected = std::mem::replace(&mut record.folders[0].drive, drive.clone());
+    save(&lib.journal, &record).unwrap();
+    let why = undo(&lib.journal, &id).unwrap_err();
+    assert!(why.contains("not connected"), "{why}");
+    assert!(drive.is_dir() && !gone.exists());
+
+    // Refused is not used up.
+    record.folders[0].drive = connected;
+    save(&lib.journal, &record).unwrap();
+    undo(&lib.journal, &id).unwrap();
+    assert!(gone.is_dir());
+}
+
+/// Cut short, the record still names folders that never went: Undo makes the
+/// missing ones and leaves the others, with what is in them now, alone.
+#[test]
+fn undo_after_a_removal_cut_short_makes_only_what_is_missing() {
+    let lib = Lib::new();
+    let (went, stayed) = (lib.dir("nes/went"), lib.dir("nes/stayed"));
+    let found = lib.look(&[]);
+    let record = Removal {
+        id: new_removal_id(),
+        at_unix: 1,
+        folders: found.empty.clone(),
+        undone: false,
+    };
+    save(&lib.journal, &record).unwrap();
+    std::fs::remove_dir(&went).unwrap();
+    lib.file("nes/stayed/new.nes");
+    undo(&lib.journal, &record.id).unwrap();
+    assert!(went.is_dir() && stayed.join("new.nes").is_file());
+}
+
+#[test]
+fn a_library_folder_that_is_not_there_is_named() {
+    let lib = Lib::new();
+    let away = lib.root.join("away");
+    let found = find(
+        std::slice::from_ref(&away),
+        &[],
+        &AtomicBool::new(false),
+        &|_| {},
+    );
+    assert_eq!(found.kept, [(away, KeptBecause::NotThere)]);
+}
+
+fn look_with_drives(roots: &[PathBuf], planned: &[PathBuf]) -> Found {
+    search(
+        roots,
+        &[],
+        mount_points(),
+        planned.iter().cloned().collect(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+}
+
+/// The place of a drive that is not connected looks empty; it is never
+/// offered, nor what lies in it, nor the folder that leads to it.
+#[test]
+fn the_place_of_a_disconnected_drive_is_never_offered() {
+    let lib = Lib::new();
+    let drive = lib.dir("drives/usb");
+    lib.dir("drives/usb/left behind");
+    let leads = lib.dir("network");
+    let empty = lib.dir("nes/old");
+    lib.file("nes/game.nes");
+    let planned = [drive.clone(), leads.join("not made yet")];
+    let found = look_with_drives(std::slice::from_ref(&lib.root), &planned);
+    assert_eq!(paths(&found), [empty.as_path()]);
+    let kept: BTreeMap<_, _> = found.kept.iter().cloned().collect();
+    assert_eq!(kept.get(&drive), Some(&KeptBecause::MountPoint));
+    assert_eq!(kept.get(&leads), Some(&KeptBecause::MountPoint));
+
+    // A library folder on that drive: nothing in it is looked at.
+    let on_drive = lib.dir("drives/usb/roms");
+    let found = look_with_drives(std::slice::from_ref(&on_drive), &planned);
+    assert_eq!(found.empty, []);
+    assert_eq!(found.kept, [(on_drive, KeptBecause::MountPoint)]);
+}
+
+/// A library folder that is away still keeps the empty folder that leads to it.
+#[test]
+fn a_folder_that_leads_to_a_library_folder_stays() {
+    let lib = Lib::new();
+    let leads = lib.dir("drives");
+    let found = look_with_drives(&[lib.root.clone(), leads.join("away")], &[]);
+    assert_eq!(found.empty, []);
+    let kept: BTreeMap<_, _> = found.kept.iter().cloned().collect();
+    assert_eq!(kept.get(&leads), Some(&KeptBecause::LibraryRoot));
+}
+
+#[test]
+fn the_places_of_drives_are_read_from_the_system() {
+    let set = |names: &[&str]| -> BTreeSet<PathBuf> { names.iter().map(PathBuf::from).collect() };
+    assert_eq!(
+        fstab_places(
+            "# UUID=0 /mnt/comment ext4\nUUID=1 /mnt/my\\040games ext4 noauto 0 2\n\n/swap none swap sw 0 0\n"
+        ),
+        set(&["/mnt/my games"])
+    );
+    assert_eq!(
+        unit_places(
+            "[Mount]\nWhat=/dev/sdx1\nWhere=/mnt/roms/\nWhere=%h/drive\n",
+            Some(Path::new("/home/user"))
+        ),
+        set(&["/mnt/roms", "/home/user/drive"])
+    );
+    let read = |path: &Path| {
+        assert_eq!(path, Path::new("/etc/auto.direct"));
+        "/mnt/direct -fstype=nfs server:/games\n# no\n".to_string()
+    };
+    assert_eq!(
+        autofs_places(
+            "#x\n/net -hosts\n/- file:auto.direct\n+auto.master\n",
+            &read
+        ),
+        set(&["/net", "/mnt/direct"])
+    );
 }

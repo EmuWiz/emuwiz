@@ -7172,7 +7172,7 @@ fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
     {
         let (olds, root) = (olds.clone(), root.clone());
         let mut closed = false;
-        gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| {
+        gate_pause::hooks::BEFORE_FILE_CHANGE.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 if !closed && olds.iter().any(|old| old.exists()) {
                     writer_gate::tests::add_process(&root, "emuwiz-cli", 4_970_001, "81");
@@ -7182,7 +7182,7 @@ fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
         });
     }
     let stopped = super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel());
-    gate_pause::hooks::BEFORE_CHECKPOINT.with(|hook| *hook.borrow_mut() = None);
+    gate_pause::hooks::BEFORE_FILE_CHANGE.with(|hook| *hook.borrow_mut() = None);
     let why = stopped.expect_err("stopped by the gate");
     let back = olds.iter().filter(|old| old.exists()).count();
     assert!(
@@ -7192,6 +7192,10 @@ fn an_undo_stopped_part_way_by_the_gate_says_what_is_true() {
     assert!(why.starts_with("Partly undone:"), "{why}");
     assert!(!why.contains("Nothing was changed"), "{why}");
     assert!(why.contains("another EmuWiz"), "{why}");
+    let is_back = |new: &str| lib.root.join("nes").join(new).exists();
+    for (game, save) in [("one_X.nes", "one_X.srm"), ("two_X.nes", "two_X.srm")] {
+        assert_eq!(is_back(game), is_back(save), "{game} stays with its save");
+    }
     let _ = std::fs::remove_dir_all(root.join("4970001"));
     super::game_rename::undo_rename_group(&lib.journal(), &id, &no_cancel())
         .unwrap_or_else(|why| panic!("Undo again: {why}"));
