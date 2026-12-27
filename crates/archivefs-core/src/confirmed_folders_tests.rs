@@ -120,6 +120,30 @@ fn stronger_evidence_and_the_persons_own_choice_win_and_are_reported() {
     assert_eq!(lib.current(mine), pair(C128, "manual"));
 }
 
+/// A game corrected by hand inside a folder confirmed before (an Xbox 360
+/// disc in the confirmed Xbox folder) keeps its correction: re-applying the
+/// stored rule at the next scan and the scan's own folder guess never put the
+/// folder's system back.
+#[test]
+fn a_correction_made_inside_a_confirmed_folder_holds_at_the_next_scan() {
+    let mut lib = Lib::new();
+    let disc = lib.game("Xbox/Fable II.zip", Some(("Xbox", "folder_alias")));
+    let other = lib.game("Xbox/Halo.iso", Some(("Xbox", "folder_alias")));
+    let folder = lib.root.join("Xbox");
+    confirm(&mut lib.db, &lib.store, &[(folder, "Xbox".into())]).unwrap();
+    assert_eq!(lib.current(disc), pair("Xbox", CONFIRMED_FOLDER_SOURCE));
+
+    lib.db.set_manual_platform(disc, "Xbox360").unwrap();
+    // The next scan: its folder guess, then the stored rule after a restart.
+    lib.db
+        .assign_platform(disc, Some("Xbox"), "folder_alias")
+        .unwrap();
+    lib.reopen();
+    apply(&mut lib.db, &lib.store).unwrap();
+    assert_eq!(lib.current(disc), pair("Xbox360", "manual"));
+    assert_eq!(lib.current(other), pair("Xbox", CONFIRMED_FOLDER_SOURCE));
+}
+
 #[test]
 fn undo_gives_each_game_its_earlier_system_and_survives_a_restart() {
     let mut lib = Lib::new();

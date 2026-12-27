@@ -1983,6 +1983,7 @@ impl super::App {
 
 mod catalogue_route;
 mod check_games;
+mod other_system;
 mod permissions;
 mod suggestions;
 pub(super) mod titles;
