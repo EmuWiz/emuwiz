@@ -1206,6 +1206,7 @@ pub(in crate::gui_v2) mod tests {
             platforms: Default::default(),
             ecosystems: Vec::new(),
             has_unattributed: false,
+            ..ReferenceInventory::default()
         };
         let proven = identity_summary(vec![platform_game(1, "A", platform)], Some(nothing), &[]);
         assert!(proven.problems[0].title.contains("not set up yet"));
@@ -1214,6 +1215,7 @@ pub(in crate::gui_v2) mod tests {
             platforms: Default::default(),
             ecosystems: Vec::new(),
             has_unattributed: true,
+            ..ReferenceInventory::default()
         };
         let unproven = identity_summary(vec![platform_game(1, "A", platform)], Some(unclear), &[]);
         assert!(

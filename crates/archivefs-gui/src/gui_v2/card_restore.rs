@@ -1031,6 +1031,24 @@ pub(super) fn savestate_note(ui: &mut egui::Ui) {
     );
 }
 
+/// Said while a restore step is open on a card: one card change at a time.
+pub(super) const ANOTHER_RESTORE_OPEN: &str = "Finish or close the restore that is open on a memory card first. One card is changed at a time.";
+
+/// Why "Create card snapshot" is greyed out. When the emulator check is
+/// fine, the reason is a restore step still open (owner's dev.10.8-r1 look:
+/// "Why this is blocked: No running emulator was detected" contradicted
+/// itself).
+pub(super) fn create_blocked_reason(
+    idle: bool,
+    emulator_use: Option<EmulatorUseStatus>,
+) -> &'static str {
+    if !idle && emulator_use == Some(EmulatorUseStatus::NotDetected) {
+        ANOTHER_RESTORE_OPEN
+    } else {
+        closure_message(StateEmulator::Pcsx2, emulator_use)
+    }
+}
+
 /// The memory-card snapshot and folder-restore section under one card.
 pub(super) fn show(
     ui: &mut egui::Ui,
@@ -1178,7 +1196,7 @@ pub(super) fn show(
         } else {
             "Copies the whole card into EmuWiz's local snapshot folder and verifies it. Your card is only read."
         })
-        .on_disabled_hover_text(closure_message(StateEmulator::Pcsx2, history.emulator_use))
+        .on_disabled_hover_text(create_blocked_reason(idle, history.emulator_use))
         .clicked();
     if let Some(reason) = &history.unwatchable {
         super::save_snapshots::kept_copies_note(
@@ -1198,7 +1216,7 @@ pub(super) fn show(
             ui,
             "card_restore_closure",
             GuidanceCategory::WhyBlocked,
-            closure_message(StateEmulator::Pcsx2, history.emulator_use),
+            create_blocked_reason(idle, history.emulator_use),
         );
     }
     let Some(paths) = app.saves_states.card_restore.paths.clone() else {

@@ -50,7 +50,7 @@ pub struct ChdTrackAudit {
 pub struct Cancelled;
 
 /// A CHD read completely: the `.chd` file's hashes and every track's.
-type Read = (LocalHashes, Vec<ObservedTrack>);
+type Read = (LocalHashes, Vec<ObservedTrack>, Option<String>);
 
 /// Recent complete reads, so screening one disc against several Redump
 /// catalogues in a run decodes it once. A read is reused only for the same
@@ -60,6 +60,53 @@ static RECENT: Mutex<Vec<Read>> = Mutex::new(Vec::new());
 /// for a whole system's discs: a disc is then decoded once however many
 /// catalogues screen it, not once per catalogue.
 const RECENT_READS: usize = 4096;
+
+/// What earlier runs read, kept beside the audit's other hash cache. Never
+/// opened by a test build (a test must not touch the real data folder).
+static KEPT: Mutex<
+    Option<(
+        super::chd_evidence_cache::ChdEvidenceCache,
+        std::time::Instant,
+    )>,
+> = Mutex::new(None);
+
+fn kept_lookup(path: &Path) -> Option<Read> {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (cache, _) = kept.get_or_insert_with(|| {
+        let cache = if cfg!(test) {
+            super::chd_evidence_cache::ChdEvidenceCache::disabled()
+        } else {
+            crate::app_dirs::data_dir()
+                .map(|root| {
+                    super::chd_evidence_cache::ChdEvidenceCache::at(
+                        root.join("audit-cache").join("chd-evidence.jsonl"),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        (cache, std::time::Instant::now())
+    });
+    cache.lookup(path)
+}
+
+fn kept_insert(read: &Read) {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cache, last_save)) = kept.as_mut() {
+        cache.insert(read);
+        if last_save.elapsed() >= std::time::Duration::from_secs(2) {
+            cache.save();
+            *last_save = std::time::Instant::now();
+        }
+    }
+}
+
+/// Writes any read not yet saved. Called when a run ends.
+pub fn save_kept_reads() {
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cache, _)) = kept.as_mut() {
+        cache.save();
+    }
+}
 
 /// Test-only record of every complete read, to prove a disc is read once.
 #[cfg(test)]
@@ -75,6 +122,43 @@ pub fn audit_chd_tracks(
     index: &DatIndex,
     cancel: &AtomicBool,
     reuse: bool,
+) -> Result<ChdTrackAudit, Cancelled> {
+    audit_chd(path, trusted, games, index, cancel, reuse, Listing::Tracks)
+}
+
+/// Judge `path` against a catalogue that lists a disc as the files a person
+/// would hold (`.iso`, `.img`, `.bin`, `.wav`), as TOSEC does. The CHD's
+/// sectors are turned into those files' bytes while they are read once, and a
+/// disc matches only when every file of one catalogue entry equals a track of
+/// the disc (or the whole image), with nothing left over on either side.
+pub fn audit_chd_files(
+    path: &Path,
+    trusted: &TrustedRoots,
+    games: &[DatGameEntry],
+    index: &DatIndex,
+    cancel: &AtomicBool,
+    reuse: bool,
+) -> Result<ChdTrackAudit, Cancelled> {
+    audit_chd(path, trusted, games, index, cancel, reuse, Listing::Files)
+}
+
+/// How a catalogue lists a disc.
+#[derive(Clone, Copy)]
+enum Listing {
+    /// One `.bin` a track, as Redump.
+    Tracks,
+    /// The files a person holds, as TOSEC.
+    Files,
+}
+
+fn audit_chd(
+    path: &Path,
+    trusted: &TrustedRoots,
+    games: &[DatGameEntry],
+    index: &DatIndex,
+    cancel: &AtomicBool,
+    reuse: bool,
+    listing: Listing,
 ) -> Result<ChdTrackAudit, Cancelled> {
     let unread = |verdict| {
         Ok(ChdTrackAudit {
@@ -101,12 +185,17 @@ pub fn audit_chd_tracks(
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 recent
                     .iter()
-                    .find(|(hashes, _)| hashes.fingerprint == now)
+                    .find(|(hashes, _, _)| hashes.fingerprint == now)
                     .cloned()
             })
-            .filter(|(hashes, _)| open_as(&hashes.fingerprint).is_some())
+            .filter(|(hashes, _, _)| open_as(&hashes.fingerprint).is_some())
     };
     let mut recent = find_recent();
+    // An earlier run's read of the same unchanged file serves a save too: it
+    // is trusted exactly as far as the fingerprint check below allows.
+    if recent.is_none() {
+        recent = kept_lookup(path).filter(|(hashes, _, _)| open_as(&hashes.fingerprint).is_some());
+    }
     // Only one heavy read per drive at a time. A reader that waited re-checks
     // for a read another thread finished meanwhile, so a disc two threads
     // want is decoded once.
@@ -115,7 +204,7 @@ pub fn audit_chd_tracks(
         gate = Some(crate::drive_gate::acquire(path, cancel).ok_or(Cancelled)?);
         recent = find_recent();
     }
-    let (container, observed) = match recent {
+    let (container, observed, whole_disc) = match recent {
         Some(read) => read,
         None => {
             #[cfg(test)]
@@ -134,12 +223,16 @@ pub fn audit_chd_tracks(
             let Some(file) = open_as(&container.fingerprint) else {
                 return unread(AuditVerdict::NoUsableEvidence);
             };
-            let observed = match verify_open_chd_with(file, &[], cancel, &mut |_| {}) {
-                Ok(report) => report
-                    .tracks
-                    .into_iter()
-                    .filter_map(|track| track.observed)
-                    .collect::<Vec<_>>(),
+            let (observed, whole_disc) = match verify_open_chd_with(file, &[], cancel, &mut |_| {})
+            {
+                Ok(report) => (
+                    report
+                        .tracks
+                        .into_iter()
+                        .filter_map(|track| track.observed)
+                        .collect::<Vec<_>>(),
+                    report.whole_disc_sha1,
+                ),
                 Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
                 Err(_) => return unread(AuditVerdict::NoUsableEvidence),
             };
@@ -149,12 +242,14 @@ pub fn audit_chd_tracks(
             let mut recent = RECENT
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            recent.retain(|(hashes, _)| hashes.fingerprint.path != container.fingerprint.path);
+            recent.retain(|(hashes, _, _)| hashes.fingerprint.path != container.fingerprint.path);
             if recent.len() == RECENT_READS {
                 recent.remove(0);
             }
-            recent.push((container.clone(), observed.clone()));
-            (container, observed)
+            recent.push((container.clone(), observed.clone(), whole_disc.clone()));
+            drop(recent);
+            kept_insert(&(container.clone(), observed.clone(), whole_disc.clone()));
+            (container, observed, whole_disc)
         }
     };
     drop(gate);
@@ -166,8 +261,184 @@ pub fn audit_chd_tracks(
         sha1: Some(container.sha1.clone()),
         ..AuditedFileHashes::default()
     });
-    let verdict = judge(&observed, games, index);
+    let verdict = match listing {
+        Listing::Tracks => judge(&observed, games, index),
+        Listing::Files => judge_files(&observed, whole_disc.as_deref(), games, index),
+    };
     Ok(ChdTrackAudit { verdict, hashes })
+}
+
+/// Whether a catalogue lists discs as the files a person holds (a `.cue`,
+/// `.iso`, `.img`, `.bin` or `.wav` among its entries), so a CHD can be compared with
+/// it by [`audit_chd_files`].
+pub fn lists_disc_files(games: &[DatGameEntry]) -> bool {
+    games.iter().any(|game| {
+        game.roms.iter().any(|rom| {
+            Path::new(&rom.name).extension().is_some_and(|extension| {
+                ["cue", "ccd", "mds", "iso", "img", "bin", "wav"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+        })
+    })
+}
+
+/// Text and sidecar files a catalogue of files lists beside a disc's own
+/// data: not part of the sectors, so not compared (a CHD keeps no cue sheet).
+const SIDECAR_EXTENSIONS: &[&str] = &[
+    "cue", "ccd", "sub", "mds", "toc", "sbi", "lsd", "txt", "nfo", "xml", "jpg", "png", "pdf",
+    "diz", "m3u",
+];
+
+/// The files of a catalogue entry that hold the disc's own sectors.
+fn disc_files(game: &DatGameEntry) -> Vec<&crate::dat::model::DatRomEntry> {
+    game.roms
+        .iter()
+        .filter(|rom| {
+            !Path::new(&rom.name).extension().is_some_and(|extension| {
+                SIDECAR_EXTENSIONS
+                    .iter()
+                    .any(|side| extension.eq_ignore_ascii_case(side))
+            })
+        })
+        .collect()
+}
+
+/// Whether the entry's files and the disc's tracks pair off one to one, each
+/// file's SHA-1 equal to the file form of exactly one track, none left.
+fn tracks_pair_with_files(
+    files: &[&crate::dat::model::DatRomEntry],
+    observed: &[ObservedTrack],
+) -> bool {
+    if files.len() != observed.len() {
+        return false;
+    }
+    let wanted: Vec<Option<&str>> = files.iter().map(|rom| rom.sha1.as_deref()).collect();
+    if wanted.iter().any(Option::is_none) {
+        return false;
+    }
+    // Which tracks each file could be (at most 99 of each: a plain search).
+    let fits: Vec<Vec<usize>> = wanted
+        .iter()
+        .map(|sha1| {
+            let sha1 = sha1.unwrap_or_default();
+            observed
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| {
+                    track
+                        .file_sha1s
+                        .iter()
+                        .any(|own| own.eq_ignore_ascii_case(sha1))
+                        || track
+                            .hashes
+                            .as_ref()
+                            .and_then(|hashes| hashes.sha1.as_deref())
+                            .is_some_and(|own| own.eq_ignore_ascii_case(sha1))
+                })
+                .map(|(at, _)| at)
+                .collect()
+        })
+        .collect();
+    fn assign(
+        file: usize,
+        fits: &[Vec<usize>],
+        taken: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for &track in &fits[file] {
+            if std::mem::replace(&mut seen[track], true) {
+                continue;
+            }
+            if taken[track].is_none_or(|other| assign(other, fits, taken, seen)) {
+                taken[track] = Some(file);
+                return true;
+            }
+        }
+        false
+    }
+    let mut taken = vec![None; observed.len()];
+    (0..files.len()).all(|file| assign(file, &fits, &mut taken, &mut vec![false; observed.len()]))
+}
+
+/// A disc against a catalogue of the files a person holds. Strict: every file
+/// of one entry must equal a track of this disc (or be the whole image), and
+/// the disc must have no track the entry lacks. A disc that only partly
+/// agrees is `Ambiguous`, never named.
+fn judge_files(
+    observed: &[ObservedTrack],
+    whole_disc: Option<&str>,
+    games: &[DatGameEntry],
+    index: &DatIndex,
+) -> AuditVerdict {
+    let tracks_known =
+        !observed.is_empty() && observed.iter().all(|track| !track.file_sha1s.is_empty());
+    if !tracks_known && whole_disc.is_none() {
+        return AuditVerdict::NoUsableEvidence;
+    }
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut hashes: Vec<&str> = whole_disc.into_iter().collect();
+    for track in observed {
+        hashes.extend(track.file_sha1s.iter().map(String::as_str));
+        hashes.extend(
+            track
+                .hashes
+                .iter()
+                .filter_map(|hashes| hashes.sha1.as_deref()),
+        );
+    }
+    for sha1 in hashes {
+        candidates.extend(index.lookup_sha1(sha1).iter().map(|rom| rom.game_index));
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return AuditVerdict::NotInDat;
+    }
+    let (verifiable, flagged): (Vec<&DatGameEntry>, Vec<&DatGameEntry>) = candidates
+        .iter()
+        .filter_map(|at| games.get(*at))
+        .partition(|game| {
+            disc_files(game)
+                .iter()
+                .all(|rom| DumpStatus::of(rom.status.as_deref()).is_verifiable())
+        });
+    let matched: Vec<&DatGameEntry> = verifiable
+        .into_iter()
+        .filter(|game| {
+            let files = disc_files(game);
+            let whole = files.len() == 1
+                && whole_disc.is_some_and(|whole| {
+                    files[0]
+                        .sha1
+                        .as_deref()
+                        .is_some_and(|sha1| sha1.eq_ignore_ascii_case(whole))
+                });
+            !files.is_empty()
+                && (whole || (tracks_known && tracks_pair_with_files(&files, observed)))
+        })
+        .collect();
+    match matched.as_slice() {
+        [] if !flagged.is_empty() => AuditVerdict::Ambiguous {
+            detail: TRACK_BAD_DUMP.into(),
+        },
+        [] => AuditVerdict::Ambiguous {
+            detail: FIRST_TRACK_ONLY.into(),
+        },
+        [game] => AuditVerdict::Exact {
+            game_name: game.name.clone(),
+            rom_name: disc_files(game)
+                .first()
+                .map(|rom| rom.name.clone())
+                .unwrap_or_default(),
+            algorithm: TRACK_SHA1,
+        },
+        several => AuditVerdict::ExactMultipleCandidates {
+            algorithm: TRACK_SHA1,
+            count: several.len(),
+            game_names: several.iter().map(|game| game.name.clone()).collect(),
+        },
+    }
 }
 
 fn judge(observed: &[ObservedTrack], games: &[DatGameEntry], index: &DatIndex) -> AuditVerdict {

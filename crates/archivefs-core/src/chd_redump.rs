@@ -49,7 +49,7 @@ pub enum TrackVerificationStatus {
     Incomplete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SubchannelState {
     Present,
     Absent,
@@ -57,7 +57,7 @@ pub enum SubchannelState {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrackHashes {
     pub crc32: Option<String>,
     pub md5: Option<String>,
@@ -97,7 +97,7 @@ pub struct ExpectedTrack {
     pub hashes: TrackHashes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObservedTrack {
     pub number: u32,
     pub track_type: String,
@@ -107,6 +107,11 @@ pub struct ObservedTrack {
     pub pregap: Option<u32>,
     pub subchannel: SubchannelState,
     pub hashes: Option<TrackHashes>,
+    /// SHA-1 of this track as a catalogue that lists whole files may list it:
+    /// a data track's user bytes (the `.iso`), an audio track as a `.wav`.
+    /// Empty when the CHD does not keep the track in a form that can be
+    /// turned into one without guessing.
+    pub file_sha1s: Vec<String>,
     pub unsupported_reason: Option<String>,
 }
 
@@ -123,6 +128,10 @@ pub struct TrackVerification {
 pub struct ChdRedumpReport {
     pub tracks: Vec<TrackVerification>,
     pub specialist_required: bool,
+    /// SHA-1 of the whole disc as one image file (`.img`, `.bin` or `.iso`):
+    /// every track's file form, in order. [None] when any track could not be
+    /// turned into its file form.
+    pub whole_disc_sha1: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,7 +501,13 @@ pub fn verify_open_chd_with(
             ));
         }
         let hashed = track.unsupported_reason.is_none();
-        plan.push((track, start, frames, hashed));
+        // A track kept cooked (2048 bytes a sector) has no raw sectors to
+        // hash, but is exactly the `.iso` a catalogue of files lists.
+        let cooked_only = fact.track_type == "MODE1"
+            && fact.postgap.unwrap_or(0) == 0
+            && !(fact.pregap.unwrap_or(0) > 0 && !stored_pregap)
+            && start + extent <= total_units;
+        plan.push((track, start, frames, hashed, cooked_only));
         start += extent.next_multiple_of(CD_TRACK_PADDING_FRAMES);
     }
     if start != total_units {
@@ -502,8 +517,8 @@ pub fn verify_open_chd_with(
     }
     let frames_total: u64 = plan
         .iter()
-        .filter(|(_, _, _, hashed)| *hashed)
-        .map(|(_, _, frames, _)| frames)
+        .filter(|(_, _, _, hashed, cooked_only)| *hashed || *cooked_only)
+        .map(|(_, _, frames, _, _)| frames)
         .sum();
 
     let frames_per_hunk = hunk_bytes / unit_bytes;
@@ -511,10 +526,21 @@ pub fn verify_open_chd_with(
     let mut compressed = Vec::new();
     let mut frames_done = 0_u64;
     let mut observed = Vec::new();
-    for (mut track, start, frames, hashed) in plan {
-        if hashed {
+    // The whole disc as one file: every track in its file form, in order.
+    let mut whole = Some(Sha1::new());
+    for (mut track, start, frames, hashed, cooked_only) in plan {
+        if !hashed && !cooked_only {
+            whole = None;
+        }
+        if hashed || cooked_only {
             let audio = track.track_type == "AUDIO";
             let (mut crc, mut md5, mut sha1) = (Crc32::new(), Md5::new(), Sha1::new());
+            // The same sectors as the file a catalogue of files lists.
+            let mut file = Sha1::new();
+            let mut file_ok = true;
+            if audio {
+                file.update(wav_header(frames * CD_SECTOR_BYTES as u64));
+            }
             let mut sector = [0_u8; CD_SECTOR_BYTES];
             for frame in start..start + frames {
                 let index = frame / frames_per_hunk;
@@ -544,16 +570,58 @@ pub fn verify_open_chd_with(
                 if audio {
                     sector.chunks_exact_mut(2).for_each(<[u8]>::reverse);
                 }
-                crc.update(&sector);
-                md5.update(sector);
-                sha1.update(sector);
+                if hashed {
+                    crc.update(&sector);
+                    md5.update(sector);
+                    sha1.update(sector);
+                }
+                match track.track_type.as_str() {
+                    "AUDIO" => {
+                        file.update(sector);
+                        if let Some(whole) = whole.as_mut() {
+                            whole.update(sector);
+                        }
+                    }
+                    // A mode 1 sector: sync, header (mode byte 1), 2048 bytes.
+                    "MODE1_RAW" if sector[15] == 1 => {
+                        file.update(&sector[16..16 + 2048]);
+                        if let Some(whole) = whole.as_mut() {
+                            whole.update(sector);
+                        }
+                    }
+                    // A raw sector whose header does not say mode 1 (a
+                    // hand-made or damaged image, or mode 2): its cooked form
+                    // is not known, but a catalogue of whole raw `.bin` files
+                    // lists exactly these 2352 bytes.
+                    "MODE1_RAW" | "MODE2_RAW" => {
+                        file_ok = false;
+                        if let Some(whole) = whole.as_mut() {
+                            whole.update(sector);
+                        }
+                    }
+                    "MODE1" => {
+                        file.update(&sector[..2048]);
+                        if let Some(whole) = whole.as_mut() {
+                            whole.update(&sector[..2048]);
+                        }
+                    }
+                    _ => {
+                        file_ok = false;
+                        whole = None;
+                    }
+                }
                 frames_done += 1;
             }
-            track.hashes = Some(TrackHashes {
-                crc32: Some(crc.finish_hex()),
-                md5: Some(hex(md5.finalize())),
-                sha1: Some(hex(sha1.finalize())),
-            });
+            if hashed {
+                track.hashes = Some(TrackHashes {
+                    crc32: Some(crc.finish_hex()),
+                    md5: Some(hex(md5.finalize())),
+                    sha1: Some(hex(sha1.finalize())),
+                });
+            }
+            if file_ok {
+                track.file_sha1s.push(hex(file.finalize()));
+            }
         }
         observed.push(track);
     }
@@ -564,7 +632,29 @@ pub fn verify_open_chd_with(
     Ok(ChdRedumpReport {
         tracks: compare_track_sets(expected, &observed),
         specialist_required: false,
+        whole_disc_sha1: whole.map(|whole| hex(whole.finalize())),
     })
+}
+
+/// The 44-byte header of a PCM WAV file holding `data_bytes` of CD audio
+/// (stereo, 44.1 kHz, 16 bit, little endian), as the catalogues' `.wav` files
+/// begin.
+fn wav_header(data_bytes: u64) -> [u8; 44] {
+    let data = data_bytes as u32;
+    let mut header = [0_u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(data + 36).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1_u16.to_le_bytes());
+    header[22..24].copy_from_slice(&2_u16.to_le_bytes());
+    header[24..28].copy_from_slice(&44_100_u32.to_le_bytes());
+    header[28..32].copy_from_slice(&176_400_u32.to_le_bytes());
+    header[32..34].copy_from_slice(&4_u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16_u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data.to_le_bytes());
+    header
 }
 
 fn observed_from_cdrom(track: &CdromTrackFact) -> ObservedTrack {
@@ -614,6 +704,7 @@ fn observed_track(
         pregap,
         subchannel,
         hashes: None,
+        file_sha1s: Vec::new(),
         unsupported_reason: None,
     }
 }
@@ -671,6 +762,7 @@ mod tests {
             pregap: Some(0),
             subchannel: SubchannelState::Absent,
             hashes: Some(TrackHashes::default()),
+            file_sha1s: Vec::new(),
             unsupported_reason: None,
         }
     }

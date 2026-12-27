@@ -876,7 +876,8 @@ pub fn run_dat_audit_with_targets(
     // Joined to the report only after the content and policy notes, which
     // pair report entries with `known` evidence by position.
     let mut chd_entries = Vec::new();
-    if catalogue_ecosystem == Some(DatEcosystem::Redump) {
+    let redump = catalogue_ecosystem == Some(DatEcosystem::Redump);
+    if redump || crate::dat::chd_track_audit::lists_disc_files(&catalogue_games) {
         let chds: Vec<&PathBuf> = scan
             .files
             .iter()
@@ -888,7 +889,12 @@ pub fn run_dat_audit_with_targets(
                 total: chds.len(),
                 file_name: file_name_of(path),
             });
-            let judged = crate::dat::chd_track_audit::audit_chd_tracks(
+            let audit = if redump {
+                crate::dat::chd_track_audit::audit_chd_tracks
+            } else {
+                crate::dat::chd_track_audit::audit_chd_files
+            };
+            let judged = audit(
                 path,
                 trusted,
                 &catalogue_games,
@@ -909,6 +915,7 @@ pub fn run_dat_audit_with_targets(
                 chd_known.insert(local_path, hashes);
             }
         }
+        crate::dat::chd_track_audit::save_kept_reads();
     }
     // `forcepacking="fileonly"` (see `DatPackingPolicy::FileOnly`): the
     // archive file itself is the hashed DAT item, already matched above

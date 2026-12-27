@@ -487,6 +487,7 @@ impl App {
         }
         if undo {
             self.rename_rule.last_transaction = vec![shown.transaction_id.clone()];
+            self.rename_rule.last_rename_words = "the interrupted rename you chose".into();
             self.interrupted_renames.clear();
             self.interrupted_rename_shown = 0;
             self.interrupted_rename_undoing = true;

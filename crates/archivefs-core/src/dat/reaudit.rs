@@ -1143,6 +1143,14 @@ fn catalogues_for(
                     "arcade sets are checked with the MAME collection tools".into(),
                 ));
             }
+            if super::library_verification::is_extras_list(
+                &resolved.parsed,
+                resolved.assigned_platform.as_deref(),
+            ) {
+                return Err(FirstMatchWait::CatalogueUnusable(
+                    "only a list of extras names this system; extras are used together with its game lists, never alone".into(),
+                ));
+            }
             let (source_id, name, sha256) =
                 bindable(&resolved.source_id, catalogues).ok_or_else(unbindable)?;
             return Ok(Choice {
@@ -1172,6 +1180,8 @@ fn catalogues_for(
         )));
     }
     let mut pool = Vec::new();
+    // Lists that are more than extras: a pool of extras alone is never used.
+    let mut game_lists = 0_usize;
     for candidate in candidates {
         // The caller stops at the next game; no other catalogue is read.
         if let Err(why) = unless_stopped(stop) {
@@ -1203,6 +1213,10 @@ fn catalogues_for(
         }
         let rank = super::release_names::naming_rank(resolved.ecosystem, &name);
         let kinds = rom_kinds(&resolved, platform);
+        game_lists += usize::from(!super::library_verification::is_extras_list(
+            &resolved.parsed,
+            resolved.assigned_platform.as_deref(),
+        ));
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
@@ -1212,6 +1226,11 @@ fn catalogues_for(
         });
     }
     pool.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    if game_lists == 0 && !pool.is_empty() {
+        return Err(FirstMatchWait::CatalogueUnusable(
+            "only lists of extras name this system; extras are used together with its game lists, never alone".into(),
+        ));
+    }
     match pool.len() {
         0 => Err(FirstMatchWait::CatalogueUnusable(
             "none of the system's catalogues is a game list this check can use".into(),
@@ -1973,6 +1992,18 @@ fn changed_since(path: &Path, attempted_at: &str) -> bool {
     }
 }
 
+/// Notes written before this moment about a CHD were made when a CHD could only
+/// be matched with a Redump catalogue, or by its header. A catalogue of files
+/// (a TOSEC, No-Intro or libretro list) now settles it too, so a note that
+/// called it undecidable then says nothing about now: the game is read again
+/// once. The disc is not decoded again when its evidence is already kept.
+const CHD_FILE_RULES_FROM: &str = "2026-12-27T00:00:00Z";
+
+/// Whether `note_time` is before [`CHD_FILE_RULES_FROM`] for a `.chd` at `path`.
+pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool {
+    super::disk_audit::is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
+}
+
 /// What `note` (an earlier check of the game at `path` that saved nothing)
 /// means now, or `None` when it no longer applies: other catalogue bytes, or
 /// the file changed since. `catalogue_sha256` is the digest the game would
@@ -1985,6 +2016,9 @@ pub fn prior_attempt(
 ) -> Option<PriorAttempt> {
     let then = note.catalogue_sha256.as_deref()?;
     if catalogue_sha256.is_some_and(|now| now != then) || changed_since(path, &note.attempted_at) {
+        return None;
+    }
+    if note_predates_chd_file_rules(path, &note.attempted_at) {
         return None;
     }
     if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {

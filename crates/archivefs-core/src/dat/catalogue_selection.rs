@@ -717,6 +717,33 @@ pub(crate) fn tell_same_names_apart(rows: &mut [InstalledCatalogueSummary]) {
     }
 }
 
+/// The system an enabled catalogue with no system set is a list of extras for,
+/// when its checked header names exactly that one system (Educational,
+/// Multimedia, Homebrew... lists of TOSEC). It gives a positive match for that
+/// system's games, with the list named in the result; it is never used alone
+/// and never to call a game absent. A catalogue whose system a person undid
+/// or cleared is left alone.
+fn header_extras_platform(entry: &DatSourceEntry) -> Option<String> {
+    use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
+    if !entry.enabled
+        || entry.automatic_system_declined
+        || entry.kind != DatSourceKind::File
+        || !matches!(
+            entry.health.state(),
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings
+        )
+    {
+        return None;
+    }
+    let header = entry.health.current_header()?;
+    match recognise_catalogue(header.name.as_deref(), header.ecosystem) {
+        CatalogueRecognition::Extras { platform, .. } => {
+            Some(crate::platform::display_name_for(platform).to_string())
+        }
+        _ => None,
+    }
+}
+
 fn summarise_local(entry: &DatSourceEntry) -> InstalledCatalogueSummary {
     let path = entry.path.clone();
     let present = path.exists();
@@ -812,7 +839,9 @@ fn summarise_local(entry: &DatSourceEntry) -> InstalledCatalogueSummary {
                 .platform_display()
                 .unwrap_or_else(|| assigned.to_string()),
         ),
-        None => EvidenceValue::Unknown,
+        None => {
+            header_extras_platform(entry).map_or(EvidenceValue::Unknown, EvidenceValue::Confirmed)
+        }
     };
 
     InstalledCatalogueSummary {

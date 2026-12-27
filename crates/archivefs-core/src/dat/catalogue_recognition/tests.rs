@@ -869,3 +869,22 @@ fn a_checked_mame_software_list_is_its_systems_list_and_others_stay_unassigned()
         games("AmstradGX4000")
     );
 }
+
+#[test]
+fn tosec_game_lists_split_by_region_are_ordinary_game_lists() {
+    for name in [
+        "Sony PlayStation 2 - Games - PAL - [ISO]",
+        "Sony PlayStation 2 - Games - JP - [ISO]",
+    ] {
+        assert!(
+            matches!(tosec(name), CatalogueRecognition::Games { .. }),
+            "{name}: {:?}",
+            tosec(name)
+        );
+    }
+    // A heading that is not a reviewed region is still another collection.
+    assert!(!matches!(
+        tosec("Sony PlayStation 2 - Games - Prototypes - [ISO]"),
+        CatalogueRecognition::Games { .. }
+    ));
+}

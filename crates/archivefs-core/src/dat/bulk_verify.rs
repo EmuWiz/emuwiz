@@ -61,6 +61,11 @@ pub enum GameVerdict {
     NotChecked { reason: String },
 }
 
+/// [`GameVerdict::NeedsCatalogue`]: no catalogue for the system is installed.
+pub const NO_CATALOGUE: &str = "no catalogue is installed for this game's system";
+/// [`GameVerdict::NeedsCatalogue`]: the installed ones do not list the file's kind.
+pub const KIND_NOT_LISTED: &str = "the catalogues installed for this game's system do not list this kind of file, so it was not read";
+
 /// What a bulk check did, per selected game.
 #[derive(Clone, Debug, Default)]
 pub struct BulkVerification {
@@ -482,10 +487,10 @@ fn waiting_verdict(wait: &FirstMatchWait) -> GameVerdict {
             reason: "its system is not known yet, so no catalogue can be chosen".into(),
         },
         FirstMatchWait::NoCatalogue => GameVerdict::NeedsCatalogue {
-            reason: "no catalogue is installed for this game's system".into(),
+            reason: NO_CATALOGUE.into(),
         },
         FirstMatchWait::KindNotListed => GameVerdict::NeedsCatalogue {
-            reason: "the catalogues installed for this game's system do not list this kind of file, so it was not read".into(),
+            reason: KIND_NOT_LISTED.into(),
         },
         FirstMatchWait::CatalogueUnusable(why) => GameVerdict::NeedsCatalogue {
             reason: format!("a catalogue for this system cannot be used: {why}"),

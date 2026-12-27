@@ -216,6 +216,7 @@ impl App {
             && self.organisation_may_change()
         {
             self.canonical_organisation.set_scope(Some(scope));
+            self.rename_rule.for_new_scope();
         }
     }
 }
