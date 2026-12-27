@@ -3879,6 +3879,11 @@ struct LibraryScanReport {
     /// catalogued twice, never counted as unsupported.
     skipped_identical_copies: Option<u64>,
     folder_errors: Vec<FolderErrorView>,
+    /// Games gone when their folder was saved (renamed or moved meanwhile):
+    /// left as they were; scan again to include them. Written only when
+    /// there are some, so the usual JSON keeps its fields.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changed_during_scan: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3915,6 +3920,7 @@ impl From<&ScanPersistSummary> for LibraryScanReport {
                     error: error.clone(),
                 })
                 .collect(),
+            changed_during_scan: summary.changed_during_scan.clone(),
         }
     }
 }
@@ -3988,6 +3994,15 @@ fn format_library_scan(report: &LibraryScanReport) -> String {
     } else {
         for error in &report.folder_errors {
             output.push_str(&format!("  {}: {}\n", error.path.display(), error.error));
+        }
+    }
+    if !report.changed_during_scan.is_empty() {
+        output.push_str(&format!(
+            "\nChanged while scanning ({}; left as they were, nothing marked missing in their folders; scan again to include them):\n",
+            report.changed_during_scan.len()
+        ));
+        for path in &report.changed_during_scan {
+            output.push_str(&format!("  {}\n", path.display()));
         }
     }
     output
@@ -8885,6 +8900,7 @@ mod tests {
     #[test]
     fn library_scan_report_shows_each_stored_skip_reason_apart() {
         let summary = ScanPersistSummary {
+            changed_during_scan: Vec::new(),
             arcade_check_note: None,
             scummvm: Default::default(),
             scan_run_id: 211,

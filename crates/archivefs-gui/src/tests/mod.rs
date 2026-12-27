@@ -1565,6 +1565,7 @@ fn skipped_files_summary(
     skipped_ambiguous_platform: i64,
 ) -> ScanPersistSummary {
     ScanPersistSummary {
+        changed_during_scan: Vec::new(),
         arcade_check_note: None,
         scummvm: Default::default(),
         scan_run_id: 1,
