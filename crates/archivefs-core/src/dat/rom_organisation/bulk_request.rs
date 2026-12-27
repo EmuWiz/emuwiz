@@ -220,6 +220,20 @@ fn belongs_to(transaction: &RenameTransaction) -> Option<String> {
     })
 }
 
+/// Whether any part of request `id` still has a file at its new name.
+pub(super) fn any_renamed(journal_dir: &Path, id: &str) -> bool {
+    let (journals, _) = journal::list_journals(journal_dir);
+    parts_of(id, &journals)
+        .iter()
+        .flat_map(|part| &part.entries)
+        .any(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            )
+        })
+}
+
 fn parts_of<'a>(id: &str, journals: &'a [RenameTransaction]) -> Vec<&'a RenameTransaction> {
     journals
         .iter()

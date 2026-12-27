@@ -96,7 +96,10 @@ fn crashing(cut: Cut, work: impl FnOnce()) -> bool {
         counts.then(|| {
             Box::new(move || {
                 steps.set(steps.get() + 1);
-                assert!(steps.get() != at, "the crash this test asks for");
+                if steps.get() == at {
+                    // Silent, so a real failure's message is the one seen.
+                    std::panic::resume_unwind(Box::new("the crash this test asks for"));
+                }
             }) as Box<dyn FnMut()>
         })
     };

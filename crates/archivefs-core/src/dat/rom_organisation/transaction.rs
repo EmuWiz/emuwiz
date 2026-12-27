@@ -1286,8 +1286,8 @@ pub fn rollback_organisation_transaction(
 ) -> Result<OrganisationRollbackOutcome, String> {
     // An Undo the person chose: from its start the rename is not offered for
     // finishing any more; when no game went back (refused, or every game was
-    // held), it is again. The
-    // put-back of a run that failed is part of that run and decides nothing.
+    // held) and some still have their new names, it is again. The put-back of
+    // a run that failed is part of that run and decides nothing.
     let open = super::bulk_request::close_for_undo(journal_dir, transaction)?;
     let put_back = |transaction: &RenameTransaction| {
         transaction
@@ -1306,7 +1306,7 @@ pub fn rollback_organisation_transaction(
     );
     if let Some(request) = open
         && put_back(transaction) == before
-        && transaction.state != crate::dat::rename_apply::model::TransactionState::RolledBack
+        && super::bulk_request::any_renamed(journal_dir, &request.id)
     {
         let _ = request.save(journal_dir);
     }
