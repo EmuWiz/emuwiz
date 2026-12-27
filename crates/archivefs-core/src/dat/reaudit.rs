@@ -1729,8 +1729,13 @@ fn run_set(
             outcome.failure = Some("Cancelled. No verification results saved.".into());
             return outcome;
         }
+        let mut catalogue_unusable = false;
         let attempt = reuse
             .catalogue(&group.source_id, resolve)
+            .map_err(|reason| {
+                catalogue_unusable = true;
+                reason
+            })
             .and_then(|catalogue| {
                 let view = LibraryView::new(reuse.library(database_path)?);
                 preview_rows_verification_frozen(
@@ -1750,7 +1755,10 @@ fn run_set(
                 // A preview that fails while the library itself can still be
                 // read is about this catalogue or system. One that fails
                 // because the library cannot be read is everyone's problem.
-                outcome.group_only = outcome.catalogue_sha256.is_none()
+                // A catalogue that cannot be looked up or read is this
+                // catalogue's own problem, whichever attempt of the set found
+                // it out (a set tried again after the catalogue went away).
+                outcome.group_only = (catalogue_unusable || outcome.catalogue_sha256.is_none())
                     && Database::open_read_only(database_path).is_ok();
                 outcome.failure = Some(reason);
                 return outcome;
