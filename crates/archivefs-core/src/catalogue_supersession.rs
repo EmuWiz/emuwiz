@@ -55,6 +55,10 @@ pub enum SupersessionEvidence {
     /// Same extension and size, same name ignoring case and punctuation, and no
     /// current row with the exact file name.
     NormalisedNameAndSize,
+    /// EmuWiz renamed a file of this name at another path into a current row.
+    /// Never proof: the file there may be another copy. Given only by
+    /// [`successors`], never by [`derive_supersessions`].
+    NameInRenameHistory,
 }
 
 impl SupersessionEvidence {
@@ -67,6 +71,9 @@ impl SupersessionEvidence {
             Self::CaseOnlyDifference => "the same file exists with different capital letters",
             Self::NormalisedNameAndSize => {
                 "the same size and a matching name exist at the new location"
+            }
+            Self::NameInRenameHistory => {
+                "EmuWiz renamed a file of this name in another folder, and the library lists the renamed file"
             }
         }
     }
@@ -367,6 +374,162 @@ pub fn derive_supersessions(
                 },
             );
         }
+    }
+    result
+}
+
+/// The rename history of the library at `database_path`: every applied move
+/// EmuWiz's own rename journals record, beside the database. The one loader
+/// for every page and command that asks where a missing game went.
+pub fn rename_history(database_path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    database_path
+        .parent()
+        .map(|dir| {
+            applied_renames_from_journals(
+                &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// How sure the library is that an old row's game is at a current row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SuccessorGrade {
+    /// EmuWiz's own rename history moved this very file to the current row,
+    /// or the file is now a member of a current arcade set: may be
+    /// reconciled, with Undo.
+    ProvenRelocation,
+    /// One current row looks like it (same name and size, a name EmuWiz
+    /// renamed elsewhere, ...) but nothing proves it: the person confirms
+    /// each one.
+    PlausibleSuccessor,
+    /// Several current rows, or one of another size: reviewed one at a time,
+    /// never reconciled in bulk.
+    Ambiguous,
+}
+
+impl SuccessorGrade {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::ProvenRelocation => "moved: EmuWiz's own records prove where it went",
+            Self::PlausibleSuccessor => "probably moved: one file looks like it, not proven",
+            Self::Ambiguous => "unclear: several files, or one of another size, could be it",
+        }
+    }
+}
+
+/// Where an old row's game may be now. A missing row without one is
+/// genuinely missing as far as the library's own records tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Successor {
+    pub old_id: i64,
+    /// The current rows it may be; exactly one unless `Ambiguous`.
+    pub candidates: Vec<i64>,
+    pub evidence: SupersessionEvidence,
+    pub grade: SuccessorGrade,
+}
+
+/// Every old row (missing, or of a source no longer configured) with what
+/// the records say about where its game went, graded. Reads no file: the
+/// rows and the rename history only. Rows it leaves out have no successor.
+/// [`derive_supersessions`] is the same answer reduced to one confident row.
+pub fn successors(
+    archives: &[PersistedArchive],
+    renames: &[(PathBuf, PathBuf)],
+    configured_sources: Option<&HashSet<i64>>,
+) -> BTreeMap<i64, Successor> {
+    let mut result: BTreeMap<i64, Successor> =
+        derive_supersessions(archives, renames, configured_sources)
+            .into_values()
+            .map(|link| {
+                let grade = match link.evidence {
+                    SupersessionEvidence::JournalRename | SupersessionEvidence::ArcadeSetMember => {
+                        SuccessorGrade::ProvenRelocation
+                    }
+                    _ => SuccessorGrade::PlausibleSuccessor,
+                };
+                (
+                    link.old_id,
+                    Successor {
+                        old_id: link.old_id,
+                        candidates: vec![link.current_id],
+                        evidence: link.evidence,
+                        grade,
+                    },
+                )
+            })
+            .collect();
+    let configured = |archive: &PersistedArchive| {
+        configured_sources.is_none_or(|sources| sources.contains(&archive.source_folder_id))
+    };
+    let is_old = |archive: &PersistedArchive| is_missing(archive) || !configured(archive);
+    if !archives.iter().any(is_old) {
+        return result;
+    }
+    let current: Vec<&PersistedArchive> = archives.iter().filter(|a| !is_old(a)).collect();
+    let by_absolute: HashMap<&Path, i64> = current
+        .iter()
+        .map(|archive| (archive.absolute_path.as_path(), archive.id))
+        .collect();
+    let mut name_any: HashMap<&OsStr, Vec<&PersistedArchive>> = HashMap::new();
+    for archive in &current {
+        name_any
+            .entry(file_name(archive))
+            .or_default()
+            .push(archive);
+    }
+    // File names EmuWiz renamed, at any path, into a current row.
+    let mut renamed_into: HashMap<&OsStr, Vec<i64>> = HashMap::new();
+    for (from, to) in renames {
+        if let (Some(name), Some(id)) = (from.file_name(), by_absolute.get(to.as_path())) {
+            let ids = renamed_into.entry(name).or_default();
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+    }
+    for old in archives.iter().filter(|a| is_old(a)) {
+        if result.contains_key(&old.id) {
+            continue;
+        }
+        let name = file_name(old);
+        let same_name: Vec<i64> = name_any
+            .get(name)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| row.id)
+                    .filter(|id| *id != old.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let renamed: Vec<i64> = renamed_into
+            .get(name)
+            .map(|ids| ids.iter().copied().filter(|id| *id != old.id).collect())
+            .unwrap_or_default();
+        let (candidates, evidence) = if !renamed.is_empty() {
+            (renamed, SupersessionEvidence::NameInRenameHistory)
+        } else if !same_name.is_empty() {
+            // The same name, but not as one confident replacement: another
+            // size, several copies or another system.
+            (same_name, SupersessionEvidence::SameNameAndSize)
+        } else {
+            continue;
+        };
+        let grade =
+            if candidates.len() == 1 && evidence == SupersessionEvidence::NameInRenameHistory {
+                SuccessorGrade::PlausibleSuccessor
+            } else {
+                SuccessorGrade::Ambiguous
+            };
+        result.insert(
+            old.id,
+            Successor {
+                old_id: old.id,
+                candidates,
+                evidence,
+                grade,
+            },
+        );
     }
     result
 }

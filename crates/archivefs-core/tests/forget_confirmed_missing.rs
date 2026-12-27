@@ -975,4 +975,12 @@ fn a_missing_file_whose_name_emuwiz_renamed_into_a_listed_file_is_possibly_moved
     assert!(entry.reason.contains("EmuWiz renamed"), "{}", entry.reason);
     assert_eq!(plan.counts.confirmed_missing, 0);
     assert_eq!(plan.removable().count(), 0, "nothing offered for removal");
+
+    // The other way to remove a missing record refuses it the same way.
+    let refused =
+        f.db.remove_missing_archives(&[gone])
+            .unwrap_err()
+            .to_string();
+    assert!(refused.contains("may have moved"), "{refused}");
+    assert!(f.db.load_archives().unwrap().iter().any(|a| a.id == gone));
 }

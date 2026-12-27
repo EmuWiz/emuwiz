@@ -543,6 +543,23 @@ impl Database {
             .values()
             .map(|archive| (archive.absolute_path.as_path(), *archive))
             .collect();
+        // Where the records say each old row's game went (the library's rows
+        // and EmuWiz's own rename history; no file is read). A row with any
+        // successor, proven or not, is a possible move and is never removed.
+        let successors = {
+            let archives: Vec<crate::PersistedArchive> =
+                report.rows.iter().map(|row| row.archive.clone()).collect();
+            let configured: HashSet<i64> = self
+                .list_source_folders()?
+                .into_iter()
+                .map(|source| source.id)
+                .collect();
+            crate::catalogue_supersession::successors(
+                &archives,
+                &crate::catalogue_supersession::rename_history(&self.path),
+                Some(&configured),
+            )
+        };
         let mut counts = ForgetMissingCounts::default();
         let mut entries = Vec::new();
         let mut unconfirmed =
@@ -733,6 +750,22 @@ impl Database {
                         format!(
                             "{}. Connect it and scan again, or confirm that these games are gone",
                             loss.describe()
+                        ),
+                        None,
+                    )
+                }
+                (
+                    MissingClassification::ConfirmedMissing
+                    | MissingClassification::RemovedSourceAbsent,
+                    None,
+                ) if successors.contains_key(&a.id) => {
+                    let found = &successors[&a.id];
+                    (
+                        MissingClassification::PossiblyMoved,
+                        format!(
+                            "{}: {}; review it as a move, not a removal",
+                            found.grade.describe(),
+                            found.evidence.describe()
                         ),
                         None,
                     )
