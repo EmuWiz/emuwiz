@@ -108,6 +108,16 @@ pub fn platform_catalogue_support(
         source_link,
         explanation,
     };
+    // A usable list the person's catalogues assign to exactly this system is
+    // installed, whether or not the system is on the reviewed list of
+    // expected publishers (Atari Jaguar's No-Intro list, for example).
+    if inventory.platforms.contains(&canonical.to_lowercase()) {
+        return make(
+            CatalogueSupport::InstalledWorking,
+            None,
+            format!("A catalogue for {canonical} is installed."),
+        );
+    }
     if sources.is_empty() {
         return make(
             CatalogueSupport::NoKnownCatalogue,
@@ -282,6 +292,40 @@ mod tests {
 
     fn state(platform: &str, inventory: &ReferenceInventory) -> CatalogueSupport {
         platform_catalogue_support(platform, inventory, &BTreeSet::new()).state
+    }
+
+    #[test]
+    fn a_list_assigned_to_a_system_without_a_reviewed_publisher_is_installed() {
+        // Atari Jaguar has no reviewed expected publisher; its No-Intro list,
+        // installed and assigned to it, still makes it installed.
+        let empty = ReferenceInventory::default();
+        assert_eq!(
+            state("Atari Jaguar", &empty),
+            CatalogueSupport::NoKnownCatalogue
+        );
+        let installed = ReferenceInventory {
+            platforms: ["atari jaguar".to_string()].into(),
+            ecosystems: vec![DatEcosystem::NoIntro],
+            ..ReferenceInventory::default()
+        };
+        assert_eq!(
+            state("Atari Jaguar", &installed),
+            CatalogueSupport::InstalledWorking
+        );
+        // A list of another system, or one assigned to no system, never counts.
+        assert_eq!(
+            state("Thomson MO", &installed),
+            CatalogueSupport::NoKnownCatalogue
+        );
+        let unattributed = ReferenceInventory {
+            ecosystems: vec![DatEcosystem::NoIntro],
+            has_unattributed: true,
+            ..ReferenceInventory::default()
+        };
+        assert_eq!(
+            state("Atari Jaguar", &unattributed),
+            CatalogueSupport::NoKnownCatalogue
+        );
     }
 
     #[test]
