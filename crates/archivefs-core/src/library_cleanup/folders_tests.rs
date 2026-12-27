@@ -138,7 +138,8 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
     let digest_before = super::super::tests::content_digest(&lib.db);
     let files_before = files_under(&lib.games);
-    assert_eq!(records(&lib.db), 12);
+    // Six games at the first scan, four new places at the second.
+    assert_eq!(records(&lib.db), 10);
 
     let list = folder_list_everywhere(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     // The game EmuWiz renamed: combined, never retired.
@@ -190,7 +191,7 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
         (done.combined, done.retired, done.folders_removed),
         (1, 5, 2)
     );
-    assert_eq!(records(&lib.db), 6);
+    assert_eq!(records(&lib.db), 4);
     assert!(!lib.games.join("empty").exists());
     // Records only: every game file is still where it was.
     assert_eq!(files_under(&lib.games), files_before);
@@ -428,7 +429,22 @@ fn a_folder_deleted_after_undo_never_holds_back_the_records() {
         &cancel,
     )
     .unwrap();
-    assert!(done.folders_removed > 0 && done.retired > 0);
+    assert!(
+        done.folders_removed > 0 && done.retired > 0,
+        "removed {} retired {} stopped {:?} left {:?}; rows {:?}",
+        done.folders_removed,
+        done.retired,
+        done.stopped,
+        done.folders_left,
+        list.rows
+            .iter()
+            .map(|row| (
+                row.folder.display().to_string(),
+                row.kind.words(),
+                row.why_not.clone()
+            ))
+            .collect::<Vec<_>>()
+    );
     // The folders' own Undo ran (from Repair), then the person deleted one.
     let id = folder_cleanups(lib.db.path())[0].receipt.clone();
     let removal = empty_folders::removals(&lib.places.journal_dir)
@@ -463,7 +479,7 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
         (1, 0, 0)
     );
     assert_eq!(done.stopped, None);
-    assert_eq!(records(&lib.db), 11);
+    assert_eq!(records(&lib.db), 9);
     let runs = folder_cleanups(lib.db.path());
     assert_eq!(runs.len(), 1);
     assert!(runs[0].automatic);
@@ -667,7 +683,15 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     let before = super::super::tests::content_digest(&db);
     let list = folder_list(&db, &gate, &places, &cancel, &|_| {}).unwrap();
     let gone = row(&list, &games.join("moved-away"));
-    assert!(gone.eligible(), "{gone:#?}");
+    assert!(
+        gone.eligible(),
+        "kind {:?} why_not {:?} records {} retire {} kept {:?}",
+        gone.kind,
+        gone.why_not,
+        gone.records,
+        gone.retire_count(),
+        gone.kept.iter().map(|k| k.why.clone()).collect::<Vec<_>>()
+    );
     assert!(
         !matches!(gone.kind, FolderKind::NotConnected(_)),
         "a folder gone from a connected drive is not storage that is away: {gone:#?}"

@@ -426,7 +426,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         egui::CollapsingHeader::new("Which empty folders")
                             .id_salt("cleanup-folders-empty-names")
                             .show(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .min_scrolled_height(60.0)
+                                    .max_height(160.0)
+                                    .show(ui, |ui| {
                                     for row in list.rows.iter().filter(|row| {
                                         row.is_empty_folder() && state.chosen.contains(&row.key)
                                     }) {

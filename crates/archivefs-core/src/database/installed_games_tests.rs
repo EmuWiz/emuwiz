@@ -512,6 +512,11 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // Two more, by archive id only: the re-check at apply of a file listed twice inside a game
     // folder, reading that row and its folder's row again before anything is taken off.
     ("database/forget_missing.rs", 9),
+    // Folder clean-up reads, read only: every record id (narrowing Forget's own plan, which
+    // decides what an installed game may be), records by id, and the records a scan added and
+    // those sharing their file name or at an old place (they feed the relocation rows, where
+    // an installed game is never on either side of a pair). None plans a change itself.
+    ("database/folder_cleanup_reads.rs", 5),
     // Removing a source folder's records when the person chose it: the folder's own
     // records are selected and deleted by source_folder_id (installed games have their
     // own installer source, never a game folder); the other two are its test fixture.
