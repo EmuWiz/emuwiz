@@ -124,6 +124,17 @@ fn show_buttons(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
     action
 }
 
+/// The list a system still needs although another of its lists is there.
+pub(crate) fn needed_sentence(
+    needed: &archivefs_core::dat::catalogue_support::NeededCatalogue,
+) -> String {
+    let mut name = needed.name.clone();
+    if let Some(first) = name.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    format!("{name} is not there yet. {}", needed.why)
+}
+
 /// Said when EmuWiz knows no catalogue for the system at all.
 const NO_CATALOGUE_KNOWN: &str = "EmuWiz knows no catalogue for this system, so there is nothing to get here. The game can still be played.";
 
@@ -175,6 +186,9 @@ pub(super) fn show_system(
                 ui.strong(names);
             }
             ui.label(&row.support.explanation);
+            if let Some(needed) = &row.needed {
+                ui.label(needed_sentence(needed));
+            }
         }
         None if view.coverage_loading => {
             ui.weak("Looking up what there is for this system\u{2026}");
@@ -205,8 +219,14 @@ pub(super) fn show_system(
             action = Some(DatSourcesPageAction::SetUpSystemCatalogue {
                 platform: system.clone(),
             });
-        } else if row.support.state != CatalogueSupport::InstalledWorking
-            && let Some(link) = row.support.source_link
+        } else if let Some(link) = row
+            .needed
+            .as_ref()
+            .and_then(|needed| needed.source_link)
+            .or(row.support.source_link)
+            .filter(|_| {
+                row.needed.is_some() || row.support.state != CatalogueSupport::InstalledWorking
+            })
         {
             if widgets::action_button(
                 ui,

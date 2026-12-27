@@ -334,6 +334,7 @@ fn counting_the_library_runs_on_a_worker_and_the_page_says_so() {
         Some(vec![CoverageRow {
             games: 2,
             support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
+            needed: None,
         }])
     });
     assert_ne!(counted_on.recv().unwrap(), std::thread::current().id());
@@ -365,6 +366,7 @@ fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
     let earlier = CoverageRow {
         games: 1,
         support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
+        needed: None,
     };
     page.update_all.coverage = vec![earlier.clone()];
     page.refresh_catalogue_coverage();

@@ -499,7 +499,7 @@ fn a_remembered_read_is_not_used_when_this_run_may_not_read_the_file() {
 }
 
 #[test]
-fn a_chd_against_a_catalogue_that_is_not_redump_gets_no_track_identity() {
+fn a_chd_against_a_catalogue_that_is_not_redump_is_judged_by_the_files_it_lists() {
     let mut lib = library(&game("Orbit (USA)", &TRACKS));
     let dat = lib.root.join("redump.dat");
     let text = fs::read_to_string(&dat)
@@ -507,8 +507,10 @@ fn a_chd_against_a_catalogue_that_is_not_redump_gets_no_track_identity() {
         .replace("redump.org", "someone");
     fs::write(&dat, text).unwrap();
     let outcome = lib.audit();
+    // A list that names every track as a file of the disc is judged by those
+    // files, strictly, whoever published it.
     assert!(
-        !outcome
+        outcome
             .report
             .entries
             .iter()
@@ -587,4 +589,178 @@ fn a_gd_rom_chd_is_not_verified_when_an_audio_track_differs() {
     );
     assert!(matches!(lib.verdict(), AuditVerdict::Ambiguous { .. }));
     assert!(!lib.summary().is_some_and(|s| s.is_verified()));
+}
+
+/// What `chdman extractcd` gives for the two-track fixture, turned into the
+/// files a catalogue of files (TOSEC) lists: the data track as an `.iso`
+/// (2048 bytes a sector), the audio track as a `.wav` (44-byte header), and
+/// the whole disc as one image. Hashed outside EmuWiz.
+const COOKED_DATA_TRACK: &str = "99c4255bada58f9eca2f7e96184b10bcc23c90b3";
+const AUDIO_TRACK_AS_WAV: &str = "1ba45a525927988ae12a0fb411229e7f958c0227";
+const WHOLE_DISC_IMAGE: &str = "7247c3465bf95028589153e71933ac8293c6c172";
+
+fn audit_as_files(catalogue: &str) -> crate::dat::audit::AuditVerdict {
+    let lib = library(catalogue);
+    let parsed =
+        crate::dat::parsers::parse_dat_file(&lib.root.join("redump.dat"), DatLimits::default())
+            .unwrap()
+            .dat;
+    let index = crate::dat::index::DatIndex::build(&parsed);
+    crate::dat::chd_track_audit::audit_chd_files(
+        &lib.chd,
+        &TrustedRoots::none(),
+        &parsed.games,
+        &index,
+        &AtomicBool::new(false),
+        false,
+    )
+    .unwrap()
+    .verdict
+}
+
+#[test]
+fn a_chd_matches_a_catalogue_of_files_when_every_file_is_one_of_its_tracks() {
+    use crate::dat::audit::AuditVerdict;
+    let verdict = audit_as_files(&game(
+        "Orbit (USA)",
+        &[
+            (
+                "Orbit (USA)[Track 01 of 02].iso",
+                17 * 2048,
+                "00000000",
+                COOKED_DATA_TRACK,
+            ),
+            (
+                "Orbit (USA)[Track 02 of 02].wav",
+                20 * 2352 + 44,
+                "00000000",
+                AUDIO_TRACK_AS_WAV,
+            ),
+        ],
+    ));
+    assert!(
+        matches!(&verdict, AuditVerdict::Exact { game_name, algorithm, .. }
+            if game_name == "Orbit (USA)" && *algorithm == TRACK_SHA1),
+        "{verdict:?}"
+    );
+    // The same disc listed as one whole image.
+    let whole = audit_as_files(&game(
+        "Orbit (USA)",
+        &[("Orbit (USA).img", 37 * 2352, "00000000", WHOLE_DISC_IMAGE)],
+    ));
+    assert!(matches!(whole, AuditVerdict::Exact { .. }), "{whole:?}");
+}
+
+#[test]
+fn a_chd_is_never_named_when_a_file_differs_or_is_left_over_or_lacking() {
+    use crate::dat::audit::AuditVerdict;
+    let wrong = "11".repeat(20);
+    // One track differs.
+    let differs = audit_as_files(&game(
+        "Orbit (USA)",
+        &[
+            (
+                "Orbit (USA)[Track 01 of 02].iso",
+                17 * 2048,
+                "00000000",
+                COOKED_DATA_TRACK,
+            ),
+            (
+                "Orbit (USA)[Track 02 of 02].wav",
+                20 * 2352 + 44,
+                "00000000",
+                &wrong,
+            ),
+        ],
+    ));
+    assert!(
+        matches!(differs, AuditVerdict::Ambiguous { .. }),
+        "{differs:?}"
+    );
+    // The catalogue lists a track the disc does not have.
+    let extra = audit_as_files(&game(
+        "Orbit (USA)",
+        &[
+            (
+                "Orbit (USA)[Track 01 of 03].iso",
+                17 * 2048,
+                "00000000",
+                COOKED_DATA_TRACK,
+            ),
+            (
+                "Orbit (USA)[Track 02 of 03].wav",
+                20 * 2352 + 44,
+                "00000000",
+                AUDIO_TRACK_AS_WAV,
+            ),
+            (
+                "Orbit (USA)[Track 03 of 03].wav",
+                2352 + 44,
+                "00000000",
+                &wrong,
+            ),
+        ],
+    ));
+    assert!(matches!(extra, AuditVerdict::Ambiguous { .. }), "{extra:?}");
+    // The disc has a track the catalogue does not list.
+    let lacking = audit_as_files(&game(
+        "Orbit (USA)",
+        &[(
+            "Orbit (USA)[Track 01 of 01].iso",
+            17 * 2048,
+            "00000000",
+            COOKED_DATA_TRACK,
+        )],
+    ));
+    assert!(
+        matches!(lacking, AuditVerdict::Ambiguous { .. }),
+        "{lacking:?}"
+    );
+    // Nothing of it is listed.
+    let absent = audit_as_files(&game(
+        "Other (USA)",
+        &[("Other (USA).iso", 2048, "00000000", &wrong)],
+    ));
+    assert_eq!(absent, AuditVerdict::NotInDat);
+}
+
+#[test]
+fn two_catalogue_entries_with_the_same_files_are_never_chosen_for_a_chd() {
+    use crate::dat::audit::AuditVerdict;
+    let tracks = [
+        ("Disc.iso", 17 * 2048, "00000000", COOKED_DATA_TRACK),
+        ("Disc.wav", 20 * 2352 + 44, "00000000", AUDIO_TRACK_AS_WAV),
+    ];
+    let both = format!(
+        "{}{}",
+        game("First (USA)", &tracks),
+        game("Second (EU)", &tracks)
+    );
+    let verdict = audit_as_files(&both);
+    assert!(
+        matches!(
+            verdict,
+            AuditVerdict::ExactMultipleCandidates { count: 2, .. }
+        ),
+        "{verdict:?}"
+    );
+}
+
+/// A list whose only disc entry is one whole-disc `.bin` (no `.cue`) still
+/// names discs as files, so a CHD can be compared with it.
+#[test]
+fn a_list_of_whole_disc_bin_files_makes_a_chd_eligible() {
+    use crate::dat::chd_track_audit::lists_disc_files;
+    use crate::dat::model::{DatGameEntry, DatRomEntry};
+    let entry = |name: &str| DatGameEntry {
+        name: "Orbit".into(),
+        roms: vec![DatRomEntry {
+            name: name.into(),
+            ..DatRomEntry::default()
+        }],
+        ..DatGameEntry::default()
+    };
+    assert!(lists_disc_files(&[entry("Orbit.bin")]));
+    assert!(lists_disc_files(&[entry("Orbit.BIN")]));
+    assert!(!lists_disc_files(&[entry("Orbit.zip")]));
 }

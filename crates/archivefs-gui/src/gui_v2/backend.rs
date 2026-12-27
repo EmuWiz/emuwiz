@@ -2067,7 +2067,7 @@ pub(super) fn execute(
             generation,
         } => {
             // Its journal writes pause for a closed writer gate as Rename
-            // Games' do (no Cancel here: bounded at two minutes).
+            // Games' do (no Cancel here: a few seconds only).
             archivefs_core::dat::rename_apply::gate_pause::during(Default::default(), || {
                 state.confirm_apply()
             });
@@ -2155,7 +2155,7 @@ pub(super) fn execute(
                             );
                             let _ = told.send(Event::Progress { id, progress });
                         })),
-                        ..Default::default()
+                        ..archivefs_core::dat::rename_apply::gate_pause::GatePause::told()
                     };
                     archivefs_core::dat::rename_apply::gate_pause::during(pause, || {
                         state.rollback()

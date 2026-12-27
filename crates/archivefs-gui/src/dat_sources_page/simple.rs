@@ -911,9 +911,13 @@ pub(super) fn show_with_inputs(
             }
         });
     }
+    // A result is shown only for the selection it was made for: the system,
+    // the catalogue chosen for it now and the collection folder chosen now.
     if let Some(audit) = view.audit.as_deref()
-        && state.result_for.as_ref().is_some_and(|(p, reference, _)| p == &platform &&
-            (reference.token() == audit.source_id || matches!(reference, CatalogueRef::Local {source_id, ..} if source_id == &audit.source_id))) {
+        && state.result_for.as_ref().is_some_and(|(p, reference, folder)| p == &platform
+            && state.selected.get(&platform).is_none_or(|now| now == reference)
+            && state.folders.get(&platform) == Some(folder)
+            && (reference.token() == audit.source_id || matches!(reference, CatalogueRef::Local {source_id, ..} if source_id == &audit.source_id))) {
         ui.label(format!("Check My Games › {shown} › Verification results"));
         widgets::full_width_card(ui, |ui| {
             ui.heading("Verification results");

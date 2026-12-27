@@ -139,9 +139,11 @@ fn a_trimmed_name_is_not_a_match() {
 fn a_homebrew_list_is_used_for_the_system_the_person_chose() {
     let header = "Nintendo Game Boy - Homebrew - Games";
     assert!(preview_for(header, Some("Game Boy"), "Game Boy").is_ok());
-    // Never by itself, and never for a system it does not name.
-    assert!(refused_for_platform(preview_for(header, None, "Game Boy")));
-    assert!(preview_with(header, Some("Game Boy"), true, "Game Boy").is_err());
+    // Its header names exactly one system, so it also counts for that system
+    // when nobody chose it (never alone: `reaudit` leaves a system whose only
+    // lists are extras unchecked), and never for a system it does not name.
+    assert!(!refused_for_platform(preview_for(header, None, "Game Boy")));
+    assert!(preview_with(header, Some("Game Boy"), true, "Game Boy").is_ok());
     assert!(refused_for_platform(preview_for(
         header,
         Some("NES"),
@@ -171,13 +173,15 @@ fn a_header_that_names_no_known_system_counts_for_the_persons_choice_only() {
 }
 
 #[test]
-fn extras_are_only_accepted_when_the_person_chose_the_system() {
+fn extras_naming_exactly_one_system_count_for_that_system_only() {
     let header = "Nintendo - Game Boy Advance (e-Reader)";
-    assert!(refused_for_platform(preview_for(
+    assert!(!refused_for_platform(preview_for(
         header,
         None,
         "Game Boy Advance"
     )));
+    // Never for a system the header does not name (no nearest-name mapping).
+    assert!(refused_for_platform(preview_for(header, None, "Game Boy")));
     assert!(!refused_for_platform(preview_for(
         header,
         Some("Game Boy Advance"),
@@ -226,19 +230,38 @@ fn multi_system_catalogues_are_refused() {
 #[test]
 fn a_system_applied_from_recognition_never_vouches_for_extras_or_ambiguity() {
     // The catalogue was replaced after its system was applied automatically.
-    for (header, platform) in [
-        ("Nintendo - Game Boy (Private)", "Game Boy"),
-        ("Nintendo - Game Boy Advance (e-Reader)", "Game Boy Advance"),
-        ("IBM - PC and Compatibles (Flux)", "DOS"),
-        ("Source Code - Nintendo - Game Boy", "Game Boy"),
-    ] {
-        assert!(
-            preview_with(header, Some(platform), true, platform).is_err(),
-            "{header}"
-        );
-    }
+    assert!(
+        preview_with(
+            "Source Code - Nintendo - Game Boy",
+            Some("Game Boy"),
+            true,
+            "Game Boy"
+        )
+        .is_err()
+    );
+    // Extras whose header names exactly the system count for it (owner
+    // 2026-12-26), whoever set it: positive evidence only.
+    assert!(
+        preview_with(
+            "Nintendo - Game Boy (Private)",
+            Some("Game Boy"),
+            true,
+            "Game Boy"
+        )
+        .is_ok()
+    );
     // An ordinary game list still counts, whoever set the system.
     assert!(preview_with("Nintendo - Game Boy", Some("Game Boy"), true, "Game Boy").is_ok());
+    // Extras whose header names exactly the system count for it, whoever set it.
+    assert!(
+        preview_with(
+            "Nintendo - Game Boy Advance (e-Reader)",
+            Some("Game Boy Advance"),
+            true,
+            "Game Boy Advance"
+        )
+        .is_ok()
+    );
     // The person choosing the same extras themselves is still accepted.
     assert!(
         preview_with(
@@ -252,8 +275,11 @@ fn a_system_applied_from_recognition_never_vouches_for_extras_or_ambiguity() {
 }
 
 #[test]
-fn an_unrecognised_name_segment_is_not_an_ordinary_list_for_verification() {
-    assert!(preview_for("Nintendo - Nintendo 3DS - Digital", None, "Nintendo 3DS").is_err());
+fn an_unrecognised_name_segment_is_extras_that_count_only_for_the_system_it_names() {
+    // The header names exactly one system, so the list counts for it as
+    // positive evidence (never as an ordinary list that can say "absent").
+    assert!(preview_for("Nintendo - Nintendo 3DS - Digital", None, "Nintendo 3DS").is_ok());
+    assert!(preview_for("Nintendo - Nintendo 3DS - Digital", None, "Game Boy").is_err());
     assert!(
         preview_for(
             "Nintendo - Nintendo 3DS - Digital",
@@ -277,16 +303,17 @@ fn a_system_with_no_record_of_who_set_it_is_treated_strictly() {
         )
         .is_ok()
     );
-    // But it never vouches for extras or for one of several systems.
-    for (header, platform) in [
-        ("Nintendo - Game Boy Advance (e-Reader)", "Game Boy Advance"),
-        ("IBM - PC and Compatibles (Flux)", "DOS"),
-    ] {
-        assert!(
-            preview_full(header, Some(platform), false, true, platform).is_err(),
-            "{header}"
-        );
-    }
+    // But it never vouches for one of several systems.
+    assert!(
+        preview_full(
+            "IBM - PC and Compatibles (Flux)",
+            Some("DOS"),
+            false,
+            true,
+            "DOS"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -350,8 +377,8 @@ fn a_nameless_header_is_read_from_its_description_by_the_same_rules() {
         false,
         "Dreamcast"
     )));
-    // An extras description needs the choice too.
-    assert!(refused_for_platform(preview_header(
+    // An extras description naming exactly the system counts for it.
+    assert!(!refused_for_platform(preview_header(
         "<description>Nintendo - Game Boy Advance (e-Reader)</description>",
         "catalogue.dat",
         None,
@@ -401,4 +428,51 @@ fn a_file_name_alone_never_backs_a_system() {
         )
         .is_err()
     );
+}
+
+/// A TOSEC list of extras whose header names exactly one system: used with the
+/// system's game lists for a positive match, never alone, never for another
+/// system, and a hand-assigned list is the person's choice, not "extras".
+#[test]
+fn an_extras_list_is_told_from_a_game_list_and_is_never_taken_for_another_system() {
+    let parse = |header: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let dat = dir.path().join("catalogue.dat");
+        std::fs::write(
+            &dat,
+            format!(
+                "<?xml version=\"1.0\"?><datafile><header><name>{header}</name><version>1</version><author>TOSEC</author></header><game name=\"G\"><rom name=\"G.iso\" size=\"1\" sha1=\"{}\"/></game></datafile>",
+                "ab".repeat(20)
+            ),
+        )
+        .unwrap();
+        crate::dat::parsers::parse_dat_file(&dat, crate::dat::limits::DatLimits::default())
+            .unwrap()
+            .dat
+    };
+    let extras = parse("Commodore Amiga CDTV - Educational - [IMG]");
+    let games = parse("Commodore Amiga CDTV - Games - [IMG]");
+    assert!(is_extras_list(&extras, None));
+    assert!(!is_extras_list(&games, None));
+    // A system a person set by hand is their choice, whatever the header.
+    assert!(!is_extras_list(&extras, Some("Commodore CDTV")));
+    // It counts for the system its header names, and for no other.
+    assert!(catalogue_is_for(&extras, "Commodore CDTV", None));
+    assert!(!catalogue_is_for(&extras, "AmigaCD32", None));
+}
+
+/// Neo Geo CD is a disc system: the arcade-machine rule (cartridge boards and
+/// MAME sets) must never catch it, so its CHDs go the disc route.
+#[test]
+fn neo_geo_cd_is_not_an_arcade_machine_system() {
+    for alias in ["Neo Geo CD", "neogeocd", "NGCD", "SNK Neo Geo CD"] {
+        let canonical = crate::canonical_platform_for_alias(alias).unwrap_or(alias);
+        assert!(
+            !crate::dat::identity::ARCADE_MACHINE_SYSTEMS
+                .iter()
+                .any(|s| *s == canonical
+                    || crate::platform::equivalent_platform_ids(s).contains(&canonical)),
+            "{alias} -> {canonical} must not be an arcade machine system"
+        );
+    }
 }

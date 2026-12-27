@@ -420,7 +420,12 @@ fn recognise_tosec(name: &str) -> Option<CatalogueRecognition> {
                     && !TOSEC_FILE_SPLITS.contains(segment)
             });
             let extra = match (extras.next(), extras.next()) {
-                (Some(genre), None) if TOSEC_GAME_GENRES.contains(genre) => None,
+                (Some(heading), None)
+                    if TOSEC_GAME_GENRES.contains(heading)
+                        || TOSEC_GAME_REGIONS.contains(heading) =>
+                {
+                    None
+                }
                 (first, _) => first,
             };
             match (classification.qualifier.as_deref(), extra) {
@@ -477,6 +482,11 @@ const TOSEC_GAME_GENRES: &[&str] = &[
     "Sports",
     "Strategy",
 ];
+
+/// Region headings TOSEC uses to split one disc system's ordinary game list
+/// ("Sony PlayStation 2 - Games - PAL - [ISO]"). Each still holds ordinary,
+/// released games for exactly the system the name leads with.
+const TOSEC_GAME_REGIONS: &[&str] = &["JP", "PAL", "US", "NTSC"];
 
 /// How TOSEC splits one release into files ("Games - [PRG] - Singlepart").
 /// Says nothing about what the list holds.

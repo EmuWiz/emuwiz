@@ -6,7 +6,7 @@
 //! thread, and nothing changes until the person confirms.
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations;
+use archivefs_core::dat::rom_organisation::game_rename::{DETAILS_MARK, RetroArchSaveLocations};
 use archivefs_core::dat::rom_organisation::name_sources::{
     CandidateName, NAME_UNCHANGED, NameSource, PreviewControl, RuleGame, RuleRow,
     apply_by_rule_detailed, recheck_rule_candidate, rule_previews,
@@ -111,7 +111,7 @@ fn with_kept_line(
     if nothing_else {
         format!("{line} Nothing was renamed.")
     } else {
-        format!("{message} {line}")
+        archivefs_core::dat::rom_organisation::game_rename::summaries_first(&[message, line])
     }
 }
 
@@ -164,16 +164,26 @@ fn apply_message(
     }
     if !failed.is_empty() {
         let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
+        // Each game's sentence first; their technical details gathered last.
+        let joined = archivefs_core::dat::rom_organisation::game_rename::summaries_first(&shown);
+        let (said, details) = match joined.split_once(DETAILS_MARK) {
+            Some((said, details)) => (said, Some(details)),
+            None => (joined.as_str(), None),
+        };
         text.push_str(&format!(
             " {} could not be renamed: {}{}",
             plural(failed.len(), "game", "games"),
-            shown.join(" "),
+            said,
             if failed.len() > shown.len() {
                 format!(" (and {} more)", failed.len() - shown.len())
             } else {
                 String::new()
             }
         ));
+        if let Some(details) = details {
+            text.push_str(DETAILS_MARK);
+            text.push_str(details);
+        }
     } else if done.games > 0 {
         text.push_str(" One Undo in History puts them all back.");
     }
@@ -469,6 +479,28 @@ pub(super) struct RuleState {
     /// Systems of these games with no catalogue installed, known before any
     /// check from what is installed (empty when that cannot be proven).
     no_catalogue_for: std::collections::BTreeSet<String>,
+    /// The main list each system of these games still needs, read with
+    /// `no_catalogue_for` (a disc system's Redump list for CHD images while
+    /// only its TOSEC list is there, say).
+    needed_lists:
+        std::collections::BTreeMap<String, archivefs_core::dat::catalogue_support::NeededCatalogue>,
+    /// Installed lists of these systems that cannot be used, named on the page.
+    unusable_lists: std::collections::BTreeMap<String, Vec<crate::dat_catalogue_picker::Unusable>>,
+    /// Systems no catalogue is known for: nobody is sent to look for one.
+    no_list_known: std::collections::BTreeSet<String>,
+    /// System -> the list of it that arrived since its games were checked:
+    /// their check is offered again.
+    lists_arrived: std::collections::BTreeMap<String, String>,
+    /// The person went to the catalogues from here: what is installed is read
+    /// again when this page is next drawn.
+    pub(super) away_for_catalogues: bool,
+    /// A list downloaded for this system is on its way into the catalogue
+    /// list; its games are checked once it is there.
+    entering: Option<String>,
+    /// What the person pressed in a system's box, for the app to do.
+    pub(super) route_asked: Option<catalogue_route::RouteAction>,
+    /// The list being downloaded for this system at the person's request.
+    getting: Option<(String, Receiver<super::dat_auto_update::CatalogueRun>)>,
     /// Each game's library id, for its cover.
     art_ids: std::collections::HashMap<std::path::PathBuf, i64>,
     pub find: String,
@@ -489,6 +521,9 @@ pub(super) struct RuleState {
     pub with_folder: bool,
     /// History id of the last Apply on this page, for its one Undo.
     pub last_transaction: Vec<String>,
+    /// What that Apply renamed, in words, shown beside its Undo button so the
+    /// button always says which rename it puts back, whatever system is open.
+    pub last_rename_words: String,
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
@@ -556,8 +591,43 @@ pub(super) struct RuleState {
 }
 
 impl RuleState {
-    pub fn source(&self) -> NameSource {
+    /// What the chosen rule still needs typed before it can name any game.
+    /// One question for the rule, never one refusal per game.
+    pub fn waiting_for_text(&self) -> Option<&'static str> {
         match self.kind {
+            RuleKind::FindReplace if self.find.is_empty() => Some("Type the text to find."),
+            RuleKind::Template if self.template.trim().is_empty() => {
+                Some("Type a template, for example {title}.")
+            }
+            _ => None,
+        }
+    }
+
+    /// A different set of games is being opened (another system, a selection,
+    /// folders). Nothing of the last set's view is carried over: the list
+    /// filter returns to All, and a rule that was chosen but never filled in
+    /// goes back to the catalogue name instead of being kept for every system.
+    pub(super) fn for_new_scope(&mut self) {
+        if self.waiting_for_text().is_some() {
+            self.kind = RuleKind::Catalogue;
+        }
+        self.filter = RowFilter::All;
+        self.system.clear();
+        self.page = 0;
+    }
+
+    /// The rule that names the games now: the chosen one, or the verified
+    /// catalogue name while the chosen rule is still waiting for its text.
+    pub(super) fn effective_kind(&self) -> RuleKind {
+        if self.waiting_for_text().is_some() {
+            RuleKind::Catalogue
+        } else {
+            self.kind
+        }
+    }
+
+    pub fn source(&self) -> NameSource {
+        match self.effective_kind() {
             RuleKind::FindReplace => NameSource::FindReplace {
                 find: self.find.clone(),
                 replace: self.replace.clone(),
@@ -579,9 +649,19 @@ impl RuleState {
     pub fn start_check_games(&mut self) {
         let paths = check_games::unchecked_paths(&self.rows, &self.excluded, &self.check_games);
         match self.locations() {
-            Ok((database, _, _)) => self.check_games.start(database, paths),
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                self.check_games.start(database, paths, scope)
+            }
             Err(reason) => self.message = Some(reason),
         }
+    }
+
+    /// The last check's account, only while the games on the page are the ones
+    /// it was made for.
+    fn shown_summary(&self) -> Option<&check_games::Summary> {
+        self.check_games
+            .summary_for(check_games::scope_key(&self.rows))
     }
 
     pub fn busy(&self) -> bool {
@@ -647,11 +727,15 @@ impl RuleState {
         if !self.platforms.values().any(|name| *name == self.system) {
             self.system.clear();
         }
-        self.no_catalogue_for = if cfg!(test) {
+        let needs = if cfg!(test) {
             Default::default()
         } else {
-            check_games::systems_with_no_catalogue_installed(self.platforms.values())
+            catalogue_route::read_needs(self.platforms.values())
         };
+        self.no_catalogue_for = needs.none_for;
+        self.no_list_known = needs.unknown;
+        self.needed_lists = needs.needed;
+        self.unusable_lists = needs.unusable;
         std::thread::spawn(move || {
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
@@ -737,7 +821,7 @@ impl RuleState {
         };
         let control = std::sync::Arc::new(PreviewControl::default());
         self.apply_control = Some(control.clone());
-        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::told();
         self.apply_gate = Some(gate.clone());
         self.apply_total = rows.iter().filter(|row| row.preview.is_ok()).count();
         self.apply_counts = rows
@@ -872,6 +956,7 @@ impl RuleState {
                         self.undone_transactions
                             .extend(self.last_transaction.iter().cloned());
                         self.last_transaction.clear();
+                        self.last_rename_words.clear();
                         self.rows.clear();
                         return Some(std::mem::take(&mut self.last_paths));
                     }
@@ -905,6 +990,7 @@ impl RuleState {
             }
         }
         self.last_transaction = ids;
+        self.last_rename_words = self.describe_rename(&renamed);
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
@@ -1008,7 +1094,10 @@ impl RuleState {
             );
         }
         if let Some(line) = self.apply_follow.get() {
-            message = format!("{message} {line}");
+            message = archivefs_core::dat::rom_organisation::game_rename::summaries_first(&[
+                message.as_str(),
+                line.as_str(),
+            ]);
         }
         self.message = Some(message);
         if let Ok((_, journal, _)) = self.locations() {
@@ -1119,6 +1208,36 @@ impl RuleState {
         self.last_transaction.len() != before
     }
 
+    /// "12 games on Commodore Amiga, renamed at 01:23": what an Undo of the
+    /// last Apply puts back.
+    pub(super) fn describe_rename(&self, renamed: &[std::path::PathBuf]) -> String {
+        let systems: std::collections::BTreeSet<&str> = renamed
+            .iter()
+            .map(|path| self.platform_of(path))
+            .filter(|platform| !platform.is_empty())
+            .map(archivefs_core::platform::display_name_for)
+            .collect();
+        let on = match systems.len() {
+            0 => String::new(),
+            1..=3 => format!(" on {}", systems.into_iter().collect::<Vec<_>>().join(", ")),
+            many => format!(" on {many} systems"),
+        };
+        let (now, zone) = match time::OffsetDateTime::now_local() {
+            Ok(now) => (now, ""),
+            Err(_) => (time::OffsetDateTime::now_utc(), " UTC"),
+        };
+        format!(
+            "{}{on}, renamed at {:02}:{:02}{zone}",
+            if renamed.len() == 1 {
+                "1 game".to_owned()
+            } else {
+                format!("{} games", renamed.len())
+            },
+            now.hour(),
+            now.minute()
+        )
+    }
+
     pub fn start_undo(&mut self) {
         if self.last_transaction.is_empty() {
             return;
@@ -1135,7 +1254,7 @@ impl RuleState {
             }
         };
         let (sender, receiver) = std::sync::mpsc::channel();
-        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::default();
+        let gate = archivefs_core::dat::rename_apply::gate_pause::GatePause::told();
         self.apply_gate = Some(gate.clone());
         std::thread::spawn(move || {
             // The same Undo History uses: every batch, carrying on past one
@@ -1158,13 +1277,39 @@ impl RuleState {
                     .collect();
                 follow::finish_follows(home.as_deref(), &journal, Some(&all))
             };
+            // Both summaries first, all technical details last, so the line
+            // about what followed is never folded away with an error's details.
             let with_line = |message: String| match &line {
-                Some(line) => format!("{message} {line}"),
+                Some(line) => {
+                    archivefs_core::dat::rom_organisation::game_rename::summaries_first(&[
+                        message,
+                        line.clone(),
+                    ])
+                }
                 None => message,
             };
             let _ = sender.send(result.map(with_line).map_err(with_line));
         });
         self.undoing = Some(receiver);
+    }
+
+    /// A list Rename Games asked for is on its way into the catalogue list.
+    pub(super) fn entering_list(&self) -> bool {
+        self.entering.is_some()
+    }
+
+    /// Checks again exactly the games of `platform` that waited for its list.
+    fn recheck_system(&mut self, platform: &str) {
+        let paths = catalogue_route::waiting_for_list(self, platform);
+        self.lists_arrived.remove(platform);
+        self.check_games.forget(&paths);
+        match self.locations() {
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                self.check_games.start(database, paths, scope)
+            }
+            Err(reason) => self.message = Some(reason),
+        }
     }
 
     fn platform_of(&self, path: &std::path::Path) -> &str {
@@ -1407,6 +1552,25 @@ impl App {
             // The Organise Library page is moving games or putting them back.
             || self.folder_check.organise.changing();
         self.interrupted_rename_card(ui, busy);
+        self.poll_rename_list(ui.ctx());
+        if std::mem::take(&mut self.rename_rule.away_for_catalogues) {
+            // Back from the catalogues: what is there now. A system whose
+            // list arrived is offered its check again.
+            if !cfg!(test) {
+                let now = catalogue_route::read_needs(self.rename_rule.platforms.values());
+                catalogue_route::take_new_needs(&mut self.rename_rule, now);
+            }
+            if let Some(platform) = self.rename_rule.entering.take() {
+                if self.rename_rule.lists_arrived.contains_key(&platform) {
+                    self.rename_rule.recheck_system(&platform);
+                } else {
+                    let display = archivefs_core::platform::display_name_for(&platform);
+                    self.rename_rule.message = Some(format!(
+                        "The list was added to your catalogues, but EmuWiz could not yet tell that it is for {display}. Look at it in DAT Catalogues, where its system can be set."
+                    ));
+                }
+            }
+        }
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {
@@ -1435,7 +1599,11 @@ impl App {
             },
         );
         self.rename_rule.art_ids = ids;
+        if let Some(asked) = self.rename_rule.route_asked.take() {
+            self.rename_route(asked);
+        }
         if actions.open_catalogues {
+            self.rename_rule.away_for_catalogues = true;
             match check_games::first_system_without_catalogue(&self.rename_rule) {
                 Some(system) => self.open_catalogue_for_system(
                     &system,
@@ -1499,8 +1667,14 @@ impl super::App {
             && self.notice.is_none()
         {
             self.interrupted_rename_told = true;
+            let message = format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line);
+            self.notice_action = Some((
+                "Open Rename Games".into(),
+                super::routes::Route::RenameGames,
+                message.clone(),
+            ));
             self.notice = Some(super::Notice {
-                message: format!("{} {INTERRUPTED_NOTICE_TAIL}", first.line),
+                message,
                 done: false,
                 technical: format!("Transaction {}", first.transaction_id),
             });
@@ -1543,6 +1717,7 @@ impl super::App {
         }
         if undo {
             self.rename_rule.last_transaction = vec![shown.transaction_id.clone()];
+            self.rename_rule.last_rename_words = "the interrupted rename you chose".into();
             self.interrupted_renames.clear();
             self.interrupted_rename_shown = 0;
             self.interrupted_rename_undoing = true;
@@ -1697,6 +1872,93 @@ fn keeps_name(row: &RuleRow) -> bool {
     })
 }
 
+impl super::App {
+    /// What the person pressed in a system's box on Rename Games.
+    fn rename_route(&mut self, asked: catalogue_route::RouteAction) {
+        use catalogue_route::RouteAction;
+        match asked {
+            RouteAction::Import(platform, path) => {
+                // The catalogue page imports it (its own check, save and
+                // Undo), on this system, with the way back here.
+                self.review.dat_pending_add = Some(path);
+                self.rename_rule.away_for_catalogues = true;
+                self.open_catalogue_for_system(
+                    &platform,
+                    (super::routes::Route::RenameGames, "Back to Rename Games"),
+                );
+            }
+            RouteAction::Get(platform) => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                if !cfg!(test) {
+                    let asked = platform.clone();
+                    super::backend::spawn_worker(move || {
+                        let _ = sender
+                            .send(super::dat_auto_update::production_catalogues(Some(&asked)));
+                    });
+                }
+                self.rename_rule.message = None;
+                self.rename_rule.getting = Some((platform, receiver));
+            }
+            RouteAction::Recheck(platform) => self.rename_rule.recheck_system(&platform),
+            RouteAction::Open(platform) => {
+                self.rename_rule.away_for_catalogues = true;
+                self.open_catalogue_for_system(
+                    &platform,
+                    (super::routes::Route::RenameGames, "Back to Rename Games"),
+                );
+            }
+        }
+    }
+
+    /// Every frame on Rename Games: a finished download joins the catalogue
+    /// list.
+    fn poll_rename_list(&mut self, context: &egui::Context) {
+        let Some((platform, receiver)) = &self.rename_rule.getting else {
+            return;
+        };
+        let run = match receiver.try_recv() {
+            Ok(run) => run,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                context.request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the download stopped unexpectedly".into())
+            }
+        };
+        let platform = platform.clone();
+        self.rename_rule.getting = None;
+        match run {
+            Ok(report) if !report.added.is_empty() => {
+                self.rename_rule.entering = Some(platform);
+                self.enter_catalogues_for_rename(report.added);
+                context.request_repaint();
+            }
+            run => {
+                self.rename_rule.message =
+                    Some(super::identity_review_page::get_catalogue::failure(&run));
+            }
+        }
+    }
+
+    /// The list Rename Games asked for is in the catalogue list, or not.
+    pub(super) fn rename_list_entered(
+        &mut self,
+        result: Result<super::identity_review_page::get_catalogue::InList, String>,
+    ) {
+        match result {
+            // Read again on the next frame; its games are checked then.
+            Ok(_) => self.rename_rule.away_for_catalogues = true,
+            Err(why) => {
+                self.rename_rule.entering = None;
+                self.rename_rule.message =
+                    Some(super::identity_review_page::get_catalogue::not_added(&why));
+            }
+        }
+    }
+}
+
+mod catalogue_route;
 mod check_games;
 mod permissions;
 pub(super) mod titles;
@@ -2867,7 +3129,7 @@ mod tests {
         let first = done[0].1.clone().unwrap_err();
         assert!(first.starts_with(PART_STOPPED), "{first}");
         assert!(
-            first.contains("another EmuWiz that is already running"),
+            first.contains("another EmuWiz that could write to this library's folders"),
             "{first}"
         );
         for (path, result) in &done[1..] {
@@ -4003,10 +4265,7 @@ mod tests {
         let state = apply(&f, games, "_X", "", 1);
         let message = state.message.clone().unwrap();
         assert!(message.contains("1 artwork or manual file(s)"), "{message}");
-        assert!(
-            message.contains("1 left with the previous name"),
-            "{message}"
-        );
+        assert!(message.contains("1 file was left as it is"), "{message}");
         assert!(message.contains("already exists"), "{message}");
         let journal = f.temp.path().join("journal");
         let context = egui::Context::default();

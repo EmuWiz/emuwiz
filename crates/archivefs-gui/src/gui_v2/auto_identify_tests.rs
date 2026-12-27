@@ -200,12 +200,18 @@ fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
     state.tick(t0, ready());
     run(&mut state, t0, |_, _, _| {
         Ok(AutoPassReport {
-            held: Some(AutoPassHeld::Gate("an older EmuWiz is running".into())),
+            held: Some(AutoPassHeld::Gate(
+                "another EmuWiz that could write to this library's folders is running".into(),
+            )),
             ..Default::default()
         })
     });
     assert!(!state.take_saved());
-    assert!(state.status_line().contains("an older EmuWiz is running"));
+    assert!(
+        state
+            .status_line()
+            .contains("another EmuWiz that could write to this library's folders is running")
+    );
     // A closed gate is looked at again after 30 s, not 300 s: the owner's
     // identification waited five minutes behind a test copy that was gone.
     assert!(!state.tick(
@@ -237,11 +243,17 @@ fn a_process_it_cannot_inspect_is_said_plainly_with_the_raw_text_kept_for_advanc
     // A reason already in plain words is shown as it is, with no details.
     run(&mut state, t0, |_, _, _| {
         Ok(AutoPassReport {
-            held: Some(AutoPassHeld::Gate("an older EmuWiz is running".into())),
+            held: Some(AutoPassHeld::Gate(
+                "another EmuWiz that could write to this library's folders is running".into(),
+            )),
             ..Default::default()
         })
     });
-    assert!(state.status_line().contains("an older EmuWiz is running"));
+    assert!(
+        state
+            .status_line()
+            .contains("another EmuWiz that could write to this library's folders is running")
+    );
     assert!(state.problem_details.is_none());
 }
 
@@ -1502,7 +1514,7 @@ fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
     assert!(shown.contains("(process 4900061"), "{shown}");
     assert!(shown.starts_with("Another copy of EmuWiz seems to be running"));
     assert!(!shown.contains("command line"));
-    let older = "an older EmuWiz is running: /home/user/emuwiz (PID 4900062). It does not seal its Undo records and could rewrite them, so organising, renaming and Undo are disabled here until it is closed. Nothing was changed";
+    let older = "another EmuWiz that could write to this library's folders is running: /home/user/emuwiz (PID 4900062). It could rewrite Undo records while they are being saved, so organising, renaming and Undo are disabled here until it is closed. Nothing was changed";
     assert!(gate_plain_text(older).unwrap().contains("(process 4900062"));
     // Wording that names no process keeps the old plain sentence.
     let none = "another copy of EmuWiz seems to be running";

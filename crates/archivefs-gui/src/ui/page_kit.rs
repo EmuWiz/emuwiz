@@ -253,6 +253,37 @@ pub(crate) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
+/// The words that mark where a result's long account starts. Composers write
+/// the summary and the next step first, then this, then the full wording.
+pub(crate) const DETAILS_MARK: &str =
+    archivefs_core::dat::rom_organisation::game_rename::DETAILS_MARK;
+
+/// A result message as (summary and next step, folded technical details).
+/// Further marks inside the details become line breaks.
+pub(crate) fn split_details(message: &str) -> (&str, Option<String>) {
+    match message.split_once(DETAILS_MARK) {
+        Some((summary, details)) => (
+            summary.trim_end(),
+            Some(details.replace(DETAILS_MARK, "\n").trim().to_string()),
+        ),
+        None => (message, None),
+    }
+}
+
+/// Shows a result: its summary at reading size, the technical details folded
+/// under a header that is closed until asked for.
+pub(crate) fn result_with_details(ui: &mut egui::Ui, message: &str, id_salt: &str) {
+    let (summary, details) = split_details(message);
+    ui.label(egui::RichText::new(summary).size(BODY));
+    if let Some(details) = details {
+        egui::CollapsingHeader::new("Technical details")
+            .id_salt(id_salt)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(details).size(SMALL));
+            });
+    }
+}
+
 pub(crate) fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).size(BODY))
@@ -645,6 +676,22 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_result_splits_into_a_summary_and_folded_details() {
+        let (summary, details) = split_details(
+            "Partly undone: 34 of 114 games are back. Press Undo again. Technical details: Step 2 of 12: paused. Technical details: 3 lists left.",
+        );
+        assert_eq!(
+            summary,
+            "Partly undone: 34 of 114 games are back. Press Undo again."
+        );
+        assert_eq!(
+            details.as_deref(),
+            Some("Step 2 of 12: paused.\n3 lists left.")
+        );
+        assert_eq!(split_details("All done."), ("All done.", None));
+    }
+
     #[test]
     fn a_long_path_wraps_inside_its_room_instead_of_widening_the_page() {
         let context = egui::Context::default();
