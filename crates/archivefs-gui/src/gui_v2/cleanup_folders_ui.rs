@@ -612,6 +612,7 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
     }
     let row_height = ui.text_style_height(&egui::TextStyle::Body) * 3.2;
     egui::ScrollArea::vertical()
+        .min_scrolled_height(120.0)
         .max_height(380.0)
         .auto_shrink([false, true])
         .show_rows(ui, row_height, list.rows.len(), |ui, range| {
