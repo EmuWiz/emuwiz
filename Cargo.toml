@@ -23,3 +23,12 @@ chd = { path = "third_party/chd-0.3.4" }
 # to patched zstd >=0.14.3 / zstd-safe >=8.2.0 without decoder algorithm changes.
 # Provenance and removal condition: third_party/nod-1.4.4/PATCH.md.
 nod = { path = "third_party/nod-1.4.4" }
+
+# Personal development builds (owner 2026-12-26): the dev profile with no debug info and
+# incremental compilation on, so a small edit rebuilds only what changed. Used by the
+# personal bundle build; scripts/cargo-iso treats it like dev. The global dev and release
+# profiles are unchanged.
+[profile.personal-dev]
+inherits = "dev"
+debug = 0
+incremental = true

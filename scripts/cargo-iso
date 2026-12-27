@@ -93,7 +93,7 @@
 # first match wins:
 #   1. --incremental / --no-incremental on the command line;
 #   2. EMUWIZ_CARGO_INCREMENTAL=1 / 0 in the environment;
-#   3. a release or other non-dev profile (--release, -r, --profile X other than dev/test)
+#   3. a release or other non-dev profile (--release, -r, --profile X other than dev/test/personal-dev)
 #      -> OFF, so release builds are never incremental, even in a designated worktree;
 #   4. this worktree's designation (--designate-dev), recorded outside every target in
 #      $EMUWIZ_TARGET_ROOT.incremental-mode/<target name> -> incremental ON;
@@ -312,8 +312,8 @@ for arg in "$@"; do
   [ "$arg" = "--" ] && break
   case "$arg" in
     --release|-r) release_build=1 ;;
-    --profile=*) case "${arg#--profile=}" in dev|test) ;; *) release_build=1 ;; esac ;;
-    *) if [ "$prev" = "--profile" ]; then case "$arg" in dev|test) ;; *) release_build=1 ;; esac; fi ;;
+    --profile=*) case "${arg#--profile=}" in dev|test|personal-dev) ;; *) release_build=1 ;; esac ;;
+    *) if [ "$prev" = "--profile" ]; then case "$arg" in dev|test|personal-dev) ;; *) release_build=1 ;; esac; fi ;;
   esac
   prev="$arg"
 done
