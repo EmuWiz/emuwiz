@@ -263,6 +263,7 @@ impl App {
         self.canonical_organisation
             .ensure_mode(archivefs_core::dat::rom_organisation::OrganisationMode::RenameInPlace);
         self.canonical_organisation.set_scope(Some(scope));
+        self.rename_rule.for_new_scope();
         self.rename_games.auto_preview = true;
         self.go(Route::RenameGames);
     }

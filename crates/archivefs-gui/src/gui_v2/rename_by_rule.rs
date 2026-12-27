@@ -600,6 +600,19 @@ impl RuleState {
         }
     }
 
+    /// A different set of games is being opened (another system, a selection,
+    /// folders). Nothing of the last set's view is carried over: the list
+    /// filter returns to All, and a rule that was chosen but never filled in
+    /// goes back to the catalogue name instead of being kept for every system.
+    pub(super) fn for_new_scope(&mut self) {
+        if self.waiting_for_text().is_some() {
+            self.kind = RuleKind::Catalogue;
+        }
+        self.filter = RowFilter::All;
+        self.system.clear();
+        self.page = 0;
+    }
+
     /// The rule that names the games now: the chosen one, or the verified
     /// catalogue name while the chosen rule is still waiting for its text.
     pub(super) fn effective_kind(&self) -> RuleKind {

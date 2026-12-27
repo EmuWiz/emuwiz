@@ -1826,4 +1826,36 @@ mod empty_rule_and_bulk_names_tests {
         state.kind = RuleKind::Catalogue;
         assert!(exact_names_to_accept(&state).is_empty());
     }
+
+    #[test]
+    fn a_new_set_of_games_never_inherits_an_unfilled_rule_or_the_old_list_filter() {
+        let mut state = RuleState {
+            kind: RuleKind::FindReplace,
+            filter: super::super::RowFilter::Review,
+            page: 7,
+            ..Default::default()
+        };
+        state.for_new_scope();
+        assert_eq!(state.kind, RuleKind::Catalogue);
+        assert_eq!(state.filter, super::super::RowFilter::All);
+        assert_eq!(state.page, 0);
+
+        // A rule the person filled in is theirs: it stays for the next system.
+        state.kind = RuleKind::FindReplace;
+        state.find = "_".into();
+        state.for_new_scope();
+        assert_eq!(state.kind, RuleKind::FindReplace);
+        assert_eq!(state.find, "_");
+    }
+
+    #[test]
+    fn a_game_that_already_has_its_name_is_not_a_game_to_review() {
+        let mut row = game("Made Up Game (Europe).lha", None);
+        row.preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::NAME_UNCHANGED.into());
+        assert!(!super::super::needs_review(&row));
+        assert!(super::super::unchanged(&row));
+        row.preview = Err("No verified catalogue name for this game yet.".into());
+        assert!(super::super::needs_review(&row));
+    }
 }
