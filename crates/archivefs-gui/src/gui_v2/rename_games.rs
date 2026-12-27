@@ -217,6 +217,12 @@ impl App {
                 &input,
             )
         };
+        // What the "missing" of the chosen systems is made of, collapsed.
+        if let Some(scope) = self.canonical_organisation.scope()
+            && let OrganisationScope::Platforms { names, .. } = scope
+        {
+            super::missing_records::show(ui, &self.library, names);
+        }
         self.rename_rule_card(ui);
         action = action.or(show_advanced(ui));
         if action.is_none() && self.rename_games.auto_preview && !busy {

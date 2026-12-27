@@ -458,6 +458,9 @@ pub(super) enum RowFilter {
     Suggested,
     /// Has a suggested name that no catalogue verified.
     Guessed,
+    /// A game that is read in place (a collection archive, a 7z or RAR) with a
+    /// new library title ready: the file keeps its name.
+    Titles,
     /// Already named as the rule would name them.
     Unchanged,
     /// The file name stays: a verified game whose catalogue names no files, a
@@ -529,6 +532,11 @@ pub(super) struct RuleState {
     /// What that Apply renamed, in words, shown beside its Undo button so the
     /// button always says which rename it puts back, whatever system is open.
     pub last_rename_words: String,
+    /// The systems that rename touched (stored names). Its card is shown on a
+    /// page of one of them, not pinned on every other system's page.
+    pub last_rename_systems: std::collections::BTreeSet<String>,
+    /// The person hid the card. History still holds the rename and its Undo.
+    pub last_rename_hidden: bool,
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
@@ -1013,6 +1021,13 @@ impl RuleState {
         }
         self.last_transaction = ids;
         self.last_rename_words = self.describe_rename(&renamed);
+        self.last_rename_systems = renamed
+            .iter()
+            .map(|path| self.platform_of(path))
+            .filter(|platform| !platform.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.last_rename_hidden = false;
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
@@ -1232,6 +1247,20 @@ impl RuleState {
 
     /// "12 games on Commodore Amiga, renamed at 01:23": what an Undo of the
     /// last Apply puts back.
+    /// Whether the last rename's card (words and Undo) belongs on the page now:
+    /// not hidden, and the open games include a system it touched (or nothing
+    /// is open, or the systems are not known).
+    pub(super) fn last_rename_shown(&self) -> bool {
+        !self.last_transaction.is_empty()
+            && !self.last_rename_hidden
+            && (self.last_rename_systems.is_empty()
+                || self.rows.is_empty()
+                || self.rows.iter().any(|row| {
+                    self.last_rename_systems
+                        .contains(self.platform_of(&row.source))
+                }))
+    }
+
     pub(super) fn describe_rename(&self, renamed: &[std::path::PathBuf]) -> String {
         let systems: std::collections::BTreeSet<&str> = renamed
             .iter()
@@ -1355,6 +1384,7 @@ impl RuleState {
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Guessed => self.suggestions.any(&row.source),
+                        RowFilter::Titles => self.title_ready(row),
                         RowFilter::Unchanged => unchanged(row),
                         RowFilter::KeepsName => keeps_name(row),
                     }
@@ -3312,8 +3342,12 @@ mod tests {
             assert!(shown("Title only, the file keeps its name"), "{chosen}");
             assert!(shown("Needs review (0)"), "{chosen}");
             assert!(shown("Keeps its name (1)"), "{chosen}");
-            // The filter and the row's own chip.
-            assert_eq!(all_text_rects(&output, "Keeps its name").len(), 2);
+            // The filter only: the row's own chip now says its title is ready
+            // (a verified read-only game is ready for a title change), and the
+            // games with a title ready have a list of their own.
+            assert_eq!(all_text_rects(&output, "Keeps its name").len(), 1);
+            assert!(shown("Title changes (1)"), "{chosen}");
+            assert_eq!(all_text_rects(&output, "Title ready").len(), 1);
             // The filter and the suggestions beside the list, and no chip.
             assert_eq!(all_text_rects(&output, "Needs review").len(), 2);
             assert!(!state.rows.iter().any(needs_review));

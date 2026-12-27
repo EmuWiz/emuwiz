@@ -175,6 +175,7 @@ mod suggest;
 pub(crate) use pad_shell::mark_secret;
 mod amiga_display;
 mod amiga_hdf_storage;
+mod missing_records;
 mod optical_patch_apply;
 mod pages;
 mod patch_composition;

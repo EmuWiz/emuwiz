@@ -249,10 +249,7 @@ fn progress_and_result(
     busy: bool,
     actions: &mut CardActions,
 ) {
-    if state.message.is_some()
-        || !state.last_transaction.is_empty()
-        || state.permissions.pending > 0
-    {
+    if state.message.is_some() || state.last_rename_shown() || state.permissions.pending > 0 {
         egui::Frame::new()
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.7)))
@@ -266,16 +263,26 @@ fn progress_and_result(
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;
                 }
-                if !state.last_transaction.is_empty() {
+                if state.last_rename_shown() {
                     if !state.last_rename_words.is_empty() {
                         ui.label(format!(
                             "The last rename: {}. Undo covers every system in it, not only the one open now.",
                             state.last_rename_words
                         ));
                     }
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if page_kit::secondary_button(ui, "Undo this rename").clicked() {
-                            actions.undo = true;
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if page_kit::secondary_button(ui, "Undo this rename").clicked() {
+                                actions.undo = true;
+                            }
+                        });
+                        if page_kit::secondary_button(ui, "Hide this")
+                            .on_hover_text(
+                                "Only hides this card. The rename and its Undo stay in History.",
+                            )
+                            .clicked()
+                        {
+                            state.last_rename_hidden = true;
                         }
                     });
                 }
@@ -345,6 +352,7 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                 RowFilter::Suggested => !row.candidates.is_empty(),
                 RowFilter::Guessed => state.suggestions.any(&row.source),
+                RowFilter::Titles => state.title_ready(row),
                 RowFilter::Unchanged => unchanged(row),
                 RowFilter::KeepsName => keeps_name(row),
             }
@@ -422,6 +430,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             }
         }
         for (filter, word) in [
+            (RowFilter::Titles, "Title changes"),
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::Unchanged, "No change needed"),
         ] {
@@ -449,6 +458,9 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             if picked != state.system {
                 state.system = picked;
                 state.page = 0;
+                if state.waiting_for_text().is_some() {
+                    state.kind = RuleKind::Catalogue;
+                }
             }
         }
     });
@@ -530,6 +542,11 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
         if picked != state.system {
             state.system = picked;
             state.page = 0;
+            // Another system's games: a rule chosen but never filled in goes
+            // back to the catalogue name here too, not only on a new scope.
+            if state.waiting_for_text().is_some() {
+                state.kind = RuleKind::Catalogue;
+            }
         }
     });
 }
@@ -1083,6 +1100,21 @@ fn chip_for(row: &RuleRow, left_out: bool, no_catalogue: bool) -> (&'static str,
     }
 }
 
+/// The row's chip. A read-only game with a library title ready says so: it
+/// is ready for a title change, not waiting for review.
+fn chip_of(
+    row: &RuleRow,
+    left_out: bool,
+    no_catalogue: bool,
+    title_ready: bool,
+) -> (&'static str, Chip) {
+    if title_ready && !left_out {
+        ("Title ready", Chip::Good)
+    } else {
+        chip_for(row, left_out, no_catalogue)
+    }
+}
+
 /// What the list of games the person must look at is called: when the only
 /// thing missing is a catalogue, that is what it says.
 fn review_word(state: &RuleState) -> &'static str {
@@ -1342,7 +1374,8 @@ fn row(
                             }
                         });
                         middle(ui, STATUS, |ui| {
-                            let (word, tone) = chip_for(row, left_out, no_catalogue);
+                            let (word, tone) =
+                                chip_of(row, left_out, no_catalogue, collection && title.is_some());
                             page_kit::status_chip(ui, word, tone);
                         });
                         toggle =
@@ -1352,7 +1385,12 @@ fn row(
                             current_name(ui, row, size);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
-                                let (word, tone) = chip_for(row, left_out, no_catalogue);
+                                let (word, tone) = chip_of(
+                                    row,
+                                    left_out,
+                                    no_catalogue,
+                                    collection && title.is_some(),
+                                );
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {
                                     pill_label(ui, display_name_for(&platform));
@@ -1826,6 +1864,45 @@ mod empty_rule_and_bulk_names_tests {
     }
 
     #[test]
+    fn a_verified_read_only_game_is_ready_for_a_title_change_not_waiting_for_review() {
+        let mut row = game(
+            "Alone in the Dark (Europe).zip",
+            Some(name(
+                "Alone in the Dark (Europe) (En,Fr)",
+                CandidateStatus::Applicable,
+            )),
+        );
+        row.source = std::path::PathBuf::from("/ratarmount/saturn/Alone in the Dark (Europe).zip");
+        row.preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::IN_COLLECTION_ARCHIVE.into());
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            ..Default::default()
+        };
+        state.rows = vec![row.clone(), game("never_checked.zip", None)];
+        assert!(
+            state.title_ready(&state.rows[0]),
+            "verified name differs from the title"
+        );
+        assert!(!state.title_ready(&state.rows[1]));
+        // Not a file rename and not a review: the file keeps its name.
+        assert!(!needs_review(&state.rows[0]) && keeps_name(&state.rows[0]));
+        assert_eq!(
+            state.ready_count(),
+            0,
+            "the Rename button counts files only"
+        );
+        assert_eq!(count(&state, RowFilter::Titles), 1);
+        assert_eq!(
+            chip_of(&state.rows[0], false, false, true),
+            ("Title ready", Chip::Good)
+        );
+        // Left out, it is no longer ready.
+        state.excluded.insert(state.rows[0].source.clone());
+        assert_eq!(count(&state, RowFilter::Titles), 0);
+    }
+
+    #[test]
     fn a_suggested_name_is_a_group_of_its_own_and_never_an_exact_name() {
         use super::super::suggestions::{NameSuggestion, SuggestionClass};
         let mut state = RuleState {
@@ -1924,6 +2001,31 @@ mod empty_rule_and_bulk_names_tests {
         assert!(super::super::unchanged(&row));
         row.preview = Err("No verified catalogue name for this game yet.".into());
         assert!(super::super::needs_review(&row));
+    }
+
+    #[test]
+    fn the_last_rename_card_follows_its_systems_and_can_be_hidden() {
+        let pico = std::path::PathBuf::from("/library/pico/a.bin");
+        let scumm = std::path::PathBuf::from("/library/scummvm/b");
+        let mut state = RuleState::default();
+        state.platforms.insert(pico.clone(), "sega-pico".into());
+        state.platforms.insert(scumm.clone(), "scummvm".into());
+        state.last_transaction = vec!["t1".into()];
+        state.last_rename_systems = ["sega-pico".to_owned()].into();
+        // Nothing open yet: the card shows.
+        assert!(state.last_rename_shown());
+        // The Pico games are open: it shows.
+        state.rows = vec![game("a.bin", None)];
+        state.rows[0].source = pico;
+        assert!(state.last_rename_shown());
+        // ScummVM is open: another system's rename is not pinned here.
+        state.rows[0].source = scumm;
+        assert!(!state.last_rename_shown());
+        // Hidden, it stays hidden on its own system's page; History keeps it.
+        state.rows[0].source = std::path::PathBuf::from("/library/pico/a.bin");
+        state.last_rename_hidden = true;
+        assert!(!state.last_rename_shown());
+        assert_eq!(state.last_transaction, ["t1"], "the Undo is still held");
     }
 
     #[test]
