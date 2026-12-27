@@ -779,10 +779,12 @@ impl Database {
                 }
                 (class, None) if successors.contains_key(&a.id) => {
                     // Weak or contradicted: said beside the reason, nothing more.
+                    // The note only: the classification and its scan
+                    // evidence stay exactly as they were.
                     (
                         class,
                         format!("{reason} ({})", successors[&a.id].reason()),
-                        None,
+                        evidence,
                     )
                 }
                 other => (other.0, reason, evidence),
