@@ -1825,6 +1825,11 @@ fn a_press_that_saved_nothing_offers_no_undo_of_an_earlier_one() {
     assert!(page.named_systems_just_used());
     page.undo_named_systems();
     assert!(!page.named_systems_just_used());
+    // Only the last press went back; the first is still there on its own.
+    let saved = fixture.page().saved.clone();
+    assert_eq!(saved.get("three").unwrap().platform, None);
+    assert_eq!(page.view().suggested.undo, 2);
+    page.undo_named_systems();
     let saved = fixture.page().saved.clone();
     assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
 }
