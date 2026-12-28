@@ -1,4 +1,6 @@
-//! Optional, opt-in libretro-database catalogue source.
+//! libretro-database catalogue source (opt-in by hand; the Redump, TOSEC and
+//! No-Intro lists are also fetched by the automatic catalogue run, see
+//! [`crate::dat::auto_catalogues`], with the owner's approval of 2026-12-28).
 //!
 //! libretro-database (<https://github.com/libretro/libretro-database>, licence
 //! CC-BY-SA-4.0) keeps a periodic community snapshot of Redump data in its
@@ -8,9 +10,11 @@
 //! the existing custom-source lifecycle ([`crate::dat::custom_sources`]) and
 //! nothing else:
 //!
-//! * nothing is fetched until the person adds the lists from the catalogue
-//!   page and confirms the preview ([`preview`]); no recommended, weekly or
-//!   Update-All set ever includes them (they are not managed-source rows);
+//! * by hand, nothing is fetched until the person adds the lists from the
+//!   catalogue page and confirms the preview ([`preview`]); no recommended,
+//!   weekly or Update-All set ever includes them (they are not managed-source
+//!   rows). The automatic run adds the lists of systems the library holds,
+//!   with its own switch for the Redump ones;
 //! * only fixed file names below those three libretro-database folders on
 //!   GitHub's raw host over HTTPS are accepted ([`is_allowed_url`]); the person cannot make
 //!   this module fetch from any other address, and it never touches

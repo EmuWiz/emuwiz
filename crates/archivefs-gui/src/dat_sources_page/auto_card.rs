@@ -94,6 +94,22 @@ impl Controller {
         self.loaded = None;
     }
 
+    /// Saves the Redump switch (the libretro mirror's Redump lists alone).
+    /// Turning it on asks for a look, like the main switch.
+    pub(super) fn turn_redump(&mut self, state_path: &Path, on: bool, context: &egui::Context) {
+        match AutoState::update(state_path, |fresh| fresh.redump_enabled = on) {
+            Ok(()) => {
+                self.message = on.then(|| LOOKING.into());
+                self.turned = on.then(|| Turned {
+                    on,
+                    context: context.clone(),
+                });
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
+        self.loaded = None;
+    }
+
     pub(super) fn take_turned(&mut self) -> Option<Turned> {
         self.turned.take()
     }
@@ -135,18 +151,32 @@ impl Controller {
             }
             return;
         };
-        let (mut undo_key, mut turned) = (None, None);
+        let (mut undo_key, mut turned, mut redump_turned) = (None, None, None);
         ui.group(|ui| {
             let mut enabled = state.enabled;
             if ui
                 .checkbox(&mut enabled, "Add compatible catalogues automatically")
                 .on_hover_text(
-                    "Once per session, and when you switch this on, EmuWiz may add a catalogue list for a system you own when its provider allows an automatic download and it lists the file formats you actually have. Each addition is reported in Activity and can be undone here. Redump data is never fetched automatically.",
+                    "Once per session, and when you switch this on, EmuWiz may add a catalogue list for a system you own when its provider allows an automatic download and it lists the file formats you actually have. Each addition is reported in Activity and can be undone here. Redump lists come only from the libretro mirror (never from redump.org) and have their own switch below.",
                 )
                 .changed()
             {
                 state.enabled = enabled;
                 turned = Some(enabled);
+            }
+            let mut redump = state.redump_enabled;
+            if ui
+                .add_enabled(
+                    state.enabled,
+                    egui::Checkbox::new(&mut redump, "Keep Redump catalogues up to date automatically"),
+                )
+                .on_hover_text(
+                    "For disc systems you own (CD, DVD and CHD images), EmuWiz may fetch the libretro community's snapshot of the Redump list, one list at a time with a pause between lists and only a few per start. A list that has not changed is not downloaded again. redump.org itself is never contacted. Switch this off to stop only the Redump lists.",
+                )
+                .changed()
+            {
+                state.redump_enabled = redump;
+                redump_turned = Some(redump);
             }
             for added in state.added.iter().filter(|added| !added.undone) {
                 ui.horizontal_wrapped(|ui| {
@@ -174,6 +204,9 @@ impl Controller {
         });
         if let Some(on) = turned {
             self.turn(state_path, on, ui.ctx());
+        }
+        if let Some(on) = redump_turned {
+            self.turn_redump(state_path, on, ui.ctx());
         }
         if let Some(key) = undo_key {
             self.start_undo(state_path, list, key, ui.ctx());

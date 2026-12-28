@@ -7,7 +7,9 @@
 //! already-installed release is recognised by content and changes nothing, and
 //! activation still waits for the person. A No-Intro pack is selected and
 //! offered, because activating it replaces the registered No-Intro list. Each
-//! download is acted on once. Redump is never detected or fetched.
+//! download is acted on once. A ZIP of Redump DATs is never detected here;
+//! the libretro mirror's Redump lists come from the automatic catalogue run
+//! ([`archivefs_core::dat::auto_catalogues`]); redump.org is never fetched.
 use super::*;
 use archivefs_core::dat::auto_catalogues::{self, AutoState};
 use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind, detect_packs};

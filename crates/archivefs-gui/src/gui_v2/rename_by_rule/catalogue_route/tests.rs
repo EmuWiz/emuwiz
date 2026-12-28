@@ -103,7 +103,10 @@ fn only_games_checked_against_the_installed_lists_are_counted_for_the_redump_lis
     assert!(state.no_catalogue_for.is_empty());
     let needed = &state.needed_lists[CDTV];
     assert_eq!(needed.ecosystem, DatEcosystem::Redump);
-    assert!(!needed.automatic, "Redump is never downloaded by EmuWiz");
+    assert!(
+        needed.automatic,
+        "Redump lists come through the libretro mirror"
+    );
     assert!(needed.source_link.is_some(), "the official page is given");
     // Not the game never checked, not the one that fits two entries, not the
     // one already named.

@@ -7,8 +7,8 @@
 //! at all, the page names the list that would help and says why, then offers
 //! what its provider allows: EmuWiz gets it itself where the terms permit (the
 //! existing libretro-database download), otherwise the provider's own download
-//! page and the existing import of the file the person downloaded. Redump is
-//! never fetched by EmuWiz. An installed list that cannot be used is named,
+//! page and the existing import of the file the person downloaded. Redump
+//! lists come through the libretro mirror only; redump.org is never fetched. An installed list that cannot be used is named,
 //! with the import beside it. The page's games and choices stay as they are
 //! meanwhile; what is installed is read again on the way back, and the check
 //! is offered again only for a system whose list has arrived since.

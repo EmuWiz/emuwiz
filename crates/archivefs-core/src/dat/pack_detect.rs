@@ -7,8 +7,9 @@
 //! - a TOSEC release pack holds many `.dat` files under a `TOSEC/` folder;
 //! - a No-Intro pack holds many `.dat` files under a `No-Intro/` folder.
 //!
-//! Redump is never touched: its lists are not offered for automatic fetching,
-//! and a ZIP of Redump DATs is not recognised here. Detection reads only the
+//! Redump is never touched here: a ZIP of Redump DATs is not recognised (the
+//! libretro mirror's Redump lists are fetched by the automatic catalogue run,
+//! [`crate::dat::auto_catalogues`]; redump.org itself is never fetched). Detection reads only the
 //! ZIP directory of top-level `.zip` files, opens nothing it does not need,
 //! and changes nothing.
 use crate::dat::tosec_release_pack::PersistedTosecPack;

@@ -831,13 +831,15 @@ fn refresh_packs(packs: &[PersistedTosecPack], database_path: Option<&Path>) -> 
 /// An alternative for Redump systems, offered as a guided download only:
 /// libretro-database (CC-BY-SA-4.0, by the libretro community) keeps a
 /// periodic snapshot of Redump data. It may lag behind Redump and is not
-/// Redump-verified, so EmuWiz never fetches it by itself.
+/// Redump-verified. The automatic catalogue run fetches it for the systems a
+/// library holds (libretro mirror only); redump.org itself is never fetched.
 pub(crate) const LIBRETRO_NOTE: &str = "Another route for the Redump systems below: the libretro community keeps a snapshot of Redump data (CC-BY-SA-4.0, not Redump-verified, may lag behind). To have EmuWiz fetch them for you, use \"Add the libretro lists\" on this page; or download a system's file in your browser and Import it.";
 pub(crate) const LIBRETRO_REDUMP_LINK: &str =
     "https://github.com/libretro/libretro-database/tree/master/metadat/redump";
 
-/// Redump game lists are never downloaded automatically (Redump does not
-/// allow it), so they are not counted as automatic sources.
+/// Redump game lists are never downloaded automatically from redump.org
+/// (Redump does not allow it), so they are not counted as automatic sources;
+/// the libretro mirror's lists are the automatic catalogue run's.
 pub(super) fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
     row.provider == ManagedDatProvider::RedumpGames
         && redump_game_from_source_key(&row.source_id.source_key).is_some_and(|system| {

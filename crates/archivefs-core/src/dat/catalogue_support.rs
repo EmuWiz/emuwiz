@@ -395,8 +395,8 @@ mod tests {
         assert_eq!(needed.name, "the Redump list for Commodore CDTV");
         assert!(needed.why.contains("CHD"), "{}", needed.why);
         assert!(needed.source_link.is_some());
-        // Redump is never downloaded by EmuWiz itself.
-        assert!(!needed.automatic);
+        // Redump lists arrive through the libretro mirror, never from redump.org.
+        assert!(needed.automatic);
         // Once it is in, nothing more is asked for.
         let both = ReferenceInventory {
             platform_ecosystems: [

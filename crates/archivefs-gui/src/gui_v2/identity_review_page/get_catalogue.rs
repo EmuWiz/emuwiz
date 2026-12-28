@@ -2,7 +2,7 @@
 //! catalogue: get the catalogue where its provider allows a download, or open
 //! the import for this game, then check this one game and show the answer on
 //! the same page. The download, the import and the check are the existing
-//! ones; Redump lists are never fetched.
+//! ones; Redump lists come only through the libretro mirror (never redump.org).
 use super::super::{
     App,
     dat_auto_update::{CatalogueRun, WAITS_FOR_PAGE, production_catalogues},
