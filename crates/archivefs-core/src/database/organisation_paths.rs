@@ -159,6 +159,12 @@ struct Binding {
 ///    content and observed stable; then, in one compare-and-swap on the
 ///    stored facts, every member's fingerprint is re-pointed. Recovery and
 ///    partial runs carry nothing. The verification state never changes.
+/// 4. A sheet whose text the rename itself rewrote with the new names
+///    ([`follow_rewritten_sheets`]): the check follows only while the sheet
+///    holds exactly the bytes the journal recorded for that rewrite, made
+///    from exactly the bytes the preview proved, and every other file of the
+///    disc is unchanged. Undo asks the same of the original bytes. The files
+///    of the disc itself are never read again for this.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct DiscSetCarry {
     row: i64,
@@ -359,9 +365,10 @@ fn disc_set_proofs(
     all: &[TransactionEntry],
 ) -> std::result::Result<Vec<DiscSetCarry>, String> {
     use crate::dat::library_identity_summary::DiscFileState;
-    if lead_of(entry).as_deref() != Some(entry.source_path.as_path()) {
+    // The lead, or a disc of a playlist: its files move with the same lead.
+    let Some(lead) = lead_of(entry) else {
         return Ok(Vec::new());
-    }
+    };
     let mut stmt = c
         .prepare("SELECT id,facts_json FROM library_dat_identities WHERE archive_id=?1 ORDER BY id")
         .map_err(|e| e.to_string())?;
@@ -393,7 +400,7 @@ fn disc_set_proofs(
                 continue 'rows;
             };
             if !matches!(member.operation, TransactionOperation::RenameMove)
-                || lead_of(member).as_deref() != Some(entry.source_path.as_path())
+                || lead_of(member).as_ref() != Some(&lead)
                 || !fs::symlink_metadata(&fingerprint.path).is_ok_and(|m| m.is_file())
                 || !proof.describes(fingerprint)
                 || DiscFileState::of(fingerprint) != DiscFileState::Unchanged
@@ -445,11 +452,241 @@ fn disc_moves(
         .collect()
 }
 
+/// The journal's record of the rewrite of the sheet `member`, when it was
+/// made from the very bytes the preview proved.
+fn rewrite_of<'a>(
+    member: &DiscMemberCarry,
+    transaction: &'a RenameTransaction,
+) -> Option<(&'a TransactionEntry, SheetHashes<'a>)> {
+    let entry = transaction
+        .entries
+        .iter()
+        .find(|entry| entry.source_path == member.path)?;
+    let recorded = entry
+        .unknown
+        .get(crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY)?;
+    let hashes = SheetHashes {
+        original: recorded.get("original_sha256")?.as_str()?,
+        rewritten: recorded.get("rewritten_sha256")?.as_str()?,
+    };
+    (hashes.original == member.proof.sha256).then_some((entry, hashes))
+}
+
+struct SheetHashes<'a> {
+    original: &'a str,
+    rewritten: &'a str,
+}
+
+/// A sheet at `path` that holds exactly the bytes with this SHA-256: its
+/// fingerprint now, and those bytes' hashes for the saved check.
+fn sheet_holding(
+    path: &Path,
+    sha256: &str,
+) -> Option<(
+    crate::identity_source::hashing::FileFingerprint,
+    crate::dat::library_identity_summary::LibraryItemHashes,
+)> {
+    use crate::identity_source::hashing::FileFingerprint;
+    use md5::Digest;
+    /// As the sheet reader's own limit: a sheet is a small text.
+    const LIMIT: u64 = 1024 * 1024;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT) {
+        return None;
+    }
+    let before = FileFingerprint::observe(path)?;
+    let bytes = fs::read(path).ok()?;
+    if crate::dat::rename_apply::sheet_text::digest(&bytes) != sha256
+        || FileFingerprint::observe(path)? != before
+    {
+        return None;
+    }
+    let mut crc = flate2::Crc::new();
+    crc.update(&bytes);
+    let hashes = crate::dat::library_identity_summary::LibraryItemHashes {
+        size_bytes: Some(bytes.len() as u64),
+        crc32: Some(format!("{:08x}", crc.sum())),
+        md5: Some(hex_of(&md5::Md5::digest(&bytes))),
+        sha1: Some(hex_of(&sha1::Sha1::digest(&bytes))),
+        sha256: Some(sha256.to_owned()),
+    };
+    Some((before, hashes))
+}
+
+/// Puts the hashes of a sheet's text as it is now where the saved check holds
+/// those of its text before: only the kinds of hash it held already. The
+/// catalogue match itself, which came from the disc as checked, stays.
+fn put_sheet_hashes(
+    facts: &mut serde_json::Value,
+    member: usize,
+    now: &crate::dat::library_identity_summary::LibraryItemHashes,
+) -> std::result::Result<(), String> {
+    let now = serde_json::to_value(now).map_err(|e| e.to_string())?;
+    let put = |held: &mut serde_json::Value| {
+        if let (Some(held), Some(now)) = (held.as_object_mut(), now.as_object()) {
+            for (kind, value) in held.iter_mut().filter(|(_, value)| !value.is_null()) {
+                *value = now.get(kind).cloned().unwrap_or_default();
+            }
+        }
+    };
+    if let Some(held) = facts
+        .get_mut("disc_member_hashes")
+        .and_then(|all| all.get_mut(member))
+    {
+        put(held);
+    }
+    // The first member is the sheet the check is about.
+    if member == 0
+        && let Some(held) = facts.get_mut("audited_hashes")
+    {
+        put(held);
+    }
+    Ok(())
+}
+
+/// After a rename rewrote the sheets of its disc sets: each saved disc check
+/// that moved with its files is re-pointed to the rewritten sheet (step 4 of
+/// [`DiscSetCarry`]). Anything unexpected leaves the check stale. Returns how
+/// many checks follow.
+pub(crate) fn follow_rewritten_sheets(transaction: &RenameTransaction) -> usize {
+    let mut followed = 0;
+    for binding in disc_bindings(transaction) {
+        for carry in &binding.disc_sets {
+            if follow_rewritten(&binding, carry, transaction) == Ok(true) {
+                followed += 1;
+            }
+        }
+    }
+    followed
+}
+
+fn follow_rewritten(
+    binding: &Binding,
+    carry: &DiscSetCarry,
+    transaction: &RenameTransaction,
+) -> std::result::Result<bool, String> {
+    use crate::dat::rename_apply::model::EntryState;
+    let Some(moves) = disc_moves(carry, transaction, false) else {
+        return Ok(false);
+    };
+    if moves
+        .iter()
+        .any(|(_, _, state)| *state != EntryState::Applied)
+    {
+        return Ok(false);
+    }
+    let mut sheets = Vec::new();
+    for (index, (member, (_, to, _))) in carry.members.iter().zip(&moves).enumerate() {
+        if let Some((_, hashes)) = rewrite_of(member, transaction) {
+            let Some((now, bytes)) = sheet_holding(to, hashes.rewritten) else {
+                return Ok(false);
+            };
+            sheets.push((index, now, bytes));
+        }
+    }
+    if sheets.is_empty() {
+        return Ok(false);
+    }
+    repoint_check(binding, carry, |facts, recorded| {
+        // Only the move just made puts the new paths there, after it read
+        // every file again.
+        let moved_with_us = recorded.iter().zip(&carry.members).zip(&moves).all(
+            |((fingerprint, member), (_, to, _))| {
+                fingerprint.path == *to && member.proof.describes(fingerprint)
+            },
+        );
+        if !moved_with_us {
+            return Ok(None);
+        }
+        let mut now = recorded.to_vec();
+        for (index, sheet, hashes) in &sheets {
+            now[*index] = sheet.clone();
+            put_sheet_hashes(facts, *index, hashes)?;
+        }
+        Ok(Some(now))
+    })
+}
+
+/// Rewrites one saved disc check in a single compare-and-swap on its stored
+/// facts. `change` is given the facts and the recorded files, and answers the
+/// files to record, or `None` to leave the check as it is.
+fn repoint_check(
+    binding: &Binding,
+    carry: &DiscSetCarry,
+    change: impl FnOnce(
+        &mut serde_json::Value,
+        &[crate::identity_source::hashing::FileFingerprint],
+    ) -> std::result::Result<
+        Option<Vec<crate::identity_source::hashing::FileFingerprint>>,
+        String,
+    >,
+) -> std::result::Result<bool, String> {
+    binding.verify_storage()?;
+    let c = open_durable_connection(&binding.database)?;
+    c.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    // Left without COMMIT, the transaction ends with the connection.
+    binding.verify_storage()?;
+    let stored: Option<Vec<u8>> = c
+        .query_row(
+            "SELECT facts_json FROM library_dat_identities WHERE id=?1 AND archive_id=?2",
+            params![carry.row, binding.archive],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(stored) = stored else {
+        return Ok(false);
+    };
+    let Ok(mut facts) = serde_json::from_slice::<serde_json::Value>(&stored) else {
+        return Ok(false);
+    };
+    let Some(recorded) = disc_members_of(&facts) else {
+        return Ok(false);
+    };
+    if recorded.len() != carry.members.len() {
+        return Ok(false);
+    }
+    let audit_is_sheet = facts
+        .get("audit_file")
+        .and_then(|value| {
+            serde_json::from_value::<crate::identity_source::hashing::FileFingerprint>(
+                value.clone(),
+            )
+            .ok()
+        })
+        .is_some_and(|audit| audit.path == recorded[0].path);
+    let Some(now) = change(&mut facts, &recorded)? else {
+        return Ok(false);
+    };
+    if !now.iter().all(|now| {
+        fs::symlink_metadata(&now.path).is_ok_and(|m| m.is_file()) && now.still_current()
+    }) {
+        return Ok(false);
+    }
+    if audit_is_sheet {
+        facts["audit_file"] = serde_json::to_value(&now[0]).map_err(|e| e.to_string())?;
+    }
+    facts["disc_members"] = serde_json::to_value(&now).map_err(|e| e.to_string())?;
+    let updated = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
+    let n = c
+        .execute(
+            "UPDATE library_dat_identities SET facts_json=?1 WHERE id=?2 AND facts_json=?3",
+            params![updated, carry.row, stored],
+        )
+        .map_err(|e| e.to_string())?;
+    if n != 1 || binding.verify_storage().is_err() {
+        return Ok(false);
+    }
+    c.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// Whether the stored check still records every member at its `from` path,
-/// as the object the preview proved.
+/// as the object the preview proved, or as the sheet the rename rewrote.
 fn records_members_at(
     recorded: &[crate::identity_source::hashing::FileFingerprint],
     carry: &DiscSetCarry,
+    transaction: &RenameTransaction,
     moves: &[(
         PathBuf,
         PathBuf,
@@ -459,9 +696,24 @@ fn records_members_at(
     recorded.len() == carry.members.len()
         && recorded.iter().zip(&carry.members).zip(moves).all(
             |((fingerprint, member), (from, _, _))| {
-                fingerprint.path == *from && member.proof.describes(fingerprint)
+                fingerprint.path == *from
+                    && (member.proof.describes(fingerprint)
+                        || is_our_rewrite(fingerprint, member, transaction))
             },
         )
+}
+
+/// Whether `recorded` is the sheet as the rename rewrote it and the journal
+/// identified it afterwards.
+fn is_our_rewrite(
+    recorded: &crate::identity_source::hashing::FileFingerprint,
+    member: &DiscMemberCarry,
+    transaction: &RenameTransaction,
+) -> bool {
+    rewrite_of(member, transaction).is_some_and(|(entry, hashes)| {
+        proof_of(0, &entry.identity)
+            .is_some_and(|now| now.sha256 == hashes.rewritten && now.describes(recorded))
+    })
 }
 
 /// The sealed binding of each entry that carries disc-set checks.
@@ -506,7 +758,7 @@ pub(crate) fn current_disc_set_checks(transaction: &RenameTransaction, reverse: 
             else {
                 continue;
             };
-            if records_members_at(&recorded, carry, &moves)
+            if records_members_at(&recorded, carry, transaction, &moves)
                 && recorded
                     .iter()
                     .all(|fingerprint| DiscFileState::of(fingerprint) == DiscFileState::Unchanged)
@@ -562,73 +814,36 @@ fn carry_disc_set(
     }
     // Every moved file is read in full first, before the catalogue lock.
     let mut moved = Vec::new();
-    for (member, (_, to, _)) in carry.members.iter().zip(&moves) {
-        match member.proof.verified_at(to) {
+    let mut sheets = Vec::new();
+    for (index, (member, (_, to, _))) in carry.members.iter().zip(&moves).enumerate() {
+        let rewritten = if reverse {
+            rewrite_of(member, transaction)
+        } else {
+            None
+        };
+        // Undo put this sheet's original text back, in a new file.
+        let now = match rewritten {
+            Some((_, hashes)) => sheet_holding(to, hashes.original).map(|(now, bytes)| {
+                sheets.push((index, bytes));
+                now
+            }),
+            None => member.proof.verified_at(to),
+        };
+        match now {
             Some(now) => moved.push(now),
             None => return Ok(false),
         }
     }
-    binding.verify_storage()?;
-    let c = open_durable_connection(&binding.database)?;
-    c.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| e.to_string())?;
-    let rollback = |c: &Connection| {
-        let _ = c.execute_batch("ROLLBACK");
-        Ok(false)
-    };
-    binding.verify_storage()?;
-    let stored: Option<Vec<u8>> = c
-        .query_row(
-            "SELECT facts_json FROM library_dat_identities WHERE id=?1 AND archive_id=?2",
-            params![carry.row, binding.archive],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some(stored) = stored else {
-        return rollback(&c);
-    };
-    let Ok(mut facts) = serde_json::from_slice::<serde_json::Value>(&stored) else {
-        return rollback(&c);
-    };
-    let Some(recorded) = disc_members_of(&facts) else {
-        return rollback(&c);
-    };
-    // Still the check this move began from, and nothing changed since the
-    // files were read again.
-    if !records_members_at(&recorded, carry, &moves)
-        || !moved.iter().all(|now| {
-            fs::symlink_metadata(&now.path).is_ok_and(|m| m.is_file()) && now.still_current()
-        })
-    {
-        return rollback(&c);
-    }
-    let sheet_from = &moves[0].0;
-    let audit_is_sheet = facts
-        .get("audit_file")
-        .and_then(|value| {
-            serde_json::from_value::<crate::identity_source::hashing::FileFingerprint>(
-                value.clone(),
-            )
-            .ok()
-        })
-        .is_some_and(|audit| audit.path == *sheet_from);
-    if audit_is_sheet {
-        facts["audit_file"] = serde_json::to_value(&moved[0]).map_err(|e| e.to_string())?;
-    }
-    facts["disc_members"] = serde_json::to_value(&moved).map_err(|e| e.to_string())?;
-    let updated = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
-    let n = c
-        .execute(
-            "UPDATE library_dat_identities SET facts_json=?1 WHERE id=?2 AND facts_json=?3",
-            params![updated, carry.row, stored],
-        )
-        .map_err(|e| e.to_string())?;
-    if n != 1 || binding.verify_storage().is_err() {
-        return rollback(&c);
-    }
-    c.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-    Ok(true)
+    repoint_check(binding, carry, |facts, recorded| {
+        // Still the check this move began from.
+        if !records_members_at(recorded, carry, transaction, &moves) {
+            return Ok(None);
+        }
+        for (index, hashes) in &sheets {
+            put_sheet_hashes(facts, *index, hashes)?;
+        }
+        Ok(Some(moved))
+    })
 }
 
 impl Binding {
