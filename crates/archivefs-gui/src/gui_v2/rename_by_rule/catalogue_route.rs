@@ -117,6 +117,10 @@ pub(super) fn read_needs<'a>(platforms: impl Iterator<Item = &'a String>) -> Nee
 /// One game's state, in the words every identification page uses. `None` for
 /// a game that is named.
 pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
+    // ScummVM identifies its own games; no catalogue check applies.
+    if super::titles::scummvm_reason(&row.source).is_some() {
+        return None;
+    }
     let platform = state.platform_of(&row.source);
     let supply = if state.no_catalogue_for.contains(platform) {
         CatalogueSupply::NoneInstalled

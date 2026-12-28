@@ -408,6 +408,37 @@ mod tests {
     }
 
     #[test]
+    fn check_again_takes_the_games_shown_also_one_a_check_could_not_settle() {
+        let mut state = page();
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let mut unsettled = row("/g/unsettled.chd");
+        unsettled.preview = Err(format!(
+            "{} (two entries fit)",
+            archivefs_core::dat::rom_organisation::name_sources::CHECKED_NO_ANSWER
+        ));
+        state.rows.push(unsettled);
+        state
+            .platforms
+            .insert(PathBuf::from("/g/unsettled.chd"), PCE_CD.into());
+        let again = super::super::check_again_paths(&state);
+        assert!(
+            again.contains(&PathBuf::from("/g/unsettled.chd")),
+            "{again:?}"
+        );
+        assert!(again.contains(&PathBuf::from("/g/new1.chd")));
+        assert!(
+            !again.contains(&PathBuf::from("/g/left.chd")),
+            "left out stays out"
+        );
+        assert_eq!(again.len(), 8, "{again:?}");
+        state.system = "NES".into();
+        assert_eq!(
+            super::super::check_again_paths(&state),
+            [PathBuf::from("/g/n.nes")]
+        );
+    }
+
+    #[test]
     fn the_old_records_line_says_they_are_not_counted() {
         assert_eq!(
             gone_sentence(115),

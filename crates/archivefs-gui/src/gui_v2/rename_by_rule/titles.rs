@@ -54,12 +54,43 @@ pub(super) fn keeps_its_file_name(path: &Path) -> bool {
 /// Whether the row is offered a new title and never a new file name: a game
 /// read in place from a collection archive, or a 7z or RAR file.
 pub(super) fn title_only(path: &Path) -> bool {
-    inside_collection_archive(path) || keeps_its_file_name(path)
+    scummvm_reason(path).is_some() || inside_collection_archive(path) || keeps_its_file_name(path)
+}
+
+/// The ScummVM games of the page, with why each is title only. Set when a
+/// preview starts (from the library: system and how it was identified).
+static SCUMMVM: std::sync::RwLock<
+    Option<std::collections::HashMap<std::path::PathBuf, &'static str>>,
+> = std::sync::RwLock::new(None);
+
+pub(super) fn set_scummvm(games: std::collections::HashMap<std::path::PathBuf, &'static str>) {
+    *SCUMMVM.write().unwrap_or_else(|e| e.into_inner()) = Some(games);
+}
+
+/// Why this ScummVM game is title only, `None` for any other game.
+pub(super) fn scummvm_reason(path: &Path) -> Option<&'static str> {
+    SCUMMVM
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|games| games.get(path).copied())
+}
+
+/// Why a ScummVM game is title only, from how the library identified it.
+pub(super) fn scummvm_reason_for(platform_source: Option<&str>) -> &'static str {
+    use archivefs_core::dat::rom_organisation::name_sources as names;
+    match platform_source {
+        Some("header_identity") => names::SCUMMVM_ITSELF_ROW,
+        Some(source) if source.starts_with("heuristic") => names::SCUMMVM_NAME_MATCH_ROW,
+        _ => names::SCUMMVM_FILES_ROW,
+    }
 }
 
 /// Why this row's file keeps its name, in words.
 pub(super) fn title_only_reason(path: &Path) -> &'static str {
-    if inside_collection_archive(path) {
+    if let Some(why) = scummvm_reason(path) {
+        why
+    } else if inside_collection_archive(path) {
         IN_COLLECTION_ARCHIVE
     } else {
         KEEPS_ITS_NAME_ROW
@@ -70,6 +101,11 @@ pub(super) fn title_only_reason(path: &Path) -> &'static str {
 /// file rename. A game still waiting for a catalogue check keeps saying so,
 /// so it can be checked; one with several names keeps asking which it is.
 pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
+    // A ScummVM game is never waiting for a catalogue: none names its folders.
+    if let Some(why) = scummvm_reason(&row.source) {
+        row.preview = Err(why.into());
+        return;
+    }
     let asks = |why: &String| why == NO_VERIFIED_NAME || why.starts_with(NAME_OPEN);
     if title_only(&row.source) && !row.preview.as_ref().err().is_some_and(asks) {
         row.preview = Err(title_only_reason(&row.source).into());

@@ -23,6 +23,8 @@ use crate::database::{Database, PresentFile};
 pub struct DuplicateGroup {
     /// Path and size of each file, in path order.
     pub files: Vec<(PathBuf, u64)>,
+    /// The system of the group's files (the first one that has one).
+    pub system: Option<String>,
 }
 
 impl DuplicateGroup {
@@ -59,6 +61,48 @@ impl DuplicateFiles {
     pub fn unproven_extra_bytes(&self) -> u64 {
         self.unproven.iter().map(DuplicateGroup::extra_bytes).sum()
     }
+
+    /// Per system, largest proven savings first. Groups with no system are
+    /// listed as "Unknown system".
+    pub fn by_system(&self) -> Vec<SystemSavings> {
+        let mut by: BTreeMap<String, SystemSavings> = BTreeMap::new();
+        let mut add = |group: &DuplicateGroup, proven: bool| {
+            let system = group
+                .system
+                .clone()
+                .unwrap_or_else(|| "Unknown system".to_owned());
+            let entry = by.entry(system.clone()).or_insert_with(|| SystemSavings {
+                system,
+                ..SystemSavings::default()
+            });
+            if proven {
+                entry.proven_files += group.extra_files();
+                entry.proven_bytes += group.extra_bytes();
+            } else {
+                entry.unproven_files += group.extra_files();
+                entry.unproven_bytes += group.extra_bytes();
+            }
+        };
+        self.proven.iter().for_each(|group| add(group, true));
+        self.unproven.iter().for_each(|group| add(group, false));
+        let mut out: Vec<SystemSavings> = by.into_values().collect();
+        out.sort_by(|a, b| {
+            (b.proven_bytes, b.unproven_bytes)
+                .cmp(&(a.proven_bytes, a.unproven_bytes))
+                .then_with(|| a.system.cmp(&b.system))
+        });
+        out
+    }
+}
+
+/// One system's line of [`DuplicateFiles::by_system`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemSavings {
+    pub system: String,
+    pub proven_files: usize,
+    pub proven_bytes: u64,
+    pub unproven_files: usize,
+    pub unproven_bytes: u64,
 }
 
 /// Reads the library's present files and groups them.
@@ -74,7 +118,11 @@ fn group(files: &[&PresentFile]) -> Option<DuplicateGroup> {
         .map(|file| (file.path.clone(), file.size_bytes))
         .collect();
     listed.sort();
-    (listed.len() > 1).then_some(DuplicateGroup { files: listed })
+    let system = files.iter().find_map(|file| file.platform.clone());
+    (listed.len() > 1).then_some(DuplicateGroup {
+        files: listed,
+        system,
+    })
 }
 
 /// Pure: the groups among `files`. A file in a proven group is never also
@@ -128,6 +176,7 @@ mod tests {
             path: PathBuf::from(path),
             size_bytes: size,
             checked_sha1: sha1.map(str::to_owned),
+            platform: path.split('/').nth(2).map(str::to_owned),
         }
     }
 
@@ -183,5 +232,33 @@ mod tests {
             file(2, "/g/x/Same.zip", 10, Some("aa")),
         ];
         assert_eq!(group_duplicates(&files), DuplicateFiles::default());
+    }
+
+    #[test]
+    fn savings_are_given_per_system_with_proven_apart_from_unproven() {
+        let files = [
+            file(1, "/g/bbc/3D Tanx (Europe).zip", 5232, Some("aa")),
+            file(2, "/g/bbc/3D Tanx (1984)(DKtronics).zip", 5300, Some("aa")),
+            file(3, "/g/sms/Alex Kidd.zip", 50, None),
+            file(4, "/g/sms/x/Alex Kidd.zip", 50, None),
+        ];
+        let lines = group_duplicates(&files).by_system();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            (
+                lines[0].system.as_str(),
+                lines[0].proven_files,
+                lines[0].proven_bytes
+            ),
+            ("bbc", 1, 5232)
+        );
+        assert_eq!(
+            (
+                lines[1].system.as_str(),
+                lines[1].unproven_files,
+                lines[1].unproven_bytes
+            ),
+            ("sms", 1, 50)
+        );
     }
 }

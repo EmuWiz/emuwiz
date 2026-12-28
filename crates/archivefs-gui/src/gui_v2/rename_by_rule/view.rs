@@ -453,6 +453,19 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
+        // Check Again for what is shown, also after a check that settled
+        // nothing (owner 2026-12-28).
+        let again = super::check_again_paths(state);
+        if !again.is_empty()
+            && page_kit::secondary_button(ui, &format!("Check again ({})", again.len()))
+                .on_hover_text(
+                    "Checks the games shown here that are not ready against your catalogues \
+                     again, also those an earlier check could not settle. Nothing is renamed.",
+                )
+                .clicked()
+        {
+            state.why_asked = Some(super::why_not_ready::WhyAction::Check(again));
+        }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
             wrap_before(ui, 220.0);
@@ -661,6 +674,12 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
             "A game inside a collection archive that EmuWiz keeps read-only can\u{2019}t get another file name; its library title can."
         }
         names::KEEPS_ITS_NAME_ROW => "Title only for now: EmuWiz does not rename 7z and RAR files yet. Their library title can change.",
+        names::SCUMMVM_ITSELF_ROW | names::SCUMMVM_NAME_MATCH_ROW | names::SCUMMVM_FILES_ROW => {
+            "ScummVM games are folders that ScummVM recognises by their files, so only the title EmuWiz shows can change: type one behind \u{201c}\u{2026}\u{201d} or use a rule."
+        }
+        names::ARCADE_KEEPS_ITS_NAME_ROW => {
+            "Arcade machine games are found by their file names, so only the title EmuWiz shows can change."
+        }
         _ => {
             "The catalogue that verified them (a MAME software list) names games by short codes, not by file names. You can still type a name yourself behind \u{201c}\u{2026}\u{201d}."
         }

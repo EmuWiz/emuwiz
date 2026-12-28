@@ -15,6 +15,8 @@ pub struct PresentFile {
     pub path: PathBuf,
     pub size_bytes: u64,
     pub checked_sha1: Option<String>,
+    /// The system the library has for it now, if any.
+    pub platform: Option<String>,
 }
 
 impl Database {
@@ -32,7 +34,9 @@ impl Database {
                      AND d.verification_state = 'verified_single_match' \
                      AND d.revision_marked_stale = 0 \
                      AND json_extract(d.facts_json, '$.audit_file.size_bytes') = a.size_bytes \
-                   LIMIT 1) \
+                   LIMIT 1), \
+                 (SELECT p.platform FROM platform_assignments p \
+                   WHERE p.archive_id = a.id AND p.is_current = 1 LIMIT 1) \
                  FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
                  WHERE a.last_verified_missing_at IS NULL \
                    AND s.removed_from_config_at IS NULL \
@@ -53,6 +57,7 @@ impl Database {
                     path: PathBuf::from(OsStr::from_bytes(&path)),
                     size_bytes: row.get::<_, i64>(2)?.max(0) as u64,
                     checked_sha1: row.get(3)?,
+                    platform: row.get(4)?,
                 })
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<_>>())

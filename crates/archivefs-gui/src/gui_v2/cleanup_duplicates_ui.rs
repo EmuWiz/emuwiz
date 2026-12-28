@@ -42,6 +42,34 @@ fn start() -> Look {
 }
 
 /// "1.2 GB" style sizes.
+/// One system's savings in words: proven and unproven apart, zero left out.
+pub(super) fn system_line(
+    line: &archivefs_core::library_cleanup::duplicates::SystemSavings,
+) -> String {
+    let name = archivefs_core::platform::display_name_for(&line.system);
+    let mut parts = Vec::new();
+    if line.proven_files > 0 {
+        parts.push(format!(
+            "{} in {} proven extra {}",
+            size_words(line.proven_bytes),
+            line.proven_files,
+            if line.proven_files == 1 {
+                "copy"
+            } else {
+                "copies"
+            }
+        ));
+    }
+    if line.unproven_files > 0 {
+        parts.push(format!(
+            "{} in {} not proven",
+            size_words(line.unproven_bytes),
+            line.unproven_files
+        ));
+    }
+    format!("{name}: {}", parts.join("; "))
+}
+
 pub(super) fn size_words(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -127,6 +155,14 @@ pub(super) fn card(ui: &mut egui::Ui) {
                     return;
                 }
                 ui.label(savings_sentence(found));
+                let systems = found.by_system();
+                egui::CollapsingHeader::new(format!("By system ({})", systems.len()))
+                    .id_salt("cleanup-duplicates-by-system")
+                    .show(ui, |ui| {
+                        for line in &systems {
+                            ui.label(system_line(line));
+                        }
+                    });
                 ui.label(
                     egui::RichText::new(
                         "Each copy is a separate file and keeps its own library record. Removing a \
@@ -170,6 +206,7 @@ mod tests {
                     (PathBuf::from("/a/x.zip"), 3_000_000),
                     (PathBuf::from("/b/x.7z"), 1_500_000),
                 ],
+                system: None,
             }],
             unproven: Vec::new(),
         };
