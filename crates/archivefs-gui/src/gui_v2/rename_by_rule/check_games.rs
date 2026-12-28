@@ -361,7 +361,17 @@ pub(super) fn outcome_for(verdict: Option<&GameVerdict>) -> Option<GameOutcome> 
     })
 }
 
+/// What a game says when its results were read but the library stayed busy:
+/// it is not a fault of the game and nothing was saved for it.
+pub(super) const NOT_SAVED_BUSY: &str =
+    "its result was read but not saved, because your library was busy: press Check again";
+
 fn note_waiting(summary: &mut Summary, why: String) {
+    let why = if archivefs_core::says_library_is_busy(&why) || why.starts_with("Not saved:") {
+        NOT_SAVED_BUSY.to_string()
+    } else {
+        why
+    };
     match summary.waiting.iter_mut().find(|(w, _)| *w == why) {
         Some((_, n)) => *n += 1,
         None => summary.waiting.push((why, 1)),
@@ -898,6 +908,27 @@ mod tests {
 
     /// A game the saved check already settled as "no catalogue could settle
     /// it" is an answer: it is not counted in "Check all N unchecked games".
+    #[test]
+    fn games_whose_save_met_a_busy_library_say_so_in_one_plain_line() {
+        let mut summary = Summary::default();
+        note_waiting(
+            &mut summary,
+            "database error: failed to commit library DAT identity transaction: your library is busy right now because another task is saving to it (database is locked)".into(),
+        );
+        note_waiting(
+            &mut summary,
+            "Not saved: your library stayed busy because another task was saving to it, so the results of 9 checked game(s) were not saved.".into(),
+        );
+        note_waiting(&mut summary, "no catalogue is set up for its system".into());
+        assert_eq!(
+            summary.waiting,
+            vec![
+                (NOT_SAVED_BUSY.to_string(), 2),
+                ("no catalogue is set up for its system".to_string(), 1)
+            ]
+        );
+    }
+
     #[test]
     fn a_game_checked_before_with_no_answer_is_not_waiting_for_a_check() {
         use archivefs_core::dat::rom_organisation::name_sources::checked_no_answer;
