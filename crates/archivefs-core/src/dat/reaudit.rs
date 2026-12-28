@@ -3448,6 +3448,10 @@ fn run_locked(
     report.not_reached = planned
         .saturating_sub(report.verified + report.no_match + report.ambiguous)
         .saturating_sub(report.not_checked.len());
+    log::info!(
+        "re-check: {} sets saved; rebuilding disc order",
+        report.sets_saved
+    );
     if report.sets_saved > 0 {
         report.disc_order = Some(
             Database::open_existing(database_path)

@@ -87,7 +87,10 @@ impl Database {
         let mut outcome = DatDiscOrderOutcome::default();
         let mut inventories: HashMap<String, Option<SavedInventory>> = HashMap::new();
         let mut records = Vec::new();
-        for archive in self.load_archives()? {
+        // Places only: the saved identity reports are most of what a large
+        // library holds and nothing here reads them (measured: loading them
+        // after every saved set was the longest part of a check).
+        for archive in self.load_archives_without_reports()? {
             let format = archive
                 .absolute_path
                 .extension()
