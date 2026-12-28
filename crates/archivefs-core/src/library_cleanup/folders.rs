@@ -1234,13 +1234,39 @@ pub fn folder_cleanups(database: &Path) -> Vec<FolderCleanupRun> {
         })
         .filter_map(|path| {
             let receipt = read_receipt(&path).ok()?;
+            // A part still only planned, with no reason to stop recorded: the
+            // clean-up never reached its end (EmuWiz was closed or stopped
+            // while it ran). What the combine part really did is in its own
+            // receipt, so History says that, not the planned zero.
+            let unfinished = receipt.stopped.is_none()
+                && !receipt.undone
+                && (matches!(receipt.combine, Some((PartState::Planned, ..)))
+                    || matches!(receipt.retire, Some((PartState::Planned, ..)))
+                    || matches!(receipt.empty, Some((PartState::Planned, ..))));
+            let combined = match &receipt.combine {
+                Some((PartState::Planned, ..)) if unfinished => {
+                    crate::library_cleanup::combine_runs(database)
+                        .iter()
+                        .filter(|run| run.part_of.as_deref() == Some(receipt.id.as_str()))
+                        .map(|run| run.records)
+                        .sum()
+                }
+                part => part.as_ref().map_or(0, |part| part.2),
+            };
+            let stopped = receipt.stopped.clone().or_else(|| {
+                unfinished.then(|| {
+                    "It did not finish: EmuWiz was closed or stopped while it ran. What it did \
+                     is shown here, and Undo puts it back."
+                        .to_string()
+                })
+            });
             (receipt.database_path == database).then(|| FolderCleanupRun {
                 created_at: receipt.created_at.clone(),
                 folders: receipt.folders.len(),
-                combined: receipt.combine.as_ref().map_or(0, |part| part.2),
+                combined,
                 retired: receipt.retire.as_ref().map_or(0, |part| part.3),
                 empty_folders: receipt.empty.as_ref().map_or(0, |part| part.2),
-                stopped: receipt.stopped.clone(),
+                stopped,
                 automatic: receipt.automatic,
                 undone: receipt.undone,
                 receipt: path,

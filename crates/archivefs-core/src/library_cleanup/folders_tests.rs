@@ -651,6 +651,39 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
 /// A copy that existed beside the old file (both seen in one scan) is a
 /// separate copy whose twin was deleted, not a move: never combined, even
 /// when EmuWiz's rename history names it.
+/// EmuWiz closed while an automatic run was combining: its receipt still
+/// says the part was only planned. History shows what was really combined
+/// (from the combine's own receipt) and that it did not finish, never the
+/// planned zero.
+#[test]
+fn history_says_what_an_interrupted_automatic_run_really_did() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let since = lib.db.last_scan_run_id_for_tests();
+    let done = reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.combined, 1);
+    // The receipt as a crash during the combine part leaves it.
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&done.receipt).unwrap()).unwrap();
+    json["combine"] = serde_json::json!(["planned", null, 0]);
+    json["stopped"] = serde_json::Value::Null;
+    std::fs::write(&done.receipt, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let runs = folder_cleanups(lib.db.path());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].combined, 1, "what the combine part really did");
+    assert!(
+        runs[0]
+            .stopped
+            .as_deref()
+            .is_some_and(|why| why.contains("did not finish")),
+        "{:?}",
+        runs[0].stopped
+    );
+}
+
 #[test]
 fn a_separate_copy_is_never_combined_as_a_move() {
     use std::fs;
