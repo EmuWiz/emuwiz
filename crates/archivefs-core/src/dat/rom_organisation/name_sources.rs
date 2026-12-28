@@ -365,7 +365,7 @@ pub const IN_COLLECTION_ARCHIVE: &str =
 
 /// Why a 7z or RAR file is not renamed: its file name stays, its title can change.
 pub const KEEPS_ITS_NAME_ROW: &str =
-    "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
+    "Title only for now: EmuWiz does not rename 7z and RAR files yet.";
 
 /// Why an arcade machine game is not renamed: the emulator finds it by its file name.
 pub const ARCADE_KEEPS_ITS_NAME_ROW: &str =

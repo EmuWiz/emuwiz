@@ -95,7 +95,7 @@ fn kept_files_line(kept: &[(std::path::PathBuf, String)]) -> String {
     let why = match reasons.as_slice() {
         [one] => format!(": {one}"),
         [] => String::new(),
-        _ => ": 7z and RAR archives keep the file name they have, and some files could not be read right now".to_string(),
+        _ => ": EmuWiz does not rename 7z and RAR files yet, and some files could not be read right now".to_string(),
     };
     format!("{} kept their file name{why}.", kept.len())
 }

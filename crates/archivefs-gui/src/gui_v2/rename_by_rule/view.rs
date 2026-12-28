@@ -652,7 +652,7 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         names::IN_COLLECTION_ARCHIVE => {
             "A game inside a collection archive that EmuWiz keeps read-only can\u{2019}t get another file name; its library title can."
         }
-        names::KEEPS_ITS_NAME_ROW => "7z and RAR files keep the file name they have; their library title can change.",
+        names::KEEPS_ITS_NAME_ROW => "Title only for now: EmuWiz does not rename 7z and RAR files yet. Their library title can change.",
         _ => {
             "The catalogue that verified them (a MAME software list) names games by short codes, not by file names. You can still type a name yourself behind \u{201c}\u{2026}\u{201d}."
         }

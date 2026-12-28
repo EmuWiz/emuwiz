@@ -29,7 +29,7 @@ pub const KEEPS_ITS_NAME: &str = "Title only, the file keeps its name";
 
 /// Why a 7z or RAR file does not get another name, for a message beside it.
 pub const KEEPS_ITS_NAME_WHY: &str =
-    "7z and RAR archives keep the file name they have; only the title EmuWiz shows can change";
+    "EmuWiz does not rename 7z and RAR files yet; only the title EmuWiz shows can change";
 
 /// How a file's name may be treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +200,18 @@ pub const UNREADABLE_WHY: &str = "this file cannot be read right now, so EmuWiz 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_words_say_7z_and_rar_are_not_renamed_yet_and_promise_no_date() {
+        assert_eq!(
+            KEEPS_ITS_NAME_WHY,
+            "EmuWiz does not rename 7z and RAR files yet; only the title EmuWiz shows can change"
+        );
+        assert_eq!(
+            crate::dat::rom_organisation::name_sources::KEEPS_ITS_NAME_ROW,
+            "Title only for now: EmuWiz does not rename 7z and RAR files yet."
+        );
+    }
     use super::*;
 
     #[test]
