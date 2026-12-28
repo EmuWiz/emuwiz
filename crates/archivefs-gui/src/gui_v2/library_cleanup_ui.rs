@@ -496,10 +496,11 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
     if !summary.temporarily_unavailable.is_empty() {
         ui.add_space(6.0);
         egui::CollapsingHeader::new(
-            "Temporarily unavailable (drive or share not connected or not answering): nothing will be touched",
+            "Storage left alone for now",
         )
         .default_open(false)
         .show(ui, |ui| {
+            ui.label("These drives or shares are not connected or did not answer. Nothing of theirs is touched.");
             for group in &summary.temporarily_unavailable {
                 ui.label(format!("{}: {} games", group.folder.display(), group.games));
             }

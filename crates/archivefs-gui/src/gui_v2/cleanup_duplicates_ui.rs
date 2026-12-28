@@ -186,7 +186,7 @@ pub(super) fn card(ui: &mut egui::Ui) {
                 }
                 if !found.unproven.is_empty() {
                     egui::CollapsingHeader::new(format!(
-                        "Possible copies (same name and size, not checked): {} groups",
+                        "Possible copies, not checked: {} groups",
                         found.unproven.len()
                     ))
                     .id_salt("dup-unproven")

@@ -466,6 +466,16 @@ fn all_tools_opens_the_browser_over_the_current_location_and_every_way_closes_it
     assert!(!app.simple.all_tools_open());
 }
 
+/// Closes the clean-up window if `entry` opened it, and goes on from its row.
+fn leave_cleanup(context: &egui::Context, app: &mut App, size: [f32; 2], entry: Entry) {
+    if library_cleanup_ui::is_open() {
+        key_press(context, app, size, egui::Key::Escape);
+        assert!(!library_cleanup_ui::is_open(), "Escape closes it");
+        context.memory_mut(|memory| memory.request_focus(entry.row_id()));
+        frame(context, app, size);
+    }
+}
+
 fn click_at(context: &egui::Context, app: &mut App, size: [f32; 2], point: egui::Pos2) {
     for pressed in [true, false] {
         let _ = context.run(
@@ -908,6 +918,7 @@ fn every_destination_is_keyboard_reachable_and_shown_when_focused_at_every_scale
                 "Enter on {} at {scale}",
                 destination.label()
             );
+            leave_cleanup(&context, &mut app, size, destination);
             reached.push(destination.label());
         }
         // What's New is shown but disabled, so the keyboard skips it.
@@ -1537,13 +1548,7 @@ fn tab_reveals_and_opens_every_destination_at_every_window_and_step() {
                 assert_row_shown(&context, &layout, destination, &when);
                 key_press(&context, &mut app, size, egui::Key::Enter);
                 assert!(is_open(&app, destination), "Enter {when}");
-                if library_cleanup_ui::is_open() {
-                    // Close it, and go on from its row.
-                    key_press(&context, &mut app, size, egui::Key::Escape);
-                    assert!(!library_cleanup_ui::is_open(), "Escape closes it {when}");
-                    context.memory_mut(|memory| memory.request_focus(destination.row_id()));
-                    frame(&context, &mut app, size);
-                }
+                leave_cleanup(&context, &mut app, size, destination);
                 reached.push(destination.label());
             }
             // What's New is shown but disabled, so the keyboard skips it.

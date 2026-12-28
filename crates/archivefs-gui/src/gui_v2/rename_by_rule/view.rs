@@ -1961,12 +1961,13 @@ mod offer_layout_tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            ui.set_max_width(room);
-                            size = ui
-                                .vertical(|ui| filter_tabs(ui, &mut state, true, true))
-                                .response
-                                .rect
-                                .size();
+                            ui.allocate_ui(egui::vec2(room, 600.0), |ui| {
+                                size = ui
+                                    .vertical(|ui| filter_tabs(ui, &mut state, true, true))
+                                    .response
+                                    .rect
+                                    .size();
+                            });
                         });
                     },
                 );
