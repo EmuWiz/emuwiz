@@ -3826,6 +3826,46 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
     Ok(connection)
 }
 
+/// How long a finished save waits for readers of the library to let go.
+const COMMIT_WAIT: Duration = Duration::from_secs(120);
+
+/// Commits `tx`, waiting for the readers that hold the library to finish.
+///
+/// A save that has read and decided everything is not given up because a long
+/// read of the library (a count, a plan) still holds it when the ordinary
+/// five-second wait ends: that threw away the reading of games already done
+/// and told the person "could not be checked". The transaction stays open
+/// while it waits; a failure that is not "busy", or one after [`COMMIT_WAIT`],
+/// rolls it back as before.
+pub(crate) fn commit_waiting(mut tx: rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    commit_waiting_for(&mut tx, COMMIT_WAIT)
+}
+
+fn commit_waiting_for(tx: &mut rusqlite::Transaction<'_>, wait: Duration) -> rusqlite::Result<()> {
+    tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+    let started = std::time::Instant::now();
+    loop {
+        match tx.execute_batch("COMMIT") {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if !tx.is_autocommit()
+                    && started.elapsed() < wait
+                    && matches!(
+                        error.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    ) => {}
+            Err(error) => {
+                if !tx.is_autocommit() {
+                    let _ = tx.execute_batch("ROLLBACK");
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
 /// Every read of the library outside [`Database`] opens it here: a library
 /// that an undo left without its journal is refused.
 pub(crate) fn open_read_only_connection(path: &Path) -> Result<Connection> {
@@ -9962,7 +10002,7 @@ impl Database {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| db_error("failed to start library DAT identity transaction", error))?;
         let outcome = persist_library_dat_identity_row(&tx, archive_id, persisted, &now)?;
-        tx.commit().map_err(|error| {
+        commit_waiting(tx).map_err(|error| {
             db_error("failed to commit library DAT identity transaction", error)
         })?;
         Ok(outcome)
@@ -10718,7 +10758,7 @@ impl Database {
             }
         }
         if let Some(own) = own {
-            own.commit().map_err(|error| {
+            commit_waiting(own).map_err(|error| {
                 db_error("failed to commit library DAT identity transaction", error)
             })?;
         }
@@ -27012,6 +27052,79 @@ echo "$out"
                 )
                 .unwrap()
                 .expect("a stored summary")
+        }
+
+        /// A person's check has read and decided its games: a long read of the
+        /// library that is still going when the ordinary wait ends must not turn
+        /// the finished save into "could not be checked".
+        #[test]
+        fn a_finished_save_waits_for_a_long_read_of_the_library_to_let_go() {
+            let (_root, mut database) = open("save-waits-for-reader");
+            let id = seed_archive(&database, "Zelda.nes");
+            database
+                .connection
+                .busy_timeout(std::time::Duration::from_millis(50))
+                .unwrap();
+            let reader = Connection::open(&database.path).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let _: i64 = reader
+                .query_row("SELECT COUNT(*) FROM archives", [], |row| row.get(0))
+                .unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                drop(reader);
+            });
+            let row = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            let outcome = database.persist_library_dat_identity(id, &row).unwrap();
+            release.join().unwrap();
+            assert!(matches!(
+                outcome,
+                LibraryDatIdentityPersistOutcome::Inserted
+            ));
+            assert!(database.connection.is_autocommit());
+            assert_eq!(database.library_dat_states().unwrap().len(), 1);
+        }
+
+        /// Past the wait the save is rolled back whole and says it is busy.
+        #[test]
+        fn a_save_that_cannot_commit_in_time_is_rolled_back_whole() {
+            let (_root, database) = open("save-gives-up");
+            let id = seed_archive(&database, "Zelda.nes");
+            database
+                .connection
+                .busy_timeout(std::time::Duration::from_millis(20))
+                .unwrap();
+            let reader = Connection::open(&database.path).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let _: i64 = reader
+                .query_row("SELECT COUNT(*) FROM archives", [], |row| row.get(0))
+                .unwrap();
+            let mut tx = rusqlite::Transaction::new_unchecked(
+                &database.connection,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .unwrap();
+            tx.execute("UPDATE archives SET display_name = 'x' WHERE id = ?1", [id])
+                .unwrap();
+            let result = commit_waiting_for(&mut tx, std::time::Duration::from_millis(200));
+            assert!(result.is_err());
+            assert!(database.connection.is_autocommit(), "left open");
+            drop(reader);
+            let name: String = database
+                .connection
+                .query_row(
+                    "SELECT display_name FROM archives WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(name, "Zelda.nes");
         }
 
         /// A person's choice of title for a file whose exact bytes match several
