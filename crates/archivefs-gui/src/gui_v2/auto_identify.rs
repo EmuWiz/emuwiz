@@ -1712,6 +1712,23 @@ impl super::App {
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
+                // A newer pack names every list again: results of a list
+                // whose content is the same move to its new id, unread.
+                match archivefs_core::dat::reaudit::relink_saved_results(
+                    &database,
+                    &archivefs_core::dat::configured_catalogues::configured_catalogues(
+                        snapshot.inputs(),
+                    ),
+                ) {
+                    Ok(report) if report.relinked > 0 => {
+                        log::info!(
+                            "kept {} saved results across a list update",
+                            report.relinked
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => log::warn!("saved results were not carried over: {error}"),
+                }
                 let (note, counted) =
                     archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
                 let (counts, planned) =

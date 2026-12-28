@@ -1280,6 +1280,31 @@ fn pool_set(platform: &str, pool: &[PoolCatalogue]) -> crate::database::Catalogu
     )
 }
 
+/// Keeps saved results whose list got a new id but kept its content (a newer
+/// TOSEC pack names every list again): each moves to the installed list with
+/// the very same content digest, with no game read, one transaction and a
+/// history row for each. A result whose list changed or is unknown stays as
+/// it was and is checked again; it is never promoted here.
+pub fn relink_saved_results(
+    database_path: &Path,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<crate::database::RelinkReport, String> {
+    let installed: Vec<crate::database::InstalledList> = configured
+        .values()
+        .filter_map(|list| {
+            Some(crate::database::InstalledList {
+                source_id: list.source_id.clone(),
+                sha256: list.sha256.clone()?,
+                path: list.path.clone(),
+            })
+        })
+        .collect();
+    let mut database = Database::open_or_create(database_path).map_err(|e| e.to_string())?;
+    database
+        .relink_results_to_unchanged_lists(&installed)
+        .map_err(|e| e.to_string())
+}
+
 /// The configured catalogue stores, loaded once for a plan and its run.
 pub struct ReauditCatalogues {
     local: super::sources::DatSourceRegistry,

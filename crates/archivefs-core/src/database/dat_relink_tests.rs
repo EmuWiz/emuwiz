@@ -1,0 +1,135 @@
+use super::*;
+use std::fs;
+
+const OLD: &str = "tosec-pack-aaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW: &str = "tosec-pack-bbbbbbbbbbbbbbbbbbbbbbbb";
+const SAME: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const OTHER: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+fn library() -> (Database, Vec<i64>) {
+    let root = tempfile::tempdir().unwrap().keep();
+    let games = root.join("games").join("zx");
+    fs::create_dir_all(&games).unwrap();
+    for name in ["a.tap", "b.tap"] {
+        fs::write(games.join(name), name.as_bytes()).unwrap();
+    }
+    let config = crate::Config {
+        configured_source_roots: Some(vec![root.join("games")]),
+        source_folders: vec![root.join("games")],
+        mount_root: root.join("mount"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    crate::scan_and_persist(&mut database, &config, "test").unwrap();
+    let ids = database
+        .load_archives()
+        .unwrap()
+        .into_iter()
+        .map(|archive| archive.id)
+        .collect();
+    (database, ids)
+}
+
+fn save(database: &Database, archive: i64, source: &str, state: &str, digest: &str) {
+    let facts = format!(
+        r#"{{"source":{{"source_id":"{source}","catalogue_sha256":"{digest}","dat_path":"/gone/list.dat"}}}}"#
+    );
+    database
+        .connection
+        .execute(
+            "INSERT INTO library_dat_identities \
+             (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+              facts_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'exhaustive', 'then', CAST(?4 AS BLOB), 'then', 'then')",
+            params![archive, source, state, facts],
+        )
+        .unwrap();
+}
+
+fn installed(source: &str, digest: &str) -> InstalledList {
+    InstalledList {
+        source_id: source.into(),
+        sha256: digest.into(),
+        path: PathBuf::from("/lists/now.dat"),
+    }
+}
+
+fn source_of(database: &Database, archive: i64) -> (String, String) {
+    database
+        .connection
+        .query_row(
+            "SELECT dat_source_id, json_extract(CAST(facts_json AS TEXT), '$.source.source_id') \
+             FROM library_dat_identities WHERE archive_id = ?1",
+            params![archive],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_pack_update_with_the_same_list_content_keeps_every_result() {
+    let (mut database, ids) = library();
+    save(&database, ids[0], OLD, "verified_single_match", SAME);
+    save(&database, ids[1], OLD, "no_match", SAME);
+    let report = database
+        .relink_results_to_unchanged_lists(&[installed(NEW, SAME)])
+        .unwrap();
+    assert_eq!(report.relinked, 2);
+    for id in &ids {
+        assert_eq!(source_of(&database, *id), (NEW.into(), NEW.into()));
+    }
+    // The replaced rows stay in the history, naming the earlier id.
+    let kept: i64 = database
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM library_dat_identity_history \
+             WHERE dat_source_id = ?1 AND replaced_by_state = 'relinked'",
+            params![OLD],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 2);
+    // Asked again, nothing is left to move.
+    let again = database
+        .relink_results_to_unchanged_lists(&[installed(NEW, SAME)])
+        .unwrap();
+    assert_eq!(again, RelinkReport::default());
+}
+
+#[test]
+fn a_list_whose_content_changed_or_is_held_twice_never_takes_a_result_over() {
+    let (mut database, ids) = library();
+    save(&database, ids[0], OLD, "verified_single_match", SAME);
+    save(
+        &database,
+        ids[1],
+        "tosec-pack-cccccccccccccccccccccccc",
+        "verified_single_match",
+        SAME,
+    );
+    // The new list has other content: the result needs a new check.
+    let changed = database
+        .relink_results_to_unchanged_lists(&[installed(NEW, OTHER)])
+        .unwrap();
+    assert_eq!((changed.relinked, changed.no_equal_list), (0, 2));
+    // Two lists with the same content: which one it was is not known.
+    let twice = database
+        .relink_results_to_unchanged_lists(&[installed(NEW, SAME), installed("other-id", SAME)])
+        .unwrap();
+    assert_eq!((twice.relinked, twice.ambiguous), (0, 2));
+    assert_eq!(source_of(&database, ids[0]).0, OLD);
+}
+
+#[test]
+fn a_result_still_installed_or_already_present_is_not_touched() {
+    let (mut database, ids) = library();
+    save(&database, ids[0], NEW, "verified_single_match", SAME);
+    save(&database, ids[1], OLD, "verified_single_match", SAME);
+    save(&database, ids[1], NEW, "no_match", SAME);
+    let report = database
+        .relink_results_to_unchanged_lists(&[installed(NEW, SAME)])
+        .unwrap();
+    assert_eq!((report.relinked, report.already_there), (0, 1));
+    assert_eq!(source_of(&database, ids[0]).0, NEW);
+}

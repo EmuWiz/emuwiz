@@ -664,6 +664,20 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     let game = game.map(|path| game_id(&database, &path)).transpose()?;
     let catalogues = ReauditCatalogues::load_default()?;
+    if confirm {
+        // A newer pack names every list again: results of a list whose
+        // content is the same move to its new id first, unread.
+        let kept = archivefs_core::dat::reaudit::relink_saved_results(
+            &database,
+            &catalogues.configured(),
+        )?;
+        if kept.relinked > 0 {
+            println!(
+                "Kept {} saved results across a catalogue update (same list content, new id).",
+                kept.relinked
+            );
+        }
+    }
     if unchecked {
         return run_first_time(
             &database,
