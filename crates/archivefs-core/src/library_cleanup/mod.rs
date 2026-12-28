@@ -20,6 +20,7 @@
 //! * Every function here is for a worker thread; none belongs on the GUI
 //!   thread.
 
+pub mod duplicates;
 pub mod folders;
 pub mod relocation;
 
