@@ -56,6 +56,35 @@ type Read = (LocalHashes, Vec<ObservedTrack>, Option<String>);
 /// catalogues in a run decodes it once. A read is reused only for the same
 /// file object, size and change times; a save never reuses one.
 static RECENT: Mutex<Vec<Read>> = Mutex::new(Vec::new());
+/// Discs this run found no tracks to compare in, by the file as it was then.
+/// A disc that cannot be decoded gives nothing to keep, so without this each
+/// of a system's catalogues (28 for Dreamcast) read the whole file again to
+/// find the same thing: 15 GB for one 0.8 GB disc. Only the file as it is
+/// (identity, size, change times) is skipped; a changed file is read again.
+static UNREADABLE: Mutex<Vec<FileFingerprint>> = Mutex::new(Vec::new());
+
+fn known_unreadable(path: &Path) -> bool {
+    let Some(now) = FileFingerprint::observe(path) else {
+        return false;
+    };
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|seen| *seen == now)
+}
+
+fn note_unreadable(fingerprint: &FileFingerprint) {
+    let mut list = UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    list.retain(|seen| seen.path != fingerprint.path);
+    if list.len() == RECENT_READS {
+        list.remove(0);
+    }
+    list.push(fingerprint.clone());
+}
+
 /// A read keeps only hashes (a few hundred bytes), so the list is long enough
 /// for a whole system's discs: a disc is then decoded once however many
 /// catalogues screen it, not once per catalogue.
@@ -220,6 +249,9 @@ fn audit_chd(
     if recent.is_none() {
         recent = kept_lookup(path).filter(|(hashes, _, _)| open_as(&hashes.fingerprint).is_some());
     }
+    if recent.is_none() && known_unreadable(path) {
+        return unread(AuditVerdict::NoUsableEvidence);
+    }
     // Only one heavy read per drive at a time. A reader that waited re-checks
     // for a read another thread finished meanwhile, so a disc two threads
     // want is decoded once.
@@ -258,7 +290,10 @@ fn audit_chd(
                     report.whole_disc_sha1,
                 ),
                 Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
-                Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+                Err(_) => {
+                    note_unreadable(&container.fingerprint);
+                    return unread(AuditVerdict::NoUsableEvidence);
+                }
             };
             if FileFingerprint::observe(path).as_ref() != Some(&container.fingerprint) {
                 return unread(AuditVerdict::NoUsableEvidence);
