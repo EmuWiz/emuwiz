@@ -1839,6 +1839,7 @@ impl super::App {
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
+                archivefs_core::phase_log::mark("count: catalogue inventory loaded");
                 // A newer pack names every list again: results of a list
                 // whose content is the same move to its new id, unread.
                 match archivefs_core::dat::reaudit::relink_saved_results(
