@@ -1159,3 +1159,30 @@ mod nested_mount_tests {
         assert!(!same_nested_mount(Some(&recorded), &disk));
     }
 }
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn silence_is_busy_only_while_our_own_reading_uses_that_storage() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let folder = file.path().parent().unwrap().to_path_buf();
+        assert_eq!(
+            no_answer(&folder),
+            FolderState::NotResponding,
+            "nothing of ours reads there: a real silence says so"
+        );
+        let guard =
+            crate::drive_gate::acquire(file.path(), &AtomicBool::new(false)).expect("a turn");
+        assert_eq!(no_answer(&folder), FolderState::Busy);
+        assert_eq!(
+            no_answer(Path::new("/some-other-drive-we-do-not-read")),
+            FolderState::NotResponding
+        );
+        drop(guard);
+        assert_eq!(no_answer(&folder), FolderState::NotResponding);
+        assert!(!FolderState::Busy.is_away(), "busy is never 'away'");
+    }
+}
