@@ -667,11 +667,7 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
             }
             _ => None,
         };
-        let moved_to = group
-            .to
-            .iter()
-            .max_by_key(|(_, count)| **count)
-            .map(|(to, _)| to.clone());
+        let moved_to = main_destination(&group.to);
         rows.push(FolderRow {
             key: format!(
                 "records:{source}:{}",
@@ -695,6 +691,15 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
         });
     }
     Ok(rows)
+}
+
+/// The one folder most of a folder's records seem to have moved to: named
+/// only when it holds more than half of them, never the largest of many
+/// (a whole old library root spread over every system folder).
+pub(crate) fn main_destination(to: &BTreeMap<PathBuf, usize>) -> Option<PathBuf> {
+    let total: usize = to.values().sum();
+    let (folder, count) = to.iter().max_by_key(|(_, count)| **count)?;
+    (count * 2 > total).then(|| folder.clone())
 }
 
 // ------------------------------------------------------------------ receipt

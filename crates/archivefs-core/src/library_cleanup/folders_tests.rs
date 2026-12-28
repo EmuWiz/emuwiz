@@ -854,3 +854,22 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     undo_folder_cleanup(&mut db, &places, &done.receipt, &cancel).unwrap();
     assert_eq!(super::super::tests::content_digest(&db), before);
 }
+
+#[test]
+fn a_folder_spread_over_many_places_names_none_of_them() {
+    use std::collections::BTreeMap;
+    let spread: BTreeMap<PathBuf, usize> = [
+        (PathBuf::from("/g/nes"), 40),
+        (PathBuf::from("/g/snes"), 35),
+        (PathBuf::from("/g/gba"), 30),
+    ]
+    .into();
+    assert_eq!(super::main_destination(&spread), None);
+    let mostly: BTreeMap<PathBuf, usize> =
+        [(PathBuf::from("/g/nes"), 40), (PathBuf::from("/g/snes"), 3)].into();
+    assert_eq!(
+        super::main_destination(&mostly),
+        Some(PathBuf::from("/g/nes"))
+    );
+    assert_eq!(super::main_destination(&BTreeMap::new()), None);
+}

@@ -198,7 +198,8 @@ impl App {
             .library
             .platforms
             .keys()
-            .map(|name| (name.clone(), self.library.all_of(name)))
+            // A missing file cannot be renamed: the total is of present games.
+            .map(|name| (name.clone(), self.library.present_of(name)))
             .collect();
         // The banner's picture already has him in it.
         let mascot = None;

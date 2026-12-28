@@ -221,6 +221,8 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
             if matches!(state.stage, Stage::Summarising | Stage::Summary(_)) {
                 open_folders = folders_card(ui);
                 ui.add_space(8.0);
+                super::cleanup_duplicates_ui::card(ui);
+                ui.add_space(8.0);
             }
             match &state.stage {
                 Stage::Closed => {}

@@ -361,6 +361,8 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Titles => state.title_ready(row),
                 RowFilter::Unchanged => unchanged(row),
                 RowFilter::KeepsName => keeps_name(row),
+                RowFilter::NoMatch | RowFilter::NotChecked => super::check_pill(state, row, filter),
+                RowFilter::SecondCopy => super::second_copy(state, row),
             }
         })
         .count()
@@ -438,6 +440,12 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         for (filter, word) in [
             (RowFilter::Titles, "Title changes"),
             (RowFilter::KeepsName, "Keeps its name"),
+            (RowFilter::NoMatch, "No catalogue match"),
+            (RowFilter::NotChecked, "Not checked yet"),
+            (
+                RowFilter::SecondCopy,
+                "Second copy of a game already named so",
+            ),
             (RowFilter::Unchanged, "No change needed"),
         ] {
             let some = count(state, filter);
@@ -652,7 +660,7 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         names::IN_COLLECTION_ARCHIVE => {
             "A game inside a collection archive that EmuWiz keeps read-only can\u{2019}t get another file name; its library title can."
         }
-        names::KEEPS_ITS_NAME_ROW => "7z and RAR files keep the file name they have; their library title can change.",
+        names::KEEPS_ITS_NAME_ROW => "Title only for now: EmuWiz does not rename 7z and RAR files yet. Their library title can change.",
         _ => {
             "The catalogue that verified them (a MAME software list) names games by short codes, not by file names. You can still type a name yourself behind \u{201c}\u{2026}\u{201d}."
         }
@@ -916,6 +924,16 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 .size(page_kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
         );
+    }
+    // Nothing ready: why, grouped by system and cause, each with its action.
+    if matches!(state.effective_kind(), super::RuleKind::Catalogue)
+        && let Some(asked) = super::why_not_ready::show(ui, state, busy)
+    {
+        if asked == super::why_not_ready::WhyAction::Tidy {
+            actions.use_tidy = true;
+        } else {
+            state.why_asked = Some(asked);
+        }
     }
     // The way out of a dead end sits right under the line that names it:
     // first each system whose list is known by name, then any other.
