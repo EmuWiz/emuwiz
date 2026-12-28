@@ -429,13 +429,14 @@ impl<T> ScreenScraperClient<T> {
             .credentials
             .as_ref()
             .ok_or(ScreenScraperError::MissingCredentials)?;
-        let url = build_request_url(&self.config, credentials, kind, input)?;
-        let timeout = match kind {
+        let account_info = matches!(kind, LookupKind::AccountInfo);
+        let timeout = match &kind {
             LookupKind::AccountInfo => self.config.timeout,
             LookupKind::Search | LookupKind::GameById { .. } => {
                 self.config.timeout.max(SEARCH_TIMEOUT)
             }
         };
+        let url = build_request_url(&self.config, credentials, kind, input)?;
         let response = self.request_with_bounded_retry(&url, timeout)?;
         if response.status == 401 {
             return Err(ScreenScraperError::Authentication {
@@ -499,7 +500,7 @@ impl<T> ScreenScraperClient<T> {
                 ),
             });
         }
-        if matches!(kind, LookupKind::AccountInfo) {
+        if account_info {
             return parse_account_info(&response.body);
         }
         parse_outcome(&response.body)
