@@ -1,16 +1,17 @@
 //! "Clean up empty and moved folders": one list of the folders whose library
 //! records are out of date and of the empty folders on disk, ticked and
 //! cleaned up together with one confirmation, one History entry and one
-//! Undo. Opened from the card at the top of Library Cleanup and from the
+//! Undo. Opened from Library Cleanup and from the
 //! game folders page. All work runs on a worker thread through
 //! `archivefs_core::library_cleanup::folders`; this file only draws.
 //! Records only: no game file is ever deleted.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
 
 use archivefs_core::library_cleanup::CleanupProgress;
 use archivefs_core::library_cleanup::folders::{
@@ -59,25 +60,47 @@ struct State {
     everything_first: bool,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+thread_local! {
+    /// Only the interface thread draws or opens the window.
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
 
 fn with_state<T>(work: impl FnOnce(&mut State) -> T) -> T {
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.get_or_insert_with(|| State {
-        stage: Stage::Closed,
-        list: None,
-        chosen: BTreeSet::new(),
-        focus: None,
-        job: None,
-        cancel: None,
-        looked_at: Arc::new(AtomicUsize::new(0)),
-        progress: None,
-        reload: false,
-        everywhere: false,
-        everything_empty: false,
-        everything_first: false,
+    STATE.with_borrow_mut(|state| work(state.get_or_insert_with(State::closed)))
+}
+
+impl State {
+    fn closed() -> Self {
+        Self {
+            stage: Stage::Closed,
+            list: None,
+            chosen: BTreeSet::new(),
+            focus: None,
+            job: None,
+            cancel: None,
+            looked_at: Arc::new(AtomicUsize::new(0)),
+            progress: None,
+            reload: false,
+            everywhere: false,
+            everything_empty: false,
+            everything_first: false,
+        }
+    }
+}
+
+/// Closed again for the next test on the same thread.
+#[cfg(test)]
+pub(super) fn reset() {
+    STATE.with_borrow_mut(|state| *state = None);
+}
+
+/// Shows a finished look, for tests of the window.
+#[cfg(test)]
+pub(super) fn show_list_for_test(list: FolderList) {
+    with_state(|state| {
+        state.stage = Stage::List;
+        state.list = Some(list);
     });
-    work(state)
 }
 
 fn database_path() -> Result<PathBuf, String> {
@@ -237,13 +260,8 @@ fn clean_everything(state: &mut State, ctx: &egui::Context) {
 }
 
 /// The entries of Clean Up Library with their counts, before anything is
-/// pressed. True when Clean Up Everything is asked for.
-fn everything_card(
-    ui: &mut egui::Ui,
-    totals: &backend::EverythingTotals,
-    empty: &mut bool,
-) -> bool {
-    let mut asked = false;
+/// pressed.
+fn everything_card(ui: &mut egui::Ui, totals: &backend::EverythingTotals, empty: &mut bool) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong("Clean Up Everything");
         for line in everything_lines(totals) {
@@ -255,22 +273,21 @@ fn everything_card(
                 "Also remove the empty folders games left (folders with nothing at all in them)",
             );
         }
-        let n = totals.records() + totals.empty_folders;
-        if ui
-            .add_enabled(
-                !totals.nothing_to_do(),
-                egui::Button::new(format!("Clean Up Everything ({n})…")),
-            )
-            .on_hover_text(
-                "Only what is certain: proven moves, games certainly gone, and folders taken out \
-                 of your settings. One History entry and one Undo. No game file is deleted.",
-            )
-            .clicked()
-        {
-            asked = true;
-        }
     });
-    asked
+}
+
+/// "Clean Up Everything (n)…". True when it is asked for.
+fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> bool {
+    let n = totals.records() + totals.empty_folders;
+    ui.add_enabled_ui(!totals.nothing_to_do(), |ui| {
+        crate::ui::page_kit::primary_button(ui, &format!("Clean Up Everything ({n})\u{2026}"))
+    })
+    .inner
+    .on_hover_text(
+        "Only what is certain: proven moves, games certainly gone, and folders taken out of your \
+         settings. One History entry and one Undo. No game file is deleted.",
+    )
+    .clicked()
 }
 
 /// The plain-words lines of the entries (counts always shown, also zero).
@@ -406,13 +423,13 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
         let mut action: Option<fn(&mut State, &egui::Context)> = None;
         let mut next: Option<Stage> = None;
         let mut undo_receipt: Option<PathBuf> = None;
-        egui::Window::new("Clean up empty and moved folders")
-            .collapsible(false)
-            .resizable(true)
-            .default_width(760.0)
-            .default_height(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| match &state.stage {
+        let escape = super::cleanup_window::show(
+            ctx,
+            "clean-up-folders",
+            "Clean Up Empty / Moved Folders",
+            760.0,
+            |ui, parts| {
+                parts.body(ui, |ui| match &state.stage {
                 Stage::Closed => {}
                 Stage::Looking => {
                     ui.horizontal(|ui| {
@@ -436,27 +453,21 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             )
                         });
                     });
-                    if ui.button("Stop").clicked()
-                        && let Some(cancel) = &state.cancel
-                    {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
                 }
                 Stage::List => {
                     let Some(list) = state.list.as_ref() else {
                         return;
                     };
-                    let everything = list.everything(state.everything_empty);
-                    if everything_card(ui, &everything, &mut state.everything_empty) {
-                        next = Some(Stage::ConfirmEverything);
-                    }
+                    everything_card(
+                        ui,
+                        &list.everything(state.everything_empty),
+                        &mut state.everything_empty,
+                    );
                     ui.add_space(6.0);
                     super::cleanup_duplicates_ui::card(ui);
                     ui.add_space(6.0);
-                    draw_list(ui, list, &mut state.chosen);
-                    ui.separator();
                     let totals = list.totals(&state.chosen);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let plain = select_all(list).len();
                         if ui
                             .button(format!("Select all eligible ({plain})"))
@@ -490,32 +501,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         }
                         ui.label(format!("{} chosen", plural(totals.folders, "folder", "folders")));
                     });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(totals.folders > 0, egui::Button::new("Clean up…"))
-                            .clicked()
-                        {
-                            next = Some(Stage::Confirm);
-                        }
-                        if ui.button("Look again").clicked() {
-                            action = Some(look);
-                        }
-                        if !list.looked_everywhere
-                            && ui
-                                .button("Look through every folder too")
-                                .on_hover_text(
-                                    "Also finds empty folders that games did not leave. Every \
-                                     folder on your game drives is read, which takes a while on \
-                                     large drives.",
-                                )
-                                .clicked()
-                        {
-                            action = Some(look_everywhere);
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                    });
+                    draw_list(ui, list, &mut state.chosen);
                 }
                 Stage::Confirm => {
                     let Some(list) = state.list.as_ref() else {
@@ -579,14 +565,6 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     }
                     ui.add_space(6.0);
                     ui.strong(NO_FILES);
-                    ui.horizontal(|ui| {
-                        if ui.button("Clean up").clicked() {
-                            action = Some(clean_up);
-                        }
-                        if ui.button("Back").clicked() {
-                            next = Some(Stage::List);
-                        }
-                    });
                 }
                 Stage::ConfirmEverything => {
                     let Some(list) = state.list.as_ref() else {
@@ -620,14 +598,6 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     ));
                     ui.add_space(6.0);
                     ui.strong(NO_FILES);
-                    ui.horizontal(|ui| {
-                        if ui.button("Clean Up Everything").clicked() {
-                            action = Some(clean_everything);
-                        }
-                        if ui.button("Back").clicked() {
-                            next = Some(Stage::List);
-                        }
-                    });
                 }
                 Stage::Working => {
                     ui.horizontal(|ui| {
@@ -640,11 +610,6 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             None => ui.label("Working…"),
                         };
                     });
-                    if ui.button("Stop after this step").clicked()
-                        && let Some(cancel) = &state.cancel
-                    {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
                 }
                 Stage::Done(done) => {
                     ui.strong(if done.stopped.is_some() {
@@ -668,17 +633,6 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ui.label(format!("{why} What was done can be undone in History."));
                     }
                     ui.label("Undo is in History, under Library clean-ups.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Undo now").clicked() {
-                            undo_receipt = Some(done.receipt.clone());
-                        }
-                        if ui.button("Look again").clicked() {
-                            action = Some(look);
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                    });
                 }
                 Stage::Undone(undone) => {
                     ui.strong("Undone");
@@ -688,22 +642,107 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         plural(undone.records_separated, "combined record", "combined records"),
                         plural(undone.folders_made, "empty folder", "empty folders")
                     ));
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
                 }
                 Stage::Failed(why) => {
                     ui.label(format!("This did not work: {why}"));
-                    ui.horizontal(|ui| {
+                }
+            });
+                parts.actions(ui, |ui| match &state.stage {
+                    Stage::Closed => {}
+                    Stage::Looking => {
+                        if ui.button("Stop").clicked()
+                            && let Some(cancel) = &state.cancel
+                        {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Stage::List => {
+                        let Some(list) = state.list.as_ref() else {
+                            close |= ui.button("Close").clicked();
+                            return;
+                        };
+                        if everything_button(ui, &list.everything(state.everything_empty)) {
+                            next = Some(Stage::ConfirmEverything);
+                        }
+                        let folders = list.totals(&state.chosen).folders;
+                        if ui
+                            .add_enabled(
+                                folders > 0,
+                                egui::Button::new(format!(
+                                    "Clean up ticked folders ({folders})\u{2026}"
+                                )),
+                            )
+                            .clicked()
+                        {
+                            next = Some(Stage::Confirm);
+                        }
                         if ui.button("Look again").clicked() {
                             action = Some(look);
                         }
-                        if ui.button("Close").clicked() {
-                            close = true;
+                        if !list.looked_everywhere
+                            && ui
+                                .button("Look through every folder too")
+                                .on_hover_text(
+                                    "Also finds empty folders that games did not leave. Every \
+                                 folder on your game drives is read, which takes a while on \
+                                 large drives.",
+                                )
+                                .clicked()
+                        {
+                            action = Some(look_everywhere);
                         }
-                    });
-                }
-            });
+                        close |= ui.button("Close").clicked();
+                    }
+                    Stage::Confirm => {
+                        if ui.button("Clean up").clicked() {
+                            action = Some(clean_up);
+                        }
+                        if ui.button("Back").clicked() {
+                            next = Some(Stage::List);
+                        }
+                    }
+                    Stage::ConfirmEverything => {
+                        if ui.button("Clean Up Everything").clicked() {
+                            action = Some(clean_everything);
+                        }
+                        if ui.button("Back").clicked() {
+                            next = Some(Stage::List);
+                        }
+                    }
+                    Stage::Working => {
+                        if ui.button("Stop after this step").clicked()
+                            && let Some(cancel) = &state.cancel
+                        {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Stage::Done(done) => {
+                        if ui.button("Undo now").clicked() {
+                            undo_receipt = Some(done.receipt.clone());
+                        }
+                        if ui.button("Look again").clicked() {
+                            action = Some(look);
+                        }
+                        close |= ui.button("Close").clicked();
+                    }
+                    Stage::Undone(_) => close |= ui.button("Close").clicked(),
+                    Stage::Failed(_) => {
+                        if ui.button("Look again").clicked() {
+                            action = Some(look);
+                        }
+                        close |= ui.button("Close").clicked();
+                    }
+                });
+            },
+        );
+        // Not while records are being changed: Stop is the way out of that.
+        if escape && !matches!(state.stage, Stage::Working) {
+            if let Some(cancel) = &state.cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            state.job = None;
+            close = true;
+        }
         if let Some(stage) = next {
             state.stage = stage;
         }
@@ -864,6 +903,14 @@ pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
                     "{}: after a scan, EmuWiz combined {} (proven by its rename history or the same checksum)",
                     run.created_at,
                     plural(run.combined, "moved game with its new place", "moved games with their new place")
+                )
+            } else if run.everything {
+                format!(
+                    "{}: Clean Up Everything: {} removed, {} combined, {} removed",
+                    run.created_at,
+                    plural(run.retired, "record", "records"),
+                    plural(run.combined, "moved game", "moved games"),
+                    plural(run.empty_folders, "empty folder", "empty folders")
                 )
             } else {
                 format!(

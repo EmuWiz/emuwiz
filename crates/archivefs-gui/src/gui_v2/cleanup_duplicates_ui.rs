@@ -118,6 +118,12 @@ fn group_lines(ui: &mut egui::Ui, groups: &[DuplicateGroup], id: &str) {
         });
 }
 
+/// Shows `found` on the card, for tests of the window it is in.
+#[cfg(test)]
+pub(super) fn show_for_test(found: DuplicateFiles) {
+    *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = Look::Found(found);
+}
+
 /// The card. Starts its read the first time it is drawn.
 pub(super) fn card(ui: &mut egui::Ui) {
     let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
