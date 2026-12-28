@@ -1459,6 +1459,19 @@ impl RuleState {
         }
     }
 
+    /// Checks exactly `paths` ("Why nothing is ready"), also when an earlier
+    /// check of them found nothing: their earlier outcome is forgotten.
+    fn check_these(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.check_games.forget(&paths);
+        match self.locations() {
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                self.check_games.start(database, paths, scope)
+            }
+            Err(reason) => self.message = Some(reason),
+        }
+    }
+
     fn platform_of(&self, path: &std::path::Path) -> &str {
         self.platforms.get(path).map_or("", String::as_str)
     }
@@ -2108,6 +2121,7 @@ impl super::App {
         use why_not_ready::WhyAction;
         match asked {
             WhyAction::Route(route) => self.rename_route(route),
+            WhyAction::Check(paths) => self.rename_rule.check_these(paths),
             WhyAction::CleanUp => super::cleanup_folders_ui::open(context),
             WhyAction::UseList { platform, list } => {
                 let outcome = self.use_list_for_system(&list, &platform);
@@ -2115,7 +2129,15 @@ impl super::App {
                     Ok(words) => {
                         self.rename_rule.message =
                             Some(format!("{words} DAT Catalogues can take this choice back."));
-                        self.rename_rule.recheck_system(&platform);
+                        let paths: Vec<_> = self
+                            .rename_rule
+                            .rows
+                            .iter()
+                            .filter(|row| self.rename_rule.platform_of(&row.source) == platform)
+                            .filter(|row| row.preview.is_err())
+                            .map(|row| row.source.clone())
+                            .collect();
+                        self.rename_rule.check_these(paths);
                     }
                     Err(why) => self.rename_rule.message = Some(why),
                 }

@@ -4,7 +4,7 @@
 //!
 //! Every cause comes from evidence the page already holds (each row's saved
 //! check, read as [`CheckState`] by [`catalogue_route::state_of`]); nothing is
-//! guessed. A cause EmuWiz has no action for is named without a button.
+//! guessed. A game checked without a result is always offered Check Again.
 //! Records whose file is no longer at their place (an older path, a moved
 //! folder) are not games needing work: they are counted on a line of their
 //! own that leads to Clean Up.
@@ -20,7 +20,7 @@ use super::check_games::GameOutcome;
 use crate::ui::page_kit;
 
 /// What keeps a group of games from a verified name, in the order shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Cause {
     /// Not checked against a catalogue yet, or something changed since.
     NotChecked,
@@ -44,13 +44,17 @@ pub(super) struct Line {
     pub cause: Cause,
     pub games: usize,
     pub lists: Vec<String>,
+    /// The games of the line, for its check.
+    pub paths: Vec<std::path::PathBuf>,
 }
 
 /// What the person pressed on a line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gui_v2) enum WhyAction {
-    /// One of the catalogue routes (check a system, get or open its list).
+    /// One of the catalogue routes (get or open a system's list).
     Route(RouteAction),
+    /// Check exactly these games (again, when an earlier check found nothing).
+    Check(Vec<std::path::PathBuf>),
     /// Use this installed list for the system (the person's choice, which
     /// DAT Catalogues can take back), then check the system's games.
     UseList { platform: String, list: String },
@@ -94,8 +98,10 @@ pub(super) fn lines(state: &RuleState) -> Vec<Line> {
                 cause,
                 games: 0,
                 lists: Vec::new(),
+                paths: Vec::new(),
             });
         line.games += 1;
+        line.paths.push(row.source.clone());
         if let Some(GameOutcome::InUnusedCatalogue(lists)) =
             state.check_games.outcome_of(&row.source)
         {
@@ -193,7 +199,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<W
             ui.label(
                 egui::RichText::new(gone_sentence(gone))
                     .size(page_kit::SMALL)
-                    .color(crate::ui::blue::SECONDARY_TEXT),
+                    .color(crate::ui::theme::blue::SECONDARY_TEXT),
             );
             if page_kit::secondary_button(ui, "Open Clean Up").clicked() {
                 action = Some(WhyAction::CleanUp);
@@ -214,7 +220,7 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
         Cause::NotChecked => ui
             .add_enabled(!busy, egui::Button::new(check_label))
             .clicked()
-            .then(|| WhyAction::Route(RouteAction::Recheck(platform.clone()))),
+            .then(|| WhyAction::Check(line.paths.clone())),
         Cause::NoCatalogue => {
             if state
                 .getting
@@ -254,8 +260,18 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
                 .clicked()
                 .then(|| WhyAction::Route(RouteAction::Open(platform.clone()))),
         },
-        // No action EmuWiz has would change these; each row says more.
-        Cause::KindNotListed | Cause::NotInLists | Cause::Unsettled => None,
+        // Checked without a result: Check Again is always offered (owner
+        // 2026-12-28), and a catalogue added since makes it worth it.
+        Cause::KindNotListed | Cause::NotInLists | Cause::Unsettled => {
+            let again = if line.games == 1 {
+                "Check this game again".to_owned()
+            } else {
+                format!("Check these {} games again", line.games)
+            };
+            page_kit::secondary_button(ui, &again)
+                .clicked()
+                .then(|| WhyAction::Check(line.paths.clone()))
+        }
     }
 }
 
@@ -346,6 +362,15 @@ mod tests {
             .find(|line| line.cause == Cause::ListNotChosen)
             .unwrap();
         assert_eq!(extra.lists, vec!["NEC - PC Engine CD (Extras)".to_string()]);
+        let not_checked = lines
+            .iter()
+            .find(|line| line.cause == Cause::NotChecked)
+            .unwrap();
+        assert_eq!(
+            not_checked.paths,
+            vec![PathBuf::from("/g/new1.chd"), PathBuf::from("/g/new2.chd")],
+            "the line's check is exactly its games"
+        );
         assert!(sentence(extra).contains("\u{201c}NEC - PC Engine CD (Extras)\u{201d}"));
     }
 
