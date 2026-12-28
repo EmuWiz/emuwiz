@@ -501,6 +501,13 @@ fn count_gathered(
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default(),
+            chd_cause: None,
+        };
+        let facts = Facts {
+            chd_cause: (facts.ext == "chd" && facts.reason.is_some_and(is_nothing_to_compare))
+                .then(|| super::chd_track_audit::comparison_cause(&archive.absolute_path))
+                .flatten(),
+            ..facts
         };
         counts.states.insert(archive.id, game_state(&facts));
         place(&mut counts.all, &facts);
@@ -558,6 +565,8 @@ struct Facts<'a> {
     later: bool,
     /// The game file's extension, lower case.
     ext: String,
+    /// For a CHD no list could compare: why, from what was read of it.
+    chd_cause: Option<String>,
 }
 
 fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, String> {
@@ -667,6 +676,11 @@ pub fn unsettled_text(raw: &str, ext: &str) -> String {
     plain_unsettled_reason(raw)
 }
 
+/// A saved result that says a list gave a game nothing to compare with.
+fn is_nothing_to_compare(raw: &str) -> bool {
+    raw.starts_with("Not settled by ") && raw.ends_with(": it gave nothing to compare with")
+}
+
 /// A result that names entries, none of which the file's exact contents settle.
 pub const REASON_NO_EXACT_ENTRY: &str = "the catalogue entries found for it do not confirm it";
 
@@ -771,6 +785,7 @@ fn placed(facts: &Facts<'_>) -> Placed {
         reason,
         later,
         ext,
+        chd_cause,
     } = facts;
     let (id, rows, ready, plan, arcade, reason) = (*id, *rows, *ready, *plan, *arcade, *reason);
     // "Not in this list" is no answer from a list added since: such a game is
@@ -823,7 +838,10 @@ fn placed(facts: &Facts<'_>) -> Placed {
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
         Placed::Waiting(WaitingFor::Catalogue)
     } else if plan.settled_before.contains(&id) {
-        Placed::Unsettled(unsettled_text(reason.unwrap_or(""), ext))
+        Placed::Unsettled(match chd_cause {
+            Some(cause) => cause.clone(),
+            None => unsettled_text(reason.unwrap_or(""), ext),
+        })
     } else if plan.retry_later.contains(&id) {
         Placed::TriedAgainLater
     } else if ready.contains(&id) {

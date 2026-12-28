@@ -89,6 +89,30 @@ fn kept_lookup(path: &Path) -> Option<Read> {
     cache.lookup(path)
 }
 
+/// Why a CHD cannot be compared with a catalogue of raw tracks, in plain
+/// words, from what was read of it before. `None`: nothing was kept for the
+/// file as it is now, or every track could be compared.
+pub fn comparison_cause(path: &Path) -> Option<String> {
+    let (_, tracks, _) = kept_lookup(path)?;
+    cause_of_tracks(&tracks)
+}
+
+/// The plain cause for the first track that cannot be compared.
+fn cause_of_tracks(tracks: &[ObservedTrack]) -> Option<String> {
+    let raw = tracks
+        .iter()
+        .find_map(|track| track.unsupported_reason.as_deref())?;
+    Some(if raw.contains("without the raw sectors") {
+        "this CHD stores the data track without the raw sectors a Redump list hashes".to_string()
+    } else if raw.contains("does not hold track") && raw.contains("pregap") {
+        "this CHD does not store the pregap that a Redump list's track includes".to_string()
+    } else if raw.contains("postgap") {
+        "this CHD records a postgap that cannot be compared with a Redump list".to_string()
+    } else {
+        format!("this CHD cannot be compared with the lists installed for its system ({raw})")
+    })
+}
+
 fn kept_insert(read: &Read) {
     let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((cache, last_save)) = kept.as_mut() {
@@ -563,4 +587,42 @@ fn expected_tracks(game: &DatGameEntry) -> Vec<ExpectedTrack> {
 fn distinct(numbers: &[u32]) -> bool {
     let mut seen = std::collections::BTreeSet::new();
     numbers.iter().all(|number| seen.insert(*number))
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+
+    fn track(reason: Option<&str>) -> ObservedTrack {
+        ObservedTrack {
+            number: 1,
+            track_type: "MODE1".into(),
+            mode: "MODE1".into(),
+            form: None,
+            frames: 10,
+            pregap: None,
+            subchannel: SubchannelState::Absent,
+            hashes: None,
+            file_sha1s: Vec::new(),
+            unsupported_reason: reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_chd_that_cannot_be_compared_says_why_in_plain_words() {
+        assert_eq!(cause_of_tracks(&[track(None)]), None);
+        let cooked = cause_of_tracks(&[track(Some(
+            "the CHD keeps track 1 as MODE1, without the raw sectors Redump hashes",
+        ))])
+        .unwrap();
+        assert!(cooked.contains("without the raw sectors"), "{cooked}");
+        let pregap = cause_of_tracks(&[
+            track(None),
+            track(Some("the CHD does not hold track 2's pregap")),
+        ])
+        .unwrap();
+        assert!(pregap.contains("pregap"), "{pregap}");
+        let other = cause_of_tracks(&[track(Some("the CHD holds odd sectors"))]).unwrap();
+        assert!(other.contains("odd sectors"), "{other}");
+    }
 }
