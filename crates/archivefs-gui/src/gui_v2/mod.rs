@@ -5000,6 +5000,7 @@ impl eframe::App for App {
         }
         // A catalogue an automatic update changed: identification looks again.
         if self.load_job.is_none() && self.poll_dat_auto_update(ui.ctx()) {
+            self.rename_rule.catalogues_changed();
             reasons.push("catalogue updated automatically");
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
@@ -5046,6 +5047,10 @@ impl eframe::App for App {
             log::debug!("gui_v2 library: reload asked by {}", reasons.join(", "));
         }
         let reload_library = !reasons.is_empty();
+        // Rename Games follows whatever saved something, on its own.
+        if self.auto_identify.take_set_saved() || reload_library {
+            self.rename_rule.saved_checks_changed();
+        }
 
         if self.library_reload_due(reload_library) {
             self.load(false);

@@ -856,6 +856,130 @@ fn the_verified_name_and_the_rename_candidates_agree_in_every_state() {
     );
 }
 
+/// Rename Games, end to end: a list made before the check, the check, only the
+/// checked games' rows made again, the rename, and its Undo. The saved check
+/// then still names the game: nothing has to be checked again.
+#[test]
+fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
+    use crate::dat::rename_apply::list_journals;
+    use crate::dat::rom_organisation::game_rename::{
+        ApprovalSurface, approve_preview, undo_rename_by_id,
+    };
+    use crate::dat::rom_organisation::name_sources::{
+        NO_VERIFIED_NAME, NameSource, PreviewControl, RuleGame, apply_by_rule, preview_by_rule,
+        preview_rows_again, rule_previews,
+    };
+    let f = Fixture::new();
+    // Taken in as a scan does, so the games can be renamed.
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    db.register_source_folders(std::slice::from_ref(&f.root))
+        .unwrap();
+    let folder = db.list_source_folders().unwrap()[0].id;
+    for (name, body, platform) in [
+        ("a.tap", MATCHING, Some("ZX Spectrum")),
+        ("c.tap", b"never checked", None),
+    ] {
+        std::fs::write(f.root.join(name), body).unwrap();
+        let archive = crate::Archive::from_path_in_root(&f.root.join(name), &f.root).unwrap();
+        let id = db
+            .upsert_archive(folder, &f.root, &archive)
+            .unwrap()
+            .archive_id;
+        if let Some(platform) = platform {
+            db.set_manual_platform(id, platform).unwrap();
+        }
+    }
+    let configured = f.configured();
+    let games: Vec<RuleGame> = ["a.tap", "c.tap"]
+        .iter()
+        .map(|name| RuleGame {
+            path: f.root.join(name),
+            title: "title".into(),
+            platform: "ZX Spectrum".into(),
+        })
+        .collect();
+    let paths: Vec<_> = games.iter().map(|game| game.path.clone()).collect();
+    let whole = || {
+        preview_by_rule(
+            &db,
+            &games,
+            &NameSource::Catalogue,
+            &Default::default(),
+            &configured,
+            1,
+            &Default::default(),
+            false,
+        )
+    };
+    let refused = |row: &crate::dat::rom_organisation::name_sources::RuleRow| {
+        row.preview
+            .as_ref()
+            .err()
+            .is_some_and(|why| why == NO_VERIFIED_NAME)
+    };
+    let before = whole();
+    assert!(before.iter().all(refused), "{before:?}");
+    let marks = db.dat_evidence_marks(&paths).unwrap();
+    assert_eq!(marks.len(), 2);
+
+    assert_eq!(f.run().verified, 1);
+    let now = db.dat_evidence_marks(&paths).unwrap();
+    let changed: std::collections::HashSet<_> = paths
+        .iter()
+        .filter(|path| now[*path] != marks[*path])
+        .cloned()
+        .collect();
+    assert_eq!(changed, [paths[0].clone()].into(), "only the game checked");
+    let control = PreviewControl::default();
+    let rows = preview_rows_again(
+        &db,
+        &games,
+        &changed,
+        Default::default(),
+        &NameSource::Catalogue,
+        &Default::default(),
+        &configured,
+        1,
+        &Default::default(),
+        false,
+        &control,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(control.marks.lock().unwrap()[&paths[0]], now[&paths[0]]);
+    let previews = rule_previews(&rows, false);
+    assert_eq!(previews.len(), 1, "{:?}", rows[0].preview.as_ref().err());
+    assert_eq!(previews[0].new_file_name, "Synthetic.tap");
+
+    let journal = f.dir.path().join("journal");
+    let go_on = AtomicBool::new(false);
+    let approval = approve_preview(
+        &previews.iter().collect::<Vec<_>>(),
+        ApprovalSurface::RenamePageButton,
+    );
+    let id = apply_by_rule(
+        &previews,
+        &approval,
+        &db,
+        &journal,
+        &go_on,
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!paths[0].exists());
+    assert_eq!(
+        std::fs::read(f.root.join("Synthetic.tap")).unwrap(),
+        MATCHING
+    );
+    assert_eq!(list_journals(&journal).0.len(), 1);
+    undo_rename_by_id(&journal, &id, &go_on).unwrap();
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), MATCHING);
+    assert!(!f.root.join("Synthetic.tap").exists());
+    let after = whole();
+    let offered = after[0].preview.as_ref().map(|p| p.new_file_name.as_str());
+    assert_eq!(offered, Ok("Synthetic.tap"), "no second check is needed");
+    assert!(refused(&after[1]));
+}
+
 /// The single rename (`verified_dat_name_for_archive`), Quick Rename's batch
 /// and Rename by rule answer alike for one file in every case.
 #[test]

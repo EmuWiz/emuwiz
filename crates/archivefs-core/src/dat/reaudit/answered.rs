@@ -27,26 +27,178 @@ pub fn answered_before(
     inputs: CatalogueInventoryInputs<'_>,
     game: &PersistedArchive,
 ) -> crate::Result<Option<AnsweredBefore>> {
-    let Some(platform) = game
-        .platform
-        .as_deref()
-        .and_then(crate::canonical_platform_for_alias)
-        .filter(|_| game.last_verified_missing_at.is_none())
-    else {
-        return Ok(None);
-    };
-    let saved = database.library_dat_identities_for_item(game.id)?;
-    let of_the_set = database.catalogue_set_no_match_for(game.id)?;
-    let notes: Vec<_> = database
-        .dat_recheck_attempts()?
-        .into_iter()
-        .filter(|note| note.archive_id == game.id && note.path == game.absolute_path)
-        .collect();
-    if saved.is_empty() && of_the_set.is_none() && notes.is_empty() {
-        return Ok(None);
+    AnsweredLookup::new(database, inputs)?.get(game)
+}
+
+/// The usable lists of one system, and every configured list of it.
+struct SystemLists {
+    catalogues: HashMap<String, ConfiguredCatalogue>,
+    choice: Choice,
+}
+
+/// [`answered_before`] for many games: the notes, and the lists of each
+/// system, are read once.
+pub struct AnsweredLookup<'a> {
+    database: &'a Database,
+    inputs: CatalogueInventoryInputs<'a>,
+    notes: HashMap<i64, Vec<crate::database::DatRecheckAttempt>>,
+    /// `None`: no usable list of that system.
+    systems: std::cell::RefCell<HashMap<&'static str, Option<std::rc::Rc<SystemLists>>>>,
+    before_dim: std::cell::OnceCell<std::collections::HashSet<(i64, String, String)>>,
+}
+
+impl<'a> AnsweredLookup<'a> {
+    pub fn new(
+        database: &'a Database,
+        inputs: CatalogueInventoryInputs<'a>,
+    ) -> crate::Result<Self> {
+        let mut notes: HashMap<i64, Vec<_>> = HashMap::new();
+        for note in database.dat_recheck_attempts()? {
+            notes.entry(note.archive_id).or_default().push(note);
+        }
+        Ok(Self {
+            database,
+            inputs,
+            notes,
+            systems: Default::default(),
+            before_dim: Default::default(),
+        })
     }
 
-    // Only this system's lists are read, never all of them.
+    fn lists_of(&self, platform: &'static str) -> Option<std::rc::Rc<SystemLists>> {
+        if let Some(known) = self.systems.borrow().get(platform) {
+            return known.clone();
+        }
+        let found = system_lists(self.inputs, platform).map(std::rc::Rc::new);
+        self.systems.borrow_mut().insert(platform, found.clone());
+        found
+    }
+
+    /// What was already answered about this game (see [`answered_before`]).
+    pub fn get(&self, game: &PersistedArchive) -> crate::Result<Option<AnsweredBefore>> {
+        let database = self.database;
+        let Some(platform) = game
+            .platform
+            .as_deref()
+            .and_then(crate::canonical_platform_for_alias)
+            .filter(|_| game.last_verified_missing_at.is_none())
+        else {
+            return Ok(None);
+        };
+        let saved = database.library_dat_identities_for_item(game.id)?;
+        let of_the_set = database.catalogue_set_no_match_for(game.id)?;
+        let notes: Vec<_> = self
+            .notes
+            .get(&game.id)
+            .into_iter()
+            .flatten()
+            .filter(|note| note.path == game.absolute_path)
+            .collect();
+        if saved.is_empty() && of_the_set.is_none() && notes.is_empty() {
+            return Ok(None);
+        }
+
+        let Some(lists) = self.lists_of(platform) else {
+            return Ok(None);
+        };
+        let SystemLists { catalogues, choice } = &*lists;
+
+        let day = |time: &str| time.chars().take(10).collect::<String>();
+        let now_unix = crate::retroachievements::now_unix_seconds();
+        let settled = |source: &str, digest: &str| {
+            notes
+                .iter()
+                .find(|note| note.dat_source_id == source)
+                .filter(|note| {
+                    prior_attempt(note, Some(digest), &game.absolute_path, now_unix)
+                        == Some(PriorAttempt::Settled)
+                })
+        };
+        if !choice.pool.is_empty() {
+            let answer = |date: &str, undecided| AnsweredBefore {
+                date: day(date),
+                lists: choice.pool.len(),
+                only_list: None,
+                undecided,
+            };
+            if let Some(record) = of_the_set.filter(|record| {
+                record.holds(
+                    &game.absolute_path,
+                    game.size_bytes,
+                    platform,
+                    &choice.sha256,
+                    false,
+                )
+            }) {
+                return Ok(Some(answer(&record.checked_at, None)));
+            }
+            if let Some(note) = settled(&choice.source_id, &choice.sha256) {
+                return Ok(Some(answer(&note.attempted_at, Some(note.reason.clone()))));
+            }
+        }
+
+        // List by list, as a check of this one game asks them.
+        let before_dim = match self.before_dim.get() {
+            Some(known) => known,
+            None => {
+                let read = database.unlisted_before_raw_disks_as_dim()?;
+                self.before_dim.get_or_init(|| read)
+            }
+        };
+        let rows = database.saved_dat_evidence_status_for(catalogues, game.id)?;
+        let one = [(
+            &choice.source_id,
+            &choice.name,
+            &choice.sha256,
+            &choice.kinds,
+        )];
+        let lists: Vec<_> = if choice.pool.is_empty() {
+            one.to_vec()
+        } else {
+            let pool = choice.pool.iter();
+            pool.map(|c| (&c.source_id, &c.display_name, &c.sha256, &c.kinds))
+                .collect()
+        };
+        let mut asked = Vec::new();
+        let mut undecided = None;
+        for (source, name, sha256, kinds) in lists {
+            let digest = crate::dat::dim_contents::answer_digest(platform, sha256);
+            if let Some(row) = rows.iter().find(|row| row.dat_source_id == *source) {
+                if row.status != SavedDatEvidenceStatus::Current
+                    || before_dim.contains(&(game.id, source.clone(), sha256.clone()))
+                {
+                    return Ok(None);
+                }
+                match row.saved_verdict.as_str() {
+                    "no_match" => {}
+                    "no_usable_evidence" => undecided = Some(NO_USABLE_EVIDENCE.to_string()),
+                    _ => return Ok(None),
+                }
+                asked.push((day(&row.audited_at), name));
+            } else if let Some(note) = settled(source, &digest) {
+                undecided = Some(note.reason.clone());
+                asked.push((day(&note.attempted_at), name));
+            } else if !no_catalogue_lists_kind(&game.absolute_path, kinds, None) {
+                return Ok(None);
+            }
+        }
+        let Some(date) = asked.iter().map(|(date, _)| date.clone()).max() else {
+            return Ok(None);
+        };
+        Ok(Some(AnsweredBefore {
+            date,
+            lists: asked.len(),
+            only_list: match &asked[..] {
+                [(_, name)] => Some(name.to_string()),
+                _ => None,
+            },
+            undecided,
+        }))
+    }
+}
+
+/// Reads the lists of `platform`, never all of them.
+fn system_lists(inputs: CatalogueInventoryInputs<'_>, platform: &str) -> Option<SystemLists> {
     let here = |system: &crate::dat::catalogue_selection::EvidenceValue<String>| {
         // The rule the check itself finds a system's lists by.
         system
@@ -73,100 +225,14 @@ pub fn answered_before(
         )
     };
     let for_platform = |name: &str| resolve_catalogue_for_platform(name, inputs);
-    let Ok(choice) = catalogues_for(
+    let choice = catalogues_for(
         platform,
         &catalogues,
         &for_platform,
         &resolve,
         &mut Vec::new(),
         None,
-    ) else {
-        return Ok(None);
-    };
-
-    let day = |time: &str| time.chars().take(10).collect::<String>();
-    let now_unix = crate::retroachievements::now_unix_seconds();
-    let settled = |source: &str, digest: &str| {
-        notes
-            .iter()
-            .find(|note| note.dat_source_id == source)
-            .filter(|note| {
-                prior_attempt(note, Some(digest), &game.absolute_path, now_unix)
-                    == Some(PriorAttempt::Settled)
-            })
-    };
-    if !choice.pool.is_empty() {
-        let answer = |date: &str, undecided| AnsweredBefore {
-            date: day(date),
-            lists: choice.pool.len(),
-            only_list: None,
-            undecided,
-        };
-        if let Some(record) = of_the_set.filter(|record| {
-            record.holds(
-                &game.absolute_path,
-                game.size_bytes,
-                platform,
-                &choice.sha256,
-                false,
-            )
-        }) {
-            return Ok(Some(answer(&record.checked_at, None)));
-        }
-        if let Some(note) = settled(&choice.source_id, &choice.sha256) {
-            return Ok(Some(answer(&note.attempted_at, Some(note.reason.clone()))));
-        }
-    }
-
-    // List by list, as a check of this one game asks them.
-    let before_dim = database.unlisted_before_raw_disks_as_dim()?;
-    let rows = database.saved_dat_evidence_status_for(&catalogues, game.id)?;
-    let one = [(
-        &choice.source_id,
-        &choice.name,
-        &choice.sha256,
-        &choice.kinds,
-    )];
-    let lists: Vec<_> = if choice.pool.is_empty() {
-        one.to_vec()
-    } else {
-        let pool = choice.pool.iter();
-        pool.map(|c| (&c.source_id, &c.display_name, &c.sha256, &c.kinds))
-            .collect()
-    };
-    let mut asked = Vec::new();
-    let mut undecided = None;
-    for (source, name, sha256, kinds) in lists {
-        let digest = crate::dat::dim_contents::answer_digest(platform, sha256);
-        if let Some(row) = rows.iter().find(|row| row.dat_source_id == *source) {
-            if row.status != SavedDatEvidenceStatus::Current
-                || before_dim.contains(&(game.id, source.clone(), sha256.clone()))
-            {
-                return Ok(None);
-            }
-            match row.saved_verdict.as_str() {
-                "no_match" => {}
-                "no_usable_evidence" => undecided = Some(NO_USABLE_EVIDENCE.to_string()),
-                _ => return Ok(None),
-            }
-            asked.push((day(&row.audited_at), name));
-        } else if let Some(note) = settled(source, &digest) {
-            undecided = Some(note.reason.clone());
-            asked.push((day(&note.attempted_at), name));
-        } else if !no_catalogue_lists_kind(&game.absolute_path, kinds, None) {
-            return Ok(None);
-        }
-    }
-    let Some(date) = asked.iter().map(|(date, _)| date.clone()).max() else {
-        return Ok(None);
-    };
-    Ok(Some(AnsweredBefore {
-        date,
-        lists: asked.len(),
-        only_list: match &asked[..] {
-            [(_, name)] => Some(name.to_string()),
-            _ => None,
-        },
-        undecided,
-    }))
+    )
+    .ok()?;
+    Some(SystemLists { catalogues, choice })
 }

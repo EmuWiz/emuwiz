@@ -357,6 +357,9 @@ pub struct PreviewControl {
     /// Archive mounts whose games are never offered a file rename. Their
     /// rows still get a proposed name, without any file being read.
     pub collection_mounts: crate::dat::archive_mounts::ArchiveMounts,
+    /// Each game's [`crate::Database::dat_evidence_mark`], read just before its
+    /// row was made: a later look tells from it whether the row is out of date.
+    pub marks: std::sync::Mutex<HashMap<std::path::PathBuf, u64>>,
 }
 
 /// Why a game read in place from a collection archive is not renamed.
@@ -422,6 +425,9 @@ pub fn checked_no_answer(date: &str) -> String {
 
 /// Starts the reason for a game whose name the person has to choose.
 pub const NAME_OPEN: &str = "The catalogues do not settle this game's name. Choose one below.";
+
+/// Starts the reason for the second of two games that would get one name.
+pub const SAME_NAME_IN_LIST: &str = "Another game in this list would also be named";
 
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
@@ -525,6 +531,7 @@ pub fn preview_by_rule_streaming(
             save_locations,
             with_folder,
             control,
+            None,
             sink,
         )
     };
@@ -534,6 +541,46 @@ pub fn preview_by_rule_streaming(
     {
         run(sink);
     }
+}
+
+/// Makes the rows of only the games in `wanted` again, from what is saved now.
+/// `games` are all the games of the preview on show, in its order (one per
+/// row), and `kept` the new places its other rows already take, so numbers in
+/// a template and two games wanting one name come out as in a whole preview.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_rows_again(
+    database: &crate::Database,
+    games: &[RuleGame],
+    wanted: &std::collections::HashSet<std::path::PathBuf>,
+    kept: std::collections::HashSet<std::path::PathBuf>,
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: &PreviewControl,
+) -> Vec<RuleRow> {
+    let run = || {
+        let mut rows = Vec::with_capacity(wanted.len());
+        super::run_cache::scoped(|| {
+            preview_by_rule_streaming_inner(
+                database,
+                games,
+                source,
+                overrides,
+                catalogues,
+                generation,
+                save_locations,
+                with_folder,
+                Some(control),
+                Some((wanted, kept.clone())),
+                &mut |chunk| rows.extend(chunk),
+            )
+        });
+        rows
+    };
+    database.with_path_lookup(run).unwrap_or_else(|_| run())
 }
 
 /// Selected discs that a playlist (.m3u) names, when the selection holds EVERY
@@ -697,10 +744,17 @@ fn preview_by_rule_streaming_inner(
     save_locations: &super::game_rename::RetroArchSaveLocations,
     with_folder: bool,
     control: Option<&PreviewControl>,
+    only: Option<(
+        &std::collections::HashSet<std::path::PathBuf>,
+        std::collections::HashSet<std::path::PathBuf>,
+    )>,
     sink: &mut dyn FnMut(Vec<RuleRow>),
 ) {
     use std::sync::atomic::Ordering;
-    let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
+    let (wanted, mut taken) = match only {
+        Some((wanted, kept)) => (Some(wanted), kept),
+        None => (None, Default::default()),
+    };
     let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
     // Read once for the whole list. When it cannot be read, a game with no
     // verified name is simply said to be waiting for a check, as before.
@@ -721,7 +775,10 @@ fn preview_by_rule_streaming_inner(
             .or_insert_with(|| crate::dat::reaudit::current_choice(present, platform))
             .clone()
     };
-    let read_ahead = SavedChecksReadAhead::start(database, games);
+    let read_ahead = match wanted {
+        None => SavedChecksReadAhead::start(database, games),
+        Some(_) => None,
+    };
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
             ahead.reached(index);
@@ -732,6 +789,9 @@ fn preview_by_rule_streaming_inner(
             }
             control.done.store(index, Ordering::Relaxed);
         }
+        if wanted.is_some_and(|wanted| !wanted.contains(&game.path)) {
+            continue;
+        }
         let current = game
             .path
             .file_name()
@@ -739,6 +799,12 @@ fn preview_by_rule_streaming_inner(
             .unwrap_or_default();
         let id = database.find_archive_id_by_absolute_path(&game.path);
         let id = id.ok().flatten();
+        if let (Some(control), Some(id)) = (control, id)
+            && let Ok(mark) = database.dat_evidence_mark(id)
+            && let Ok(mut marks) = control.marks.lock()
+        {
+            marks.insert(game.path.clone(), mark);
+        }
         let candidates = id
             .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
             .unwrap_or_default();
@@ -861,7 +927,7 @@ fn preview_by_rule_streaming_inner(
                         Ok(preview)
                     } else {
                         Err(format!(
-                            "Another game in this list would also be named {}. Nothing was changed.",
+                            "{SAME_NAME_IN_LIST} {}. Nothing was changed.",
                             preview.new_file_name
                         ))
                     }

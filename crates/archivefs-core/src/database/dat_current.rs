@@ -1177,6 +1177,48 @@ impl Database {
             .map_err(|error| db_error("failed to read DAT re-check notes", error))
     }
 
+    /// A mark of everything saved about the game's catalogue checks (and the
+    /// system it is checked as). It differs when any of that changed, so a page
+    /// can tell which of its games were checked since it last looked.
+    pub fn dat_evidence_mark(&self, archive_id: i64) -> Result<u64> {
+        evidence_mark(&mut self.evidence_mark_query()?, archive_id)
+    }
+
+    /// Every saved row about one game's checks, in a fixed order.
+    fn evidence_mark_query(&self) -> Result<rusqlite::Statement<'_>> {
+        self.connection
+            .prepare(
+                "SELECT 'result' AS part, dat_source_id AS source, verification_state, \
+                        audited_at, updated_at, CAST(revision_marked_stale AS TEXT) \
+                 FROM library_dat_identities WHERE archive_id = ?1 \
+                 UNION ALL \
+                 SELECT 'note', dat_source_id, attempted_at, reason, catalogue_sha256, NULL \
+                 FROM dat_recheck_attempts WHERE archive_id = ?1 \
+                 UNION ALL \
+                 SELECT 'unlisted', set_sha256, checked_at, NULL, NULL, NULL \
+                 FROM dat_catalogue_set_no_matches WHERE archive_id = ?1 \
+                 UNION ALL \
+                 SELECT 'system', platform, NULL, NULL, NULL, NULL \
+                 FROM platform_assignments WHERE archive_id = ?1 AND is_current = 1 \
+                 ORDER BY part, source",
+            )
+            .map_err(|error| db_error("failed to prepare what is saved about a check", error))
+    }
+
+    /// [`Self::dat_evidence_mark`] of the library games at `paths`.
+    pub fn dat_evidence_marks(&self, paths: &[PathBuf]) -> Result<HashMap<PathBuf, u64>> {
+        self.with_path_lookup(|| {
+            let mut query = self.evidence_mark_query()?;
+            let mut marks = HashMap::with_capacity(paths.len());
+            for path in paths {
+                if let Some(id) = self.find_archive_id_by_absolute_path(path)? {
+                    marks.insert(path.clone(), evidence_mark(&mut query, id)?);
+                }
+            }
+            Ok(marks)
+        })?
+    }
+
     /// How many replaced evidence rows are kept for the record.
     pub fn replaced_dat_evidence_count(&self) -> Result<u64> {
         self.connection
@@ -1563,6 +1605,20 @@ impl Database {
         }
         Ok(Some(judged))
     }
+}
+
+fn evidence_mark(query: &mut rusqlite::Statement<'_>, archive_id: i64) -> Result<u64> {
+    use std::hash::{Hash, Hasher};
+    let failed = |error| db_error("failed to read what is saved about a check", error);
+    let mut mark = std::collections::hash_map::DefaultHasher::new();
+    let mut rows = query.query(params![archive_id]).map_err(failed)?;
+    while let Some(row) = rows.next().map_err(failed)? {
+        for column in 0..6 {
+            let value: Option<String> = row.get(column).map_err(failed)?;
+            value.hash(&mut mark);
+        }
+    }
+    Ok(mark.finish())
 }
 
 const UNREADABLE_SAVED_CHECK: &str = "the saved check for this game is unreadable";
