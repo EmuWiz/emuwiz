@@ -849,6 +849,9 @@ pub(super) struct App {
     /// page it opens and the notice message it belongs to (it is drawn only
     /// while that message is the one showing).
     notice_action: Option<(String, Route, String)>,
+    /// The page a finished ("Done") notice first showed on, with its message:
+    /// it is shown there only, never on the other pages.
+    done_notice_page: Option<(String, Route)>,
     /// An Undo started from the interrupted-rename card is running.
     interrupted_rename_undoing: bool,
     /// Which of several interrupted renames the card shows.
@@ -1076,6 +1079,7 @@ impl App {
             interrupted_renames: Vec::new(),
             interrupted_rename_told: false,
             notice_action: None,
+            done_notice_page: None,
             interrupted_rename_undoing: false,
             interrupted_rename_shown: 0,
             mods: ModsPageState::default(),
