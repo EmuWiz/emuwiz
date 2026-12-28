@@ -311,3 +311,98 @@ fn a_pair_that_no_longer_holds_changes_nothing() {
     assert!(err.to_string().contains("preview again"), "{err}");
     assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
 }
+
+fn title_of(db: &Database, id: i64) -> String {
+    db.connection
+        .query_row("SELECT display_name FROM archives WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// Sets a title the way the person does, beside the library.
+fn set_title_for_tests(db: &mut Database, path: &Path, title: &str) {
+    use super::super::library_titles::{TitleOrigin, TitleRequest};
+    let id = db.find_archive_id_by_absolute_path(path).unwrap().unwrap();
+    let seen = title_of(db, id);
+    let dir = db.path().parent().unwrap().join("title-changes");
+    let done = db
+        .apply_title_changes(
+            &dir,
+            &[TitleRequest {
+                path: path.to_path_buf(),
+                seen_title: seen,
+                new_title: title.into(),
+                origin: TitleOrigin::Manual,
+            }],
+        )
+        .unwrap();
+    assert_eq!(done.changed, 1, "{:?}", done.skipped);
+}
+
+/// A title the person gave a game (for a 7z or RAR, the only name it can
+/// change) was lost when the moved file's old record was combined into the
+/// new one: the new record kept the title made from the file name.
+#[test]
+fn combining_a_moved_game_keeps_the_title_the_person_gave_it_and_undo_restores_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let games = root.join("games");
+    std::fs::create_dir_all(games.join("old")).unwrap();
+    for name in ["Quest.zip", "Other.zip"] {
+        std::fs::write(games.join("old").join(name), name).unwrap();
+    }
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    set_title_for_tests(&mut db, &games.join("old").join("Quest.zip"), "My Quest");
+    set_title_for_tests(&mut db, &games.join("old").join("Other.zip"), "Old Other");
+    std::fs::rename(games.join("old"), games.join("new")).unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    let id = |folder: &str, name: &str| {
+        db.find_archive_id_by_absolute_path(&games.join(folder).join(name))
+            .unwrap()
+            .unwrap()
+    };
+    let (quest, quest_twin) = (id("old", "Quest.zip"), id("new", "Quest.zip"));
+    let (other, other_twin) = (id("old", "Other.zip"), id("new", "Other.zip"));
+    let derived = title_of(&db, quest_twin);
+    assert_ne!(derived, "My Quest");
+    // The twin of the other one got a title of the person's own after the move.
+    set_title_for_tests(&mut db, &games.join("new").join("Other.zip"), "New Other");
+    let pairs = [(quest, quest_twin), (other, other_twin)].map(|(old, twin)| CombinePair {
+        old,
+        twin,
+        date_may_differ: false,
+        renamed: false,
+    });
+    let cancel = AtomicBool::new(false);
+    let result = db
+        .combine_records(
+            &pairs,
+            Path::new("backup-placeholder"),
+            &mut |_, _| {},
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(result.combined, 2);
+    assert_eq!(title_of(&db, quest_twin), "My Quest");
+    assert_eq!(
+        title_of(&db, other_twin),
+        "New Other",
+        "its own title stays"
+    );
+
+    db.undo_combine_records(&result.receipt_path, &cancel)
+        .unwrap();
+    assert_eq!(title_of(&db, quest), "My Quest");
+    assert_eq!(title_of(&db, quest_twin), derived);
+    assert_eq!(title_of(&db, other), "Old Other");
+    assert_eq!(title_of(&db, other_twin), "New Other");
+}
