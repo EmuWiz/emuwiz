@@ -47,6 +47,28 @@ impl DaphnePlayability {
             && self.videos_missing().is_empty()
     }
 
+    /// The media only, with no claim about the ROMs: for Game Details and the
+    /// launch card, which show the ROM verification separately. Never "plays".
+    pub fn files_line(&self) -> String {
+        let framefile = match self.framefile {
+            Framefile::Present(_) => "framefile present",
+            Framefile::Missing => "framefile missing",
+        };
+        let missing = self.videos_missing();
+        let video = if self.videos.is_empty() {
+            "no video file found".to_string()
+        } else if missing.is_empty() {
+            format!("{} video file(s) present", self.videos.len())
+        } else {
+            format!("video file(s) missing: {}", missing.join(", "))
+        };
+        if self.files_present() {
+            format!("Required media found ({framefile}, {video}). Not yet confirmed to play.")
+        } else {
+            format!("May not start: {framefile}; {video}.")
+        }
+    }
+
     /// One plain line, shown beside a verified result.
     pub fn line(&self) -> String {
         let framefile = match self.framefile {
@@ -121,6 +143,11 @@ pub fn nothing_found_line() -> String {
         .into()
 }
 
+/// The media line for a Daphne game with no laserdisc folder and no framefile.
+pub fn nothing_found_line_for_media() -> String {
+    "May not start: no framefile and no video files found for it.".into()
+}
+
 /// Read what a game's laserdisc files look like. `None` when the archive is
 /// not laid out like a laserdisc game at all (no game folder, no framefile).
 pub fn check(archive: &Path) -> Option<DaphnePlayability> {
@@ -193,6 +220,20 @@ mod tests {
         let found = check(&root.join("roms/lair.zip")).unwrap();
         assert!(found.files_present(), "{found:?}");
         assert!(found.line().contains("Not yet confirmed to play"));
+    }
+
+    #[test]
+    fn the_media_line_never_says_the_game_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("roms/lair.zip"), "x");
+        write(&root.join("lair.daphne/lair.txt"), "151 lair.m2v\n");
+        let missing = check(&root.join("roms/lair.zip")).unwrap();
+        assert!(missing.files_line().starts_with("May not start"));
+        write(&root.join("lair.daphne/lair.m2v"), "v");
+        let present = check(&root.join("roms/lair.zip")).unwrap();
+        assert!(present.files_line().contains("Not yet confirmed to play"));
+        assert!(!present.files_line().to_lowercase().contains("is playable"));
     }
 
     #[test]

@@ -88,6 +88,8 @@ enum Question {
     Cue,
     /// The one start-up file (`.slave`) in a packed Amiga game; unpacks it.
     Whdload,
+    /// A laserdisc game's framefile and video files beside it (names only).
+    Laserdisc,
     /// The file's size, date and kind; asked by path alone.
     Facts,
     /// [`archivefs_core::confirmed_folders::still_applies`]: the folder
@@ -106,6 +108,7 @@ impl Question {
                 | Self::MountRefusal
                 | Self::Cartridge
                 | Self::Cue
+                | Self::Laserdisc
                 | Self::Facts
                 | Self::Confirmed
         )
@@ -122,6 +125,7 @@ enum Answer {
     Unplayable(Option<KnownUnplayable>),
     Content(Option<Box<LaunchContentRef>>),
     Whdload(Option<Box<ArchiveSlaveCandidate>>),
+    Laserdisc(Option<archivefs_core::dat::daphne_playability::DaphnePlayability>),
     /// The file could not be looked into this time.
     Unread,
     Facts(Option<Facts>),
@@ -329,6 +333,16 @@ pub(crate) fn unplayable(path: &Path) -> Checked<Option<KnownUnplayable>> {
     )
 }
 
+/// A laserdisc game's framefile and video files, read away from the window.
+pub(crate) fn laserdisc(
+    path: &Path,
+) -> Checked<Option<archivefs_core::dat::daphne_playability::DaphnePlayability>> {
+    about(path, "", Question::Laserdisc, None, |answer| match answer {
+        Answer::Laserdisc(found) => Some(found),
+        _ => None,
+    })
+}
+
 /// The runnable content of a catalogued, never-mounted file, by core's rule
 /// for its kind. Only a CUE sheet's rule reads anything.
 pub(crate) fn loose_content(kind: ArchiveKind, path: &Path) -> Checked<Option<LaunchContentRef>> {
@@ -501,6 +515,9 @@ fn read(path: &Path, platform: &str, question: Question) -> Answer {
                 ),
                 Err(_) => Answer::Unread,
             }
+        }
+        Question::Laserdisc => {
+            Answer::Laserdisc(archivefs_core::dat::daphne_playability::check(path))
         }
         Question::Facts => Answer::Facts(Facts::read(path)),
         Question::Confirmed => Answer::Fits(Some(confirmed_store().is_some_and(|store| {

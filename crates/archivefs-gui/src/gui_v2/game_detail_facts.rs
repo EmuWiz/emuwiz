@@ -235,10 +235,43 @@ pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
     if !game.is_preservation_only() {
         rows.push(emulator(sources));
     }
+    if game.platform.eq_ignore_ascii_case("Daphne") {
+        rows.push(laserdisc_media(game));
+    }
     if let Some(discs) = sources.discs {
         rows.push(plain("Discs", discs.to_string(), None));
     }
     rows
+}
+
+/// A laserdisc game's required media, read away from the window. The ROM set's
+/// verification is a different statement (the identity rows); neither one says
+/// the game plays.
+fn laserdisc_media(game: &Game) -> Fact {
+    use crate::emulator_setup::media_checks::{self, Checked};
+    let (value, tone) = match media_checks::laserdisc(&game.archive.absolute_path) {
+        Checked::Known(Some(found)) => {
+            let tone = if found.files_present() {
+                Tone::Plain
+            } else {
+                Tone::Warning
+            };
+            (found.files_line(), tone)
+        }
+        Checked::Known(None) => (
+            archivefs_core::dat::daphne_playability::nothing_found_line_for_media(),
+            Tone::Warning,
+        ),
+        Checked::Checking | Checked::Failed(_) => (CHECKING.to_string(), Tone::Plain),
+    };
+    Fact {
+        label: "Laserdisc media",
+        value,
+        note: Some(
+            "ROM verification is shown separately; only a launch you confirm says it plays.".into(),
+        ),
+        tone,
+    }
 }
 
 fn plain(label: &'static str, value: String, note: Option<String>) -> Fact {

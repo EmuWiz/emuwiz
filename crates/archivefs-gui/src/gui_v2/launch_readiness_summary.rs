@@ -15,6 +15,7 @@ mod diagnosis;
 pub(crate) mod file_was_found;
 mod flatpak_graphics;
 pub(crate) mod known_unplayable;
+pub(crate) mod laserdisc;
 pub(crate) mod route_truth;
 pub(crate) mod source_availability;
 pub(crate) mod text_damage;
