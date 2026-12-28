@@ -162,8 +162,8 @@ fn button_grid(ui: &mut egui::Ui, width: f32) -> Option<QuickTarget> {
     chosen
 }
 
-/// The Library's title-row actions: Search for Games, Add New Folder, Clean
-/// Up Library and (where it fits) Identify Games as visible labelled buttons,
+/// The Library's title-row actions: Search for Games, (where it fits) Add New
+/// Folder, Identify Games and Clean Up Library as visible labelled buttons,
 /// then the menu with all ten.
 /// Draws left to right and wraps with the title when the row is narrow.
 pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
@@ -172,13 +172,12 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     // A compact window (the narrow rail layout, very large scale) has no
     // height to spare for wrapped buttons: the menu alone carries all ten.
     // Search for Games stays visible even then: it fits on the title row.
-    // Under 1500 points there is room for four buttons: Identify Games gives
-    // its place to Clean Up Library, as it has its own sidebar entry and is in
-    // the menu too.
+    // Under 1500 points there is room for four buttons: Add New Folder, the
+    // one used least often, is in the menu only.
     let visible: &[QuickAction] = if compact {
         &[QuickAction::RescanLibrary]
     } else if ui.ctx().content_rect().width() < 1500.0 {
-        &[QuickAction::RescanLibrary, QuickAction::AddFolder]
+        &[QuickAction::RescanLibrary, QuickAction::Identify]
     } else {
         &[
             QuickAction::RescanLibrary,

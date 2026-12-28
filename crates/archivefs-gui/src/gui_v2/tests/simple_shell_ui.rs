@@ -2480,14 +2480,18 @@ fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() 
         let row = |label: &str| {
             text_bounds(&layout, label)
                 .into_iter()
-                .find(|rect| rect.min.x > 200.0 && rect.min.y < 200.0)
+                .find(|rect| rect.min.x > 280.0 && rect.min.y < 200.0)
                 .unwrap_or_else(|| panic!("{label} not on the title row at {size:?}"))
         };
         let (clean, menu) = (row("Clean Up Library"), row("Quick actions"));
-        assert!(
-            (clean.center().y - menu.center().y).abs() < 12.0 && menu.max.x < size[0],
-            "one row at {size:?}: {clean:?} {menu:?}"
-        );
+        // Identify Games keeps its place beside it, all on one row.
+        for rect in [row("Search for Games"), row("Identify Games"), clean] {
+            assert!(
+                (rect.center().y - menu.center().y).abs() < 12.0 && rect.max.x < menu.min.x,
+                "one row at {size:?}: {rect:?} {menu:?}"
+            );
+        }
+        assert!(menu.max.x < size[0], "{size:?}: {menu:?}");
         click_at(&context, &mut app, size, clean.center());
         assert!(library_cleanup_ui::is_open(), "{size:?}");
         let from_library = shown(&context, &mut app, size);
