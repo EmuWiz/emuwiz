@@ -953,6 +953,33 @@ fn a_persons_check_gives_up_a_count_under_way_and_the_count_starts_again_after_i
 }
 
 #[test]
+fn the_saved_figure_is_shown_only_for_the_library_state_it_was_counted_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stamp) = (
+        dir.path().join("count.json"),
+        dir.path().join("count.state"),
+    );
+    let counts = CollectionCounts::default();
+    assert!(
+        load_last_count_at(&path, &stamp, Some(5)).is_none(),
+        "none yet"
+    );
+    save_last_count_at(&counts, &path, &stamp, Some(5));
+    assert!(load_last_count_at(&path, &stamp, Some(5)).is_some());
+    assert!(
+        load_last_count_at(&path, &stamp, Some(6)).is_none(),
+        "the library was written to since (a relink, a pass): counting again"
+    );
+    assert!(
+        load_last_count_at(&path, &stamp, None).is_none(),
+        "a library whose state cannot be read is never taken as unchanged"
+    );
+    // A later count that cannot be stamped leaves no stamp behind.
+    save_last_count_at(&counts, &path, &stamp, None);
+    assert!(load_last_count_at(&path, &stamp, Some(5)).is_none());
+}
+
+#[test]
 fn a_profile_that_has_not_scanned_is_not_a_problem_but_a_lost_library_is() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("library.sqlite3");

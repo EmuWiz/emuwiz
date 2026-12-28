@@ -64,6 +64,12 @@ pub(super) fn is_open() -> bool {
     STATE.with_borrow(|state| !matches!(state.stage, Stage::Closed))
 }
 
+/// Whether Clean Up is reading or changing the library now (its summary, the
+/// plan, the clean-up or its Undo): a person's own work.
+pub(super) fn working() -> bool {
+    STATE.with_borrow(|state| state.job.is_some())
+}
+
 /// Closed again for the next test on the same thread.
 #[cfg(test)]
 pub(super) fn reset() {
