@@ -37,6 +37,8 @@ fn simple(context: &egui::Context) -> App {
 /// Opens `entry` the way its sidebar row does: its route, or the All Tools
 /// browser. A disabled entry opens nothing.
 fn open(app: &mut App, entry: Entry) {
+    // One thing at a time: the clean-up window is closed before going on.
+    library_cleanup_ui::reset();
     match (entry.target)() {
         NavTarget::Route(route) => {
             app.simple.all_tools = false;
@@ -2452,6 +2454,20 @@ fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() 
     ));
     assert_eq!(app.router.current, Route::Home, "the page stays");
     let from_sidebar = shown(&context, &mut app, DESKTOP);
+    // Going to another page with the window open: that page is what is lit,
+    // so its row is brought into view.
+    app.router.current = Destination::Enhance.route().unwrap();
+    frame(&context, &mut app, SMALL);
+    frame(&context, &mut app, SMALL);
+    assert!(library_cleanup_ui::is_open());
+    let row = row_rect(
+        &context,
+        nav_groups::entry_for(&app.router.current).unwrap(),
+    );
+    assert!(
+        list_clip(&context).expand(0.5).contains_rect(row),
+        "{row:?}"
+    );
 
     // The Library's button, at the size EmuWiz opens with and larger.
     for size in [[1280.0, 820.0], [1366.0, 768.0], [1920.0, 1080.0]] {

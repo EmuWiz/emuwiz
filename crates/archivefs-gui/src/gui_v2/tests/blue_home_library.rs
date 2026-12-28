@@ -629,7 +629,7 @@ fn browse_play_shows_no_developer_placeholder_filters() {
     assert!(!strings.iter().any(|s| s.contains("Proposed")));
     assert!(!strings.iter().any(|s| s.contains("does not keep yet")));
     // The four readiness views are all offered.
-    for label in ["All", "Ready", "Needs attention", "Not checked"] {
+    for label in ["All", "Ready", "Needs attention", "Launch not checked"] {
         assert!(has(&strings, label), "{label} missing: {strings:?}");
     }
     // Needs attention is still a working filter.
@@ -641,12 +641,12 @@ fn browse_play_shows_no_developer_placeholder_filters() {
         .center();
     click(&context, &mut app, DESKTOP, attention);
     assert_eq!(app.filter.readiness, ReadinessFilter::NeedsAttention);
-    // Not checked is selectable from the same row and Ready fits beside it.
+    // Launch not checked is selectable from the same row and Ready fits beside it.
     let layout = frame(&context, &mut app, DESKTOP);
-    let not_checked = text_bounds(&layout, "Not checked")
+    let not_checked = text_bounds(&layout, "Launch not checked")
         .into_iter()
         .next()
-        .expect("Not checked")
+        .expect("Launch not checked")
         .center();
     click(&context, &mut app, DESKTOP, not_checked);
     assert_eq!(app.filter.readiness, ReadinessFilter::NotChecked);
@@ -666,10 +666,12 @@ fn browse_play_readiness_control_fits_the_compact_window() {
         "readiness control outside the window: {rects:?}"
     );
     assert!(
-        text_bounds(&layout, "Not checked").is_empty(),
+        text_bounds(&layout, "Not checked").is_empty()
+            && text_bounds(&layout, "Launch not checked").is_empty(),
         "dropdown is closed"
     );
-    // Compact desktop and wide: all four choices side by side in the window.
+    // Compact desktop and wide: all four choices side by side in the window,
+    // the last with its short name.
     let layout = frame(&context, &mut app, COMPACT);
     for label in ["All", "Ready", "Needs attention", "Not checked"] {
         let rects = text_bounds(&layout, label);

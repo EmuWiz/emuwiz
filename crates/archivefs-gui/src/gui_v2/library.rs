@@ -1708,6 +1708,14 @@ impl ReadinessFilter {
             Self::NotChecked => "Launch not checked",
         }
     }
+
+    /// For a filter row too narrow for `label`; its hint says "launch".
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::NotChecked => "Not checked",
+            other => other.label(),
+        }
+    }
 }
 
 impl Filter {

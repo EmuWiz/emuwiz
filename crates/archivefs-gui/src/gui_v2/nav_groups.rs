@@ -501,6 +501,26 @@ fn row_id(group: NavGroup, id: &str) -> egui::Id {
     egui::Id::new(("v2_nav_entry", group.key(), id))
 }
 
+/// Library Cleanup is lit while its window is open over the page it was opened
+/// on. Going to another page lights that page, even with the window still open.
+fn with_cleanup_window(
+    ctx: &egui::Context,
+    page: Option<&'static NavEntry>,
+) -> Option<&'static NavEntry> {
+    let id = egui::Id::new("library-cleanup-opened-over");
+    let here = page.map(|page| page.id);
+    if !super::library_cleanup_ui::is_open() {
+        ctx.data_mut(|data| data.remove::<Option<&'static str>>(id));
+        return page;
+    }
+    let over = ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || here));
+    if over == here {
+        entry("library-cleanup")
+    } else {
+        page
+    }
+}
+
 /// The grouped sidebar. Scrolls on its own (the footer stays put); a group
 /// header collapses its group; the star on a row pins it to the top. In the
 /// narrow rail only the icons show.
@@ -512,13 +532,12 @@ pub(super) fn show_grouped_sidebar(
     rail: bool,
     state: &mut NavState,
 ) -> Option<NavChoice> {
-    let selected = if super::library_cleanup_ui::is_open() {
-        entry("library-cleanup")
-    } else if browser_open {
+    let page = if browser_open {
         entry("all-tools")
     } else {
         entry_for(current)
     };
+    let selected = with_cleanup_window(ui.ctx(), page);
     let mut chosen = None;
     if rail {
         ui.vertical_centered(|ui| match mascot {

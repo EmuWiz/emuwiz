@@ -1743,17 +1743,30 @@ impl App {
             measure("Clear") + gap
         };
         let blue = theme::blue_profile(ui);
-        let attention = if blue {
-            ReadinessFilter::ALL
-                .iter()
-                .map(|filter| measure(filter.label()) - pad + 2.0 * READINESS_BUTTON_PAD + 2.0)
-                .sum::<f32>()
-                + gap
-        } else {
-            0.0
+        let attention = |label: fn(ReadinessFilter) -> &'static str| {
+            if blue {
+                ReadinessFilter::ALL
+                    .iter()
+                    .map(|filter| measure(label(*filter)) - pad + 2.0 * READINESS_BUTTON_PAD + 2.0)
+                    .sum::<f32>()
+                    + gap
+            } else {
+                0.0
+            }
         };
         let available = ui.available_width();
-        let room = available - switch - clear - attention - gap;
+        let room_beside = |label: fn(ReadinessFilter) -> &'static str| {
+            available - switch - clear - attention(label) - gap
+        };
+        // The four choices stay side by side with the short name where the
+        // full one would turn them into a dropdown (1024 wide).
+        let choice_label: fn(ReadinessFilter) -> &'static str =
+            if room_beside(ReadinessFilter::label) < SEARCH_MIN_WIDTH {
+                ReadinessFilter::short_label
+            } else {
+                ReadinessFilter::label
+            };
+        let room = room_beside(choice_label);
         let search = room.min(300.0);
         let stacked = search < SEARCH_MIN_WIDTH;
         // On one row a longer artwork label may take width from the search,
@@ -1815,7 +1828,7 @@ impl App {
                 for choice in ReadinessFilter::ALL {
                     if ui
                         .add(toggle_button(
-                            choice.label(),
+                            choice_label(choice),
                             this.filter.readiness == choice,
                         ))
                         .on_hover_text(readiness_filter_hint(choice))
