@@ -55,7 +55,7 @@ fn installed(source: &str, digest: &str) -> InstalledList {
     }
 }
 
-fn source_of(database: &Database, archive: i64) -> (String, String) {
+fn source_of(database: &Database, archive: i64) -> (String, Option<String>) {
     database
         .connection
         .query_row(
@@ -77,7 +77,10 @@ fn a_pack_update_with_the_same_list_content_keeps_every_result() {
         .unwrap();
     assert_eq!(report.relinked, 2);
     for id in &ids {
-        assert_eq!(source_of(&database, *id), (NEW.into(), NEW.into()));
+        assert_eq!(
+            source_of(&database, *id),
+            (NEW.to_string(), Some(NEW.to_string()))
+        );
     }
     // The replaced rows stay in the history, naming the earlier id.
     let kept: i64 = database
@@ -132,4 +135,66 @@ fn a_result_still_installed_or_already_present_is_not_touched() {
         .unwrap();
     assert_eq!((report.relinked, report.already_there), (0, 1));
     assert_eq!(source_of(&database, ids[0]).0, NEW);
+}
+
+#[test]
+fn a_moved_result_keeps_the_file_state_it_was_saved_with_so_a_changed_game_still_needs_a_check() {
+    // Currentness of a result also rests on what was recorded of the game's
+    // file when it was read. The move must change the list's id and path and
+    // nothing else, so a game that changed since is still out of date.
+    let (mut database, ids) = library();
+    let facts = format!(
+        r#"{{"source":{{"source_id":"{OLD}","catalogue_sha256":"{SAME}","dat_path":"/gone/list.dat"}},"audit_file":{{"size_bytes":10,"modified":"then"}},"audited_hashes":{{"sha1":"abc","size_bytes":10}},"verification_state":{{"state":"verified_single_match"}}}}"#
+    );
+    database
+        .connection
+        .execute(
+            "INSERT INTO library_dat_identities \
+             (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+              facts_json, created_at, updated_at) \
+             VALUES (?1, ?2, 'verified_single_match', 'exhaustive', 'then', CAST(?3 AS BLOB), 'x', 'x')",
+            params![ids[0], OLD, facts],
+        )
+        .unwrap();
+    let rest = |database: &Database| -> (String, String, String) {
+        database
+            .connection
+            .query_row(
+                "SELECT json_remove(CAST(facts_json AS TEXT), '$.source.source_id', \
+                        '$.source.dat_path'), audited_at, verification_state \
+                 FROM library_dat_identities WHERE archive_id = ?1",
+                params![ids[0]],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+    let before = rest(&database);
+    database
+        .relink_results_to_unchanged_lists(&[installed(NEW, SAME)])
+        .unwrap();
+    assert_eq!(rest(&database), before);
+    assert_eq!(
+        source_of(&database, ids[0]),
+        (NEW.to_string(), Some(NEW.to_string()))
+    );
+}
+
+#[test]
+fn a_result_without_a_list_digest_is_never_moved() {
+    let (mut database, ids) = library();
+    database
+        .connection
+        .execute(
+            "INSERT INTO library_dat_identities \
+             (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+              facts_json, created_at, updated_at) \
+             VALUES (?1, ?2, 'verified_single_match', 'exhaustive', 'then', X'7B7D', 'x', 'x')",
+            params![ids[0], OLD],
+        )
+        .unwrap();
+    let report = database
+        .relink_results_to_unchanged_lists(&[installed(NEW, SAME)])
+        .unwrap();
+    assert_eq!((report.relinked, report.no_equal_list), (0, 1));
+    assert_eq!(source_of(&database, ids[0]).0, OLD);
 }
