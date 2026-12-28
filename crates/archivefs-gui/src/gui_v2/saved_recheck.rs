@@ -35,7 +35,7 @@ pub(super) const NOT_A_PROMISE: &str = "Verified means the file matches its cata
 pub(super) enum Message {
     Plan(Result<ReauditPlan, String>),
     Progress(ReauditProgress),
-    Done(Result<ReauditReport, String>, Arc<ReauditPlan>),
+    Done(Result<Box<ReauditReport>, String>, Arc<ReauditPlan>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -242,7 +242,7 @@ impl State {
             let result = run(&plan, &cancel, &move |p| {
                 let _ = progress.send(Message::Progress(p));
             });
-            let _ = sender.send(Message::Done(result, plan));
+            let _ = sender.send(Message::Done(result.map(Box::new), plan));
         });
     }
 
@@ -374,7 +374,7 @@ impl State {
                     self.stage = match result {
                         Ok(report) => {
                             self.saved = report.saved > 0;
-                            Stage::Finished(Box::new(report), plan)
+                            Stage::Finished(report, plan)
                         }
                         Err(error) => Stage::CouldNotComplete(error),
                     };
