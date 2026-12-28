@@ -5042,6 +5042,10 @@ impl eframe::App for App {
             log::debug!("gui_v2 library: reload asked by {}", reasons.join(", "));
         }
         let reload_library = !reasons.is_empty();
+        // Rename Games follows whatever saved something, on its own.
+        if self.auto_identify.take_set_saved() || reload_library {
+            self.rename_rule.saved_checks_changed();
+        }
 
         if self.library_reload_due(reload_library) {
             self.load(false);

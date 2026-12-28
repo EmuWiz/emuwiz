@@ -646,6 +646,8 @@ pub(super) struct RuleState {
     permissions: permissions::PermissionCheck,
     /// "Check these games": the games the catalogue cannot name yet.
     check_games: check_games::CheckGames,
+    /// Rows that follow the saved checks by themselves.
+    refresh: refresh::Refresh,
     rechecking: Option<Receiver<(std::path::PathBuf, Result<CandidateName, String>)>>,
     repreview: bool,
     /// When the rows on show were previewed: Apply refuses an older preview.
@@ -783,6 +785,11 @@ impl RuleState {
     }
 
     pub fn busy(&self) -> bool {
+        self.busy_with_other_work() || self.refresh.asked()
+    }
+
+    /// Busy with anything but bringing rows up to date.
+    fn busy_with_other_work(&self) -> bool {
         self.previewing.is_some()
             || self.applying.is_some()
             || self.resume.busy()
@@ -819,6 +826,7 @@ impl RuleState {
     pub fn start_preview(&mut self, games: Vec<RuleGame>) {
         self.message = None;
         self.rows.clear();
+        self.begin_whole_preview();
         let (database, _, saves) = match self.locations() {
             Ok(paths) => paths,
             Err(reason) => {
@@ -929,6 +937,7 @@ impl RuleState {
             }
             return;
         }
+        self.forget_refresh();
         let excluded = std::mem::take(&mut self.excluded);
         let mut rows = std::mem::take(&mut self.rows);
         rows.retain(|row| !excluded.contains(&row.source));
@@ -969,14 +978,17 @@ impl RuleState {
     pub fn poll(&mut self) -> Option<Vec<std::path::PathBuf>> {
         if let Some(result) = self.check_games.poll() {
             match result {
-                // The same games, the same choices: only the names are new.
-                Ok(_) => {
-                    let games = self.last_games.clone();
-                    self.start_preview(games);
+                // The same games, the same choices: only the names of the
+                // games just checked are new.
+                Ok(checked) => self.refresh_checked(checked),
+                Err(reason) => {
+                    self.message = Some(reason);
+                    // What it saved before it failed counts.
+                    self.saved_checks_changed();
                 }
-                Err(reason) => self.message = Some(reason),
             }
         }
+        self.poll_refresh();
         if let Some(line) = self.poll_permissions() {
             self.message = Some(line);
         }
@@ -1008,7 +1020,11 @@ impl RuleState {
                     self.revalidating = None;
                     self.message = Some("Preview cancelled. Nothing was changed.".into());
                 }
-                self.control = None;
+                let marks = self.control.take().and_then(|control| {
+                    let mut marks = control.marks.lock().ok()?;
+                    Some(std::mem::take(&mut *marks))
+                });
+                self.whole_preview_done(marks.unwrap_or_default());
                 self.previewed_at = Some(std::time::Instant::now());
                 self.previewing = None;
                 if let Some(before) = self.revalidating.take() {
@@ -1726,6 +1742,11 @@ impl App {
         }
         self.rename_rule.mascot = self.imagery.mascot(ui.ctx()).map(|texture| texture.id());
         self.rename_rule.library_loading = self.load_job.is_some();
+        self.rename_rule.refresh_while_shown();
+        if self.rename_rule.refresh.pending() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let ids = std::mem::take(&mut self.rename_rule.art_ids);
         let artwork = &mut self.artwork;
         let imagery = &mut self.imagery;
@@ -2136,6 +2157,9 @@ mod catalogue_route;
 mod check_games;
 pub(in crate::gui_v2) mod other_system;
 mod permissions;
+mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 pub(super) mod resume;
 #[cfg(test)]
 mod resume_tests;

@@ -1325,6 +1325,16 @@ fn a_game_in_no_list_is_answered_until_its_file_or_a_list_changes() {
     );
     assert_eq!(answered(10), None, "a verified game");
     assert_eq!(answered(12), None, "a game without a system");
+    // The same for a whole list of games at once.
+    let settled = crate::dat::bulk_verify::settled_before(
+        &f.db,
+        &[10, 11, 12, 14].into(),
+        inputs_for(&registry, &f),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let none = crate::dat::bulk_verify::GameVerdict::NoMatchInInstalled;
+    assert_eq!(settled, [(11, none.clone()), (14, none)].into());
 
     // One of the two lists is updated: the other system's answer still holds.
     let list = f.dir.path().join("gb-two.dat");

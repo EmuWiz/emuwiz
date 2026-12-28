@@ -289,6 +289,9 @@ fn progress_is_shown_while_a_pass_runs() {
         "{}",
         state.status_line()
     );
+    // A page that lists games hears of them before the pass has ended.
+    assert!(state.take_set_saved() && !state.take_set_saved());
+    assert!(state.busy());
     go.send(()).unwrap();
     while state.busy() {
         std::thread::sleep(Duration::from_millis(5));

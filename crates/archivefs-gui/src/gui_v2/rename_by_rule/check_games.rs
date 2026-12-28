@@ -241,8 +241,7 @@ impl CheckGames {
             .map(|(_, summary)| summary)
     }
 
-    /// Test seam: what a check found for one game.
-    #[cfg(test)]
+    /// What a check, now or earlier, found for one game.
     pub fn set_outcome(&mut self, path: PathBuf, outcome: GameOutcome) {
         self.outcomes.insert(path, outcome);
     }
@@ -286,8 +285,8 @@ impl CheckGames {
         });
     }
 
-    /// `Some(result)` once, when the worker has finished.
-    pub fn poll(&mut self) -> Option<Result<Summary, String>> {
+    /// The games that were checked, once, when the worker has finished.
+    pub fn poll(&mut self) -> Option<Result<Vec<PathBuf>, String>> {
         let running = self.running.as_ref()?;
         let result = match running.receiver.try_recv() {
             Ok(result) => result,
@@ -310,7 +309,7 @@ impl CheckGames {
             }
             self.summary = scope.map(|scope| (scope, summary.clone()));
         }
-        Some(result)
+        Some(result.map(|_| asked.unwrap_or_default()))
     }
 }
 

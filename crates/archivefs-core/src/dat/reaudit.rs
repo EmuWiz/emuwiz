@@ -34,7 +34,7 @@ use crate::database::SavedDatEvidenceStatus;
 use crate::safe_read::TrustedRoots;
 
 mod answered;
-pub use answered::{AnsweredBefore, answered_before};
+pub use answered::{AnsweredBefore, AnsweredLookup, answered_before};
 
 /// One saved row that needs checking again.
 #[derive(Clone, Debug, PartialEq, Eq)]

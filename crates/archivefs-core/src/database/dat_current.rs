@@ -1177,6 +1177,55 @@ impl Database {
             .map_err(|error| db_error("failed to read DAT re-check notes", error))
     }
 
+    /// A mark of everything saved about the game's catalogue checks (and the
+    /// system it is checked as). It differs when any of that changed, so a page
+    /// can tell which of its games were checked since it last looked.
+    pub fn dat_evidence_mark(&self, archive_id: i64) -> Result<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut mark = std::collections::hash_map::DefaultHasher::new();
+        for (part, query) in [
+            "SELECT dat_source_id, verification_state, audited_at, updated_at, \
+                    CAST(revision_marked_stale AS TEXT) \
+             FROM library_dat_identities WHERE archive_id = ?1 ORDER BY dat_source_id",
+            "SELECT dat_source_id, attempted_at, reason, catalogue_sha256, NULL \
+             FROM dat_recheck_attempts WHERE archive_id = ?1 ORDER BY dat_source_id",
+            "SELECT set_sha256, checked_at, NULL, NULL, NULL \
+             FROM dat_catalogue_set_no_matches WHERE archive_id = ?1",
+            "SELECT platform, NULL, NULL, NULL, NULL \
+             FROM platform_assignments WHERE archive_id = ?1 AND is_current = 1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let failed =
+                |error| db_error("failed to read what is saved about a game's checks", error);
+            let mut statement = self.connection.prepare_cached(query).map_err(failed)?;
+            let mut rows = statement.query(params![archive_id]).map_err(failed)?;
+            while let Some(row) = rows.next().map_err(failed)? {
+                part.hash(&mut mark);
+                for column in 0..5 {
+                    row.get::<_, Option<String>>(column)
+                        .map_err(failed)?
+                        .hash(&mut mark);
+                }
+            }
+        }
+        Ok(mark.finish())
+    }
+
+    /// [`Self::dat_evidence_mark`] of the library games at `paths`.
+    pub fn dat_evidence_marks(&self, paths: &[PathBuf]) -> Result<HashMap<PathBuf, u64>> {
+        self.with_path_lookup(|| {
+            let mut marks = HashMap::with_capacity(paths.len());
+            for path in paths {
+                if let Some(id) = self.find_archive_id_by_absolute_path(path)? {
+                    marks.insert(path.clone(), self.dat_evidence_mark(id)?);
+                }
+            }
+            Ok(marks)
+        })?
+    }
+
     /// How many replaced evidence rows are kept for the record.
     pub fn replaced_dat_evidence_count(&self) -> Result<u64> {
         self.connection

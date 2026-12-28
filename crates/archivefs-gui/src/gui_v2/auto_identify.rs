@@ -216,6 +216,8 @@ pub(super) struct State {
     extras_applied: Vec<(String, String)>,
     /// The library or the results changed since the last count.
     counts_stale: bool,
+    /// A running pass saved some games.
+    set_saved: bool,
     /// Which catalogues are without a system, as the catalogue page last said.
     lists_seen: Option<u64>,
     /// How often the catalogues changed, and how often something else loaded
@@ -251,6 +253,7 @@ impl Default for State {
             cancel: None,
             others_busy: Arc::new(AtomicBool::new(false)),
             plans: Arc::default(),
+            set_saved: false,
             saved: false,
             own_reload: false,
             was_loading: false,
@@ -311,6 +314,12 @@ impl State {
         let saved = std::mem::take(&mut self.saved);
         self.own_reload |= saved;
         saved
+    }
+
+    /// Whether a running pass saved some games since this was last asked: a
+    /// page that lists games need not wait for the end of the pass.
+    pub(super) fn take_set_saved(&mut self) -> bool {
+        std::mem::take(&mut self.set_saved)
     }
 
     /// When the application must look again by itself, with no input: soon
@@ -947,6 +956,7 @@ impl State {
                     ambiguous,
                     not_checked,
                 })) => {
+                    self.set_saved |= verified + no_match + ambiguous + not_checked > 0;
                     if let Some(running) = &mut self.running {
                         running.done += verified + no_match + ambiguous + not_checked;
                     }
