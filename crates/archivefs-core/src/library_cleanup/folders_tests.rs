@@ -338,6 +338,8 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
     assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
 
     // With the empty folders too: gone, and back after Undo.
+    // The same records again: their receipt is named by the second.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
     let list = look(&lib.db, &lib.places);
     let done = clean_up_everything(
         &mut lib.db,
