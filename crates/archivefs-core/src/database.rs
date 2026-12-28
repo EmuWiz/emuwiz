@@ -13383,13 +13383,53 @@ fn scan_and_persist_folders_transaction(
                         scummvm_report
                             .damaged_games
                             .extend(damaged.games.iter().map(|(path, _)| path.clone()));
-                        let found_games: Vec<(PathBuf, Option<String>)> = found
+                        // A fallback match the folder's own marker agrees with
+                        // is listed as a game ScummVM recognised by file names
+                        // (never Verified); every other one stays reported only.
+                        let (confirmed_fallbacks, other_fallbacks): (Vec<_>, Vec<_>) =
+                            found.unknown_variants.into_iter().partition(|game| {
+                                !is_copy(&game.path)
+                                    && crate::scummvm_detection::fallback_confirmed_by_marker(
+                                        &game.path, &game.game,
+                                    )
+                            });
+                        found.unknown_variants = other_fallbacks;
+                        let found_games: Vec<(PathBuf, Option<String>, String, bool)> = found
                             .games
                             .into_iter()
-                            .map(|game| (game.path, game.game.description))
-                            .filter(|(path, _)| !is_copy(path))
-                            .chain(damaged.games)
+                            .filter(|game| !is_copy(&game.path))
+                            .map(|game| {
+                                (
+                                    game.path,
+                                    game.game.description,
+                                    format!("{}:{}", game.game.engine_id, game.game.game_id),
+                                    false,
+                                )
+                            })
+                            .chain(confirmed_fallbacks.into_iter().map(|game| {
+                                (
+                                    game.path,
+                                    game.game.description,
+                                    format!("{}:{}", game.game.engine_id, game.game.game_id),
+                                    true,
+                                )
+                            }))
+                            .chain(
+                                damaged
+                                    .games
+                                    .into_iter()
+                                    .map(|(path, title)| (path, title, String::new(), false)),
+                            )
                             .collect();
+                        // The same game held in more than one folder: those rows
+                        // keep the variant note in their title.
+                        let mut game_counts: std::collections::HashMap<String, usize> =
+                            std::collections::HashMap::new();
+                        for (_, _, id, _) in &found_games {
+                            if !id.is_empty() {
+                                *game_counts.entry(id.clone()).or_default() += 1;
+                            }
+                        }
                         scummvm_report.identical_copies.extend(copies);
                         // A row EmuWiz cannot read may be a game: said so, and
                         // ScummVM rows of this source are kept from Missing.
@@ -13407,11 +13447,17 @@ fn scan_and_persist_folders_transaction(
                         scummvm_report
                             .unknown_variants
                             .extend(found.unknown_variants.into_iter().map(|game| game.path));
-                        for (game_path, title) in found_games {
+                        for (game_path, title, game_id, fallback) in found_games {
+                            let keep_variant = !game_id.is_empty()
+                                && game_counts.get(&game_id).is_some_and(|n| *n > 1);
                             if let Some(archive) = Archive::from_scummvm_directory(
                                 &game_path,
                                 &folder.path,
                                 title.as_deref(),
+                                crate::ScummVmRowKind {
+                                    fallback,
+                                    keep_variant,
+                                },
                             ) {
                                 scummvm_report.games_found += 1;
                                 // The folder is one game; media the file scanner
