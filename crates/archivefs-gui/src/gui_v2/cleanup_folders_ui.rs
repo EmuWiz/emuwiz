@@ -627,7 +627,7 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
                         ui.strong(row.folder.display().to_string());
                         let mut line = kind_text(&row.kind);
                         if let Some(to) = &row.moved_to {
-                            line.push_str(&format!(" · moved to {}", to.display()));
+                            line.push_str(&format!(" · may have moved to {}", to.display()));
                         }
                         if !row.is_empty_folder() {
                             line.push_str(&format!(
