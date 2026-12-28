@@ -585,6 +585,11 @@ pub(super) struct RuleState {
     entering: Option<String>,
     /// What the person pressed in a system's box, for the app to do.
     pub(super) route_asked: Option<catalogue_route::RouteAction>,
+    /// What the person pressed in "Why nothing is ready", for the app to do.
+    pub(super) why_asked: Option<why_not_ready::WhyAction>,
+    /// Games in scope whose file is no longer at their place (marked
+    /// missing): counted apart from the games needing work.
+    pub(super) gone: std::collections::HashSet<std::path::PathBuf>,
     /// A game's system move (or its Undo) the person asked for on its row.
     pub(super) system_asked: Option<other_system::SystemAsk>,
     /// Games moved to another system from their row, and to which: the row
@@ -1575,6 +1580,16 @@ impl App {
         }
     }
 
+    /// The games in scope whose file is marked missing from its place.
+    fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
+        self.rule_game_ids()
+            .into_values()
+            .filter_map(|id| self.library.game(id))
+            .filter(|game| game.archive.last_verified_missing_at.is_some())
+            .map(|game| game.archive.absolute_path.clone())
+            .collect()
+    }
+
     fn rule_game_ids(&self) -> std::collections::HashMap<std::path::PathBuf, i64> {
         let ids: Vec<i64> = match self.canonical_organisation.scope() {
             Some(OrganisationScope::Games { games, .. })
@@ -1594,6 +1609,7 @@ impl App {
         let games = self.rule_games();
         if !games.is_empty() {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.gone = self.rule_games_gone();
             self.rename_rule.start_preview(games);
         }
     }
@@ -1745,6 +1761,9 @@ impl App {
         self.rename_rule.art_ids = ids;
         if let Some(asked) = self.rename_rule.route_asked.take() {
             self.rename_route(asked);
+        }
+        if let Some(asked) = self.rename_rule.why_asked.take() {
+            self.rename_why(asked, ui.ctx());
         }
         if let Some(asked) = self.rename_rule.system_asked.take() {
             use other_system::SystemAsk;
@@ -2084,6 +2103,42 @@ impl super::App {
         }
     }
 
+    /// What the person pressed in "Why nothing is ready".
+    fn rename_why(&mut self, asked: why_not_ready::WhyAction, context: &egui::Context) {
+        use why_not_ready::WhyAction;
+        match asked {
+            WhyAction::Route(route) => self.rename_route(route),
+            WhyAction::CleanUp => super::cleanup_folders_ui::open(context),
+            WhyAction::UseList { platform, list } => {
+                let outcome = self.use_list_for_system(&list, &platform);
+                match outcome {
+                    Ok(words) => {
+                        self.rename_rule.message =
+                            Some(format!("{words} DAT Catalogues can take this choice back."));
+                        self.rename_rule.recheck_system(&platform);
+                    }
+                    Err(why) => self.rename_rule.message = Some(why),
+                }
+            }
+        }
+    }
+
+    /// The person's choice of an installed list for a system, through the
+    /// catalogue page's own writer (the same save and take-back as there).
+    /// It marks nothing verified: the games are checked against it after.
+    fn use_list_for_system(&mut self, list: &str, platform: &str) -> Result<String, String> {
+        if let Some(workflows) = self.native_workflows.as_mut() {
+            workflows
+                .app
+                .ensure_dat_sources_page_loaded()
+                .map_err(|error| format!("Not saved: {error}"))?;
+        }
+        let page = self
+            .catalogue_page()
+            .ok_or_else(|| "Not saved: the catalogue list is not available now.".to_owned())?;
+        page.assign_named_list(list, platform)
+    }
+
     /// Every frame on Rename Games: a finished download joins the catalogue
     /// list.
     fn poll_rename_list(&mut self, context: &egui::Context) {
@@ -2142,6 +2197,7 @@ mod resume_tests;
 mod suggestions;
 pub(super) mod titles;
 mod view;
+mod why_not_ready;
 pub(super) use view::{setup_open, show_rule_card};
 
 #[cfg(test)]

@@ -7786,6 +7786,36 @@ impl DatSourcesPageState {
         }
     }
 
+    /// [`Self::assign_platform_now`] for the saved list shown as
+    /// `display_name` (Rename Games's "Use it"): refused when no saved list,
+    /// or more than one, has that name. Take it back with an empty system.
+    pub(crate) fn assign_named_list(
+        &mut self,
+        display_name: &str,
+        platform: &str,
+    ) -> Result<String, String> {
+        let ids: Vec<String> = self
+            .saved
+            .entries()
+            .iter()
+            .filter(|entry| entry.display_name == display_name)
+            .map(|entry| entry.id.clone())
+            .collect();
+        match ids.as_slice() {
+            [id] => {
+                let id = id.clone();
+                self.note_before_choice(&id);
+                self.assign_platform_now(&id, platform, false)
+            }
+            [] => Err(format!(
+                "Not saved: no catalogue named {display_name} is in your setup."
+            )),
+            _ => Err(format!(
+                "Not saved: more than one catalogue is named {display_name}; choose it in DAT Catalogues."
+            )),
+        }
+    }
+
     /// Saves only `id`'s system assignment, through the same registry writer
     /// as Save. Refuses an unknown system, a catalogue not yet saved, or one
     /// already assigned to another system unless `replaces`; on any failure

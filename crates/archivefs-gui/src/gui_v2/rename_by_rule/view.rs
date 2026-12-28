@@ -917,6 +917,12 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 .color(blue::SECONDARY_TEXT),
         );
     }
+    // Nothing ready: why, grouped by system and cause, each with its action.
+    if matches!(state.effective_kind(), super::RuleKind::Catalogue)
+        && let Some(asked) = super::why_not_ready::show(ui, state, busy)
+    {
+        state.why_asked = Some(asked);
+    }
     // The way out of a dead end sits right under the line that names it:
     // first each system whose list is known by name, then any other.
     if matches!(state.effective_kind(), super::RuleKind::Catalogue)
