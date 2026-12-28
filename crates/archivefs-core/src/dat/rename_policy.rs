@@ -31,12 +31,38 @@ pub const KEEPS_ITS_NAME: &str = "Title only, the file keeps its name";
 pub const KEEPS_ITS_NAME_WHY: &str =
     "EmuWiz does not rename 7z and RAR files yet; only the title EmuWiz shows can change";
 
+/// Why the program file of a game kept as a folder does not get another name.
+pub const FIXED_NAME_WHY: &str = "this is the program file inside a game's own folder, and the game only starts under that name; only the title EmuWiz shows can change";
+
+/// Whether `name` is a file a console looks for by exactly that name inside a
+/// game's folder: the Xbox and Xbox 360 program, the PSP, PS3 and PS4 one, and
+/// the file that describes the game.
+#[must_use]
+pub fn name_is_fixed(name: &str) -> bool {
+    [
+        "default.xbe",
+        "default.xex",
+        "eboot.pbp",
+        "eboot.bin",
+        "param.sfo",
+    ]
+    .iter()
+    .any(|fixed| name.eq_ignore_ascii_case(fixed))
+}
+
+fn path_name_is_fixed(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(name_is_fixed)
+}
+
 /// How a file's name may be treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamePolicy {
     /// The file may get another name (a ZIP, a loose file, anything not a 7z or RAR).
     MayRename,
-    /// A 7z or RAR archive, or a part of one: the name stays; the title may change.
+    /// A 7z or RAR archive, or a part of one, or a game's program file with a
+    /// fixed name: the name stays; the title may change.
     KeepsItsName,
 }
 
@@ -83,7 +109,7 @@ pub fn name_policy_by_name(path: &Path) -> NamePolicy {
     if path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(name_says_7z_or_rar)
+        .is_some_and(|name| name_says_7z_or_rar(name) || name_is_fixed(name))
     {
         NamePolicy::KeepsItsName
     } else {
@@ -94,6 +120,9 @@ pub fn name_policy_by_name(path: &Path) -> NamePolicy {
 /// [`name_policy_by_name`] as the words a refusal carries.
 #[must_use]
 pub fn keeps_its_name_by_name(path: &Path) -> Option<&'static str> {
+    if path_name_is_fixed(path) {
+        return Some(FIXED_NAME_WHY);
+    }
     (name_policy_by_name(path) == NamePolicy::KeepsItsName).then_some(KEEPS_ITS_NAME_WHY)
 }
 
@@ -105,7 +134,7 @@ pub fn name_policy(path: &Path) -> NamePolicy {
     let by_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(name_says_7z_or_rar);
+        .is_some_and(|name| name_says_7z_or_rar(name) || name_is_fixed(name));
     // A file that cannot be opened (drive away, no permission) cannot be
     // proved to be a ZIP either: a ".zip" name is not trusted then, so the
     // file keeps its name (it could not be renamed safely anyway).
@@ -123,6 +152,9 @@ pub fn name_policy(path: &Path) -> NamePolicy {
 /// [`name_policy`] as the words a refusal carries, `None` when the file may be renamed.
 #[must_use]
 pub fn keeps_its_name(path: &Path) -> Option<&'static str> {
+    if path_name_is_fixed(path) {
+        return Some(FIXED_NAME_WHY);
+    }
     if name_policy(path) != NamePolicy::KeepsItsName {
         return None;
     }
@@ -266,6 +298,27 @@ mod tests {
             name_policy_by_name_for(Path::new("/g/Game.7z"), Some("NES")),
             NamePolicy::KeepsItsName
         );
+    }
+
+    #[test]
+    fn a_games_program_file_keeps_the_name_the_console_looks_for() {
+        for name in ["default.xbe", "Default.XEX", "EBOOT.PBP", "EBOOT.BIN"] {
+            let path = Path::new("/games/x/Made Up Game").join(name);
+            assert_eq!(name_policy_by_name(&path), NamePolicy::KeepsItsName);
+            assert_eq!(name_policy(&path), NamePolicy::KeepsItsName);
+            assert_eq!(keeps_its_name(&path), Some(FIXED_NAME_WHY));
+            assert_eq!(
+                keeps_its_name_by_name_for(&path, Some("Xbox")),
+                Some(FIXED_NAME_WHY)
+            );
+        }
+        for name in ["Made Up Game.xbe", "default.iso", "Eboot Story.pbp"] {
+            assert_eq!(
+                name_policy_by_name(Path::new(name)),
+                NamePolicy::MayRename,
+                "{name}"
+            );
+        }
     }
 
     #[test]
