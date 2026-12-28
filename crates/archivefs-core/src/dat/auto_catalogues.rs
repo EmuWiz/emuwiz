@@ -6,7 +6,7 @@
 //!   the libretro mirror only, with the owner's approval of 2026-12-28).
 //!   redump.org itself is never fetched by EmuWiz. The Redump lists have
 //!   their own switch ([`AutoState::redump_enabled`]) and a bounded pace
-//!   ([`REDUMP_PER_RUN`], [`REDUMP_PAUSE`]);
+//!   ([`REDUMP_PER_RUN`], [`REDUMP_PAUSE_MILLIS`]);
 //! * the list is for a system the person owns, and the file formats it lists
 //!   overlap the formats the person's files of that system actually are (a
 //!   list of `.dim` disks is never added for a library of `.hdm` disks);
@@ -54,12 +54,15 @@ fn on() -> bool {
 pub const REDUMP_PER_RUN: usize = 3;
 
 /// The pause between two Redump downloads of one run: one list at a time,
-/// never a burst against the mirror. No pause when testing.
-pub const REDUMP_PAUSE: std::time::Duration = if cfg!(test) {
-    std::time::Duration::ZERO
-} else {
-    std::time::Duration::from_secs(5)
-};
+/// never a burst against the mirror. Ordinary tests run without it.
+const REDUMP_PAUSE_MILLIS: u64 = 5_000;
+
+static PAUSE_MILLIS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(if cfg!(test) { 0 } else { REDUMP_PAUSE_MILLIS });
+
+fn redump_pause() -> std::time::Duration {
+    std::time::Duration::from_millis(PAUSE_MILLIS.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Disc images and disc containers. A Redump list names the tracks of a disc
 /// (bin/cue, iso); a CHD, a CSO, a GDI set and the rest hold the same tracks,
@@ -834,7 +837,7 @@ fn run_lists(
                 continue;
             }
             if redump_tried > 0 {
-                std::thread::sleep(REDUMP_PAUSE);
+                std::thread::sleep(redump_pause());
             }
             redump_tried += 1;
         }
@@ -980,5 +983,7 @@ pub fn undo(state_path: &Path, registry_path: &Path, list_path: &Path, list_key:
     Undone { result, change }
 }
 
+#[cfg(test)]
+mod netproof;
 #[cfg(test)]
 mod tests;
