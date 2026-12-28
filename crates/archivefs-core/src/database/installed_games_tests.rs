@@ -517,6 +517,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // those sharing their file name or at an old place (they feed the relocation rows, where
     // an installed game is never on either side of a pair). None plans a change itself.
     ("database/folder_cleanup_reads.rs", 5),
+    // Clean Up Library's duplicate files, read only: the present files of the game folders in
+    // the settings (installed games left out by kind), never planning a change.
+    ("database/duplicate_files_reads.rs", 1),
     // Removing a source folder's records when the person chose it: the folder's own
     // records are selected and deleted by source_folder_id (installed games have their
     // own installer source, never a game folder); the other two are its test fixture.

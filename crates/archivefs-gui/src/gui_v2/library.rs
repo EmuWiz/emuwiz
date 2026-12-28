@@ -1328,6 +1328,13 @@ impl Library {
     }
     /// The number of records of a system, for a place that works on all of
     /// them on purpose: it says so when some are missing.
+    /// The system's games whose file is not marked missing, for Rename Games.
+    pub(super) fn present_of(&self, system: &str) -> String {
+        let all = self.platforms.get(system).copied().unwrap_or(0);
+        let missing = self.known_missing.get(system).copied().unwrap_or(0);
+        super::browse_play::thousands(all.saturating_sub(missing))
+    }
+
     pub(super) fn all_of(&self, system: &str) -> String {
         let all = self.platforms.get(system).copied().unwrap_or(0);
         let missing = self.known_missing.get(system).copied().unwrap_or(0);
@@ -1698,7 +1705,7 @@ impl ReadinessFilter {
             Self::All => "All",
             Self::Ready => "Ready",
             Self::NeedsAttention => "Needs attention",
-            Self::NotChecked => "Not checked",
+            Self::NotChecked => "Launch not checked",
         }
     }
 }

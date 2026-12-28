@@ -3714,7 +3714,9 @@ fn readiness_filter_hint(filter: ReadinessFilter) -> &'static str {
             "Games whose launch check has already passed. Select a game to check it."
         }
         ReadinessFilter::NeedsAttention => "Show only games that need attention.",
-        ReadinessFilter::NotChecked => "Games with no passed launch check yet.",
+        ReadinessFilter::NotChecked => {
+            "Games whose launch is not checked yet (this is not about verification)."
+        }
     }
 }
 
@@ -3813,7 +3815,7 @@ fn readiness_filter_note(
     checking: bool,
 ) -> Option<String> {
     let progress = format!(
-        "{checked} of {total} games checked so far. A game is checked when you select it, and most systems are also checked in the background as they scroll into view."
+        "{checked} of {total} games launch-checked so far. This is whether a game can start, not whether it is verified: a game is launch-checked when you select it, and most systems are also launch-checked in the background as they scroll into view."
     );
     let progress = if checking {
         format!("{progress} Checking more now…")
@@ -3823,13 +3825,13 @@ fn readiness_filter_note(
     match filter {
         ReadinessFilter::All => None,
         ReadinessFilter::Ready => Some(format!(
-            "{progress} Only checked games can appear here; the rest are Not checked."
+            "{progress} Only launch-checked games can appear here; the rest are Launch not checked."
         )),
         ReadinessFilter::NeedsAttention => Some(format!(
-            "{progress} This lists games flagged by the catalogue and checked games that are Not ready, with the reason. Games that are Not checked are not listed."
+            "{progress} This lists games flagged by the catalogue and launch-checked games that are Not ready, with the reason. Games whose launch is not checked are not listed."
         )),
         ReadinessFilter::NotChecked => Some(format!(
-            "{progress} Not checked only means no result yet, not a problem."
+            "{progress} Launch not checked only means no result yet, not a problem."
         )),
     }
 }

@@ -246,6 +246,118 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
     let _ = lib.root;
 }
 
+/// Clean Up Everything takes only what is certain: the three games moved by
+/// hand (matched by name and size) stay for the person, and one Undo puts
+/// back all it did.
+#[test]
+fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
+    let mut lib = reorganised_library();
+    fs::create_dir_all(lib.games.join("kept").join("left empty")).unwrap();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let digest_before = super::super::tests::content_digest(&lib.db);
+    let files_before = files_under(&lib.games);
+    let look = |db: &Database, places: &Places| {
+        folder_list_everywhere(db, &gate, places, &cancel, &|_| {}).unwrap()
+    };
+    let list = look(&lib.db, &lib.places);
+    let totals = list.everything(true);
+    assert_eq!(
+        totals,
+        EverythingTotals {
+            combine: 1,
+            missing: 2,
+            obsolete: 0,
+            // Not `empty`, which is directly in the game folder.
+            empty_folders: list.rows.iter().filter(|row| left_empty(row)).count(),
+            left_for_review: 3,
+            not_connected: 0,
+        }
+    );
+    assert!(totals.empty_folders >= 1);
+    assert_eq!(list.everything(false).empty_folders, 0);
+
+    // Records only.
+    let mut steps = Vec::new();
+    let done = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        false,
+        &mut |p| steps.push((p.step, p.done, p.total)),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(done.stopped, None);
+    assert_eq!(
+        (done.combined, done.retired, done.folders_removed),
+        (1, 2, 0)
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|(_, done, total)| done == total && *total == 1)
+    );
+    assert_eq!(records(&lib.db), 14);
+    assert_eq!(files_under(&lib.games), files_before);
+    assert!(lib.games.join("kept").join("left empty").is_dir());
+    let runs = folder_cleanups(lib.db.path());
+    assert_eq!(runs.len(), 1, "one History entry: {runs:?}");
+
+    // The possible moves are still there to look at, and are never "certain".
+    let left = look(&lib.db, &lib.places);
+    let now = left.everything(false);
+    assert_eq!((now.records(), now.left_for_review), (0, 3));
+    assert!(now.nothing_to_do());
+    let refused = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &left,
+        false,
+        &mut |_| {},
+        &cancel,
+    );
+    assert!(refused.is_err());
+    // The list from before no longer describes the library.
+    assert!(
+        clean_up_everything(
+            &mut lib.db,
+            &gate,
+            &lib.places,
+            &list,
+            false,
+            &mut |_| {},
+            &cancel,
+        )
+        .is_err()
+    );
+    assert_eq!(folder_cleanups(lib.db.path()).len(), 1);
+
+    undo_folder_cleanup(&mut lib.db, &lib.places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
+
+    // With the empty folders too: gone, and back after Undo.
+    // The same records again: their receipt is named by the second.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let list = look(&lib.db, &lib.places);
+    let done = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        true,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert!(!lib.games.join("kept").join("left empty").exists());
+    assert!(lib.games.join("empty").is_dir(), "a system folder may wait");
+    undo_folder_cleanup(&mut lib.db, &lib.places, &done.receipt, &cancel).unwrap();
+    assert!(lib.games.join("kept").join("left empty").is_dir());
+    assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
+}
+
 #[test]
 fn a_clean_up_stopped_after_its_first_part_is_listed_as_stopped_and_undone_exactly() {
     let mut lib = reorganised_library();
@@ -323,6 +435,7 @@ fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
         ..lib.places.clone()
     };
     let list = folder_list_everywhere(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
+    assert_eq!(list.everything(true).not_connected, 1);
     let away: Vec<&FolderRow> = list
         .rows
         .iter()
@@ -538,6 +651,39 @@ fn proven_moves_are_combined_by_themselves_after_a_scan_and_nothing_uncertain() 
 /// A copy that existed beside the old file (both seen in one scan) is a
 /// separate copy whose twin was deleted, not a move: never combined, even
 /// when EmuWiz's rename history names it.
+/// EmuWiz closed while an automatic run was combining: its receipt still
+/// says the part was only planned. History shows what was really combined
+/// (from the combine's own receipt) and that it did not finish, never the
+/// planned zero.
+#[test]
+fn history_says_what_an_interrupted_automatic_run_really_did() {
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let since = lib.db.last_scan_run_id_for_tests();
+    let done = reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.combined, 1);
+    // The receipt as a crash during the combine part leaves it.
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&done.receipt).unwrap()).unwrap();
+    json["combine"] = serde_json::json!(["planned", null, 0]);
+    json["stopped"] = serde_json::Value::Null;
+    std::fs::write(&done.receipt, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let runs = folder_cleanups(lib.db.path());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].combined, 1, "what the combine part really did");
+    assert!(
+        runs[0]
+            .stopped
+            .as_deref()
+            .is_some_and(|why| why.contains("did not finish")),
+        "{:?}",
+        runs[0].stopped
+    );
+}
+
 #[test]
 fn a_separate_copy_is_never_combined_as_a_move() {
     use std::fs;
@@ -717,6 +863,9 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     assert_eq!(gone.retire_count(), 6);
     // All six left at once: the confirmation says so.
     assert_eq!(gone.retired_whole_folder_loss, 6, "{:?}", gone.why_not);
+    // Cleaning up everything certain leaves them for the person.
+    let totals = list.everything(true);
+    assert_eq!((totals.records(), totals.left_for_review), (0, 6));
     let chosen = BTreeSet::from([gone.key.clone()]);
     let done = clean_up_folders(
         &mut db,
@@ -737,4 +886,71 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     );
     undo_folder_cleanup(&mut db, &places, &done.receipt, &cancel).unwrap();
     assert_eq!(super::super::tests::content_digest(&db), before);
+}
+
+#[test]
+fn a_folder_spread_over_many_places_names_none_of_them() {
+    use std::collections::BTreeMap;
+    let spread: BTreeMap<PathBuf, usize> = [
+        (PathBuf::from("/g/nes"), 40),
+        (PathBuf::from("/g/snes"), 35),
+        (PathBuf::from("/g/gba"), 30),
+    ]
+    .into();
+    assert_eq!(super::main_destination(&spread), None);
+    let mostly: BTreeMap<PathBuf, usize> =
+        [(PathBuf::from("/g/nes"), 40), (PathBuf::from("/g/snes"), 3)].into();
+    assert_eq!(
+        super::main_destination(&mostly),
+        Some(PathBuf::from("/g/nes"))
+    );
+    assert_eq!(super::main_destination(&BTreeMap::new()), None);
+}
+
+/// EmuWiz's own combining after a scan gives the moved game's new record the
+/// title the person set on it, and its Undo puts both titles back.
+#[test]
+fn combining_after_a_scan_keeps_the_title_the_person_gave_the_moved_game() {
+    use crate::database::library_titles::{TitleOrigin, TitleRequest};
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let kept = lib.games.join("kept");
+    let (old_path, new_path) = (kept.join("pacman.zip"), kept.join("Pac-Man (World).zip"));
+    let id =
+        |db: &Database, path: &Path| db.find_archive_id_by_absolute_path(path).unwrap().unwrap();
+    let title = |db: &Database, id: i64| -> String {
+        db.connection_for_tests()
+            .query_row("SELECT display_name FROM archives WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let (old, twin) = (id(&lib.db, &old_path), id(&lib.db, &new_path));
+    let derived = title(&lib.db, twin);
+    let seen = title(&lib.db, old);
+    let receipts = lib.root.join("title-changes");
+    let done = lib
+        .db
+        .apply_title_changes(
+            &receipts,
+            &[TitleRequest {
+                path: old_path.clone(),
+                seen_title: seen,
+                new_title: "My Pac-Man".into(),
+                origin: TitleOrigin::Manual,
+            }],
+        )
+        .unwrap();
+    assert_eq!(done.changed, 1, "{:?}", done.skipped);
+    let since = lib.db.last_scan_run_id_for_tests();
+    let done = reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since, &cancel)
+        .unwrap()
+        .expect("the game EmuWiz renamed is combined");
+    assert_eq!(done.combined, 1);
+    assert_eq!(title(&lib.db, twin), "My Pac-Man");
+
+    let runs = folder_cleanups(lib.db.path());
+    undo_folder_cleanup(&mut lib.db, &lib.places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(title(&lib.db, old), "My Pac-Man");
+    assert_eq!(title(&lib.db, twin), derived);
 }

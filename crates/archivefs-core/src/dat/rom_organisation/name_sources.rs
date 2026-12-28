@@ -357,6 +357,9 @@ pub struct PreviewControl {
     /// Archive mounts whose games are never offered a file rename. Their
     /// rows still get a proposed name, without any file being read.
     pub collection_mounts: crate::dat::archive_mounts::ArchiveMounts,
+    /// Each game's [`crate::Database::dat_evidence_mark`], read just before its
+    /// row was made: a later look tells from it whether the row is out of date.
+    pub marks: std::sync::Mutex<HashMap<std::path::PathBuf, u64>>,
 }
 
 /// Why a game read in place from a collection archive is not renamed.
@@ -365,11 +368,25 @@ pub const IN_COLLECTION_ARCHIVE: &str =
 
 /// Why a 7z or RAR file is not renamed: its file name stays, its title can change.
 pub const KEEPS_ITS_NAME_ROW: &str =
-    "Title only, the file keeps its name (7z and RAR archives keep the file name they have)";
+    "Title only for now: EmuWiz does not rename 7z and RAR files yet.";
 
 /// Why an arcade machine game is not renamed: the emulator finds it by its file name.
 pub const ARCADE_KEEPS_ITS_NAME_ROW: &str =
     "Title only, the file keeps its name (arcade machine games are found by their file name)";
+
+/// A ScummVM game ScummVM's own detector identified: title only.
+pub const SCUMMVM_ITSELF_ROW: &str = "Identified by ScummVM itself. ScummVM games are folders; EmuWiz changes the title they are shown with, not the folder or its files";
+
+/// A ScummVM game matched by its file names only: title only, never verified.
+pub const SCUMMVM_NAME_MATCH_ROW: &str = "Identified by ScummVM's file-name match; exact version not confirmed. EmuWiz changes the title it is shown with, not the folder or its files";
+
+/// Any other ScummVM game: ScummVM finds games by their file names.
+pub const SCUMMVM_FILES_ROW: &str =
+    "ScummVM finds its games by their file names, so EmuWiz changes the title shown, not the files";
+
+/// A game kept as a folder (a PS3 or PS4 game folder, an Xbox 360 content
+/// folder): emulators find it by its layout, and only files are renamed.
+pub const FOLDER_GAME_ROW: &str = "A game kept as a folder: emulators find it by the folder's layout, so EmuWiz changes the title it is shown with, not the folder or its files";
 
 /// Whether a row's reason says that the file simply keeps its name: nothing is
 /// wrong with it, nothing is waited for, and no check would change that.
@@ -378,6 +395,10 @@ pub fn keeps_its_file_name(why: &str) -> bool {
         IN_COLLECTION_ARCHIVE,
         KEEPS_ITS_NAME_ROW,
         ARCADE_KEEPS_ITS_NAME_ROW,
+        SCUMMVM_ITSELF_ROW,
+        SCUMMVM_NAME_MATCH_ROW,
+        SCUMMVM_FILES_ROW,
+        FOLDER_GAME_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)
@@ -420,8 +441,40 @@ pub fn checked_no_answer(date: &str) -> String {
     format!("{CHECKED_NO_ANSWER} (checked {date}).")
 }
 
+/// The reason for a game whose check is current and says no installed
+/// catalogue lists it. It starts as [`CHECKED_NO_ANSWER`] does, so every page
+/// that handles a checked game treats it alike.
+pub fn checked_not_listed(date: &str) -> String {
+    format!("{CHECKED_NO_ANSWER}: none of them lists it (checked {date}).")
+}
+
+/// When the game's current "not in any catalogue" result was saved (`YYYY-MM-DD`).
+fn current_not_listed_date(
+    database: &crate::Database,
+    archive_id: i64,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> Option<String> {
+    use crate::database::SavedDatEvidenceStatus as S;
+    let rows = database
+        .saved_dat_evidence_status_for(catalogues, archive_id)
+        .ok()?;
+    if rows
+        .iter()
+        .any(|row| row.status == S::Current && row.saved_verdict == "verified_single_match")
+    {
+        return None;
+    }
+    rows.iter()
+        .filter(|row| row.status == S::Current && row.saved_verdict == "no_match")
+        .map(|row| row.audited_at.chars().take(10).collect::<String>())
+        .max()
+}
+
 /// Starts the reason for a game whose name the person has to choose.
 pub const NAME_OPEN: &str = "The catalogues do not settle this game's name. Choose one below.";
+
+/// Starts the reason for the second of two games that would get one name.
+pub const SAME_NAME_IN_LIST: &str = "Another game in this list would also be named";
 
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
@@ -525,6 +578,7 @@ pub fn preview_by_rule_streaming(
             save_locations,
             with_folder,
             control,
+            None,
             sink,
         )
     };
@@ -534,6 +588,46 @@ pub fn preview_by_rule_streaming(
     {
         run(sink);
     }
+}
+
+/// Makes the rows of only the games in `wanted` again, from what is saved now.
+/// `games` are all the games of the preview on show, in its order (one per
+/// row), and `kept` the new places its other rows already take, so numbers in
+/// a template and two games wanting one name come out as in a whole preview.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_rows_again(
+    database: &crate::Database,
+    games: &[RuleGame],
+    wanted: &std::collections::HashSet<std::path::PathBuf>,
+    kept: std::collections::HashSet<std::path::PathBuf>,
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: &PreviewControl,
+) -> Vec<RuleRow> {
+    let run = || {
+        let mut rows = Vec::with_capacity(wanted.len());
+        super::run_cache::scoped(|| {
+            preview_by_rule_streaming_inner(
+                database,
+                games,
+                source,
+                overrides,
+                catalogues,
+                generation,
+                save_locations,
+                with_folder,
+                Some(control),
+                Some((wanted, kept.clone())),
+                &mut |chunk| rows.extend(chunk),
+            )
+        });
+        rows
+    };
+    database.with_path_lookup(run).unwrap_or_else(|_| run())
 }
 
 /// Selected discs that a playlist (.m3u) names, when the selection holds EVERY
@@ -697,10 +791,17 @@ fn preview_by_rule_streaming_inner(
     save_locations: &super::game_rename::RetroArchSaveLocations,
     with_folder: bool,
     control: Option<&PreviewControl>,
+    only: Option<(
+        &std::collections::HashSet<std::path::PathBuf>,
+        std::collections::HashSet<std::path::PathBuf>,
+    )>,
     sink: &mut dyn FnMut(Vec<RuleRow>),
 ) {
     use std::sync::atomic::Ordering;
-    let mut taken: std::collections::HashSet<std::path::PathBuf> = Default::default();
+    let (wanted, mut taken) = match only {
+        Some((wanted, kept)) => (Some(wanted), kept),
+        None => (None, Default::default()),
+    };
     let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
     // Read once for the whole list. When it cannot be read, a game with no
     // verified name is simply said to be waiting for a check, as before.
@@ -721,7 +822,10 @@ fn preview_by_rule_streaming_inner(
             .or_insert_with(|| crate::dat::reaudit::current_choice(present, platform))
             .clone()
     };
-    let read_ahead = SavedChecksReadAhead::start(database, games);
+    let read_ahead = match wanted {
+        None => SavedChecksReadAhead::start(database, games),
+        Some(_) => None,
+    };
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
             ahead.reached(index);
@@ -732,6 +836,9 @@ fn preview_by_rule_streaming_inner(
             }
             control.done.store(index, Ordering::Relaxed);
         }
+        if wanted.is_some_and(|wanted| !wanted.contains(&game.path)) {
+            continue;
+        }
         let current = game
             .path
             .file_name()
@@ -739,6 +846,12 @@ fn preview_by_rule_streaming_inner(
             .unwrap_or_default();
         let id = database.find_archive_id_by_absolute_path(&game.path);
         let id = id.ok().flatten();
+        if let (Some(control), Some(id)) = (control, id)
+            && let Ok(mark) = database.dat_evidence_mark(id)
+            && let Ok(mut marks) = control.marks.lock()
+        {
+            marks.insert(game.path.clone(), mark);
+        }
         let candidates = id
             .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
             .unwrap_or_default();
@@ -754,14 +867,25 @@ fn preview_by_rule_streaming_inner(
         };
         // A game that was checked and could not be settled is not "waiting for
         // a check": checking it again cannot change the answer.
-        let agreed = match (agreed, id, checked.as_ref()) {
-            (Err(why), Some(id), Some(checked)) if why == NO_VERIFIED_NAME => {
-                match checked.get_now(id, &game.path, &game.platform, &mut choice_now) {
-                    Some(note) if note.settled => Err(checked_no_answer(&note.date)),
-                    _ => Err(why),
+        let agreed = match (agreed, id) {
+            (Err(why), Some(id)) if why == NO_VERIFIED_NAME => {
+                let noted = checked
+                    .as_ref()
+                    .and_then(|checked| {
+                        checked.get_now(id, &game.path, &game.platform, &mut choice_now)
+                    })
+                    .filter(|note| note.settled);
+                match noted {
+                    Some(note) => Err(checked_no_answer(&note.date)),
+                    // A current "none of them lists it" is an answer too,
+                    // not a game waiting for a check.
+                    None => match current_not_listed_date(database, id, catalogues) {
+                        Some(date) => Err(checked_not_listed(&date)),
+                        None => Err(why),
+                    },
                 }
             }
-            (agreed, _, _) => agreed,
+            (agreed, _) => agreed,
         };
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.
@@ -861,7 +985,7 @@ fn preview_by_rule_streaming_inner(
                         Ok(preview)
                     } else {
                         Err(format!(
-                            "Another game in this list would also be named {}. Nothing was changed.",
+                            "{SAME_NAME_IN_LIST} {}. Nothing was changed.",
                             preview.new_file_name
                         ))
                     }

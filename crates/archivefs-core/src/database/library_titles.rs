@@ -134,6 +134,27 @@ pub fn title_receipts(dir: &Path) -> Vec<TitleReceipt> {
     receipts
 }
 
+/// The titles the person set that have not been undone, read from the title
+/// receipts beside the library database at `database` (the app's data
+/// folder, as for the rename journals): record id -> the title set last.
+/// Whether one is still in place is for the caller to compare.
+pub(crate) fn titles_set_by_the_person(database: &Path) -> std::collections::HashMap<i64, String> {
+    let mut set = std::collections::HashMap::new();
+    let Some(dir) = database.parent().map(|dir| dir.join(RECEIPT_FOLDER)) else {
+        return set;
+    };
+    // Oldest first, so a later title replaces an earlier one.
+    for receipt in title_receipts(&dir).into_iter().rev() {
+        if receipt.state != TitleState::Applied {
+            continue;
+        }
+        for change in receipt.changes {
+            set.insert(change.archive_id, change.new_title);
+        }
+    }
+    set
+}
+
 /// Whether `raw` is the library refusing a write because it was busy.
 pub fn is_library_busy(raw: &str) -> bool {
     let lower = raw.to_lowercase();

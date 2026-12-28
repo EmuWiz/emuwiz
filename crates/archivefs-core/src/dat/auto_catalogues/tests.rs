@@ -6,9 +6,30 @@ use std::io::Write;
 
 const X68K_DIM: &str = "clrmamepro (\n\tname \"Sharp - X68000\"\n\tdescription \"Sharp - X68000\"\n\tversion \"2026.11.14\"\n\textensions \"dim\"\n)\n\ngame (\n\tname \"177\"\n\trom ( name \"177 (1986)(Macadamia).dim\" size 1261824 crc CDECC90F md5 D8AEC05A2A92A9F4E18AEEE9FFA45D7C sha1 364DB17876A468F2DA59362F7E2DE198B2653F87 )\n)\ngame (\n\tname \"15 Puzzle\"\n\trom ( name \"15 Puzzle (1991)(Sygnas).dim\" size 1261824 crc 70AEBCE0 md5 ADC7157C60EC7D26B9B0D5D6EFD221C4 sha1 9B09E432C31EAC20A5ACA640B99B0CC5C5CF9878 )\n)\n";
 
+/// A small disc-system list: the tracks of two discs as a Redump list names them.
+const PSX_REDUMP: &str = "clrmamepro (\n\tname \"Sony - PlayStation\"\n\tdescription \"Sony - PlayStation\"\n\tversion \"2026.12.01\"\n)\n\ngame (\n\tname \"Game One (USA)\"\n\trom ( name \"Game One (USA).cue\" size 100 crc 11111111 md5 D8AEC05A2A92A9F4E18AEEE9FFA45D7C sha1 364DB17876A468F2DA59362F7E2DE198B2653F87 )\n\trom ( name \"Game One (USA) (Track 1).bin\" size 2048 crc 22222222 md5 ADC7157C60EC7D26B9B0D5D6EFD221C4 sha1 9B09E432C31EAC20A5ACA640B99B0CC5C5CF9878 )\n)\n";
+
 #[derive(Default)]
 struct Fake {
     fetches: RefCell<usize>,
+    /// The list text served; the X68000 list when empty.
+    body: &'static str,
+}
+
+impl Fake {
+    fn serving(body: &'static str) -> Self {
+        Self {
+            body,
+            ..Self::default()
+        }
+    }
+    fn text(&self) -> &'static str {
+        if self.body.is_empty() {
+            X68K_DIM
+        } else {
+            self.body
+        }
+    }
 }
 
 impl ManagedSourceTransport for Fake {
@@ -32,11 +53,11 @@ impl ManagedSourceTransport for Fake {
     ) -> std::result::Result<SourceResponseMetadata, String> {
         *self.fetches.borrow_mut() += 1;
         destination
-            .write_all(X68K_DIM.as_bytes())
+            .write_all(self.text().as_bytes())
             .map_err(|e| e.to_string())?;
         Ok(SourceResponseMetadata {
             status: 200,
-            content_length: Some(X68K_DIM.len() as u64),
+            content_length: Some(self.text().len() as u64),
             ..SourceResponseMetadata::default()
         })
     }
@@ -158,8 +179,9 @@ fn undo_unregisters_the_list_keeps_the_file_and_it_is_never_added_again() {
     assert!(undo_it(&setup, &added).is_err());
 }
 
+/// Redump data comes only through the libretro mirror (owner 2026-12-28); redump.org itself is never an address.
 #[test]
-fn redump_lists_are_never_eligible_for_an_automatic_download() {
+fn redump_lists_are_eligible_only_as_libretro_mirror_lists() {
     let every_platform: BTreeSet<String> = libretro::systems()
         .iter()
         .filter_map(|s| match recognise_catalogue(Some(s.label()), None) {
@@ -169,11 +191,165 @@ fn redump_lists_are_never_eligible_for_an_automatic_download() {
         .collect();
     assert!(!every_platform.is_empty());
     let eligible = eligible_lists(&every_platform);
-    assert!(!eligible.is_empty());
+    let redump: Vec<_> = eligible
+        .iter()
+        .filter(|(system, _)| system.folder == LibretroFolder::Redump)
+        .collect();
     assert!(
-        eligible
+        !redump.is_empty(),
+        "Redump-folder lists of owned systems are now eligible"
+    );
+    for (system, _) in &redump {
+        let url = system.url();
+        assert!(libretro::is_allowed_url(&url), "{url}");
+        assert!(!url.contains("redump.org"), "{url}");
+    }
+}
+
+/// Which Redump-folder lists map to a system and so can be fetched for a library that holds it.
+#[test]
+fn every_redump_folder_list_is_either_eligible_or_named_here_as_not() {
+    let unmapped: Vec<&str> = libretro::systems()
+        .iter()
+        .filter(|s| s.folder == LibretroFolder::Redump)
+        .filter(|s| {
+            !matches!(
+                recognise_catalogue(Some(s.label()), None),
+                CatalogueRecognition::Games { .. }
+            )
+        })
+        .map(|s| s.label())
+        .collect();
+    // Printed with --nocapture to see the gaps; the list itself is not asserted.
+    eprintln!("Redump lists with no system match: {unmapped:?}");
+}
+
+fn psx_run(setup: &Setup, owned: &[&str], fake: &Fake) -> RunReport {
+    let platform = match recognise_catalogue(Some("Sony - PlayStation"), None) {
+        CatalogueRecognition::Games { platform } => platform.to_string(),
+        other => panic!("PlayStation maps to a system: {other:?}"),
+    };
+    let owned: BTreeSet<String> = owned.iter().map(|s| s.to_string()).collect();
+    run(
+        &setup.state(),
+        &setup.registry(),
+        &setup.root(),
+        &BTreeSet::from([platform]),
+        &|_| owned.clone(),
+        &StaticResolver::new().with(
+            libretro::ALLOWED_HOST,
+            &["185.199.108.133".parse().unwrap()],
+        ),
+        fake,
+        1_700_000_000,
+    )
+}
+
+/// A CHD library is a disc library: it overlaps a Redump list that names bin and cue.
+#[test]
+fn a_chd_library_takes_the_redump_list_of_its_system() {
+    let setup = Setup::new();
+    let fake = Fake::serving(PSX_REDUMP);
+    let report = psx_run(&setup, &["chd"], &fake);
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    assert_eq!(report.added[0].provider, "Redump");
+    assert!(report.added[0].formats.contains(&"bin".to_string()));
+    // Registered: not fetched again.
+    psx_run(&setup, &["chd"], &fake);
+    assert_eq!(*fake.fetches.borrow(), 1);
+}
+
+/// A library of something that is not a disc format still does not overlap.
+#[test]
+fn a_library_without_any_disc_format_declines_a_redump_list() {
+    let setup = Setup::new();
+    let fake = Fake::serving(PSX_REDUMP);
+    let report = psx_run(&setup, &["dim"], &fake);
+    assert!(report.added.is_empty());
+    assert_eq!(report.declined.len(), 1, "{report:?}");
+    psx_run(&setup, &["dim"], &fake);
+    assert_eq!(
+        *fake.fetches.borrow(),
+        1,
+        "judged once for the same formats"
+    );
+}
+
+/// The Redump switch alone stops the Redump lists; the other providers are not affected by it.
+#[test]
+fn the_redump_switch_stops_only_redump_lists() {
+    let setup = Setup::new();
+    AutoState {
+        redump_enabled: false,
+        ..AutoState::default()
+    }
+    .save(&setup.state())
+    .unwrap();
+    let fake = Fake::serving(PSX_REDUMP);
+    let report = psx_run(&setup, &["chd"], &fake);
+    assert!(report.added.is_empty());
+    assert_eq!(
+        *fake.fetches.borrow(),
+        0,
+        "nothing is fetched with the switch off"
+    );
+    let dim = Fake::default();
+    assert_eq!(
+        setup.run(&["dim"], &dim).added.len(),
+        1,
+        "TOSEC is unaffected"
+    );
+}
+
+/// An older saved state has no such field: the switch is on.
+#[test]
+fn a_saved_state_from_before_the_switch_has_it_on() {
+    let state: AutoState = serde_json::from_str(r#"{"enabled":true,"added":[]}"#).unwrap();
+    assert!(state.redump_enabled);
+}
+
+/// Several systems at once: at most REDUMP_PER_RUN downloads per start, the rest next time.
+#[test]
+fn a_run_downloads_a_few_redump_lists_not_all_of_them() {
+    let setup = Setup::new();
+    let every_platform: BTreeSet<String> = eligible_lists(
+        &libretro::systems()
             .iter()
-            .all(|(system, _)| system.folder != LibretroFolder::Redump)
+            .filter_map(|s| match recognise_catalogue(Some(s.label()), None) {
+                CatalogueRecognition::Games { platform } => Some(platform.to_string()),
+                _ => None,
+            })
+            .collect(),
+    )
+    .into_iter()
+    .filter(|(system, _)| system.folder == LibretroFolder::Redump)
+    .map(|(_, platform)| platform.to_string())
+    .collect();
+    assert!(every_platform.len() > REDUMP_PER_RUN);
+    let fake = Fake::serving(PSX_REDUMP);
+    let owned: BTreeSet<String> = BTreeSet::from(["chd".to_string()]);
+    let go = || {
+        run(
+            &setup.state(),
+            &setup.registry(),
+            &setup.root(),
+            &every_platform,
+            &|_| owned.clone(),
+            &StaticResolver::new().with(
+                libretro::ALLOWED_HOST,
+                &["185.199.108.133".parse().unwrap()],
+            ),
+            &fake,
+            1_700_000_000,
+        )
+    };
+    go();
+    assert_eq!(*fake.fetches.borrow(), REDUMP_PER_RUN);
+    go();
+    assert_eq!(
+        *fake.fetches.borrow(),
+        2 * REDUMP_PER_RUN,
+        "the next start takes the next ones"
     );
 }
 

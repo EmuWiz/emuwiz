@@ -1,0 +1,449 @@
+//! "Why nothing is ready" on Rename Games: the games that cannot be renamed
+//! yet, grouped by what is missing, one line per system and cause with its
+//! count and the one action that resolves it here.
+//!
+//! Every cause comes from evidence the page already holds (each row's saved
+//! check, read as [`CheckState`] by [`catalogue_route::state_of`]); nothing is
+//! guessed. A game checked without a result is always offered Check Again.
+//! Records whose file is no longer at their place (an older path, a moved
+//! folder) are not games needing work: they are counted on a line of their
+//! own that leads to Clean Up.
+
+use std::collections::BTreeMap;
+
+use archivefs_core::dat::game_check::CheckState;
+use eframe::egui;
+
+use super::RuleState;
+use super::catalogue_route::{self, RouteAction};
+use super::check_games::GameOutcome;
+use crate::ui::page_kit;
+
+/// What keeps a group of games from a verified name, in the order shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Cause {
+    /// Not checked against a catalogue yet, or something changed since.
+    NotChecked,
+    /// No usable catalogue for the system is installed.
+    NoCatalogue,
+    /// An installed catalogue would name it, but it is not used for the system.
+    ListNotChosen,
+    /// The installed lists do not list this kind of file.
+    KindNotListed,
+    /// The installed lists were read and do not have it.
+    NotInLists,
+    /// The lists could not settle it (several entries, or only in part).
+    Unsettled,
+}
+
+/// One line: a system, a cause, how many games, and the installed lists
+/// that would name them (for [`Cause::ListNotChosen`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Line {
+    pub platform: String,
+    pub cause: Cause,
+    pub games: usize,
+    pub lists: Vec<String>,
+    /// The games of the line, for its check.
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+/// What the person pressed on a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gui_v2) enum WhyAction {
+    /// One of the catalogue routes (get or open a system's list).
+    Route(RouteAction),
+    /// Check exactly these games (again, when an earlier check found nothing).
+    Check(Vec<std::path::PathBuf>),
+    /// Use this installed list for the system (the person's choice, which
+    /// DAT Catalogues can take back), then check the system's games.
+    UseList { platform: String, list: String },
+    /// Open Clean Up for the records whose file is gone from their place.
+    CleanUp,
+    /// Tidy the names they have instead (title only: nothing is looked up,
+    /// nothing is marked verified).
+    Tidy,
+}
+
+fn cause_of(state: CheckState) -> Option<Cause> {
+    Some(match state {
+        CheckState::NotCheckedYet => Cause::NotChecked,
+        CheckState::CatalogueNotInstalled => Cause::NoCatalogue,
+        CheckState::CatalogueInstalledButUnassigned => Cause::ListNotChosen,
+        CheckState::FormatNotSupported => Cause::KindNotListed,
+        CheckState::AbsentFromCatalogues => Cause::NotInLists,
+        CheckState::Inconclusive => Cause::Unsettled,
+        CheckState::Verified | CheckState::FileMissingFromDisk | CheckState::StorageUnavailable => {
+            return None;
+        }
+    })
+}
+
+/// Pure: the lines for the rows on the page that are not ready, never
+/// counting a left-out row or a record whose file is gone from its place.
+pub(super) fn lines(state: &RuleState) -> Vec<Line> {
+    let mut grouped: BTreeMap<(String, Cause), Line> = BTreeMap::new();
+    for row in &state.rows {
+        if row.preview.is_ok()
+            || state.excluded.contains(&row.source)
+            || state.gone.contains(&row.source)
+        {
+            continue;
+        }
+        let Some(cause) = catalogue_route::state_of(state, row).and_then(cause_of) else {
+            continue;
+        };
+        let platform = state.platform_of(&row.source).to_owned();
+        let line = grouped
+            .entry((platform.clone(), cause))
+            .or_insert_with(|| Line {
+                platform,
+                cause,
+                games: 0,
+                lists: Vec::new(),
+                paths: Vec::new(),
+            });
+        line.games += 1;
+        line.paths.push(row.source.clone());
+        if let Some(GameOutcome::InUnusedCatalogue(lists)) =
+            state.check_games.outcome_of(&row.source)
+        {
+            for list in lists {
+                if !line.lists.contains(list) {
+                    line.lists.push(list.clone());
+                }
+            }
+        }
+    }
+    grouped.into_values().collect()
+}
+
+fn games(n: usize) -> String {
+    if n == 1 {
+        "1 game".to_owned()
+    } else {
+        format!("{n} games")
+    }
+}
+
+/// The plain-words sentence of a line.
+pub(super) fn sentence(line: &Line) -> String {
+    let system = archivefs_core::platform::display_name_for(&line.platform);
+    let n = games(line.games);
+    match line.cause {
+        Cause::NotChecked => format!("{system}: {n} not checked against a catalogue yet."),
+        Cause::NoCatalogue => {
+            format!("{system}: no catalogue for it is in use yet, so {n} cannot be checked.")
+        }
+        Cause::ListNotChosen => match line.lists.as_slice() {
+            [one] => format!(
+                "{system}: {n} may be named by \u{201c}{one}\u{201d}, an installed list not used for this system yet."
+            ),
+            _ => format!(
+                "{system}: {n} may be named by an installed list that is not used for this system yet."
+            ),
+        },
+        Cause::KindNotListed => format!(
+            "{system}: {n} are a kind of file the installed lists do not list, or list only in part."
+        ),
+        Cause::NotInLists => {
+            format!("{system}: {n} checked, and the installed lists do not have them.")
+        }
+        Cause::Unsettled => {
+            format!("{system}: {n} checked, and the lists could not settle which entry they are.")
+        }
+    }
+}
+
+/// The sentence for records whose file is gone from their place.
+pub(super) fn gone_sentence(gone: usize) -> String {
+    format!(
+        "{} {} no longer at {} place (an older path or a moved folder). {} not counted above; Clean Up shows where they went.",
+        if gone == 1 {
+            "1 record's file".to_owned()
+        } else {
+            format!("{gone} records' files")
+        },
+        if gone == 1 { "is" } else { "are" },
+        if gone == 1 { "its" } else { "their" },
+        if gone == 1 { "It is" } else { "They are" },
+    )
+}
+
+/// The panel. Shown only when nothing on the page is ready to rename.
+pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<WhyAction> {
+    if state.ready_count() > 0 {
+        return None;
+    }
+    let lines = lines(state);
+    // Never rows (a missing file cannot be renamed): counted from the scope.
+    let gone = state.gone.len();
+    if lines.is_empty() && gone == 0 {
+        return None;
+    }
+    let mut action = None;
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Why nothing is ready").strong());
+    for line in &lines {
+        ui.push_id(("why-not-ready", &line.platform, line.cause), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(sentence(line));
+                if let Some(asked) = button(ui, state, line, busy) {
+                    action = Some(asked);
+                }
+            });
+        });
+    }
+    if gone > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(gone_sentence(gone))
+                    .size(page_kit::SMALL)
+                    .color(crate::ui::theme::blue::SECONDARY_TEXT),
+            );
+            if page_kit::secondary_button(ui, "Open Clean Up").clicked() {
+                action = Some(WhyAction::CleanUp);
+            }
+        });
+    }
+    action
+}
+
+fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Option<WhyAction> {
+    let platform = &line.platform;
+    let check_label = if line.games == 1 {
+        "Check this game".to_owned()
+    } else {
+        format!("Check these {} games", line.games)
+    };
+    match line.cause {
+        Cause::NotChecked => ui
+            .add_enabled(!busy, egui::Button::new(check_label))
+            .clicked()
+            .then(|| WhyAction::Check(line.paths.clone())),
+        Cause::NoCatalogue => {
+            if state
+                .getting
+                .as_ref()
+                .is_some_and(|(asked, _)| asked == platform)
+            {
+                ui.spinner();
+                return None;
+            }
+            match state.needed_lists.get(platform) {
+                Some(needed) if needed.automatic => ui
+                    .add_enabled(
+                        !busy && state.getting.is_none(),
+                        egui::Button::new("Get it and check these games"),
+                    )
+                    .clicked()
+                    .then(|| WhyAction::Route(RouteAction::Get(platform.clone()))),
+                // The list's own box below has the provider's page and the
+                // import; this line only points at the catalogue page.
+                _ => page_kit::secondary_button(ui, "Open DAT Catalogues for it")
+                    .clicked()
+                    .then(|| WhyAction::Route(RouteAction::Open(platform.clone()))),
+            }
+        }
+        Cause::ListNotChosen => match line.lists.as_slice() {
+            [one] => ui
+                .add_enabled(!busy, egui::Button::new("Use it and check these games"))
+                .on_hover_text(
+                    "Your choice: the list is used for this system from now on. DAT Catalogues can take it back.",
+                )
+                .clicked()
+                .then(|| WhyAction::UseList {
+                    platform: platform.clone(),
+                    list: one.clone(),
+                }),
+            _ => page_kit::secondary_button(ui, "Choose a list in DAT Catalogues")
+                .clicked()
+                .then(|| WhyAction::Route(RouteAction::Open(platform.clone()))),
+        },
+        // Checked without a result: Check Again is always offered (owner
+        // 2026-12-28), and a catalogue added since makes it worth it.
+        Cause::KindNotListed | Cause::NotInLists | Cause::Unsettled => {
+            let again = if line.games == 1 {
+                "Check this game again".to_owned()
+            } else {
+                format!("Check these {} games again", line.games)
+            };
+            let mut asked = page_kit::secondary_button(ui, &again)
+                .clicked()
+                .then(|| WhyAction::Check(line.paths.clone()));
+            // No exact check is possible for this kind of file: the names they
+            // have can still be tidied, labelled as title only.
+            if matches!(line.cause, Cause::KindNotListed | Cause::NotInLists)
+                && page_kit::secondary_button(ui, "Tidy up names instead (title only)")
+                    .on_hover_text(
+                        "Spacing, underscores and stray marks only. Nothing is looked up and the games are not marked verified.",
+                    )
+                    .clicked()
+            {
+                asked = Some(WhyAction::Tidy);
+            }
+            asked
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use archivefs_core::dat::bulk_verify::{KIND_NOT_LISTED, NO_CATALOGUE};
+    use archivefs_core::dat::rom_organisation::name_sources::{NO_VERIFIED_NAME, RuleRow};
+
+    use super::super::RowFilter;
+    use super::super::check_games::GameOutcome;
+    use super::*;
+
+    const PCE_CD: &str = "PC Engine CD";
+    const NES: &str = "NES";
+
+    fn row(path: &str) -> RuleRow {
+        RuleRow {
+            source: PathBuf::from(path),
+            title: "Game".into(),
+            current: "Game.chd".into(),
+            proposed: None,
+            agreed: None,
+            candidates: Vec::new(),
+            preview: Err(NO_VERIFIED_NAME.into()),
+        }
+    }
+
+    /// PC Engine CD: two never checked, two whose system has no list at all,
+    /// one an unused installed list names, one of a kind no list lists, one
+    /// left out, and an old record whose file is gone. NES: one checked and
+    /// absent from the lists.
+    fn page() -> RuleState {
+        let mut state = RuleState::default();
+        for (path, platform) in [
+            ("/g/new1.chd", PCE_CD),
+            ("/g/new2.chd", PCE_CD),
+            ("/g/none1.chd", PCE_CD),
+            ("/g/none2.chd", PCE_CD),
+            ("/g/extra.chd", PCE_CD),
+            ("/g/kind.chd", PCE_CD),
+            ("/g/left.chd", PCE_CD),
+            ("/old/gone.chd", PCE_CD),
+            ("/g/n.nes", NES),
+        ] {
+            state.rows.push(row(path));
+            state.platforms.insert(PathBuf::from(path), platform.into());
+        }
+        let checks = &mut state.check_games;
+        let none = GameOutcome::NeedsCatalogue(NO_CATALOGUE.into());
+        checks.set_outcome("/g/none1.chd".into(), none.clone());
+        checks.set_outcome("/g/none2.chd".into(), none);
+        checks.set_outcome(
+            "/g/extra.chd".into(),
+            GameOutcome::InUnusedCatalogue(vec!["NEC - PC Engine CD (Extras)".into()]),
+        );
+        checks.set_outcome(
+            "/g/kind.chd".into(),
+            GameOutcome::NeedsCatalogue(KIND_NOT_LISTED.into()),
+        );
+        checks.set_outcome("/g/n.nes".into(), GameOutcome::NotInCatalogue);
+        state.no_catalogue_for.insert(PCE_CD.into());
+        state.excluded.insert(PathBuf::from("/g/left.chd"));
+        state.gone.insert(PathBuf::from("/old/gone.chd"));
+        state
+    }
+
+    #[test]
+    fn each_system_and_cause_is_one_line_with_its_count() {
+        let lines = lines(&page());
+        let got: Vec<(&str, Cause, usize)> = lines
+            .iter()
+            .map(|line| (line.platform.as_str(), line.cause, line.games))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (NES, Cause::NotInLists, 1),
+                (PCE_CD, Cause::NotChecked, 2),
+                (PCE_CD, Cause::NoCatalogue, 2),
+                (PCE_CD, Cause::ListNotChosen, 1),
+                (PCE_CD, Cause::KindNotListed, 1),
+            ],
+            "a left-out game and a record whose file is gone are never counted"
+        );
+        let extra = lines
+            .iter()
+            .find(|line| line.cause == Cause::ListNotChosen)
+            .unwrap();
+        assert_eq!(extra.lists, vec!["NEC - PC Engine CD (Extras)".to_string()]);
+        let not_checked = lines
+            .iter()
+            .find(|line| line.cause == Cause::NotChecked)
+            .unwrap();
+        assert_eq!(
+            not_checked.paths,
+            vec![PathBuf::from("/g/new1.chd"), PathBuf::from("/g/new2.chd")],
+            "the line's check is exactly its games"
+        );
+        assert!(sentence(extra).contains("\u{201c}NEC - PC Engine CD (Extras)\u{201d}"));
+    }
+
+    #[test]
+    fn the_pills_count_no_match_and_not_checked_and_never_a_missing_record() {
+        let mut state = page();
+        // As on the page: a missing file is never a row (split_gone).
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let pill = |filter| {
+            state
+                .rows
+                .iter()
+                .filter(|row| super::super::check_pill(&state, row, filter))
+                .map(|row| row.source.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pill(RowFilter::NoMatch), ["/g/n.nes"]);
+        assert_eq!(
+            pill(RowFilter::NotChecked),
+            ["/g/new1.chd", "/g/new2.chd", "/g/left.chd"]
+        );
+    }
+
+    #[test]
+    fn check_again_takes_the_games_shown_also_one_a_check_could_not_settle() {
+        let mut state = page();
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let mut unsettled = row("/g/unsettled.chd");
+        unsettled.preview = Err(format!(
+            "{} (two entries fit)",
+            archivefs_core::dat::rom_organisation::name_sources::CHECKED_NO_ANSWER
+        ));
+        state.rows.push(unsettled);
+        state
+            .platforms
+            .insert(PathBuf::from("/g/unsettled.chd"), PCE_CD.into());
+        let again = super::super::check_again_paths(&state);
+        assert!(
+            again.contains(&PathBuf::from("/g/unsettled.chd")),
+            "{again:?}"
+        );
+        assert!(again.contains(&PathBuf::from("/g/new1.chd")));
+        assert!(
+            !again.contains(&PathBuf::from("/g/left.chd")),
+            "left out stays out"
+        );
+        assert_eq!(again.len(), 8, "{again:?}");
+        state.system = "NES".into();
+        assert_eq!(
+            super::super::check_again_paths(&state),
+            [PathBuf::from("/g/n.nes")]
+        );
+    }
+
+    #[test]
+    fn the_old_records_line_says_they_are_not_counted() {
+        assert_eq!(
+            gone_sentence(115),
+            "115 records' files are no longer at their place (an older path or a moved folder). They are not counted above; Clean Up shows where they went."
+        );
+        assert!(gone_sentence(1).starts_with("1 record's file is no longer at its place"));
+    }
+}

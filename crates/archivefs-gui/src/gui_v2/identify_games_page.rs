@@ -150,7 +150,7 @@ pub(super) fn plain_result(tally: &Tally) -> String {
         return format!("Checking\u{2026} {} here.", games(tally.games));
     }
     if tally.identified == tally.games {
-        return format!("All {} identified.", games(tally.games));
+        return format!("All {} content-verified.", games(tally.games));
     }
     if tally.not_checked == tally.games {
         return format!(
@@ -158,7 +158,7 @@ pub(super) fn plain_result(tally: &Tally) -> String {
             games(tally.games)
         );
     }
-    let mut parts = vec![format!("{} identified", games(tally.identified))];
+    let mut parts = vec![format!("{} content-verified", games(tally.identified))];
     for (n, words) in [
         (tally.choose, "need you to say which title is yours"),
         (tally.not_checked, "not checked yet"),
@@ -345,7 +345,7 @@ impl App {
                 }
                 // Orange only where a person is needed; the rest is a result.
                 for (n, words, tone) in [
-                    (tally.identified, "identified", Chip::Good),
+                    (tally.identified, "content-verified", Chip::Good),
                     (tally.choose, "need you", Chip::Attention),
                     (tally.not_checked, "not checked", Chip::Neutral),
                     (tally.not_listed, "in no catalogue", Chip::Neutral),

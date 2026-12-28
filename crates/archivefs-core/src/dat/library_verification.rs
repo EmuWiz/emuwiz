@@ -1450,7 +1450,9 @@ impl VerificationPreview {
         // save's own transaction: no read of the whole library first.
         if check_membership && self.scope.saved.is_none() {
             let db = Database::open_read_only(&self.database_path).map_err(|e| e.to_string())?;
-            let rows = db.load_archives().map_err(|e| e.to_string())?;
+            let rows = db
+                .load_archives_without_reports()
+                .map_err(|e| e.to_string())?;
             if membership(&rows) != *self.scope.members {
                 return Err("Library membership changed. Preview again.".into());
             }

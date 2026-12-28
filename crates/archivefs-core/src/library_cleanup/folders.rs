@@ -146,10 +146,19 @@ pub struct FolderRow {
     pub top_level: bool,
     combine: Vec<Pair>,
     retire: Vec<i64>,
+    /// Of `retire`: records with a possible match elsewhere, or lost with
+    /// their whole folder. Only a person who looked at the folder retires them.
+    review: BTreeSet<i64>,
     empty: Option<EmptyFolder>,
 }
 
 impl FolderRow {
+    /// Records whose file is certainly gone, with no possible match anywhere.
+    fn certain(&self) -> impl Iterator<Item = i64> + '_ {
+        let certain = |id: &i64| !self.review.contains(id);
+        self.retire.iter().copied().filter(certain)
+    }
+
     pub fn eligible(&self) -> bool {
         self.why_not.is_none()
     }
@@ -225,6 +234,62 @@ impl FolderList {
         }
         totals
     }
+}
+
+/// What [`clean_up_everything`] does with a list, and what it leaves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EverythingTotals {
+    /// Proven moves: the old record is combined with the current one.
+    pub combine: usize,
+    /// Records of games certainly gone from a folder of the library.
+    pub missing: usize,
+    /// Records of folders taken out of the settings.
+    pub obsolete: usize,
+    /// Empty folders games left (only when they are asked for).
+    pub empty_folders: usize,
+    /// Left for the person: a possible match elsewhere, or a whole folder
+    /// that went at once.
+    pub left_for_review: usize,
+    /// Left alone: records on storage that is not connected or not confirmed.
+    pub not_connected: usize,
+}
+
+impl EverythingTotals {
+    pub fn records(&self) -> usize {
+        self.combine + self.missing + self.obsolete
+    }
+    pub fn nothing_to_do(&self) -> bool {
+        self.records() + self.empty_folders == 0
+    }
+}
+
+impl FolderList {
+    /// What cleaning up everything that is certain does.
+    pub fn everything(&self, empty_folders: bool) -> EverythingTotals {
+        let mut totals = EverythingTotals::default();
+        for row in &self.rows {
+            if matches!(row.kind, FolderKind::NotConnected(_)) {
+                totals.not_connected += row.records;
+            }
+            if !row.eligible() {
+                continue;
+            }
+            totals.combine += row.combine.len();
+            totals.left_for_review += row.review.len();
+            let certain = row.certain().count();
+            match row.kind {
+                FolderKind::RemovedFromSettings => totals.obsolete += certain,
+                _ => totals.missing += certain,
+            }
+            totals.empty_folders += usize::from(empty_folders && left_empty(row));
+        }
+        totals
+    }
+}
+
+/// An empty folder that is not perhaps a system's folder waiting for a game.
+fn left_empty(row: &FolderRow) -> bool {
+    row.empty.is_some() && !row.top_level
 }
 
 /// Looks at the library's records and, for empty folders, only in the
@@ -369,6 +434,7 @@ fn folder_list_with(
             top_level: folder.top_level,
             combine: Vec::new(),
             retire: Vec::new(),
+            review: BTreeSet::new(),
             empty: Some(folder),
         });
     }
@@ -473,6 +539,7 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
         records: usize,
         combine: Vec<Pair>,
         retire: Vec<i64>,
+        review: BTreeSet<i64>,
         retired_possible_moves: usize,
         retired_unclear: usize,
         retired_whole_folder_loss: usize,
@@ -539,15 +606,18 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
                 group.retire.push(entry.archive_id);
                 if successors.contains_key(&entry.archive_id) {
                     group.retired_possible_moves += 1;
+                    group.review.insert(entry.archive_id);
                 }
                 if unclear.contains(&entry.archive_id) {
                     group.retired_unclear += 1;
+                    group.review.insert(entry.archive_id);
                 }
                 if whole_folder_losses
                     .iter()
                     .any(|folder| entry.absolute_path.starts_with(folder))
                 {
                     group.retired_whole_folder_loss += 1;
+                    group.review.insert(entry.archive_id);
                 }
                 let r = &mut group.retired_with_them;
                 r.platform_assignments += entry.removes.platform_assignments;
@@ -597,11 +667,7 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
             }
             _ => None,
         };
-        let moved_to = group
-            .to
-            .iter()
-            .max_by_key(|(_, count)| **count)
-            .map(|(to, _)| to.clone());
+        let moved_to = main_destination(&group.to);
         rows.push(FolderRow {
             key: format!(
                 "records:{source}:{}",
@@ -620,10 +686,20 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
             top_level: false,
             combine: group.combine,
             retire: group.retire,
+            review: group.review,
             empty: None,
         });
     }
     Ok(rows)
+}
+
+/// The one folder most of a folder's records seem to have moved to: named
+/// only when it holds more than half of them, never the largest of many
+/// (a whole old library root spread over every system folder).
+pub(crate) fn main_destination(to: &BTreeMap<PathBuf, usize>) -> Option<PathBuf> {
+    let total: usize = to.values().sum();
+    let (folder, count) = to.iter().max_by_key(|(_, count)| **count)?;
+    (count * 2 > total).then(|| folder.clone())
 }
 
 // ------------------------------------------------------------------ receipt
@@ -711,11 +787,6 @@ pub fn clean_up_folders(
     progress: &mut dyn FnMut(super::CleanupProgress),
     cancel: &AtomicBool,
 ) -> Result<FolderCleanup> {
-    let changed = || {
-        ArchiveFsError::Config(
-            "The library changed since you looked. Nothing was changed; look again.".into(),
-        )
-    };
     let picked: Vec<&FolderRow> = list
         .rows
         .iter()
@@ -726,6 +797,60 @@ pub fn clean_up_folders(
             "No folder that can be cleaned up is chosen. Nothing was changed.".into(),
         ));
     }
+    clean_up_rows(db, gate, places, &picked, false, progress, cancel)
+}
+
+/// "Clean Up Everything": one run over the whole of `list`, for what is
+/// certain only ([`FolderList::everything`] counts it): proven moves are
+/// combined, records of games certainly gone and of folders taken out of the
+/// settings are retired and, with `empty_folders`, the empty folders games
+/// left are removed. Records with a possible match, folders lost whole and
+/// storage that is not connected are left as they are. No game file is ever
+/// touched. One receipt like any folder clean-up: one History entry, and
+/// [`undo_folder_cleanup`] puts all of it back.
+pub fn clean_up_everything(
+    db: &mut Database,
+    gate: &PathGate,
+    places: &Places,
+    list: &FolderList,
+    empty_folders: bool,
+    progress: &mut dyn FnMut(super::CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<FolderCleanup> {
+    let picked: Vec<&FolderRow> = list
+        .rows
+        .iter()
+        .filter(|row| {
+            row.eligible()
+                && (!row.combine.is_empty()
+                    || row.certain().next().is_some()
+                    || (empty_folders && left_empty(row)))
+        })
+        .collect();
+    if picked.is_empty() {
+        return Err(ArchiveFsError::Config(
+            "Nothing certain is left to clean up. Nothing was changed.".into(),
+        ));
+    }
+    clean_up_rows(db, gate, places, &picked, true, progress, cancel)
+}
+
+/// Cleans up `picked`; `certain_only` leaves the records a person must look
+/// at first.
+fn clean_up_rows(
+    db: &mut Database,
+    gate: &PathGate,
+    places: &Places,
+    picked: &[&FolderRow],
+    certain_only: bool,
+    progress: &mut dyn FnMut(super::CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<FolderCleanup> {
+    let changed = || {
+        ArchiveFsError::Config(
+            "The library changed since you looked. Nothing was changed; look again.".into(),
+        )
+    };
     let wants_records = picked.iter().any(|row| row.empty.is_none());
     let fresh: HashMap<String, FolderRow> = if wants_records {
         record_rows(db, gate, places)?
@@ -738,17 +863,25 @@ pub fn clean_up_folders(
     let mut combine: Vec<Pair> = Vec::new();
     let mut retire: Vec<i64> = Vec::new();
     let mut empty: Vec<EmptyFolder> = Vec::new();
-    for row in &picked {
+    for row in picked {
         if let Some(folder) = &row.empty {
             empty.push(folder.clone());
             continue;
         }
         let now = fresh.get(&row.key).ok_or_else(changed)?;
-        if now.combine != row.combine || now.retire != row.retire || !now.eligible() {
+        if now.combine != row.combine
+            || now.retire != row.retire
+            || now.review != row.review
+            || !now.eligible()
+        {
             return Err(changed());
         }
         combine.extend(row.combine.iter().copied());
-        retire.extend(row.retire.iter().copied());
+        if certain_only {
+            retire.extend(row.certain());
+        } else {
+            retire.extend(row.retire.iter().copied());
+        }
     }
     let retire_plan = if retire.is_empty() {
         None
@@ -1101,13 +1234,39 @@ pub fn folder_cleanups(database: &Path) -> Vec<FolderCleanupRun> {
         })
         .filter_map(|path| {
             let receipt = read_receipt(&path).ok()?;
+            // A part still only planned, with no reason to stop recorded: the
+            // clean-up never reached its end (EmuWiz was closed or stopped
+            // while it ran). What the combine part really did is in its own
+            // receipt, so History says that, not the planned zero.
+            let unfinished = receipt.stopped.is_none()
+                && !receipt.undone
+                && (matches!(receipt.combine, Some((PartState::Planned, ..)))
+                    || matches!(receipt.retire, Some((PartState::Planned, ..)))
+                    || matches!(receipt.empty, Some((PartState::Planned, ..))));
+            let combined = match &receipt.combine {
+                Some((PartState::Planned, ..)) if unfinished => {
+                    crate::library_cleanup::combine_runs(database)
+                        .iter()
+                        .filter(|run| run.part_of.as_deref() == Some(receipt.id.as_str()))
+                        .map(|run| run.records)
+                        .sum()
+                }
+                part => part.as_ref().map_or(0, |part| part.2),
+            };
+            let stopped = receipt.stopped.clone().or_else(|| {
+                unfinished.then(|| {
+                    "It did not finish: EmuWiz was closed or stopped while it ran. What it did \
+                     is shown here, and Undo puts it back."
+                        .to_string()
+                })
+            });
             (receipt.database_path == database).then(|| FolderCleanupRun {
                 created_at: receipt.created_at.clone(),
                 folders: receipt.folders.len(),
-                combined: receipt.combine.as_ref().map_or(0, |part| part.2),
+                combined,
                 retired: receipt.retire.as_ref().map_or(0, |part| part.3),
                 empty_folders: receipt.empty.as_ref().map_or(0, |part| part.2),
-                stopped: receipt.stopped.clone(),
+                stopped,
                 automatic: receipt.automatic,
                 undone: receipt.undone,
                 receipt: path,

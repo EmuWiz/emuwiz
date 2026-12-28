@@ -100,6 +100,9 @@ pub(super) enum Outcome {
     },
     /// Undone: the changes were reversed.
     Undone,
+    /// Settled without a single file having been changed (refused, or
+    /// stopped before the first one).
+    NothingChanged,
     /// A link export undone in part: some links removed, the rest kept
     /// (still used by a game list, or not yet checkable). Undo again
     /// rechecks.
@@ -133,6 +136,7 @@ impl Outcome {
                 format!("Stopped partway ({applied} of {total} done)")
             }
             Self::Undone => "Undone".into(),
+            Self::NothingChanged => "Nothing was changed".into(),
             Self::PartlyUndone { removed, kept } => {
                 format!("Partly undone ({removed} removed, {kept} kept)")
             }
@@ -282,17 +286,27 @@ fn partly_undone(transaction: &RenameTransaction) -> Option<Outcome> {
 
 /// Some games of a rename are back and some still renamed, from the journal.
 fn partly_put_back(transaction: &RenameTransaction) -> Option<Outcome> {
-    let (back, total) = games_back(transaction);
+    let (back, _) = games_back(transaction);
+    // A game that was never renamed has nothing to put back.
+    let total = games_moved(transaction);
     (back > 0 && back < total).then_some(Outcome::PartlyPutBack {
         back,
         still: total - back,
     })
 }
 
-use archivefs_core::dat::rom_organisation::game_rename::games_back;
+use archivefs_core::dat::rom_organisation::game_rename::{
+    games_back, games_moved, moved_counts, was_moved,
+};
 
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
     match transaction.state {
+        TransactionState::Applied | TransactionState::RolledBack
+            if source == Source::CanonicalOrganisation
+                && !transaction.entries.iter().any(was_moved) =>
+        {
+            Outcome::NothingChanged
+        }
         // A rename an Undo put partly back (games held back) reads so from
         // its journal, after a restart too; counted in games.
         TransactionState::Applied if source == Source::CanonicalOrganisation => {
@@ -480,25 +494,41 @@ fn summary_of(transaction: &RenameTransaction, source: Source) -> String {
             } else if let Some(text) = renamed_games_text(transaction) {
                 text
             } else {
-                format!("Moved {}", plural(count, "file", "files"))
+                let moved = transaction.entries.iter().filter(|e| was_moved(e)).count();
+                if moved == 0 && settled(transaction.state) {
+                    format!(
+                        "Nothing was moved of the planned {}",
+                        plural(count, "file", "files")
+                    )
+                } else if moved < count && settled(transaction.state) {
+                    format!("Moved {moved} of {}", plural(count, "file", "files"))
+                } else {
+                    format!("Moved {}", plural(count, "file", "files"))
+                }
             }
         }
     }
 }
 
+/// Whether an operation has ended, so its journal says what it did.
+fn settled(state: TransactionState) -> bool {
+    !matches!(
+        state,
+        TransactionState::Planned | TransactionState::Applying | TransactionState::RollingBack
+    )
+}
+
 /// Plain words for a rename (a game renamed in place, with its own folder
 /// and its saves): "Renamed 3 games and 2 saves (approved on the Rename
-/// page)". `None` when the transaction moved files between folders.
+/// page)", "Renamed 2 of 4 games" when it stopped part way, "Nothing was
+/// renamed of the planned 4 games" when no file moved. `None` when the
+/// transaction moved files between folders.
 pub(super) fn renamed_games_text(transaction: &RenameTransaction) -> Option<String> {
     use archivefs_core::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY;
     use archivefs_core::dat::rom_organisation::game_rename::APPROVAL_SURFACE_KEY;
     use archivefs_core::dat::rom_organisation::game_rename::SAVE_ENTRY_KEY as SAVE_KEY;
     let is_save = |entry: &TransactionEntry| entry.unknown.contains_key(SAVE_KEY);
     let games: Vec<_> = transaction.entries.iter().filter(|e| !is_save(e)).collect();
-    let with_folder = games
-        .iter()
-        .filter(|entry| entry.unknown.contains_key(RECREATE_SOURCE_DIR_KEY))
-        .count();
     // A move into another folder is only a rename when it is the game's own
     // folder being renamed with it.
     if !games.iter().all(|entry| {
@@ -508,9 +538,6 @@ pub(super) fn renamed_games_text(transaction: &RenameTransaction) -> Option<Stri
         return None;
     }
     let counts = archivefs_core::dat::rom_organisation::game_rename::rename_counts(transaction);
-    let saves = counts.saves;
-    let disc_files = counts.disc_files;
-    let game_count = counts.games;
     let approver = games
         .iter()
         .find_map(|entry| entry.unknown.get(APPROVAL_SURFACE_KEY))
@@ -518,34 +545,50 @@ pub(super) fn renamed_games_text(transaction: &RenameTransaction) -> Option<Stri
     // A rename that never finished never claims to have renamed: "Rename of
     // 4 games" (CHRONOS J2 2026-12-25: "Renamed 4 games" for one that had
     // changed nothing). Its outcome line says how it ended.
-    use archivefs_core::dat::rename_apply::model::TransactionState;
-    let verb = if matches!(
-        transaction.state,
-        TransactionState::Applying | TransactionState::RollingBack
-    ) {
-        "Rename of"
-    } else {
-        "Renamed"
+    let moved = moved_counts(transaction);
+    let ended = settled(transaction.state);
+    let nothing = ended && moved.files() == 0;
+    // Each number is what the journal says was renamed, of what was planned.
+    let part = ended && !nothing && moved.files() < counts.files();
+    let number = |done: usize, planned: usize, one: &str, many: &str| {
+        let planned = plural(planned, one, many);
+        if part {
+            format!("{done} of {planned}")
+        } else {
+            planned
+        }
     };
-    if with_folder == 0 && saves == 0 && disc_files == 0 && approver.is_none() {
-        return Some(format!("{verb} {}", plural(games.len(), "file", "files")));
+    let mut text =
+        if counts.folders == 0 && counts.saves == 0 && counts.disc_files == 0 && approver.is_none()
+        {
+            number(moved.games, counts.games, "file", "files")
+        } else {
+            number(moved.games, counts.games, "game", "games")
+        };
+    if counts.folders > 0 {
+        let folders = number(moved.folders, counts.folders, "folder", "folders");
+        text.push_str(&format!(" with {folders}"));
     }
-    let mut text = format!("{verb} {}", plural(game_count, "game", "games"));
-    if with_folder > 0 {
-        text.push_str(&format!(
-            " with {}",
-            plural(with_folder, "folder", "folders")
-        ));
+    if counts.disc_files > 0 {
+        let others = number(
+            moved.disc_files,
+            counts.disc_files,
+            "other file",
+            "other files",
+        );
+        text.push_str(&format!(" with {others} of its disc set"));
     }
-    if disc_files > 0 {
-        text.push_str(&format!(
-            " with {} of its disc set",
-            plural(disc_files, "other file", "other files")
-        ));
+    if counts.saves > 0 {
+        let saves = number(moved.saves, counts.saves, "save", "saves");
+        text.push_str(&format!(" and {saves}"));
     }
-    if saves > 0 {
-        text.push_str(&format!(" and {}", plural(saves, "save", "saves")));
-    }
+    text = if nothing {
+        format!("Nothing was renamed of the planned {text}")
+    } else if ended {
+        format!("Renamed {text}")
+    } else {
+        format!("Rename of {text}")
+    };
     match approver {
         Some("assistant_chat") => text.push_str(" (approved in Mr Wizzy's chat)"),
         Some("rename_page") => text.push_str(" (approved on the Rename page)"),
@@ -1251,7 +1294,8 @@ impl<'a> BulkRenames<'a> {
                 HistoryEntry::from_transaction(&whole, Source::CanonicalOrganisation, None);
             // Games (a disc set once, saves not at all); a game whose Undo
             // failed or was held is still under its new name.
-            let (back, total) = games_back(&whole);
+            let (back, _) = games_back(&whole);
+            let total = games_moved(&whole);
             if back > 0 && back < total {
                 entry.outcome = Outcome::PartlyPutBack {
                     back,
@@ -3039,6 +3083,9 @@ fn show_row(
                         ));
                     }
                 }
+                (UndoStatus::AlreadyUndone, _) if entry.outcome == Outcome::NothingChanged => {
+                    ui.label("Nothing to undo");
+                }
                 (status @ UndoStatus::AlreadyUndone, _) => {
                     ui.label(status.label());
                 }
@@ -3357,7 +3404,7 @@ fn artwork_lines(event: &PlaylistEvent, with: &str, when: &str, lines: &mut Vec<
 /// only open a transaction for Organisation Undo when the catalogue marker it
 /// sealed before moving anything proves where it came from.
 fn organisation_note(entry: &HistoryEntry) -> Option<&'static str> {
-    if entry.source != Source::CanonicalOrganisation {
+    if entry.source != Source::CanonicalOrganisation || entry.outcome == Outcome::NothingChanged {
         return None;
     }
     if entry.handoff.selects_organisation {

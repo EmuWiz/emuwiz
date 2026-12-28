@@ -1348,10 +1348,13 @@ fn history_describes_a_rename_with_folder_and_saves_in_plain_words() {
     folder_game
         .unknown
         .insert(APPROVAL_SURFACE_KEY.into(), "assistant_chat".into());
-    let plain_game = entry(root, "b", root.join("b2.bin"));
+    let mut plain_game = entry(root, "b", root.join("b2.bin"));
     let mut save = entry(root, "c", root.join("c2.srm"));
     save.unknown
         .insert(SAVE_ENTRY_KEY.into(), serde_json::json!(true));
+    for moved in [&mut folder_game, &mut plain_game, &mut save] {
+        moved.state = EntryState::Applied;
+    }
     let transaction = RenameTransaction {
         transaction_id: "t".into(),
         plan_generation: 1,

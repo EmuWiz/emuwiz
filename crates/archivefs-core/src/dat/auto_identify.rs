@@ -57,7 +57,7 @@ pub const BYTES_PER_SET: u64 = 256 * 1024 * 1024;
 impl Default for AutoPassLimits {
     fn default() -> Self {
         Self {
-            games_per_pass: 1000,
+            games_per_pass: 4000,
             sets: ReauditLimits {
                 max_games_per_set: GAMES_PER_SET,
                 max_bytes_per_set: BYTES_PER_SET,
@@ -366,6 +366,7 @@ pub fn run_background_pass_reusing(
             Err(error) => return Err(error),
         },
     };
+    crate::phase_log::mark("pass: plans ready (the games to read are chosen)");
     report.settled_before = all.settled_before;
     report.retry_later = all.retry_later;
     let recheck = all.recheck.clone().truncated(limits.games_per_pass);

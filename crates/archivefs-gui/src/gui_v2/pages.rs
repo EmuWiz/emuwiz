@@ -1487,9 +1487,23 @@ impl App {
     pub(super) fn dismiss_notice(&mut self) {
         self.notice = None;
         self.notice_action = None;
+        self.done_notice_page = None;
     }
 
     fn page_notices(&mut self, ui: &mut egui::Ui) {
+        // A finished action is told on the page it came from only: on any
+        // other page it is put away (the message only; the journal and
+        // History keep their record, and Undo stays in History).
+        if let Some(notice) = &self.notice
+            && notice.done
+            && !done_notice_visible(
+                &mut self.done_notice_page,
+                &notice.message,
+                &self.router.current,
+            )
+        {
+            self.dismiss_notice();
+        }
         if let Some(notice) = &self.notice {
             let mut dismiss = false;
             let mut upgrade = false;
@@ -5462,6 +5476,22 @@ fn notice_button<'a>(
         .map(|(label, route, _)| (label.as_str(), route))
 }
 
+/// Whether a finished ("Done") notice may show on `current`: the first page it
+/// shows on is the page it came from; on another page it is not shown.
+fn done_notice_visible(
+    origin: &mut Option<(String, Route)>,
+    message: &str,
+    current: &Route,
+) -> bool {
+    match origin {
+        Some((shown, page)) if shown == message => page == current,
+        _ => {
+            *origin = Some((message.to_owned(), current.clone()));
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod game_columns_tests {
     use super::game_columns;
@@ -5654,7 +5684,7 @@ fn setup_game(
 
 #[cfg(test)]
 mod notice_dismiss_tests {
-    use super::notice_button;
+    use super::{done_notice_visible, notice_button};
     use crate::gui_v2::routes::Route;
     #[test]
     fn a_notice_button_belongs_to_its_own_message_only() {
@@ -5669,6 +5699,29 @@ mod notice_dismiss_tests {
         );
         assert_eq!(notice_button(Some(&made), "another notice"), None);
         assert_eq!(notice_button(None, "one"), None);
+    }
+
+    #[test]
+    fn a_finished_notice_shows_only_on_the_page_it_came_from() {
+        let mut origin = None;
+        assert!(done_notice_visible(
+            &mut origin,
+            "Renamed 3",
+            &Route::RenameGames
+        ));
+        assert!(done_notice_visible(
+            &mut origin,
+            "Renamed 3",
+            &Route::RenameGames
+        ));
+        assert!(!done_notice_visible(&mut origin, "Renamed 3", &Route::Home));
+        // A different finished message starts on whatever page shows it.
+        assert!(done_notice_visible(&mut origin, "Scan done", &Route::Home));
+        assert!(!done_notice_visible(
+            &mut origin,
+            "Scan done",
+            &Route::RenameGames
+        ));
     }
 
     #[test]

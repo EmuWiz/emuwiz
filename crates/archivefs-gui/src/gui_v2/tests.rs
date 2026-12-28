@@ -229,6 +229,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         interrupted_renames: Vec::new(),
         interrupted_rename_told: false,
         notice_action: None,
+        done_notice_page: None,
         interrupted_rename_undoing: false,
         interrupted_rename_shown: 0,
         mods: super::mods::ModsPageState::default(),
@@ -10484,7 +10485,7 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(
-        shows(&strings, "1 game identified, 1 not checked yet"),
+        shows(&strings, "1 game content-verified, 1 not checked yet"),
         "{strings:?}"
     );
     assert!(
@@ -11237,7 +11238,7 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(
-        shows(&strings, &format!("{count} games identified")),
+        shows(&strings, &format!("{count} games content-verified")),
         "{strings:?}"
     );
     // Launch: unchanged policy, but never a contradictory "not confirmed"
@@ -14418,7 +14419,7 @@ fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
             .min_by(|a, b| a.area().total_cmp(&b.area()))
             .unwrap_or_else(|| text.expand2(egui::vec2(6.0, 4.0)))
     };
-    let left = frame_of("Not checked");
+    let left = frame_of("Launch not checked");
     let right = frame_of("Big Picture");
     assert!(
         right.min.x - left.max.x >= 10.0,

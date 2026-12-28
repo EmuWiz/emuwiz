@@ -102,7 +102,8 @@ fn library_verify_games_keeps_the_chosen_system() {
     assert!(
         !strings
             .iter()
-            .any(|line| line.contains("identified,") || line.ends_with("games identified.")),
+            .any(|line| line.contains("content-verified,")
+                || line.ends_with("games content-verified.")),
         "{strings:?}"
     );
     assert!(

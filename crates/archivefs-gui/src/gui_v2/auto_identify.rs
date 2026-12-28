@@ -216,6 +216,8 @@ pub(super) struct State {
     extras_applied: Vec<(String, String)>,
     /// The library or the results changed since the last count.
     counts_stale: bool,
+    /// A running pass saved some games.
+    set_saved: bool,
     /// Which catalogues are without a system, as the catalogue page last said.
     lists_seen: Option<u64>,
     /// How often the catalogues changed, and how often something else loaded
@@ -226,6 +228,13 @@ pub(super) struct State {
     /// `None` before the first count of this run.
     counting_lists: (u64, u64),
     lists_counted: Option<(u64, u64)>,
+    /// What the library, the catalogues and the settings were when a pass
+    /// last found nothing left to do. A reload that finds the same is not a
+    /// reason to plan the whole library again (measured: a plan that selects
+    /// nothing still reads about 1.5 GB). `None` whenever unsure.
+    idle_key: Option<u64>,
+    /// Reads the library's current state; replaced by tests.
+    library_state: fn() -> Option<u64>,
     /// Tests of the window set a count without making one.
     #[cfg(test)]
     counted_for_test: bool,
@@ -251,6 +260,7 @@ impl Default for State {
             cancel: None,
             others_busy: Arc::new(AtomicBool::new(false)),
             plans: Arc::default(),
+            set_saved: false,
             saved: false,
             own_reload: false,
             was_loading: false,
@@ -258,6 +268,8 @@ impl Default for State {
             planning_counts: 0,
             count_plans: false,
             pass_began: false,
+            idle_key: None,
+            library_state: library_state_now,
             gaming: None,
             beside: None,
             gaming_checked: None,
@@ -311,6 +323,12 @@ impl State {
         let saved = std::mem::take(&mut self.saved);
         self.own_reload |= saved;
         saved
+    }
+
+    /// Whether a running pass saved some games since this was last asked: a
+    /// page that lists games need not wait for the end of the pass.
+    pub(super) fn take_set_saved(&mut self) -> bool {
+        std::mem::take(&mut self.set_saved)
     }
 
     /// When the application must look again by itself, with no input: soon
@@ -371,14 +389,54 @@ impl State {
             self.ask(now + FIRST_DELAY);
         } else if self.was_loading && !frame.loading && self.seen_first_load {
             // A scan, a catalogue change or another page reloaded the library.
-            self.counts_stale = true;
             if !std::mem::take(&mut self.own_reload) {
+                if self.idle_key.is_some() && self.idle_key == self.idle_key_now() {
+                    // Reloaded, but nothing a pass or a count reads has
+                    // changed since a pass found nothing left to do.
+                    self.was_loading = frame.loading;
+                    return;
+                }
+                self.make_stale();
                 self.library_loaded += 1;
+                self.idle_key = None;
                 self.forget_plans();
-                self.ask(now + FIRST_DELAY);
+                // A person's own work reloads the library again and again:
+                // the next pass waits for it to go quiet, not for the first
+                // reload.
+                // (A pass already due stays due.)
+                if !self.due.is_some_and(|due| due <= now) {
+                    self.due = Some(now + FIRST_DELAY);
+                }
+            } else {
+                self.make_stale();
             }
         }
         self.was_loading = frame.loading;
+    }
+
+    /// The state a pass found nothing to do in, now: the library files, the
+    /// catalogue lists seen and whether network storage is included.
+    fn idle_key_now(&self) -> Option<u64> {
+        let library = (self.library_state)()?;
+        Some(
+            library
+                .rotate_left(17)
+                .wrapping_add(self.lists_changed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .wrapping_add(u64::from(self.include_remote)),
+        )
+    }
+
+    /// The count shown no longer holds. The place that said so is logged, so
+    /// a count that runs again can be told from the reason for it.
+    #[track_caller]
+    fn make_stale(&mut self) {
+        if !self.counts_stale {
+            log::info!(
+                "the count no longer holds (auto_identify.rs line {})",
+                std::panic::Location::caller().line()
+            );
+        }
+        self.counts_stale = true;
     }
 
     /// Whether a count should start in this frame, and where it puts its plan:
@@ -582,7 +640,7 @@ impl State {
                 self.extras_applied
                     .push((source_id.to_string(), platform.to_string()));
             }
-            self.counts_stale = true;
+            self.make_stale();
             self.lists_changed += 1;
             // The list belongs to another system now; what was planned with it
             // does not hold, although the lists themselves are the same.
@@ -601,7 +659,7 @@ impl State {
         let seen = self.lists_seen.replace(lists);
         if seen.is_some_and(|seen| seen != lists) {
             self.lists_changed += 1;
-            self.counts_stale = true;
+            self.make_stale();
         }
     }
 
@@ -694,7 +752,7 @@ impl State {
                     .as_ref()
                     .is_some_and(|cancel| cancel.load(Ordering::Relaxed)) =>
             {
-                self.counts_stale = true;
+                self.make_stale();
                 self.counts_receiver = None;
             }
             Ok(Ok(counts)) => {
@@ -707,7 +765,9 @@ impl State {
                 let own_lists_only = own_lists_only.map(|(one, part)| (one.clone(), part.clone()));
                 self.by_system = Some(Arc::new(own_lists_only.collect()));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
-                self.counts_stale |= counts.catalogues_changed;
+                if counts.catalogues_changed {
+                    self.make_stale();
+                }
                 self.lists_changed += u64::from(counts.catalogues_changed);
                 self.lists_counted = Some(self.counting_lists);
                 // A library that can be counted has been scanned.
@@ -722,7 +782,7 @@ impl State {
             Ok(Err(error))
                 if error.contains(archivefs_core::dat::collection_counts::STILL_BEING_UPDATED) =>
             {
-                self.counts_stale = true;
+                self.make_stale();
                 self.counts_receiver = None;
             }
             Ok(Err(error)) => {
@@ -765,7 +825,7 @@ impl State {
     /// Counts again, when the last count could not be made.
     pub(super) fn count_again(&mut self) {
         self.counts_error = None;
-        self.counts_stale = true;
+        self.make_stale();
     }
 
     /// Its part of the one status that the catalogue page and Activity show.
@@ -899,7 +959,7 @@ impl State {
         }
         self.include_remote = include;
         self.forget_plans();
-        self.counts_stale = true;
+        self.make_stale();
         if include && self.enabled {
             self.ask(now);
         } else if !include {
@@ -947,6 +1007,7 @@ impl State {
                     ambiguous,
                     not_checked,
                 })) => {
+                    self.set_saved |= verified + no_match + ambiguous + not_checked > 0;
                     if let Some(running) = &mut self.running {
                         running.done += verified + no_match + ambiguous + not_checked;
                     }
@@ -975,7 +1036,9 @@ impl State {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
                 self.saved |= report.saved() > 0;
-                self.counts_stale |= report.saved() > 0 || report.catalogues_changed;
+                if report.saved() > 0 || report.catalogues_changed {
+                    self.make_stale();
+                }
                 self.lists_changed += u64::from(report.catalogues_changed);
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
@@ -984,7 +1047,10 @@ impl State {
                 self.up_to_date = false;
                 match &report.held {
                     None if report.more_to_do() => self.ask(now + NEXT_PASS),
-                    None => self.up_to_date = true,
+                    None => {
+                        self.up_to_date = true;
+                        self.idle_key = self.idle_key_now();
+                    }
                     Some(AutoPassHeld::Busy | AutoPassHeld::Cancelled) => {
                         // Other work, a switch-off or a stop: look again later
                         // (tick never starts while switched off or stopped).
@@ -1496,6 +1562,37 @@ fn count(n: usize) -> String {
 
 /// The real pass: the person's library, catalogues and trusted roots, the
 /// journal-writer gate, on a worker thread at the lowest priority.
+/// A key for the library's files as they are now: size and change time of the
+/// database and its write-ahead log. Any write by anyone changes it; `None`
+/// when it cannot be read, which is never taken as "unchanged".
+fn library_state_now() -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let database = archivefs_core::default_database_path().ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for name in ["", "-wal"] {
+        let mut path = database.clone().into_os_string();
+        path.push(name);
+        match std::fs::metadata(std::path::PathBuf::from(path)) {
+            Ok(m) => (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+                .hash(&mut hasher),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !name.is_empty() => {
+                0u8.hash(&mut hasher)
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finish())
+}
+
 fn last_count_path() -> Option<std::path::PathBuf> {
     archivefs_core::app_dirs::data_path("last_game_count.json").ok()
 }
@@ -1509,9 +1606,11 @@ fn production_pass(
 ) -> Result<AutoPassReport, String> {
     crate::gui_v2::backend::name_this_worker(c"identify-games");
     lower_this_thread_priority();
+    archivefs_core::phase_log::begin("identification pass");
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
     let catalogues = ReauditCatalogues::load_default()?;
     let configured = catalogues.configured();
+    archivefs_core::phase_log::mark("pass: catalogue lists read and hashed");
     let trusted = archivefs_core::Config::load_default()
         .ok()
         .as_ref()
@@ -1708,6 +1807,7 @@ impl super::App {
         {
             self.auto_identify.start_counts(move |stop| {
                 log::info!("counting every game");
+                archivefs_core::phase_log::begin("count");
                 let database =
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
@@ -1720,15 +1820,15 @@ impl super::App {
                         snapshot.inputs(),
                     ),
                 ) {
-                    Ok(report) if report.relinked > 0 => {
-                        log::info!(
-                            "kept {} saved results across a list update",
-                            report.relinked
-                        );
+                    Ok(report) if report.relinked > 0 || report.left() > 0 => {
+                        log::info!("saved results across a list update: {}", report.line());
                     }
                     Ok(_) => {}
                     Err(error) => log::warn!("saved results were not carried over: {error}"),
                 }
+                archivefs_core::phase_log::mark(
+                    "count: saved results carried over to the installed lists",
+                );
                 let (note, counted) =
                     archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
                 let (counts, planned) =

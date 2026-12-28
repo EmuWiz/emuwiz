@@ -3521,6 +3521,15 @@ pub fn games_back(transaction: &RenameTransaction) -> (usize, usize) {
     (back, games.count())
 }
 
+/// Games in `transaction`, counted as [`games_back`] counts them, that really
+/// were renamed: the others have nothing to put back.
+pub fn games_moved(transaction: &RenameTransaction) -> usize {
+    let entries = transaction.entries.iter();
+    entries
+        .filter(|entry| is_game_entry(entry) && was_moved(entry))
+        .count()
+}
+
 /// "Partly undone: 4 of 5 games are back. Not undone yet: …" (or "Not
 /// undone yet: …" when none is), each held game with its own reason.
 pub fn held_message(transaction: &RenameTransaction, held: &[HeldGame], notice: &str) -> String {
@@ -4948,11 +4957,37 @@ impl RenameCounts {
     }
 }
 
-/// Counts what `transaction` renamed.
+/// Counts what `transaction` set out to rename, moved or not.
 pub fn rename_counts(transaction: &RenameTransaction) -> RenameCounts {
+    counts_of(transaction.entries.iter())
+}
+
+/// Of [`rename_counts`], what the journal says really was renamed (and
+/// perhaps put back since).
+pub fn moved_counts(transaction: &RenameTransaction) -> RenameCounts {
+    counts_of(transaction.entries.iter().filter(|entry| was_moved(entry)))
+}
+
+/// Whether the journal says this file got its new name at some time: it has
+/// it, an Undo had to put it back, or the time of the move is recorded.
+pub fn was_moved(entry: &crate::dat::rename_apply::model::TransactionEntry) -> bool {
+    use crate::dat::rename_apply::model::EntryState;
+    entry.applied_at_unix.is_some()
+        || matches!(
+            entry.state,
+            EntryState::Applied
+                | EntryState::RollingBack
+                | EntryState::RolledBack
+                | EntryState::RollbackFailed
+        )
+}
+
+fn counts_of<'a>(
+    entries: impl Iterator<Item = &'a crate::dat::rename_apply::model::TransactionEntry>,
+) -> RenameCounts {
     use crate::database::organisation_paths::disc_set_of;
     let mut counts = RenameCounts::default();
-    for entry in &transaction.entries {
+    for entry in entries {
         if is_carried_on_undo(entry) {
             counts.carried_on_undo += 1;
             continue;

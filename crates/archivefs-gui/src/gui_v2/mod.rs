@@ -106,6 +106,7 @@ mod setup_target;
 mod untested_leads_view;
 mod waiting_settings;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
+mod cleanup_duplicates_ui;
 mod cleanup_folders_ui;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
@@ -849,6 +850,9 @@ pub(super) struct App {
     /// page it opens and the notice message it belongs to (it is drawn only
     /// while that message is the one showing).
     notice_action: Option<(String, Route, String)>,
+    /// The page a finished ("Done") notice first showed on, with its message:
+    /// it is shown there only, never on the other pages.
+    done_notice_page: Option<(String, Route)>,
     /// An Undo started from the interrupted-rename card is running.
     interrupted_rename_undoing: bool,
     /// Which of several interrupted renames the card shows.
@@ -1076,6 +1080,7 @@ impl App {
             interrupted_renames: Vec::new(),
             interrupted_rename_told: false,
             notice_action: None,
+            done_notice_page: None,
             interrupted_rename_undoing: false,
             interrupted_rename_shown: 0,
             mods: ModsPageState::default(),
@@ -4996,6 +5001,7 @@ impl eframe::App for App {
         }
         // A catalogue an automatic update changed: identification looks again.
         if self.load_job.is_none() && self.poll_dat_auto_update(ui.ctx()) {
+            self.rename_rule.catalogues_changed();
             reasons.push("catalogue updated automatically");
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
@@ -5042,6 +5048,10 @@ impl eframe::App for App {
             log::debug!("gui_v2 library: reload asked by {}", reasons.join(", "));
         }
         let reload_library = !reasons.is_empty();
+        // Rename Games follows whatever saved something, on its own.
+        if self.auto_identify.take_set_saved() || reload_library {
+            self.rename_rule.saved_checks_changed();
+        }
 
         if self.library_reload_due(reload_library) {
             self.load(false);

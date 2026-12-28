@@ -95,7 +95,7 @@ fn kept_files_line(kept: &[(std::path::PathBuf, String)]) -> String {
     let why = match reasons.as_slice() {
         [one] => format!(": {one}"),
         [] => String::new(),
-        _ => ": 7z and RAR archives keep the file name they have, and some files could not be read right now".to_string(),
+        _ => ": EmuWiz does not rename 7z and RAR files yet, and some files could not be read right now".to_string(),
     };
     format!("{} kept their file name{why}.", kept.len())
 }
@@ -471,6 +471,10 @@ fn rename_counts<'a>(
 /// What the preview worker sends the page.
 pub(super) enum PreviewMsg {
     Rows(Vec<RuleRow>),
+    /// What is installed for these games' systems, read on the worker (the
+    /// read lists every installed catalogue: 4.7 s on the drawing thread the
+    /// first time after a start).
+    Needs(catalogue_route::Needs),
     Done,
 }
 
@@ -544,6 +548,75 @@ pub(super) enum RowFilter {
     /// The file name stays: a verified game whose catalogue names no files, a
     /// 7z or RAR, or a game inside a collection archive.
     KeepsName,
+    /// Checked, and no catalogue gave it a name (missing files are never rows).
+    NoMatch,
+    /// Not checked against the catalogues yet.
+    NotChecked,
+    /// A second copy of a game: its catalogue name is already the name of
+    /// another copy beside it on the page. Nothing is renamed or merged.
+    SecondCopy,
+}
+
+/// The catalogue name this row would take is already the file name of
+/// another game on the page, which itself already has that name (needs no
+/// change): a second copy of the same game, not a game to review.
+pub(super) fn second_copy(state: &RuleState, row: &RuleRow) -> bool {
+    let Err(why) = &row.preview else {
+        return false;
+    };
+    if !why.contains("the destination already exists") || !from_catalogue(row) {
+        return false;
+    }
+    let Some(name) = row.proposed.as_ref() else {
+        return false;
+    };
+    let file = match row.source.extension().and_then(|e| e.to_str()) {
+        Some(ext) => format!("{}.{ext}", name.stem),
+        None => name.stem.clone(),
+    };
+    let Some(dest) = row.source.parent().map(|dir| dir.join(&file)) else {
+        return false;
+    };
+    dest != row.source
+        && state
+            .rows
+            .iter()
+            .any(|other| other.source == dest && other.current == file && unchanged(other))
+}
+
+/// The games shown (system and filter) that a check can still help: not
+/// ready, not left out, not title only (ScummVM, collections, 7z/RAR) and
+/// with a check state, so a stored "no catalogue could settle it" counts too.
+/// Missing files are never rows.
+pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
+    state
+        .listed()
+        .into_iter()
+        .map(|index| &state.rows[index])
+        .filter(|row| {
+            row.preview.is_err()
+                && !unchanged(row)
+                && !keeps_name(row)
+                && !state.excluded.contains(&row.source)
+                && catalogue_route::state_of(state, row).is_some()
+        })
+        .map(|row| row.source.clone())
+        .collect()
+}
+
+/// Which of the two check pills a row belongs to.
+pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) -> bool {
+    use archivefs_core::dat::game_check::CheckState;
+    if row.preview.is_ok() {
+        return false;
+    }
+    matches!(
+        (filter, catalogue_route::state_of(state, row)),
+        (
+            RowFilter::NoMatch,
+            Some(CheckState::AbsentFromCatalogues | CheckState::Inconclusive)
+        ) | (RowFilter::NotChecked, Some(CheckState::NotCheckedYet))
+    )
 }
 
 /// Draws one game's cover from its file, title and system, and answers the
@@ -585,6 +658,11 @@ pub(super) struct RuleState {
     entering: Option<String>,
     /// What the person pressed in a system's box, for the app to do.
     pub(super) route_asked: Option<catalogue_route::RouteAction>,
+    /// What the person pressed in "Why nothing is ready", for the app to do.
+    pub(super) why_asked: Option<why_not_ready::WhyAction>,
+    /// Games in scope whose file is no longer at their place (marked
+    /// missing): counted apart from the games needing work.
+    pub(super) gone: std::collections::HashSet<std::path::PathBuf>,
     /// A game's system move (or its Undo) the person asked for on its row.
     pub(super) system_asked: Option<other_system::SystemAsk>,
     /// Games moved to another system from their row, and to which: the row
@@ -646,6 +724,8 @@ pub(super) struct RuleState {
     permissions: permissions::PermissionCheck,
     /// "Check these games": the games the catalogue cannot name yet.
     check_games: check_games::CheckGames,
+    /// Rows that follow the saved checks by themselves.
+    refresh: refresh::Refresh,
     rechecking: Option<Receiver<(std::path::PathBuf, Result<CandidateName, String>)>>,
     repreview: bool,
     /// When the rows on show were previewed: Apply refuses an older preview.
@@ -783,6 +863,11 @@ impl RuleState {
     }
 
     pub fn busy(&self) -> bool {
+        self.busy_with_other_work() || self.refresh.asked()
+    }
+
+    /// Busy with anything but bringing rows up to date.
+    fn busy_with_other_work(&self) -> bool {
         self.previewing.is_some()
             || self.applying.is_some()
             || self.resume.busy()
@@ -819,6 +904,7 @@ impl RuleState {
     pub fn start_preview(&mut self, games: Vec<RuleGame>) {
         self.message = None;
         self.rows.clear();
+        self.begin_whole_preview();
         let (database, _, saves) = match self.locations() {
             Ok(paths) => paths,
             Err(reason) => {
@@ -846,16 +932,13 @@ impl RuleState {
         if !self.platforms.values().any(|name| *name == self.system) {
             self.system.clear();
         }
-        let needs = if cfg!(test) {
-            Default::default()
-        } else {
-            catalogue_route::read_needs(self.platforms.values())
-        };
-        self.no_catalogue_for = needs.none_for;
-        self.no_list_known = needs.unknown;
-        self.needed_lists = needs.needed;
-        self.unusable_lists = needs.unusable;
+        let systems: Vec<String> = self.platforms.values().cloned().collect();
         std::thread::spawn(move || {
+            if !cfg!(test) {
+                let _ = sender.send(PreviewMsg::Needs(catalogue_route::read_needs(
+                    systems.iter(),
+                )));
+            }
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
                     // Read from the person's settings, on the worker.
@@ -929,6 +1012,7 @@ impl RuleState {
             }
             return;
         }
+        self.forget_refresh();
         let excluded = std::mem::take(&mut self.excluded);
         let mut rows = std::mem::take(&mut self.rows);
         rows.retain(|row| !excluded.contains(&row.source));
@@ -969,14 +1053,17 @@ impl RuleState {
     pub fn poll(&mut self) -> Option<Vec<std::path::PathBuf>> {
         if let Some(result) = self.check_games.poll() {
             match result {
-                // The same games, the same choices: only the names are new.
-                Ok(_) => {
-                    let games = self.last_games.clone();
-                    self.start_preview(games);
+                // The same games, the same choices: only the names of the
+                // games just checked are new.
+                Ok(checked) => self.refresh_checked(checked),
+                Err(reason) => {
+                    self.message = Some(reason);
+                    // What it saved before it failed counts.
+                    self.saved_checks_changed();
                 }
-                Err(reason) => self.message = Some(reason),
             }
         }
+        self.poll_refresh();
         if let Some(line) = self.poll_permissions() {
             self.message = Some(line);
         }
@@ -990,6 +1077,12 @@ impl RuleState {
                     Ok(PreviewMsg::Rows(mut chunk)) => {
                         chunk.iter_mut().for_each(titles::hold_back_file_rename);
                         self.rows.extend(chunk);
+                    }
+                    Ok(PreviewMsg::Needs(needs)) => {
+                        self.no_catalogue_for = needs.none_for;
+                        self.no_list_known = needs.unknown;
+                        self.needed_lists = needs.needed;
+                        self.unusable_lists = needs.unusable;
                     }
                     Ok(PreviewMsg::Done) | Err(TryRecvError::Disconnected) => {
                         finished = true;
@@ -1008,7 +1101,11 @@ impl RuleState {
                     self.revalidating = None;
                     self.message = Some("Preview cancelled. Nothing was changed.".into());
                 }
-                self.control = None;
+                let marks = self.control.take().and_then(|control| {
+                    let mut marks = control.marks.lock().ok()?;
+                    Some(std::mem::take(&mut *marks))
+                });
+                self.whole_preview_done(marks.unwrap_or_default());
                 self.previewed_at = Some(std::time::Instant::now());
                 self.previewing = None;
                 if let Some(before) = self.revalidating.take() {
@@ -1454,6 +1551,19 @@ impl RuleState {
         }
     }
 
+    /// Checks exactly `paths` ("Why nothing is ready"), also when an earlier
+    /// check of them found nothing: their earlier outcome is forgotten.
+    fn check_these(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.check_games.forget(&paths);
+        match self.locations() {
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                self.check_games.start(database, paths, scope)
+            }
+            Err(reason) => self.message = Some(reason),
+        }
+    }
+
     fn platform_of(&self, path: &std::path::Path) -> &str {
         self.platforms.get(path).map_or("", String::as_str)
     }
@@ -1478,6 +1588,10 @@ impl RuleState {
                         RowFilter::Titles => self.title_ready(row),
                         RowFilter::Unchanged => unchanged(row),
                         RowFilter::KeepsName => keeps_name(row),
+                        RowFilter::NoMatch | RowFilter::NotChecked => {
+                            check_pill(self, row, self.filter)
+                        }
+                        RowFilter::SecondCopy => second_copy(self, row),
                     }
             })
             .map(|(index, _)| index)
@@ -1553,14 +1667,7 @@ impl App {
             }
             _ => Vec::new(),
         };
-        ids.into_iter()
-            .filter_map(|id| self.library.game(id))
-            .map(|game| RuleGame {
-                path: game.archive.absolute_path.clone(),
-                title: game.title.clone(),
-                platform: game.platform.clone(),
-            })
-            .collect()
+        split_gone(ids.into_iter().filter_map(|id| self.library.game(id))).0
     }
 
     /// Whether the scope holds a game, without copying the list: this is
@@ -1573,6 +1680,31 @@ impl App {
                 .any(|game| self.library.game(game.archive_id).is_some()),
             _ => false,
         }
+    }
+
+    /// The games in scope whose file is marked missing from its place.
+    /// The ScummVM games in scope, with why each is title only.
+    fn rule_games_scummvm(&self) -> std::collections::HashMap<std::path::PathBuf, &'static str> {
+        self.rule_game_ids()
+            .into_values()
+            .filter_map(|id| self.library.game(id))
+            .filter(|game| game.platform.eq_ignore_ascii_case("scummvm"))
+            .map(|game| {
+                (
+                    game.archive.absolute_path.clone(),
+                    titles::scummvm_reason_for(game.archive.platform_source.as_deref()),
+                )
+            })
+            .collect()
+    }
+
+    fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
+        split_gone(
+            self.rule_game_ids()
+                .into_values()
+                .filter_map(|id| self.library.game(id)),
+        )
+        .1
     }
 
     fn rule_game_ids(&self) -> std::collections::HashMap<std::path::PathBuf, i64> {
@@ -1594,6 +1726,8 @@ impl App {
         let games = self.rule_games();
         if !games.is_empty() {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.gone = self.rule_games_gone();
+            titles::set_scummvm(self.rule_games_scummvm());
             self.rename_rule.start_preview(games);
         }
     }
@@ -1608,7 +1742,10 @@ impl App {
                 .history_view
                 .entries
                 .iter()
-                .filter(|entry| entry.outcome == super::history_view::Outcome::Undone)
+                .filter(|entry| {
+                    use super::history_view::Outcome;
+                    matches!(entry.outcome, Outcome::Undone | Outcome::NothingChanged)
+                })
                 .map(|entry| entry.transaction_id.as_str())
                 .collect();
             if !undone.is_empty() && self.rename_rule.forget_undone(&undone) {
@@ -1726,6 +1863,11 @@ impl App {
         }
         self.rename_rule.mascot = self.imagery.mascot(ui.ctx()).map(|texture| texture.id());
         self.rename_rule.library_loading = self.load_job.is_some();
+        self.rename_rule.refresh_while_shown();
+        if self.rename_rule.refresh.pending() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let ids = std::mem::take(&mut self.rename_rule.art_ids);
         let artwork = &mut self.artwork;
         let imagery = &mut self.imagery;
@@ -1745,6 +1887,9 @@ impl App {
         self.rename_rule.art_ids = ids;
         if let Some(asked) = self.rename_rule.route_asked.take() {
             self.rename_route(asked);
+        }
+        if let Some(asked) = self.rename_rule.why_asked.take() {
+            self.rename_why(asked, ui.ctx());
         }
         if let Some(asked) = self.rename_rule.system_asked.take() {
             use other_system::SystemAsk;
@@ -2039,6 +2184,83 @@ fn needs_review(row: &RuleRow) -> bool {
     row.preview.is_err() && !unchanged(row) && !keeps_name(row)
 }
 
+/// The games of a rename list, and apart the paths of those whose file is
+/// marked missing from its place: a missing file cannot be renamed, so it is
+/// never a row; it is counted apart ("Why nothing is ready", Clean Up). A
+/// game whose drive is only not connected is not marked missing and stays.
+fn split_gone<'a>(
+    games: impl Iterator<Item = &'a super::library::Game>,
+) -> (Vec<RuleGame>, std::collections::HashSet<std::path::PathBuf>) {
+    let mut gone = std::collections::HashSet::new();
+    let mut listed = Vec::new();
+    for game in games {
+        if game.archive.last_verified_missing_at.is_some() {
+            gone.insert(game.archive.absolute_path.clone());
+        } else {
+            listed.push(RuleGame {
+                path: game.archive.absolute_path.clone(),
+                title: game.title.clone(),
+                platform: game.platform.clone(),
+            });
+        }
+    }
+    (listed, gone)
+}
+
+#[cfg(test)]
+mod split_gone_tests {
+    use super::*;
+    use archivefs_core::PersistedArchive;
+
+    fn archive(id: i64, path: &str, missing: bool) -> PersistedArchive {
+        PersistedArchive {
+            id,
+            source_folder_id: 1,
+            relative_path: path.into(),
+            absolute_path: format!("/games/{path}").into(),
+            archive_kind: "zip".into(),
+            display_name: path.trim_end_matches(".zip").into(),
+            normalized_name: path.to_lowercase(),
+            size_bytes: Some(1),
+            modified_time_unix_seconds: Some(1),
+            platform: Some("PC Engine".into()),
+            platform_source: Some("test".into()),
+            last_known_health: "pending".into(),
+            last_seen_at: "now".into(),
+            last_verified_missing_at: missing.then(|| "2026-09-03T05:35:27Z".into()),
+            identity_report: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_never_a_rename_row_and_is_counted_apart() {
+        let library = super::super::library::Library::new(vec![
+            archive(1, "tg16/1943 Kai (Japan).zip", false),
+            // Its own name: a same-name twin elsewhere would make it a replaced
+            // (historical) row, never a game of the page at all.
+            archive(2, "pcengine/Gone Game (Japan).zip", true),
+            archive(3, "tg16/Bonk.zip", false),
+        ]);
+        let (listed, gone) = split_gone(library.games.iter());
+        let mut paths: Vec<_> = listed.iter().map(|game| game.path.clone()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                std::path::PathBuf::from("/games/tg16/1943 Kai (Japan).zip"),
+                std::path::PathBuf::from("/games/tg16/Bonk.zip")
+            ]
+        );
+        assert_eq!(
+            gone,
+            [std::path::PathBuf::from(
+                "/games/pcengine/Gone Game (Japan).zip"
+            )]
+            .into()
+        );
+    }
+}
+
 /// The file keeps its name, which is no fault and asks nothing of the person.
 fn keeps_name(row: &RuleRow) -> bool {
     row.preview.as_ref().err().is_some_and(|why| {
@@ -2082,6 +2304,53 @@ impl super::App {
                 );
             }
         }
+    }
+
+    /// What the person pressed in "Why nothing is ready".
+    fn rename_why(&mut self, asked: why_not_ready::WhyAction, context: &egui::Context) {
+        use why_not_ready::WhyAction;
+        match asked {
+            WhyAction::Route(route) => self.rename_route(route),
+            WhyAction::Check(paths) => self.rename_rule.check_these(paths),
+            WhyAction::CleanUp => super::cleanup_folders_ui::open(context),
+            // Handled on the page itself (the tidy rule), never sent here.
+            WhyAction::Tidy => {}
+            WhyAction::UseList { platform, list } => {
+                let outcome = self.use_list_for_system(&list, &platform);
+                match outcome {
+                    Ok(words) => {
+                        self.rename_rule.message =
+                            Some(format!("{words} DAT Catalogues can take this choice back."));
+                        let paths: Vec<_> = self
+                            .rename_rule
+                            .rows
+                            .iter()
+                            .filter(|row| self.rename_rule.platform_of(&row.source) == platform)
+                            .filter(|row| row.preview.is_err())
+                            .map(|row| row.source.clone())
+                            .collect();
+                        self.rename_rule.check_these(paths);
+                    }
+                    Err(why) => self.rename_rule.message = Some(why),
+                }
+            }
+        }
+    }
+
+    /// The person's choice of an installed list for a system, through the
+    /// catalogue page's own writer (the same save and take-back as there).
+    /// It marks nothing verified: the games are checked against it after.
+    fn use_list_for_system(&mut self, list: &str, platform: &str) -> Result<String, String> {
+        if let Some(workflows) = self.native_workflows.as_mut() {
+            workflows
+                .app
+                .ensure_dat_sources_page_loaded()
+                .map_err(|error| format!("Not saved: {error}"))?;
+        }
+        let page = self
+            .catalogue_page()
+            .ok_or_else(|| "Not saved: the catalogue list is not available now.".to_owned())?;
+        page.assign_named_list(list, platform)
     }
 
     /// Every frame on Rename Games: a finished download joins the catalogue
@@ -2136,12 +2405,16 @@ mod catalogue_route;
 mod check_games;
 pub(in crate::gui_v2) mod other_system;
 mod permissions;
+mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 pub(super) mod resume;
 #[cfg(test)]
 mod resume_tests;
 mod suggestions;
 pub(super) mod titles;
 mod view;
+mod why_not_ready;
 pub(super) use view::{setup_open, show_rule_card};
 
 #[cfg(test)]
@@ -4896,5 +5169,133 @@ mod forget_undone_tests {
         let mut page = state(&["a"]);
         assert!(!page.forget_undone(&BTreeSet::new()));
         assert_eq!(page.last_transaction, ["a"]);
+    }
+}
+
+#[cfg(test)]
+mod second_copy_tests {
+    use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources::{CandidateName, CandidateStatus};
+
+    fn row(file: &str, preview: &str, proposed: Option<&str>) -> RuleRow {
+        RuleRow {
+            source: std::path::PathBuf::from(format!("/games/bbc/{file}")),
+            title: "Game".into(),
+            current: file.into(),
+            proposed: proposed.map(|stem| CandidateName {
+                stem: stem.into(),
+                label: "catalogue TOSEC".into(),
+                status: CandidateStatus::Applicable,
+                audited: None,
+                disc_tracks: Vec::new(),
+            }),
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err(preview.into()),
+        }
+    }
+
+    const TAKEN: &str =
+        "This rename cannot be done: the destination already exists; nothing is overwritten";
+
+    #[test]
+    fn a_copy_whose_name_the_other_copy_already_has_is_a_second_copy_not_review() {
+        let state = RuleState {
+            rows: vec![
+                row("3D Tanx (1984)(DKtronics).zip", NAME_UNCHANGED, None),
+                row(
+                    "3D Tanx (Europe).zip",
+                    TAKEN,
+                    Some("3D Tanx (1984)(DKtronics)"),
+                ),
+                // Taken by a file that is not a game of the page: not said to be a copy.
+                row("Other (Europe).zip", TAKEN, Some("Other (1985)(Somebody)")),
+            ],
+            ..Default::default()
+        };
+        let copies: Vec<_> = state
+            .rows
+            .iter()
+            .filter(|row| second_copy(&state, row))
+            .map(|row| row.current.clone())
+            .collect();
+        assert_eq!(copies, ["3D Tanx (Europe).zip"]);
+    }
+}
+
+#[cfg(test)]
+mod scummvm_tests {
+    use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources as names;
+
+    #[test]
+    fn a_scummvm_game_is_title_only_with_its_reason_and_never_waits_for_a_check() {
+        let folder = std::path::PathBuf::from("/games/scummvm-test-only/Monkey Island");
+        let guessed = std::path::PathBuf::from("/games/scummvm-test-only/Fan Game");
+        titles::set_scummvm(
+            [
+                (
+                    folder.clone(),
+                    titles::scummvm_reason_for(Some("header_identity")),
+                ),
+                (
+                    guessed.clone(),
+                    titles::scummvm_reason_for(Some("heuristic-path-detector")),
+                ),
+            ]
+            .into(),
+        );
+        let mut state = RuleState::default();
+        for path in [&folder, &guessed] {
+            let mut row = RuleRow {
+                source: path.clone(),
+                title: "Game".into(),
+                current: "Game".into(),
+                proposed: None,
+                agreed: None,
+                candidates: Vec::new(),
+                preview: Err(names::NO_VERIFIED_NAME.into()),
+            };
+            titles::hold_back_file_rename(&mut row);
+            state.platforms.insert(path.clone(), "scummvm".into());
+            state.rows.push(row);
+        }
+        assert_eq!(
+            state.rows[0].preview.as_ref().err().map(String::as_str),
+            Some(names::SCUMMVM_ITSELF_ROW)
+        );
+        assert_eq!(
+            state.rows[1].preview.as_ref().err().map(String::as_str),
+            Some(names::SCUMMVM_NAME_MATCH_ROW)
+        );
+        for row in &state.rows {
+            assert!(keeps_name(row) && !needs_review(row), "{:?}", row.preview);
+            assert!(titles::title_only(&row.source));
+            assert!(
+                catalogue_route::state_of(&state, row).is_none(),
+                "no Check button: a check can only fail"
+            );
+        }
+        // A game kept as a folder: the preview found no file to rename.
+        let ps3 = std::path::PathBuf::from("/games/ps3-test-only/BLES00001");
+        let mut row = RuleRow {
+            source: ps3.clone(),
+            title: "Game".into(),
+            current: "BLES00001".into(),
+            proposed: None,
+            agreed: None,
+            candidates: Vec::new(),
+            preview: Err(
+                "This rename cannot be done: the source is not a supported file object".into(),
+            ),
+        };
+        titles::hold_back_file_rename(&mut row);
+        assert_eq!(
+            row.preview.as_ref().err().map(String::as_str),
+            Some(names::FOLDER_GAME_ROW)
+        );
+        assert!(keeps_name(&row) && !needs_review(&row) && titles::title_only(&ps3));
+        // Any other game is untouched by it.
+        assert!(titles::scummvm_reason(std::path::Path::new("/games/nes/a.nes")).is_none());
     }
 }

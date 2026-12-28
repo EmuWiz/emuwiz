@@ -113,7 +113,14 @@ pub fn verify_games(
     if games.is_empty() {
         return Ok(result);
     }
+    let clock = std::time::Instant::now();
     let configured = configured_catalogues(inputs);
+    log::info!(
+        "check names: {} catalogues listed in {:.1} s ({} games asked)",
+        configured.len(),
+        clock.elapsed().as_secs_f64(),
+        games.len()
+    );
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
     };
@@ -141,6 +148,12 @@ pub fn verify_games(
         },
     )?;
     let again = plan_reaudit_for_games(database_path, &configured, games)?;
+    log::info!(
+        "check names: planned {} new and {} saved games to read, {:.1} s since the start",
+        first.plan.games(),
+        again.games(),
+        clock.elapsed().as_secs_f64()
+    );
 
     let mut reports: Vec<ReauditReport> = Vec::new();
     // The re-check of out-of-date results first, then games with no result.
@@ -158,6 +171,10 @@ pub fn verify_games(
             progress,
         )?);
     }
+    log::info!(
+        "check names: games read and saved, {:.1} s since the start",
+        clock.elapsed().as_secs_f64()
+    );
     result.stopped = cancel.load(Ordering::Relaxed)
         || reports
             .iter()
@@ -234,13 +251,7 @@ pub fn verify_games(
             GameVerdict::Verified {
                 catalogue: catalogue_name(&configured, name),
             }
-        } else if rows.iter().any(|row| {
-            row.status == SavedDatEvidenceStatus::Current
-                && matches!(
-                    row.saved_verdict.as_str(),
-                    "conflicting" | "ambiguous_multiple_candidates"
-                )
-        }) {
+        } else if needs_choice(rows) {
             GameVerdict::NeedsChoice
         } else if let Some((_, wait)) = first.waiting_games.get(id) {
             waiting_verdict(wait)
@@ -386,6 +397,73 @@ fn unused_lists_for(
         }
     }
     UnusedLists(found)
+}
+
+/// Where the games of `games` stand that earlier checks already settled, from
+/// what was saved: checking them again would say the same until the file or a
+/// list of the system changes. No game is read. A game that is verified, never
+/// checked, or whose saved check no longer holds has no entry.
+pub fn settled_before(
+    database_path: &Path,
+    games: &BTreeSet<i64>,
+    inputs: CatalogueInventoryInputs<'_>,
+    cancel: &AtomicBool,
+) -> Result<HashMap<i64, GameVerdict>, String> {
+    let mut out = HashMap::new();
+    if games.is_empty() {
+        return Ok(out);
+    }
+    let configured = configured_catalogues(inputs);
+    let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+    let lookup = super::reaudit::AnsweredLookup::new(&db, inputs).map_err(|e| e.to_string())?;
+    let mut unlisted = BTreeSet::new();
+    for id in games {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(HashMap::new());
+        }
+        let Some(game) = db.load_archive(*id).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let rows = db
+            .saved_dat_evidence_status_for(&configured, *id)
+            .map_err(|e| e.to_string())?;
+        if needs_choice(&rows) {
+            out.insert(*id, GameVerdict::NeedsChoice);
+            continue;
+        }
+        match lookup.get(&game).map_err(|e| e.to_string())? {
+            None => {}
+            Some(super::reaudit::AnsweredBefore {
+                undecided: Some(reason),
+                ..
+            }) => {
+                out.insert(*id, GameVerdict::NotChecked { reason });
+            }
+            Some(_) => {
+                unlisted.insert(*id);
+            }
+        }
+    }
+    if !unlisted.is_empty() {
+        let resolve = |source: &str| resolve_configured_catalogue_in(&configured, source, inputs);
+        let lists = unused_lists_for(database_path, &configured, &unlisted, &resolve);
+        for id in unlisted {
+            out.insert(id, unused_lists_naming(&lists, &id));
+        }
+    }
+    Ok(out)
+}
+
+/// A current saved result that fits more than one entry.
+fn needs_choice(rows: &[crate::database::SavedDatEvidenceRow]) -> bool {
+    verified_in(rows).is_none()
+        && rows.iter().any(|row| {
+            row.status == SavedDatEvidenceStatus::Current
+                && matches!(
+                    row.saved_verdict.as_str(),
+                    "conflicting" | "ambiguous_multiple_candidates"
+                )
+        })
 }
 
 fn unused_lists_naming(lists: &UnusedLists, id: &i64) -> GameVerdict {

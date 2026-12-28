@@ -7,8 +7,8 @@
 //! at all, the page names the list that would help and says why, then offers
 //! what its provider allows: EmuWiz gets it itself where the terms permit (the
 //! existing libretro-database download), otherwise the provider's own download
-//! page and the existing import of the file the person downloaded. Redump is
-//! never fetched by EmuWiz. An installed list that cannot be used is named,
+//! page and the existing import of the file the person downloaded. Redump
+//! lists come through the libretro mirror only; redump.org is never fetched. An installed list that cannot be used is named,
 //! with the import beside it. The page's games and choices stay as they are
 //! meanwhile; what is installed is read again on the way back, and the check
 //! is offered again only for a system whose list has arrived since.
@@ -48,7 +48,7 @@ pub(in crate::gui_v2) enum RouteAction {
 
 /// What is installed, for these systems.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Needs {
+pub(crate) struct Needs {
     /// No list at all is installed.
     pub none_for: BTreeSet<String>,
     /// EmuWiz knows no catalogue at all: never sent to look for one.
@@ -117,6 +117,10 @@ pub(super) fn read_needs<'a>(platforms: impl Iterator<Item = &'a String>) -> Nee
 /// One game's state, in the words every identification page uses. `None` for
 /// a game that is named.
 pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
+    // ScummVM identifies its own games; no catalogue check applies.
+    if super::titles::scummvm_reason(&row.source).is_some() {
+        return None;
+    }
     let platform = state.platform_of(&row.source);
     let supply = if state.no_catalogue_for.contains(platform) {
         CatalogueSupply::NoneInstalled
