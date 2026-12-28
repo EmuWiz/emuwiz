@@ -275,6 +275,10 @@ pub struct RunReport {
     pub gone: Vec<String>,
     /// Earlier additions that are not in the catalogue list (see [`unlisted`]).
     pub unlisted: Unlisted,
+    /// Lists the person added from the libretro card that never reached the
+    /// catalogue list (see [`adopt_activated`]); the person asked for them,
+    /// so the automatic setting does not decide.
+    pub adopted: Vec<AutoAdded>,
 }
 
 /// Lists recorded as added whose file is there, but not in the catalogue list.
@@ -311,6 +315,102 @@ pub fn unlisted(state_path: &Path, list_path: &Path) -> Result<Unlisted> {
         }
     }
     mark_listed(state_path, &reached)?;
+    Ok(found)
+}
+
+/// `%XX` escapes of a URL path undone; `None` when the result is not text.
+fn unescape(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = path.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Lists the person added from the libretro card (downloaded and activated,
+/// registered in the custom registry) that never reached the catalogue list:
+/// the card hands them over only while the DATs page is open, so one that
+/// finished while it was closed was lost, and a downloaded list that is not in
+/// the catalogue list is never used by any check. Each such list is journalled
+/// as an addition that did not reach the list (`listed: Some(false)`), so the
+/// ordinary entry route ([`enter_in_list`]) puts it there, and Undo works as for
+/// any other. Nothing is downloaded, and a list the person took out, undid, or
+/// that is in the list already is left alone.
+pub fn adopt_activated(
+    state_path: &Path,
+    registry_path: &Path,
+    custom_root: &Path,
+    list_path: &Path,
+    now_unix: u64,
+) -> Result<Vec<AutoAdded>> {
+    let registry = CustomDatSourceRegistry::load(registry_path)?;
+    if registry.sources().is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = crate::dat::sources::load_dat_sources_config_from(list_path)?;
+    let known: BTreeSet<String> = AutoState::load(state_path)?
+        .added
+        .into_iter()
+        .map(|added| added.list_key)
+        .collect();
+    let mut found = Vec::new();
+    for source in registry.sources() {
+        let crate::identity_source::managed_snapshot::ManagedSourceReference::RemoteUrl(url) =
+            &source.reference
+        else {
+            continue;
+        };
+        if libretro::provenance(source).is_none() {
+            continue;
+        }
+        let Some((folder, file)) = url::Url::parse(url).ok().and_then(|url| {
+            let path = unescape(url.path())?;
+            let (folder, file) = LibretroFolder::of_path(&path)?;
+            Some((folder, file.to_string()))
+        }) else {
+            continue;
+        };
+        let key = format!("{}{}", folder.path_prefix(), file);
+        if known.contains(&key) {
+            continue;
+        }
+        let Ok(Some(dat_path)) = CustomDatLifecycle::new(source, custom_root)
+            .and_then(|lifecycle| lifecycle.active_dat_path())
+        else {
+            continue;
+        };
+        if list_knows(&config, &dat_path) {
+            continue;
+        }
+        found.push(AutoAdded {
+            list_key: key,
+            label: file.strip_suffix(".dat").unwrap_or(&file).to_string(),
+            provider: folder.provider().to_string(),
+            source_id: source.id.clone(),
+            dat_path,
+            formats: Vec::new(),
+            entries: 0,
+            added_unix: now_unix,
+            undone: false,
+            listed: Some(false),
+        });
+    }
+    if found.is_empty() {
+        return Ok(found);
+    }
+    AutoState::update(state_path, |fresh| {
+        found.retain(|added| fresh.added.iter().all(|a| a.list_key != added.list_key));
+        fresh.added.extend(found.iter().cloned());
+    })?;
     Ok(found)
 }
 

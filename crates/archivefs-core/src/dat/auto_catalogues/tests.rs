@@ -487,3 +487,86 @@ fn the_button_gives_back_a_list_the_person_took_out() {
     let config = crate::dat::sources::load_dat_sources_config_from(&list).unwrap();
     assert_eq!(config.sources.unwrap().len(), 1);
 }
+
+/// What the libretro card does for one Redump-folder list the person adds:
+/// registered, downloaded, activated. Whether the page was still open to put
+/// the result in the catalogue list afterwards is not part of it.
+fn added_from_the_card(setup: &Setup, file_part: &str) -> PathBuf {
+    let system = *libretro::systems()
+        .iter()
+        .find(|s| s.folder == LibretroFolder::Redump && s.file.contains(file_part))
+        .unwrap();
+    let source = libretro::source_for(&system).unwrap();
+    let mut registry = CustomDatSourceRegistry::load(&setup.registry()).unwrap();
+    registry.add(source.clone()).unwrap();
+    registry.save(&setup.registry()).unwrap();
+    let candidate = libretro::download_with(
+        &source,
+        &setup.root(),
+        &StaticResolver::new().with(
+            libretro::ALLOWED_HOST,
+            &["185.199.108.133".parse().unwrap()],
+        ),
+        &Fake::default(),
+    )
+    .unwrap();
+    let lifecycle = CustomDatLifecycle::new(&source, &setup.root()).unwrap();
+    lifecycle.activate(&candidate).unwrap();
+    lifecycle.active_dat_path().unwrap().unwrap()
+}
+
+/// A list the card downloaded and activated while the DATs page was closed
+/// never reached the catalogue list, and no check used it. It is found, put
+/// there through the ordinary route, and not found again.
+#[test]
+fn a_downloaded_list_that_never_reached_the_catalogue_list_is_found_and_added() {
+    let setup = Setup::new();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let dat = added_from_the_card(&setup, "Neo Geo CD");
+    let find = || {
+        adopt_activated(
+            &setup.state(),
+            &setup.registry(),
+            &setup.root(),
+            &list,
+            1_700_000_000,
+        )
+        .unwrap()
+    };
+    let mut found = find();
+    assert_eq!(found.len(), 1);
+    let added = found.remove(0);
+    assert_eq!(added.provider, "Redump");
+    assert_eq!(added.label, "SNK - Neo Geo CD");
+    assert_eq!(added.dat_path, dat);
+    assert_eq!(added.listed, Some(false));
+    assert!(find().is_empty(), "journalled once");
+    // The person's own press of the button: the automatic setting does not matter.
+    let entered = enter_in_list(&setup.state(), &list, &added, Wish::Answered);
+    assert!(matches!(entered, Entered::Added(_)), "{entered:?}");
+    let config = crate::dat::sources::load_dat_sources_config_from(&list).unwrap();
+    assert!(list_holds(&config, &dat));
+    assert!(find().is_empty());
+    assert_eq!(
+        unlisted(&setup.state(), &list).unwrap(),
+        Unlisted::default()
+    );
+}
+
+/// A list the person took out of the catalogue list, or undid, is not put back.
+#[test]
+fn a_downloaded_list_the_person_took_out_is_not_put_back() {
+    let setup = Setup::new();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let dat = added_from_the_card(&setup, "Neo Geo CD");
+    std::fs::write(
+        &list,
+        format!(
+            "[[removed_sources]]\nremoved_batch = \"b\"\nremoved_unix_seconds = 1\nremoved_folder = \"f\"\nid = \"x\"\ndisplay_name = \"x\"\npath = {dat:?}\nkind = \"file\"\n"
+        ),
+    )
+    .unwrap();
+    let find =
+        || adopt_activated(&setup.state(), &setup.registry(), &setup.root(), &list, 1).unwrap();
+    assert!(find().is_empty());
+}
