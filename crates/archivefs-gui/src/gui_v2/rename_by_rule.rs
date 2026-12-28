@@ -471,6 +471,10 @@ fn rename_counts<'a>(
 /// What the preview worker sends the page.
 pub(super) enum PreviewMsg {
     Rows(Vec<RuleRow>),
+    /// What is installed for these games' systems, read on the worker (the
+    /// read lists every installed catalogue: 4.7 s on the drawing thread the
+    /// first time after a start).
+    Needs(catalogue_route::Needs),
     Done,
 }
 
@@ -908,16 +912,13 @@ impl RuleState {
         if !self.platforms.values().any(|name| *name == self.system) {
             self.system.clear();
         }
-        let needs = if cfg!(test) {
-            Default::default()
-        } else {
-            catalogue_route::read_needs(self.platforms.values())
-        };
-        self.no_catalogue_for = needs.none_for;
-        self.no_list_known = needs.unknown;
-        self.needed_lists = needs.needed;
-        self.unusable_lists = needs.unusable;
+        let systems: Vec<String> = self.platforms.values().cloned().collect();
         std::thread::spawn(move || {
+            if !cfg!(test) {
+                let _ = sender.send(PreviewMsg::Needs(catalogue_route::read_needs(
+                    systems.iter(),
+                )));
+            }
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
                     // Read from the person's settings, on the worker.
@@ -1056,6 +1057,12 @@ impl RuleState {
                     Ok(PreviewMsg::Rows(mut chunk)) => {
                         chunk.iter_mut().for_each(titles::hold_back_file_rename);
                         self.rows.extend(chunk);
+                    }
+                    Ok(PreviewMsg::Needs(needs)) => {
+                        self.no_catalogue_for = needs.none_for;
+                        self.no_list_known = needs.unknown;
+                        self.needed_lists = needs.needed;
+                        self.unusable_lists = needs.unusable;
                     }
                     Ok(PreviewMsg::Done) | Err(TryRecvError::Disconnected) => {
                         finished = true;

@@ -48,7 +48,7 @@ pub(in crate::gui_v2) enum RouteAction {
 
 /// What is installed, for these systems.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Needs {
+pub(crate) struct Needs {
     /// No list at all is installed.
     pub none_for: BTreeSet<String>,
     /// EmuWiz knows no catalogue at all: never sent to look for one.
