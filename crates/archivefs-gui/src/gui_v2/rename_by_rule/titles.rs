@@ -99,6 +99,10 @@ pub(super) fn title_only_reason(path: &Path) -> &'static str {
         why
     } else if inside_collection_archive(path) {
         IN_COLLECTION_ARCHIVE
+    } else if archivefs_core::dat::rename_policy::keeps_its_name_by_name(path)
+        == Some(archivefs_core::dat::rename_policy::FIXED_NAME_WHY)
+    {
+        names_folder_row()
     } else {
         KEEPS_ITS_NAME_ROW
     }

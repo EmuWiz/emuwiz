@@ -3214,7 +3214,8 @@ pub(crate) fn choose_name(
             note: Some(format!(
                 "{}: {}",
                 archivefs_core::dat::rename_policy::KEEPS_ITS_NAME,
-                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY
+                archivefs_core::dat::rename_policy::keeps_its_name_by_name(source)
+                    .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY)
             )),
             skipped_archive: true,
         };

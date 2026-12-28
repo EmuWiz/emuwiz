@@ -96,12 +96,9 @@ pub(crate) fn plan_disc_set(sheet: &Path, new_file_name: &str) -> Result<DiscSet
             let target = folder.join(reference);
             // A member that is a 7z or RAR keeps its file name, so the set
             // cannot be renamed as one (owner decision 26 Nov 2026).
-            if crate::dat::rename_policy::name_policy_by_name(&target)
-                == crate::dat::rename_policy::NamePolicy::KeepsItsName
-            {
+            if let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&target) {
                 return Err(format!(
-                    "{name} names {reference}, a 7z or RAR archive: {}, so the set cannot be renamed. Nothing was changed.",
-                    crate::dat::rename_policy::KEEPS_ITS_NAME_WHY
+                    "{name} names {reference}, which keeps its name: {why}, so the set cannot be renamed. Nothing was changed."
                 ));
             }
             let metadata = std::fs::symlink_metadata(&target).map_err(|_| {

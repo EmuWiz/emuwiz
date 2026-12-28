@@ -937,6 +937,10 @@ fn preview_by_rule_streaming_inner(
                     if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..]))
                     {
                         ARCADE_KEEPS_ITS_NAME_ROW
+                    } else if crate::dat::rename_policy::keeps_its_name_by_name(&game.path)
+                        == Some(crate::dat::rename_policy::FIXED_NAME_WHY)
+                    {
+                        FOLDER_GAME_ROW
                     } else {
                         KEEPS_ITS_NAME_ROW
                     };
