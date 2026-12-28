@@ -5,6 +5,7 @@
 //! and Undo. The button and dialog stay hidden while the backend reports it is
 //! not available. Only library records ever change: game files and saves are
 //! never written, moved or deleted.
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -45,13 +46,29 @@ struct State {
     reload: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    stage: Stage::Closed,
-    job: None,
-    cancel: None,
-    progress: None,
-    reload: false,
-});
+thread_local! {
+    /// The one window's state. Only the interface thread draws or opens it.
+    static STATE: RefCell<State> = const {
+        RefCell::new(State {
+            stage: Stage::Closed,
+            job: None,
+            cancel: None,
+            progress: None,
+            reload: false,
+        })
+    };
+}
+
+/// Whether the window is showing (its sidebar entry is lit meanwhile).
+pub(super) fn is_open() -> bool {
+    STATE.with_borrow(|state| !matches!(state.stage, Stage::Closed))
+}
+
+/// Closed again for the next test on the same thread.
+#[cfg(test)]
+pub(super) fn reset() {
+    STATE.with_borrow_mut(|state| state.stage = Stage::Closed);
+}
 
 /// The last clean-up of this session, so Undo stays reachable after Close.
 static LAST: Mutex<Option<CleanupReceipt>> = Mutex::new(None);
@@ -96,14 +113,25 @@ fn start(
     });
 }
 
-/// Opens the dialog and starts the summary.
+/// Opens the dialog and starts the summary. The sidebar's Library Cleanup and
+/// the Library's Clean Up Library button both come here.
 pub(super) fn open(ctx: &egui::Context) {
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if !backend::cleanup_available() || !matches!(state.stage, Stage::Closed) {
+    STATE.with_borrow_mut(|state| open_in(state, ctx));
+}
+
+fn open_in(state: &mut State, ctx: &egui::Context) {
+    if !backend::cleanup_available()
+        || !matches!(state.stage, Stage::Closed)
+        || super::cleanup_folders_ui::is_open()
+    {
         return;
     }
     state.stage = Stage::Summarising;
-    start(&mut state, ctx, |cancel, say| {
+    // Interface tests look at the window; they never read a library.
+    if cfg!(test) {
+        return;
+    }
+    start(state, ctx, |cancel, say| {
         let result = (|| {
             let db = archivefs_core::Database::open_read_only(database_path()?)
                 .map_err(|e| e.to_string())?;
@@ -202,15 +230,18 @@ fn line(ui: &mut egui::Ui, count: usize, what: &str) {
 
 /// Draws the dialog. True when the library should be read again.
 pub(super) fn show(ctx: &egui::Context) -> bool {
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    STATE.with_borrow_mut(|state| show_in(state, ctx))
+}
+
+fn show_in(state: &mut State, ctx: &egui::Context) -> bool {
     if matches!(state.stage, Stage::Closed) {
         return false;
     }
-    poll(&mut state);
+    poll(state);
     let mut close = false;
     let mut next: Option<Next> = None;
     let mut cancel_job = false;
-    let mut open_folders = false;
+    let mut open_folders = None;
     egui::Window::new("Clean Up Library")
         .collapsible(false)
         .resizable(true)
@@ -413,11 +444,14 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
         cancel.store(true, Ordering::Relaxed);
     }
     if let Some(run) = next {
-        run(&mut state, ctx);
+        run(state, ctx);
     }
-    if open_folders {
+    if let Some(ask) = open_folders {
         close = true;
-        super::cleanup_folders_ui::open(ctx);
+        match ask {
+            FoldersAsk::Show => super::cleanup_folders_ui::open(ctx),
+            FoldersAsk::Everything => super::cleanup_folders_ui::open_everything(ctx),
+        }
     }
     if close {
         if let Some(cancel) = &state.cancel {
@@ -430,19 +464,37 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
     std::mem::take(&mut state.reload)
 }
 
-/// The card at the top of Library Cleanup. True when it is opened.
-fn folders_card(ui: &mut egui::Ui) -> bool {
-    egui::Frame::group(ui.style())
-        .show(ui, |ui| {
-            ui.strong("Clean up empty and moved folders");
-            ui.label(
-                "After you reorganise your storage: see removed, moved and empty folders, how many \
-                 library records each still has, and clean up the ones you tick, with one Undo. \
-                 No game files are deleted.",
-            );
-            ui.button("Show folders").clicked()
-        })
-        .inner
+/// What the card at the top of the window was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldersAsk {
+    Show,
+    Everything,
+}
+
+/// The card at the top of Library Cleanup, with its two actions.
+fn folders_card(ui: &mut egui::Ui) -> Option<FoldersAsk> {
+    let mut asked = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Clean Up Empty / Moved Folders");
+        ui.label(
+            "After you reorganise your storage: see removed, moved and empty folders, how many \
+             library records each still has, and clean up the ones you tick, with one Undo. \
+             No game files are deleted.",
+        );
+        if ui.button("Show folders").clicked() {
+            asked = Some(FoldersAsk::Show);
+        }
+        ui.add_space(6.0);
+        ui.strong("Clean Up Everything");
+        ui.label(
+            "Does all of it that is certain in one go. You see the counts first and nothing \
+             changes until you confirm; Stop and Undo work as usual.",
+        );
+        if crate::ui::page_kit::primary_button(ui, "Clean Up Everything\u{2026}").clicked() {
+            asked = Some(FoldersAsk::Everything);
+        }
+    });
+    asked
 }
 
 /// Earlier clean-ups, on the History page, each with its Undo.
@@ -483,17 +535,18 @@ pub(super) fn history_section(ui: &mut egui::Ui) {
                 ));
                 if !run.undone && ui.button("Undo").clicked() {
                     let ctx = ui.ctx().clone();
-                    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.job.is_none() {
-                        let receipt = CleanupReceipt {
-                            path: run.receipt.clone(),
-                            backup: run.backup.clone().unwrap_or_default(),
-                            removed: 0,
-                            merged: run.records,
-                            stopped: None,
-                        };
-                        undo(&mut state, &ctx, receipt);
-                    }
+                    STATE.with_borrow_mut(|state| {
+                        if state.job.is_none() {
+                            let receipt = CleanupReceipt {
+                                path: run.receipt.clone(),
+                                backup: run.backup.clone().unwrap_or_default(),
+                                removed: 0,
+                                merged: run.records,
+                                stopped: None,
+                            };
+                            undo(state, &ctx, receipt);
+                        }
+                    });
                 }
             });
         }

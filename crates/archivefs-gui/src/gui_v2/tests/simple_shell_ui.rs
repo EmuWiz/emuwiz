@@ -3,6 +3,7 @@
 //! reachable, and the Classic view remains an explicit fallback.
 use super::*;
 use crate::gui_v2::identify_games_page::Listed;
+use crate::gui_v2::library_cleanup_ui;
 use crate::gui_v2::nav_groups::{self, ENTRIES, NavEntry, NavTarget, entry_for};
 use crate::gui_v2::simple_shell::{Destination, palette};
 
@@ -42,6 +43,7 @@ fn open(app: &mut App, entry: Entry) {
             app.router.current = route;
         }
         NavTarget::Tools => app.simple.all_tools = true,
+        NavTarget::CleanUp => library_cleanup_ui::open(&egui::Context::default()),
         NavTarget::Pending(_) => panic!("{} cannot be opened", entry.label()),
     }
 }
@@ -51,6 +53,7 @@ fn is_open(app: &App, entry: Entry) -> bool {
     match (entry.target)() {
         NavTarget::Route(route) => !app.simple.all_tools_open() && app.router.current == route,
         NavTarget::Tools => app.simple.all_tools_open(),
+        NavTarget::CleanUp => library_cleanup_ui::is_open(),
         NavTarget::Pending(_) => false,
     }
 }
@@ -194,6 +197,7 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
         &[
             "DAT Catalogues",
             "Storage",
+            "Library Cleanup",
             "Import & Export",
             "Repair & Recovery",
             "History & Undo",
@@ -214,7 +218,7 @@ fn blue_shows_exactly_the_approved_groups_and_entries_with_all_tools_last() {
         .collect();
     let actual: Vec<&str> = ENTRIES.iter().map(|entry| entry.label()).collect();
     assert_eq!(actual, expected);
-    assert_eq!(ENTRIES.len(), 27);
+    assert_eq!(ENTRIES.len(), 28);
     let group_labels: Vec<_> = [
         NavGroup::Home,
         NavGroup::Collection,
@@ -2431,5 +2435,60 @@ fn identify_games_in_the_sidebar_goes_back_to_the_top_of_the_page() {
         click(&mut app);
         assert_eq!(app.router.current, Route::Section(Section::Check));
         assert!(app.identify_games.listed.is_none(), "{listed:?}");
+    }
+}
+
+#[test]
+fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() {
+    // The sidebar entry: the window over the page being shown.
+    let context = egui::Context::default();
+    let mut app = simple(&context);
+    app.router.current = Route::Home;
+    assert!(click_row_by_scrolling(
+        &context,
+        &mut app,
+        DESKTOP,
+        nav("library-cleanup")
+    ));
+    assert_eq!(app.router.current, Route::Home, "the page stays");
+    let from_sidebar = shown(&context, &mut app, DESKTOP);
+
+    // The Library's button, at the size EmuWiz opens with and larger.
+    for size in [[1280.0, 820.0], [1366.0, 768.0], [1920.0, 1080.0]] {
+        let context = egui::Context::default();
+        let mut app = simple(&context);
+        app.router.current = Route::BrowsePlay;
+        let strings = shown(&context, &mut app, size);
+        assert!(has(&strings, "Clean Up Library"), "{size:?}: {strings:?}");
+        let layout = frame(&context, &mut app, size);
+        let row = |label: &str| {
+            text_bounds(&layout, label)
+                .into_iter()
+                .find(|rect| rect.min.x > 200.0 && rect.min.y < 200.0)
+                .unwrap_or_else(|| panic!("{label} not on the title row at {size:?}"))
+        };
+        let (clean, menu) = (row("Clean Up Library"), row("Quick actions"));
+        assert!(
+            (clean.center().y - menu.center().y).abs() < 12.0 && menu.max.x < size[0],
+            "one row at {size:?}: {clean:?} {menu:?}"
+        );
+        click_at(&context, &mut app, size, clean.center());
+        assert!(library_cleanup_ui::is_open(), "{size:?}");
+        let from_library = shown(&context, &mut app, size);
+        for wanted in [
+            "Clean Up Empty / Moved Folders",
+            "Show folders",
+            "Clean Up Everything",
+            "Clean Up Everything\u{2026}",
+        ] {
+            assert!(
+                has(&from_sidebar, wanted),
+                "sidebar: {wanted}: {from_sidebar:?}"
+            );
+            assert!(
+                has(&from_library, wanted),
+                "library: {wanted}: {from_library:?}"
+            );
+        }
     }
 }

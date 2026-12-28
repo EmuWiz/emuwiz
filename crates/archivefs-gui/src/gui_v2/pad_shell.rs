@@ -903,7 +903,8 @@ impl App {
         match (next.target)() {
             super::nav_groups::NavTarget::Route(route) => self.go(route),
             super::nav_groups::NavTarget::Tools => self.open_all_tools(),
-            super::nav_groups::NavTarget::Pending(_) => {}
+            // Never stepped onto (see `steppable`).
+            super::nav_groups::NavTarget::CleanUp | super::nav_groups::NavTarget::Pending(_) => {}
         }
     }
 }

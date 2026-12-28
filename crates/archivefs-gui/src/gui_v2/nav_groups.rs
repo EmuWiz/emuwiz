@@ -89,6 +89,8 @@ pub(super) enum NavIcon {
 pub(super) enum NavTarget {
     Route(Route),
     Tools,
+    /// Opens the Clean Up Library window over the page being shown.
+    CleanUp,
     /// Not wired yet: shown, disabled, with the reason as its tooltip.
     /// No entry is pending now that every page exists; kept for the next one.
     #[allow(dead_code)]
@@ -314,6 +316,14 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         target: route!(Route::Section(Section::Storage)),
     },
     NavEntry {
+        id: "library-cleanup",
+        label: "Library Cleanup",
+        purpose: "Clean up moved, missing and old library entries and empty folders, with Undo.",
+        group: NavGroup::ManageMaintain,
+        icon: NavIcon::Refresh,
+        target: || NavTarget::CleanUp,
+    },
+    NavEntry {
         id: "import-export",
         label: "Import & Export",
         purpose: "Publish your library to a frontend, or bring one in.",
@@ -384,7 +394,8 @@ fn steppable() -> Vec<&'static NavEntry> {
     GROUPS
         .iter()
         .flat_map(|group| ENTRIES.iter().filter(move |entry| entry.group == *group))
-        .filter(|entry| !matches!((entry.target)(), NavTarget::Pending(_)))
+        // Library Cleanup is a window, not a page to step onto.
+        .filter(|entry| !matches!((entry.target)(), NavTarget::Pending(_) | NavTarget::CleanUp))
         .collect()
 }
 
@@ -410,6 +421,7 @@ pub(super) fn entry_for_row(id: egui::Id) -> Option<&'static NavEntry> {
 pub(super) enum NavChoice {
     Open(Route),
     OpenTools,
+    OpenCleanUp,
 }
 
 /// Saved with the GUI preferences: pins and collapsed groups.
@@ -500,7 +512,9 @@ pub(super) fn show_grouped_sidebar(
     rail: bool,
     state: &mut NavState,
 ) -> Option<NavChoice> {
-    let selected = if browser_open {
+    let selected = if super::library_cleanup_ui::is_open() {
+        entry("library-cleanup")
+    } else if browser_open {
         entry("all-tools")
     } else {
         entry_for(current)
@@ -809,6 +823,7 @@ fn nav_row(
         match target {
             NavTarget::Route(route) => *chosen = Some(NavChoice::Open(route)),
             NavTarget::Tools => *chosen = Some(NavChoice::OpenTools),
+            NavTarget::CleanUp => *chosen = Some(NavChoice::OpenCleanUp),
             NavTarget::Pending(_) => {}
         }
     }
