@@ -396,7 +396,7 @@ impl State {
                     self.was_loading = frame.loading;
                     return;
                 }
-                self.counts_stale = true;
+                self.make_stale();
                 self.library_loaded += 1;
                 self.idle_key = None;
                 self.forget_plans();
@@ -408,7 +408,7 @@ impl State {
                     self.due = Some(now + FIRST_DELAY);
                 }
             } else {
-                self.counts_stale = true;
+                self.make_stale();
             }
         }
         self.was_loading = frame.loading;
@@ -424,6 +424,19 @@ impl State {
                 .wrapping_add(self.lists_changed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 .wrapping_add(u64::from(self.include_remote)),
         )
+    }
+
+    /// The count shown no longer holds. The place that said so is logged, so
+    /// a count that runs again can be told from the reason for it.
+    #[track_caller]
+    fn make_stale(&mut self) {
+        if !self.counts_stale {
+            log::info!(
+                "the count no longer holds (auto_identify.rs line {})",
+                std::panic::Location::caller().line()
+            );
+        }
+        self.counts_stale = true;
     }
 
     /// Whether a count should start in this frame, and where it puts its plan:
@@ -627,7 +640,7 @@ impl State {
                 self.extras_applied
                     .push((source_id.to_string(), platform.to_string()));
             }
-            self.counts_stale = true;
+            self.make_stale();
             self.lists_changed += 1;
             // The list belongs to another system now; what was planned with it
             // does not hold, although the lists themselves are the same.
@@ -646,7 +659,7 @@ impl State {
         let seen = self.lists_seen.replace(lists);
         if seen.is_some_and(|seen| seen != lists) {
             self.lists_changed += 1;
-            self.counts_stale = true;
+            self.make_stale();
         }
     }
 
@@ -739,7 +752,7 @@ impl State {
                     .as_ref()
                     .is_some_and(|cancel| cancel.load(Ordering::Relaxed)) =>
             {
-                self.counts_stale = true;
+                self.make_stale();
                 self.counts_receiver = None;
             }
             Ok(Ok(counts)) => {
@@ -752,7 +765,9 @@ impl State {
                 let own_lists_only = own_lists_only.map(|(one, part)| (one.clone(), part.clone()));
                 self.by_system = Some(Arc::new(own_lists_only.collect()));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
-                self.counts_stale |= counts.catalogues_changed;
+                if counts.catalogues_changed {
+                    self.make_stale();
+                }
                 self.lists_changed += u64::from(counts.catalogues_changed);
                 self.lists_counted = Some(self.counting_lists);
                 // A library that can be counted has been scanned.
@@ -767,7 +782,7 @@ impl State {
             Ok(Err(error))
                 if error.contains(archivefs_core::dat::collection_counts::STILL_BEING_UPDATED) =>
             {
-                self.counts_stale = true;
+                self.make_stale();
                 self.counts_receiver = None;
             }
             Ok(Err(error)) => {
@@ -810,7 +825,7 @@ impl State {
     /// Counts again, when the last count could not be made.
     pub(super) fn count_again(&mut self) {
         self.counts_error = None;
-        self.counts_stale = true;
+        self.make_stale();
     }
 
     /// Its part of the one status that the catalogue page and Activity show.
@@ -944,7 +959,7 @@ impl State {
         }
         self.include_remote = include;
         self.forget_plans();
-        self.counts_stale = true;
+        self.make_stale();
         if include && self.enabled {
             self.ask(now);
         } else if !include {
@@ -1021,7 +1036,9 @@ impl State {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
                 self.saved |= report.saved() > 0;
-                self.counts_stale |= report.saved() > 0 || report.catalogues_changed;
+                if report.saved() > 0 || report.catalogues_changed {
+                    self.make_stale();
+                }
                 self.lists_changed += u64::from(report.catalogues_changed);
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
