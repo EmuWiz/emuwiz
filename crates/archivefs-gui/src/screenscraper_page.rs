@@ -18,6 +18,7 @@ use eframe::egui;
 use crate::screenscraper_secret_store::{SecretStore, StoreError, StoreNotices, StoredCredentials};
 use crate::ui::components as widgets;
 
+#[cfg(test)]
 const TEST_TITLE: &str = "EmuWiz";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,13 +602,10 @@ impl ScreenScraperPageState {
             };
             let client =
                 ScreenScraperClient::new(config, Some(credentials), UreqTransport::default());
-            let _ = sender.send(client.lookup(
-                LookupKind::Search,
-                &ScreenScraperLookup {
-                    title: Some(TEST_TITLE.into()),
-                    ..ScreenScraperLookup::default()
-                },
-            ));
+            // The account-information call: about 1 KB, the same allowance
+            // figures, and no title search that can run for minutes.
+            let _ = sender
+                .send(client.lookup(LookupKind::AccountInfo, &ScreenScraperLookup::default()));
         });
     }
 }
@@ -892,7 +890,7 @@ pub(crate) fn show_screen_scraper_settings(
         widgets::technical_details(ui, "screenscraper_settings_advanced", |ui| {
             ui.label("Provider endpoint: https://api.screenscraper.fr/api2");
             ui.label(
-                "Connection test: one harmless title search; no library scan or identity update",
+                "Connection test: one small account-information request; no library scan or identity update",
             );
             ui.label(format!(
                 "Identity contribution: {:?}",

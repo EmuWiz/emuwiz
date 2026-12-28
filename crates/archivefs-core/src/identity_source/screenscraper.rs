@@ -27,6 +27,9 @@ pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CANDIDATES: usize = 30;
 pub const MAX_RETRIES: usize = 2;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A title search for a common name can answer with several MB; it gets a
+/// longer, still bounded, wait than a small request.
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// ScreenScraper contributes no authoritative identity, by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +176,12 @@ pub struct ScreenScraperLookup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LookupKind {
     Search,
-    GameById { game_id: u64 },
+    GameById {
+        game_id: u64,
+    },
+    /// The account's own information (ssuserInfos.php): about 1 KB, with the
+    /// same allowance figures. The small request the connection test uses.
+    AccountInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,7 +430,13 @@ impl<T> ScreenScraperClient<T> {
             .as_ref()
             .ok_or(ScreenScraperError::MissingCredentials)?;
         let url = build_request_url(&self.config, credentials, kind, input)?;
-        let response = self.request_with_bounded_retry(&url)?;
+        let timeout = match kind {
+            LookupKind::AccountInfo => self.config.timeout,
+            LookupKind::Search | LookupKind::GameById { .. } => {
+                self.config.timeout.max(SEARCH_TIMEOUT)
+            }
+        };
+        let response = self.request_with_bounded_retry(&url, timeout)?;
         if response.status == 401 {
             return Err(ScreenScraperError::Authentication {
                 status: response.status,
@@ -485,19 +499,24 @@ impl<T> ScreenScraperClient<T> {
                 ),
             });
         }
+        if matches!(kind, LookupKind::AccountInfo) {
+            return parse_account_info(&response.body);
+        }
         parse_outcome(&response.body)
     }
 
-    fn request_with_bounded_retry(&self, url: &str) -> Result<ProviderResponse, ScreenScraperError>
+    fn request_with_bounded_retry(
+        &self,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<ProviderResponse, ScreenScraperError>
     where
         T: ScreenScraperTransport,
     {
         let retries = self.config.max_retries.min(MAX_RETRIES);
         let mut attempt = 0;
         loop {
-            let response = self
-                .transport
-                .get(url, MAX_RESPONSE_BYTES, self.config.timeout)?;
+            let response = self.transport.get(url, MAX_RESPONSE_BYTES, timeout)?;
             // A provider minimum or an HTML access/challenge response is
             // returned to the caller; neither permits an automatic retry.
             if response.retry_after.is_some()
@@ -552,6 +571,7 @@ fn build_request_url(
     let endpoint = match kind {
         LookupKind::Search => "jeuRecherche.php",
         LookupKind::GameById { .. } => "jeuInfos.php",
+        LookupKind::AccountInfo => "ssuserInfos.php",
     };
     if config.softname.trim().is_empty() {
         return Err(ScreenScraperError::InvalidRequest {
@@ -591,6 +611,10 @@ fn build_request_url(
         LookupKind::GameById { game_id } => {
             query.append_pair("gameid", &game_id.to_string());
         }
+        LookupKind::AccountInfo => {}
+    }
+    if matches!(kind, LookupKind::AccountInfo) {
+        return Ok(format!("{base}/{endpoint}?{}", query.finish()));
     }
     if let Some(platform_id) = input.platform_id {
         query.append_pair("systemeid", &platform_id.to_string());
@@ -668,6 +692,38 @@ fn parse_outcome(body: &[u8]) -> Result<LookupOutcome, ScreenScraperError> {
         });
     }
     Ok(LookupOutcome::Candidates { candidates, quota })
+}
+
+/// The account-information answer: `response.ssuser` with the allowance. It
+/// carries no game, so a good answer is "no result" plus the allowance.
+fn parse_account_info(body: &[u8]) -> Result<LookupOutcome, ScreenScraperError> {
+    let mut root: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| ScreenScraperError::MalformedResponse {
+            detail: format!(
+                "invalid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+        })?;
+    check_header(root.get("header"))?;
+    let inner = match root.get_mut("response") {
+        Some(inner) if inner.is_object() => inner.take(),
+        _ => root,
+    };
+    let user = inner
+        .get("ssuser")
+        .filter(|value| value.is_object())
+        .cloned()
+        .ok_or_else(|| ScreenScraperError::MalformedResponse {
+            detail: "response contained no account information".into(),
+        })?;
+    let user: WireUser =
+        serde_json::from_value(user).map_err(|_| ScreenScraperError::MalformedResponse {
+            detail: "account fields could not be read".into(),
+        })?;
+    Ok(LookupOutcome::NoResult {
+        quota: Some(QuotaSnapshot::from_wire(&user)),
+    })
 }
 
 /// The service's own verdict in `header.success` / `header.error`, when it
@@ -2217,5 +2273,39 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(outcome, LookupOutcome::NoResult { .. }));
+    }
+
+    #[test]
+    fn the_account_information_answer_gives_the_allowance_and_asks_for_no_title() {
+        let body = r#"{"header":{"success":"true","error":""},
+            "response":{"ssuser":{"id":"someone","requeststoday":"7",
+            "maxrequestsperday":"20000","maxthreads":"1"}}}"#;
+        let (client, urls) = make_client(ok(body));
+        match client.lookup(LookupKind::AccountInfo, &ScreenScraperLookup::default()) {
+            Ok(LookupOutcome::NoResult { quota: Some(quota) }) => {
+                assert_eq!(quota.requests_today, Some(7));
+                assert_eq!(quota.max_threads, Some(1));
+            }
+            other => panic!("account information not read: {other:?}"),
+        }
+        let urls = urls.lock().unwrap();
+        assert!(urls[0].contains("/ssuserInfos.php?"));
+        assert!(!urls[0].contains("recherche="));
+        assert!(matches!(
+            parse_account_info(br#"{"response":{"jeux":[]}}"#),
+            Err(ScreenScraperError::MalformedResponse { .. })
+        ));
+        assert!(matches!(
+            parse_account_info(
+                br#"{"header":{"success":"false","error":"Erreur de login synthetic"}}"#
+            ),
+            Err(ScreenScraperError::Authentication { .. })
+        ));
+    }
+
+    #[test]
+    fn searches_wait_longer_than_the_small_requests() {
+        assert!(SEARCH_TIMEOUT > DEFAULT_TIMEOUT);
+        assert!(SEARCH_TIMEOUT <= Duration::from_secs(300));
     }
 }
