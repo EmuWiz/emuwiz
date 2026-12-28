@@ -714,7 +714,7 @@ fn preview_by_rule_streaming_inner(
         crate::dat::reaudit::ReauditCatalogues::load_default().ok()
     };
     let mut choices: HashMap<String, Option<(String, String)>> = HashMap::new();
-    let mut current = |platform: &str| -> Option<(String, String)> {
+    let mut choice_now = |platform: &str| -> Option<(String, String)> {
         let present = present.as_ref()?;
         choices
             .entry(platform.to_string())
@@ -756,7 +756,7 @@ fn preview_by_rule_streaming_inner(
         // a check": checking it again cannot change the answer.
         let agreed = match (agreed, id, checked.as_ref()) {
             (Err(why), Some(id), Some(checked)) if why == NO_VERIFIED_NAME => {
-                match checked.get_now(id, &game.path, &game.platform, &mut current) {
+                match checked.get_now(id, &game.path, &game.platform, &mut choice_now) {
                     Some(note) if note.settled => Err(checked_no_answer(&note.date)),
                     _ => Err(why),
                 }
