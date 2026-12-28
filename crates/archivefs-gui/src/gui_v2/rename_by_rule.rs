@@ -2138,7 +2138,9 @@ mod split_gone_tests {
     fn a_missing_file_is_never_a_rename_row_and_is_counted_apart() {
         let library = super::super::library::Library::new(vec![
             archive(1, "tg16/1943 Kai (Japan).zip", false),
-            archive(2, "pcengine/1943 Kai (Japan).zip", true),
+            // Its own name: a same-name twin elsewhere would make it a replaced
+            // (historical) row, never a game of the page at all.
+            archive(2, "pcengine/Gone Game (Japan).zip", true),
             archive(3, "tg16/Bonk.zip", false),
         ]);
         let (listed, gone) = split_gone(library.games.iter());
@@ -2154,7 +2156,7 @@ mod split_gone_tests {
         assert_eq!(
             gone,
             [std::path::PathBuf::from(
-                "/games/pcengine/1943 Kai (Japan).zip"
+                "/games/pcengine/Gone Game (Japan).zip"
             )]
             .into()
         );
