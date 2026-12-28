@@ -102,7 +102,10 @@ struct StepNews {
 }
 
 impl Step {
-    fn run(self, files: &Files, tell: impl Fn(StepNews)) {
+    /// `page_open`: the DATs page has the list open; it checks and sets up the
+    /// lists it is shown by itself and takes the change handed to it, so a
+    /// second rewrite of the list here would only be a change it never heard of.
+    fn run(self, files: &Files, page_open: bool, tell: impl Fn(StepNews)) {
         match self {
             Self::Enter(lists, why) => {
                 let wish = match why {
@@ -144,7 +147,7 @@ impl Step {
                         ..StepNews::default()
                     });
                 }
-                if entered_any {
+                if entered_any && !page_open {
                     make_usable(files, wish);
                     tell(StepNews {
                         list_rewritten: true,
@@ -1017,11 +1020,12 @@ impl super::App {
         let Ok(files) = self.catalogue_files() else {
             return;
         };
+        let page_open = self.catalogue_page().is_some();
         let (sender, receiver) = mpsc::channel();
         self.dat_auto_update.step = Some(receiver);
         let context = context.clone();
         super::backend::spawn_worker(move || {
-            step.run(&files, |news| {
+            step.run(&files, page_open, |news| {
                 let _ = sender.send(news);
                 context.request_repaint();
             });

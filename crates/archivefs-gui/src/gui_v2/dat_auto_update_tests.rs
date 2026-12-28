@@ -691,8 +691,9 @@ fn a_games_page_hears_whether_its_list_was_there_before() {
     let (files, added) = downloaded_list(directory.path(), Some(false));
     for expected in [InList::New, InList::Before] {
         let heard = std::cell::RefCell::new(Vec::new());
-        Step::Enter(vec![added.clone()], Why::ForGame(7))
-            .run(&files, |news| heard.borrow_mut().extend(news.for_game));
+        Step::Enter(vec![added.clone()], Why::ForGame(7)).run(&files, false, |news| {
+            heard.borrow_mut().extend(news.for_game);
+        });
         assert_eq!(heard.into_inner(), [(7, Ok(expected))]);
     }
 }
@@ -783,4 +784,30 @@ fn the_line_about_an_added_list_reaches_a_page_opened_later() {
     app.show_added_lists();
     assert_eq!(page(&mut app).added_lists(), [line.clone()]);
     assert_eq!(app.dat_auto_update.added_lines, [line], "kept for the next");
+}
+
+/// A list that joins the catalogue list is looked at and set up by the run
+/// itself when no page has the list open (nothing depends on a page); with a
+/// page open the page does it for the lists it is shown.
+#[test]
+fn a_downloaded_list_is_checked_by_the_run_only_when_no_page_has_the_list_open() {
+    let health_known = |files: &Files| {
+        archivefs_core::dat::sources::load_dat_sources_config_from(&files.list)
+            .unwrap()
+            .sources
+            .iter()
+            .flatten()
+            .any(|entry| entry.health_state.is_some())
+    };
+    for page_open in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (files, added) = downloaded_list(directory.path(), Some(false));
+        let rewritten = std::cell::Cell::new(false);
+        Step::Enter(vec![added.clone()], Why::Downloaded).run(&files, page_open, |news| {
+            rewritten.set(rewritten.get() || news.list_rewritten);
+        });
+        assert!(in_the_saved_list(&files, &added), "page open: {page_open}");
+        assert_eq!(health_known(&files), !page_open, "page open: {page_open}");
+        assert_eq!(rewritten.get(), !page_open, "page open: {page_open}");
+    }
 }
