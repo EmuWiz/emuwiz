@@ -31,6 +31,22 @@ class Unreadable(Exception):
     pass
 
 
+def load_members_cargo(root):
+    """Ask cargo itself (it reads every manifest correctly, including newer TOML). No build, no network."""
+    cmd = os.environ.get("AFFECTED_CARGO") or (os.path.join(root, "scripts", "cargo-iso") if os.path.isfile(os.path.join(root, "scripts", "cargo-iso")) else "cargo")
+    r = subprocess.run([cmd, "metadata", "--no-deps", "--offline", "--format-version", "1"], cwd=root, capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        raise Unreadable("cargo metadata failed")
+    import json
+    data = json.loads(r.stdout)
+    members = {}
+    for p in data["packages"]:
+        d = os.path.relpath(os.path.dirname(p["manifest_path"]), root)
+        deps = {f"p{i}": {"path": os.path.relpath(x["path"], os.path.dirname(p["manifest_path"]))} for i, x in enumerate(p["dependencies"]) if x.get("path")}
+        members[d] = (p["name"], {"package": {"name": p["name"]}, "dependencies": deps})
+    return members
+
+
 def load_members(root):
     with open(os.path.join(root, "Cargo.toml"), "rb") as f:
         ws = tomllib.load(f).get("workspace", {})
@@ -88,7 +104,14 @@ def main():
     a = ap.parse_args()
     root = os.path.abspath(a.root)
     try:
-        members = load_members(root)
+        head_sha = subprocess.run(["git", "-C", root, "rev-parse", a.head + "^{commit}"], capture_output=True, text=True).stdout.strip()
+        here = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if not head_sha or head_sha != here:
+            raise Unreadable("the checked-out tree is not the head being tested")
+        try:
+            members = load_members_cargo(root)
+        except (Unreadable, KeyError, OSError, ValueError, subprocess.SubprocessError):
+            members = load_members(root)   # tomllib; an unreadable manifest ends in a FULL verdict below
     except (Unreadable, KeyError, OSError) as e:
         print(f"cannot interpret the workspace manifests reliably ({e})")
         print("verdict: this change needs a FULL run; --affected cannot narrow it")
