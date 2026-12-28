@@ -900,6 +900,15 @@ pub fn revalidate_organisation_plan(
             ))
         })
         .collect();
+    // The two kinds never meet in one plan: Rename Games plans without a
+    // recorded checksum, the bulk rename always with one.
+    debug_assert!(
+        raw_sha1.is_empty()
+            || !single.iter().any(|entry| {
+                let deferred = entry.deferred_capture.as_ref();
+                deferred.is_some_and(|deferred| deferred.expected_raw_sha1.is_none())
+            })
+    );
     let by_metadata = single.iter().any(|entry| {
         let deferred = entry.deferred_capture.as_ref();
         deferred.is_some_and(|deferred| deferred.expected_raw_sha1.is_none())
