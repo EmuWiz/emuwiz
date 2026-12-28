@@ -10484,7 +10484,7 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(
-        shows(&strings, "1 game identified, 1 not checked yet"),
+        shows(&strings, "1 game content-verified, 1 not checked yet"),
         "{strings:?}"
     );
     assert!(
