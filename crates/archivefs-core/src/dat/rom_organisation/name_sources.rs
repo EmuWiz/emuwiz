@@ -384,6 +384,10 @@ pub const SCUMMVM_NAME_MATCH_ROW: &str = "Identified by ScummVM's file-name matc
 pub const SCUMMVM_FILES_ROW: &str =
     "ScummVM finds its games by their file names, so EmuWiz changes the title shown, not the files";
 
+/// A game kept as a folder (a PS3 or PS4 game folder, an Xbox 360 content
+/// folder): emulators find it by its layout, and only files are renamed.
+pub const FOLDER_GAME_ROW: &str = "A game kept as a folder: emulators find it by the folder's layout, so EmuWiz changes the title it is shown with, not the folder or its files";
+
 /// Whether a row's reason says that the file simply keeps its name: nothing is
 /// wrong with it, nothing is waited for, and no check would change that.
 pub fn keeps_its_file_name(why: &str) -> bool {
@@ -394,6 +398,7 @@ pub fn keeps_its_file_name(why: &str) -> bool {
         SCUMMVM_ITSELF_ROW,
         SCUMMVM_NAME_MATCH_ROW,
         SCUMMVM_FILES_ROW,
+        FOLDER_GAME_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)
