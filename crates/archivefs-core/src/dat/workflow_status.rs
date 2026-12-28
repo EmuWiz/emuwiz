@@ -211,6 +211,9 @@ pub struct GameCounts {
     pub verified: usize,
     /// The same, on storage that cannot show whether the file changed since.
     pub matched_before: usize,
+    /// Recognised by ScummVM's own detector from the game folder's files.
+    /// Identified, but not matched to a catalogue entry.
+    pub by_scummvm: usize,
     /// Checked as whole sets against an arcade list.
     pub arcade_sets: usize,
     /// Of those: complete sets.
@@ -305,6 +308,7 @@ impl GameCounts {
             installed: counts.installed_games,
             verified: all.verified.saturating_sub(all.verified_unconfirmed),
             matched_before: all.verified_unconfirmed,
+            by_scummvm: all.identified_by_scummvm,
             arcade_sets: all.arcade_sets_checked,
             arcade_complete: all.arcade_sets_complete,
             checked_without_match: checked.saturating_sub(compared),
@@ -929,6 +933,12 @@ impl WorkflowStatus {
                 if g.matched_before > 0 {
                     line.push_str(&format!(", {} matched before", number(g.matched_before)));
                 }
+                if g.by_scummvm > 0 {
+                    line.push_str(&format!(
+                        ", {} identified by ScummVM itself",
+                        number(g.by_scummvm)
+                    ));
+                }
                 if g.need_choice > 0 {
                     line.push_str(&format!(", {} to choose for", number(g.need_choice)));
                 }
@@ -1031,6 +1041,13 @@ impl WorkflowStatus {
                     counted(g.arcade_complete, "set is", "sets are"),
                     number(g.arcade_sets.saturating_sub(g.arcade_complete))
                 ),
+            ));
+        }
+        if g.by_scummvm > 0 {
+            parts.push((
+                "Identified by ScummVM",
+                g.by_scummvm,
+                "ScummVM's own detector recognised these game folders from their files. No catalogue applies, so no exact dump is claimed, and none says they play.".into(),
             ));
         }
         if g.matched_before > 0 {

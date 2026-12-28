@@ -53,6 +53,8 @@ pub(super) struct State {
 pub(super) struct Tally {
     pub games: usize,
     pub identified: usize,
+    /// Recognised by ScummVM's own detector: identified, not catalogue-checked.
+    pub by_scummvm: usize,
     /// A person says which title it is.
     pub choose: usize,
     pub not_confirmed: usize,
@@ -74,6 +76,7 @@ impl Tally {
         let waiting = |why| part.waiting.get(&why).copied().unwrap_or(0);
         self.games += part.current_games - part.file_moved;
         self.identified += part.verified + part.arcade_sets_checked;
+        self.by_scummvm += part.identified_by_scummvm;
         self.choose += part.needs_choice;
         if special_lists_only {
             self.no_catalogue += part.checked_unsettled + part.checked_no_match;
@@ -149,8 +152,16 @@ pub(super) fn plain_result(tally: &Tally) -> String {
     if !tally.counted {
         return format!("Checking\u{2026} {} here.", games(tally.games));
     }
-    if tally.identified == tally.games {
-        return format!("All {} content-verified.", games(tally.games));
+    if tally.by_scummvm == tally.games {
+        return format!("All {} identified by ScummVM itself.", games(tally.games));
+    }
+    if tally.identified + tally.by_scummvm == tally.games {
+        return format!(
+            "All {}: {} content-verified, {} identified by ScummVM itself.",
+            games(tally.games),
+            tally.identified,
+            tally.by_scummvm
+        );
     }
     if tally.not_checked == tally.games {
         return format!(
@@ -159,6 +170,12 @@ pub(super) fn plain_result(tally: &Tally) -> String {
         );
     }
     let mut parts = vec![format!("{} content-verified", games(tally.identified))];
+    if tally.by_scummvm > 0 {
+        parts.push(format!(
+            "{} identified by ScummVM itself",
+            super::job_card::count(tally.by_scummvm as u64)
+        ));
+    }
     for (n, words) in [
         (tally.choose, "need you to say which title is yours"),
         (tally.not_checked, "not checked yet"),
@@ -346,6 +363,7 @@ impl App {
                 // Orange only where a person is needed; the rest is a result.
                 for (n, words, tone) in [
                     (tally.identified, "content-verified", Chip::Good),
+                    (tally.by_scummvm, "identified by ScummVM", Chip::Good),
                     (tally.choose, "need you", Chip::Attention),
                     (tally.not_checked, "not checked", Chip::Neutral),
                     (tally.not_listed, "in no catalogue", Chip::Neutral),

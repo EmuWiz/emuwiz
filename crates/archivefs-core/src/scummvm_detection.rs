@@ -175,6 +175,37 @@ pub fn marker_game_id(folder: &Path) -> Option<String> {
     found
 }
 
+/// Folders directly under `root` that carry a `.scummvm` marker naming a game
+/// but that ScummVM's detection did not return in any form (`covered` lists
+/// every folder it did return, as a game, fallback, ambiguity or refusal).
+/// Each comes with the marker's game id. Only a listing: nothing is read from
+/// inside the game's own files and nothing makes a game row.
+pub fn marker_folders_without_detection(
+    root: &Path,
+    covered: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
+    let mut missing = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return missing;
+    };
+    for entry in entries.take(MAX_SIGNATURE_LISTING).flatten() {
+        let path = entry.path();
+        let is_real_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_real_folder
+            || covered
+                .iter()
+                .any(|done| done == &path || done.starts_with(&path))
+        {
+            continue;
+        }
+        if let Some(id) = marker_game_id(&path) {
+            missing.push((path, id));
+        }
+    }
+    missing.sort();
+    missing
+}
+
 /// Fallback classes that match almost anything: fan-made AGI games and the
 /// engines that claim a lone data file. Their fallback is never accepted.
 pub fn is_weak_fallback(game: &ScummVmDetectedGame) -> bool {
@@ -3504,6 +3535,25 @@ Matched game IDs for the glk engine: quest\n\
 GameID                         Description                                                Full Path\n\
 ------------------------------ ---------------------------------------------------------- ---------\n\
 glk:quest                      Quest Game                                                 /tmp/cas-only\n";
+
+    #[test]
+    fn a_marked_folder_the_detector_never_returned_is_listed_and_a_returned_one_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let make = |name: &str, marker: Option<&str>| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            if let Some(id) = marker {
+                fs::write(dir.join(format!("{name}.scummvm")), id).unwrap();
+            }
+            dir
+        };
+        let missing = make("sword1", Some("sword1"));
+        let found = make("queen", Some("queen"));
+        make("covers", None);
+        fs::write(root.path().join("loose.scummvm"), "x").unwrap();
+        let listed = marker_folders_without_detection(root.path(), &[found]);
+        assert_eq!(listed, vec![(missing, "sword1".to_string())]);
+    }
 
     #[test]
     fn a_fallback_match_is_flagged_as_an_unknown_variant() {

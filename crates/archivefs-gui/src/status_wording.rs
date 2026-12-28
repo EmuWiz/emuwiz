@@ -63,6 +63,28 @@ pub(crate) fn scummvm_scan_lines(report: &ScummVmScanReport) -> Vec<String> {
             folder_names(&report.unknown_variants)
         ));
     }
+    if !report.marker_without_game.is_empty() {
+        let names: Vec<String> = report
+            .marker_without_game
+            .iter()
+            .map(|(path, id)| {
+                format!(
+                    "{} (marked {id})",
+                    path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "ScummVM could not find a game in {} folder(s) marked as ScummVM games (data files \
+             missing or a layout it does not support). They have no game row and nothing is \
+             claimed about them: {}.",
+            names.len(),
+            names.join(", ")
+        ));
+    }
     if !report.damaged_games.is_empty() {
         lines.push(format!(
             "Damaged by an old copy that treated their files as text (listed; open one to see \
@@ -250,6 +272,20 @@ pub(crate) fn format_database_upgrade_success(
 mod scummvm_wording_tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn folders_marked_as_games_but_not_found_are_named_with_their_marker() {
+        let report = ScummVmScanReport {
+            sources_considered: 1,
+            detector_available: true,
+            marker_without_game: vec![(PathBuf::from("/g/sword1"), "sword1".into())],
+            ..ScummVmScanReport::default()
+        };
+        let text = scummvm_scan_lines(&report).join("\n");
+        assert!(text.contains("could not find a game in 1 folder(s)"));
+        assert!(text.contains("sword1 (marked sword1)"));
+        assert!(text.contains("nothing is claimed"));
+    }
 
     #[test]
     fn scan_lines_explain_found_left_out_and_unavailable() {

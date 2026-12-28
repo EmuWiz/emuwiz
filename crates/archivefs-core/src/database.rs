@@ -4508,6 +4508,10 @@ pub struct ScummVmScanReport {
     /// story ScummVM's Frotz would run) is therefore not catalogued by the
     /// scan either; this list is where a person can see that.
     pub unknown_variants: Vec<PathBuf>,
+    /// `(folder, game id from its own .scummvm marker)`: folders marked as a
+    /// ScummVM game that ScummVM did not return at all (data files missing,
+    /// or a layout it does not support). Listed, never given a row.
+    pub marker_without_game: Vec<(PathBuf, String)>,
     /// Games whose files an old copy in text mode damaged
     /// ([`crate::text_damage`]): listed, so that the player can open them and
     /// read what is wrong.
@@ -13339,6 +13343,25 @@ fn scan_and_persist_folders_transaction(
                             }
                         }
                         save_scummvm_discovery_cache(&cache_path, &cache);
+                        {
+                            let mut covered: Vec<PathBuf> = found
+                                .games
+                                .iter()
+                                .map(|game| game.path.clone())
+                                .chain(found.unknown_variants.iter().map(|game| game.path.clone()))
+                                .chain(found.unrecognised.iter().cloned())
+                                .chain(found.ambiguous.iter().cloned())
+                                .chain(found.rejected.iter().cloned())
+                                .chain(found.outside_root.iter().cloned())
+                                .collect();
+                            covered.sort();
+                            scummvm_report.marker_without_game.extend(
+                                crate::scummvm_detection::marker_folders_without_detection(
+                                    &folder.path,
+                                    &covered,
+                                ),
+                            );
+                        }
                         scummvm_report.ambiguous.extend(found.ambiguous);
                         scummvm_report.rejected.extend(found.rejected);
                         scummvm_report.rejected.extend(found.outside_root);
