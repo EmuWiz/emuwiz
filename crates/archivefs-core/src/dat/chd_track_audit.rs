@@ -279,8 +279,15 @@ fn audit_chd(
             let Some(file) = open_as(&container.fingerprint) else {
                 return unread(AuditVerdict::NoUsableEvidence);
             };
-            let (observed, whole_disc) = match verify_open_chd_with(file, &[], cancel, &mut |_| {})
-            {
+            let advised = file.try_clone().ok();
+            let decoded = verify_open_chd_with(file, &[], cancel, &mut |_| {});
+            if let Some(advised) = &advised {
+                crate::identity_source::hashing::drop_cached_pages(
+                    advised,
+                    container.fingerprint.size_bytes,
+                );
+            }
+            let (observed, whole_disc) = match decoded {
                 Ok(report) => (
                     report
                         .tracks
