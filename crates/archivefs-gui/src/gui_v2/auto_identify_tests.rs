@@ -921,6 +921,38 @@ fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
 }
 
 #[test]
+fn a_persons_check_gives_up_a_count_under_way_and_the_count_starts_again_after_it() {
+    let mut state = State::default();
+    let now = Instant::now();
+    state.start_counts(|stop| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err("given up".into())
+    });
+    state.give_up_the_count_for_a_check();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count was never given up");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+        state.poll_counts();
+    }
+    assert_eq!(state.counts_line(), None, "giving up is not an error");
+    let busy = Frame {
+        others_busy: true,
+        ..ready()
+    };
+    assert!(
+        !state.counts_wanted(busy),
+        "not while the person's check runs"
+    );
+    assert!(state.counts_wanted(ready()), "again once it has ended");
+    // Nothing under way: nothing is given up.
+    state.give_up_the_count_for_a_check();
+}
+
+#[test]
 fn a_profile_that_has_not_scanned_is_not_a_problem_but_a_lost_library_is() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("library.sqlite3");

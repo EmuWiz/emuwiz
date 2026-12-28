@@ -551,6 +551,16 @@ impl State {
         }
     }
 
+    /// A person's check has started: a count under way stops at its next
+    /// look at the stop flag and is made again once the check has ended.
+    pub(super) fn give_up_the_count_for_a_check(&mut self) {
+        if self.counts_receiver.is_some()
+            && let Some(cancel) = &self.counts_cancel
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Paused, but the work under way has not ended yet (it stops at its next
     /// check, within a few seconds).
     pub(super) fn pausing(&self) -> bool {
@@ -1796,6 +1806,12 @@ impl super::App {
             others_busy: self.other_library_work() || self.library_repair.holds_automatic_changes(),
             gaming: self.auto_identify.gaming.is_some(),
         };
+        // A person's own check of games is not made to wait for a count of the
+        // whole library: the count is given up (it starts again afterwards) so
+        // it no longer holds the library while the check saves.
+        if self.game_dat_check.busy() || self.saved_recheck.busy() {
+            self.auto_identify.give_up_the_count_for_a_check();
+        }
         self.sync_activity();
         self.auto_identify.poll_counts();
         if self.auto_identify.last_count.is_none() && !cfg!(test) {
