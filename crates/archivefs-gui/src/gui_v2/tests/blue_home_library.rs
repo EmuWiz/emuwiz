@@ -1213,7 +1213,7 @@ fn readiness_views_never_suggest_the_whole_library_was_assessed() {
         app.filter.readiness = view;
         app.filter.cache_aware = true;
         let strings = shown(&context, &mut app, DESKTOP);
-        let note = format!("1 of {total} games checked so far");
+        let note = format!("1 of {total} games launch-checked so far");
         assert!(
             strings.iter().any(|s| s.contains(&note)),
             "{view:?} lacks the progress note: {strings:?}"

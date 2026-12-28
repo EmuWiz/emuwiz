@@ -1705,7 +1705,7 @@ impl ReadinessFilter {
             Self::All => "All",
             Self::Ready => "Ready",
             Self::NeedsAttention => "Needs attention",
-            Self::NotChecked => "Not checked",
+            Self::NotChecked => "Launch not checked",
         }
     }
 }
