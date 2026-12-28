@@ -311,13 +311,13 @@ fn results_read_as_plain_sentences() {
     assert_eq!(plain_result(&tally(0, 0, 0, 0, 0)), "No games here yet.");
     assert_eq!(
         plain_result(&tally(1, 1, 0, 0, 0)),
-        "All 1 game identified."
+        "All 1 game content-verified."
     );
     assert!(plain_result(&tally(7, 0, 0, 7, 0)).contains("Identify these games"));
     // A game in no catalogue is a result; no decision is asked for.
     assert_eq!(
         plain_result(&tally(50, 40, 0, 0, 10)),
-        "40 games identified, 10 in none of your catalogues."
+        "40 games content-verified, 10 in none of your catalogues."
     );
 }
 
