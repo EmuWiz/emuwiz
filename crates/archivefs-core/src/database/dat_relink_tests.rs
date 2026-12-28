@@ -195,6 +195,6 @@ fn a_result_without_a_list_digest_is_never_moved() {
     let report = database
         .relink_results_to_unchanged_lists(&[installed(NEW, SAME)])
         .unwrap();
-    assert_eq!((report.relinked, report.no_equal_list), (0, 1));
+    assert_eq!((report.relinked, report.no_digest), (0, 1));
     assert_eq!(source_of(&database, ids[0]).0, OLD);
 }

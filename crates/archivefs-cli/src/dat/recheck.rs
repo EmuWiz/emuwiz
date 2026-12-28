@@ -671,10 +671,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             &database,
             &catalogues.configured(),
         )?;
-        if kept.relinked > 0 {
+        if kept.relinked > 0 || kept.left() > 0 {
             println!(
-                "Kept {} saved results across a catalogue update (same list content, new id).",
-                kept.relinked
+                "Saved results across a catalogue update (same list content, new id): {}.",
+                kept.line()
             );
         }
     }

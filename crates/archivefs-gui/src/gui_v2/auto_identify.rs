@@ -1730,11 +1730,8 @@ impl super::App {
                         snapshot.inputs(),
                     ),
                 ) {
-                    Ok(report) if report.relinked > 0 => {
-                        log::info!(
-                            "kept {} saved results across a list update",
-                            report.relinked
-                        );
+                    Ok(report) if report.relinked > 0 || report.left() > 0 => {
+                        log::info!("saved results across a list update: {}", report.line());
                     }
                     Ok(_) => {}
                     Err(error) => log::warn!("saved results were not carried over: {error}"),

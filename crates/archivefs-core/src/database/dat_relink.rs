@@ -29,10 +29,33 @@ pub struct RelinkReport {
     /// Results whose list is not installed in any form, or has other content
     /// now: left as they were (they need a new check).
     pub no_equal_list: usize,
+    /// Results that keep no digest of their list: left as they were.
+    pub no_digest: usize,
     /// Results left because the game already has a result from the new id.
     pub already_there: usize,
     /// Re-check notes moved with them.
     pub notes_moved: usize,
+}
+
+impl RelinkReport {
+    /// Results left as they were, for any reason.
+    pub fn left(&self) -> usize {
+        self.ambiguous + self.no_equal_list + self.no_digest + self.already_there
+    }
+
+    /// One line for a log: what moved and why the rest did not.
+    pub fn line(&self) -> String {
+        format!(
+            "kept {}; left {}: no digest {}, list content changed or not installed {}, \
+             several equal lists {}, already present {}",
+            self.relinked,
+            self.left(),
+            self.no_digest,
+            self.no_equal_list,
+            self.ambiguous,
+            self.already_there
+        )
+    }
 }
 
 impl Database {
@@ -94,7 +117,7 @@ impl Database {
                 continue;
             }
             let Some(digest) = digest else {
-                report.no_equal_list += 1;
+                report.no_digest += 1;
                 continue;
             };
             match by_digest.get(digest.as_str()).map(Vec::as_slice) {
