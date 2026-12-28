@@ -1624,7 +1624,10 @@ impl App {
                 .history_view
                 .entries
                 .iter()
-                .filter(|entry| entry.outcome == super::history_view::Outcome::Undone)
+                .filter(|entry| {
+                    use super::history_view::Outcome;
+                    matches!(entry.outcome, Outcome::Undone | Outcome::NothingChanged)
+                })
                 .map(|entry| entry.transaction_id.as_str())
                 .collect();
             if !undone.is_empty() && self.rename_rule.forget_undone(&undone) {

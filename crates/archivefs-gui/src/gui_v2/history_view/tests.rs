@@ -130,6 +130,69 @@ fn a_completed_operation_gets_a_readable_summary_not_an_id() {
     assert_eq!(one.summary, "Renamed 1 file");
 }
 
+/// A rename of four games and a save, from a page: `states` in that order.
+fn four_games_and_a_save(state: TransactionState, states: [EntryState; 5]) -> HistoryEntry {
+    use archivefs_core::dat::rom_organisation::game_rename::{
+        APPROVAL_SURFACE_KEY, SAVE_ENTRY_KEY,
+    };
+    let mut entries = renames(5, EntryState::Planned);
+    for (entry, state) in entries.iter_mut().zip(states) {
+        entry.state = state;
+    }
+    entries[0]
+        .unknown
+        .insert(APPROVAL_SURFACE_KEY.into(), "rename_page".into());
+    entries[4]
+        .unknown
+        .insert(SAVE_ENTRY_KEY.into(), true.into());
+    entry_of(&tx("t", state, entries), Source::CanonicalOrganisation)
+}
+
+/// CHRONOS 2026-12-28: a refused rename that was settled read "Renamed 4
+/// games and 1 save" and "Undone", though no file ever moved.
+#[test]
+fn a_refused_rename_never_says_renamed_or_undone() {
+    use EntryState::{ApplyFailed, Skipped};
+    let settled = four_games_and_a_save(TransactionState::RolledBack, [Skipped; 5]);
+    assert_eq!(
+        settled.summary,
+        "Nothing was renamed of the planned 4 games and 1 save (approved on the Rename page)"
+    );
+    assert_eq!(settled.outcome.label(), "Nothing was changed");
+    assert_eq!(organisation_note(&settled), None, "not \"already undone\"");
+    let refused = four_games_and_a_save(
+        TransactionState::ApplyFailed,
+        [ApplyFailed, Skipped, Skipped, Skipped, Skipped],
+    );
+    assert!(refused.summary.starts_with("Nothing was renamed"));
+    assert_eq!(refused.outcome, Outcome::Failed);
+}
+
+#[test]
+fn a_rename_stopped_part_way_says_how_many_were_renamed() {
+    use EntryState::{Applied, RollbackFailed, RolledBack, Skipped};
+    let text = "Renamed 2 of 4 games and 0 of 1 save (approved on the Rename page)";
+    let stopped = four_games_and_a_save(
+        TransactionState::ApplyFailed,
+        [Applied, Applied, Skipped, Skipped, Skipped],
+    );
+    assert_eq!(stopped.summary, text);
+    assert_eq!(stopped.outcome.label(), "Stopped partway (2 of 5 done)");
+    // Undone: the two are back; it never claims the other two.
+    let undone = four_games_and_a_save(
+        TransactionState::RolledBack,
+        [RolledBack, RolledBack, Skipped, Skipped, Skipped],
+    );
+    assert_eq!(undone.summary, text);
+    assert_eq!(undone.outcome, Outcome::Undone);
+    // One is back: of the two that were renamed, not of four.
+    let partly = four_games_and_a_save(
+        TransactionState::RollbackFailed,
+        [RolledBack, RollbackFailed, Skipped, Skipped, Skipped],
+    );
+    assert_eq!(partly.outcome, Outcome::PartlyPutBack { back: 1, still: 1 });
+}
+
 #[test]
 fn summaries_follow_the_recorded_operation_not_message_text() {
     let mut mame = tx(
