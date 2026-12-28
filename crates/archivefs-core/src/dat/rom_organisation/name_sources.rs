@@ -423,6 +423,35 @@ pub fn checked_no_answer(date: &str) -> String {
     format!("{CHECKED_NO_ANSWER} (checked {date}).")
 }
 
+/// The reason for a game whose check is current and says no installed
+/// catalogue lists it. It starts as [`CHECKED_NO_ANSWER`] does, so every page
+/// that handles a checked game treats it alike.
+pub fn checked_not_listed(date: &str) -> String {
+    format!("{CHECKED_NO_ANSWER}: none of them lists it (checked {date}).")
+}
+
+/// When the game's current "not in any catalogue" result was saved (`YYYY-MM-DD`).
+fn current_not_listed_date(
+    database: &crate::Database,
+    archive_id: i64,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> Option<String> {
+    use crate::database::SavedDatEvidenceStatus as S;
+    let rows = database
+        .saved_dat_evidence_status_for(catalogues, archive_id)
+        .ok()?;
+    if rows
+        .iter()
+        .any(|row| row.status == S::Current && row.saved_verdict == "verified_single_match")
+    {
+        return None;
+    }
+    rows.iter()
+        .filter(|row| row.status == S::Current && row.saved_verdict == "no_match")
+        .map(|row| row.audited_at.chars().take(10).collect::<String>())
+        .max()
+}
+
 /// Starts the reason for a game whose name the person has to choose.
 pub const NAME_OPEN: &str = "The catalogues do not settle this game's name. Choose one below.";
 
@@ -820,14 +849,25 @@ fn preview_by_rule_streaming_inner(
         };
         // A game that was checked and could not be settled is not "waiting for
         // a check": checking it again cannot change the answer.
-        let agreed = match (agreed, id, checked.as_ref()) {
-            (Err(why), Some(id), Some(checked)) if why == NO_VERIFIED_NAME => {
-                match checked.get_now(id, &game.path, &game.platform, &mut choice_now) {
-                    Some(note) if note.settled => Err(checked_no_answer(&note.date)),
-                    _ => Err(why),
+        let agreed = match (agreed, id) {
+            (Err(why), Some(id)) if why == NO_VERIFIED_NAME => {
+                let noted = checked
+                    .as_ref()
+                    .and_then(|checked| {
+                        checked.get_now(id, &game.path, &game.platform, &mut choice_now)
+                    })
+                    .filter(|note| note.settled);
+                match noted {
+                    Some(note) => Err(checked_no_answer(&note.date)),
+                    // A current "none of them lists it" is an answer too,
+                    // not a game waiting for a check.
+                    None => match current_not_listed_date(database, id, catalogues) {
+                        Some(date) => Err(checked_not_listed(&date)),
+                        None => Err(why),
+                    },
                 }
             }
-            (agreed, _, _) => agreed,
+            (agreed, _) => agreed,
         };
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.

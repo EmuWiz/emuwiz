@@ -530,3 +530,17 @@ fn the_count_and_the_list_of_folders_agree_with_a_removed_game_folder() {
     set_folders(&both);
     agree((2, 4));
 }
+
+#[test]
+fn a_current_not_listed_answer_reads_as_checked_and_never_as_waiting_for_a_check() {
+    use crate::dat::rom_organisation::name_sources::{
+        CHECKED_NO_ANSWER, NO_VERIFIED_NAME, checked_not_listed,
+    };
+    let reason = checked_not_listed("2026-12-27");
+    // The pages that handle a checked game find it by this start.
+    assert!(reason.starts_with(CHECKED_NO_ANSWER), "{reason}");
+    assert!(reason.contains("none of them lists it"), "{reason}");
+    assert!(reason.contains("2026-12-27"), "{reason}");
+    assert!(!reason.contains("not been checked"), "{reason}");
+    assert_ne!(reason, NO_VERIFIED_NAME);
+}
