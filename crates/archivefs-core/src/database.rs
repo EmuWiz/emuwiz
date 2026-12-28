@@ -5174,6 +5174,40 @@ fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
         .is_some_and(|sqlite| matches!(sqlite.code, rusqlite::ErrorCode::DatabaseBusy))
 }
 
+/// How often and how long a save of results that were already read waits for
+/// a busy library before it says nothing was saved.
+const SAVE_BUSY_TRIES: usize = if cfg!(test) { 6 } else { 12 };
+const SAVE_BUSY_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(2)
+};
+
+/// Runs a save that is all one transaction again while the library answers
+/// busy. `games` is how many games' results the save holds, for the plain
+/// sentence when the wait runs out.
+fn retry_while_library_busy<T>(games: usize, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(ArchiveFsError::Database(message))
+                if says_library_is_busy(&message) && tries + 1 < SAVE_BUSY_TRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(SAVE_BUSY_PAUSE);
+            }
+            Err(ArchiveFsError::Database(message)) if says_library_is_busy(&message) => {
+                return Err(ArchiveFsError::Database(format!(
+                    "Not saved: your library stayed busy because another task was saving to it, \
+                     so the results of {games} checked game(s) were not saved. Nothing is \
+                     damaged. Press Check again. ({message})"
+                )));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// What a scan's COMMIT that failed is called in its error.
 const SCAN_COMMIT_FAILED: &str = "failed to commit catalogue refresh";
 
@@ -10522,7 +10556,30 @@ impl Database {
 
     /// [`Self::persist_library_dat_identities_checked`], also recording each
     /// game whose result row carrying an identity was written.
+    ///
+    /// Games already read are not lost because the library was busy for a
+    /// moment: when this save owns its transaction (nothing of a caller's is
+    /// open), a busy start or commit is tried again, with a pause, for a
+    /// bounded time. Only when the wait runs out is the save refused, and it
+    /// then says plainly that nothing was saved and how many games to check
+    /// again.
     fn persist_library_dat_identities_recording(
+        &mut self,
+        outcome: &crate::dat::sources::audit_run::DatAuditOutcome,
+        scope: Option<&crate::dat::library_verification::VerificationScope>,
+        identified_rows: &mut Vec<i64>,
+    ) -> Result<LibraryDatIdentityAuditPersistOutcome> {
+        if !self.connection.is_autocommit() {
+            return self.persist_library_dat_identities_once(outcome, scope, identified_rows);
+        }
+        let recorded = identified_rows.len();
+        retry_while_library_busy(outcome.files_scanned, || {
+            identified_rows.truncate(recorded);
+            self.persist_library_dat_identities_once(outcome, scope, identified_rows)
+        })
+    }
+
+    fn persist_library_dat_identities_once(
         &mut self,
         outcome: &crate::dat::sources::audit_run::DatAuditOutcome,
         scope: Option<&crate::dat::library_verification::VerificationScope>,

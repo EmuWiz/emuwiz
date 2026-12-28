@@ -198,3 +198,53 @@ fn a_result_without_a_list_digest_is_never_moved() {
     assert_eq!((report.relinked, report.no_digest), (0, 1));
     assert_eq!(source_of(&database, ids[0]).0, OLD);
 }
+
+/// A save of results already read waits out a second writer instead of
+/// reporting the games as not checked, and says plainly when the wait runs out.
+#[test]
+fn a_busy_library_is_waited_for_and_a_wait_that_runs_out_says_nothing_was_saved() {
+    let (mut db, _) = library();
+    db.connection
+        .busy_timeout(Duration::from_millis(10))
+        .unwrap();
+    let path = db.connection.path().map(std::path::PathBuf::from).unwrap();
+    let write = |db: &mut Database| -> Result<()> {
+        let tx = db
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start library DAT identity transaction", error))?;
+        tx.commit()
+            .map_err(|error| db_error("failed to commit library DAT identity transaction", error))
+    };
+    let hold = |millis: u64| {
+        let path = path.clone();
+        let (held, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let other = Connection::open(path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(millis));
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+        wait.recv().unwrap();
+        writer
+    };
+    // Without the wait the save is refused as busy ...
+    let writer = hold(300);
+    let refused = write(&mut db).unwrap_err().to_string();
+    assert!(says_library_is_busy(&refused), "{refused}");
+    writer.join().unwrap();
+    // ... with it, the same save goes through once the other writer is done.
+    let writer = hold(300);
+    retry_while_library_busy(7, || write(&mut db)).expect("saved after the wait");
+    writer.join().unwrap();
+    // A writer that never lets go: not saved, with the count, and how to go on.
+    let writer = hold(3000);
+    let text = retry_while_library_busy(7, || write(&mut db))
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("Not saved"), "{text}");
+    assert!(text.contains("7 checked game"), "{text}");
+    assert!(text.contains("Check again"), "{text}");
+    writer.join().unwrap();
+}

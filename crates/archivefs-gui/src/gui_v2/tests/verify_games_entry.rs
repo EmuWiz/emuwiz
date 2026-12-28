@@ -222,6 +222,7 @@ fn an_invalidated_proof_or_re_check_guidance_is_offered_as_a_re_check() {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // the state's other fields are private to its module
 fn a_missing_catalogue_is_explained_and_links_dat_management() {
     let library = Library::new(games());
     let game = library.game(1).unwrap();

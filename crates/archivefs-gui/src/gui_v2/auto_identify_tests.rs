@@ -200,8 +200,10 @@ fn library_files() -> Option<u64> {
 
 #[test]
 fn a_reload_that_changed_nothing_is_not_planned_again_but_a_changed_library_is() {
-    let mut state = State::default();
-    state.library_state = library_files;
+    let mut state = State {
+        library_state: library_files,
+        ..State::default()
+    };
     LIBRARY_FILES.store(10, Ordering::SeqCst);
     let t0 = Instant::now();
     state.tick(t0, ready());
@@ -238,8 +240,10 @@ fn a_library_whose_state_cannot_be_read_is_always_planned() {
     fn unreadable() -> Option<u64> {
         None
     }
-    let mut state = State::default();
-    state.library_state = unreadable;
+    let mut state = State {
+        library_state: unreadable,
+        ..State::default()
+    };
     let t0 = Instant::now();
     state.tick(t0, ready());
     run(&mut state, t0, |_, _, _| Ok(report(0, 0, 0)));
