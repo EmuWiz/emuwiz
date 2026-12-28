@@ -987,18 +987,24 @@ struct WireUser {
 }
 
 /// A whole number the service sends as a JSON number or as text holding
-/// digits. Anything else reads as "not given", never as an error.
+/// digits. Missing, null or empty reads as "not given"; any other text is a
+/// fault in the answer.
 fn number_or_text<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(
-        match Option::<serde_json::Value>::deserialize(deserializer)? {
-            Some(serde_json::Value::Number(number)) => number.as_u64(),
-            Some(serde_json::Value::String(text)) => text.trim().parse().ok(),
-            _ => None,
-        },
-    )
+    use serde::de::Error;
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(number)) => Ok(number.as_u64()),
+        Some(serde_json::Value::String(text)) if text.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(text)) => text
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| D::Error::custom("expected digits")),
+        Some(_) => Err(D::Error::custom("expected a number")),
+    }
 }
 
 /// Game fields as the service sends them: some are plain text, others are

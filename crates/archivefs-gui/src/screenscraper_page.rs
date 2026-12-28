@@ -997,33 +997,33 @@ mod tests {
                 404,
                 Some("text/html"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 None,
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 Some("application/xhtml+xml"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 Some("application/json"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 Some(oversized.as_str()),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
-            (404, None, "", ScreenScraperUiStatus::TemporarilyUnavailable),
+            (404, None, "", ScreenScraperUiStatus::UnreadableAnswer),
             (
                 404,
                 Some("application/json"),
@@ -1040,7 +1040,7 @@ mod tests {
                 404,
                 Some("application/octet-stream"),
                 "",
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
@@ -1064,16 +1064,14 @@ mod tests {
                 403,
                 Some("text/html"),
                 challenge,
-                // The core classifies 403 as a non-retryable permission
-                // refusal (`InvalidRequest`), which the page shows as Not
-                // configured with the redacted reason. Never Ready.
-                ScreenScraperUiStatus::NotConfigured,
+                // A 403 is the service refusing the sign-in. Never Ready.
+                ScreenScraperUiStatus::AuthenticationError,
             ),
             (
                 503,
                 Some("text/html"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
         ] {
             let (transport, server) = localhost_response(status, media, body);
@@ -1397,8 +1395,10 @@ mod tests {
         let mut empty = ScreenScraperPageState::default();
         empty.finish_load(Ok(None));
         assert_eq!(empty.status(), ScreenScraperUiStatus::NotConfigured);
-        let mut saved = ScreenScraperPageState::default();
-        saved.stored = true;
+        let mut saved = ScreenScraperPageState {
+            stored: true,
+            ..ScreenScraperPageState::default()
+        };
         saved.finish_request(Err(ScreenScraperError::InvalidRequest {
             detail: "x".into(),
         }));
