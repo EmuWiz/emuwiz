@@ -544,6 +544,25 @@ pub(super) enum RowFilter {
     /// The file name stays: a verified game whose catalogue names no files, a
     /// 7z or RAR, or a game inside a collection archive.
     KeepsName,
+    /// Checked, and no catalogue gave it a name (missing files are never rows).
+    NoMatch,
+    /// Not checked against the catalogues yet.
+    NotChecked,
+}
+
+/// Which of the two check pills a row belongs to.
+pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) -> bool {
+    use archivefs_core::dat::game_check::CheckState;
+    if row.preview.is_ok() {
+        return false;
+    }
+    match (filter, catalogue_route::state_of(state, row)) {
+        (RowFilter::NoMatch, Some(CheckState::AbsentFromCatalogues | CheckState::Inconclusive)) => {
+            true
+        }
+        (RowFilter::NotChecked, Some(CheckState::NotCheckedYet)) => true,
+        _ => false,
+    }
 }
 
 /// Draws one game's cover from its file, title and system, and answers the
@@ -1496,6 +1515,9 @@ impl RuleState {
                         RowFilter::Titles => self.title_ready(row),
                         RowFilter::Unchanged => unchanged(row),
                         RowFilter::KeepsName => keeps_name(row),
+                        RowFilter::NoMatch | RowFilter::NotChecked => {
+                            check_pill(self, row, self.filter)
+                        }
                     }
             })
             .map(|(index, _)| index)

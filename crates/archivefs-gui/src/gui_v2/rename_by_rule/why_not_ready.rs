@@ -273,7 +273,7 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
                 .then(|| WhyAction::Check(line.paths.clone()));
             // No exact check is possible for this kind of file: the names they
             // have can still be tidied, labelled as title only.
-            if line.cause == Cause::KindNotListed
+            if matches!(line.cause, Cause::KindNotListed | Cause::NotInLists)
                 && page_kit::secondary_button(ui, "Tidy up names instead (title only)")
                     .on_hover_text(
                         "Spacing, underscores and stray marks only. Nothing is looked up and the games are not marked verified.",
@@ -294,6 +294,7 @@ mod tests {
     use archivefs_core::dat::bulk_verify::{KIND_NOT_LISTED, NO_CATALOGUE};
     use archivefs_core::dat::rom_organisation::name_sources::{NO_VERIFIED_NAME, RuleRow};
 
+    use super::super::RowFilter;
     use super::super::check_games::GameOutcome;
     use super::*;
 
@@ -384,6 +385,26 @@ mod tests {
             "the line's check is exactly its games"
         );
         assert!(sentence(extra).contains("\u{201c}NEC - PC Engine CD (Extras)\u{201d}"));
+    }
+
+    #[test]
+    fn the_pills_count_no_match_and_not_checked_and_never_a_missing_record() {
+        let mut state = page();
+        // As on the page: a missing file is never a row (split_gone).
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let pill = |filter| {
+            state
+                .rows
+                .iter()
+                .filter(|row| super::super::check_pill(&state, row, filter))
+                .map(|row| row.source.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pill(RowFilter::NoMatch), ["/g/n.nes"]);
+        assert_eq!(
+            pill(RowFilter::NotChecked),
+            ["/g/new1.chd", "/g/new2.chd", "/g/left.chd"]
+        );
     }
 
     #[test]

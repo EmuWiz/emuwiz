@@ -361,6 +361,7 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Titles => state.title_ready(row),
                 RowFilter::Unchanged => unchanged(row),
                 RowFilter::KeepsName => keeps_name(row),
+                RowFilter::NoMatch | RowFilter::NotChecked => super::check_pill(state, row, filter),
             }
         })
         .count()
@@ -438,6 +439,8 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         for (filter, word) in [
             (RowFilter::Titles, "Title changes"),
             (RowFilter::KeepsName, "Keeps its name"),
+            (RowFilter::NoMatch, "No catalogue match"),
+            (RowFilter::NotChecked, "Not checked yet"),
             (RowFilter::Unchanged, "No change needed"),
         ] {
             let some = count(state, filter);
