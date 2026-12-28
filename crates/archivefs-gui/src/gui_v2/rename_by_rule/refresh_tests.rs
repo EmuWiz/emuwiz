@@ -109,7 +109,7 @@ fn a_row_made_again_keeps_its_number_and_never_takes_another_games_name() {
     assert!(state.busy(), "the person waits for this one");
     wait(&mut state);
     let name = |state: &RuleState, index: usize| {
-        let preview = state.rows[index].preview.as_ref();
+        let preview = state.rows[index].preview.as_ref().ok();
         preview.map(|preview| preview.new_file_name.clone())
     };
     assert_eq!(name(&state, 1).unwrap(), "Part 2.nes");

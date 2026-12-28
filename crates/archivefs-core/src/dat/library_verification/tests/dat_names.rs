@@ -870,9 +870,25 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
         preview_rows_again, rule_previews,
     };
     let f = Fixture::new();
-    f.add(1, "a.tap", Some(MATCHING), Some("ZX Spectrum"));
-    f.add(2, "c.tap", Some(b"never checked"), None);
-    f.sized();
+    // Taken in as a scan does, so the games can be renamed.
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    db.register_source_folders(std::slice::from_ref(&f.root))
+        .unwrap();
+    let folder = db.list_source_folders().unwrap()[0].id;
+    for (name, body, platform) in [
+        ("a.tap", MATCHING, Some("ZX Spectrum")),
+        ("c.tap", b"never checked", None),
+    ] {
+        std::fs::write(f.root.join(name), body).unwrap();
+        let archive = crate::Archive::from_path_in_root(&f.root.join(name), &f.root).unwrap();
+        let id = db
+            .upsert_archive(folder, &f.root, &archive)
+            .unwrap()
+            .archive_id;
+        if let Some(platform) = platform {
+            db.set_manual_platform(id, platform).unwrap();
+        }
+    }
     let configured = f.configured();
     let games: Vec<RuleGame> = ["a.tap", "c.tap"]
         .iter()
@@ -883,7 +899,6 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
         })
         .collect();
     let paths: Vec<_> = games.iter().map(|game| game.path.clone()).collect();
-    let db = Database::open_or_create(&f.db).unwrap();
     let whole = || {
         preview_by_rule(
             &db,
@@ -932,7 +947,7 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
     assert_eq!(rows.len(), 1);
     assert_eq!(control.marks.lock().unwrap()[&paths[0]], now[&paths[0]]);
     let previews = rule_previews(&rows, false);
-    assert_eq!(previews.len(), 1, "{rows:?}");
+    assert_eq!(previews.len(), 1, "{:?}", rows[0].preview.as_ref().err());
     assert_eq!(previews[0].new_file_name, "Synthetic.tap");
 
     let journal = f.dir.path().join("journal");
