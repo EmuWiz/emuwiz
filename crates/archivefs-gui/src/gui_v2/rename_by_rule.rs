@@ -1571,14 +1571,7 @@ impl App {
             }
             _ => Vec::new(),
         };
-        ids.into_iter()
-            .filter_map(|id| self.library.game(id))
-            .map(|game| RuleGame {
-                path: game.archive.absolute_path.clone(),
-                title: game.title.clone(),
-                platform: game.platform.clone(),
-            })
-            .collect()
+        split_gone(ids.into_iter().filter_map(|id| self.library.game(id))).0
     }
 
     /// Whether the scope holds a game, without copying the list: this is
@@ -1595,12 +1588,12 @@ impl App {
 
     /// The games in scope whose file is marked missing from its place.
     fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
-        self.rule_game_ids()
-            .into_values()
-            .filter_map(|id| self.library.game(id))
-            .filter(|game| game.archive.last_verified_missing_at.is_some())
-            .map(|game| game.archive.absolute_path.clone())
-            .collect()
+        split_gone(
+            self.rule_game_ids()
+                .into_values()
+                .filter_map(|id| self.library.game(id)),
+        )
+        .1
     }
 
     fn rule_game_ids(&self) -> std::collections::HashMap<std::path::PathBuf, i64> {
@@ -2069,6 +2062,81 @@ fn unchanged(row: &RuleRow) -> bool {
 
 fn needs_review(row: &RuleRow) -> bool {
     row.preview.is_err() && !unchanged(row) && !keeps_name(row)
+}
+
+/// The games of a rename list, and apart the paths of those whose file is
+/// marked missing from its place: a missing file cannot be renamed, so it is
+/// never a row; it is counted apart ("Why nothing is ready", Clean Up). A
+/// game whose drive is only not connected is not marked missing and stays.
+fn split_gone<'a>(
+    games: impl Iterator<Item = &'a super::library::Game>,
+) -> (Vec<RuleGame>, std::collections::HashSet<std::path::PathBuf>) {
+    let mut gone = std::collections::HashSet::new();
+    let mut listed = Vec::new();
+    for game in games {
+        if game.archive.last_verified_missing_at.is_some() {
+            gone.insert(game.archive.absolute_path.clone());
+        } else {
+            listed.push(RuleGame {
+                path: game.archive.absolute_path.clone(),
+                title: game.title.clone(),
+                platform: game.platform.clone(),
+            });
+        }
+    }
+    (listed, gone)
+}
+
+#[cfg(test)]
+mod split_gone_tests {
+    use super::*;
+    use archivefs_core::PersistedArchive;
+
+    fn archive(id: i64, path: &str, missing: bool) -> PersistedArchive {
+        PersistedArchive {
+            id,
+            source_folder_id: 1,
+            relative_path: path.into(),
+            absolute_path: format!("/games/{path}").into(),
+            archive_kind: "zip".into(),
+            display_name: path.trim_end_matches(".zip").into(),
+            normalized_name: path.to_lowercase(),
+            size_bytes: Some(1),
+            modified_time_unix_seconds: Some(1),
+            platform: Some("PC Engine".into()),
+            platform_source: Some("test".into()),
+            last_known_health: "pending".into(),
+            last_seen_at: "now".into(),
+            last_verified_missing_at: missing.then(|| "2026-09-03T05:35:27Z".into()),
+            identity_report: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_never_a_rename_row_and_is_counted_apart() {
+        let library = super::super::library::Library::new(vec![
+            archive(1, "tg16/1943 Kai (Japan).zip", false),
+            archive(2, "pcengine/1943 Kai (Japan).zip", true),
+            archive(3, "tg16/Bonk.zip", false),
+        ]);
+        let (listed, gone) = split_gone(library.games.iter());
+        let mut paths: Vec<_> = listed.iter().map(|game| game.path.clone()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                std::path::PathBuf::from("/games/tg16/1943 Kai (Japan).zip"),
+                std::path::PathBuf::from("/games/tg16/Bonk.zip")
+            ]
+        );
+        assert_eq!(
+            gone,
+            [std::path::PathBuf::from(
+                "/games/pcengine/1943 Kai (Japan).zip"
+            )]
+            .into()
+        );
+    }
 }
 
 /// The file keeps its name, which is no fault and asks nothing of the person.

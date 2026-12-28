@@ -173,11 +173,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<W
         return None;
     }
     let lines = lines(state);
-    let gone = state
-        .rows
-        .iter()
-        .filter(|row| state.gone.contains(&row.source))
-        .count();
+    // Never rows (a missing file cannot be renamed): counted from the scope.
+    let gone = state.gone.len();
     if lines.is_empty() && gone == 0 {
         return None;
     }
