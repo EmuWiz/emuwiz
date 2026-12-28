@@ -5240,6 +5240,25 @@ mod scummvm_tests {
                 "no Check button: a check can only fail"
             );
         }
+        // A game kept as a folder: the preview found no file to rename.
+        let ps3 = std::path::PathBuf::from("/games/ps3-test-only/BLES00001");
+        let mut row = RuleRow {
+            source: ps3.clone(),
+            title: "Game".into(),
+            current: "BLES00001".into(),
+            proposed: None,
+            agreed: None,
+            candidates: Vec::new(),
+            preview: Err(
+                "This rename cannot be done: the source is not a supported file object".into(),
+            ),
+        };
+        titles::hold_back_file_rename(&mut row);
+        assert_eq!(
+            row.preview.as_ref().err().map(String::as_str),
+            Some(names::FOLDER_GAME_ROW)
+        );
+        assert!(keeps_name(&row) && !needs_review(&row) && titles::title_only(&ps3));
         // Any other game is untouched by it.
         assert!(titles::scummvm_reason(std::path::Path::new("/games/nes/a.nes")).is_none());
     }

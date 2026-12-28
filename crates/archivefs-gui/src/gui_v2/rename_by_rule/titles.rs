@@ -76,6 +76,13 @@ pub(super) fn scummvm_reason(path: &Path) -> Option<&'static str> {
         .and_then(|games| games.get(path).copied())
 }
 
+/// What the rename plan says of a folder: only files are renamed.
+const FOLDER_REFUSAL: &str = "the source is not a supported file object";
+
+fn names_folder_row() -> &'static str {
+    archivefs_core::dat::rom_organisation::name_sources::FOLDER_GAME_ROW
+}
+
 /// Why a ScummVM game is title only, from how the library identified it.
 pub(super) fn scummvm_reason_for(platform_source: Option<&str>) -> &'static str {
     use archivefs_core::dat::rom_organisation::name_sources as names;
@@ -104,6 +111,21 @@ pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
     // A ScummVM game is never waiting for a catalogue: none names its folders.
     if let Some(why) = scummvm_reason(&row.source) {
         row.preview = Err(why.into());
+        return;
+    }
+    // A game kept as a folder (the preview found no file to rename): its
+    // title can change, as for ScummVM, and it is never a game to review.
+    if row
+        .preview
+        .as_ref()
+        .err()
+        .is_some_and(|why| why.contains(FOLDER_REFUSAL))
+    {
+        let mut games = SCUMMVM.write().unwrap_or_else(|e| e.into_inner());
+        games
+            .get_or_insert_with(Default::default)
+            .insert(row.source.clone(), names_folder_row());
+        row.preview = Err(names_folder_row().into());
         return;
     }
     let asks = |why: &String| why == NO_VERIFIED_NAME || why.starts_with(NAME_OPEN);

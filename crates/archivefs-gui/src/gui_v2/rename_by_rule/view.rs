@@ -677,6 +677,9 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         names::SCUMMVM_ITSELF_ROW | names::SCUMMVM_NAME_MATCH_ROW | names::SCUMMVM_FILES_ROW => {
             "ScummVM games are folders that ScummVM recognises by their files, so only the title EmuWiz shows can change: type one behind \u{201c}\u{2026}\u{201d} or use a rule."
         }
+        names::FOLDER_GAME_ROW => {
+            "Games kept as folders (such as PS3 and PS4 game folders) are found by their layout, so only the title EmuWiz shows can change: type one behind \u{201c}\u{2026}\u{201d} or use a rule."
+        }
         names::ARCADE_KEEPS_ITS_NAME_ROW => {
             "Arcade machine games are found by their file names, so only the title EmuWiz shows can change."
         }
