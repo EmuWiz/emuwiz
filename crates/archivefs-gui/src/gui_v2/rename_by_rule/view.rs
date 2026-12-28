@@ -382,24 +382,22 @@ fn pill(ui: &mut egui::Ui, text: String, chosen: bool) -> bool {
     } else {
         (blue::CARD_SURFACE_TOP, blue::BORDER_STRONG)
     };
-    egui::Frame::new()
-        .shadow(if chosen {
-            page_kit::glow(blue::CYAN)
-        } else {
-            egui::Shadow::NONE
-        })
-        .corner_radius(10)
-        .show(ui, |ui| {
-            ui.add(
-                egui::Button::new(egui::RichText::new(text).size(page_kit::BODY).strong())
-                    .fill(fill)
-                    .stroke(egui::Stroke::new(1.0_f32, edge))
-                    .corner_radius(10)
-                    .min_size(egui::vec2(130.0, page_kit::TARGET)),
-            )
-            .clicked()
-        })
-        .inner
+    // Added straight to the row (not in a frame), so that the row wraps it.
+    let glow = ui.painter().add(egui::Shape::Noop);
+    let button = ui.add(
+        egui::Button::new(egui::RichText::new(text).size(page_kit::BODY).strong())
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0_f32, edge))
+            .corner_radius(10)
+            .min_size(egui::vec2(130.0, page_kit::TARGET)),
+    );
+    if chosen {
+        ui.painter().set(
+            glow,
+            page_kit::glow(blue::CYAN).as_shape(button.rect, egui::CornerRadius::same(10)),
+        );
+    }
+    button.clicked()
 }
 
 fn systems(state: &RuleState) -> Vec<(String, usize)> {
@@ -416,6 +414,9 @@ fn systems(state: &RuleState) -> Vec<(String, usize)> {
 fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
+        // A button that does not fit goes to the next row whole: its words are
+        // never broken up in what is left of this one.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if change {
             let setup = format!(
                 "Renaming {}  \u{b7}  {}",
@@ -1937,6 +1938,51 @@ mod offer_layout_tests {
             agreed: None,
             candidates: vec![candidate],
             preview: Err("Needs a choice.".into()),
+        }
+    }
+
+    /// A filter that does not fit goes to the next row whole: its words are
+    /// never broken into a tall sliver at the edge of the page.
+    #[test]
+    fn filters_go_to_the_next_row_whole() {
+        let ctx = egui::Context::default();
+        let mut state = RuleState::default();
+        for room in [430.0_f32, 620.0, 760.0] {
+            let mut size = egui::Vec2::ZERO;
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 720.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.allocate_ui(egui::vec2(room, 600.0), |ui| {
+                                size = ui
+                                    .vertical(|ui| filter_tabs(ui, &mut state, true, true))
+                                    .response
+                                    .rect
+                                    .size();
+                            });
+                        });
+                    },
+                );
+            }
+            assert!(size.x <= room + 1.0, "{size:?} in {room}");
+            let mut pills = 0;
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.text().ends_with(')')
+                {
+                    pills += 1;
+                    assert_eq!(text.galley.rows.len(), 1, "{:?}", text.galley.text());
+                }
+            }
+            assert!(pills >= 4, "the filters are drawn: {pills}");
         }
     }
 

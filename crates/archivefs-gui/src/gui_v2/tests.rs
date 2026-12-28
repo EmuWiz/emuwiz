@@ -89,6 +89,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
     // library database another test in this process created.
     archivefs_core::test_environment::isolate_test_data();
     super::library_cleanup_ui::reset();
+    super::cleanup_folders_ui::reset();
     readable_style(context);
     App {
         router: Router::default(),

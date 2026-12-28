@@ -77,6 +77,7 @@ fn click_row_by_scrolling(
     size: [f32; 2],
     entry: Entry,
 ) -> bool {
+    library_cleanup_ui::reset();
     // Down first, then back up (the list opens scrolled to the current page).
     for delta in [-40.0, 40.0] {
         for _ in 0..40 {
@@ -463,6 +464,16 @@ fn all_tools_opens_the_browser_over_the_current_location_and_every_way_closes_it
         .center();
     click_at(&context, &mut app, DESKTOP, point);
     assert!(!app.simple.all_tools_open());
+}
+
+/// Closes the clean-up window if `entry` opened it, and goes on from its row.
+fn leave_cleanup(context: &egui::Context, app: &mut App, size: [f32; 2], entry: Entry) {
+    if library_cleanup_ui::is_open() {
+        key_press(context, app, size, egui::Key::Escape);
+        assert!(!library_cleanup_ui::is_open(), "Escape closes it");
+        context.memory_mut(|memory| memory.request_focus(entry.row_id()));
+        frame(context, app, size);
+    }
 }
 
 fn click_at(context: &egui::Context, app: &mut App, size: [f32; 2], point: egui::Pos2) {
@@ -907,6 +918,7 @@ fn every_destination_is_keyboard_reachable_and_shown_when_focused_at_every_scale
                 "Enter on {} at {scale}",
                 destination.label()
             );
+            leave_cleanup(&context, &mut app, size, destination);
             reached.push(destination.label());
         }
         // What's New is shown but disabled, so the keyboard skips it.
@@ -1536,6 +1548,7 @@ fn tab_reveals_and_opens_every_destination_at_every_window_and_step() {
                 assert_row_shown(&context, &layout, destination, &when);
                 key_press(&context, &mut app, size, egui::Key::Enter);
                 assert!(is_open(&app, destination), "Enter {when}");
+                leave_cleanup(&context, &mut app, size, destination);
                 reached.push(destination.label());
             }
             // What's New is shown but disabled, so the keyboard skips it.
@@ -2496,9 +2509,7 @@ fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() 
         assert!(library_cleanup_ui::is_open(), "{size:?}");
         let from_library = shown(&context, &mut app, size);
         for wanted in [
-            "Clean Up Empty / Moved Folders",
-            "Show folders",
-            "Clean Up Everything",
+            "Clean Up Empty / Moved Folders\u{2026}",
             "Clean Up Everything\u{2026}",
         ] {
             assert!(
@@ -2511,4 +2522,182 @@ fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() 
             );
         }
     }
+}
+
+/// Copies of games on 18 systems, as on a large library.
+fn many_duplicates() -> archivefs_core::library_cleanup::duplicates::DuplicateFiles {
+    use archivefs_core::library_cleanup::duplicates::{DuplicateFiles, DuplicateGroup};
+    DuplicateFiles {
+        proven: (1..=18)
+            .map(|n| DuplicateGroup {
+                files: vec![
+                    (format!("/games/a/{n}.zip").into(), 2_000_000),
+                    (format!("/games/b/{n}.zip").into(), 2_000_000),
+                ],
+                system: Some(format!("Made Up System {n}")),
+            })
+            .collect(),
+        unproven: Vec::new(),
+    }
+}
+
+fn window_rect(context: &egui::Context, id: &str) -> egui::Rect {
+    context
+        .memory(|memory| memory.area_rect(egui::Id::new(id.to_owned())))
+        .unwrap_or_else(|| panic!("{id} is not drawn"))
+}
+
+/// Where `label` is drawn as a whole inside the window, or a panic.
+fn button_in(output: &egui::FullOutput, window: egui::Rect, label: &str) -> egui::Pos2 {
+    text_bounds(output, label)
+        .into_iter()
+        .find(|rect| window.contains_rect(*rect))
+        .unwrap_or_else(|| panic!("{label} is not inside the window {window:?}"))
+        .center()
+}
+
+#[test]
+fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
+    use archivefs_core::catalogue_health::FolderState;
+    use archivefs_core::library_cleanup::{CleanupSummary, UnavailableGroup};
+    for size in [
+        [1280.0, 720.0],
+        [1280.0, 820.0],
+        [1024.0, 600.0],
+        [853.0, 480.0],
+        [620.0, 480.0],
+    ] {
+        let context = egui::Context::default();
+        let mut app = simple(&context);
+        app.router.current = Route::BrowsePlay;
+        super::super::cleanup_duplicates_ui::show_for_test(many_duplicates());
+        library_cleanup_ui::show_summary_for_test(CleanupSummary {
+            missing_directories: 13,
+            missing_files: 680,
+            obsolete_records: 13_405,
+            resolvable_total: 14_085,
+            temporarily_unavailable: vec![UnavailableGroup {
+                folder: "/games/slow".into(),
+                state: FolderState::NotResponding,
+                games: 677,
+            }],
+            ..Default::default()
+        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+        for _ in 0..4 {
+            frame(&context, &mut app, size);
+        }
+        // The list by system opened: the window had grown past the screen.
+        let layout = frame(&context, &mut app, size);
+        let window = window_rect(&context, "clean-up-library");
+        if let Some(toggle) = text_bounds(&layout, "By system (18)")
+            .into_iter()
+            .find(|rect| window.shrink(100.0).contains(rect.center()))
+        {
+            click_at(&context, &mut app, size, toggle.center());
+        }
+        for _ in 0..30 {
+            frame(&context, &mut app, size);
+        }
+        let layout = frame(&context, &mut app, size);
+        let window = window_rect(&context, "clean-up-library");
+        assert!(screen.contains_rect(window), "{size:?}: {window:?}");
+        for always in [
+            "Clean Up Library",
+            "Clean Up Everything\u{2026}",
+            "Clean Up Empty / Moved Folders\u{2026}",
+            "Close",
+        ] {
+            button_in(&layout, window, always);
+        }
+        // The wheel reaches the end of it.
+        let mut end_seen = false;
+        for _ in 0..80 {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(window.center()),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -60.0),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |context| app.show(context),
+            );
+            let layout = frame(&context, &mut app, size);
+            end_seen |= text_bounds(&layout, "680 game files that are really gone")
+                .iter()
+                .any(|rect| window.contains_rect(*rect));
+        }
+        assert!(end_seen, "{size:?}: the end is not reached with the wheel");
+        // A click outside reaches nothing and closes nothing.
+        let before = app.router.current.clone();
+        for outside in [
+            egui::pos2(4.0, size[1] / 2.0),
+            egui::pos2(size[0] - 4.0, size[1] / 2.0),
+        ] {
+            click_at(&context, &mut app, size, outside);
+        }
+        assert_eq!(app.router.current, before, "{size:?}");
+        assert!(library_cleanup_ui::is_open(), "{size:?}");
+        // Close is really pressed there; Escape closes it too.
+        let layout = frame(&context, &mut app, size);
+        let close = button_in(&layout, window_rect(&context, "clean-up-library"), "Close");
+        click_at(&context, &mut app, size, close);
+        assert!(!library_cleanup_ui::is_open(), "{size:?}: Close");
+        library_cleanup_ui::show_summary_for_test(CleanupSummary::default());
+        frame(&context, &mut app, size);
+        key_press(&context, &mut app, size, egui::Key::Escape);
+        assert!(!library_cleanup_ui::is_open(), "{size:?}: Escape");
+
+        // The folders window it leads to keeps to the screen the same way.
+        super::super::cleanup_folders_ui::show_list_for_test(Default::default());
+        for _ in 0..4 {
+            frame(&context, &mut app, size);
+        }
+        let layout = frame(&context, &mut app, size);
+        let window = window_rect(&context, "clean-up-folders");
+        assert!(screen.contains_rect(window), "folders {size:?}: {window:?}");
+        button_in(&layout, window, "Clean Up Everything (0)\u{2026}");
+        let close = button_in(&layout, window, "Close");
+        click_at(&context, &mut app, size, close);
+        assert!(!super::super::cleanup_folders_ui::is_open(), "{size:?}");
+    }
+}
+
+#[test]
+fn a_count_without_a_silent_drive_is_never_shown_as_complete() {
+    use archivefs_core::catalogue_health::FolderState;
+    use archivefs_core::library_cleanup::{CleanupSummary, UnavailableGroup};
+    let context = egui::Context::default();
+    let mut app = simple(&context);
+    let mut summary = CleanupSummary {
+        missing_files: 3,
+        resolvable_total: 3,
+        temporarily_unavailable: vec![UnavailableGroup {
+            folder: "/games/slow".into(),
+            state: FolderState::NotResponding,
+            games: 677,
+        }],
+        ..Default::default()
+    };
+    library_cleanup_ui::show_summary_for_test(summary.clone());
+    let strings = shown(&context, &mut app, DESKTOP);
+    assert!(
+        strings
+            .iter()
+            .any(|s| s.contains("This count is not complete") && s.contains("677 games")),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "Check again"), "{strings:?}");
+    // Every drive answered: the figures stand by themselves.
+    summary.temporarily_unavailable.clear();
+    library_cleanup_ui::show_summary_for_test(summary);
+    let strings = shown(&context, &mut app, DESKTOP);
+    assert!(!strings.iter().any(|s| s.contains("not complete")));
 }

@@ -108,6 +108,7 @@ mod waiting_settings;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 mod cleanup_duplicates_ui;
 mod cleanup_folders_ui;
+mod cleanup_window;
 pub(crate) mod launch_readiness_summary;
 mod legacy;
 pub(crate) mod library;

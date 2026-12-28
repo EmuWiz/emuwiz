@@ -126,6 +126,11 @@ fn open_in(state: &mut State, ctx: &egui::Context) {
     {
         return;
     }
+    summarise(state, ctx);
+}
+
+/// Counts what there is to clean up.
+fn summarise(state: &mut State, ctx: &egui::Context) {
     state.stage = Stage::Summarising;
     // Interface tests look at the window; they never read a library.
     if cfg!(test) {
@@ -242,204 +247,113 @@ fn show_in(state: &mut State, ctx: &egui::Context) -> bool {
     let mut next: Option<Next> = None;
     let mut cancel_job = false;
     let mut open_folders = None;
-    egui::Window::new("Clean Up Library")
-        .collapsible(false)
-        .resizable(true)
-        .default_width(520.0)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_max_width(560.0);
-            if matches!(state.stage, Stage::Summarising | Stage::Summary(_)) {
-                open_folders = folders_card(ui);
-                ui.add_space(8.0);
-                super::cleanup_duplicates_ui::card(ui);
-                ui.add_space(8.0);
-            }
-            match &state.stage {
+    let escape = super::cleanup_window::show(
+        ctx,
+        "clean-up-library",
+        "Clean Up Library",
+        640.0,
+        |ui, parts| {
+            parts.body(ui, |ui| {
+                if matches!(state.stage, Stage::Summarising | Stage::Summary(_)) {
+                    folders_card(ui);
+                    ui.add_space(8.0);
+                    super::cleanup_duplicates_ui::card(ui);
+                    ui.add_space(8.0);
+                }
+                match &state.stage {
+                    Stage::Closed => {}
+                    Stage::Summarising | Stage::Previewing | Stage::Undoing => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking your library\u{2026}");
+                        });
+                    }
+                    Stage::Summary(summary) => {
+                        if summary_body(ui, summary) {
+                            next = Some(Box::new(summarise));
+                        }
+                    }
+                    Stage::Confirm(plan) => confirm_body(ui, plan),
+                    Stage::Applying => {
+                        ui.label("Cleaning up. One backup was taken first.");
+                        if let Some(p) = &state.progress {
+                            let fraction = if p.total == 0 {
+                                0.0
+                            } else {
+                                p.done as f32 / p.total as f32
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .text(format!("{} of {}: {}", p.done, p.total, p.step)),
+                            );
+                        } else {
+                            ui.spinner();
+                        }
+                    }
+                    Stage::Done(receipt) => {
+                        ui.strong("Done");
+                        ui.label(format!(
+                            "{} records removed and {} combined. Your files and saves were not touched.",
+                            receipt.removed, receipt.merged
+                        ));
+                        if let Some(stopped) = &receipt.stopped {
+                            ui.colored_label(ui.visuals().warn_fg_color, stopped);
+                        }
+                        ui.weak(format!("Backup: {}", receipt.backup.display()));
+                    }
+                    Stage::Undone(count) => {
+                        ui.label(format!("{count} records were put back."));
+                    }
+                    Stage::Failed(message) => {
+                        ui.label(
+                            "Clean Up could not finish. Nothing was deleted from your games or saves.",
+                        );
+                        ui.weak(message);
+                    }
+                }
+            });
+            parts.actions(ui, |ui| match &state.stage {
                 Stage::Closed => {}
-                Stage::Summarising | Stage::Previewing | Stage::Undoing => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Checking your library…");
-                    });
+                Stage::Summarising | Stage::Summary(_) => {
+                    open_folders = folders_actions(ui);
+                    if let Stage::Summary(summary) = &state.stage {
+                        summary_actions(ui, summary, &mut next);
+                    }
+                    close |= ui.button("Close").clicked();
+                }
+                Stage::Previewing | Stage::Undoing => {
                     if ui.button("Cancel").clicked() {
                         cancel_job = true;
                         close = true;
                     }
                 }
-                Stage::Summary(summary) => {
-                    ui.label(NEVER);
-                    ui.add_space(6.0);
-                    let relocated = summary.relocated.clear;
-                    if summary.resolvable_total == 0 && summary.temporarily_unavailable.is_empty() {
-                        ui.strong("Your library is tidy. Nothing needs cleaning up.");
-                    } else {
-                        if relocated > 0 {
-                            ui.strong(format!(
-                                "{relocated} moved games can be combined with their new location"
-                            ));
-                        } else {
-                            ui.strong(
-                                "No moved games to combine here: clean up old folders and their \
-                                 records with \"Show folders\" above",
-                            );
-                        }
-                        let listed = summary.missing_directories
-                            + summary.missing_files
-                            + summary.obsolete_records
-                            + summary.empty_or_removed_sources;
-                        if listed > 0 {
-                            ui.add_space(4.0);
-                            ui.weak(
-                                "Also found (cleaned up by folder with \"Show folders\" above):",
-                            );
-                        }
-                        line(ui, summary.missing_directories, "folders that no longer exist");
-                        line(ui, summary.missing_files, "game files that are really gone");
-                        line(ui, summary.obsolete_records, "old or duplicate records");
-                        line(ui, summary.empty_or_removed_sources, "empty or removed game folders");
-                        let r = &summary.relocated;
-                        if r.ambiguous + r.name_size_only > 0 {
-                            ui.weak(format!(
-                                "{} possible matches are not certain; they stay listed for you to review.",
-                                r.ambiguous + r.name_size_only
-                            ));
-                        }
-                    }
-                    if !summary.temporarily_unavailable.is_empty() {
-                        ui.add_space(6.0);
-                        egui::CollapsingHeader::new("Temporarily unavailable (drive or share not connected): nothing will be touched")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                for group in &summary.temporarily_unavailable {
-                                    ui.label(format!(
-                                        "{}: {} games",
-                                        group.folder.display(),
-                                        group.games
-                                    ));
-                                }
-                            });
-                    }
-                    if let Some(last) = last_receipt() {
-                        ui.add_space(6.0);
-                        ui.weak(format!(
-                            "Your last clean-up combined {} records. Backup: {}",
-                            last.merged,
-                            last.backup.display()
-                        ));
-                        if ui.button("Undo the last clean-up").clicked() {
-                            next = Some(Box::new(move |s, c| undo(s, c, last)));
-                        }
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        // Shown only once every group can really be applied.
-                        if backend::group_available(CleanupGroup::All)
-                            && summary.resolvable_total > 0
-                            && ui.button(format!("Clean all resolvable items ({})", summary.resolvable_total)).clicked()
-                        {
-                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::All)));
-                        }
-                        if summary.relocated.clear > 0
-                            && ui.button(format!("Combine {} content-checked matches", summary.relocated.clear)).clicked()
-                        {
-                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::RelocatedClear)));
-                        }
-                        if summary.relocated.probable > 0
-                            && ui.button(format!("Review {} probable matches (not content-checked)", summary.relocated.probable)).clicked()
-                        {
-                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::RelocatedProbable)));
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                    });
-                }
                 Stage::Confirm(plan) => {
-                    ui.label(NEVER);
-                    ui.add_space(6.0);
-                    ui.strong("Review before anything changes");
-                    if plan.group == CleanupGroup::RelocatedProbable {
-                        ui.label("Probable matches: the file names, sizes and systems agree, but the contents were not checked. One backup is taken first, and History can undo this.");
+                    // The default, first button leaves everything as it is.
+                    close |= ui.button("Keep them listed").clicked();
+                    let n = plan.counts.remove + plan.counts.combine;
+                    if n > 0 && ui.button(format!("Clean up {n} records")).clicked() {
+                        let plan = plan.clone();
+                        next = Some(Box::new(move |s, c| apply(s, c, plan)));
                     }
-                    ui.label(format!(
-                        "{} records will be removed and {} combined with their new location. {} stay as they are.",
-                        plan.counts.remove, plan.counts.combine, plan.counts.keep
-                    ));
-                    if !plan.sample.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(format!("Sample of {} combined pairs:", plan.sample.len()));
-                        egui::ScrollArea::vertical().max_height(220.0).min_scrolled_height(220.0).show(ui, |ui| {
-                            for pair in &plan.sample {
-                                ui.label(format!(
-                                    "{}  ->  {}",
-                                    pair.old_path.display(),
-                                    pair.new_path.display()
-                                ));
-                                ui.weak(&pair.reason);
-                            }
-                        });
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        // The default, first button leaves everything as it is.
-                        if ui.button("Keep them listed").clicked() {
-                            close = true;
-                        }
-                        let n = plan.counts.remove + plan.counts.combine;
-                        if n > 0 && ui.button(format!("Clean up {n} records")).clicked() {
-                            let plan = plan.clone();
-                            next = Some(Box::new(move |s, c| apply(s, c, plan)));
-                        }
-                    });
                 }
                 Stage::Applying => {
-                    ui.label("Cleaning up. One backup was taken first.");
-                    if let Some(p) = &state.progress {
-                        let fraction = if p.total == 0 { 0.0 } else { p.done as f32 / p.total as f32 };
-                        ui.add(egui::ProgressBar::new(fraction).text(format!("{} of {}: {}", p.done, p.total, p.step)));
-                    } else {
-                        ui.spinner();
-                    }
-                    if ui.button("Stop after this batch").clicked() {
-                        cancel_job = true;
-                    }
+                    cancel_job |= ui.button("Stop after this batch").clicked();
                 }
                 Stage::Done(receipt) => {
-                    ui.strong("Done");
-                    ui.label(format!(
-                        "{} records removed and {} combined. Your files and saves were not touched.",
-                        receipt.removed, receipt.merged
-                    ));
-                    if let Some(stopped) = &receipt.stopped {
-                        ui.colored_label(ui.visuals().warn_fg_color, stopped);
+                    if ui.button("Undo").clicked() {
+                        let receipt = receipt.clone();
+                        next = Some(Box::new(move |s, c| undo(s, c, receipt)));
                     }
-                    ui.weak(format!("Backup: {}", receipt.backup.display()));
-                    ui.horizontal(|ui| {
-                        if ui.button("Undo").clicked() {
-                            let receipt = receipt.clone();
-                            next = Some(Box::new(move |s, c| undo(s, c, receipt)));
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                    });
+                    close |= ui.button("Close").clicked();
                 }
-                Stage::Undone(count) => {
-                    ui.label(format!("{count} records were put back."));
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                }
-                Stage::Failed(message) => {
-                    ui.label("Clean Up could not finish. Nothing was deleted from your games or saves.");
-                    ui.weak(message);
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                }
-            }
-        });
+                Stage::Undone(_) | Stage::Failed(_) => close |= ui.button("Close").clicked(),
+            });
+        },
+    );
+    // Not while records are being changed: Stop is the way out of that.
+    if escape && !matches!(state.stage, Stage::Applying | Stage::Undoing) {
+        close = true;
+    }
     if cancel_job && let Some(cancel) = &state.cancel {
         cancel.store(true, Ordering::Relaxed);
     }
@@ -471,30 +385,211 @@ enum FoldersAsk {
     Everything,
 }
 
-/// The card at the top of Library Cleanup, with its two actions.
-fn folders_card(ui: &mut egui::Ui) -> Option<FoldersAsk> {
-    let mut asked = None;
+/// What the two actions under the window do.
+fn folders_card(ui: &mut egui::Ui) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.strong("Clean Up Empty / Moved Folders");
+        ui.set_width(ui.available_width());
         ui.label(
-            "After you reorganise your storage: see removed, moved and empty folders, how many \
-             library records each still has, and clean up the ones you tick, with one Undo. \
-             No game files are deleted.",
+            "\u{2022} Clean Up Everything does all that is certain in one go. You see the counts \
+             first and nothing changes until you confirm; Stop and Undo work as usual.",
         );
-        if ui.button("Show folders").clicked() {
-            asked = Some(FoldersAsk::Show);
-        }
-        ui.add_space(6.0);
-        ui.strong("Clean Up Everything");
         ui.label(
-            "Does all of it that is certain in one go. You see the counts first and nothing \
-             changes until you confirm; Stop and Undo work as usual.",
+            "\u{2022} Clean Up Empty / Moved Folders shows removed, moved and empty folders, how \
+             many library records each still has, and cleans up the ones you tick, with one Undo.",
         );
-        if crate::ui::page_kit::primary_button(ui, "Clean Up Everything\u{2026}").clicked() {
-            asked = Some(FoldersAsk::Everything);
-        }
+        ui.label("No game files are deleted.");
     });
+}
+
+fn folders_actions(ui: &mut egui::Ui) -> Option<FoldersAsk> {
+    let mut asked = None;
+    if crate::ui::page_kit::primary_button(ui, EVERYTHING).clicked() {
+        asked = Some(FoldersAsk::Everything);
+    }
+    if ui.button(FOLDERS).clicked() {
+        asked = Some(FoldersAsk::Show);
+    }
     asked
+}
+
+const EVERYTHING: &str = "Clean Up Everything\u{2026}";
+const FOLDERS: &str = "Clean Up Empty / Moved Folders\u{2026}";
+
+/// Storage the count could not look at: its games are left out of the
+/// figures, so they are not the whole answer yet.
+fn left_out_words(summary: &CleanupSummary) -> Option<String> {
+    let silent: Vec<_> = summary
+        .temporarily_unavailable
+        .iter()
+        .filter(|group| group.state == archivefs_core::catalogue_health::FolderState::NotResponding)
+        .collect();
+    let games: usize = silent.iter().map(|group| group.games).sum();
+    let first = silent.first()?;
+    let others = match silent.len() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
+    };
+    Some(format!(
+        "This count is not complete. {}{others} did not answer in time (a busy drive can do \
+         that), so its {games} games are left out of the figures below. Nothing was changed.",
+        first.folder.display()
+    ))
+}
+
+/// What was found. True when it should be counted again.
+fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
+    let mut again = false;
+    ui.label(NEVER);
+    ui.add_space(6.0);
+    let left_out = left_out_words(summary);
+    if let Some(words) = &left_out {
+        ui.colored_label(ui.visuals().warn_fg_color, words);
+        again = ui.button("Check again").clicked();
+        ui.add_space(6.0);
+    }
+    let relocated = summary.relocated.clear;
+    if summary.resolvable_total == 0 && summary.temporarily_unavailable.is_empty() {
+        ui.strong("Your library is tidy. Nothing needs cleaning up.");
+    } else {
+        if relocated > 0 {
+            ui.strong(format!(
+                "{relocated} moved games can be combined with their new location"
+            ));
+        } else {
+            ui.strong(
+                "No moved games to combine here: clean up old folders and their records with the \
+                 buttons below",
+            );
+        }
+        let listed = summary.missing_directories
+            + summary.missing_files
+            + summary.obsolete_records
+            + summary.empty_or_removed_sources;
+        if listed > 0 {
+            ui.add_space(4.0);
+            ui.weak(if left_out.is_some() {
+                "Also found so far:"
+            } else {
+                "Also found:"
+            });
+        }
+        line(
+            ui,
+            summary.missing_directories,
+            "folders that no longer exist",
+        );
+        line(ui, summary.missing_files, "game files that are really gone");
+        line(ui, summary.obsolete_records, "old or duplicate records");
+        line(
+            ui,
+            summary.empty_or_removed_sources,
+            "empty or removed game folders",
+        );
+        let r = &summary.relocated;
+        if r.ambiguous + r.name_size_only > 0 {
+            ui.weak(format!(
+                "{} possible matches are not certain; they stay listed for you to review.",
+                r.ambiguous + r.name_size_only
+            ));
+        }
+    }
+    if !summary.temporarily_unavailable.is_empty() {
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(
+            "Storage left alone for now",
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label("These drives or shares are not connected or did not answer. Nothing of theirs is touched.");
+            for group in &summary.temporarily_unavailable {
+                ui.label(format!("{}: {} games", group.folder.display(), group.games));
+            }
+        });
+    }
+    if let Some(last) = last_receipt() {
+        ui.add_space(6.0);
+        ui.weak(format!(
+            "Your last clean-up combined {} records. Backup: {}",
+            last.merged,
+            last.backup.display()
+        ));
+    }
+    again
+}
+
+fn summary_actions(ui: &mut egui::Ui, summary: &CleanupSummary, next: &mut Option<Next>) {
+    // Shown only once every group can really be applied.
+    if backend::group_available(CleanupGroup::All)
+        && summary.resolvable_total > 0
+        && ui
+            .button(format!(
+                "Clean all resolvable items ({})",
+                summary.resolvable_total
+            ))
+            .clicked()
+    {
+        *next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::All)));
+    }
+    if summary.relocated.clear > 0
+        && ui
+            .button(format!(
+                "Combine {} content-checked matches",
+                summary.relocated.clear
+            ))
+            .clicked()
+    {
+        *next = Some(Box::new(move |s, c| {
+            preview(s, c, CleanupGroup::RelocatedClear)
+        }));
+    }
+    if summary.relocated.probable > 0
+        && ui
+            .button(format!(
+                "Review {} probable matches (not content-checked)",
+                summary.relocated.probable
+            ))
+            .clicked()
+    {
+        *next = Some(Box::new(move |s, c| {
+            preview(s, c, CleanupGroup::RelocatedProbable)
+        }));
+    }
+    if let Some(last) = last_receipt()
+        && ui.button("Undo the last clean-up").clicked()
+    {
+        *next = Some(Box::new(move |s, c| undo(s, c, last)));
+    }
+}
+
+fn confirm_body(ui: &mut egui::Ui, plan: &CleanupPlan) {
+    ui.label(NEVER);
+    ui.add_space(6.0);
+    ui.strong("Review before anything changes");
+    if plan.group == CleanupGroup::RelocatedProbable {
+        ui.label("Probable matches: the file names, sizes and systems agree, but the contents were not checked. One backup is taken first, and History can undo this.");
+    }
+    ui.label(format!(
+        "{} records will be removed and {} combined with their new location. {} stay as they are.",
+        plan.counts.remove, plan.counts.combine, plan.counts.keep
+    ));
+    if !plan.sample.is_empty() {
+        ui.add_space(4.0);
+        ui.label(format!("Sample of {} combined pairs:", plan.sample.len()));
+        for pair in &plan.sample {
+            ui.label(format!(
+                "{}  ->  {}",
+                pair.old_path.display(),
+                pair.new_path.display()
+            ));
+            ui.weak(&pair.reason);
+        }
+    }
+}
+
+/// Shows a finished count, for tests of the window.
+#[cfg(test)]
+pub(super) fn show_summary_for_test(summary: CleanupSummary) {
+    STATE.with_borrow_mut(|state| state.stage = Stage::Summary(summary));
 }
 
 /// Earlier clean-ups, on the History page, each with its Undo.
