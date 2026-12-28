@@ -152,6 +152,9 @@ pub(super) fn plain_result(tally: &Tally) -> String {
     if !tally.counted {
         return format!("Checking\u{2026} {} here.", games(tally.games));
     }
+    if tally.by_scummvm == 0 && tally.identified == tally.games {
+        return format!("All {} content-verified.", games(tally.games));
+    }
     if tally.by_scummvm == tally.games {
         return format!("All {} identified by ScummVM itself.", games(tally.games));
     }
