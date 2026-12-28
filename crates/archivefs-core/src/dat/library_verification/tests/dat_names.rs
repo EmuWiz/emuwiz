@@ -880,7 +880,7 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
         ("c.tap", b"never checked", None),
     ] {
         std::fs::write(f.root.join(name), body).unwrap();
-        let archive = crate::Archive::from_path_in_root(&f.root.join(name), &f.root).unwrap();
+        let archive = crate::Archive::from_path_in_root(f.root.join(name), &f.root).unwrap();
         let id = db
             .upsert_archive(folder, &f.root, &archive)
             .unwrap()

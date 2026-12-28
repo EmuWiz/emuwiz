@@ -586,13 +586,13 @@ pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) ->
     if row.preview.is_ok() {
         return false;
     }
-    match (filter, catalogue_route::state_of(state, row)) {
-        (RowFilter::NoMatch, Some(CheckState::AbsentFromCatalogues | CheckState::Inconclusive)) => {
-            true
-        }
-        (RowFilter::NotChecked, Some(CheckState::NotCheckedYet)) => true,
-        _ => false,
-    }
+    matches!(
+        (filter, catalogue_route::state_of(state, row)),
+        (
+            RowFilter::NoMatch,
+            Some(CheckState::AbsentFromCatalogues | CheckState::Inconclusive)
+        ) | (RowFilter::NotChecked, Some(CheckState::NotCheckedYet))
+    )
 }
 
 /// Draws one game's cover from its file, title and system, and answers the
@@ -5157,17 +5157,19 @@ mod second_copy_tests {
 
     #[test]
     fn a_copy_whose_name_the_other_copy_already_has_is_a_second_copy_not_review() {
-        let mut state = RuleState::default();
-        state.rows = vec![
-            row("3D Tanx (1984)(DKtronics).zip", NAME_UNCHANGED, None),
-            row(
-                "3D Tanx (Europe).zip",
-                TAKEN,
-                Some("3D Tanx (1984)(DKtronics)"),
-            ),
-            // Taken by a file that is not a game of the page: not said to be a copy.
-            row("Other (Europe).zip", TAKEN, Some("Other (1985)(Somebody)")),
-        ];
+        let state = RuleState {
+            rows: vec![
+                row("3D Tanx (1984)(DKtronics).zip", NAME_UNCHANGED, None),
+                row(
+                    "3D Tanx (Europe).zip",
+                    TAKEN,
+                    Some("3D Tanx (1984)(DKtronics)"),
+                ),
+                // Taken by a file that is not a game of the page: not said to be a copy.
+                row("Other (Europe).zip", TAKEN, Some("Other (1985)(Somebody)")),
+            ],
+            ..Default::default()
+        };
         let copies: Vec<_> = state
             .rows
             .iter()

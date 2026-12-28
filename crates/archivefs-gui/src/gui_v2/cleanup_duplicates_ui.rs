@@ -19,6 +19,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look::NotStarted);
 
 /// Reads the duplicates again next time the card is drawn (after a clean-up
 /// or a scan changed the library).
+#[allow(dead_code)] // for the clean-up page to call after a clean-up; not wired yet
 pub(super) fn forget() {
     *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = Look::NotStarted;
 }
