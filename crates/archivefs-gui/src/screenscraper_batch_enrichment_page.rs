@@ -1110,6 +1110,7 @@ mod tests {
             max_requests_per_minute: None,
             max_requests_per_day: limit,
             max_negative_requests_per_day: None,
+            max_threads: None,
         }
     }
 

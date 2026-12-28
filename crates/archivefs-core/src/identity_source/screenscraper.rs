@@ -223,6 +223,8 @@ pub struct QuotaSnapshot {
     pub max_requests_per_minute: Option<u64>,
     pub max_requests_per_day: Option<u64>,
     pub max_negative_requests_per_day: Option<u64>,
+    /// How many requests the account may have running at once.
+    pub max_threads: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -427,8 +429,9 @@ impl<T> ScreenScraperClient<T> {
             });
         }
         if response.status == 403 {
-            return Err(ScreenScraperError::InvalidRequest {
-                detail: "HTTP 403: provider permission denied; no automatic retry".into(),
+            // The service refuses this sign-in: told to the person as such.
+            return Err(ScreenScraperError::Authentication {
+                status: response.status,
             });
         }
         if response.status == 429 || response.status == 430 || response.status == 431 {
@@ -617,13 +620,24 @@ fn build_request_url(
 }
 
 fn parse_outcome(body: &[u8]) -> Result<LookupOutcome, ScreenScraperError> {
-    let response: WireEnvelope =
+    let mut root: serde_json::Value =
         serde_json::from_slice(body).map_err(|error| ScreenScraperError::MalformedResponse {
             detail: format!(
                 "invalid JSON at line {}, column {}",
                 error.line(),
                 error.column()
             ),
+        })?;
+    check_header(root.get("header"))?;
+    // The service wraps everything in an outer "response" object beside a
+    // "header" object; the older top-level form is still read.
+    let inner = match root.get_mut("response") {
+        Some(inner) if inner.is_object() => inner.take(),
+        _ => root,
+    };
+    let response: WireEnvelope =
+        serde_json::from_value(inner).map_err(|_| ScreenScraperError::MalformedResponse {
+            detail: "response fields could not be read".into(),
         })?;
     if response.games.is_none() && response.game.is_none() {
         return Err(ScreenScraperError::MalformedResponse {
@@ -634,7 +648,11 @@ fn parse_outcome(body: &[u8]) -> Result<LookupOutcome, ScreenScraperError> {
     let games = response
         .games
         .or_else(|| response.game.map(|game| vec![game]))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        // A search with no match answers with one empty object.
+        .filter(|game| !game.is_blank())
+        .collect::<Vec<_>>();
     if games.is_empty() {
         return Ok(LookupOutcome::NoResult { quota });
     }
@@ -650,6 +668,47 @@ fn parse_outcome(body: &[u8]) -> Result<LookupOutcome, ScreenScraperError> {
         });
     }
     Ok(LookupOutcome::Candidates { candidates, quota })
+}
+
+/// The service's own verdict in `header.success` / `header.error`, when it
+/// says the request failed. Only the words are classified; they are never
+/// shown (they can carry account details).
+fn check_header(header: Option<&serde_json::Value>) -> Result<(), ScreenScraperError> {
+    let Some(header) = header.and_then(serde_json::Value::as_object) else {
+        return Ok(());
+    };
+    let text = |key: &str| {
+        header
+            .get(key)
+            .map(|value| match value {
+                serde_json::Value::String(text) => text.trim().to_lowercase(),
+                other => other.to_string().to_lowercase(),
+            })
+            .unwrap_or_default()
+    };
+    let success = text("success");
+    let error = text("error");
+    let failed = matches!(success.as_str(), "false" | "0" | "no")
+        || (success.is_empty() && !error.is_empty());
+    if !failed {
+        return Ok(());
+    }
+    let any = |words: &[&str]| words.iter().any(|word| error.contains(word));
+    Err(
+        if any(&["login", "identifiant", "password", "mot de passe"]) {
+            ScreenScraperError::Authentication { status: 200 }
+        } else if any(&["quota", "limite", "maximum", "trop de", "threads"]) {
+            ScreenScraperError::QuotaExhausted {
+                status: 200,
+                retry_after: None,
+            }
+        } else {
+            ScreenScraperError::Temporary {
+                status: Some(200),
+                retry_after: None,
+            }
+        },
+    )
 }
 
 fn enrichment_from_wire(game: WireGame, retrieved: u64) -> Option<ScreenScraperEnrichment> {
@@ -669,46 +728,138 @@ fn enrichment_from_wire(game: WireGame, retrieved: u64) -> Option<ScreenScraperE
                 provenance: provenance(basis),
             })
     };
-    let title = game
-        .names
-        .as_ref()
-        .and_then(|names| names.get("nom_ss").cloned())
-        .or(game.name.clone());
-    let alternative_title = game.names.as_ref().and_then(|names| {
-        names
-            .iter()
-            .find(|(key, _)| key.as_str() != "nom_ss")
-            .map(|(_, value)| value.clone())
-    });
-    let mut media_references = Vec::new();
-    if let Some(media) = game.media {
-        for (kind, url) in media {
-            if url.starts_with("https://") || url.starts_with("http://") {
-                media_references.push(MediaReference {
-                    kind,
-                    url,
-                    rights_note: "reference only; EmuWiz does not cache or redistribute this media",
-                });
-            }
-        }
-    }
+    let text = |value: &Option<serde_json::Value>| value.as_ref().and_then(wire_text);
+    let (title, alternative_title) = wire_names(game.names.as_ref(), game.name.clone());
+    let media_references = wire_media(game.media.as_ref());
     Some(ScreenScraperEnrichment {
         identity_contribution: IdentityContribution::None,
         provider_game_id,
         title: field(title, "provider search/detail result"),
         alternative_title: field(alternative_title, "provider regional title"),
-        description: field(game.synopsis, "provider description"),
-        release_date: field(game.release_date, "provider release date"),
-        developer: field(game.developer, "provider developer"),
-        publisher: field(game.publisher, "provider publisher"),
-        genre: field(game.genre, "provider genre"),
-        players: field(game.players, "provider player count"),
-        rating: field(game.rating, "provider rating"),
-        region: field(game.region, "provider region"),
-        language: field(game.language, "provider language"),
-        external_url: field(game.external_url, "provider record reference"),
+        description: field(text(&game.synopsis), "provider description"),
+        release_date: field(
+            text(&game.release_date).or_else(|| text(&game.dates)),
+            "provider release date",
+        ),
+        developer: field(text(&game.developer), "provider developer"),
+        publisher: field(text(&game.publisher), "provider publisher"),
+        genre: field(
+            text(&game.genre).or_else(|| text(&game.genres)),
+            "provider genre",
+        ),
+        players: field(text(&game.players), "provider player count"),
+        rating: field(text(&game.rating), "provider rating"),
+        region: field(text(&game.region), "provider region"),
+        language: field(text(&game.language), "provider language"),
+        external_url: field(text(&game.external_url), "provider record reference"),
         media_references,
     })
+}
+
+/// Regions or languages preferred when a field comes as a list of
+/// `{region|langue, text}` items.
+const PREFERRED_TAGS: [&str; 6] = ["en", "wor", "us", "eu", "ss", "fr"];
+
+/// One readable text from a field of any shape the service uses: plain text,
+/// a number, an object with `text` (or a `noms` list), or a list of such
+/// objects, one per region or language.
+fn wire_text(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let clean = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    };
+    match value {
+        Value::String(text) => clean(text),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Object(map) => map
+            .get("text")
+            .and_then(wire_text)
+            .or_else(|| map.get("noms").and_then(wire_text)),
+        Value::Array(items) => {
+            let tag = |item: &Value| {
+                item.get("langue")
+                    .or_else(|| item.get("region"))
+                    .and_then(Value::as_str)
+                    .map(str::to_lowercase)
+            };
+            PREFERRED_TAGS
+                .iter()
+                .find_map(|want| {
+                    items
+                        .iter()
+                        .find(|item| tag(item).as_deref() == Some(*want))
+                        .and_then(wire_text)
+                })
+                .or_else(|| items.iter().find_map(wire_text))
+        }
+        _ => None,
+    }
+}
+
+/// The title and one other title: from the older `{nom_ss: ..}` map, or from
+/// the list of `{region, text}` names.
+fn wire_names(
+    names: Option<&serde_json::Value>,
+    plain: Option<String>,
+) -> (Option<String>, Option<String>) {
+    use serde_json::Value;
+    let mut title = None;
+    let mut other = None;
+    match names {
+        Some(Value::Object(map)) if !map.contains_key("text") => {
+            title = map.get("nom_ss").and_then(wire_text);
+            other = map
+                .iter()
+                .find(|(key, _)| key.as_str() != "nom_ss")
+                .and_then(|(_, value)| wire_text(value));
+        }
+        Some(Value::Array(items)) => {
+            title = wire_text(&Value::Array(items.clone()));
+            other = items
+                .iter()
+                .filter_map(wire_text)
+                .find(|name| Some(name) != title.as_ref());
+        }
+        Some(value) => title = wire_text(value),
+        None => {}
+    }
+    (title.or(plain), other)
+}
+
+/// Media references: the older `{kind: url}` map or a list of
+/// `{type, url}` items. Only http(s) addresses are kept.
+fn wire_media(media: Option<&serde_json::Value>) -> Vec<MediaReference> {
+    use serde_json::Value;
+    let mut found = Vec::new();
+    let mut add = |kind: Option<&str>, url: Option<&str>| {
+        if let (Some(kind), Some(url)) = (kind, url)
+            && (url.starts_with("https://") || url.starts_with("http://"))
+        {
+            found.push(MediaReference {
+                kind: kind.to_string(),
+                url: url.to_string(),
+                rights_note: "reference only; EmuWiz does not cache or redistribute this media",
+            });
+        }
+    };
+    match media {
+        Some(Value::Object(map)) => {
+            for (kind, url) in map {
+                add(Some(kind), url.as_str());
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                add(
+                    item.get("type").and_then(Value::as_str),
+                    item.get("url").and_then(Value::as_str),
+                );
+            }
+        }
+        _ => {}
+    }
+    found
 }
 
 /// Affirmative negative-lookup evidence, independent of retry permission.
@@ -786,6 +937,7 @@ impl QuotaSnapshot {
             max_requests_per_minute: user.max_requests_per_minute,
             max_requests_per_day: user.max_requests_per_day,
             max_negative_requests_per_day: user.max_negative_requests_per_day,
+            max_threads: user.max_threads,
         }
     }
 }
@@ -802,48 +954,97 @@ struct WireEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct WireUser {
-    #[serde(default, rename = "requeststoday")]
+    #[serde(default, rename = "requeststoday", deserialize_with = "number_or_text")]
     requests_today: Option<u64>,
-    #[serde(default, rename = "requestskotoday")]
+    #[serde(
+        default,
+        rename = "requestskotoday",
+        deserialize_with = "number_or_text"
+    )]
     negative_requests_today: Option<u64>,
-    #[serde(default, rename = "maxrequestspermin", alias = "maxrequestsperdmin")]
+    #[serde(
+        default,
+        rename = "maxrequestspermin",
+        alias = "maxrequestsperdmin",
+        deserialize_with = "number_or_text"
+    )]
     max_requests_per_minute: Option<u64>,
-    #[serde(default, rename = "maxrequestsperday")]
+    #[serde(
+        default,
+        rename = "maxrequestsperday",
+        deserialize_with = "number_or_text"
+    )]
     max_requests_per_day: Option<u64>,
-    #[serde(default, rename = "maxrequestskoperday", alias = "maxrequestskoperd")]
+    #[serde(
+        default,
+        rename = "maxrequestskoperday",
+        alias = "maxrequestskoperd",
+        deserialize_with = "number_or_text"
+    )]
     max_negative_requests_per_day: Option<u64>,
+    #[serde(default, rename = "maxthreads", deserialize_with = "number_or_text")]
+    max_threads: Option<u64>,
 }
 
+/// A whole number the service sends as a JSON number or as text holding
+/// digits. Anything else reads as "not given", never as an error.
+fn number_or_text<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::Number(number)) => number.as_u64(),
+            Some(serde_json::Value::String(text)) => text.trim().parse().ok(),
+            _ => None,
+        },
+    )
+}
+
+/// Game fields as the service sends them: some are plain text, others are
+/// objects or lists (one item per region or language), so they are kept as
+/// JSON and read by `wire_text`.
 #[derive(Debug, Deserialize)]
 struct WireGame {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "number_or_text")]
     id: Option<u64>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default, rename = "noms")]
-    names: Option<std::collections::BTreeMap<String, String>>,
+    names: Option<serde_json::Value>,
     #[serde(default, rename = "editeur")]
-    publisher: Option<String>,
+    publisher: Option<serde_json::Value>,
     #[serde(default, rename = "developpeur")]
-    developer: Option<String>,
+    developer: Option<serde_json::Value>,
     #[serde(default, rename = "joueurs")]
-    players: Option<String>,
+    players: Option<serde_json::Value>,
     #[serde(default, rename = "synopsis")]
-    synopsis: Option<String>,
+    synopsis: Option<serde_json::Value>,
     #[serde(default, rename = "date")]
-    release_date: Option<String>,
+    release_date: Option<serde_json::Value>,
+    #[serde(default, rename = "dates")]
+    dates: Option<serde_json::Value>,
     #[serde(default, rename = "genre")]
-    genre: Option<String>,
+    genre: Option<serde_json::Value>,
+    #[serde(default, rename = "genres")]
+    genres: Option<serde_json::Value>,
     #[serde(default, rename = "note")]
-    rating: Option<String>,
+    rating: Option<serde_json::Value>,
     #[serde(default, rename = "region")]
-    region: Option<String>,
+    region: Option<serde_json::Value>,
     #[serde(default, rename = "langue")]
-    language: Option<String>,
+    language: Option<serde_json::Value>,
     #[serde(default, rename = "url")]
-    external_url: Option<String>,
+    external_url: Option<serde_json::Value>,
     #[serde(default, rename = "medias")]
-    media: Option<std::collections::BTreeMap<String, String>>,
+    media: Option<serde_json::Value>,
+}
+
+impl WireGame {
+    /// The empty object a search with no match answers with.
+    fn is_blank(&self) -> bool {
+        self.id.is_none() && self.name.is_none() && self.names.is_none() && self.synopsis.is_none()
+    }
 }
 
 fn classify_network_error(error: &ureq::Error) -> String {
@@ -1040,7 +1241,10 @@ mod tests {
                 }
                 "permission" => {
                     let error = outcome.unwrap_err();
-                    assert!(matches!(error, ScreenScraperError::InvalidRequest { .. }));
+                    assert!(matches!(
+                        error,
+                        ScreenScraperError::Authentication { status: 403 }
+                    ));
                     assert!(!error.is_retryable());
                 }
                 "missing" => {
@@ -1832,12 +2036,10 @@ mod tests {
                     error,
                     ScreenScraperError::Authentication { status: 401 }
                 )),
-                403 => match &error {
-                    ScreenScraperError::InvalidRequest { detail } => {
-                        assert!(detail.contains("403") && detail.contains("permission"))
-                    }
-                    _ => panic!("permission denial lost"),
-                },
+                403 => assert!(matches!(
+                    error,
+                    ScreenScraperError::Authentication { status: 403 }
+                )),
                 429..=431 => assert!(
                     matches!(error, ScreenScraperError::QuotaExhausted { retry_after: Some(wait), .. } if wait == Duration::from_secs(120))
                 ),
@@ -1877,5 +2079,137 @@ mod tests {
             Ok(LookupOutcome::Candidates { .. })
         ));
         assert_eq!(urls.lock().unwrap().len(), 2);
+    }
+
+    // Hand-written from the documented shape of the service's answer; every
+    // value is synthetic.
+    const WRAPPED_NO_MATCH: &str = r#"{"header":{"APIversion":"2","success":"true","error":""},
+        "response":{"serveurs":{"cpu1":"10"},
+        "ssuser":{"id":"someone","requeststoday":"3","requestskotoday":"1",
+        "maxrequestspermin":"20","maxrequestsperday":"20000",
+        "maxrequestskoperday":"2000","maxthreads":"2"},
+        "jeux":[{}]}}"#;
+
+    #[test]
+    fn a_wrapped_answer_with_one_empty_game_is_no_result_with_its_allowance() {
+        match parse_outcome(WRAPPED_NO_MATCH.as_bytes()) {
+            Ok(LookupOutcome::NoResult { quota: Some(quota) }) => {
+                assert_eq!(quota.requests_today, Some(3));
+                assert_eq!(quota.max_requests_per_minute, Some(20));
+                assert_eq!(quota.max_requests_per_day, Some(20000));
+                assert_eq!(quota.max_threads, Some(2));
+            }
+            other => panic!("expected no result with an allowance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_list_and_the_old_top_level_form_still_read() {
+        assert!(matches!(
+            parse_outcome(br#"{"response":{"jeux":[]}}"#),
+            Ok(LookupOutcome::NoResult { quota: None })
+        ));
+        match parse_outcome(
+            br#"{"jeux":[{"id":12,"noms":{"nom_ss":"Synthetic Game"}}],
+                 "ssuser":{"requeststoday":4}}"#,
+        ) {
+            Ok(LookupOutcome::Candidates { candidates, quota }) => {
+                assert_eq!(candidates[0].provider_game_id, "12");
+                assert_eq!(
+                    candidates[0].title.as_ref().unwrap().value,
+                    "Synthetic Game"
+                );
+                assert_eq!(quota.unwrap().requests_today, Some(4));
+            }
+            other => panic!("old form not read: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_game_with_text_id_and_list_fields_is_read() {
+        let body = r#"{"header":{"success":"true"},"response":{"jeux":[{
+            "id":"777",
+            "noms":[{"region":"jp","text":"Nihongo"},{"region":"us","text":"Synthetic Quest"}],
+            "editeur":{"id":"5","text":"Example Publisher"},
+            "developpeur":{"id":"6","text":"Example Developer"},
+            "joueurs":{"text":"1-2"},
+            "synopsis":[{"langue":"fr","text":"Texte"},{"langue":"en","text":"A synthetic story."}],
+            "dates":[{"region":"wor","text":"1994-05-01"}],
+            "genres":[{"id":"1","noms":[{"langue":"en","text":"Platform"}]}],
+            "note":{"text":"15"},
+            "medias":[{"type":"box-2D","url":"https://example.invalid/box.png"},
+                      {"type":"bad","url":"ftp://example.invalid/x"}]
+        }]}}"#;
+        match parse_outcome(body.as_bytes()) {
+            Ok(LookupOutcome::Candidates { candidates, .. }) => {
+                let game = &candidates[0];
+                assert_eq!(game.provider_game_id, "777");
+                assert_eq!(game.title.as_ref().unwrap().value, "Synthetic Quest");
+                assert_eq!(game.alternative_title.as_ref().unwrap().value, "Nihongo");
+                assert_eq!(game.publisher.as_ref().unwrap().value, "Example Publisher");
+                assert_eq!(game.developer.as_ref().unwrap().value, "Example Developer");
+                assert_eq!(game.players.as_ref().unwrap().value, "1-2");
+                assert_eq!(
+                    game.description.as_ref().unwrap().value,
+                    "A synthetic story."
+                );
+                assert_eq!(game.release_date.as_ref().unwrap().value, "1994-05-01");
+                assert_eq!(game.genre.as_ref().unwrap().value, "Platform");
+                assert_eq!(game.rating.as_ref().unwrap().value, "15");
+                assert_eq!(game.media_references.len(), 1);
+            }
+            other => panic!("documented shape not read: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_services_own_error_in_the_header_is_told_apart() {
+        let wrap = |error: &str| {
+            format!(r#"{{"header":{{"success":"false","error":"{error}"}},"response":{{}}}}"#)
+        };
+        assert!(matches!(
+            parse_outcome(wrap("Erreur de login : synthetic").as_bytes()),
+            Err(ScreenScraperError::Authentication { .. })
+        ));
+        assert!(matches!(
+            parse_outcome(wrap("Le quota de synthetic est atteint").as_bytes()),
+            Err(ScreenScraperError::QuotaExhausted { .. })
+        ));
+        assert!(matches!(
+            parse_outcome(wrap("API closed synthetic").as_bytes()),
+            Err(ScreenScraperError::Temporary { .. })
+        ));
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_read_is_a_parsing_fault_not_a_service_fault() {
+        for body in [
+            "not json".to_string(),
+            r#"{"response":{"something":"else"}}"#.to_string(),
+            r#"{"response":{"jeux":"text"}}"#.to_string(),
+        ] {
+            assert!(
+                matches!(
+                    parse_outcome(body.as_bytes()),
+                    Err(ScreenScraperError::MalformedResponse { .. })
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_wrapped_lookup_succeeds_through_the_client() {
+        let (client, _urls) = make_client(ok(WRAPPED_NO_MATCH));
+        let outcome = client
+            .lookup(
+                LookupKind::Search,
+                &ScreenScraperLookup {
+                    title: Some("synthetic".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, LookupOutcome::NoResult { .. }));
     }
 }
