@@ -116,8 +116,8 @@ fn the_preview_suggests_from_saved_evidence_without_reading_the_file() {
     assert_eq!(entry.destination_path, case.root.join("New (World).gbc"));
     let deferred = entry.deferred_capture.as_ref().expect("deferred capture");
     assert_eq!(
-        deferred.expected_raw_sha1,
-        sha1_hex(BODY),
+        deferred.expected_raw_sha1.as_deref(),
+        Some(sha1_hex(BODY).as_str()),
         "stored lower-case"
     );
     assert_eq!(deferred.snapshot.size_bytes, BODY.len() as u64);

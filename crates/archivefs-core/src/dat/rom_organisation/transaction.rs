@@ -356,6 +356,19 @@ pub fn build_organisation_transaction_cancellable(
     generation: u64,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<RenameTransaction, String> {
+    build_transaction(plan, approved_sources, generation, cancel, true)
+}
+
+/// Without `read`, a file its preview did not read is not read here either:
+/// its entry has no content proof, so nothing can be applied from it. Only
+/// for checking a preview against the library.
+fn build_transaction(
+    plan: &OrganisationPlan,
+    approved_sources: &BTreeSet<String>,
+    generation: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    read: bool,
+) -> Result<RenameTransaction, String> {
     crate::dat::rename_apply::executor::validate_classifier_version(Some(&plan.classifier_version))
         .map_err(|error| error.to_string())?;
     if generation != plan.generation {
@@ -390,7 +403,10 @@ pub fn build_organisation_transaction_cancellable(
         let identity = match &entry.deferred_capture {
             // Evidence-first preview: read the file now, once. The journal
             // binds exactly the bytes whose SHA-1 was just compared.
-            Some(deferred) => capture_deferred(entry, deferred)?,
+            Some(deferred) if read => capture_deferred(entry, deferred)?,
+            Some(_) => entry.source_identity.clone().ok_or_else(|| {
+                "the organisation preview has no source identity; regenerate it".to_string()
+            })?,
             None => {
                 let identity = entry.source_identity.clone().ok_or_else(|| {
                     "the organisation preview has no source identity; regenerate it".to_string()
@@ -506,13 +522,28 @@ fn capture_deferred(
     deferred: &super::model::DeferredCapture,
 ) -> Result<crate::dat::rename_apply::model::ObjectIdentity, String> {
     let path = entry.source_path.display();
+    let changed = || format!("source changed since preview: {path}; regenerate the plan");
+    let Some(expected_raw_sha1) = &deferred.expected_raw_sha1 else {
+        use crate::dat::rename_apply::identity::preview_snapshot;
+        let as_previewed =
+            || preview_snapshot(&entry.source_path).is_ok_and(|(_, now)| now == deferred.snapshot);
+        if !as_previewed() {
+            return Err(changed());
+        }
+        let identity = capture_identity(&entry.source_path).map_err(|_| changed())?;
+        return if as_previewed() {
+            Ok(identity)
+        } else {
+            Err(changed())
+        };
+    };
     let (identity, sha1) = crate::dat::rename_apply::identity::capture_identity_checking_sha1(
         &entry.source_path,
         &deferred.snapshot,
     )
-    .map_err(|_| format!("source changed since preview: {path}; regenerate the plan"))?;
+    .map_err(|_| changed())?;
     let actual: String = sha1.iter().map(|byte| format!("{byte:02x}")).collect();
-    if actual != deferred.expected_raw_sha1 {
+    if actual != *expected_raw_sha1 {
         return Err(format!(
             "{path} no longer matches the catalogue check its new name came from \
              (SHA-1 differs). Nothing was renamed; check the game again."
@@ -572,10 +603,12 @@ pub fn prepare_organisation_catalogue_with_platforms(
     // An evidence-first preview read no file, so it has no content proof to
     // seal into a binding. Its rows are bound at Apply instead
     // ([`bind_organisation_transaction`]), from Apply's own single read.
-    if plan
-        .suggested()
-        .any(|entry| entry.deferred_capture.is_some())
-    {
+    // (Rename Games is checked against the library now all the same, so a
+    // refusal is said in the preview; [`bind_what_apply_read`] adds the proof.)
+    if plan.suggested().any(|entry| {
+        let deferred = entry.deferred_capture.as_ref();
+        deferred.is_some_and(|deferred| deferred.expected_raw_sha1.is_some())
+    }) {
         return Ok(());
     }
     let approved = plan
@@ -585,7 +618,8 @@ pub fn prepare_organisation_catalogue_with_platforms(
     if plan.suggested().next().is_none() {
         return Ok(());
     }
-    let mut transaction = build_organisation_transaction(plan, &approved, plan.generation)?;
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let mut transaction = build_transaction(plan, &approved, plan.generation, &never, false)?;
     for entry in &mut transaction.entries {
         if let Some(correction) = corrections.get(&entry.source_path) {
             entry.unknown.insert(
@@ -622,6 +656,24 @@ pub fn bind_organisation_transaction(
     database: &crate::Database,
 ) -> Result<(), String> {
     crate::database::organisation_paths::bind(transaction, database)
+}
+
+/// For a Rename Games batch whose previews read no file: now that building
+/// `transaction` has read each one, its bindings get the content proofs that
+/// let the saved catalogue checks move with the games. Refused when the
+/// library no longer says what the person was shown.
+pub(crate) fn bind_what_apply_read(
+    transaction: &mut RenameTransaction,
+    plan: &OrganisationPlan,
+    database: &crate::Database,
+) -> Result<(), String> {
+    if plan
+        .suggested()
+        .any(|entry| entry.deferred_capture.is_some())
+    {
+        crate::database::organisation_paths::bind_again_with_content(transaction, database)?;
+    }
+    Ok(())
 }
 
 /// Apply an approved organisation with exact catalogue bindings sealed before
@@ -844,11 +896,17 @@ pub fn revalidate_organisation_plan(
             let deferred = entry.deferred_capture.as_ref()?;
             Some((
                 entry.source_path.clone(),
-                deferred.expected_raw_sha1.clone(),
+                deferred.expected_raw_sha1.clone()?,
             ))
         })
         .collect();
-    let capture = if single.iter().any(|entry| entry.deferred_capture.is_some()) {
+    let by_metadata = single.iter().any(|entry| {
+        let deferred = entry.deferred_capture.as_ref();
+        deferred.is_some_and(|deferred| deferred.expected_raw_sha1.is_none())
+    });
+    let capture = if by_metadata {
+        SourceCapture::Metadata
+    } else if single.iter().any(|entry| entry.deferred_capture.is_some()) {
         SourceCapture::Snapshot(&raw_sha1)
     } else {
         SourceCapture::Content

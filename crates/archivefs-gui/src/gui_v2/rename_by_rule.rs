@@ -868,13 +868,18 @@ impl RuleState {
 
     /// Busy with anything but bringing rows up to date.
     fn busy_with_other_work(&self) -> bool {
+        self.rows_held() || self.check_games.busy()
+    }
+
+    /// Work during which no row may change. A check of the games is not: the
+    /// names it has found appear in the list while it goes on.
+    fn rows_held(&self) -> bool {
         self.previewing.is_some()
             || self.applying.is_some()
             || self.resume.busy()
             || self.undoing.is_some()
             || self.rechecking.is_some()
             || self.permissions.busy()
-            || self.check_games.busy()
             || self.titles.busy()
     }
 
@@ -1051,6 +1056,9 @@ impl RuleState {
     /// Collects a finished worker. Returns the renamed paths when an apply
     /// finished (the caller reloads the library).
     pub fn poll(&mut self) -> Option<Vec<std::path::PathBuf>> {
+        if self.check_games.take_saved() {
+            self.saved_checks_changed();
+        }
         if let Some(result) = self.check_games.poll() {
             match result {
                 // The same games, the same choices: only the names of the

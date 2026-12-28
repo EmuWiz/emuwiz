@@ -931,7 +931,9 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
         .collect();
     assert_eq!(changed, [paths[0].clone()].into(), "only the game checked");
     let control = PreviewControl::default();
-    let rows = preview_rows_again(
+    let reads = crate::dat::rename_apply::identity::full_reads();
+    let mut rows = Vec::new();
+    preview_rows_again(
         &db,
         &games,
         &changed,
@@ -943,6 +945,12 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
         &Default::default(),
         false,
         &control,
+        &mut |made| rows.extend(made),
+    );
+    assert_eq!(
+        crate::dat::rename_apply::identity::full_reads(),
+        reads,
+        "a game just checked is not read again to show its name"
     );
     assert_eq!(rows.len(), 1);
     assert_eq!(control.marks.lock().unwrap()[&paths[0]], now[&paths[0]]);
@@ -971,6 +979,15 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
         MATCHING
     );
     assert_eq!(list_journals(&journal).0.len(), 1);
+    // The saved check moved with the game: it is verified under its new name.
+    let game = db
+        .find_archive_id_by_absolute_path(&f.root.join("Synthetic.tap"))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        db.verified_dat_name_for_archive(game, &configured).unwrap(),
+        VerifiedDatName::Usable { .. }
+    ));
     undo_rename_by_id(&journal, &id, &go_on).unwrap();
     assert_eq!(std::fs::read(&paths[0]).unwrap(), MATCHING);
     assert!(!f.root.join("Synthetic.tap").exists());

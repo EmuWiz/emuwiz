@@ -25,6 +25,8 @@ use super::check_games::{GameOutcome, outcome_for};
 /// The list is looked over for changed checks at most this often, however
 /// often a background check saves.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
+/// The same while a check on this page runs: it is saving to the library.
+const LOOK_EVERY_WHILE_CHECKING: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct Refresh {
@@ -54,13 +56,18 @@ type Answers = Receiver<Vec<(PathBuf, GameOutcome)>>;
 struct Running {
     /// Rows the person waits for (their check has just ended).
     asked: HashMap<PathBuf, bool>,
-    receiver: Receiver<Result<Found, String>>,
+    receiver: Receiver<Msg>,
     control: Arc<PreviewControl>,
+}
+
+enum Msg {
+    /// Rows made so far.
+    Rows(Vec<RuleRow>),
+    Done(Result<Found, String>),
 }
 
 #[derive(Default)]
 struct Found {
-    rows: Vec<RuleRow>,
     /// The games whose saved checks, or whose catalogues, had changed.
     changed: HashSet<PathBuf>,
     marks: HashMap<PathBuf, u64>,
@@ -159,17 +166,27 @@ impl RuleState {
 
     /// Every frame the page is drawn: work nobody waits for.
     pub(super) fn refresh_while_shown(&mut self) {
-        if self.rows.is_empty() || self.busy() || self.confirming || self.refresh.running.is_some()
+        if self.rows.is_empty()
+            || self.rows_held()
+            || self.refresh.asked()
+            || self.confirming
+            || self.refresh.running.is_some()
         {
             return;
         }
+        let checking = self.check_games.busy();
+        let every = if checking {
+            LOOK_EVERY_WHILE_CHECKING
+        } else {
+            LOOK_EVERY
+        };
         let rested = self
             .refresh
             .looked_at
-            .is_none_or(|at| at.elapsed() >= LOOK_EVERY);
+            .is_none_or(|at| at.elapsed() >= every);
         if self.refresh.look && rested {
             self.start_refresh();
-        } else if self.refresh.answers_due && self.refresh.answers.is_none() {
+        } else if self.refresh.answers_due && self.refresh.answers.is_none() && !checking {
             self.refresh.answers_due = false;
             self.start_answers();
         }
@@ -250,6 +267,7 @@ impl RuleState {
         let (sender, receiver) = channel();
         let theirs = control.clone();
         crate::gui_v2::backend::spawn_worker(move || {
+            let rows = sender.clone();
             let work = || -> Result<Found, String> {
                 let db = archivefs_core::Database::open_read_only(&database)
                     .map_err(|error| format!("Could not open the library: {error}"))?;
@@ -282,7 +300,7 @@ impl RuleState {
                         .map(|loaded| loaded.configured())
                         .unwrap_or_default()
                 };
-                let rows = preview_rows_again(
+                preview_rows_again(
                     &db,
                     &games,
                     &wanted,
@@ -294,14 +312,13 @@ impl RuleState {
                     &saves,
                     with_folder,
                     &theirs,
+                    &mut |made| {
+                        let _ = rows.send(Msg::Rows(made));
+                    },
                 );
-                Ok(Found {
-                    rows,
-                    changed,
-                    marks,
-                })
+                Ok(Found { changed, marks })
             };
-            let _ = sender.send(work());
+            let _ = sender.send(Msg::Done(work()));
         });
         self.refresh.running = Some(Running {
             asked,
@@ -324,18 +341,23 @@ impl RuleState {
     }
 
     fn take_new_rows(&mut self) {
-        let Some(running) = &self.refresh.running else {
-            return;
-        };
         // Rows never change under an open question or a rename.
-        if self.confirming || self.busy_with_other_work() {
+        if self.confirming || self.rows_held() {
             return;
         }
-        let result = match running.receiver.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                Err("The names could not be brought up to date. Choose Preview again.".into())
+        let result = loop {
+            let Some(running) = &self.refresh.running else {
+                return;
+            };
+            match running.receiver.try_recv() {
+                Ok(Msg::Rows(made)) => self.show_new_rows(made),
+                Ok(Msg::Done(result)) => break result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    break Err(
+                        "The names could not be brought up to date. Choose Preview again.".into(),
+                    );
+                }
             }
         };
         let Some(running) = self.refresh.running.take() else {
@@ -361,19 +383,54 @@ impl RuleState {
             .cloned()
             .collect();
         self.check_games.forget(&outdated);
+    }
+
+    /// Rows made again take the place of the old ones, each where it was.
+    fn show_new_rows(&mut self, made: Vec<RuleRow>) {
         let at: HashMap<PathBuf, usize> = self
             .rows
             .iter()
             .enumerate()
             .map(|(index, row)| (row.source.clone(), index))
             .collect();
-        for mut row in found.rows {
+        for mut row in made {
             if let Some(index) = at.get(&row.source) {
                 super::titles::hold_back_file_rename(&mut row);
                 self.rows[*index] = row;
                 self.refresh.answers_due = true;
             }
         }
+    }
+
+    /// What is being done, and how far it is, never only that something is.
+    pub(super) fn working_words(&self) -> String {
+        let doing = if self.applying.is_some() {
+            "Renaming the games.".into()
+        } else if self.undoing.is_some() {
+            "Putting the old names back.".into()
+        } else if self.check_games.finishing() {
+            "Every game is read and the names found are in the list. EmuWiz is putting the discs of multi-disc games in order, which can take a few minutes.".into()
+        } else if self.check_games.busy() {
+            "Checking the games against the catalogue. The names found appear in the list as it goes.".into()
+        } else if self.previewing.is_some() {
+            "Working out the new names.".into()
+        } else if let Some(running) = self
+            .refresh
+            .running
+            .as_ref()
+            .filter(|r| !r.asked.is_empty())
+        {
+            let done = running.control.done.load(Ordering::Relaxed);
+            format!(
+                "Putting the new names in the list: {done} of {} games.",
+                self.rows.len()
+            )
+        } else if self.refresh.asked() {
+            "Putting the new names in the list.".into()
+        } else {
+            "Working.".to_string()
+        };
+        format!("{doing} You can leave this page.")
     }
 
     /// The rows still said to wait for a check, with nothing known of them.

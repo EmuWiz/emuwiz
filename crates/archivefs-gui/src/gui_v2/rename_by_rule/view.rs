@@ -292,7 +292,7 @@ fn progress_and_result(
             });
     }
     if state.busy() {
-        ui.label(egui::RichText::new("Working. You can leave this page.").size(page_kit::BODY));
+        ui.label(egui::RichText::new(state.working_words()).size(page_kit::BODY));
         // Apply or Undo paused for the writer gate: say so, and allow Cancel.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(500));

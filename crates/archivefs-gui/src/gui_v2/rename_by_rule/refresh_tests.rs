@@ -210,3 +210,65 @@ fn an_answer_that_holds_is_never_called_could_not_be_checked() {
         Some(GameOutcome::NotInCatalogue)
     );
 }
+
+/// Every button that starts a check ends in the same refreshed rows: the one
+/// above the list, and "Check these games" / "Check again" for chosen games.
+#[test]
+fn a_check_started_by_either_button_refreshes_the_rows() {
+    for chosen in [false, true] {
+        let (f, mut state) = previewed(&["a.nes", "b.nes"], |state| {
+            state.kind = RuleKind::Catalogue;
+        });
+        let paths: Vec<_> = state.rows.iter().map(|row| row.source.clone()).collect();
+        checked_elsewhere(&f, &paths[1]);
+        if chosen {
+            state.check_these(paths);
+        } else {
+            state.start_check_games();
+        }
+        assert!(state.check_games.busy());
+        assert!(state.working_words().starts_with("Checking the games"));
+        wait(&mut state);
+        assert!(why(&state, 1).starts_with(CHECKED_NO_ANSWER), "{chosen}");
+    }
+}
+
+/// The names a check has found are shown while it goes on: not only after the
+/// last game, and not after the discs are put in order.
+#[test]
+fn rows_change_while_the_check_still_runs() {
+    use archivefs_core::dat::reaudit::ReauditProgress as P;
+    let (f, mut state) = previewed(&["a.nes", "b.nes"], |state| {
+        state.kind = RuleKind::Catalogue;
+    });
+    let paths: Vec<_> = state.rows.iter().map(|row| row.source.clone()).collect();
+    let scope = super::check_games::scope_key(&state.rows);
+    let (_running, told) = state.check_games.start_held(paths.clone(), scope);
+    checked_elsewhere(&f, &paths[0]);
+    let saved = P::SetSaved {
+        verified: 0,
+        no_match: 0,
+        ambiguous: 0,
+        not_checked: 1,
+    };
+    let started = |done| P::SetStarted {
+        source_id: "set".into(),
+        platform: "NES".into(),
+        games: 1,
+        done,
+        planned: 2,
+    };
+    told.note(&started(0));
+    told.note(&saved);
+    assert!(!state.check_games.finishing(), "one game is still to come");
+    state.poll();
+    settle(&mut state);
+    assert!(why(&state, 0).starts_with(CHECKED_NO_ANSWER));
+    assert_eq!(why(&state, 1), NO_VERIFIED_NAME);
+    assert!(state.busy() && state.check_games.busy());
+
+    told.note(&started(1));
+    told.note(&saved);
+    assert!(state.check_games.finishing());
+    assert!(state.working_words().contains("discs"));
+}
