@@ -1829,6 +1829,9 @@ impl super::App {
                     Ok(_) => {}
                     Err(error) => log::warn!("saved results were not carried over: {error}"),
                 }
+                archivefs_core::phase_log::mark(
+                    "count: saved results carried over to the installed lists",
+                );
                 let (note, counted) =
                     archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
                 let (counts, planned) =
