@@ -225,9 +225,11 @@ fn an_invalidated_proof_or_re_check_guidance_is_offered_as_a_re_check() {
 fn a_missing_catalogue_is_explained_and_links_dat_management() {
     let library = Library::new(games());
     let game = library.game(1).unwrap();
-    let mut state = game_dat_check::State::default();
-    state.target = Some(Target::of(game));
-    state.stage = Stage::Choose;
+    let mut state = game_dat_check::State {
+        target: Some(Target::of(game)),
+        stage: Stage::Choose,
+        ..game_dat_check::State::default()
+    };
     let mut action = None;
     let painted = crate::shared_apply_warnings::test_support::render(|ui| {
         action = game_dat_check::show(ui, &mut state, 1);
