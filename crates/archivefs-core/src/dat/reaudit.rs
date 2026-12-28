@@ -3280,6 +3280,11 @@ fn run_locked(
                 report.stopped = Some(ReauditStop::Cancelled);
                 break 'groups;
             }
+            crate::phase_log::mark(&format!(
+                "set before this one ({}: {} games next)",
+                group.platform,
+                set.len()
+            ));
             progress(ReauditProgress::SetStarted {
                 source_id: group.source_id.clone(),
                 platform: group.platform.clone(),
