@@ -5251,13 +5251,17 @@ impl NativeWorkflows {
         let scraper = &self.app.screenscraper_page;
         let scraper_status = match scraper.status() {
             crate::screenscraper_page::ScreenScraperUiStatus::Ready => SourceStatus::Ready,
-            crate::screenscraper_page::ScreenScraperUiStatus::Testing => SourceStatus::NotChecked,
+            crate::screenscraper_page::ScreenScraperUiStatus::Testing
+            | crate::screenscraper_page::ScreenScraperUiStatus::ConfiguredNotVerified => {
+                SourceStatus::NotChecked
+            }
             crate::screenscraper_page::ScreenScraperUiStatus::NotConfigured => {
                 SourceStatus::NeedsSetup
             }
             crate::screenscraper_page::ScreenScraperUiStatus::AuthenticationError
             | crate::screenscraper_page::ScreenScraperUiStatus::QuotaExhausted
             | crate::screenscraper_page::ScreenScraperUiStatus::TemporarilyUnavailable
+            | crate::screenscraper_page::ScreenScraperUiStatus::UnreadableAnswer
             | crate::screenscraper_page::ScreenScraperUiStatus::Offline => {
                 SourceStatus::NeedsAttention
             }
@@ -5273,8 +5277,10 @@ impl NativeWorkflows {
                 crate::screenscraper_page::ScreenScraperUiStatus::Testing => "Testing the ScreenScraper connection.".into(),
                 crate::screenscraper_page::ScreenScraperUiStatus::AuthenticationError => "ScreenScraper rejected the configured credentials. Review the developer and optional user details.".into(),
                 crate::screenscraper_page::ScreenScraperUiStatus::QuotaExhausted => "ScreenScraper has reached its request limit. Try again after the quota resets.".into(),
-                crate::screenscraper_page::ScreenScraperUiStatus::TemporarilyUnavailable => "ScreenScraper returned a temporary or invalid response. Try again later.".into(),
+                crate::screenscraper_page::ScreenScraperUiStatus::TemporarilyUnavailable => "ScreenScraper is closed or could not be reached for now. Try again later.".into(),
                 crate::screenscraper_page::ScreenScraperUiStatus::Offline => "ScreenScraper could not be reached. EmuWiz remains usable offline.".into(),
+                crate::screenscraper_page::ScreenScraperUiStatus::ConfiguredNotVerified => "Credentials are saved; the connection has not been verified yet. Use Test connection in Settings.".into(),
+                crate::screenscraper_page::ScreenScraperUiStatus::UnreadableAnswer => "EmuWiz could not read ScreenScraper's answer. Nothing was changed.".into(),
                 crate::screenscraper_page::ScreenScraperUiStatus::NotConfigured => unreachable!(),
             }
         };
