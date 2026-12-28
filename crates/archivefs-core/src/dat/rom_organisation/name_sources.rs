@@ -590,6 +590,9 @@ pub fn preview_by_rule_streaming(
     }
 }
 
+/// How long rows made again are held back at most.
+const GIVE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Makes the rows of only the games in `wanted` again, from what is saved now.
 /// `games` are all the games of the preview on show, in its order (one per
 /// row), and `kept` the new places its other rows already take, so numbers in
@@ -607,9 +610,9 @@ pub fn preview_rows_again(
     save_locations: &super::game_rename::RetroArchSaveLocations,
     with_folder: bool,
     control: &PreviewControl,
-) -> Vec<RuleRow> {
-    let run = || {
-        let mut rows = Vec::with_capacity(wanted.len());
+    sink: &mut dyn FnMut(Vec<RuleRow>),
+) {
+    let run = |sink: &mut dyn FnMut(Vec<RuleRow>)| {
         super::run_cache::scoped(|| {
             preview_by_rule_streaming_inner(
                 database,
@@ -622,12 +625,13 @@ pub fn preview_rows_again(
                 with_folder,
                 Some(control),
                 Some((wanted, kept.clone())),
-                &mut |chunk| rows.extend(chunk),
+                sink,
             )
         });
-        rows
     };
-    database.with_path_lookup(run).unwrap_or_else(|_| run())
+    if database.with_path_lookup(|| run(&mut *sink)).is_err() {
+        run(sink);
+    }
 }
 
 /// Selected discs that a playlist (.m3u) names, when the selection holds EVERY
@@ -803,6 +807,7 @@ fn preview_by_rule_streaming_inner(
         None => (None, Default::default()),
     };
     let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
+    let mut given_at = std::time::Instant::now();
     // Read once for the whole list. When it cannot be read, a game with no
     // verified name is simply said to be waiting for a check, as before.
     let checked = crate::dat::reaudit::CheckedWithoutResultIndex::load(database).ok();
@@ -1002,8 +1007,11 @@ fn preview_by_rule_streaming_inner(
             agreed: agreed.ok(),
             preview,
         });
-        if rows.len() >= PREVIEW_CHUNK {
+        // Rows someone watches change are handed over as they are made.
+        let waited = wanted.is_some() && given_at.elapsed() >= GIVE_EVERY;
+        if rows.len() >= PREVIEW_CHUNK || waited {
             sink(std::mem::take(&mut rows));
+            given_at = std::time::Instant::now();
         }
     }
     if !rows.is_empty() {

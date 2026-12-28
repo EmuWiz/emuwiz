@@ -151,8 +151,10 @@ pub struct OrganisationPlanEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeferredCapture {
     pub snapshot: crate::dat::rename_apply::identity::PreviewSnapshot,
-    /// Lower-case hex.
-    pub expected_raw_sha1: String,
+    /// Lower-case hex. `None` (Rename Games): no hash is compared; the exact
+    /// metadata alone, on storage where every change to a file shows in it,
+    /// says Apply reads the file the person was shown.
+    pub expected_raw_sha1: Option<String>,
 }
 
 /// A read-only organisation plan over one batch of candidates.

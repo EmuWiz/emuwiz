@@ -8614,3 +8614,231 @@ fn a_save_whose_owner_cannot_be_told_is_kept_or_taken_by_choice_and_undone() {
         b"whose?"
     );
 }
+
+/// A preview reads no game, however large: Rename reads each file, once.
+#[test]
+fn a_preview_reads_no_game_however_large() {
+    use crate::dat::rename_apply::identity::full_reads;
+    let lib = Lib::new("Old.nes", Some("nes"));
+    // 64 GiB without a byte on disk: reading it would take minutes.
+    let big = lib.root.join("nes").join("Big.iso");
+    let file = std::fs::File::create(&big).unwrap();
+    file.set_len(64 * 1024 * 1024 * 1024).unwrap();
+    drop(file);
+    let mut db = crate::Database::open_existing(lib.db.path()).unwrap();
+    let folder = db.list_source_folders().unwrap()[0].id;
+    let archive = crate::Archive::from_path_in_root(&big, &lib.root).unwrap();
+    let id = db
+        .upsert_archive(folder, &lib.root, &archive)
+        .unwrap()
+        .archive_id;
+    db.set_manual_platform(id, "ps2").unwrap();
+    let before = full_reads();
+    let preview = preview_game_rename(&lib.db, &big, "Bigger", 1, &none()).unwrap();
+    assert_eq!(preview.new_file_name, "Bigger.iso");
+    assert_eq!(full_reads(), before);
+}
+
+#[test]
+fn a_disc_sets_preview_reads_none_of_its_files() {
+    use crate::dat::rename_apply::identity::full_reads;
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let before = full_reads();
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &none()).unwrap();
+    assert_eq!(full_reads(), before);
+    // A track changed since, though its size and times look the same.
+    let track = lib.root.join("nes").join("Final (Disc 2).bin");
+    rewrite_unseen(&track, b"TRACK DATA 2");
+    let refused =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap_err();
+    assert!(refused.contains("changed since"), "{refused}");
+    assert!(m3u.exists() && track.exists());
+}
+
+/// Writes other bytes of the same length and puts the modified time back.
+fn rewrite_unseen(path: &Path, bytes: &[u8]) {
+    let before = std::fs::metadata(path).unwrap();
+    assert_eq!(before.len(), bytes.len() as u64);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn a_game_rewritten_after_the_preview_is_refused_though_its_size_and_time_are_the_same() {
+    let lib = Lib::new("Old.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "New", 1, &none()).unwrap();
+    let other = b"NES\x1a SYNTHETIC ROM";
+    rewrite_unseen(&lib.game, other);
+    let refused =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap_err();
+    assert!(refused.contains("changed since"), "{refused}");
+    assert_eq!(std::fs::read(&lib.game).unwrap(), other);
+    assert!(!lib.root.join("nes").join("New.nes").exists());
+}
+
+/// The library is asked again at Rename: an entry that is no longer the one
+/// the preview showed refuses it.
+#[test]
+fn a_library_entry_changed_since_the_preview_refuses_the_rename() {
+    let lib = Lib::new("Old.nes", Some("nes"));
+    let mut preview = preview_game_rename(&lib.db, &lib.game, "New", 1, &none()).unwrap();
+    let binding = preview.plan.entries[0].catalogue_binding.as_mut().unwrap();
+    binding["archive"] = serde_json::json!(lib.id + 1);
+    let refused =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap_err();
+    assert!(refused.contains("changed since the preview"), "{refused}");
+    assert!(lib.game.exists());
+}
+
+/// One saved check of `path`, as an audit stores it; returns its row.
+fn saved_check(lib: &Lib, path: &Path) -> i64 {
+    use crate::identity_source::hashing::FileFingerprint;
+    let facts = serde_json::json!({
+        "audit_file": FileFingerprint::observe(path).unwrap(),
+        "disc_members": [],
+        "archive_member": null,
+    });
+    let c = rusqlite::Connection::open(lib.db.path()).unwrap();
+    c.execute(
+        "INSERT INTO library_dat_identities(archive_id,dat_source_id,verification_state,completeness,audited_at,facts_json,created_at,updated_at) \
+         VALUES(?1,'fixture','verified_single_match','exhaustive','t',?2,'t','t')",
+        rusqlite::params![lib.id_at(path).unwrap(), serde_json::to_vec(&facts).unwrap()],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+/// The file a saved check names, and whether that file is still as checked.
+fn check_names(lib: &Lib, row: i64) -> (PathBuf, bool) {
+    use crate::dat::library_identity_summary::DiscFileState;
+    use crate::identity_source::hashing::FileFingerprint;
+    let c = rusqlite::Connection::open(lib.db.path()).unwrap();
+    let facts: Vec<u8> = c
+        .query_row(
+            "SELECT facts_json FROM library_dat_identities WHERE id=?1",
+            [row],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+    let file: FileFingerprint = serde_json::from_value(facts["audit_file"].clone()).unwrap();
+    let current = DiscFileState::of(&file) == DiscFileState::Unchanged;
+    (file.path, current)
+}
+
+/// A set previewed without reading it renames and undoes whole, whether the
+/// library lists its tracks as games or not, and their saved checks follow.
+#[test]
+fn a_disc_set_renames_with_and_without_library_rows_for_its_tracks() {
+    for listed in [true, false] {
+        let mut lib = Lib::new("other.nes", Some("nes"));
+        let m3u = multi_disc_set(&mut lib);
+        let dir = lib.root.join("nes");
+        let tracks = [1, 2].map(|disc| dir.join(format!("Final (Disc {disc}).bin")));
+        let mut checks = Vec::new();
+        if listed {
+            for (track, disc) in tracks.iter().zip(1..) {
+                let name = format!("Final (Disc {disc}).bin");
+                let text = format!("track data {disc}");
+                add_disc_file(&mut lib, &name, &text, Some("psx"));
+                checks.push(saved_check(&lib, track));
+            }
+        }
+        let before = snapshot(&dir);
+        let preview = preview_disc_set_rename(&lib.db, &m3u, "Fantasy", 1, &none()).unwrap();
+        let outcome =
+            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        let renamed = [1, 2].map(|disc| dir.join(format!("Fantasy (Disc {disc}).bin")));
+        for path in &renamed {
+            assert!(path.exists());
+            assert_eq!(lib.id_at(path).is_some(), listed);
+        }
+        assert!(lib.id_at(&dir.join("Fantasy (Disc 1).cue")).is_some());
+        for (row, path) in checks.iter().zip(&renamed) {
+            assert_eq!(check_names(&lib, *row), (path.clone(), true));
+        }
+        let mut transaction = outcome.transaction;
+        let undo = rollback_organisation_transaction(
+            &mut transaction,
+            &lib.journal(),
+            &no_cancel(),
+            &lib.root,
+        )
+        .unwrap();
+        assert_eq!(undo.rollback.result, RollbackResult::FullyRolledBack);
+        assert_eq!(snapshot(&dir), before);
+        for (row, path) in checks.iter().zip(&tracks) {
+            assert_eq!(check_names(&lib, *row), (path.clone(), true));
+        }
+    }
+}
+
+#[test]
+fn a_file_touched_or_replaced_since_the_preview_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    for replaced in [false, true] {
+        let lib = Lib::new("Old.nes", Some("nes"));
+        let preview = preview_game_rename(&lib.db, &lib.game, "New", 1, &none()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if replaced {
+            // The same bytes and time, in another file.
+            let time = std::fs::metadata(&lib.game).unwrap().modified().unwrap();
+            let other = lib.temp.path().join("other");
+            std::fs::copy(&lib.game, &other).unwrap();
+            let file = std::fs::File::options().write(true).open(&other).unwrap();
+            file.set_modified(time).unwrap();
+            std::fs::rename(&other, &lib.game).unwrap();
+        } else {
+            // Only the change time moves.
+            let mode = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&lib.game, mode).unwrap();
+        }
+        let refused = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+            .unwrap_err();
+        assert!(refused.contains("changed since"), "{refused}");
+        assert!(lib.game.exists());
+    }
+}
+
+/// Where a change could go unseen (a USB stick, a network drive) the preview
+/// still reads the game, and Rename compares what it read.
+#[test]
+fn storage_that_hides_changes_is_still_read_at_the_preview() {
+    use crate::dat::rename_apply::identity::full_reads;
+    use crate::identity_source::hashing::FILESYSTEM_TYPE;
+    struct Real;
+    impl Drop for Real {
+        fn drop(&mut self) {
+            FILESYSTEM_TYPE.with(|kind| kind.set(None));
+        }
+    }
+    let lib = Lib::new("Old.nes", Some("nes"));
+    let _real = Real;
+    FILESYSTEM_TYPE.with(|kind| kind.set(Some(0x4d44)));
+    let before = full_reads();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New", 1, &none()).unwrap();
+    assert!(full_reads() > before);
+    assert!(preview.plan.entries[0].deferred_capture.is_none());
+    rewrite_unseen(&lib.game, b"NES\x1a SYNTHETIC ROM");
+    assert!(apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).is_err());
+    assert!(lib.game.exists() && !lib.root.join("nes").join("New.nes").exists());
+}
+
+#[test]
+fn a_game_no_longer_in_the_library_is_not_renamed() {
+    let lib = Lib::new("Old.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "New", 1, &none()).unwrap();
+    rusqlite::Connection::open(lib.db.path())
+        .unwrap()
+        .execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM archives;")
+        .unwrap();
+    assert!(apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).is_err());
+    assert!(lib.game.exists());
+}

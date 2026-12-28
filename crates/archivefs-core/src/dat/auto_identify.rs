@@ -369,6 +369,11 @@ pub fn run_background_pass_reusing(
     crate::phase_log::mark("pass: plans ready (the games to read are chosen)");
     report.settled_before = all.settled_before;
     report.retry_later = all.retry_later;
+    log::info!(
+        "pass: {} games tried before and settled, {} tried before and waiting to be tried again (neither is read again now)",
+        all.settled_before,
+        all.retry_later
+    );
     let recheck = all.recheck.clone().truncated(limits.games_per_pass);
     let first = all
         .first

@@ -197,6 +197,46 @@ struct Running {
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicUsize>,
     total: usize,
+    told: Arc<Told>,
+    /// How many of [`Told::sets_saved`] the page has acted on.
+    seen: usize,
+}
+
+/// What a running check tells the page besides its count.
+#[derive(Default)]
+pub(super) struct Told {
+    /// Sets of games whose results are saved: their names can be shown now.
+    pub sets_saved: AtomicUsize,
+    /// The last game is read and saved; the run is putting discs in order.
+    pub finishing: AtomicBool,
+    /// Where the running set ends, and all games of the run.
+    set_end: AtomicUsize,
+    planned: AtomicUsize,
+}
+
+impl Told {
+    pub fn note(&self, event: &archivefs_core::dat::reaudit::ReauditProgress) {
+        use archivefs_core::dat::reaudit::ReauditProgress as P;
+        match event {
+            P::SetStarted {
+                games,
+                done,
+                planned,
+                ..
+            } => {
+                self.set_end.store(done + games, Ordering::Relaxed);
+                self.planned.store(*planned, Ordering::Relaxed);
+                self.finishing.store(false, Ordering::Relaxed);
+            }
+            P::SetSaved { .. } => {
+                self.sets_saved.fetch_add(1, Ordering::Relaxed);
+                let all =
+                    self.set_end.load(Ordering::Relaxed) >= self.planned.load(Ordering::Relaxed);
+                self.finishing.store(all, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl CheckGames {
@@ -208,6 +248,42 @@ impl CheckGames {
         self.running
             .as_ref()
             .map(|r| (r.done.load(Ordering::Relaxed), r.total))
+    }
+
+    /// Whether the running check saved more results since this was last asked.
+    pub fn take_saved(&mut self) -> bool {
+        self.running.as_mut().is_some_and(|running| {
+            let now = running.told.sets_saved.load(Ordering::Relaxed);
+            std::mem::replace(&mut running.seen, now) != now
+        })
+    }
+
+    /// Every game is read and saved, and the run is not over yet.
+    pub fn finishing(&self) -> bool {
+        let running = self.running.as_ref();
+        running.is_some_and(|running| running.told.finishing.load(Ordering::Relaxed))
+    }
+
+    /// A check that runs until its sender is dropped.
+    #[cfg(test)]
+    pub fn start_held(
+        &mut self,
+        paths: Vec<PathBuf>,
+        scope: ScopeKey,
+    ) -> (std::sync::mpsc::Sender<Result<Summary, String>>, Arc<Told>) {
+        let (sender, receiver) = channel();
+        let told = Arc::new(Told::default());
+        self.running = Some(Running {
+            scope,
+            total: paths.len(),
+            asked: paths,
+            receiver,
+            cancel: Default::default(),
+            done: Default::default(),
+            told: told.clone(),
+            seen: 0,
+        });
+        (sender, told)
     }
 
     /// What the last check found for this game, if it was checked.
@@ -271,9 +347,11 @@ impl CheckGames {
         let done = Arc::new(AtomicUsize::new(0));
         let total = paths.len();
         let (c, d) = (cancel.clone(), done.clone());
+        let told = Arc::new(Told::default());
+        let theirs = told.clone();
         let asked = paths.clone();
         crate::gui_v2::backend::spawn_worker(move || {
-            let _ = sender.send(check_now(&database, &paths, &c, &d));
+            let _ = sender.send(check_now(&database, &paths, &c, &d, &theirs));
         });
         self.running = Some(Running {
             scope,
@@ -282,6 +360,8 @@ impl CheckGames {
             cancel,
             done,
             total,
+            told,
+            seen: 0,
         });
     }
 
@@ -388,6 +468,7 @@ fn check_now(
     paths: &[PathBuf],
     cancel: &AtomicBool,
     done: &AtomicUsize,
+    told: &Told,
 ) -> Result<Summary, String> {
     let inputs = crate::gui_v2::game_dat_check::load_inputs()?;
     let trusted = inputs.trusted.clone();
@@ -413,6 +494,7 @@ fn check_now(
     let limit = wanted.len();
     let progress = |event: archivefs_core::dat::reaudit::ReauditProgress| {
         advance_done(&event, &set_base, done, limit);
+        told.note(&event);
     };
     let result = archivefs_core::dat::bulk_verify::verify_games(
         database,

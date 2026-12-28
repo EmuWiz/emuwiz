@@ -265,6 +265,43 @@ pub(crate) enum SourceCapture<'a> {
     /// Metadata only. Each file's raw SHA-1 from its current saved catalogue
     /// check, by path: a Suggested rename without one is Blocked.
     Snapshot(&'a std::collections::HashMap<PathBuf, String>),
+    /// Metadata only, where the storage shows every change to a file; content
+    /// everywhere else. Apply reads each file once, and refuses one whose
+    /// metadata is not exactly what the preview saw.
+    Metadata,
+}
+
+/// What a Rename Games preview records about `path`: its metadata, without
+/// reading it, where that proves an unchanged file; otherwise its content.
+pub(crate) fn capture_for_preview(
+    path: &Path,
+) -> std::io::Result<(
+    crate::dat::rename_apply::model::ObjectIdentity,
+    Option<super::model::DeferredCapture>,
+)> {
+    use crate::dat::rename_apply::identity::{capture_identity, preview_snapshot};
+    if crate::identity_source::hashing::storage_shows_every_change(path) {
+        let (identity, snapshot) = preview_snapshot(path)?;
+        if snapshot.kind == crate::dat::rename_apply::model::ObjectKind::RegularFile {
+            // One that cannot be read is said now, not when it is renamed.
+            drop(std::fs::File::open(path)?);
+            let deferred = super::model::DeferredCapture {
+                snapshot,
+                expected_raw_sha1: None,
+            };
+            return Ok((identity, Some(deferred)));
+        }
+    }
+    capture_identity(path).map(|identity| (identity, None))
+}
+
+/// [`build_organisation_plan`] for the preview of one renamed game, by
+/// [`SourceCapture::Metadata`].
+pub(crate) fn build_game_rename_plan(request: &OrganisationPlanRequest<'_>) -> OrganisationPlan {
+    let mut ignore = |_: crate::job_progress::JobProgress| {};
+    let mut reporter = crate::job_progress::ProgressReporter::new(&mut ignore);
+    plan_reporting_with(request, None, &mut reporter, false, SourceCapture::Metadata)
+        .expect("a plan without a cancel flag is never cancelled")
 }
 
 /// Why an evidence-first preview holds back an otherwise ready rename.
@@ -298,10 +335,21 @@ fn plan_entry_with(
     candidate: &OrganisationCandidate,
     capture: SourceCapture<'_>,
 ) -> OrganisationPlanEntry {
-    let SourceCapture::Snapshot(raw_sha1) = capture else {
-        let identity =
-            crate::dat::rename_apply::identity::capture_identity(&candidate.source_path).ok();
-        return plan_entry_from(request, candidate, identity);
+    let raw_sha1 = match capture {
+        SourceCapture::Snapshot(raw_sha1) => raw_sha1,
+        SourceCapture::Content => {
+            let identity =
+                crate::dat::rename_apply::identity::capture_identity(&candidate.source_path).ok();
+            return plan_entry_from(request, candidate, identity);
+        }
+        SourceCapture::Metadata => {
+            let (identity, deferred) = capture_for_preview(&candidate.source_path).ok().unzip();
+            let mut entry = plan_entry_from(request, candidate, identity);
+            if entry.status == OrganisationStatus::Suggested {
+                entry.deferred_capture = deferred.flatten();
+            }
+            return entry;
+        }
     };
     let observed = crate::dat::rename_apply::identity::preview_snapshot(&candidate.source_path);
     let (identity, snapshot) = match observed {
@@ -316,7 +364,7 @@ fn plan_entry_with(
             {
                 entry.deferred_capture = Some(super::model::DeferredCapture {
                     snapshot,
-                    expected_raw_sha1: sha1.to_ascii_lowercase(),
+                    expected_raw_sha1: Some(sha1.to_ascii_lowercase()),
                 });
             }
             _ => {

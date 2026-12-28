@@ -18,16 +18,21 @@ use eframe::egui;
 use crate::screenscraper_secret_store::{SecretStore, StoreError, StoreNotices, StoredCredentials};
 use crate::ui::components as widgets;
 
+#[cfg(test)]
 const TEST_TITLE: &str = "EmuWiz";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScreenScraperUiStatus {
     NotConfigured,
+    /// Credentials are saved, but no connection test has passed yet.
+    ConfiguredNotVerified,
     Testing,
     Ready,
     AuthenticationError,
     QuotaExhausted,
     TemporarilyUnavailable,
+    /// The service answered, but EmuWiz could not read the answer.
+    UnreadableAnswer,
     Offline,
 }
 
@@ -35,21 +40,25 @@ impl ScreenScraperUiStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::NotConfigured => "Not configured",
+            Self::ConfiguredNotVerified => "Configured — connection not verified",
             Self::Testing => "Testing connection…",
             Self::Ready => "Ready",
             Self::AuthenticationError => "Authentication error",
             Self::QuotaExhausted => "Quota exhausted",
             Self::TemporarilyUnavailable => "Temporarily unavailable",
+            Self::UnreadableAnswer => "Answer not understood",
             Self::Offline => "Offline",
         }
     }
 
     fn tone(self) -> widgets::StatusTone {
         match self {
-            Self::NotConfigured => widgets::StatusTone::Info,
+            Self::NotConfigured | Self::ConfiguredNotVerified => widgets::StatusTone::Info,
             Self::Testing => widgets::StatusTone::Active,
             Self::Ready => widgets::StatusTone::Success,
-            Self::AuthenticationError | Self::QuotaExhausted => widgets::StatusTone::Warning,
+            Self::AuthenticationError | Self::QuotaExhausted | Self::UnreadableAnswer => {
+                widgets::StatusTone::Warning
+            }
             Self::TemporarilyUnavailable | Self::Offline => widgets::StatusTone::Blocked,
         }
     }
@@ -108,6 +117,7 @@ struct QuotaView {
     requests_today: Option<u64>,
     max_requests_per_day: Option<u64>,
     max_requests_per_minute: Option<u64>,
+    max_threads: Option<u64>,
     reset_after_seconds: Option<u64>,
 }
 
@@ -201,6 +211,7 @@ impl ScreenScraperPageState {
                 } else {
                     self.stored = true;
                     self.invalid_stored = false;
+                    self.mark_unverified();
                     if self.edit_generation == 0 && !self.has_entered_credentials() {
                         let _ = self.set_loaded(record);
                         self.storage_message = Some(
@@ -344,6 +355,7 @@ impl ScreenScraperPageState {
             Ok(()) => {
                 self.stored = true;
                 self.invalid_stored = false;
+                self.after_save();
                 self.unsaved_edits = self.edit_generation != generation;
                 self.storage_message = Some(if self.unsaved_edits {
                     "Credentials saved, but newer edits remain in this session only."
@@ -354,6 +366,7 @@ impl ScreenScraperPageState {
             Err(StoreError::PublishedUnverified) => {
                 self.stored = true;
                 self.invalid_stored = false;
+                self.after_save();
                 self.unsaved_edits = self.edit_generation != generation;
                 self.storage_message = Some(
                     "Credentials were written to the selected storage, but durability or read-back could not be verified. They may be stored; retry Save or use Forget.",
@@ -497,6 +510,22 @@ impl ScreenScraperPageState {
         }
     }
 
+    /// New or changed credentials were saved: an older passed test says
+    /// nothing about them.
+    fn after_save(&mut self) {
+        if self.status != ScreenScraperUiStatus::Testing {
+            self.status = ScreenScraperUiStatus::ConfiguredNotVerified;
+        }
+    }
+
+    /// Saved credentials with no passed test in this session: said so, not
+    /// "Not configured". A passed test or a shown problem is left alone.
+    fn mark_unverified(&mut self) {
+        if self.status == ScreenScraperUiStatus::NotConfigured {
+            self.status = ScreenScraperUiStatus::ConfiguredNotVerified;
+        }
+    }
+
     fn finish_request(&mut self, result: Result<LookupOutcome, ScreenScraperError>) {
         match result {
             Ok(LookupOutcome::Candidates { candidates, quota }) => {
@@ -515,6 +544,9 @@ impl ScreenScraperPageState {
             }
             Err(error) => {
                 self.status = status_for_error(&error);
+                if self.stored {
+                    self.mark_unverified();
+                }
                 self.last_error = Some(public_error(&error));
             }
         }
@@ -570,13 +602,10 @@ impl ScreenScraperPageState {
             };
             let client =
                 ScreenScraperClient::new(config, Some(credentials), UreqTransport::default());
-            let _ = sender.send(client.lookup(
-                LookupKind::Search,
-                &ScreenScraperLookup {
-                    title: Some(TEST_TITLE.into()),
-                    ..ScreenScraperLookup::default()
-                },
-            ));
+            // The account-information call: about 1 KB, the same allowance
+            // figures, and no title search that can run for minutes.
+            let _ = sender
+                .send(client.lookup(LookupKind::AccountInfo, &ScreenScraperLookup::default()));
         });
     }
 }
@@ -587,6 +616,7 @@ impl From<archivefs_core::identity_source::screenscraper::QuotaSnapshot> for Quo
             requests_today: quota.requests_today,
             max_requests_per_day: quota.max_requests_per_day,
             max_requests_per_minute: quota.max_requests_per_minute,
+            max_threads: quota.max_threads,
             reset_after_seconds: None,
         }
     }
@@ -597,11 +627,9 @@ fn status_for_error(error: &ScreenScraperError) -> ScreenScraperUiStatus {
         ScreenScraperError::Authentication { .. } => ScreenScraperUiStatus::AuthenticationError,
         ScreenScraperError::QuotaExhausted { .. } => ScreenScraperUiStatus::QuotaExhausted,
         ScreenScraperError::Network { .. } => ScreenScraperUiStatus::Offline,
-        ScreenScraperError::Temporary { .. }
-        | ScreenScraperError::MalformedResponse { .. }
-        | ScreenScraperError::ResponseTooLarge { .. } => {
-            ScreenScraperUiStatus::TemporarilyUnavailable
-        }
+        ScreenScraperError::Temporary { .. } => ScreenScraperUiStatus::TemporarilyUnavailable,
+        ScreenScraperError::MalformedResponse { .. }
+        | ScreenScraperError::ResponseTooLarge { .. } => ScreenScraperUiStatus::UnreadableAnswer,
         ScreenScraperError::Disabled
         | ScreenScraperError::MissingCredentials
         | ScreenScraperError::InvalidRequest { .. }
@@ -609,30 +637,44 @@ fn status_for_error(error: &ScreenScraperError) -> ScreenScraperUiStatus {
     }
 }
 
+/// Four different texts for four different causes: the sign-in was refused,
+/// the allowance is used up, the service is closed or unreachable, or the
+/// service answered and EmuWiz could not read the answer.
 fn public_error(error: &ScreenScraperError) -> String {
     match error {
         ScreenScraperError::Authentication { .. } => {
-            "ScreenScraper rejected the credentials. Check the developer and optional user details."
-                .into()
+            "ScreenScraper refused the sign-in. Check the developer and user details.".into()
         }
-        ScreenScraperError::QuotaExhausted { retry_after, .. } => retry_after
-            .map(|duration| {
-                format!(
-                    "ScreenScraper quota is exhausted; try again in {} seconds.",
-                    duration.as_secs()
-                )
-            })
-            .unwrap_or_else(|| "ScreenScraper quota is exhausted; try again later.".into()),
-        ScreenScraperError::Network { .. } => {
-            "ScreenScraper could not be reached. EmuWiz remains usable offline.".into()
+        ScreenScraperError::QuotaExhausted {
+            status,
+            retry_after,
+        } => {
+            let what = match status {
+                429 => "too many requests are running at once for this account",
+                430 => "today's request allowance is used up",
+                431 => "today's allowance of searches without a match is used up",
+                _ => "the request allowance is used up",
+            };
+            match retry_after {
+                Some(wait) => format!(
+                    "ScreenScraper allowance: {what}. Try again in {} seconds.",
+                    wait.as_secs()
+                ),
+                None => format!("ScreenScraper allowance: {what}. Try again later."),
+            }
         }
-        ScreenScraperError::Temporary { .. }
-        | ScreenScraperError::MalformedResponse { .. }
+        ScreenScraperError::Temporary {
+            status: Some(423), ..
+        } => "ScreenScraper is closed for now. EmuWiz remains usable offline.".into(),
+        ScreenScraperError::Temporary { .. } | ScreenScraperError::Network { .. } => {
+            "ScreenScraper is closed or could not be reached. EmuWiz remains usable offline.".into()
+        }
+        ScreenScraperError::MalformedResponse { .. }
         | ScreenScraperError::ResponseTooLarge { .. } => {
-            "ScreenScraper returned a temporary or invalid response. Try again later.".into()
+            "EmuWiz could not read ScreenScraper's answer. Nothing was changed.".into()
         }
-        ScreenScraperError::InvalidRequest { .. }
-        | ScreenScraperError::Disabled
+        ScreenScraperError::InvalidRequest { .. } => "ScreenScraper refused this request.".into(),
+        ScreenScraperError::Disabled
         | ScreenScraperError::MissingCredentials
         | ScreenScraperError::NoResult => {
             "ScreenScraper is not configured for a connection test.".into()
@@ -833,6 +875,9 @@ pub(crate) fn show_screen_scraper_settings(
             ui.label(format!(
                 "Requests today: {today} / {daily}; per-minute limit: {minute}"
             ));
+            if let Some(threads) = quota.max_threads {
+                ui.label(format!("Requests at the same time: up to {threads}"));
+            }
             if let Some(reset) = quota.reset_after_seconds {
                 ui.label(format!("Quota reset information: {reset} seconds"));
             }
@@ -845,7 +890,7 @@ pub(crate) fn show_screen_scraper_settings(
         widgets::technical_details(ui, "screenscraper_settings_advanced", |ui| {
             ui.label("Provider endpoint: https://api.screenscraper.fr/api2");
             ui.label(
-                "Connection test: one harmless title search; no library scan or identity update",
+                "Connection test: one small account-information request; no library scan or identity update",
             );
             ui.label(format!(
                 "Identity contribution: {:?}",
@@ -950,33 +995,33 @@ mod tests {
                 404,
                 Some("text/html"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 None,
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 Some("application/xhtml+xml"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 Some("application/json"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
                 Some(oversized.as_str()),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
-            (404, None, "", ScreenScraperUiStatus::TemporarilyUnavailable),
+            (404, None, "", ScreenScraperUiStatus::UnreadableAnswer),
             (
                 404,
                 Some("application/json"),
@@ -993,7 +1038,7 @@ mod tests {
                 404,
                 Some("application/octet-stream"),
                 "",
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
             (
                 404,
@@ -1017,16 +1062,14 @@ mod tests {
                 403,
                 Some("text/html"),
                 challenge,
-                // The core classifies 403 as a non-retryable permission
-                // refusal (`InvalidRequest`), which the page shows as Not
-                // configured with the redacted reason. Never Ready.
-                ScreenScraperUiStatus::NotConfigured,
+                // A 403 is the service refusing the sign-in. Never Ready.
+                ScreenScraperUiStatus::AuthenticationError,
             ),
             (
                 503,
                 Some("text/html"),
                 challenge,
-                ScreenScraperUiStatus::TemporarilyUnavailable,
+                ScreenScraperUiStatus::UnreadableAnswer,
             ),
         ] {
             let (transport, server) = localhost_response(status, media, body);
@@ -1160,10 +1203,11 @@ mod tests {
                 failures.push(label);
                 continue;
             }
-            assert_eq!(state.status, ScreenScraperUiStatus::TemporarilyUnavailable);
+            assert_eq!(state.status, ScreenScraperUiStatus::UnreadableAnswer);
             assert_eq!(state.last_success_unix_seconds, Some(123));
             let error = state.last_error.clone().unwrap();
-            assert!(error.contains("temporary or invalid response"));
+            assert!(error.contains("could not read ScreenScraper's answer"));
+            assert!(!error.contains("temporary or invalid"));
             assert!(!error.contains("wire-secret"));
             assert!(rendered_text_contains(&render(&mut state), &error));
         }
@@ -1280,6 +1324,7 @@ mod tests {
                     requests_today: Some(3),
                     max_requests_per_day: Some(50),
                     max_requests_per_minute: Some(5),
+                    max_threads: Some(2),
                     reset_after_seconds: Some(60),
                 }),
                 ..ScreenScraperPageState::default()
@@ -1287,8 +1332,81 @@ mod tests {
             let output = render(&mut state);
             assert!(rendered_text_contains(&output, label));
             assert!(rendered_text_contains(&output, "Requests today: 3 / 50"));
+            assert!(rendered_text_contains(&output, "up to 2"));
             assert!(!rendered_text_contains(&output, "QuotaExhausted"));
         }
+    }
+
+    #[test]
+    fn each_cause_has_its_own_text_and_a_reading_fault_is_never_called_temporary() {
+        use std::time::Duration;
+        let texts = [
+            public_error(&ScreenScraperError::Authentication { status: 401 }),
+            public_error(&ScreenScraperError::Authentication { status: 403 }),
+            public_error(&ScreenScraperError::QuotaExhausted {
+                status: 429,
+                retry_after: None,
+            }),
+            public_error(&ScreenScraperError::QuotaExhausted {
+                status: 430,
+                retry_after: Some(Duration::from_secs(60)),
+            }),
+            public_error(&ScreenScraperError::QuotaExhausted {
+                status: 431,
+                retry_after: None,
+            }),
+            public_error(&ScreenScraperError::Temporary {
+                status: Some(423),
+                retry_after: None,
+            }),
+            public_error(&ScreenScraperError::Temporary {
+                status: Some(503),
+                retry_after: None,
+            }),
+            public_error(&ScreenScraperError::MalformedResponse { detail: "x".into() }),
+        ];
+        let mut sorted = texts.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        // 401 and 403 share the sign-in text; 423 and 5xx differ; the rest are single.
+        assert_eq!(sorted.len(), texts.len() - 1);
+        assert!(texts[0].contains("refused the sign-in"));
+        assert!(texts[2].contains("at once"));
+        assert!(texts[3].contains("today's request allowance"));
+        assert!(texts[4].contains("without a match"));
+        assert!(texts[5].contains("closed for now"));
+        assert!(texts[6].contains("closed or could not be reached"));
+        assert!(texts[7].contains("could not read ScreenScraper's answer"));
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("temporary or invalid"))
+        );
+        assert_eq!(
+            status_for_error(&ScreenScraperError::MalformedResponse { detail: "x".into() }),
+            ScreenScraperUiStatus::UnreadableAnswer
+        );
+    }
+
+    #[test]
+    fn saved_credentials_read_configured_not_verified_and_nothing_saved_reads_not_configured() {
+        let mut empty = ScreenScraperPageState::default();
+        empty.finish_load(Ok(None));
+        assert_eq!(empty.status(), ScreenScraperUiStatus::NotConfigured);
+        let mut saved = ScreenScraperPageState {
+            stored: true,
+            ..ScreenScraperPageState::default()
+        };
+        saved.finish_request(Err(ScreenScraperError::InvalidRequest {
+            detail: "x".into(),
+        }));
+        assert_eq!(saved.status(), ScreenScraperUiStatus::ConfiguredNotVerified);
+        assert_eq!(
+            ScreenScraperUiStatus::ConfiguredNotVerified.label(),
+            "Configured — connection not verified"
+        );
+        saved.after_save();
+        assert_eq!(saved.status(), ScreenScraperUiStatus::ConfiguredNotVerified);
     }
 
     #[test]

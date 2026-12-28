@@ -55,6 +55,17 @@ pub fn mark(what: &str) {
     let now = Instant::now();
     CLOCK.with(|clock| {
         let mut clock = clock.borrow_mut();
+        // A job that runs on a thread of its own (a pass in its worker) has
+        // not begun: its first mark begins it, and says nothing yet.
+        if clock.is_none() {
+            *clock = Some(Clock {
+                started: now,
+                last: now,
+                rchar,
+                disk,
+            });
+            return;
+        }
         let Some(clock) = clock.as_mut() else {
             return;
         };
@@ -77,7 +88,7 @@ mod tests {
 
     #[test]
     fn a_thread_reads_its_own_io_and_marks_before_a_start_do_nothing() {
-        mark("before any start");
+        mark("first mark of a thread only begins");
         let (before, _) = thread_io();
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), vec![7u8; 3 << 20]).unwrap();

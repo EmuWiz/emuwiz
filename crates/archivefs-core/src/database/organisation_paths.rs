@@ -980,6 +980,58 @@ pub(crate) fn bind(
     Ok(())
 }
 
+/// Binds every entry again, now that its file was read, so the binding holds
+/// the content proofs a preview that read nothing could not have. Everything
+/// else must be exactly what the preview bound; the title choice is kept.
+pub(crate) fn bind_again_with_content(
+    transaction: &mut RenameTransaction,
+    database: &Database,
+) -> std::result::Result<(), String> {
+    const CHANGED: &str =
+        "the library's entry for this game changed since the preview; regenerate the plan";
+    let mut fresh = transaction.clone();
+    for entry in &mut fresh.entries {
+        entry.unknown.remove(KEY);
+        // As at the preview: a set's files are bound as that set's.
+        if let Some(lead) = entry.unknown.get(DISC_SET_KEY).cloned() {
+            entry.unknown.insert(COMPANION_KEY.into(), lead);
+        }
+    }
+    bind(&mut fresh, database)?;
+    let mut bound = Vec::with_capacity(fresh.entries.len());
+    for (entry, now) in transaction.entries.iter().zip(&fresh.entries) {
+        let read = |value: &serde_json::Value| {
+            serde_json::from_value::<Binding>(value.clone()).map_err(|e| e.to_string())
+        };
+        let (shown, now) = match (entry.unknown.get(KEY), now.unknown.get(KEY)) {
+            (None, None) => {
+                bound.push(None);
+                continue;
+            }
+            (Some(shown), Some(now)) => (read(shown)?, read(now)?),
+            _ => return Err(CHANGED.into()),
+        };
+        let mut now = now;
+        now.keep_title = shown.keep_title;
+        let without_proofs = |binding: &Binding| {
+            let mut binding = binding.clone();
+            binding.proofs.clear();
+            binding.disc_sets.clear();
+            serde_json::to_value(binding).map_err(|e| e.to_string())
+        };
+        if without_proofs(&shown)? != without_proofs(&now)? {
+            return Err(CHANGED.into());
+        }
+        bound.push(Some(serde_json::to_value(now).map_err(|e| e.to_string())?));
+    }
+    for (entry, binding) in transaction.entries.iter_mut().zip(bound) {
+        if let Some(binding) = binding {
+            entry.unknown.insert(KEY.into(), binding);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct CatalogueMove {
     connection: Rc<Connection>,
     /// Part of an [`UndoHold`]: `commit` records the move in the hold's

@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::game_groups::GameGroups;
 use super::model::{OrganisationMode, OrganisationPlan, OrganisationStatus};
-use super::plan::{OrganisationCandidate, OrganisationPlanRequest, build_organisation_plan};
+use super::plan::{OrganisationCandidate, OrganisationPlanRequest, build_game_rename_plan};
 use super::transaction::{
     apply_organisation_transaction, build_organisation_transaction, live_resolution_for,
     prepare_organisation_catalogue, revalidate_organisation_plan,
@@ -249,6 +249,7 @@ fn preview_fingerprint(previews: &[&GameRenamePreview]) -> String {
                         &entry.source_identity,
                         &entry.catalogue_binding,
                         entry.destination_path,
+                        &entry.deferred_capture,
                     ])
                     .to_string()
                 })
@@ -2285,7 +2286,8 @@ fn preview_game_rename_with(
         content_classification: None,
         original_metadata: Default::default(),
     };
-    let mut plan = build_organisation_plan(&OrganisationPlanRequest {
+    // No game is read for its preview: Apply reads each once.
+    let mut plan = build_game_rename_plan(&OrganisationPlanRequest {
         master_root: &source_root,
         mode: OrganisationMode::RenameInPlace,
         content_policy: ContentSelectionPolicy::AllEntries,
@@ -2331,10 +2333,10 @@ fn preview_game_rename_with(
             member.source_path = old.clone();
             member.destination_path = new.clone();
             member.catalogue_binding = None;
-            member.source_identity = Some(
-                crate::dat::rename_apply::identity::capture_identity(old)
-                    .map_err(|error| format!("could not read {}: {error}", old.display()))?,
-            );
+            let (identity, deferred) = super::plan::capture_for_preview(old)
+                .map_err(|error| format!("could not read {}: {error}", old.display()))?;
+            member.source_identity = Some(identity);
+            member.deferred_capture = deferred;
             plan.entries.push(member);
             approved.insert(old.to_string_lossy().into_owned());
             // A disc sheet or image's own saves follow it (by its name):
@@ -3056,6 +3058,7 @@ fn apply_batch_inner(
     revalidate_organisation_plan(&check_plan, database.path(), &name_for)?;
     let mut transaction: RenameTransaction =
         build_organisation_transaction(&plan, &approved, plan.generation)?;
+    super::transaction::bind_what_apply_read(&mut transaction, &plan, database)?;
     let expected_entries: usize = previews
         .iter()
         .map(|preview| 1 + preview.disc_set.as_ref().map_or(0, |set| set.members.len()))
