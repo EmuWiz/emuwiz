@@ -60,6 +60,9 @@ pub(in crate::gui_v2) enum WhyAction {
     UseList { platform: String, list: String },
     /// Open Clean Up for the records whose file is gone from their place.
     CleanUp,
+    /// Tidy the names they have instead (title only: nothing is looked up,
+    /// nothing is marked verified).
+    Tidy,
 }
 
 fn cause_of(state: CheckState) -> Option<Cause> {
@@ -265,9 +268,21 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
             } else {
                 format!("Check these {} games again", line.games)
             };
-            page_kit::secondary_button(ui, &again)
+            let mut asked = page_kit::secondary_button(ui, &again)
                 .clicked()
-                .then(|| WhyAction::Check(line.paths.clone()))
+                .then(|| WhyAction::Check(line.paths.clone()));
+            // No exact check is possible for this kind of file: the names they
+            // have can still be tidied, labelled as title only.
+            if line.cause == Cause::KindNotListed
+                && page_kit::secondary_button(ui, "Tidy up names instead (title only)")
+                    .on_hover_text(
+                        "Spacing, underscores and stray marks only. Nothing is looked up and the games are not marked verified.",
+                    )
+                    .clicked()
+            {
+                asked = Some(WhyAction::Tidy);
+            }
+            asked
         }
     }
 }

@@ -921,7 +921,11 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     if matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && let Some(asked) = super::why_not_ready::show(ui, state, busy)
     {
-        state.why_asked = Some(asked);
+        if asked == super::why_not_ready::WhyAction::Tidy {
+            actions.use_tidy = true;
+        } else {
+            state.why_asked = Some(asked);
+        }
     }
     // The way out of a dead end sits right under the line that names it:
     // first each system whose list is known by name, then any other.
