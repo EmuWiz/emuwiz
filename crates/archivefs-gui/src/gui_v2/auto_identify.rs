@@ -403,7 +403,10 @@ impl State {
                 // A person's own work reloads the library again and again:
                 // the next pass waits for it to go quiet, not for the first
                 // reload.
-                self.due = Some(now + FIRST_DELAY);
+                // (A pass already due stays due.)
+                if !self.due.is_some_and(|due| due <= now) {
+                    self.due = Some(now + FIRST_DELAY);
+                }
             } else {
                 self.counts_stale = true;
             }
