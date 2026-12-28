@@ -11,14 +11,30 @@
 //! nested reads on one thread can never deadlock.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-static BUSY: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// The drives being read now: by device, the file read and since when.
+static BUSY: Mutex<Option<HashMap<u64, (PathBuf, Instant)>>> = Mutex::new(None);
+
+/// A read held longer than this no longer counts as "busy": a drive that
+/// never answers must go back to being called not answering.
+const BUSY_AT_MOST: Duration = Duration::from_secs(300);
+
+/// Whether a heavy read of ours is going on right now under `folder`. A
+/// comparison of names only: nothing is asked of the drive.
+pub fn reading_under(folder: &Path) -> bool {
+    let busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
+    busy.as_ref().is_some_and(|reads| {
+        reads
+            .values()
+            .any(|(path, since)| path.starts_with(folder) && since.elapsed() < BUSY_AT_MOST)
+    })
+}
 static FREED: Condvar = Condvar::new();
 
 thread_local! {
@@ -35,8 +51,8 @@ impl Drop for DriveGuard {
         HELD_BY_THIS_THREAD.with(|held| held.set(held.get().saturating_sub(1)));
         if let Some(device) = self.device {
             let mut busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(set) = busy.as_mut() {
-                set.remove(&device);
+            if let Some(reads) = busy.as_mut() {
+                reads.remove(&device);
             }
             FREED.notify_all();
         }
@@ -57,8 +73,9 @@ pub fn acquire(path: &Path, cancel: &AtomicBool) -> Option<DriveGuard> {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let set = busy.get_or_insert_with(HashSet::new);
-        if set.insert(device) {
+        let reads = busy.get_or_insert_with(HashMap::new);
+        if let std::collections::hash_map::Entry::Vacant(free) = reads.entry(device) {
+            free.insert((path.to_path_buf(), Instant::now()));
             HELD_BY_THIS_THREAD.with(|held| held.set(held.get() + 1));
             return Some(DriveGuard {
                 device: Some(device),
@@ -78,6 +95,19 @@ mod tests {
 
     fn file() -> tempfile::NamedTempFile {
         tempfile::NamedTempFile::new().unwrap()
+    }
+
+    #[test]
+    fn a_read_of_ours_is_known_by_name_while_it_runs_and_not_after() {
+        let f = file();
+        let folder = f.path().parent().unwrap().to_path_buf();
+        let never = AtomicBool::new(false);
+        assert!(!reading_under(Path::new("/nowhere-at-all")));
+        let guard = acquire(f.path(), &never).unwrap();
+        assert!(reading_under(&folder));
+        assert!(!reading_under(Path::new("/nowhere-at-all")));
+        drop(guard);
+        assert!(!reading_under(&folder));
     }
 
     #[test]
