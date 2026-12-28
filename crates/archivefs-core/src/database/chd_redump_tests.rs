@@ -651,6 +651,62 @@ fn a_chd_matches_a_catalogue_of_files_when_every_file_is_one_of_its_tracks() {
     assert!(matches!(whole, AuditVerdict::Exact { .. }), "{whole:?}");
 }
 
+/// The fixture with its audio track's pregap marked as not stored in the CHD
+/// (the CHD keeps the track's own frames, as a Neo Geo CD's does).
+fn without_stored_pregap(folder: &Path) -> PathBuf {
+    fixture_with(b"PGTYPE:VAUDIO", b"PGTYPE:XAUDIO", 0, folder)
+}
+
+#[test]
+fn an_audio_track_whose_pregap_is_not_stored_is_hashed_as_its_stored_frames_for_a_catalogue_of_files()
+ {
+    use crate::dat::audit::AuditVerdict;
+    let folder = tempfile::tempdir().unwrap();
+    let chd = without_stored_pregap(folder.path());
+    // A catalogue of files (TOSEC): the `.wav` is the track without its
+    // pregap, the `.cue` is not held by a CHD and is not compared.
+    let files = library_with(
+        &game(
+            "Orbit (USA)",
+            &[
+                (
+                    "Orbit (USA)[Track 01 of 02].iso",
+                    17 * 2048,
+                    "00000000",
+                    COOKED_DATA_TRACK,
+                ),
+                (
+                    "Orbit (USA)[Track 02 of 02].wav",
+                    20 * 2352 + 44,
+                    "00000000",
+                    AUDIO_TRACK_AS_WAV,
+                ),
+            ],
+        ),
+        &chd,
+    );
+    let parsed =
+        crate::dat::parsers::parse_dat_file(&files.root.join("redump.dat"), DatLimits::default())
+            .unwrap()
+            .dat;
+    let index = crate::dat::index::DatIndex::build(&parsed);
+    let verdict = crate::dat::chd_track_audit::audit_chd_files(
+        &files.chd,
+        &TrustedRoots::none(),
+        &parsed.games,
+        &index,
+        &AtomicBool::new(false),
+        false,
+    )
+    .unwrap()
+    .verdict;
+    assert!(matches!(verdict, AuditVerdict::Exact { .. }), "{verdict:?}");
+    // The same disc against a catalogue of raw per-track `.bin` files cannot
+    // be compared: Redump's bytes include the pregap the CHD does not hold.
+    let mut raw = library_with(&game("Orbit (USA)", &TRACKS), &chd);
+    assert_eq!(raw.verdict(), AuditVerdict::NoUsableEvidence);
+}
+
 #[test]
 fn a_chd_is_never_named_when_a_file_differs_or_is_left_over_or_lacking() {
     use crate::dat::audit::AuditVerdict;

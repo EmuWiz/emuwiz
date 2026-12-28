@@ -96,6 +96,9 @@ struct StepNews {
     for_rename: Option<Result<InList, String>>,
     /// The catalogue whose system was filled in.
     used_for: Option<String>,
+    /// The saved list was rewritten without a change to hand over (lists were
+    /// checked and given their system): the page and the library read it again.
+    list_rewritten: bool,
 }
 
 impl Step {
@@ -109,6 +112,7 @@ impl Step {
                 };
                 let mut for_game = None;
                 let mut for_rename: Option<Result<InList, String>> = None;
+                let mut entered_any = false;
                 for added in lists {
                     let outcome =
                         auto_catalogues::enter_in_list(&files.journal, &files.list, &added, wish);
@@ -116,6 +120,7 @@ impl Step {
                         // It may have been put in and taken out again.
                         crate::dat_catalogue_picker::note_check_finished(&files.list);
                     }
+                    entered_any |= matches!(outcome, Entered::Added(_));
                     // One list that works is enough for the check.
                     let result = match &outcome {
                         Entered::Refused(reason) | Entered::Failed(reason) => Err(reason.clone()),
@@ -136,6 +141,13 @@ impl Step {
                     tell(StepNews {
                         note: entered_note(&added, why, outcome),
                         change,
+                        ..StepNews::default()
+                    });
+                }
+                if entered_any {
+                    make_usable(files, wish);
+                    tell(StepNews {
+                        list_rewritten: true,
                         ..StepNews::default()
                     });
                 }
@@ -197,6 +209,31 @@ impl Step {
             }
         }
     }
+}
+
+/// A list that has just joined the catalogue list is not used by any check
+/// until it has been looked at (validated) and given its system, which the
+/// DATs page does for lists it is shown. Nothing may depend on that page being
+/// open, so the same two steps are done here: the lists with no verdict are
+/// checked, then the systems the headers make certain are set (undoable, only
+/// while the automatic setting is on, or for lists the person asked for).
+fn make_usable(files: &Files, wish: Wish) {
+    use std::sync::atomic::AtomicBool;
+    let checked = archivefs_core::dat::sources::auto_validate::check_catalogues(
+        &files.list,
+        archivefs_core::dat::limits::DatLimits::default(),
+        &AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .unwrap_or_default();
+    if !checked.checked_any() || checked.not_saved {
+        return;
+    }
+    let setting = || {
+        wish == Wish::Answered || AutoState::load(&files.journal).is_ok_and(|state| state.enabled)
+    };
+    let _ =
+        archivefs_core::dat::sources::recognition::apply_automatic_matches(&files.list, &setting);
 }
 
 /// What Activity says about a list that was to join the catalogue list.
@@ -871,7 +908,8 @@ impl super::App {
         while let Some(news) = self.dat_auto_update.step.as_ref().map(|r| r.try_recv()) {
             match news {
                 Ok(news) => {
-                    self.dat_auto_update.list_changed |= news.change.is_some();
+                    self.dat_auto_update.list_changed |=
+                        news.change.is_some() || news.list_rewritten;
                     if let (Some(change), Some(page)) = (news.change, self.catalogue_page()) {
                         page.hand_over_change(change);
                     }

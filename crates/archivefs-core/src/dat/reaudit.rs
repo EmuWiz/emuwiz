@@ -1744,10 +1744,7 @@ fn run_set(
         let mut catalogue_unusable = false;
         let attempt = reuse
             .catalogue(&group.source_id, resolve)
-            .map_err(|reason| {
-                catalogue_unusable = true;
-                reason
-            })
+            .inspect_err(|_| catalogue_unusable = true)
             .and_then(|catalogue| {
                 let places = reuse.library(database_path)?;
                 let view = LibraryView::new(&places);

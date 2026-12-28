@@ -31,7 +31,7 @@ use crate::identity_source::hashing::{FileFingerprint, LocalHashes};
 
 /// Raised whenever the way the hashes are derived changes (a new file form, a
 /// fix to one): every older line is then read again, never trusted.
-pub const DERIVATION_VERSION: u32 = 1;
+pub const DERIVATION_VERSION: u32 = 2;
 
 /// One disc as read: the `.chd` file's own hashes, every track, and the whole
 /// disc as one image.
