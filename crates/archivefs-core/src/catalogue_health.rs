@@ -1167,8 +1167,9 @@ mod silence_tests {
 
     #[test]
     fn silence_is_busy_only_while_our_own_reading_uses_that_storage() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let folder = file.path().parent().unwrap().to_path_buf();
+        let own = tempfile::tempdir().unwrap();
+        let folder = own.path().to_path_buf();
+        let file = tempfile::NamedTempFile::new_in(&folder).unwrap();
         assert_eq!(
             no_answer(&folder),
             FolderState::NotResponding,

@@ -99,8 +99,9 @@ mod tests {
 
     #[test]
     fn a_read_of_ours_is_known_by_name_while_it_runs_and_not_after() {
-        let f = file();
-        let folder = f.path().parent().unwrap().to_path_buf();
+        let own = tempfile::tempdir().unwrap();
+        let folder = own.path().to_path_buf();
+        let f = tempfile::NamedTempFile::new_in(&folder).unwrap();
         let never = AtomicBool::new(false);
         assert!(!reading_under(Path::new("/nowhere-at-all")));
         let guard = acquire(f.path(), &never).unwrap();
