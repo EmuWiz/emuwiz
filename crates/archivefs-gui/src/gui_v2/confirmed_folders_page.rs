@@ -408,9 +408,15 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
             }
             if !done.left_out.is_empty() {
                 left_out_note = Some(format!(
-                    "{} folder{} left out because EmuWiz cannot keep a rule for the name: {}.",
+                    "{} folder{} left out because EmuWiz cannot keep a rule for {}: {}. Their games keep \
+                     the system their folder's name gives them.",
                     done.left_out.len(),
                     plural(done.left_out.len()),
+                    if done.left_out.len() == 1 {
+                        "it (a name it cannot store, or a link to a folder in another place)"
+                    } else {
+                        "them (a name it cannot store, or a link to a folder in another place)"
+                    },
                     done.left_out
                         .iter()
                         .map(|folder| folder_name(folder))

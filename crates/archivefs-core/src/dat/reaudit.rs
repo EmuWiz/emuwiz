@@ -2202,6 +2202,25 @@ pub fn checked_without_result(
         }))
 }
 
+/// What a system's checks use right now, as (the key its notes of checks
+/// without a result are kept under, the digest of that choice): the key of the
+/// catalogue set, or the one catalogue's own, as [`ReauditPlan`] chooses. `None`
+/// when no catalogue can be chosen or it cannot be told.
+pub fn current_choice(catalogues: &ReauditCatalogues, platform: &str) -> Option<(String, String)> {
+    let platform = crate::canonical_platform_for_alias(platform)?;
+    let configured = catalogues.configured();
+    let chosen = catalogues_for(
+        platform,
+        &configured,
+        &|p| catalogues.for_platform(p),
+        &|id| catalogues.resolve_in(&configured, id),
+        &mut Vec::new(),
+        None,
+    )
+    .ok()?;
+    Some((chosen.source_id, chosen.sha256))
+}
+
 /// The last check without a result of every game, read once. A page of
 /// thousands of games asks this for each of them, which must not be one query
 /// (and one pass over every note) per game.
@@ -2222,6 +2241,34 @@ impl CheckedWithoutResultIndex {
             }
         }
         Ok(Self { latest })
+    }
+
+    /// [`Self::get`], but a note made against catalogues other than the ones
+    /// the game's system has now says nothing about now: a list added since
+    /// was never asked. `current(platform)` is the system's present choice as
+    /// (the key its notes are kept under, the digest of the set it was made
+    /// against), or `None` when that cannot be told, which leaves the note as
+    /// it was. A single catalogue replaced by a newer revision of itself keeps
+    /// what it found, with its date, as before.
+    pub fn get_now(
+        &self,
+        archive_id: i64,
+        path: &Path,
+        platform: &str,
+        current: &mut dyn FnMut(&str) -> Option<(String, String)>,
+    ) -> Option<CheckedWithoutResult> {
+        let found = self.get(archive_id, path)?;
+        if !found.settled {
+            return Some(found);
+        }
+        let note = self.latest.get(&archive_id)?;
+        let Some((key, digest)) = current(platform) else {
+            return Some(found);
+        };
+        let same_catalogues = key == note.dat_source_id
+            && (!key.starts_with("catalogue-set:")
+                || note.catalogue_sha256.as_deref() == Some(digest.as_str()));
+        same_catalogues.then_some(found)
     }
 
     /// Same answer as [`checked_without_result`] for this game.

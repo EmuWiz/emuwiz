@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::bulk_verify::GameVerdict;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    NO_VERIFIED_NAME, NameSource, PreviewControl, RuleGame, RuleRow, SAME_NAME_IN_LIST,
-    preview_rows_again,
+    CHECKED_NO_ANSWER, NO_VERIFIED_NAME, NameSource, PreviewControl, RuleGame, RuleRow,
+    SAME_NAME_IN_LIST, preview_rows_again,
 };
 
 use super::RuleState;
@@ -33,6 +33,9 @@ pub(super) struct Refresh {
     wanted: HashMap<PathBuf, bool>,
     /// Some check saved something: look which games of the list it touched.
     look: bool,
+    /// A catalogue changed: what was said of the games without a name may no
+    /// longer hold, though nothing saved about them changed.
+    look_at_unnamed: bool,
     looked_at: Option<Instant>,
     running: Option<Running>,
     /// What was saved about each game's checks when its row was made.
@@ -58,7 +61,7 @@ struct Running {
 #[derive(Default)]
 struct Found {
     rows: Vec<RuleRow>,
-    /// The games whose saved checks had changed.
+    /// The games whose saved checks, or whose catalogues, had changed.
     changed: HashSet<PathBuf>,
     marks: HashMap<PathBuf, u64>,
 }
@@ -108,6 +111,15 @@ impl RuleState {
     /// Some check has saved results: the games of the list it touched get new
     /// rows when the page is next looked at.
     pub fn saved_checks_changed(&mut self) {
+        self.refresh.look = true;
+    }
+
+    /// A catalogue arrived or changed, whatever page is open: the games still
+    /// without a name are judged again, and a system whose list arrived is
+    /// offered its check.
+    pub fn catalogues_changed(&mut self) {
+        self.away_for_catalogues = true;
+        self.refresh.look_at_unnamed = true;
         self.refresh.look = true;
     }
 
@@ -166,11 +178,27 @@ impl RuleState {
     fn start_refresh(&mut self) {
         let asked = std::mem::take(&mut self.refresh.wanted);
         self.refresh.look = false;
+        let unnamed: Vec<PathBuf> = if std::mem::take(&mut self.refresh.look_at_unnamed) {
+            self.rows
+                .iter()
+                .filter(|row| {
+                    let why = row.preview.as_ref().err();
+                    why.is_some_and(|why| {
+                        why == NO_VERIFIED_NAME || why.starts_with(CHECKED_NO_ANSWER)
+                    })
+                })
+                .map(|row| row.source.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.refresh.looked_at = Some(Instant::now());
         // A refresh nobody waits for is replaced; its games are found again,
         // as the marks are only taken over with its rows.
         if let Some(earlier) = self.refresh.running.take() {
             earlier.control.cancel.store(true, Ordering::Relaxed);
+            self.refresh.look = true;
+            self.refresh.look_at_unnamed = true;
         }
         let Some((source, overrides, with_folder)) = self.refresh.made_with.clone() else {
             return;
@@ -232,6 +260,7 @@ impl RuleState {
                 let changed: HashSet<PathBuf> = paths
                     .into_iter()
                     .filter(|path| marks.get(path) != before.get(path))
+                    .chain(unnamed)
                     .collect();
                 let mut wanted: HashSet<PathBuf> = changed.union(&must).cloned().collect();
                 if wanted.is_empty() {

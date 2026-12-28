@@ -7,7 +7,7 @@ use super::*;
 use archivefs_core::dat::bulk_verify::GameVerdict;
 use archivefs_core::dat::library_verification::{NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS};
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CHECKED_NO_ANSWER, NO_VERIFIED_NAME, SAME_NAME_IN_LIST,
+    CHECKED_NO_ANSWER, NAME_UNCHANGED, NO_VERIFIED_NAME, SAME_NAME_IN_LIST,
 };
 
 fn previewed(files: &[&str], set: impl FnOnce(&mut RuleState)) -> (Fixture, RuleState) {
@@ -171,6 +171,23 @@ fn a_game_an_earlier_check_settled_is_not_offered_the_same_check() {
     state.start_preview(games);
     wait(&mut state);
     assert!(state.check_games.outcome_of(&paths[1]).is_none());
+}
+
+#[test]
+fn a_catalogue_that_arrives_has_the_games_without_a_name_judged_again() {
+    let (_f, mut state) = previewed(&["a.nes", "b.nes"], |state| {
+        state.kind = RuleKind::Catalogue;
+    });
+    let paths: Vec<_> = state.rows.iter().map(|row| row.source.clone()).collect();
+    state.take_answers(vec![(paths[0].clone(), GameOutcome::NotInCatalogue)]);
+    // One game has its name already: nothing about it is asked again.
+    state.rows[1].preview = Err(NAME_UNCHANGED.into());
+    state.catalogues_changed();
+    assert!(state.away_for_catalogues, "the lists are read again too");
+    settle(&mut state);
+    assert!(state.check_games.outcome_of(&paths[0]).is_none());
+    assert_eq!(why(&state, 0), NO_VERIFIED_NAME);
+    assert_eq!(why(&state, 1), NAME_UNCHANGED);
 }
 
 #[test]

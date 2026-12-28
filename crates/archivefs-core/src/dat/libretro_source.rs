@@ -97,7 +97,7 @@ impl LibretroFolder {
         }
     }
 
-    fn of_path(path: &str) -> Option<(Self, &str)> {
+    pub(crate) fn of_path(path: &str) -> Option<(Self, &str)> {
         Self::ALL.into_iter().find_map(|folder| {
             path.strip_prefix(folder.path_prefix())
                 .map(|file| (folder, file))
