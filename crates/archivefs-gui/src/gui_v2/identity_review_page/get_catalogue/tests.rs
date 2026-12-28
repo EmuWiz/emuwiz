@@ -44,13 +44,12 @@ fn a_missing_catalogue_offers_the_download_where_the_provider_allows_it() {
 
 #[test]
 fn a_system_without_an_allowed_download_offers_the_import() {
-    for platform in ["SNES"] {
-        assert_eq!(downloadable(platform), None, "{platform}");
-        let (context, mut app) = page(platform, true);
-        let strings = shown(&context, &mut app);
-        assert!(!strings.contains(&get_label(platform)), "{strings}");
-        assert!(strings.contains(&import_label(platform)), "{strings}");
-    }
+    let platform = "SNES";
+    assert_eq!(downloadable(platform), None, "{platform}");
+    let (context, mut app) = page(platform, true);
+    let strings = shown(&context, &mut app);
+    assert!(!strings.contains(&get_label(platform)), "{strings}");
+    assert!(strings.contains(&import_label(platform)), "{strings}");
 }
 
 /// Redump-folder lists of disc systems come through the libretro mirror (owner 2026-12-28);

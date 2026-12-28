@@ -144,7 +144,7 @@ fn netproof_redump_lists_come_from_the_mirror() {
     let (_, second_fetches) = go("second");
     println!("NETPROOF: second run fetched {second_fetches}");
     assert!(
-        first_fetches >= 1 && first_fetches <= REDUMP_PER_RUN,
+        (1..=REDUMP_PER_RUN).contains(&first_fetches),
         "{first_fetches}"
     );
     assert_eq!(second_fetches, 0, "a registered list is not fetched again");
