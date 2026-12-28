@@ -143,6 +143,7 @@ pub fn configured_catalogues_among(
             needs_system: needs_system(entry),
         });
     }
+    crate::phase_log::mark("  lists: own catalogues looked at and hashed");
     for descriptor in inputs.managed_sources.descriptors().unwrap_or_default() {
         if descriptor.source_id().provider == ManagedDatProvider::RedumpBios {
             continue;
@@ -178,6 +179,7 @@ pub fn configured_catalogues_among(
             needs_system: false,
         });
     }
+    crate::phase_log::mark("  lists: managed catalogues looked at and hashed");
     super::catalogue_selection::save_digests();
     rows
 }
