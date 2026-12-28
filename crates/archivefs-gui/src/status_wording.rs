@@ -302,6 +302,7 @@ mod scummvm_wording_tests {
             ambiguous: vec![PathBuf::from("/g/Mixed")],
             rejected: vec![PathBuf::from("/g/Odd")],
             unknown_variants: vec![PathBuf::from("/g/Tapes")],
+            marker_without_game: vec![(PathBuf::from("/g/sword1"), "sword1".into())],
             damaged_games: vec![PathBuf::from("/g/kq2")],
             contained_media: vec![PathBuf::from("/g/Queen/bonus.gba")],
             identical_copies: vec![(PathBuf::from("/g/sq4"), PathBuf::from("/g/Space Quest 4"))],
@@ -317,6 +318,7 @@ mod scummvm_wording_tests {
             detector_runs: 0,
         };
         let text = scummvm_scan_lines(&report).join("\n");
+        assert!(text.contains("sword1 (marked sword1)"), "{text}");
         assert!(text.contains("2 recognised"), "{text}");
         assert!(text.contains("was not asked again"));
         assert!(text.contains("more than one game") && text.contains("Mixed"));
