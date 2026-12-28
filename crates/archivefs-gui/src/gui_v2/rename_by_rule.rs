@@ -1640,6 +1640,21 @@ impl App {
     }
 
     /// The games in scope whose file is marked missing from its place.
+    /// The ScummVM games in scope, with why each is title only.
+    fn rule_games_scummvm(&self) -> std::collections::HashMap<std::path::PathBuf, &'static str> {
+        self.rule_game_ids()
+            .into_values()
+            .filter_map(|id| self.library.game(id))
+            .filter(|game| game.platform.eq_ignore_ascii_case("scummvm"))
+            .map(|game| {
+                (
+                    game.archive.absolute_path.clone(),
+                    titles::scummvm_reason_for(game.archive.platform_source.as_deref()),
+                )
+            })
+            .collect()
+    }
+
     fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
         split_gone(
             self.rule_game_ids()
@@ -1669,6 +1684,7 @@ impl App {
         if !games.is_empty() {
             self.rename_rule.art_ids = self.rule_game_ids();
             self.rename_rule.gone = self.rule_games_gone();
+            titles::set_scummvm(self.rule_games_scummvm());
             self.rename_rule.start_preview(games);
         }
     }
@@ -5148,5 +5164,63 @@ mod second_copy_tests {
             .map(|row| row.current.clone())
             .collect();
         assert_eq!(copies, ["3D Tanx (Europe).zip"]);
+    }
+}
+
+#[cfg(test)]
+mod scummvm_tests {
+    use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources as names;
+
+    #[test]
+    fn a_scummvm_game_is_title_only_with_its_reason_and_never_waits_for_a_check() {
+        let folder = std::path::PathBuf::from("/games/scummvm-test-only/Monkey Island");
+        let guessed = std::path::PathBuf::from("/games/scummvm-test-only/Fan Game");
+        titles::set_scummvm(
+            [
+                (
+                    folder.clone(),
+                    titles::scummvm_reason_for(Some("header_identity")),
+                ),
+                (
+                    guessed.clone(),
+                    titles::scummvm_reason_for(Some("heuristic-path-detector")),
+                ),
+            ]
+            .into(),
+        );
+        let mut state = RuleState::default();
+        for path in [&folder, &guessed] {
+            let mut row = RuleRow {
+                source: path.clone(),
+                title: "Game".into(),
+                current: "Game".into(),
+                proposed: None,
+                agreed: None,
+                candidates: Vec::new(),
+                preview: Err(names::NO_VERIFIED_NAME.into()),
+            };
+            titles::hold_back_file_rename(&mut row);
+            state.platforms.insert(path.clone(), "scummvm".into());
+            state.rows.push(row);
+        }
+        assert_eq!(
+            state.rows[0].preview.as_ref().err().map(String::as_str),
+            Some(names::SCUMMVM_ITSELF_ROW)
+        );
+        assert_eq!(
+            state.rows[1].preview.as_ref().err().map(String::as_str),
+            Some(names::SCUMMVM_NAME_MATCH_ROW)
+        );
+        for row in &state.rows {
+            assert!(keeps_name(row) && !needs_review(row), "{:?}", row.preview);
+            assert!(titles::title_only(&row.source));
+            assert!(
+                catalogue_route::state_of(&state, row).is_none(),
+                "no Check button: a check can only fail"
+            );
+        }
+        // Any other game is untouched by it.
+        assert!(titles::scummvm_reason(std::path::Path::new("/games/nes/a.nes")).is_none());
     }
 }

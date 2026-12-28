@@ -371,6 +371,16 @@ pub const KEEPS_ITS_NAME_ROW: &str =
 pub const ARCADE_KEEPS_ITS_NAME_ROW: &str =
     "Title only, the file keeps its name (arcade machine games are found by their file name)";
 
+/// A ScummVM game ScummVM's own detector identified: title only.
+pub const SCUMMVM_ITSELF_ROW: &str = "Identified by ScummVM itself. ScummVM games are folders; EmuWiz changes the title they are shown with, not the folder or its files";
+
+/// A ScummVM game matched by its file names only: title only, never verified.
+pub const SCUMMVM_NAME_MATCH_ROW: &str = "Identified by ScummVM's file-name match; exact version not confirmed. EmuWiz changes the title it is shown with, not the folder or its files";
+
+/// Any other ScummVM game: ScummVM finds games by their file names.
+pub const SCUMMVM_FILES_ROW: &str =
+    "ScummVM finds its games by their file names, so EmuWiz changes the title shown, not the files";
+
 /// Whether a row's reason says that the file simply keeps its name: nothing is
 /// wrong with it, nothing is waited for, and no check would change that.
 pub fn keeps_its_file_name(why: &str) -> bool {
@@ -378,6 +388,9 @@ pub fn keeps_its_file_name(why: &str) -> bool {
         IN_COLLECTION_ARCHIVE,
         KEEPS_ITS_NAME_ROW,
         ARCADE_KEEPS_ITS_NAME_ROW,
+        SCUMMVM_ITSELF_ROW,
+        SCUMMVM_NAME_MATCH_ROW,
+        SCUMMVM_FILES_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)
