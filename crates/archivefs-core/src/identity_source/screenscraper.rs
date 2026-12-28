@@ -429,7 +429,7 @@ impl<T> ScreenScraperClient<T> {
             .credentials
             .as_ref()
             .ok_or(ScreenScraperError::MissingCredentials)?;
-        let url = build_request_url(&self.config, credentials, kind, input)?;
+        let url = build_request_url(&self.config, credentials, kind.clone(), input)?;
         let timeout = match kind {
             LookupKind::AccountInfo => self.config.timeout,
             LookupKind::Search | LookupKind::GameById { .. } => {
