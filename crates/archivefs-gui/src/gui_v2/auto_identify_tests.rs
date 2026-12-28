@@ -107,7 +107,7 @@ fn it_does_not_start_while_other_library_work_or_a_load_runs() {
     assert!(
         state
             .status_line()
-            .starts_with("Waiting for other library work")
+            .starts_with("Paused while you work on your library")
     );
     let loading = Frame {
         loading: true,

@@ -1148,7 +1148,7 @@ impl State {
                     "Paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
                 );
             }
-            return "Waiting for other library work to finish.".into();
+            return "Paused while you work on your library. It carries on by itself when that is done.".into();
         }
         let backup = self
             .backup_taken
@@ -1686,16 +1686,27 @@ impl super::App {
     /// Library work that Activity does not list, or not at once.
     fn library_work_beside_activity(&self) -> bool {
         self.load_job.is_some()
-            || self.scan_job.is_some()
+            || self.person_is_working()
+            || self.game_rename.romm.is_some()
+            || self.mods.finder_running()
+            || self.playing_library_job.is_some()
+    }
+
+    /// The one rule: a person has started something that reads or saves the
+    /// library (a scan, a check of names, Check again, a rename or its Undo,
+    /// Rename Games' own preview and check, an organise or Clean Up, a repair).
+    /// The count, the plans and the pass all give way to it at their next safe
+    /// point and carry on by themselves when it ends. A reload of the library
+    /// is not a person's action and is not part of it.
+    fn person_is_working(&self) -> bool {
+        self.scan_job.is_some()
             || self.saved_recheck.busy()
             || self.game_dat_check.busy()
             || self.folder_check.busy()
             || self.folder_check.organise.busy()
-            || self.game_rename.romm.is_some()
-            || self.mods.finder_running()
+            || self.rename_rule.busy_with_other_work()
             || self.repair_job.is_some()
             || self.undo_job.is_some()
-            || self.playing_library_job.is_some()
             || self.canonical_organisation_job.is_some()
     }
 
@@ -1809,7 +1820,7 @@ impl super::App {
         // A person's own check of games is not made to wait for a count of the
         // whole library: the count is given up (it starts again afterwards) so
         // it no longer holds the library while the check saves.
-        if self.game_dat_check.busy() || self.saved_recheck.busy() {
+        if self.person_is_working() {
             self.auto_identify.give_up_the_count_for_a_check();
         }
         self.sync_activity();
