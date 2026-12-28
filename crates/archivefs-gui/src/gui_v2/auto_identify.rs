@@ -1589,9 +1589,11 @@ fn production_pass(
 ) -> Result<AutoPassReport, String> {
     crate::gui_v2::backend::name_this_worker(c"identify-games");
     lower_this_thread_priority();
+    archivefs_core::phase_log::begin("identification pass");
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
     let catalogues = ReauditCatalogues::load_default()?;
     let configured = catalogues.configured();
+    archivefs_core::phase_log::mark("pass: catalogue lists read and hashed");
     let trusted = archivefs_core::Config::load_default()
         .ok()
         .as_ref()
@@ -1788,6 +1790,7 @@ impl super::App {
         {
             self.auto_identify.start_counts(move |stop| {
                 log::info!("counting every game");
+                archivefs_core::phase_log::begin("count");
                 let database =
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()

@@ -325,6 +325,7 @@ fn counts_and_plan_from(
 ) -> Result<(CollectionCounts, Option<PlannedGames>), String> {
     unless_stopped(Some(stop))?;
     let mut configured = configured_catalogues(inputs);
+    crate::phase_log::mark("count: catalogue lists read and hashed");
     let mut looks_again = LOOKS_AGAIN;
     let (gathered, catalogues_changed) = loop {
         listed();
@@ -337,7 +338,9 @@ fn counts_and_plan_from(
         looks_again -= 1;
         configured = now;
     };
+    crate::phase_log::mark("count: catalogues looked at again");
     let mut counts = count_gathered(database_path, inputs, &configured, &gathered, each)?;
+    crate::phase_log::mark("count: games placed in the counts");
     counts.catalogues_changed = catalogues_changed;
     let planned = (!catalogues_changed).then(|| PlannedGames::new(gathered.plan, configured));
     Ok((counts, planned))
@@ -373,6 +376,7 @@ fn gather(
 
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let archives = db.load_archives().map_err(|e| e.to_string())?;
+    crate::phase_log::mark("count: every game loaded with its saved reports");
     let marked = |one: &crate::PersistedArchive| one.last_verified_missing_at.is_some();
     let storage = if archives.iter().any(marked) {
         storage_findings_or_unconfirmed(&db, &crate::bounded_paths::PathGate::new())
@@ -387,6 +391,7 @@ fn gather(
     {
         rows_by_game.entry(row.archive_id).or_default().push(row);
     }
+    crate::phase_log::mark("count: saved results read and compared with the lists");
     let attempts = db.dat_recheck_attempts().map_err(|e| e.to_string())?;
     let later = super::reaudit::next_try_waits(&attempts, &rows_by_game, configured);
     let installed_games = db.shown_installed_games().map_err(|e| e.to_string())?;
@@ -394,9 +399,12 @@ fn gather(
         .into_iter()
         .map(|attempt| (attempt.archive_id, attempt.reason))
         .collect();
+    crate::phase_log::mark("count: re-check notes and installed games");
     let arcade_sets = audited_sets(database_path)?;
+    crate::phase_log::mark("count: arcade sets");
     let named =
         named_entries(&db, &archives, &historical, &rows_by_game).map_err(|e| e.to_string())?;
+    crate::phase_log::mark("count: names of the games");
     // Unreadable confirmations change only what is said about a folder.
     let confirmed_folders =
         crate::confirmed_folders::load(&crate::confirmed_folders::store_path(database_path))
@@ -415,6 +423,7 @@ fn gather(
             ..Default::default()
         },
     )?;
+    crate::phase_log::mark("count: games without a result planned");
     Ok(Gathered {
         archives,
         storage,
