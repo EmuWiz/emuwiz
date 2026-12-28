@@ -1862,6 +1862,14 @@ impl super::App {
             self.auto_identify
                 .look_for_game(now, archivefs_core::dat::gaming_guard::gaming_activity);
         }
+        // One signal for the whole pass: someone is at the window (input in
+        // the last 20 s, a page or system loading, work they started).
+        archivefs_core::dat::auto_identify::set_person_present(
+            !cfg!(test)
+                && (super::free_later::input_within(std::time::Duration::from_secs(20))
+                    || self.load_job.is_some()
+                    || self.person_is_working()),
+        );
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
