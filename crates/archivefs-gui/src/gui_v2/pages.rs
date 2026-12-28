@@ -505,6 +505,9 @@ impl App {
                     self.go_from_sidebar(route, context)
                 }
                 Some(super::nav_groups::NavChoice::OpenTools) => self.open_all_tools(),
+                Some(super::nav_groups::NavChoice::OpenCleanUp) => {
+                    super::library_cleanup_ui::open(context)
+                }
                 None => {}
             }
         } else {

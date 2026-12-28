@@ -82,7 +82,13 @@ fn x_and_y_walk_every_sidebar_entry_both_ways_including_all_tools() {
     let _ = frame(&context, &mut app, SIZE);
     let enabled: Vec<&str> = nav_groups::ENTRIES
         .iter()
-        .filter(|e| !matches!((e.target)(), nav_groups::NavTarget::Pending(_)))
+        // Library Cleanup is a window, so X and Y pass it by.
+        .filter(|e| {
+            !matches!(
+                (e.target)(),
+                nav_groups::NavTarget::Pending(_) | nav_groups::NavTarget::CleanUp
+            )
+        })
         .map(|e| e.id)
         .collect();
     let mut seen = Vec::new();

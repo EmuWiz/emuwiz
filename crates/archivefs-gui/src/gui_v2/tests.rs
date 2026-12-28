@@ -88,6 +88,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
     // worker started below inherits it: no test can depend on, or disturb, a
     // library database another test in this process created.
     archivefs_core::test_environment::isolate_test_data();
+    super::library_cleanup_ui::reset();
     readable_style(context);
     App {
         router: Router::default(),

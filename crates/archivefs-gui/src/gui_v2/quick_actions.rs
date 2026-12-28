@@ -162,16 +162,22 @@ fn button_grid(ui: &mut egui::Ui, width: f32) -> Option<QuickTarget> {
     chosen
 }
 
-/// The Library's title-row actions: Search for Games, Add New Folder and
-/// Identify Games as visible labelled buttons, then the menu with all ten.
+/// The Library's title-row actions: Search for Games, (where it fits) Add New
+/// Folder, Identify Games and Clean Up Library as visible labelled buttons,
+/// then the menu with all ten.
 /// Draws left to right and wraps with the title when the row is narrow.
 pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     let mut chosen = None;
+    let compact = crate::ui::components::blue_compact(ui);
     // A compact window (the narrow rail layout, very large scale) has no
     // height to spare for wrapped buttons: the menu alone carries all ten.
     // Search for Games stays visible even then: it fits on the title row.
-    let visible: &[QuickAction] = if crate::ui::components::blue_compact(ui) {
+    // Under 1500 points there is room for four buttons: Add New Folder, the
+    // one used least often, is in the menu only.
+    let visible: &[QuickAction] = if compact {
         &[QuickAction::RescanLibrary]
+    } else if ui.ctx().content_rect().width() < 1500.0 {
+        &[QuickAction::RescanLibrary, QuickAction::Identify]
     } else {
         &[
             QuickAction::RescanLibrary,
@@ -186,17 +192,16 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
             chosen = Some(route);
         }
     }
-    // Clean Up Library sits beside Search for Games when the row has room; in a
-    // compact window it is in the Quick actions menu instead, so the title row
-    // keeps its height and nothing is pushed out of view.
-    // Under 1500 points there is no room for it beside the other four buttons:
-    // it moves into the menu rather than wrapping Quick actions onto its own row.
-    let compact =
-        crate::ui::components::blue_compact(ui) || ui.ctx().content_rect().width() < 1500.0;
+    // Clean Up Library is always on the title row; only in a compact window is
+    // it in the Quick actions menu instead, so the row keeps its height.
     if !compact
         && super::library_cleanup_ui::available()
         && ui
-            .button("Clean Up Library")
+            .add(
+                egui::Button::new(egui::RichText::new("Clean Up Library").size(16.0))
+                    .corner_radius(10)
+                    .min_size(egui::vec2(0.0, ROW_BUTTON_HEIGHT)),
+            )
             .on_hover_text("Finds out-of-date records and tidies them after one backup. Your files and saves are never deleted.")
             .clicked()
     {

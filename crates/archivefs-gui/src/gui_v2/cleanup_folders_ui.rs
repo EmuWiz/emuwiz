@@ -54,6 +54,9 @@ struct State {
     /// Clean Up Everything also removes the empty folders games left (off by
     /// default: the rest are database repairs only).
     everything_empty: bool,
+    /// Opened with "Clean Up Everything": its counts are shown to confirm as
+    /// soon as the look is done.
+    everything_first: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -72,6 +75,7 @@ fn with_state<T>(work: impl FnOnce(&mut State) -> T) -> T {
         reload: false,
         everywhere: false,
         everything_empty: false,
+        everything_first: false,
     });
     work(state)
 }
@@ -145,6 +149,28 @@ pub(super) fn open(ctx: &egui::Context) {
     open_for(ctx, None);
 }
 
+/// Whether the window is showing.
+pub(super) fn is_open() -> bool {
+    with_state(|state| !matches!(state.stage, Stage::Closed))
+}
+
+/// Opens the window for "Clean Up Everything": looks, then shows what it
+/// would do to confirm. Nothing changes before that.
+pub(super) fn open_everything(ctx: &egui::Context) {
+    open_for(ctx, None);
+    with_state(|state| state.everything_first = matches!(state.stage, Stage::Looking));
+}
+
+/// Where the window goes after a look: the list, or the confirmation of
+/// Clean Up Everything when that was asked for and there is something to do.
+fn after_look(everything_first: bool, totals: &backend::EverythingTotals) -> Stage {
+    if everything_first && !totals.nothing_to_do() {
+        Stage::ConfirmEverything
+    } else {
+        Stage::List
+    }
+}
+
 /// Opens the window with `folder`'s row ticked (from the game folders page).
 pub(super) fn open_for(ctx: &egui::Context, folder: Option<PathBuf>) {
     with_state(|state| {
@@ -152,6 +178,7 @@ pub(super) fn open_for(ctx: &egui::Context, folder: Option<PathBuf>) {
             return;
         }
         state.focus = folder;
+        state.everything_first = false;
         look(state, ctx);
     });
 }
@@ -333,8 +360,11 @@ fn poll(state: &mut State) {
                         .collect(),
                     None => BTreeSet::new(),
                 };
+                state.stage = after_look(
+                    std::mem::take(&mut state.everything_first),
+                    &list.everything(state.everything_empty),
+                );
                 state.list = Some(list);
-                state.stage = Stage::List;
                 state.job = None;
             }
             Msg::Cleaned(Ok(done)) => {
@@ -868,6 +898,21 @@ pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
 #[cfg(test)]
 mod everything_tests {
     use super::*;
+
+    #[test]
+    fn clean_up_everything_shows_its_counts_to_confirm_first() {
+        let something = backend::EverythingTotals {
+            missing: 2,
+            ..Default::default()
+        };
+        let nothing = backend::EverythingTotals::default();
+        assert!(matches!(
+            after_look(true, &something),
+            Stage::ConfirmEverything
+        ));
+        assert!(matches!(after_look(true, &nothing), Stage::List));
+        assert!(matches!(after_look(false, &something), Stage::List));
+    }
 
     #[test]
     fn every_entry_has_its_count_and_possible_moves_are_never_part_of_it() {
