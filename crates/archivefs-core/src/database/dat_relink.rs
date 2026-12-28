@@ -148,11 +148,26 @@ impl Database {
                     params![id, list.source_id, now, list.path.to_string_lossy()],
                 )
                 .map_err(|error| db_error("failed to move a result to its list", error))?;
+            // A note of a single-list answer holds the list's digest; one of
+            // a group's answer holds it qualified by the system.
+            let platform: Option<String> = transaction
+                .query_row(
+                    "SELECT platform FROM platform_assignments \
+                     WHERE archive_id = ?1 AND is_current = 1",
+                    params![archive_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| db_error("failed to read a system before a relink", error))?;
+            let qualified = platform
+                .as_deref()
+                .map(|platform| crate::dat::dim_contents::answer_digest(platform, &digest));
             report.notes_moved += transaction
                 .execute(
                     "UPDATE OR IGNORE dat_recheck_attempts SET dat_source_id = ?3 \
-                     WHERE archive_id = ?1 AND dat_source_id = ?2 AND catalogue_sha256 = ?4",
-                    params![archive_id, old_id, list.source_id, digest],
+                     WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                       AND (catalogue_sha256 = ?4 OR catalogue_sha256 = ?5)",
+                    params![archive_id, old_id, list.source_id, digest, qualified],
                 )
                 .map_err(|error| db_error("failed to move a re-check note", error))?;
             report.relinked += 1;
