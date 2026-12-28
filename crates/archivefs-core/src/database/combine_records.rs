@@ -401,9 +401,10 @@ impl Database {
     }
 
     fn id_set<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<HashSet<i64>> {
+        // Cached: the summary asks this once per possible move (thousands).
         let mut stmt = self
             .connection
-            .prepare(sql)
+            .prepare_cached(sql)
             .map_err(|e| db_error("check combine evidence", e))?;
         stmt.query_map(params, |r| r.get(0))
             .and_then(|rows| rows.collect())

@@ -164,15 +164,26 @@ pub fn summarize_library_cleanup(
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 
+    let started = std::time::Instant::now();
+    let mut marks: Vec<(&str, u128)> = Vec::new();
+    let mut mark = |what, since: &mut std::time::Instant| {
+        marks.push((what, since.elapsed().as_millis()));
+        *since = std::time::Instant::now();
+    };
+    let mut since = started;
     let (rows, active, roots) = relocation::load_rows(db)?;
+    mark("records", &mut since);
     let renames = crate::catalogue_supersession::rename_history(db.path());
     let mut found = relocation::classify_with_renames(&rows, &active, &renames);
+    mark("matches", &mut since);
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
+    mark("old places", &mut since);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
 
     // Storage that is not connected, not answering or not confirmed: its
     // games are reported and left alone, never counted as missing.
     let findings = crate::catalogue_health::storage_findings(db, gate)?;
+    mark("storage", &mut since);
     let away: Vec<&crate::catalogue_health::FolderFinding> = findings
         .iter()
         .filter(|finding| {
@@ -205,6 +216,7 @@ pub fn summarize_library_cleanup(
         }
     }
     found.clear = kept;
+    mark("conflicts", &mut since);
 
     let temporarily_unavailable: Vec<UnavailableGroup> = away
         .iter()
@@ -285,6 +297,16 @@ pub fn summarize_library_cleanup(
             .count();
 
     let resolvable_total = found.clear.len() + missing_ids.len() + obsolete_records;
+    mark("folders", &mut since);
+    log::info!(
+        "clean up library summary: {} ms ({})",
+        started.elapsed().as_millis(),
+        marks
+            .iter()
+            .map(|(what, ms)| format!("{what} {ms} ms"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(CleanupSummary {
         checked_at: crate::database::now_utc_string(),
         missing_directories,
@@ -319,23 +341,44 @@ fn drop_unproven_removed(
 ) {
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
+    // One bounded look per removed root, not one per record: the root
+    // still answers and holds something, and which old paths are gone.
+    let mut asked: std::collections::HashMap<PathBuf, Vec<(i64, PathBuf)>> =
+        std::collections::HashMap::new();
+    for m in &found.clear {
+        if let Some(old) = by_id.get(&m.old)
+            && !active.contains(&old.source_id)
+            && let Some(root) = roots.get(&old.source_id)
+        {
+            asked
+                .entry(root.clone())
+                .or_default()
+                .push((old.id, old.path.clone()));
+        }
+    }
+    let mut gone: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for (root, olds) in asked {
+        let folder = root.clone();
+        let answer = gate.ask_while_progressing(&root, move |progress| {
+            if !std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some()) {
+                return Vec::new();
+            }
+            olds.into_iter()
+                .filter(|(_, path)| {
+                    progress.tick();
+                    path.symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+                .map(|(id, _)| id)
+                .collect()
+        });
+        gone.extend(answer.unwrap_or_default());
+    }
     found.clear.retain(|m| {
         let Some(old) = by_id.get(&m.old) else {
             return false;
         };
-        if active.contains(&old.source_id) {
-            return true;
-        }
-        let Some(root) = roots.get(&old.source_id).cloned() else {
-            return false;
-        };
-        let (folder, path) = (root.clone(), old.path.clone());
-        gate.ask(&root, move || {
-            std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some())
-                && path
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        }) == Some(true)
+        active.contains(&old.source_id) || gone.contains(&old.id)
     });
 }
 
