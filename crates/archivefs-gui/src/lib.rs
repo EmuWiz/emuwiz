@@ -529,6 +529,8 @@ fn app_icon() -> Option<egui::IconData> {
 /// keep the existing exit-code behaviour.
 pub fn run() -> eframe::Result<()> {
     init_logging();
+    // A check ends when its games are saved; the disc order follows behind it.
+    archivefs_core::dat::reaudit::rebuild_disc_order_behind_runs(true);
     let arguments = std::env::args().collect::<Vec<_>>();
     if arguments
         .iter()

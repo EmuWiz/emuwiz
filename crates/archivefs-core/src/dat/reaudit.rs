@@ -3469,13 +3469,59 @@ fn run_locked(
         }
     );
     if report.sets_saved > 0 && orders_media {
-        report.disc_order = Some(
-            Database::open_existing(database_path)
-                .and_then(|mut db| db.refresh_dat_disc_order(0))
-                .map_err(|e| e.to_string()),
-        );
+        if DISC_ORDER_LATER.load(Ordering::Relaxed) {
+            rebuild_disc_order_later(database_path);
+        } else {
+            report.disc_order = Some(
+                Database::open_existing(database_path)
+                    .and_then(|mut db| db.refresh_dat_disc_order(0))
+                    .map_err(|e| e.to_string()),
+            );
+        }
     }
     Ok(report)
+}
+
+/// Set by the window: a run ends when its games are saved, and the order of
+/// discs, tapes and disks is rebuilt behind it. The rebuild looks at every such
+/// game's saved results (minutes on a large library under load), and a person
+/// who has just checked games must not wait for it with the page "Working…".
+static DISC_ORDER_LATER: AtomicBool = AtomicBool::new(false);
+static DISC_ORDER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Lets runs end before the disc order is rebuilt (the program that shows a
+/// window; a command-line run rebuilds before it ends, as it must).
+pub fn rebuild_disc_order_behind_runs(behind: bool) {
+    DISC_ORDER_LATER.store(behind, Ordering::Relaxed);
+}
+
+/// One rebuild at a time, on its own thread; a rebuild asked for while one
+/// runs is not needed: the one running starts from the library as it is read
+/// and the next run's own rebuild follows its saves.
+fn rebuild_disc_order_later(database_path: &Path) {
+    if DISC_ORDER_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let database_path = database_path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("disc-order".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let outcome = Database::open_existing(&database_path)
+                .and_then(|mut db| db.refresh_dat_disc_order(0));
+            match outcome {
+                Ok(outcome) => log::info!(
+                    "disc order rebuilt behind the run: {} discs in {:.1} s",
+                    outcome.discs,
+                    started.elapsed().as_secs_f64()
+                ),
+                Err(error) => log::warn!("disc order was not rebuilt: {error}"),
+            }
+            DISC_ORDER_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        DISC_ORDER_RUNNING.store(false, Ordering::Release);
+    }
 }
 
 /// Re-checking one game's saved catalogue results, run after Blue renames a

@@ -867,7 +867,7 @@ impl RuleState {
     }
 
     /// Busy with anything but bringing rows up to date.
-    fn busy_with_other_work(&self) -> bool {
+    pub(super) fn busy_with_other_work(&self) -> bool {
         self.rows_held() || self.check_games.busy()
     }
 
