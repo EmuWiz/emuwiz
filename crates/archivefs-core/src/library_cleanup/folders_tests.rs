@@ -246,6 +246,116 @@ fn folders_are_listed_cleaned_up_together_and_one_undo_puts_everything_back() {
     let _ = lib.root;
 }
 
+/// Clean Up Everything takes only what is certain: the three games moved by
+/// hand (matched by name and size) stay for the person, and one Undo puts
+/// back all it did.
+#[test]
+fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
+    let mut lib = reorganised_library();
+    fs::create_dir_all(lib.games.join("kept").join("left empty")).unwrap();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let digest_before = super::super::tests::content_digest(&lib.db);
+    let files_before = files_under(&lib.games);
+    let look = |db: &Database, places: &Places| {
+        folder_list_everywhere(db, &gate, places, &cancel, &|_| {}).unwrap()
+    };
+    let list = look(&lib.db, &lib.places);
+    let totals = list.everything(true);
+    assert_eq!(
+        totals,
+        EverythingTotals {
+            combine: 1,
+            missing: 2,
+            obsolete: 0,
+            // Not `empty`, which is directly in the game folder.
+            empty_folders: list.rows.iter().filter(|row| left_empty(row)).count(),
+            left_for_review: 3,
+            not_connected: 0,
+        }
+    );
+    assert!(totals.empty_folders >= 1);
+    assert_eq!(list.everything(false).empty_folders, 0);
+
+    // Records only.
+    let mut steps = Vec::new();
+    let done = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        false,
+        &mut |p| steps.push((p.step, p.done, p.total)),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(done.stopped, None);
+    assert_eq!(
+        (done.combined, done.retired, done.folders_removed),
+        (1, 2, 0)
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|(_, done, total)| done == total && *total == 1)
+    );
+    assert_eq!(records(&lib.db), 14);
+    assert_eq!(files_under(&lib.games), files_before);
+    assert!(lib.games.join("kept").join("left empty").is_dir());
+    let runs = folder_cleanups(lib.db.path());
+    assert_eq!(runs.len(), 1, "one History entry: {runs:?}");
+
+    // The possible moves are still there to look at, and are never "certain".
+    let left = look(&lib.db, &lib.places);
+    let now = left.everything(false);
+    assert_eq!((now.records(), now.left_for_review), (0, 3));
+    assert!(now.nothing_to_do());
+    let refused = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &left,
+        false,
+        &mut |_| {},
+        &cancel,
+    );
+    assert!(refused.is_err());
+    // The list from before no longer describes the library.
+    assert!(
+        clean_up_everything(
+            &mut lib.db,
+            &gate,
+            &lib.places,
+            &list,
+            false,
+            &mut |_| {},
+            &cancel,
+        )
+        .is_err()
+    );
+    assert_eq!(folder_cleanups(lib.db.path()).len(), 1);
+
+    undo_folder_cleanup(&mut lib.db, &lib.places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
+
+    // With the empty folders too: gone, and back after Undo.
+    let list = look(&lib.db, &lib.places);
+    let done = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        true,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert!(!lib.games.join("kept").join("left empty").exists());
+    assert!(lib.games.join("empty").is_dir(), "a system folder may wait");
+    undo_folder_cleanup(&mut lib.db, &lib.places, &done.receipt, &cancel).unwrap();
+    assert!(lib.games.join("kept").join("left empty").is_dir());
+    assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
+}
+
 #[test]
 fn a_clean_up_stopped_after_its_first_part_is_listed_as_stopped_and_undone_exactly() {
     let mut lib = reorganised_library();
@@ -323,6 +433,7 @@ fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
         ..lib.places.clone()
     };
     let list = folder_list_everywhere(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
+    assert_eq!(list.everything(true).not_connected, 1);
     let away: Vec<&FolderRow> = list
         .rows
         .iter()
@@ -717,6 +828,9 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     assert_eq!(gone.retire_count(), 6);
     // All six left at once: the confirmation says so.
     assert_eq!(gone.retired_whole_folder_loss, 6, "{:?}", gone.why_not);
+    // Cleaning up everything certain leaves them for the person.
+    let totals = list.everything(true);
+    assert_eq!((totals.records(), totals.left_for_review), (0, 6));
     let chosen = BTreeSet::from([gone.key.clone()]);
     let done = clean_up_folders(
         &mut db,

@@ -276,12 +276,33 @@ pub(super) fn production_catalogues(asked: Option<&str>) -> CatalogueRun {
     archivefs_core::dat::auto_identify::lower_this_thread_priority();
     let files = Files::of_the_person().map_err(|e| e.to_string())?;
     let state_path = files.journal.clone();
+    // Lists the person added themselves and that never reached the catalogue
+    // list: whatever the automatic setting says, they asked for them.
+    let adopted = archivefs_core::dat::updates::managed_dat_root()
+        .ok()
+        .and_then(|root| {
+            auto_catalogues::adopt_activated(
+                &state_path,
+                &files.registry(),
+                &root.join("custom"),
+                &files.list,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
     if asked.is_none()
         && !AutoState::load(&state_path)
             .map_err(|e| e.to_string())?
             .enabled
     {
-        return Ok(Default::default());
+        return Ok(auto_catalogues::RunReport {
+            adopted,
+            ..Default::default()
+        });
     }
     // Before this run adds any. A list that cannot be read is left alone.
     let unlisted = auto_catalogues::unlisted(&state_path, &files.list).unwrap_or_default();
@@ -333,7 +354,11 @@ pub(super) fn production_catalogues(asked: Option<&str>) -> CatalogueRun {
         &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
         now,
     );
-    Ok(auto_catalogues::RunReport { unlisted, ..report })
+    Ok(auto_catalogues::RunReport {
+        unlisted,
+        adopted,
+        ..report
+    })
 }
 
 /// The Activity line for one list added automatically.
@@ -833,6 +858,7 @@ impl super::App {
                     for (lists, why) in [
                         (report.added, Why::Downloaded),
                         (report.unlisted.lost, Why::Lost),
+                        (report.adopted, Why::Asked),
                     ] {
                         if !lists.is_empty() {
                             state.steps.push(Step::Enter(lists, why));

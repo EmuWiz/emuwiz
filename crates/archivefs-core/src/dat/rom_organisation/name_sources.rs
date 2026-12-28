@@ -705,6 +705,22 @@ fn preview_by_rule_streaming_inner(
     // Read once for the whole list. When it cannot be read, a game with no
     // verified name is simply said to be waiting for a check, as before.
     let checked = crate::dat::reaudit::CheckedWithoutResultIndex::load(database).ok();
+    // What each system's checks use now, asked once per system and only for a
+    // game whose last check ended without a result (never in a test build,
+    // which must not read the person's catalogue list).
+    let present = if cfg!(test) {
+        None
+    } else {
+        crate::dat::reaudit::ReauditCatalogues::load_default().ok()
+    };
+    let mut choices: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut choice_now = |platform: &str| -> Option<(String, String)> {
+        let present = present.as_ref()?;
+        choices
+            .entry(platform.to_string())
+            .or_insert_with(|| crate::dat::reaudit::current_choice(present, platform))
+            .clone()
+    };
     let read_ahead = SavedChecksReadAhead::start(database, games);
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
@@ -740,7 +756,7 @@ fn preview_by_rule_streaming_inner(
         // a check": checking it again cannot change the answer.
         let agreed = match (agreed, id, checked.as_ref()) {
             (Err(why), Some(id), Some(checked)) if why == NO_VERIFIED_NAME => {
-                match checked.get(id, &game.path) {
+                match checked.get_now(id, &game.path, &game.platform, &mut choice_now) {
                     Some(note) if note.settled => Err(checked_no_answer(&note.date)),
                     _ => Err(why),
                 }

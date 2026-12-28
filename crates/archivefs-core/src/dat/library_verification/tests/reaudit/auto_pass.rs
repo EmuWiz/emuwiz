@@ -1144,6 +1144,36 @@ fn a_one_game_check_that_settles_nothing_holds_only_for_this_file_and_catalogue(
     assert!(rows(&g).contains_key(&11), "{changed:#?}");
 }
 
+/// "Checked, and no catalogue could settle it" is about the catalogues the
+/// system had then. When the system's checks now use something else (a list
+/// was added, so a set replaced the one list), the page must not repeat it.
+#[test]
+fn a_settled_note_made_against_other_catalogues_is_not_repeated() {
+    let f = world();
+    f.write_unsure_dat("v2", None);
+    let totals = f.check_one(11, "unknown.tap");
+    assert_eq!(totals.saved, 0, "{totals:?}");
+    let database = Database::open_read_only(&f.db).unwrap();
+    let index = crate::dat::reaudit::CheckedWithoutResultIndex::load(&database).unwrap();
+    let path = f.root.join("unknown.tap");
+    let key = database
+        .dat_recheck_attempts()
+        .unwrap()
+        .into_iter()
+        .find(|note| note.archive_id == 11)
+        .unwrap()
+        .dat_source_id;
+    let ask = |current: Option<(String, String)>| {
+        index
+            .get_now(11, &path, "ZX Spectrum", &mut |_| current.clone())
+            .map(|found| found.settled)
+    };
+    assert_eq!(ask(None), Some(true), "unknown: the note stays as it was");
+    assert_eq!(ask(Some((key.clone(), "x".into()))), Some(true));
+    let set = crate::dat::reaudit::catalogue_set_key("ZX Spectrum");
+    assert_eq!(ask(Some((set, "y".into()))), None, "another choice now");
+}
+
 #[test]
 fn a_one_game_check_with_one_catalogue_leaves_the_others_to_the_background_check() {
     let f = world();
