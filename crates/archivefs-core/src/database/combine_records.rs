@@ -109,6 +109,91 @@ struct CombineReceipt {
     /// to find the copies without a list of them.
     #[serde(default)]
     pending: Option<PendingChunk>,
+    /// Titles the person set on an old record, given to its twin. Written
+    /// before the chunk is applied, so Undo finds them after any stop.
+    #[serde(default)]
+    titles: Vec<TitleCarry>,
+}
+
+/// A title the person set, carried from an old record to its twin: the
+/// twin's title and search form before, and the ones carried.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TitleCarry {
+    old: i64,
+    twin: i64,
+    before: (String, String),
+    carried: (String, String),
+}
+
+/// The titles of `chunk` to carry: an old record whose title is one the
+/// person set (and still in place) gives it to a twin that has a different
+/// title it was not given by the person. A twin with a title of the
+/// person's own keeps it; the old record's is kept in the receipt.
+fn title_carries(
+    connection: &rusqlite::Connection,
+    chunk: &[CombinePair],
+    set_by_the_person: &HashMap<i64, String>,
+) -> Result<Vec<TitleCarry>> {
+    let read = |id: i64| -> Result<Option<(String, String)>> {
+        connection
+            .query_row(
+                "SELECT display_name, normalized_name FROM archives WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| db_error("read a title", e))
+    };
+    let mut carries = Vec::new();
+    for pair in chunk {
+        let Some(custom) = set_by_the_person.get(&pair.old) else {
+            continue;
+        };
+        let (Some(old), Some(twin)) = (read(pair.old)?, read(pair.twin)?) else {
+            continue;
+        };
+        if old.0 != *custom || old.0 == twin.0 {
+            continue;
+        }
+        if set_by_the_person.get(&pair.twin) == Some(&twin.0) {
+            continue;
+        }
+        carries.push(TitleCarry {
+            old: pair.old,
+            twin: pair.twin,
+            before: twin,
+            carried: old,
+        });
+    }
+    Ok(carries)
+}
+
+/// Sets a record's title while it is still `from`, with the scan cache, as
+/// the person's own title change does. Returns how many records changed.
+fn put_title(
+    connection: &rusqlite::Connection,
+    id: i64,
+    from: &str,
+    to: &(String, String),
+) -> Result<usize> {
+    let changed = connection
+        .execute(
+            "UPDATE archives SET display_name=?1, normalized_name=?2 WHERE id=?3 AND display_name=?4",
+            rusqlite::params![to.0, to.1, id, from],
+        )
+        .map_err(|e| db_error("set a title", e))?;
+    if changed == 1 {
+        connection
+            .execute(
+                "UPDATE scan_fingerprints SET display_name=?1, normalized_name=?2 \
+                 WHERE (source_folder_id, relative_path) = \
+                     (SELECT source_folder_id, relative_path FROM archives WHERE id=?3) \
+                 AND display_name=?4",
+                rusqlite::params![to.0, to.1, id, from],
+            )
+            .map_err(|e| db_error("set a title", e))?;
+    }
+    Ok(changed)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,7 +558,9 @@ impl Database {
             tables: Vec::new(),
             copied: Vec::new(),
             pending: None,
+            titles: Vec::new(),
         };
+        let set_by_the_person = super::library_titles::titles_set_by_the_person(&self.path);
         let renames = crate::catalogue_supersession::rename_history(&self.path);
         let moves = crate::catalogue_supersession::RenameMoves::new(&renames);
         let (mut combined, mut carried, mut cancelled) = (0, 0, false);
@@ -500,6 +587,8 @@ impl Database {
                 }
             }
             receipt.pairs.extend(chunk.iter().map(|p| (p.old, p.twin)));
+            let titles = title_carries(&self.connection, chunk, &set_by_the_person)?;
+            receipt.titles.extend(titles.iter().cloned());
             receipt.pending = Some(PendingChunk {
                 olds: chunk.iter().map(|p| p.old).collect(),
                 twins: chunk.iter().map(|p| p.twin).collect(),
@@ -534,6 +623,14 @@ impl Database {
                     }
                     for rowid in copy_rows(&tx, UNION, *pair, true, &mut has)? {
                         copied.push((UNION.to_string(), rowid));
+                    }
+                    for title in titles.iter().filter(|title| title.old == pair.old) {
+                        if put_title(&tx, title.twin, &title.before.0, &title.carried)? != 1 {
+                            return Err(error(
+                                "combine",
+                                "the library changed: a title changed since the preview; preview again",
+                            ));
+                        }
                     }
                     for table in child_tables() {
                         if !has.get(table).is_some_and(|set| set.contains(&pair.old)) {
@@ -758,6 +855,13 @@ impl Database {
         for (table, rowid) in &receipt.copied {
             tx.execute(&format!("DELETE FROM {table} WHERE rowid=?1"), [rowid])
                 .map_err(|e| db_error("remove a carried row", e))?;
+        }
+        // A carried title goes back only while it is still the one carried:
+        // a title changed since stays as it is.
+        for title in &receipt.titles {
+            if !skip.contains(&title.old) {
+                put_title(&tx, title.twin, &title.carried.0, &title.before)?;
+            }
         }
         for table in &receipt.tables {
             let owner = table.columns.iter().position(|c| {

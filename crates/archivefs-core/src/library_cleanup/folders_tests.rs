@@ -738,3 +738,51 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     undo_folder_cleanup(&mut db, &places, &done.receipt, &cancel).unwrap();
     assert_eq!(super::super::tests::content_digest(&db), before);
 }
+
+/// EmuWiz's own combining after a scan gives the moved game's new record the
+/// title the person set on it, and its Undo puts both titles back.
+#[test]
+fn combining_after_a_scan_keeps_the_title_the_person_gave_the_moved_game() {
+    use crate::database::library_titles::{TitleOrigin, TitleRequest};
+    let mut lib = reorganised_library();
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let kept = lib.games.join("kept");
+    let (old_path, new_path) = (kept.join("pacman.zip"), kept.join("Pac-Man (World).zip"));
+    let id =
+        |db: &Database, path: &Path| db.find_archive_id_by_absolute_path(path).unwrap().unwrap();
+    let title = |db: &Database, id: i64| -> String {
+        db.connection_for_tests()
+            .query_row("SELECT display_name FROM archives WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let (old, twin) = (id(&lib.db, &old_path), id(&lib.db, &new_path));
+    let derived = title(&lib.db, twin);
+    let seen = title(&lib.db, old);
+    let receipts = lib.root.join("title-changes");
+    let done = lib
+        .db
+        .apply_title_changes(
+            &receipts,
+            &[TitleRequest {
+                path: old_path.clone(),
+                seen_title: seen,
+                new_title: "My Pac-Man".into(),
+                origin: TitleOrigin::Manual,
+            }],
+        )
+        .unwrap();
+    assert_eq!(done.changed, 1, "{:?}", done.skipped);
+    let since = lib.db.last_scan_run_id_for_tests();
+    let done = reconcile_proven_moves_after_scan(&mut lib.db, &gate, &lib.places, since, &cancel)
+        .unwrap()
+        .expect("the game EmuWiz renamed is combined");
+    assert_eq!(done.combined, 1);
+    assert_eq!(title(&lib.db, twin), "My Pac-Man");
+
+    let runs = folder_cleanups(lib.db.path());
+    undo_folder_cleanup(&mut lib.db, &lib.places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(title(&lib.db, old), "My Pac-Man");
+    assert_eq!(title(&lib.db, twin), derived);
+}
