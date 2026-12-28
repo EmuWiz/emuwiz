@@ -543,7 +543,15 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // the twin's path/name/date sub-selects for the copies (4, by twin id), the delete of the
     // old record (1) and Undo's collision checks (3, read only). 12th: a pair proven by
     // EmuWiz's rename history re-reads both records' paths by their own ids.
-    ("database/combine_records.rs", 12),
+    // 13th and 14th (2026-12-28): carrying the title the person gave across a combine reads a
+    // record's names by its own id, and the update that writes it looks up the record's source
+    // folder and path by id inside the same statement. Neither selects a set of rows, so
+    // neither can plan a change to an installed game.
+    ("database/combine_records.rs", 14),
+    // Read-only by id: names the path of the record a kept result belonged to, as a line of
+    // the history row written before a relink moves the result to another list; it selects no
+    // set of library rows and plans no change to any game.
+    ("database/dat_relink.rs", 1),
     // Read-only: the count of games per system for the Catalogues page, and the file names of
     // one system's games (to learn which file formats the person owns); neither plans a change.
     ("database/library_platforms.rs", 2),
