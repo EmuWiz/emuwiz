@@ -507,7 +507,26 @@ pub fn verify_open_chd_with(
             && fact.postgap.unwrap_or(0) == 0
             && !(fact.pregap.unwrap_or(0) > 0 && !stored_pregap)
             && start + extent <= total_units;
-        plan.push((track, start, frames, hashed, cooked_only));
+        // An audio track whose pregap the CHD does not store: Redump's raw
+        // bytes cannot be rebuilt (so no raw hash, above), but the file a
+        // catalogue of files lists (TOSEC's `.wav`) is the track without its
+        // pregap, which is exactly the frames stored: proven on a real disc
+        // (a track 2 of a Neo Geo CD whose `.wav` hash equals its stored frames
+        // behind a WAV header). Only the file form is taken; the whole-disc
+        // hash is left out, as a single image would include that pregap.
+        let unstored_pregap_audio = fact.track_type == "AUDIO"
+            && fact.postgap.unwrap_or(0) == 0
+            && fact.pregap.unwrap_or(0) > 0
+            && !stored_pregap
+            && start + extent <= total_units;
+        plan.push((
+            track,
+            start,
+            frames,
+            hashed,
+            cooked_only || unstored_pregap_audio,
+            unstored_pregap_audio,
+        ));
         start += extent.next_multiple_of(CD_TRACK_PADDING_FRAMES);
     }
     if start != total_units {
@@ -517,8 +536,8 @@ pub fn verify_open_chd_with(
     }
     let frames_total: u64 = plan
         .iter()
-        .filter(|(_, _, _, hashed, cooked_only)| *hashed || *cooked_only)
-        .map(|(_, _, frames, _, _)| frames)
+        .filter(|(_, _, _, hashed, cooked_only, _)| *hashed || *cooked_only)
+        .map(|(_, _, frames, _, _, _)| frames)
         .sum();
 
     let frames_per_hunk = hunk_bytes / unit_bytes;
@@ -528,8 +547,8 @@ pub fn verify_open_chd_with(
     let mut observed = Vec::new();
     // The whole disc as one file: every track in its file form, in order.
     let mut whole = Some(Sha1::new());
-    for (mut track, start, frames, hashed, cooked_only) in plan {
-        if !hashed && !cooked_only {
+    for (mut track, start, frames, hashed, cooked_only, unstored_pregap_audio) in plan {
+        if (!hashed && !cooked_only) || unstored_pregap_audio {
             whole = None;
         }
         if hashed || cooked_only {
