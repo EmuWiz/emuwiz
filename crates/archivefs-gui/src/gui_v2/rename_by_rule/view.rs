@@ -362,6 +362,7 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Unchanged => unchanged(row),
                 RowFilter::KeepsName => keeps_name(row),
                 RowFilter::NoMatch | RowFilter::NotChecked => super::check_pill(state, row, filter),
+                RowFilter::SecondCopy => super::second_copy(state, row),
             }
         })
         .count()
@@ -441,6 +442,10 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::NoMatch, "No catalogue match"),
             (RowFilter::NotChecked, "Not checked yet"),
+            (
+                RowFilter::SecondCopy,
+                "Second copy of a game already named so",
+            ),
             (RowFilter::Unchanged, "No change needed"),
         ] {
             let some = count(state, filter);

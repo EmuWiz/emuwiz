@@ -548,6 +548,36 @@ pub(super) enum RowFilter {
     NoMatch,
     /// Not checked against the catalogues yet.
     NotChecked,
+    /// A second copy of a game: its catalogue name is already the name of
+    /// another copy beside it on the page. Nothing is renamed or merged.
+    SecondCopy,
+}
+
+/// The catalogue name this row would take is already the file name of
+/// another game on the page, which itself already has that name (needs no
+/// change): a second copy of the same game, not a game to review.
+pub(super) fn second_copy(state: &RuleState, row: &RuleRow) -> bool {
+    let Err(why) = &row.preview else {
+        return false;
+    };
+    if !why.contains("the destination already exists") || !from_catalogue(row) {
+        return false;
+    }
+    let Some(name) = row.proposed.as_ref() else {
+        return false;
+    };
+    let file = match row.source.extension().and_then(|e| e.to_str()) {
+        Some(ext) => format!("{}.{ext}", name.stem),
+        None => name.stem.clone(),
+    };
+    let Some(dest) = row.source.parent().map(|dir| dir.join(&file)) else {
+        return false;
+    };
+    dest != row.source
+        && state
+            .rows
+            .iter()
+            .any(|other| other.source == dest && other.current == file && unchanged(other))
 }
 
 /// Which of the two check pills a row belongs to.
@@ -1518,6 +1548,7 @@ impl RuleState {
                         RowFilter::NoMatch | RowFilter::NotChecked => {
                             check_pill(self, row, self.filter)
                         }
+                        RowFilter::SecondCopy => second_copy(self, row),
                     }
             })
             .map(|(index, _)| index)
@@ -5068,5 +5099,54 @@ mod forget_undone_tests {
         let mut page = state(&["a"]);
         assert!(!page.forget_undone(&BTreeSet::new()));
         assert_eq!(page.last_transaction, ["a"]);
+    }
+}
+
+#[cfg(test)]
+mod second_copy_tests {
+    use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources::{CandidateName, CandidateStatus};
+
+    fn row(file: &str, preview: &str, proposed: Option<&str>) -> RuleRow {
+        RuleRow {
+            source: std::path::PathBuf::from(format!("/games/bbc/{file}")),
+            title: "Game".into(),
+            current: file.into(),
+            proposed: proposed.map(|stem| CandidateName {
+                stem: stem.into(),
+                label: "catalogue TOSEC".into(),
+                status: CandidateStatus::Applicable,
+                audited: None,
+                disc_tracks: Vec::new(),
+            }),
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err(preview.into()),
+        }
+    }
+
+    const TAKEN: &str =
+        "This rename cannot be done: the destination already exists; nothing is overwritten";
+
+    #[test]
+    fn a_copy_whose_name_the_other_copy_already_has_is_a_second_copy_not_review() {
+        let mut state = RuleState::default();
+        state.rows = vec![
+            row("3D Tanx (1984)(DKtronics).zip", NAME_UNCHANGED, None),
+            row(
+                "3D Tanx (Europe).zip",
+                TAKEN,
+                Some("3D Tanx (1984)(DKtronics)"),
+            ),
+            // Taken by a file that is not a game of the page: not said to be a copy.
+            row("Other (Europe).zip", TAKEN, Some("Other (1985)(Somebody)")),
+        ];
+        let copies: Vec<_> = state
+            .rows
+            .iter()
+            .filter(|row| second_copy(&state, row))
+            .map(|row| row.current.clone())
+            .collect();
+        assert_eq!(copies, ["3D Tanx (Europe).zip"]);
     }
 }
