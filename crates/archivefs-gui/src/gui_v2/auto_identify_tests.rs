@@ -193,6 +193,66 @@ fn its_own_reload_is_not_a_reason_to_look_again_but_another_reload_is() {
     assert!(state.tick(t1 + FIRST_DELAY, ready()));
 }
 
+static LIBRARY_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn library_files() -> Option<u64> {
+    Some(LIBRARY_FILES.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_reload_that_changed_nothing_is_not_planned_again_but_a_changed_library_is() {
+    let mut state = State::default();
+    state.library_state = library_files;
+    LIBRARY_FILES.store(10, Ordering::SeqCst);
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| Ok(report(0, 0, 0)));
+    assert!(state.up_to_date);
+    let loading = Frame {
+        loading: true,
+        ..ready()
+    };
+    let t1 = t0 + FIRST_DELAY * 100;
+    // Another page reloads the library; nothing changed since the pass found
+    // nothing to do: no plan, no count, no pass, the library is not "new".
+    let loaded = state.library_loaded;
+    state.tick(t1, loading);
+    state.tick(t1, ready());
+    assert!(!state.tick(t1 + FIRST_DELAY, ready()));
+    assert_eq!(state.library_loaded, loaded);
+    assert!(state.up_to_date);
+    // A rename (or anything else) wrote to the library: now it is planned.
+    LIBRARY_FILES.store(11, Ordering::SeqCst);
+    let t2 = t1 + FIRST_DELAY * 100;
+    state.tick(t2, loading);
+    state.tick(t2, ready());
+    assert_eq!(state.library_loaded, loaded + 1);
+    assert!(
+        !state.tick(t2 + FIRST_DELAY / 2, ready()),
+        "waits for quiet"
+    );
+    assert!(state.tick(t2 + FIRST_DELAY, ready()));
+}
+
+#[test]
+fn a_library_whose_state_cannot_be_read_is_always_planned() {
+    fn unreadable() -> Option<u64> {
+        None
+    }
+    let mut state = State::default();
+    state.library_state = unreadable;
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| Ok(report(0, 0, 0)));
+    let loading = Frame {
+        loading: true,
+        ..ready()
+    };
+    let t1 = t0 + FIRST_DELAY * 100;
+    state.tick(t1, loading);
+    state.tick(t1, ready());
+    assert!(state.tick(t1 + FIRST_DELAY, ready()));
+}
+
 #[test]
 fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
     let mut state = State::default();

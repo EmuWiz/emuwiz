@@ -87,7 +87,20 @@ impl Database {
         let mut outcome = DatDiscOrderOutcome::default();
         let mut inventories: HashMap<String, Option<SavedInventory>> = HashMap::new();
         let mut records = Vec::new();
-        for archive in self.load_archives()? {
+        // Places only: the saved identity reports are most of what a large
+        // library holds and nothing here reads them (measured: loading them
+        // after every saved set was the longest part of a check).
+        // A game with no saved result gives no claim: it is not looked at
+        // (an indexed read, instead of one query per game).
+        let with_results: std::collections::HashSet<i64> = self
+            .connection
+            .prepare("SELECT DISTINCT archive_id FROM library_dat_identities")
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .map_err(|error| db_error("failed to list the games with saved results", error))?;
+        for archive in self.load_archives_without_reports()? {
+            if !with_results.contains(&archive.id) {
+                continue;
+            }
             let format = archive
                 .absolute_path
                 .extension()

@@ -3448,7 +3448,27 @@ fn run_locked(
     report.not_reached = planned
         .saturating_sub(report.verified + report.no_match + report.ambiguous)
         .saturating_sub(report.not_checked.len());
-    if report.sets_saved > 0 {
+    // The order of a release's discs, tapes or disks only changes with a game
+    // of such a format: a check of cartridges leaves it (rebuilding it reads
+    // every game's saved results: minutes on a large library).
+    let orders_media = plan.groups.iter().any(|group| {
+        group.items.iter().any(|item| {
+            item.path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| crate::media_set::dat_disc_order::dat_order_family(e).is_some())
+        })
+    });
+    log::info!(
+        "re-check: {} sets saved; {} disc order",
+        report.sets_saved,
+        if orders_media {
+            "rebuilding"
+        } else {
+            "leaving (no disc, tape or disk game was read)"
+        }
+    );
+    if report.sets_saved > 0 && orders_media {
         report.disc_order = Some(
             Database::open_existing(database_path)
                 .and_then(|mut db| db.refresh_dat_disc_order(0))

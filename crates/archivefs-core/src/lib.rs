@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 /// Advisory requirements planning for caller-supplied launch-provider evidence.
 pub mod alternative_launch_provider_planner;
+pub mod phase_log;
 /// Bounded gzip decompression of `.adz` (compressed Amiga floppy) containers,
 /// projected through the existing ADF parser - no new filesystem, no new
 /// ADF parsing.

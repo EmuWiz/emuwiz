@@ -113,7 +113,14 @@ pub fn verify_games(
     if games.is_empty() {
         return Ok(result);
     }
+    let clock = std::time::Instant::now();
     let configured = configured_catalogues(inputs);
+    log::info!(
+        "check names: {} catalogues listed in {:.1} s ({} games asked)",
+        configured.len(),
+        clock.elapsed().as_secs_f64(),
+        games.len()
+    );
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
     };
@@ -141,6 +148,12 @@ pub fn verify_games(
         },
     )?;
     let again = plan_reaudit_for_games(database_path, &configured, games)?;
+    log::info!(
+        "check names: planned {} new and {} saved games to read, {:.1} s since the start",
+        first.plan.games(),
+        again.games(),
+        clock.elapsed().as_secs_f64()
+    );
 
     let mut reports: Vec<ReauditReport> = Vec::new();
     // The re-check of out-of-date results first, then games with no result.
@@ -158,6 +171,10 @@ pub fn verify_games(
             progress,
         )?);
     }
+    log::info!(
+        "check names: games read and saved, {:.1} s since the start",
+        clock.elapsed().as_secs_f64()
+    );
     result.stopped = cancel.load(Ordering::Relaxed)
         || reports
             .iter()
