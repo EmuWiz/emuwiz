@@ -580,6 +580,26 @@ pub(super) fn second_copy(state: &RuleState, row: &RuleRow) -> bool {
             .any(|other| other.source == dest && other.current == file && unchanged(other))
 }
 
+/// The games shown (system and filter) that a check can still help: not
+/// ready, not left out, not title only (ScummVM, collections, 7z/RAR) and
+/// with a check state, so a stored "no catalogue could settle it" counts too.
+/// Missing files are never rows.
+pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
+    state
+        .listed()
+        .into_iter()
+        .map(|index| &state.rows[index])
+        .filter(|row| {
+            row.preview.is_err()
+                && !unchanged(row)
+                && !keeps_name(row)
+                && !state.excluded.contains(&row.source)
+                && catalogue_route::state_of(state, row).is_some()
+        })
+        .map(|row| row.source.clone())
+        .collect()
+}
+
 /// Which of the two check pills a row belongs to.
 pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) -> bool {
     use archivefs_core::dat::game_check::CheckState;

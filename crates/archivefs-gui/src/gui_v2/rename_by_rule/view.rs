@@ -453,6 +453,19 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
+        // Check Again for what is shown, also after a check that settled
+        // nothing (owner 2026-12-28).
+        let again = super::check_again_paths(state);
+        if !again.is_empty()
+            && page_kit::secondary_button(ui, &format!("Check again ({})", again.len()))
+                .on_hover_text(
+                    "Checks the games shown here that are not ready against your catalogues \
+                     again, also those an earlier check could not settle. Nothing is renamed.",
+                )
+                .clicked()
+        {
+            state.why_asked = Some(super::why_not_ready::WhyAction::Check(again));
+        }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
             wrap_before(ui, 220.0);
