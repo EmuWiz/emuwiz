@@ -27,8 +27,8 @@ use super::assets::{
     AssetCache, AssetDownloader, DownloadError, DownloadQueue, DownloadQueueState,
 };
 use super::evidence::{
-    CandidateIdentity, GameEvidence, GameKey, HELD_BEFORE_AUTOMATIC, MatchBasis, MatchDecision,
-    decide, same_title,
+    CandidateIdentity, GameEvidence, GameKey, HELD_BEFORE_AUTOMATIC, HELD_FILE_NAME, MatchBasis,
+    MatchDecision, decide, same_title,
 };
 use super::policy::{ProviderPolicy, ScrapeMode};
 use super::provider::{ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery};
@@ -378,7 +378,9 @@ impl<'a> Scraper<'a> {
             let needs_lookup = match &stored_state {
                 Some(state) if state.is_used() => refresh,
                 Some(RecordState::Suggested { reason })
-                    if HELD_BEFORE_AUTOMATIC.contains(&reason.as_str()) =>
+                    if HELD_BEFORE_AUTOMATIC.contains(&reason.as_str())
+                        || (reason == HELD_FILE_NAME
+                            && (evidence.verified.is_some() || evidence.send_unverified_name)) =>
                 {
                     true
                 }
@@ -567,18 +569,24 @@ impl<'a> Scraper<'a> {
             // verification. IGDB confirms the platform and must have one
             // record of the title; SteamGridDB has no platforms and offers a
             // title only when exactly one of its games has it.
+            let titled = candidate
+                .title
+                .as_deref()
+                .is_some_and(|title| same_title(evidence, title));
             if matches!(decision, MatchDecision::Suggestion { .. })
-                && candidate
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| same_title(evidence, title))
                 && match (provider, basis) {
                     (Provider::Igdb, MatchBasis::TitlePlatform) => {
-                        one_namesake
+                        titled
+                            && one_namesake
                             && evidence.platform.is_some()
                             && candidate.platform == evidence.platform
                     }
-                    (Provider::SteamGridDb, MatchBasis::TitleOnly) => true,
+                    (Provider::SteamGridDb, MatchBasis::TitleOnly) => titled,
+                    // The picture address is the file's own name in the
+                    // platform's folder, and the person asked for that.
+                    (Provider::LibretroThumbnails, MatchBasis::VerifiedNamePlatform) => {
+                        evidence.send_unverified_name && evidence.platform.is_some()
+                    }
                     _ => false,
                 }
             {

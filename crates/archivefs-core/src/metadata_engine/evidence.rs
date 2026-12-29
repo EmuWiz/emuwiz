@@ -280,8 +280,7 @@ pub fn decide(evidence: &GameEvidence, candidate: &CandidateIdentity<'_>) -> Mat
                 MatchDecision::Accepted
             } else {
                 MatchDecision::Suggestion {
-                    reason: "matched by file name; the game is not verified against a catalogue"
-                        .to_string(),
+                    reason: HELD_FILE_NAME.to_string(),
                 }
             }
         }
@@ -330,6 +329,12 @@ pub const HELD_BEFORE_AUTOMATIC: [&str; 2] = [
     "same title, but the game is not verified against a catalogue",
     "found by title only; the provider cannot tell platforms apart",
 ];
+
+/// Why a libretro picture name built from an unverified file name was held.
+/// It is asked about again once that name may be used: the game is verified,
+/// or the person asked for the search by file name.
+pub const HELD_FILE_NAME: &str =
+    "matched by file name; the game is not verified against a catalogue";
 
 /// Whether `title` is this game's own title, by [`title_key`]: its verified
 /// name or, without one, its local title.

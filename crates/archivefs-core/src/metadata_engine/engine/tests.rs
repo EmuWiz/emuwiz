@@ -298,7 +298,7 @@ fn a_refresh_asks_again_but_keeps_corrections_and_confirmed_suggestions() {
     let guess = Fake::new(Provider::SteamGridDb, GENRE, &[], |_| {
         ScrapeOutcome::Found(vec![candidate(
             MatchBasis::TitleOnly,
-            "Super Mario World",
+            "Super Mario World Deluxe",
             &[(MetadataField::Genre, "Guessed genre")],
         )])
     });
@@ -991,7 +991,7 @@ fn a_confirmed_game_and_its_artwork_survive_a_later_answer_for_another_game() {
                     url: format!("{origin}{picture}"),
                     region: None,
                 }],
-                ..candidate(basis, "Super Mario World", &[])
+                ..candidate(basis, "Super Mario World Deluxe", &[])
             }])
         }
     });
@@ -1952,4 +1952,33 @@ fn a_match_held_by_an_earlier_version_is_asked_about_once_more() {
     scrape_genre(&fixture, &igdb, &evidence);
     scrape_genre(&fixture, &igdb, &evidence);
     assert_eq!(igdb.calls(), 1);
+}
+
+#[test]
+fn a_held_file_name_match_is_used_once_the_name_may_be_used() {
+    let fixture = Fixture::new(&["libretro-thumbnails"]);
+    let libretro = Fake::new(Provider::LibretroThumbnails, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![ProviderCandidate {
+            title: None,
+            ..candidate(MatchBasis::VerifiedNamePlatform, "", &[])
+        }])
+    });
+    let mut evidence = game("/games/smw.sfc");
+    scrape_genre(&fixture, &libretro, &evidence);
+    let used = |fixture: &Fixture, evidence: &GameEvidence| {
+        fixture.store.load(&evidence.key).unwrap().providers[&Provider::LibretroThumbnails]
+            .state
+            .is_used()
+    };
+    assert!(!used(&fixture, &evidence));
+    // Still not verified and not asked for: it stays held, without a lookup.
+    scrape_genre(&fixture, &libretro, &evidence);
+    assert_eq!(libretro.calls(), 1);
+    evidence.verified = Some(VerifiedName {
+        name: "Super Mario World (USA)".to_string(),
+        source: "No-Intro".to_string(),
+    });
+    scrape_genre(&fixture, &libretro, &evidence);
+    assert!(used(&fixture, &evidence));
+    assert_eq!(libretro.calls(), 2);
 }
