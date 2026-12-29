@@ -87,7 +87,8 @@ fn play(folder: &str, system: &str) -> String {
     );
     assert!(args.iter().all(|arg| Path::new(arg) != game), "{args:?}");
     text.lines()
-        .find_map(|line| line.strip_prefix("offered: "))
+        // (The test runner's own words can stand before it on the line.)
+        .find_map(|line| line.split_once("offered: ").map(|(_, offered)| offered))
         .expect("the child says how Play was offered")
         .to_string()
 }
