@@ -19,7 +19,10 @@ use super::assets::{AssetCache, AssetDownloader, DownloadQueue};
 use super::engine::Scraper;
 use super::http::UreqEngineTransport;
 use super::keys::{ProviderKey, load_provider_key_files};
-use super::limiter::{LimitedEngineTransport, Priority, RequestLimiter, RoutedEngineTransport};
+use super::limiter::{
+    LimitedEngineTransport, LimitedHasheousTransport, Priority, RequestLimiter,
+    RoutedEngineTransport,
+};
 use super::policy::{ProviderPolicy, load_policy};
 use super::provider::ScrapeProvider;
 use super::providers::hasheous::HasheousBridge;
@@ -98,7 +101,8 @@ pub fn with_engine<R>(
         )
     };
 
-    let hasheous_transport = HasheousUreq::default();
+    let hasheous_transport =
+        LimitedHasheousTransport::new(HasheousUreq::default(), limiter.clone(), settings.priority);
     let hasheous_key = optional_hasheous_key(key_files.hasheous_key_file.as_deref(), note);
     let hasheous = HasheousBridge::new(&hasheous_transport).with_client_key(hasheous_key);
     let thumbnails = LibretroThumbnails;
