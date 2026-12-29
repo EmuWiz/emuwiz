@@ -383,3 +383,27 @@ fn a_disc_set_appears_without_the_database_snapshot_and_a_link_only_navigates() 
     );
     assert!(visible_text(&launched, "Fixture (Disc 2)"));
 }
+
+#[test]
+fn a_system_read_from_the_file_is_not_said_to_come_from_its_location() {
+    use crate::gui_v2::game_detail_facts::{Sources, facts};
+    for (source, said) in [
+        (
+            archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE,
+            "The disc image in the ZIP is an Xbox 360 one",
+        ),
+        ("header_identity", "Worked out from the file's own header"),
+        (
+            "archive_member_structure",
+            "Worked out from the files in the ZIP",
+        ),
+        (archivefs_core::ROMM_PLATFORM_SOURCE, "From RomM"),
+        ("folder_name_auto", "Worked out from the file's location"),
+    ] {
+        let mut row = archive(7, "Fixture", Some("Xbox360"));
+        row.platform_source = Some(source.into());
+        let game = Game::from_archive(row);
+        let system = facts(&game, Sources::default()).remove(0);
+        assert_eq!(system.note.as_deref(), Some(said));
+    }
+}

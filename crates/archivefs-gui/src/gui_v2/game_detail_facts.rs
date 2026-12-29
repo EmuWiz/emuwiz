@@ -276,11 +276,17 @@ fn system(game: &Game, sources: Sources<'_>) -> Fact {
         return plain("System", game.platform.clone(), confirmed);
     }
     let note = game.archive.platform_source.as_deref().map(|source| {
-        if source == MANUAL_PLATFORM_SOURCE {
-            "Set by you".to_string()
-        } else {
-            "Worked out from the file's location".to_string()
+        match source {
+            MANUAL_PLATFORM_SOURCE => "Set by you",
+            archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE => {
+                "The disc image in the ZIP is an Xbox 360 one"
+            }
+            "header_identity" => "Worked out from the file's own header",
+            "archive_member_structure" => "Worked out from the files in the ZIP",
+            archivefs_core::ROMM_PLATFORM_SOURCE => "From RomM",
+            _ => "Worked out from the file's location",
         }
+        .to_string()
     });
     plain("System", game.platform.clone(), note)
 }
