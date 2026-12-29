@@ -8078,8 +8078,28 @@ impl DatSourcesPageState {
                 any = true;
             }
         }
-        if any && self.save_checked(&next).is_ok() {
+        if !any {
+            return;
+        }
+        // The same rule as a Save: a check that found a catalogue changed
+        // lets every game decided by its older contents be looked at again.
+        let stale_sources = next
+            .entries()
+            .iter()
+            .filter(|after| {
+                self.saved
+                    .get(&after.id)
+                    .is_some_and(|before| source_requires_dat_identity_stale_mark(before, after))
+            })
+            .map(|after| after.id.clone())
+            .collect::<Vec<_>>();
+        let signalled = self.identity_enrichment_generation;
+        if self.save_checked(&next).is_ok() {
             self.take_saved(next);
+            if !stale_sources.is_empty() {
+                self.signal_identification_since(signalled);
+            }
+            self.mark_results_stale(&stale_sources);
         }
     }
 

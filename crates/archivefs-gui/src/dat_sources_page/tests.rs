@@ -10716,7 +10716,7 @@ mod persist_expected_inventory {
     }
 
     #[test]
-    fn any_other_save_failure_shows_its_real_cause_on_the_result_line() {
+    fn any_other_save_failure_keeps_its_real_cause_in_the_technical_details() {
         let report = report(DatHealthState::Valid, "no-intro-nes");
         let mut result = DatSaveResult::validation(&report);
         result.failed(
@@ -10728,10 +10728,11 @@ mod persist_expected_inventory {
         );
         assert!(
             result
-                .explanation
-                .contains("no such table: dat_expected_entries"),
-            "{}",
-            result.explanation
+                .technical_details
+                .iter()
+                .any(|detail| detail.contains("no such table: dat_expected_entries")),
+            "{:?}",
+            result.technical_details
         );
     }
 
