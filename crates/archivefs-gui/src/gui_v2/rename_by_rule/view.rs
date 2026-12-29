@@ -1856,7 +1856,7 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
             "No rule is entered yet, so there are no new names. Type it above, or use the catalogue names."
                 .to_owned()
         }
-        (0, 0) => kept_names(state).map_or_else(
+        (0, 0) => state.memoised("kept".to_owned(), || kept_names(state)).map_or_else(
             || "Nothing is waiting to be renamed.".to_owned(),
             |[line, _]| line,
         ),
