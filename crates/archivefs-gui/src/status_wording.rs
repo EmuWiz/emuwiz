@@ -144,8 +144,12 @@ pub(crate) fn format_scan_completion(summary: &ScanPersistSummary) -> String {
         skipped_lines(&summary.counts),
         summary.counts.errors_count,
     ) + &archivefs_core::library_actions::palm_data_line(summary)
+        .into_iter()
+        .chain(archivefs_core::amiga_system_rom::scan_line(
+            summary.amiga_system_roms,
+        ))
         .map(|line| format!("\n{line}"))
-        .unwrap_or_default()
+        .collect::<String>()
         + &scummvm_scan_lines(&summary.scummvm)
             .into_iter()
             .map(|line| format!("\n{line}"))
