@@ -113,6 +113,8 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let mut policy = ProviderPolicy::default();
         policy.set_order_from_slugs(order).unwrap();
+        // These tests are about the engine, not the owner's agreement.
+        policy.consented.insert(Provider::Hasheous);
         Self {
             store: MetadataStore::new(root.path()),
             assets: AssetCache::new(root.path()),
@@ -1800,4 +1802,38 @@ fn a_linked_game_outside_the_game_folders_is_not_asked_about_until_authorised() 
     crate::scan_links::set_test_grants(None);
     assert_eq!(report.steps[0].1, ProviderStep::NotFound);
     assert_eq!(provider.calls(), 1);
+}
+
+/// A provider that is sent checksums is not asked until the owner agreed,
+/// and the report says why instead of staying silent.
+#[test]
+fn a_hash_service_is_not_asked_before_the_owner_agrees() {
+    let mut fixture = Fixture::new(&["hasheous"]);
+    fixture.policy.consented.clear();
+    let bridge = Fake::new(Provider::Hasheous, GENRE, &[], |_| {
+        panic!("no request may be made without the owner's agreement")
+    });
+    let scraper = fixture.scraper(vec![&bridge]);
+    let report = scraper
+        .scrape_game(
+            &game("/games/a.sfc"),
+            &KnownFacts::default(),
+            &fields_only(GENRE),
+            1_000,
+            None,
+        )
+        .unwrap();
+    let step = &report
+        .steps
+        .iter()
+        .find(|(provider, _)| *provider == Provider::Hasheous)
+        .expect("a step is reported")
+        .1;
+    match step {
+        ProviderStep::NotApplicable { detail } => {
+            assert!(detail.contains("waiting for your agreement"), "{detail}");
+            assert!(detail.contains("checksums"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

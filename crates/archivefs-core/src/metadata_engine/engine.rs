@@ -336,6 +336,18 @@ impl<'a> Scraper<'a> {
                 report.cancelled = true;
                 break;
             }
+            if self.policy.awaits_consent(provider) {
+                report.steps.push((
+                    provider,
+                    ProviderStep::NotApplicable {
+                        detail: format!(
+                            "waiting for your agreement. {}",
+                            super::policy::library_information_sent(provider).unwrap_or_default()
+                        ),
+                    },
+                ));
+                continue;
+            }
             if provider != Provider::Romm
                 && let Some(reason) = &not_online
             {

@@ -53,6 +53,25 @@ pub struct ProviderPolicy {
     /// Empty means no preference.
     #[serde(default)]
     pub regions: Vec<String>,
+    /// Providers the owner has agreed may be sent information about their
+    /// library (see [`library_information_sent`]). Empty means none.
+    #[serde(default)]
+    pub consented: BTreeSet<Provider>,
+}
+
+/// What a provider is sent about the owner's library, in plain words, or
+/// `None` when it receives nothing from the library (a game's title typed in
+/// by the person, a local cache, or an id it already gave). A provider with a
+/// statement is asked only after the owner agreed to exactly that.
+pub fn library_information_sent(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Hasheous => Some(
+            "Sends the checksums (CRC, MD5 and SHA-1) of your game files to Hasheous, a \
+             community service, to find out which game each file is. It does not send file \
+             names or folders.",
+        ),
+        _ => None,
+    }
 }
 
 fn default_not_found_days() -> u32 {
@@ -67,6 +86,7 @@ impl Default for ProviderPolicy {
             mode: ScrapeMode::MissingOnly,
             not_found_days: DEFAULT_NOT_FOUND_DAYS,
             regions: Vec::new(),
+            consented: BTreeSet::new(),
         }
     }
 }
@@ -90,6 +110,8 @@ impl ProviderPolicy {
         self.order = order;
         self.disabled
             .retain(|provider| SCRAPE_PROVIDERS.contains(provider));
+        self.consented
+            .retain(|provider| library_information_sent(*provider).is_some());
         self
     }
 
@@ -101,6 +123,12 @@ impl ProviderPolicy {
             .into_iter()
             .filter(|provider| !self.disabled.contains(provider))
             .collect()
+    }
+
+    /// Whether this provider must not be asked yet: it is sent information
+    /// about the library and the owner has not agreed to that.
+    pub fn awaits_consent(&self, provider: Provider) -> bool {
+        library_information_sent(provider).is_some() && !self.consented.contains(&provider)
     }
 
     /// Replaces the order from provider slugs, highest priority first.
@@ -178,6 +206,21 @@ mod tests {
         assert_eq!(policy.order[0], Provider::TheGamesDb);
         assert_eq!(policy.order.len(), SCRAPE_PROVIDERS.len());
         assert!(!policy.order.contains(&Provider::Local));
+    }
+
+    #[test]
+    fn a_provider_that_is_sent_checksums_waits_for_the_owners_agreement() {
+        let mut policy = ProviderPolicy::default();
+        assert!(policy.awaits_consent(Provider::Hasheous));
+        assert!(!policy.awaits_consent(Provider::Romm));
+        assert!(!policy.awaits_consent(Provider::SteamGridDb));
+        let statement = library_information_sent(Provider::Hasheous).unwrap();
+        assert!(statement.contains("checksums") && statement.contains("does not send file"));
+        policy.consented.insert(Provider::Hasheous);
+        assert!(!policy.awaits_consent(Provider::Hasheous));
+        // An old policy file has no such field: nobody has agreed.
+        let old: ProviderPolicy = serde_json::from_str("{\"order\":[]}").unwrap();
+        assert!(old.awaits_consent(Provider::Hasheous));
     }
 
     #[test]
