@@ -794,6 +794,24 @@ mod tests {
         )
     }
 
+    #[test]
+    fn an_msx_cartridge_chosen_by_the_person_is_allowed_on_the_unverified_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game (Japan).mx1");
+        std::fs::write(
+            &path,
+            vec![0x41u8, 0x42, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+        for (source, what) in [(MANUAL, "chosen"), (FOLDER, "folder")] {
+            let outcome = resolve5(&path, "MSX", source, None, None);
+            assert!(
+                matches!(outcome, Outcome::Allowed(..)),
+                "{what}: {outcome:?}"
+            );
+        }
+    }
+
     const FOLDER: Option<&str> = Some("folder_alias");
     const MANUAL: Option<&str> = Some(archivefs_core::MANUAL_PLATFORM_SOURCE);
 

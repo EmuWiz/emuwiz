@@ -3144,18 +3144,32 @@ impl ReadinessSources<'_> {
                 &content,
                 focused,
             );
+            // openMSX likewise opens a one-cartridge MSX or MSX2 ZIP as it is.
+            let openmsx_zip = crate::emulator_setup::openmsx_zip::stages_zipped_msx_cartridge(
+                &identity_status,
+                &content,
+                focused,
+            );
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
                     archivefs_core::launch::LaunchTarget::Standalone { .. }
-                ) && !(mesen_zip
+                ) && !(openmsx_zip
                     && matches!(
                         candidate.target,
                         archivefs_core::launch::LaunchTarget::Standalone {
-                            adapter_id: "mesen",
+                            adapter_id: "openmsx",
                             ..
                         }
                     ))
+                    && !(mesen_zip
+                        && matches!(
+                            candidate.target,
+                            archivefs_core::launch::LaunchTarget::Standalone {
+                                adapter_id: "mesen",
+                                ..
+                            }
+                        ))
                     && !(stella_zip
                         && matches!(
                             candidate.target,

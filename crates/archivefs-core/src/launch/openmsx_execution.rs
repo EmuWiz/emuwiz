@@ -160,14 +160,36 @@ pub fn preflight_openmsx_launch(
         .selected_content_path
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected_extension))
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case(expected_extension)
+                || extension.eq_ignore_ascii_case("rom")
+                || extension.eq_ignore_ascii_case("zip")
+        })
     {
         return Err(error(
             OpenMsxLaunchPreflightErrorKind::ContentFormatUnsupported,
-            format!("only direct .{expected_extension} cartridges are supported"),
+            format!("only direct .{expected_extension} .rom or .zip cartridges are supported"),
         ));
     }
-    if crate::archive_kind(&request.selected_content_path).is_some_and(|kind| kind.is_mount_input())
+    let is_zip = request
+        .selected_content_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    if is_zip {
+        // openMSX reads the ZIP itself; it must hold exactly one cartridge ROM.
+        if crate::zip_cartridge_stage::zip_cartridge_member_fits(
+            &request.selected_content_path,
+            &request.expected_platform_id,
+        ) != Some(true)
+        {
+            return Err(error(
+                OpenMsxLaunchPreflightErrorKind::ContentFormatUnsupported,
+                "the ZIP does not hold exactly one MSX cartridge ROM; extract the game you want next to it",
+            ));
+        }
+    } else if crate::archive_kind(&request.selected_content_path)
+        .is_some_and(|kind| kind.is_mount_input())
     {
         return Err(error(
             OpenMsxLaunchPreflightErrorKind::ContentFormatUnsupported,

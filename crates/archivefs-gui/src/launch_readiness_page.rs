@@ -3070,7 +3070,7 @@ fn openmsx_refusal_text(error: &archivefs_core::launch::OpenMsxLaunchPreflightEr
             "The cartridge changed after it was checked. Recheck identity and readiness before playing.".into()
         }
         K::ContentFormatUnsupported => {
-            "openMSX launch supports direct .mx1 cartridges for MSX and .mx2 cartridges for MSX2. Tape, disk, generic ROM and archive inputs stay blocked.".into()
+            "openMSX starts .mx1 / .mx2 or plain .rom cartridges, and a ZIP that holds exactly one cartridge ROM. Tape and disk images, and ZIPs with several files, stay blocked.".into()
         }
         K::IdentityUnresolved | K::IdentityMismatch => {
             "The current file no longer verifies as the same MSX game. Recheck its identity before playing.".into()
@@ -3443,14 +3443,30 @@ impl StandaloneLaunchRequest {
                     .map(StandaloneProcess::FsUaeIpfZip)
             }
             Self::OpenMsx(r, roots) => {
-                let report = crate::selected_evidence_page::gather_selected_evidence_fast(
-                    &r.selected_content_path,
-                    Some(&r.expected_platform_id),
-                )
-                .map_err(|error| format!("openMSX identity could not be rechecked: {error}"))?;
-                let (identity, _) = archivefs_core::launch::canonical_identity_from_game_report(
-                    &report.game_identity_report,
-                );
+                // A launch-only (unverified) key is re-derived from the file
+                // itself; a verified one is re-checked against the catalogue.
+                let identity = if archivefs_core::launch::unverified_media::is_unverified_key(
+                    &r.expected_game_key,
+                ) {
+                    archivefs_core::launch::unverified_media::platform_media_identity_fresh(
+                        &r.selected_content_path,
+                        &r.expected_platform_id,
+                    )
+                    .map_or(
+                        CanonicalIdentityStatus::Unknown,
+                        CanonicalIdentityStatus::Resolved,
+                    )
+                } else {
+                    let report = crate::selected_evidence_page::gather_selected_evidence_fast(
+                        &r.selected_content_path,
+                        Some(&r.expected_platform_id),
+                    )
+                    .map_err(|error| format!("openMSX identity could not be rechecked: {error}"))?;
+                    archivefs_core::launch::canonical_identity_from_game_report(
+                        &report.game_identity_report,
+                    )
+                    .0
+                };
                 preflight_and_launch_openmsx(&r, &roots, &identity)
                     .map(StandaloneProcess::OpenMsx)
                     .map_err(|error| match error {
@@ -7344,6 +7360,8 @@ fn standalone_container_allowed(adapter_id: &str, container: Option<LaunchContai
     match container {
         Some(LaunchContainerKind::PlainFile) => true,
         Some(LaunchContainerKind::CueBin) => adapter_id == "duckstation",
+        // openMSX reads a ZIP cartridge itself (checked again at launch).
+        Some(LaunchContainerKind::Archive) => adapter_id == "openmsx",
         _ => false,
     }
 }
@@ -7398,6 +7416,25 @@ pub(crate) fn standalone_status_allows_request(candidate: &LaunchCandidate) -> b
     }
     if candidate.warnings.is_empty() {
         return candidate.readiness == LaunchReadiness::Ready;
+    }
+    if matches!(
+        candidate.target,
+        LaunchTarget::Standalone {
+            adapter_id: "openmsx",
+            ..
+        }
+    ) {
+        // An MSX game the catalogue has not verified starts exactly as the
+        // other systems' unverified games do (owner decision 2026-11-09,
+        // ORACLE 2026-12-29): the "game not identified" warning stays visible,
+        // nothing is recorded as identity.
+        return matches!(
+            candidate.readiness,
+            LaunchReadiness::Ready | LaunchReadiness::ReadyWithWarnings
+        ) && candidate
+            .warnings
+            .iter()
+            .all(|warning| warning.kind == LaunchWarningKind::IdentityUnverified);
     }
     matches!(
         candidate.target,
