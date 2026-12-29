@@ -5296,6 +5296,15 @@ impl App {
                 super::vmu_window::settings(ui);
             },
         );
+        collapsible_section(
+            ui,
+            "settings_naming",
+            "Name my games by",
+            false,
+            &mut |ui| {
+                super::naming_settings::show(ui, &mut self.naming);
+            },
+        );
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {
             super::play_history_settings::show(ui, &mut self.play_history);
         });

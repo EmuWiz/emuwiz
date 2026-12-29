@@ -260,6 +260,7 @@ fn saved_checks_map_to_honest_groups() {
     use archivefs_core::VerifiedDatName as V;
     let evidence = |name, current| archivefs_core::VerifiedDatEvidence {
         name,
+        note: None,
         raw_sha1: None,
         has_current_check: current,
     };

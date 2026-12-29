@@ -222,6 +222,7 @@ mod installed_game_guard_tests;
 mod keep_progress_view;
 mod kept_copies;
 mod mods_patches;
+mod naming_settings;
 mod nav_groups;
 mod page_memory;
 mod play_history_settings;
@@ -838,6 +839,7 @@ pub(super) struct App {
     recently_played: recently_played::State,
     /// Settings: the play-history switch and "Clear play history".
     play_history: play_history_settings::State,
+    naming: naming_settings::State,
     /// Settings: how zipped discs are played, and their kept copies.
     disc_play: disc_play_settings::State,
     canonical_organisation_generation: u64,
@@ -1078,6 +1080,7 @@ impl App {
             link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
+            naming: Default::default(),
             disc_play: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),

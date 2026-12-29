@@ -5,6 +5,8 @@ use crate::dat::configured_catalogues::ConfiguredCatalogue;
 use crate::dat::library_identity_summary::{
     DatProvenanceFreshness, DatVerificationState, DiscFileState,
 };
+use crate::dat::model::DatEcosystem;
+use crate::dat::naming_preference::NamesBy;
 
 #[derive(Debug, Default)]
 pub struct CurrentLibraryDatEvidence {
@@ -1260,6 +1262,10 @@ pub struct SavedDatNameRow {
     pub same_kind: bool,
     /// What the file is called now, without its extension.
     pub file_stem: Option<String>,
+    /// Whose names the person wants for this game's system.
+    pub names_by: crate::dat::naming_preference::NamesBy,
+    /// What other catalogues that matched the same contents call it.
+    pub also_listed_as: Vec<crate::dat::library_identity_summary::CatalogueListing>,
 }
 
 /// What other catalogues call the contents of one saved match, and the very
@@ -1332,6 +1338,19 @@ pub struct DatName {
     pub game_name: String,
     pub dat_source_id: String,
     pub through_archive_member: bool,
+    /// The person's choice of names could not be followed: which list named
+    /// the game instead.
+    pub note: Option<String>,
+    /// The name is another catalogue's, recorded with the saved match.
+    pub recorded_from: Option<RecordedFrom>,
+}
+
+/// Where a name comes from that was recorded beside a saved match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedFrom {
+    pub catalogue: String,
+    /// The name the saved match itself gives.
+    pub saved_stem: String,
 }
 
 /// What the saved checks say about one item's name: the single rule for every
@@ -1447,9 +1466,21 @@ fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
             None => D::None,
         };
     }
+    // A title the person chose for this one game goes before the choice for
+    // its whole system.
+    let names_by = match named[0].0.person_choice {
+        true => NamesBy::Automatic,
+        false => named[0].0.names_by,
+    };
+    if names_by == NamesBy::KeepMine {
+        return D::NotUsable(crate::dat::naming_preference::KEEPS_YOUR_NAMES.into());
+    }
+    let preferred = preferred_name(&named, names_by, proved);
     // All of them have to agree; then a proved one names the file.
     let chosen = match choose(false).and_then(|_| choose(proved)) {
         Ok(chosen) => chosen,
+        // Only the order of the lists was open, and the person has said it.
+        Err(NoOneName::EqualRank) if preferred.is_some() => 0,
         Err(why) => {
             let why = match why {
                 NoOneName::Differ => "catalogues disagree on the name",
@@ -1469,13 +1500,32 @@ fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
     let chosen = named
         .iter()
         .position(|(row, _, _, stem)| {
-            (!proved || row.status == S::Current)
+            preferred.is_none()
+                && (!proved || row.status == S::Current)
                 && row.exact
                 && row.file_stem.as_deref() == Some(stem)
                 && crate::dat::release_names::only_a_number_apart(stem, &named[chosen].3)
         })
         .unwrap_or(chosen);
+    let chosen = preferred.as_ref().map_or(chosen, |name| name.index);
     let (row, rom, game, stem) = &named[chosen];
+    let note = (names_by != NamesBy::Automatic && preferred.is_none()).then(|| {
+        format!(
+            "{} has no single name for this game, so the name of another catalogue is suggested",
+            names_by.label()
+        )
+    });
+    let mut recorded_from = None;
+    let (stem, game) = match preferred.and_then(|name| name.listed) {
+        Some((listing, listed_stem)) => {
+            recorded_from = Some(RecordedFrom {
+                catalogue: listing.catalogue.clone(),
+                saved_stem: stem.clone(),
+            });
+            (listed_stem, listing.name.clone())
+        }
+        None => (stem.clone(), game.clone()),
+    };
     // The file keeps its own extension: any catalogue that lists this kind of
     // file will do for that.
     let kind = |name: &str| {
@@ -1491,11 +1541,13 @@ fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
         _ => rom.clone(),
     };
     let name = DatName {
-        stem: stem.clone(),
+        stem,
         rom_name,
-        game_name: game.clone(),
+        game_name: game,
         dat_source_id: row.dat_source_id.clone(),
         through_archive_member: named.iter().any(|(row, ..)| row.through_archive_member),
+        note,
+        recorded_from,
     };
     if proved {
         D::Proved(name)
@@ -1504,14 +1556,86 @@ fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
     }
 }
 
+/// A saved match with its listed file, its game and the file name they give.
+type NamedRow<'a> = (&'a SavedDatNameRow, String, String, String);
+
+/// The name of the list the person prefers.
+struct Preferred<'a> {
+    /// The saved match it belongs to.
+    index: usize,
+    /// Set when that list's name was only recorded beside the match.
+    listed: Option<(
+        &'a crate::dat::library_identity_summary::CatalogueListing,
+        String,
+    )>,
+}
+
+/// The preferred list's name for a file, only from matches by SHA-1 or
+/// SHA-256 and, when one of them is proved, only from proved ones.
+fn preferred_name<'a>(
+    named: &[NamedRow<'a>],
+    names_by: NamesBy,
+    proved: bool,
+) -> Option<Preferred<'a>> {
+    use crate::dat::naming_preference::Listed;
+    let usable = |row: &SavedDatNameRow| {
+        row.exact && (!proved || row.status == SavedDatEvidenceStatus::Current)
+    };
+    let mut all: Vec<(Option<DatEcosystem>, String, Preferred<'a>)> = Vec::new();
+    for (index, (row, _, _, stem)) in named.iter().enumerate() {
+        if usable(row) {
+            let own = Preferred {
+                index,
+                listed: None,
+            };
+            all.push((row.ecosystem, stem.clone(), own));
+        }
+    }
+    for (index, (row, ..)) in named.iter().enumerate() {
+        let row: &'a SavedDatNameRow = *row;
+        if !usable(row) {
+            continue;
+        }
+        let whole = row.through_archive_member || row.loose_disc;
+        for listing in &row.also_listed_as {
+            let file = listing.file.as_deref().filter(|_| !whole);
+            let stem = file_stem_for(&listing.name, file);
+            if stem.contains(['/', '\\']) {
+                continue;
+            }
+            let recorded = Preferred {
+                index,
+                listed: Some((listing, stem.clone())),
+            };
+            all.push((listing.provider, stem, recorded));
+        }
+    }
+    let names: Vec<_> = all
+        .iter()
+        .map(|(provider, name, _)| Listed {
+            provider: *provider,
+            name,
+        })
+        .collect();
+    let picked = names_by.pick(&names)?;
+    Some(all.swap_remove(picked).2)
+}
+
 /// [`decide_dat_name`] for a rename that needs a proved name.
 pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
-    match decide_dat_name(rows) {
+    verified_name(decide_dat_name(rows))
+}
+
+fn verified_name(decision: DatNameDecision) -> VerifiedDatName {
+    match decision {
         DatNameDecision::None => VerifiedDatName::None,
         DatNameDecision::Proved(name) => VerifiedDatName::Usable {
             rom_name: name.rom_name,
             game_name: name.game_name,
-            dat_source_id: name.dat_source_id,
+            // Shown as where the name is from: the list that has this name.
+            dat_source_id: name
+                .recorded_from
+                .map_or(name.dat_source_id, |from| from.catalogue),
             through_archive_member: name.through_archive_member,
         },
         DatNameDecision::Recheck(_) => VerifiedDatName::NotUsable(
@@ -1720,6 +1844,13 @@ fn judge_name_row(
             file_stem: path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned()),
+            // The choice travels with every list, so any of them tells it.
+            names_by: catalogues
+                .values()
+                .next()
+                .map(|list| list.naming.for_system(platform.as_deref()))
+                .unwrap_or_default(),
+            also_listed_as: saved.also_listed_as.clone(),
         },
         raw_sha1,
     )))
@@ -1730,6 +1861,8 @@ fn judge_name_row(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDatEvidence {
     pub name: VerifiedDatName,
+    /// Which list named it when the person's choice of names could not.
+    pub note: Option<String>,
     /// Set only when `name` is usable and every current row records the same
     /// raw SHA-1 (lower-case hex). Absent: the item needs verification.
     pub raw_sha1: Option<String>,
@@ -1794,6 +1927,7 @@ impl Database {
                         archive_id,
                         VerifiedDatEvidence {
                             name: VerifiedDatName::NotUsable(UNREADABLE_SAVED_CHECK.into()),
+                            note: None,
                             raw_sha1: None,
                             has_current_check: false,
                         },
@@ -1801,7 +1935,12 @@ impl Database {
                 };
                 let name_rows: Vec<SavedDatNameRow> =
                     rows.iter().map(|(row, _)| row.clone()).collect();
-                let name = decide_verified_dat_name(&name_rows);
+                let decision = decide_dat_name(&name_rows);
+                let note = match &decision {
+                    DatNameDecision::Proved(name) => name.note.clone(),
+                    _ => None,
+                };
+                let name = verified_name(decision);
                 let mut current = rows
                     .iter()
                     .filter(|(row, _)| row.status == SavedDatEvidenceStatus::Current)
@@ -1818,6 +1957,7 @@ impl Database {
                     archive_id,
                     VerifiedDatEvidence {
                         name,
+                        note,
                         raw_sha1,
                         has_current_check,
                     },

@@ -287,11 +287,28 @@ fn agreed_candidate(
         D::NotUsable(why) if why == crate::database::SOFTWARE_LIST_NAMES_NO_FILE => {
             return Err(why);
         }
+        D::NotUsable(why) if why == crate::dat::naming_preference::KEEPS_YOUR_NAMES => {
+            return Err(why);
+        }
         D::None | D::Open(_) | D::NotUsable(_) => return Err(NO_VERIFIED_NAME.into()),
     };
     let found = candidates.iter();
-    let mut found = found.filter(|one| one.stem == name.stem && one.status == status);
-    found.next().cloned().ok_or_else(|| NO_VERIFIED_NAME.into())
+    let saved_stem = match &name.recorded_from {
+        Some(from) => &from.saved_stem,
+        None => &name.stem,
+    };
+    let mut found = found.filter(|one| one.stem == *saved_stem && one.status == status);
+    let mut one = found.next().cloned().ok_or(NO_VERIFIED_NAME)?;
+    // Another catalogue's name for the very contents this match proved.
+    if let Some(from) = &name.recorded_from {
+        check_stem(&name.stem).map_err(|_| NO_VERIFIED_NAME)?;
+        one.label = format!("catalogue {}", from.catalogue);
+        one.stem = name.stem;
+    }
+    if let Some(note) = name.note {
+        one.label = format!("{} ({note})", one.label);
+    }
+    Ok(one)
 }
 
 /// Reads the file again (on a worker) and, when it is still what the
@@ -887,7 +904,7 @@ fn preview_by_rule_streaming_inner(
         {
             marks.insert(game.path.clone(), mark);
         }
-        let candidates = id
+        let mut candidates = id
             .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
             .unwrap_or_default();
         // Asked without a candidate too, for the reason: only a software list
@@ -900,6 +917,12 @@ fn preview_by_rule_streaming_inner(
                 Err(error) => Err(format!("The saved check could not be read ({error})")),
             },
         };
+        // The preferred list's name is offered like the others.
+        if let Ok(one) = &agreed
+            && !candidates.iter().any(|other| other.stem == one.stem)
+        {
+            candidates.push(one.clone());
+        }
         // A game that was checked and could not be settled is not "waiting for
         // a check": checking it again cannot change the answer.
         let agreed = match (agreed, id) {

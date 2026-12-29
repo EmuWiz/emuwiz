@@ -94,6 +94,8 @@ fn row(source: &str, status: Status, verdict: &str, rom: Option<&str>) -> SavedD
         exact: true,
         same_kind: true,
         file_stem: None,
+        names_by: Default::default(),
+        also_listed_as: Vec::new(),
     }
 }
 
@@ -1299,7 +1301,9 @@ fn another_catalogues_name_is_kept_word_for_word_with_the_saved_match() {
     let source = before[0].source.source_id.clone();
     let listed = vec![CatalogueListing {
         catalogue: "Years".into(),
+        provider: Some(crate::dat::model::DatEcosystem::Tosec),
         name: "Star Miner (1988)(Acme)[a][0123]".into(),
+        file: None,
     }];
     let about = |archive_id: i64, source_id: &str| crate::database::OtherCatalogueNames {
         archive_id,
@@ -1333,4 +1337,137 @@ fn another_catalogues_name_is_kept_word_for_word_with_the_saved_match() {
     let read: crate::dat::library_identity_summary::PersistedLibraryDatIdentity =
         serde_json::from_value(newer).unwrap();
     assert_eq!(read, after[0]);
+}
+
+/// "Name my games by" only picks among names proved for these contents, and
+/// says so when the chosen list has none.
+#[test]
+fn a_naming_choice_picks_the_list_and_says_when_it_cannot() {
+    use crate::dat::library_identity_summary::CatalogueListing;
+    use crate::dat::model::DatEcosystem;
+    use crate::dat::naming_preference::{KEEPS_YOUR_NAMES, NamesBy};
+    let list = |source: &str, name: &str, by: NamesBy| {
+        let mut row = ranked(source, 0, &format!("{name}.gba"));
+        row.ecosystem = Some(DatEcosystem::NoIntro);
+        row.file_stem = Some("0123 - Star Miner (Europe)".into());
+        row.names_by = by;
+        row.also_listed_as = vec![CatalogueListing {
+            catalogue: "Years".into(),
+            provider: Some(DatEcosystem::Tosec),
+            name: "Star Miner (1988)(Acme)[0123]".into(),
+            file: Some("Star Miner (1988)(Acme)[0123].gba".into()),
+        }];
+        row
+    };
+    let rows = |by| {
+        [
+            list("numbers", "0123 - Star Miner (Europe)", by),
+            list("plain", "Star Miner (Europe)", by),
+        ]
+    };
+    let name = |by| match decided(&rows(by)) {
+        DatNameDecision::Proved(name) => name,
+        other => panic!("{other:?}"),
+    };
+    let stem = |by| name(by).stem;
+    // Not asked: the number the file has stays. Asked for plain names: it goes.
+    assert_eq!(stem(NamesBy::Automatic), "0123 - Star Miner (Europe)");
+    assert_eq!(stem(NamesBy::NoIntroNumbered), "0123 - Star Miner (Europe)");
+    assert_eq!(stem(NamesBy::NoIntro), "Star Miner (Europe)");
+    let theirs = name(NamesBy::Tosec);
+    assert_eq!(theirs.rom_name, "Star Miner (1988)(Acme)[0123].gba");
+    assert_eq!(theirs.recorded_from.unwrap().catalogue, "Years");
+    assert_eq!(theirs.note, None);
+    // Redump does not have it: the automatic name, and why.
+    let instead = name(NamesBy::Redump);
+    assert_eq!(instead.stem, "0123 - Star Miner (Europe)");
+    assert!(instead.note.unwrap().contains("Redump has no single name"));
+    let kept = decided(&rows(NamesBy::KeepMine));
+    assert_eq!(kept, DatNameDecision::NotUsable(KEEPS_YOUR_NAMES.into()));
+    // A title the person chose for this game goes before the system's choice.
+    let mut mine = rows(NamesBy::Tosec);
+    mine[1].person_choice = true;
+    assert_eq!(proved(&mine), "Star Miner (Europe).gba");
+    // A recorded name without an exact match behind it is not used.
+    let mut weak = list("plain", "Star Miner (Europe)", NamesBy::Tosec);
+    weak.exact = false;
+    match decided(&[weak]) {
+        DatNameDecision::Proved(name) => assert!(name.recorded_from.is_none()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The single rename and the rename by rule both follow the choice made for
+/// the game's own system, and nothing saved changes with it.
+#[test]
+fn every_rename_follows_the_naming_choice_of_the_games_system() {
+    use crate::dat::configured_catalogues::named_as_chosen;
+    use crate::dat::library_identity_summary::CatalogueListing;
+    use crate::dat::naming_preference::{KEEPS_YOUR_NAMES, NamesBy, NamingPreference};
+    use crate::dat::rom_organisation::name_sources::{NameSource, RuleGame, preview_by_rule};
+    let f = verified_fixture();
+    f.sized();
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    let saved = db.library_dat_identities_for_item(1).unwrap().remove(0);
+    let row = crate::database::OtherCatalogueNames {
+        archive_id: 1,
+        source_id: saved.source.source_id.clone(),
+        name: saved.canonical.canonical_dat_name.clone(),
+        hashes: saved.audited_hashes.clone(),
+        listed: vec![CatalogueListing {
+            catalogue: "Another list".into(),
+            provider: Some(crate::dat::model::DatEcosystem::Redump),
+            name: "Theirs (Europe)".into(),
+            file: Some("Theirs (Europe).tap".into()),
+        }],
+    };
+    assert_eq!(db.record_other_catalogue_names(&[row]).unwrap(), 1);
+    let before = db.library_dat_identities_for_item(1).unwrap();
+    let game = [RuleGame {
+        path: f.root.join("a.tap"),
+        title: "a".into(),
+        platform: "ZX Spectrum".into(),
+    }];
+    let names = |system: &str, by: NamesBy| {
+        let mut choice = NamingPreference::default();
+        choice.set_system(system, Some(by));
+        let lists = named_as_chosen(f.configured(), choice);
+        let single = match db.verified_dat_name_for_archive(1, &lists).unwrap() {
+            VerifiedDatName::Usable {
+                rom_name,
+                dat_source_id,
+                ..
+            } => Ok((rom_name, dat_source_id)),
+            VerifiedDatName::NotUsable(why) => Err(why),
+            VerifiedDatName::None => Err("none".into()),
+        };
+        let rows = preview_by_rule(
+            &db,
+            &game,
+            &NameSource::Catalogue,
+            &Default::default(),
+            &lists,
+            0,
+            &Default::default(),
+            false,
+        );
+        let by_rule = match &rows[0].proposed {
+            Some(one) => Ok((one.stem.clone(), one.label.clone())),
+            None => Err(rows[0].preview.as_ref().unwrap_err().clone()),
+        };
+        (single, by_rule)
+    };
+    let (single, by_rule) = names("ZX Spectrum", NamesBy::Redump);
+    let theirs = ("Theirs (Europe).tap".into(), "Another list".into());
+    assert_eq!(single, Ok(theirs));
+    let theirs = ("Theirs (Europe)".into(), "catalogue Another list".into());
+    assert_eq!(by_rule, Ok(theirs));
+    let (single, by_rule) = names("ZX Spectrum", NamesBy::KeepMine);
+    assert_eq!(single, Err(KEEPS_YOUR_NAMES.into()));
+    assert_eq!(by_rule, Err(KEEPS_YOUR_NAMES.into()));
+    // Another system's choice is not this game's.
+    let (single, by_rule) = names("Amiga", NamesBy::Redump);
+    assert_eq!(single.unwrap().0, "Synthetic.tap");
+    assert_eq!(by_rule.unwrap().0, "Synthetic");
+    assert_eq!(db.library_dat_identities_for_item(1).unwrap(), before);
 }

@@ -88,6 +88,7 @@ pub mod model;
 /// Neo Geo MVS/AES multi-ROM set coherence: a thin, read-only projection
 /// over the existing `set`/`dependency` engine plus MAME ROM-region role
 /// evidence. See that module's own doc for the reuse contract.
+pub mod naming_preference;
 pub mod neogeo_set;
 pub mod open_decisions;
 pub mod other_version;

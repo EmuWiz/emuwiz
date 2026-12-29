@@ -607,7 +607,16 @@ pub(crate) fn evidence_candidates(
             let dat = found.map(|e| e.name.clone()).unwrap_or(V::None);
             out.checks
                 .insert(file.path.clone(), SavedCheck::from_evidence(found));
-            let choice = choose_name(dat, romm.name_for(&file.path), &file.path);
+            let mut choice = choose_name(dat, romm.name_for(&file.path), &file.path);
+            // The person's choice of names could not be followed: say so.
+            if let (Some(why), super::NameSource::VerifiedDat { .. }) =
+                (found.and_then(|found| found.note.clone()), &choice.source)
+            {
+                choice.note = Some(match choice.note.take() {
+                    Some(note) => format!("{why}. {note}"),
+                    None => why,
+                });
+            }
             // The SHA-1 counts only when that same check named the file.
             if let (Some(found), super::NameSource::VerifiedDat { .. }) = (found, &choice.source)
                 && let Some(sha1) = &found.raw_sha1

@@ -545,6 +545,7 @@ mod candidate_name_tests {
                 sha256: Some(sha256.into()),
                 revision: Some(revision.into()),
                 needs_system: false,
+                naming: Default::default(),
             },
         )])
     }

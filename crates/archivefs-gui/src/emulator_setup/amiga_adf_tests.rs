@@ -324,6 +324,7 @@ fn preflight_local(
             sha256: None,
             revision: None,
             needs_system: false,
+            naming: Default::default(),
         },
     );
     archivefs_core::launch::preflight_fsuae_adf_launch(request, &database, &catalogues)
@@ -541,6 +542,7 @@ fn a_file_that_left_the_library_is_refused_at_click_time() {
             sha256: None,
             revision: None,
             needs_system: false,
+            naming: Default::default(),
         },
     );
     let refused =
