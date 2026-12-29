@@ -232,6 +232,20 @@ pub(crate) fn resolve(
         }
         (outcome, _) => outcome,
     };
+    {
+        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let line = format!(
+            "unverified resolve: file={:?} hint={platform_hint:?} verified_awaited={verified_awaited} outcome={:?}",
+            path.file_name(),
+            outcome
+        );
+        if let Ok(mut last) = LAST.lock()
+            && *last != line
+        {
+            log::info!("{line}");
+            *last = line;
+        }
+    }
     match outcome {
         // Only a verified match could still settle it: not a guess yet.
         Outcome::NeedsConfirmation(_) if verified_awaited => Outcome::AwaitingVerification,
