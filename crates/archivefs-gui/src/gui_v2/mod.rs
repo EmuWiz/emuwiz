@@ -260,11 +260,11 @@ mod simple_shell;
 mod single_file_restore;
 mod source_impact;
 mod sources_providers;
-mod steamgriddb_panel;
 #[cfg(test)]
 mod stale_inspection_tests;
 mod start_page;
 mod status_words;
+mod steamgriddb_panel;
 mod storage_recompress;
 mod storage_return;
 mod storage_review;
