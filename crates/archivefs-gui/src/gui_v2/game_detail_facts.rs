@@ -303,6 +303,20 @@ fn region(game: &Game, sources: Sources<'_>) -> Fact {
     if !sources.region_checked || (sources.detail.is_none() && !sources.detail_failed) {
         return plain("Region", CHECKING.into(), None);
     }
+    // The disc's own header carries a region letter (Wii and GameCube): read
+    // from the file itself, so better than a file-name hint.
+    if let Some(code) = game
+        .archive
+        .identity_report
+        .as_ref()
+        .and_then(|report| report.verified_value(archivefs_core::IdentityKind::DolphinRegion))
+    {
+        return plain(
+            "Region",
+            format!("{code} (region letter in the disc's header)"),
+            Some("Read from the disc's own header. Not checked against a catalogue.".into()),
+        );
+    }
     match (!is_folder(game))
         .then(|| filename_region_hint(&game.archive.absolute_path))
         .flatten()
