@@ -37,9 +37,15 @@ const DAY_SECONDS: u64 = 24 * 60 * 60;
 const MINUTE_SECONDS: u64 = 60;
 const DEFAULT_PAUSE_SECONDS: u64 = 60;
 const UNREADABLE_STATE_HOLD_SECONDS: u64 = 60;
+/// What a held request without a known time is told to wait: short, because
+/// the hold is ours (a slot, the person) and not the provider's.
+const HELD_RETRY_SECONDS: u64 = 5;
 /// The longest `acquire` waits for a slot or the minute window to free up.
 pub const MAX_WAIT_SECONDS: u64 = 30;
 const POLL: Duration = Duration::from_millis(50);
+/// How long an interactive request waits for the one running request of a
+/// provider (a search can run for two minutes) before giving up.
+pub const INTERACTIVE_WAIT_SECONDS: u64 = 150;
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> u64;
@@ -107,11 +113,22 @@ pub enum RequestOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
     Concurrency,
-    PerMinute { resume_at: u64 },
-    PerDay { resume_at: u64 },
-    Unsuccessful { resume_at: u64 },
-    Paused { resume_at: u64 },
+    PerMinute {
+        resume_at: u64,
+    },
+    PerDay {
+        resume_at: u64,
+    },
+    Unsuccessful {
+        resume_at: u64,
+    },
+    Paused {
+        resume_at: u64,
+    },
     PersonPresent,
+    /// An interactive request is waiting for its turn: background requests
+    /// let it go first.
+    InteractiveWaiting,
     Cancelled,
 }
 
@@ -122,7 +139,10 @@ impl Held {
             | Self::PerDay { resume_at }
             | Self::Unsuccessful { resume_at }
             | Self::Paused { resume_at } => Some(resume_at),
-            Self::Concurrency | Self::PersonPresent | Self::Cancelled => None,
+            Self::Concurrency
+            | Self::PersonPresent
+            | Self::InteractiveWaiting
+            | Self::Cancelled => None,
         }
     }
 
@@ -137,6 +157,7 @@ impl Held {
             }
             Self::Paused { .. } => "the provider asked EmuWiz to wait",
             Self::PersonPresent => "background work waits while you are using EmuWiz",
+            Self::InteractiveWaiting => "background work lets your request go first",
             Self::Cancelled => "cancelled",
         }
     }
@@ -146,6 +167,8 @@ impl Held {
 pub struct LimiterStatus {
     pub limits: ProviderLimits,
     pub in_flight: u32,
+    /// Interactive requests waiting for their turn.
+    pub waiting_interactive: u32,
     pub used_minute: u32,
     pub used_today: u32,
     pub unsuccessful_today: u32,
@@ -200,6 +223,7 @@ struct Entry {
     saved: Saved,
     limits: ProviderLimits,
     in_flight: u32,
+    waiting_interactive: u32,
 }
 
 impl Entry {
@@ -210,8 +234,13 @@ impl Entry {
                 resume_at: self.saved.paused_until,
             });
         }
-        if priority == Priority::Background && person_present {
-            return Err(Held::PersonPresent);
+        if priority == Priority::Background {
+            if person_present {
+                return Err(Held::PersonPresent);
+            }
+            if self.waiting_interactive > 0 {
+                return Err(Held::InteractiveWaiting);
+            }
         }
         let day_end = (self.saved.day + 1) * DAY_SECONDS;
         if let Some(per_day) = limits.per_day
@@ -232,6 +261,8 @@ impl Entry {
         let slots = limits.max_concurrent.max(1);
         let slots = match priority {
             Priority::Foreground => slots,
+            // With several slots one stays free for the person; with a single
+            // slot background may use it while nobody is present or waiting.
             Priority::Background => slots.saturating_sub(1).max(1),
         };
         if self.in_flight >= slots {
@@ -362,6 +393,36 @@ impl Drop for Permit {
     }
 }
 
+/// Marks an interactive request as waiting for its turn for as long as it
+/// lives, so background requests step aside.
+struct WaitingInteractive {
+    shared: Arc<Shared>,
+    provider: Provider,
+}
+
+impl WaitingInteractive {
+    fn register(shared: &Arc<Shared>, provider: Provider) -> Self {
+        shared
+            .lock()
+            .entries
+            .entry(provider)
+            .or_default()
+            .waiting_interactive += 1;
+        Self {
+            shared: Arc::clone(shared),
+            provider,
+        }
+    }
+}
+
+impl Drop for WaitingInteractive {
+    fn drop(&mut self) {
+        let mut inner = self.shared.lock();
+        let entry = inner.entries.entry(self.provider).or_default();
+        entry.waiting_interactive = entry.waiting_interactive.saturating_sub(1);
+    }
+}
+
 /// A cheap handle: clones share one set of counters.
 #[derive(Clone)]
 pub struct RequestLimiter {
@@ -449,10 +510,14 @@ impl RequestLimiter {
         })
     }
 
-    /// Like [`try_acquire`], but waits up to [`MAX_WAIT_SECONDS`] for a free
-    /// slot or the end of the minute window. A hold that lasts longer (the
-    /// day's allowance, a pause, the person being present) comes back at once
-    /// so the caller can queue the work for later.
+    /// Like [`try_acquire`], but waits for a free slot, for the end of the
+    /// minute window, for the person to leave (background) or for an
+    /// interactive request to be served first (background). An interactive
+    /// request waits up to [`INTERACTIVE_WAIT_SECONDS`] and, while it waits,
+    /// no new background request starts; background waits up to
+    /// [`MAX_WAIT_SECONDS`] and a worker simply asks again. A hold that lasts
+    /// longer (the day's allowance, a pause) comes back at once so the caller
+    /// can queue the work for later.
     pub fn acquire(
         &self,
         provider: Provider,
@@ -460,7 +525,12 @@ impl RequestLimiter {
         cancel: Option<&AtomicBool>,
     ) -> Result<Permit, Held> {
         let clock = Arc::clone(&self.shared.lock().clock);
-        let deadline = clock.now() + MAX_WAIT_SECONDS;
+        let patience = match priority {
+            Priority::Foreground => INTERACTIVE_WAIT_SECONDS,
+            Priority::Background => MAX_WAIT_SECONDS,
+        };
+        let deadline = clock.now() + patience;
+        let mut waiting = None;
         loop {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Err(Held::Cancelled);
@@ -471,12 +541,15 @@ impl RequestLimiter {
             };
             let now = clock.now();
             let waitable = match held {
-                Held::Concurrency => true,
+                Held::Concurrency | Held::PersonPresent | Held::InteractiveWaiting => true,
                 Held::PerMinute { resume_at } => resume_at <= deadline,
                 _ => false,
             };
             if !waitable || now >= deadline {
                 return Err(held);
+            }
+            if priority == Priority::Foreground && waiting.is_none() {
+                waiting = Some(WaitingInteractive::register(&self.shared, provider));
             }
             let wait = match held {
                 Held::PerMinute { resume_at } => {
@@ -497,6 +570,7 @@ impl RequestLimiter {
         LimiterStatus {
             limits: entry.limits,
             in_flight: entry.in_flight,
+            waiting_interactive: entry.waiting_interactive,
             used_minute: entry.saved.recent.len() as u32,
             used_today: entry.saved.used_today,
             unsuccessful_today: entry.saved.unsuccessful_today,
@@ -616,7 +690,7 @@ impl<T: crate::identity_source::screenscraper::ScreenScraperTransport>
                 let wait = held
                     .resume_at()
                     .map(|at| at.saturating_sub(self.limiter.now()).max(1))
-                    .unwrap_or(DEFAULT_PAUSE_SECONDS);
+                    .unwrap_or(HELD_RETRY_SECONDS);
                 return Ok(ProviderResponse {
                     status: 429,
                     headers: BTreeMap::new(),
@@ -755,7 +829,7 @@ impl<T> LimitedEngineTransport<T> {
                 let wait = held
                     .resume_at()
                     .map(|at| at.saturating_sub(self.limiter.now()).max(1))
-                    .unwrap_or(DEFAULT_PAUSE_SECONDS);
+                    .unwrap_or(HELD_RETRY_SECONDS);
                 HttpReply {
                     status: 429,
                     retry_after_seconds: Some(wait),
@@ -1420,6 +1494,117 @@ mod tests {
                 .err(),
             Some(Held::Paused { .. })
         ));
+    }
+
+    /// One slot, a real clock: the owner's single-request account.
+    fn one_slot() -> RequestLimiter {
+        let limiter = RequestLimiter::with_clock(Arc::new(SystemClock), None);
+        limiter.set_limits(P, limits(1));
+        limiter
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the condition was not reached in time");
+    }
+
+    #[test]
+    fn with_one_slot_background_requests_run_one_at_a_time_when_idle() {
+        let limiter = one_slot();
+        let first = limiter.try_acquire(P, Priority::Background).unwrap();
+        assert!(
+            limiter.try_acquire(P, Priority::Background).is_err(),
+            "never two at once"
+        );
+        first.finish(RequestOutcome::Success);
+        let second = limiter.try_acquire(P, Priority::Background).unwrap();
+        second.finish(RequestOutcome::Success);
+        assert!(limiter.try_acquire(P, Priority::Background).is_ok());
+    }
+
+    #[test]
+    fn with_one_slot_no_background_request_starts_while_a_person_is_present() {
+        let limiter = one_slot();
+        limiter.set_person_present(true);
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Background).err(),
+            Some(Held::PersonPresent)
+        );
+        // The person's own request takes the slot.
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
+    }
+
+    #[test]
+    fn with_one_slot_an_interactive_request_is_served_next_and_never_alongside() {
+        let limiter = one_slot();
+        let running = Arc::new(AtomicU32::new(0));
+        let highest = Arc::new(AtomicU32::new(0));
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let serve = |priority: Priority, name: &'static str| {
+            let (limiter, running, highest, order) = (
+                limiter.clone(),
+                running.clone(),
+                highest.clone(),
+                order.clone(),
+            );
+            std::thread::spawn(move || {
+                let permit = limiter.acquire(P, priority, None).unwrap();
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                highest.fetch_max(now, Ordering::SeqCst);
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(40));
+                running.fetch_sub(1, Ordering::SeqCst);
+                permit.finish(RequestOutcome::Success);
+            })
+        };
+        // A background request is running.
+        let current = limiter.try_acquire(P, Priority::Background).unwrap();
+        running.fetch_add(1, Ordering::SeqCst);
+        // Another background request and then an interactive one queue up.
+        let queued_background = serve(Priority::Background, "background");
+        wait_until(|| limiter.status(P).in_flight == 1);
+        let interactive = serve(Priority::Foreground, "interactive");
+        wait_until(|| limiter.status(P).waiting_interactive == 1);
+        // While the person's request waits, no new background request starts.
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Background).err(),
+            Some(Held::InteractiveWaiting)
+        );
+        running.fetch_sub(1, Ordering::SeqCst);
+        current.finish(RequestOutcome::Success);
+        interactive.join().unwrap();
+        queued_background.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["interactive", "background"]);
+        assert_eq!(highest.load(Ordering::SeqCst), 1, "never two at once");
+        assert_eq!(limiter.status(P).waiting_interactive, 0);
+    }
+
+    #[test]
+    fn with_one_slot_background_resumes_by_itself_after_the_person_leaves() {
+        let limiter = one_slot();
+        limiter.set_person_present(true);
+        let started = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (limiter, started) = (limiter.clone(), started.clone());
+            std::thread::spawn(move || {
+                let permit = limiter.acquire(P, Priority::Background, None).unwrap();
+                started.store(true, Ordering::SeqCst);
+                permit.finish(RequestOutcome::Success);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "held while the person is present"
+        );
+        limiter.set_person_present(false);
+        worker.join().unwrap();
+        assert!(started.load(Ordering::SeqCst), "resumed without a restart");
     }
 
     #[test]
