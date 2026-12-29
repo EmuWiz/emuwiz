@@ -38,77 +38,9 @@ pub(crate) fn window_title() -> String {
     version_line()
 }
 
-fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(8)]
-}
-
-/// "dev.10.4 · commit c37d91c2"; "development build · commit c37d91c2" without a label;
-/// "development build (commit unknown)" when nothing was recorded.
-pub(crate) fn build_summary_for(label: Option<&str>, commit: Option<&str>) -> String {
-    let label = valid_label(label).unwrap_or("development build");
-    match valid_commit(commit) {
-        Some(c) => format!("{label} · commit {}", short(c)),
-        None if valid_label(Some(label)).is_some() => format!("{label} · commit unknown"),
-        None => format!("{label} (commit unknown)"),
-    }
-}
-
-pub(crate) fn build_summary() -> String {
-    build_summary_for(build_label(), build_commit())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const FULL: &str = "c37d91c26cacd12ab0e919a9bb90662a9da4b715";
-
-    #[test]
-    fn a_label_and_commit_are_shown_together() {
-        assert_eq!(
-            build_summary_for(Some("dev.10.4"), Some(FULL)),
-            "dev.10.4 · commit c37d91c2"
-        );
-        assert_eq!(
-            build_summary_for(Some("v0.10.3-12-gc37d91c2"), Some(FULL)),
-            "v0.10.3-12-gc37d91c2 · commit c37d91c2"
-        );
-    }
-
-    #[test]
-    fn no_label_falls_back_to_development_build() {
-        for none in [
-            None,
-            Some(""),
-            Some("  "),
-            Some("c37d91c2"),
-            Some("has space"),
-            Some("semi;colon"),
-        ] {
-            assert_eq!(
-                build_summary_for(none, Some(FULL)),
-                "development build · commit c37d91c2",
-                "{none:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn nothing_recorded_says_unknown_never_a_guess() {
-        assert_eq!(
-            build_summary_for(None, None),
-            "development build (commit unknown)"
-        );
-        for bad in [
-            Some(""),
-            Some("not-a-commit"),
-            Some("abc12"),
-            Some("g37d91c2f"),
-        ] {
-            let text = build_summary_for(Some("dev.10.4"), bad);
-            assert_eq!(text, "dev.10.4 · commit unknown", "{bad:?}");
-        }
-    }
 
     #[test]
     fn an_over_long_label_is_dropped() {
@@ -129,12 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn release_version_stays_separate_from_the_build_summary() {
-        let summary = build_summary();
-        assert!(
-            !summary.contains(RELEASE_VERSION)
-                || build_label().is_some_and(|l| l.contains(RELEASE_VERSION))
-        );
+    fn release_version_stays_separate_from_the_build_line() {
         assert_eq!(RELEASE_VERSION, env!("CARGO_PKG_VERSION"));
     }
 }

@@ -1,10 +1,9 @@
 //! Shared by the build scripts of the GUI and the command-line program, so both name the same build.
 //!
 //! Commit: `EMUWIZ_BUILD_COMMIT` (the bundle step may set it), else `git rev-parse HEAD`.
-//! Label, first one that is set:
-//!   1. `EMUWIZ_BUILD_LABEL` (the bundle step; the one value to set for a named revision),
-//!   2. the first line of `DEV_REVISION` at the repository root (bumped at each cut),
-//!   3. `git describe --tags --always` when it names a tag.
+//! Label, the first of these that is set: `EMUWIZ_BUILD_LABEL` (the bundle step; the one value to
+//! set for a named revision); the first line of `DEV_REVISION` at the repository root (bumped at
+//! each cut); `git describe --tags --always` when it names a tag.
 //! With none of them the programs say "development build" and the commit. Nothing is read at run time.
 use std::{env, path::Path, process::Command};
 
