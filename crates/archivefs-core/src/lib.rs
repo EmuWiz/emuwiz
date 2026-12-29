@@ -9187,6 +9187,35 @@ pub(crate) fn revalidate_archive_within(
     archive: &Archive,
     area: Option<(&Path, (u64, u64), u64, bool)>,
 ) -> Result<()> {
+    match recheck_archive_within(archive, area)? {
+        ArchiveRecheck::Same => Ok(()),
+        ArchiveRecheck::StillWritten => Err(changed_after_scan(archive)),
+    }
+}
+
+fn changed_after_scan(archive: &Archive) -> ArchiveFsError {
+    ArchiveFsError::Scanner(format!(
+        "archive changed after scan: {}",
+        archive.path.display()
+    ))
+}
+
+/// What a listed archive looks like just before it is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveRecheck {
+    Same,
+    /// The very same file or folder (same storage, same file number, still
+    /// bound to its unchanged root), but its size or time moved on: something
+    /// is still writing it, a download for example.
+    StillWritten,
+}
+
+/// [`revalidate_archive_within`], telling a file that is still being written
+/// apart from one that was replaced. Everything else is an error, as there.
+pub(crate) fn recheck_archive_within(
+    archive: &Archive,
+    area: Option<(&Path, (u64, u64), u64, bool)>,
+) -> Result<ArchiveRecheck> {
     let source_identity = validate_source_root(&archive.identity.source_root)?;
     if archive.identity.source_filesystem_device != Some(source_identity.device)
         || archive.identity.source_filesystem_inode != Some(source_identity.inode)
@@ -9277,16 +9306,19 @@ pub(crate) fn revalidate_archive_within(
     // only by its number.
     let number_can_change = area
         .is_some_and(|(path, _, _, archive_mount)| archive_mount && archive.path.starts_with(path));
+    let same_number = archive.identity.filesystem_inode == Some(identity.inode);
     if !expected_shape
         || archive.identity.filesystem_device != Some(identity.device)
-        || (!number_can_change && archive.identity.filesystem_inode != Some(identity.inode))
-        || archive.identity.size_bytes != Some(metadata.len())
-        || archive.identity.modified_time != metadata.modified().ok()
+        || (!number_can_change && !same_number)
     {
-        return Err(ArchiveFsError::Scanner(format!(
-            "archive changed after scan: {}",
-            archive.path.display()
-        )));
+        return Err(changed_after_scan(archive));
+    }
+    let same_content = archive.identity.size_bytes == Some(metadata.len())
+        && archive.identity.modified_time == metadata.modified().ok();
+    // Without its number a file cannot be told from another one put in its
+    // place, so it is then never called "still being written".
+    if !same_content && !same_number {
+        return Err(changed_after_scan(archive));
     }
     if !root.current() {
         return Err(ArchiveFsError::Scanner(format!(
@@ -9294,7 +9326,11 @@ pub(crate) fn revalidate_archive_within(
             archive.identity.source_root.display()
         )));
     }
-    Ok(())
+    Ok(if same_content {
+        ArchiveRecheck::Same
+    } else {
+        ArchiveRecheck::StillWritten
+    })
 }
 
 pub fn plan_mounts(archives: &[Archive], mount_root: impl AsRef<Path>) -> Vec<MountPlan> {
