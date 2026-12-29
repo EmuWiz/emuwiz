@@ -1,0 +1,133 @@
+[
+  {
+    "id": "ipf",
+    "name": "IPF (Amiga preservation image)",
+    "extensions": ["ipf"],
+    "what": "A disk image made by the Software Preservation Society that records how an Amiga floppy disk was written, including its copy protection.",
+    "why": "Many Amiga games used copy protection that an ordinary disk image (ADF) cannot hold. IPF keeps it so the game still runs the way it did on a real Amiga.",
+    "preserves": "The disk's data and the way it was laid out on the magnetic surface, copy protection included.",
+    "playable": "Yes, but only in an emulator that has the SPS decoder library (capsimg). Without it the emulator sees an empty drive.",
+    "emulators": [
+      {"emulator": "FS-UAE", "reads": "yes", "needs": "capsimg", "where": "<FS-UAE data folder>/Plugins/CAPSImg/Linux/x86-64/capsimg.so", "evidence": "tested: with capsimg 5.1.2 the game starts; without it the disk is not read"},
+      {"emulator": "Amiberry", "reads": "yes", "needs": "", "where": "", "evidence": "tested: Amiberry 8.x starts the game with the library it carries inside; no separate file was needed"},
+      {"emulator": "RetroArch (PUAE core)", "reads": "yes", "needs": "capsimg", "where": "RetroArch's system folder, file capsimg.so", "evidence": "documentation and EmuWiz's own check; not started here"}
+    ],
+    "alternatives": ["ADF (plain disk image; loses copy protection, so protected games may not run)", "Amiga games installed for WHDLoad"],
+    "conversions": [
+      {"to": "ADF", "kind": "playable_loses_preservation", "note": "Works for disks without copy protection; the protection and layout details are lost. Not offered by EmuWiz yet."}
+    ]
+  },
+  {
+    "id": "kryoflux",
+    "name": "KryoFlux stream files (.raw)",
+    "extensions": ["raw"],
+    "what": "The raw signal read straight off a floppy disk by a KryoFlux device: one file for each track and side of the disk.",
+    "why": "It is the most complete record of a disk. Nothing is decoded or guessed, so any later format can be made from it.",
+    "preserves": "Everything the disk head saw, including damaged or protected areas.",
+    "playable": "Not directly. Emulators need a decoded disk image, and the ones tested here did not read these files.",
+    "emulators": [
+      {"emulator": "FS-UAE", "reads": "no", "needs": "capsimg", "where": "", "evidence": "tested: with capsimg 5.1.2 the first track file was not read as a disk"},
+      {"emulator": "Amiberry", "reads": "no", "needs": "", "where": "", "evidence": "tested: Amiberry 8.x did not read the first track file as a disk"},
+      {"emulator": "RetroArch (PUAE core)", "reads": "unknown", "needs": "", "where": "", "evidence": "not tested"}
+    ],
+    "alternatives": ["IPF or ADF made from the same disk"],
+    "conversions": [
+      {"to": "ADF", "kind": "playable_loses_preservation", "note": "The KryoFlux software can decode a good capture to a plain disk image; the raw signal is then not kept in the copy. EmuWiz does not do this yet."},
+      {"to": "IPF", "kind": "unsupported", "note": "Only the Software Preservation Society creates IPF files."}
+    ]
+  },
+  {
+    "id": "caps-raw",
+    "name": "CAPS raw image (.raw beginning with CAPS)",
+    "extensions": ["raw"],
+    "what": "A single file holding the raw track data of one Amiga disk in the Software Preservation Society's format.",
+    "why": "It keeps the track-level detail of a disk in one file instead of one file per track.",
+    "preserves": "The disk's tracks as read, including copy protection.",
+    "playable": "Yes, in an emulator that has the SPS decoder library (capsimg).",
+    "emulators": [
+      {"emulator": "FS-UAE", "reads": "yes", "needs": "capsimg", "where": "<FS-UAE data folder>/Plugins/CAPSImg/Linux/x86-64/capsimg.so", "evidence": "tested: with capsimg 5.1.2 the game (Hugo) starts"},
+      {"emulator": "Amiberry", "reads": "yes", "needs": "", "where": "", "evidence": "tested: Amiberry 8.x starts the game (Hugo) with the library it carries inside"},
+      {"emulator": "RetroArch (PUAE core)", "reads": "unknown", "needs": "capsimg", "where": "RetroArch's system folder, file capsimg.so", "evidence": "not tested"}
+    ],
+    "alternatives": ["IPF or ADF of the same disk"],
+    "conversions": [
+      {"to": "ADF", "kind": "unsupported", "note": "No established tool was found for this; not offered."}
+    ]
+  },
+  {
+    "id": "adf",
+    "name": "ADF (plain Amiga disk image)",
+    "extensions": ["adf", "adz"],
+    "what": "An exact copy of the 880 KB of data on an Amiga floppy disk. ADZ is the same file compressed.",
+    "why": "It is the simplest way to hold a disk for an emulator.",
+    "preserves": "The disk's files and data, but not copy protection or the physical layout.",
+    "playable": "Yes, in every Amiga emulator.",
+    "emulators": [
+      {"emulator": "FS-UAE", "reads": "yes", "needs": "", "where": "", "evidence": "documentation"},
+      {"emulator": "Amiberry", "reads": "yes", "needs": "", "where": "", "evidence": "documentation"},
+      {"emulator": "RetroArch (PUAE core)", "reads": "yes", "needs": "", "where": "", "evidence": "documentation"}
+    ],
+    "alternatives": ["IPF when the game uses copy protection"],
+    "conversions": []
+  },
+  {
+    "id": "dms",
+    "name": "DMS (Amiga disk archive)",
+    "extensions": ["dms"],
+    "what": "A compressed disk image made by the Amiga program DiskMasher, popular on bulletin boards.",
+    "why": "It made a floppy disk small enough to send over a slow connection.",
+    "preserves": "The disk's data, but not copy protection.",
+    "playable": "Only in emulators that unpack it themselves.",
+    "emulators": [
+      {"emulator": "RetroArch (PUAE core)", "reads": "yes", "needs": "", "where": "", "evidence": "documentation"},
+      {"emulator": "FS-UAE", "reads": "unknown", "needs": "", "where": "", "evidence": "not established"},
+      {"emulator": "Amiberry", "reads": "unknown", "needs": "", "where": "", "evidence": "not established"}
+    ],
+    "alternatives": ["ADF"],
+    "conversions": [
+      {"to": "ADF", "kind": "playable_loses_preservation", "note": "The disk's data is kept; the DMS wrapper is not. EmuWiz does not do this yet."}
+    ]
+  },
+  {
+    "id": "chd",
+    "name": "CHD (compressed disc image)",
+    "extensions": ["chd"],
+    "what": "A compressed disc image used by MAME and many other emulators.",
+    "why": "It makes a CD or DVD image much smaller than a BIN/CUE copy without losing anything.",
+    "preserves": "Every sector of the disc.",
+    "playable": "Yes, in emulators that read CHD directly.",
+    "emulators": [],
+    "alternatives": ["BIN/CUE or ISO"],
+    "conversions": [
+      {"to": "BIN/CUE", "kind": "lossless_reversible", "note": "The chdman tool converts back and forth without changing a single sector."}
+    ]
+  },
+  {
+    "id": "rvz",
+    "name": "RVZ (compressed GameCube / Wii disc)",
+    "extensions": ["rvz"],
+    "what": "Dolphin's compressed disc format.",
+    "why": "It makes a GameCube or Wii disc image much smaller.",
+    "preserves": "The disc's contents.",
+    "playable": "Yes, in Dolphin.",
+    "emulators": [],
+    "alternatives": ["ISO"],
+    "conversions": [
+      {"to": "ISO", "kind": "lossless_reversible", "note": "Dolphin's own tool converts both ways."}
+    ]
+  },
+  {
+    "id": "cso",
+    "name": "CSO (compressed PSP disc)",
+    "extensions": ["cso", "ciso"],
+    "what": "A compressed version of a PSP disc image.",
+    "why": "It saves space on a small memory card.",
+    "preserves": "The disc's contents.",
+    "playable": "Yes, in PPSSPP.",
+    "emulators": [],
+    "alternatives": ["ISO"],
+    "conversions": [
+      {"to": "ISO", "kind": "lossless_reversible", "note": "The compression can be undone exactly."}
+    ]
+  }
+]

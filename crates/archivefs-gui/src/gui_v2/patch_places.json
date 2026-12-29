@@ -1,0 +1,44 @@
+[
+  {
+    "name": "ROMhacking.net",
+    "url": "https://www.romhacking.net/",
+    "good_for": "Fan translations, bug-fix patches and ROM hacks for many classic consoles, plus utilities.",
+    "rules": "A read-only archive since August 2024 (no new uploads). Patches only, never game files; some authors do not allow their patch to be re-hosted elsewhere."
+  },
+  {
+    "name": "Romhack.ing",
+    "url": "https://romhack.ing/",
+    "good_for": "Newer ROM hacks and translations, from the community that grew up after ROMhacking.net stopped taking uploads.",
+    "rules": "Patches only, never game files. Some pages need a free account to download."
+  },
+  {
+    "name": "GameBanana",
+    "url": "https://gamebanana.com/",
+    "good_for": "Mods, skins and texture packs, mostly for PC games and some emulated systems.",
+    "rules": "Mods only, never games. Each mod's page shows its author's credit and terms."
+  },
+  {
+    "name": "Nexus Mods",
+    "url": "https://www.nexusmods.com/",
+    "good_for": "Mods and fixes for PC games.",
+    "rules": "Mods only, never games. A free account is needed to download. The authors decide whether others may re-host their mods."
+  },
+  {
+    "name": "ModDB",
+    "url": "https://www.moddb.com/",
+    "good_for": "Mods and total conversions for PC games.",
+    "rules": "Mods only, never games. Check each mod's page for its author's terms."
+  },
+  {
+    "name": "PCGamingWiki",
+    "url": "https://www.pcgamingwiki.com/",
+    "good_for": "Which fixes, patches and widescreen or frame-rate tweaks exist for a PC game, with links to where to get them.",
+    "rules": "A guide with links, not a download site. Its text is shared under CC BY-NC-SA."
+  },
+  {
+    "name": "GameHacking.org",
+    "url": "https://gamehacking.org/",
+    "good_for": "Cheat codes for many consoles.",
+    "rules": "Codes only, never games."
+  }
+]
