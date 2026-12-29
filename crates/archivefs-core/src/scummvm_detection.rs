@@ -141,6 +141,95 @@ pub struct ScummVmDetectedGame {
     pub unknown_variant: bool,
 }
 
+/// The game id the collection's own `<name>.scummvm` marker file names, when
+/// the folder holds exactly one small one (the file a front-end export writes:
+/// its whole content is a ScummVM target name such as `simon1-cd-win`). A
+/// hint only: it never makes a game, it can only agree with ScummVM's own
+/// fallback match.
+pub fn marker_game_id(folder: &Path) -> Option<String> {
+    let mut found: Option<String> = None;
+    for entry in fs::read_dir(folder)
+        .ok()?
+        .take(MAX_SIGNATURE_LISTING)
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.ends_with(".scummvm") {
+            continue;
+        }
+        let metadata = entry.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 256 || found.is_some() {
+            return None;
+        }
+        let text = fs::read_to_string(entry.path()).ok()?;
+        let id = text.split_whitespace().next()?.to_ascii_lowercase();
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        {
+            return None;
+        }
+        found = Some(id);
+    }
+    found
+}
+
+/// Folders directly under `root` that carry a `.scummvm` marker naming a game
+/// but that ScummVM's detection did not return in any form (`covered` lists
+/// every folder it did return, as a game, fallback, ambiguity or refusal).
+/// Each comes with the marker's game id. Only a listing: nothing is read from
+/// inside the game's own files and nothing makes a game row.
+pub fn marker_folders_without_detection(
+    root: &Path,
+    covered: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
+    let mut missing = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return missing;
+    };
+    for entry in entries.take(MAX_SIGNATURE_LISTING).flatten() {
+        let path = entry.path();
+        let is_real_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_real_folder
+            || covered
+                .iter()
+                .any(|done| done == &path || done.starts_with(&path))
+        {
+            continue;
+        }
+        if let Some(id) = marker_game_id(&path) {
+            missing.push((path, id));
+        }
+    }
+    missing.sort();
+    missing
+}
+
+/// Fallback classes that match almost anything: fan-made AGI games and the
+/// engines that claim a lone data file. Their fallback is never accepted.
+pub fn is_weak_fallback(game: &ScummVmDetectedGame) -> bool {
+    game.game_id.contains("fanmade") || game.engine_id == "glk"
+}
+
+/// Whether a "seems to be an unknown game variant" match may be listed as a
+/// game identified by ScummVM's file-name match: the folder's own marker names
+/// the same game (`simon1-cd-win` for `simon1`), and the match is not one of
+/// the weak classes. It is still never Verified.
+pub fn fallback_confirmed_by_marker(folder: &Path, game: &ScummVmDetectedGame) -> bool {
+    if !game.unknown_variant || is_weak_fallback(game) {
+        return false;
+    }
+    let Some(marker) = marker_game_id(folder) else {
+        return false;
+    };
+    let marker = marker.rsplit(':').next().unwrap_or(&marker).to_string();
+    marker == game.game_id
+        || marker
+            .strip_prefix(game.game_id.as_str())
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'))
+}
+
 /// The sentence real ScummVM prints (2.1 and later, untranslated CLI output)
 /// above a fallback match: "The game in 'x' seems to be an unknown game
 /// variant." Releases before 2.1 said "seems to be unknown." and would not be
@@ -3448,12 +3537,167 @@ GameID                         Description                                      
 glk:quest                      Quest Game                                                 /tmp/cas-only\n";
 
     #[test]
+    fn a_marked_folder_the_detector_never_returned_is_listed_and_a_returned_one_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let make = |name: &str, marker: Option<&str>| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            if let Some(id) = marker {
+                fs::write(dir.join(format!("{name}.scummvm")), id).unwrap();
+            }
+            dir
+        };
+        let missing = make("sword1", Some("sword1"));
+        let found = make("queen", Some("queen"));
+        make("covers", None);
+        fs::write(root.path().join("loose.scummvm"), "x").unwrap();
+        let listed = marker_folders_without_detection(root.path(), &[found]);
+        assert_eq!(listed, vec![(missing, "sword1".to_string())]);
+    }
+
+    #[test]
     fn a_fallback_match_is_flagged_as_an_unknown_variant() {
         let games = parse_detection_output(FALLBACK_OUTPUT.as_bytes()).unwrap();
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].engine_id, "glk");
         assert_eq!(games[0].game_id, "quest");
         assert!(games[0].unknown_variant);
+    }
+
+    fn fallback(engine: &str, game: &str) -> ScummVmDetectedGame {
+        ScummVmDetectedGame {
+            game_id: game.into(),
+            engine_id: engine.into(),
+            description: Some("x".into()),
+            platform: None,
+            language: None,
+            variant: None,
+            demo: None,
+            unknown_variant: true,
+        }
+    }
+
+    fn folder_with_marker(content: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("g.scummvm"), content).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_marker_naming_the_same_game_confirms_a_fallback_match() {
+        let dir = folder_with_marker("simon1-cd-win\n");
+        assert!(fallback_confirmed_by_marker(
+            dir.path(),
+            &fallback("agos", "simon1")
+        ));
+        let exact = folder_with_marker("queen");
+        assert!(fallback_confirmed_by_marker(
+            exact.path(),
+            &fallback("queen", "queen")
+        ));
+    }
+
+    #[test]
+    fn a_marker_naming_another_game_confirms_nothing() {
+        let dir = folder_with_marker("simon2-cd-win");
+        assert!(!fallback_confirmed_by_marker(
+            dir.path(),
+            &fallback("agos", "simon1")
+        ));
+        // A longer name that merely starts the same way is another game.
+        let near = folder_with_marker("simon10");
+        assert!(!fallback_confirmed_by_marker(
+            near.path(),
+            &fallback("agos", "simon1")
+        ));
+    }
+
+    #[test]
+    fn weak_fallback_classes_are_never_confirmed_even_by_a_marker() {
+        let fan = folder_with_marker("kq3");
+        assert!(!fallback_confirmed_by_marker(
+            fan.path(),
+            &fallback("agi", "agi-fanmade")
+        ));
+        let glk = folder_with_marker("quest");
+        assert!(!fallback_confirmed_by_marker(
+            glk.path(),
+            &fallback("glk", "quest")
+        ));
+    }
+
+    #[test]
+    fn no_marker_or_two_markers_or_a_large_one_confirm_nothing() {
+        let none = tempfile::tempdir().unwrap();
+        assert!(!fallback_confirmed_by_marker(
+            none.path(),
+            &fallback("agos", "simon1")
+        ));
+        let two = folder_with_marker("simon1");
+        fs::write(two.path().join("h.scummvm"), "simon1").unwrap();
+        assert!(!fallback_confirmed_by_marker(
+            two.path(),
+            &fallback("agos", "simon1")
+        ));
+        let large = folder_with_marker(&"a".repeat(300));
+        assert_eq!(marker_game_id(large.path()), None);
+    }
+
+    #[test]
+    fn a_known_variant_is_not_a_fallback_to_confirm() {
+        let dir = folder_with_marker("simon1");
+        let mut game = fallback("agos", "simon1");
+        game.unknown_variant = false;
+        assert!(!fallback_confirmed_by_marker(dir.path(), &game));
+    }
+
+    #[test]
+    fn two_folders_of_one_game_keep_the_variant_in_the_title_and_a_fallback_is_never_header_identity()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("zak");
+        fs::create_dir(&game).unwrap();
+        let text = "Zak McKracken and the Alien Mindbenders (V1/DOS/English)";
+        let plain = crate::Archive::from_scummvm_directory(
+            &game,
+            dir.path(),
+            Some(text),
+            crate::ScummVmRowKind::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plain.identity.display_name,
+            "Zak McKracken and the Alien Mindbenders"
+        );
+        let kept = crate::Archive::from_scummvm_directory(
+            &game,
+            dir.path(),
+            Some(text),
+            crate::ScummVmRowKind {
+                fallback: false,
+                keep_variant: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.identity.display_name, text);
+        let guess = crate::Archive::from_scummvm_directory(
+            &game,
+            dir.path(),
+            Some(text),
+            crate::ScummVmRowKind {
+                fallback: true,
+                keep_variant: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            guess.identity.platform_provenance,
+            Some(crate::PlatformProvenance::Heuristic)
+        );
+        assert_eq!(
+            plain.identity.platform_provenance,
+            Some(crate::PlatformProvenance::HeaderIdentity)
+        );
     }
 
     #[test]

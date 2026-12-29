@@ -319,6 +319,28 @@ fn results_read_as_plain_sentences() {
         plain_result(&tally(50, 40, 0, 0, 10)),
         "40 games content-verified, 10 in none of your catalogues."
     );
+    // ScummVM's own detector is said so, never called a content match.
+    let scummvm = Tally {
+        games: 3,
+        by_scummvm: 3,
+        counted: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        plain_result(&scummvm),
+        "All 3 games identified by ScummVM itself."
+    );
+    let mixed = Tally {
+        games: 5,
+        identified: 2,
+        by_scummvm: 3,
+        counted: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        plain_result(&mixed),
+        "All 5 games: 2 content-verified, 3 identified by ScummVM itself."
+    );
 }
 
 #[test]

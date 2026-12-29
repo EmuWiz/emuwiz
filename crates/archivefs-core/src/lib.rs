@@ -5321,6 +5321,17 @@ pub struct Archive {
     pub health: ArchiveHealth,
 }
 
+/// How a ScummVM folder was recognised, for its row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScummVmRowKind {
+    /// ScummVM matched it only by file names ("unknown game variant"), and the
+    /// folder's own marker names the same game.
+    pub fallback: bool,
+    /// Another folder holds the same game: keep ScummVM's variant note in the
+    /// title so the copies read differently.
+    pub keep_variant: bool,
+}
+
 impl Archive {
     pub(crate) fn from_arcade_set_directory(path: &Path, source_root: &Path) -> Option<Self> {
         let metadata = fs::symlink_metadata(path)
@@ -5341,18 +5352,33 @@ impl Archive {
         path: &Path,
         source_root: &Path,
         detected_description: Option<&str>,
+        how: ScummVmRowKind,
     ) -> Option<Self> {
         let metadata = fs::symlink_metadata(path)
             .ok()
             .filter(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())?;
         let mut identity = ArchiveIdentity::from_path(path, source_root, Some(&metadata));
         identity.platform = Some("ScummVM".into());
-        identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+        // A fallback match on file names is a guess ScummVM itself calls an
+        // unknown variant: weaker than a header read, never Verified.
+        identity.platform_provenance = Some(if how.fallback {
+            PlatformProvenance::Heuristic
+        } else {
+            PlatformProvenance::HeaderIdentity
+        });
         // The folder name is whatever the person called it; the detector's own
         // title (without its trailing "(CD/DOS/English)" variant note) reads
         // better and is what they will search for.
+        // When another folder holds the same game, the variant note stays so the
+        // two copies can be told apart (display name only).
         if let Some(title) = detected_description
-            .and_then(|text| text.split(" (").next())
+            .map(|text| {
+                if how.keep_variant {
+                    text
+                } else {
+                    text.split(" (").next().unwrap_or(text)
+                }
+            })
             .map(str::trim)
             .filter(|title| !title.is_empty())
         {

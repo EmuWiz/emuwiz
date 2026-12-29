@@ -63,6 +63,9 @@ pub struct Buckets {
     /// Of `verified`: matched earlier, on storage (an archive mount) that
     /// cannot confirm the file is unchanged. Never shown as fully verified.
     pub verified_unconfirmed: usize,
+    /// Folders ScummVM's own detector recognised from their files. Identified,
+    /// but not an exact catalogue match, so never part of `verified`.
+    pub identified_by_scummvm: usize,
     /// Checked as whole sets against an arcade list. A game a catalogue also
     /// lists exactly is `verified`, as on every other page.
     pub arcade_sets_checked: usize,
@@ -119,6 +122,7 @@ impl Buckets {
 
     fn parts(&self) -> usize {
         self.verified
+            + self.identified_by_scummvm
             + self.arcade_sets_checked
             + self.checked_no_match
             + self.checked_unsettled
@@ -496,6 +500,10 @@ fn count_gathered(
             ready: &ready,
             plan,
             arcade: arcade_sets.get(&archive.id).copied(),
+            identified_by_scummvm: scummvm_identified(
+                &archive.archive_kind,
+                archive.platform_source.as_deref(),
+            ),
             missing: marked_gone && {
                 let found = finding_at(&archive.absolute_path, storage);
                 missing_is_known(found.map(|(_, state)| state))
@@ -561,6 +569,9 @@ struct Facts<'a> {
     plan: &'a super::reaudit::FirstMatchPlan,
     /// Checked as an arcade set, and whether that set is complete.
     arcade: Option<bool>,
+    /// A ScummVM game folder its own detector recognised by its files (not by
+    /// a guess from file names): ScummVM is the authority, no list applies.
+    identified_by_scummvm: bool,
     /// A scan found the file gone from this place, and its storage is there.
     missing: bool,
     /// A scan marked it as gone, whether or not its storage is there now.
@@ -576,6 +587,13 @@ struct Facts<'a> {
     ext: String,
     /// For a CHD no list could compare: why, from what was read of it.
     chd_cause: Option<String>,
+}
+
+/// A ScummVM game folder recognised by ScummVM's own file detection. A game it
+/// matched only by file names (heuristic provenance) is not counted: its
+/// version is unconfirmed.
+fn scummvm_identified(kind: &str, platform_source: Option<&str>) -> bool {
+    kind == "scummvm_directory" && platform_source == Some("header_identity")
 }
 
 fn current_platforms(database_path: &Path) -> Result<HashMap<i64, String>, String> {
@@ -733,6 +751,9 @@ pub enum Placed {
     FileMoved,
     /// One saved exact match that is still current.
     Verified,
+    /// Recognised by ScummVM's own content-based detector; no catalogue
+    /// applies, and no exact dump is claimed.
+    IdentifiedByScummVm,
     /// A saved exact match whose content could not be confirmed by a look at
     /// the file now.
     VerifiedUnconfirmed,
@@ -763,7 +784,10 @@ impl Placed {
     /// arcade set or a game nothing could place.
     pub fn why(&self) -> Option<CheckWhy> {
         Some(match self {
-            Self::Verified | Self::VerifiedUnconfirmed | Self::ArcadeSet { .. } => return None,
+            Self::Verified
+            | Self::IdentifiedByScummVm
+            | Self::VerifiedUnconfirmed
+            | Self::ArcadeSet { .. } => return None,
             Self::Unplaced => return None,
             Self::NoMatch => CheckWhy::NoMatch,
             Self::Unsettled(reason) => CheckWhy::Unsettled(reason.clone()),
@@ -787,6 +811,7 @@ fn placed(facts: &Facts<'_>) -> Placed {
         ready,
         plan,
         arcade,
+        identified_by_scummvm,
         missing,
         marked_gone,
         no_system,
@@ -816,6 +841,10 @@ fn placed(facts: &Facts<'_>) -> Placed {
         row.status == S::ContentUnconfirmed && row.saved_verdict == "verified_single_match"
     }) {
         Placed::VerifiedUnconfirmed
+    } else if *identified_by_scummvm {
+        // ScummVM's own detector read the folder's files: no catalogue could
+        // say more, and none is waited for.
+        Placed::IdentifiedByScummVm
     } else if let Some(complete) = arcade {
         Placed::ArcadeSet { complete }
     } else if *can_choose {
@@ -902,6 +931,7 @@ pub(crate) fn add_placed(buckets: &mut Buckets, placed: Placed) {
     match placed {
         Placed::FileMoved => buckets.file_moved += 1,
         Placed::Verified => buckets.verified += 1,
+        Placed::IdentifiedByScummVm => buckets.identified_by_scummvm += 1,
         Placed::VerifiedUnconfirmed => {
             buckets.verified += 1;
             buckets.verified_unconfirmed += 1;
@@ -943,6 +973,7 @@ mod placed_tests {
         vec![
             Placed::FileMoved,
             Placed::Verified,
+            Placed::IdentifiedByScummVm,
             Placed::VerifiedUnconfirmed,
             Placed::ArcadeSet { complete: true },
             Placed::ArcadeSet { complete: false },
@@ -976,8 +1007,35 @@ mod placed_tests {
         }
     }
 
+    #[test]
+    fn a_scummvm_folder_its_detector_read_is_identified_and_a_name_guess_is_not() {
+        assert!(scummvm_identified(
+            "scummvm_directory",
+            Some("header_identity")
+        ));
+        assert!(!scummvm_identified(
+            "scummvm_directory",
+            Some("heuristic-path-detector")
+        ));
+        assert!(!scummvm_identified(
+            "game_directory",
+            Some("header_identity")
+        ));
+    }
+
     /// Every placement raises exactly one part, so the parts still add up to
     /// the current games.
+    #[test]
+    fn a_scummvm_identified_game_is_never_counted_as_a_catalogue_match() {
+        let mut one = Buckets {
+            current_games: 1,
+            ..Default::default()
+        };
+        add_placed(&mut one, Placed::IdentifiedByScummVm);
+        assert_eq!((one.verified, one.identified_by_scummvm), (0, 1));
+        assert_eq!(Placed::IdentifiedByScummVm.why(), None);
+    }
+
     #[test]
     fn every_placement_is_counted_in_exactly_one_part() {
         for placed in every_placement() {

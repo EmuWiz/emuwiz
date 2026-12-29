@@ -3327,6 +3327,9 @@ fn overrides_switched_off_in_retroarch_do_not_count_for_a_zipped_game() {
 /// What Blue shows before Play, from the scan's one answer per profile.
 #[test]
 fn zipped_save_readiness_follows_the_override_of_the_core_and_the_game() {
+    // The folder the mGBA override names must exist before the readiness check is
+    // built: it records which save folders are missing when it is made.
+    fs::create_dir_all("/var/tmp/emuwiz-zip-test-other-saves").unwrap();
     let (ready, _, _) = zipped_ready(
         "zip-ovr-ready",
         &[("a.md", b"synthetic mega drive rom bytes")],
@@ -3353,7 +3356,6 @@ fn zipped_save_readiness_follows_the_override_of_the_core_and_the_game() {
         ("snes9x".into(), "Snes9x".into()),
         ("mgba".into(), "mGBA".into()),
     ];
-    fs::create_dir_all("/var/tmp/emuwiz-zip-test-other-saves").unwrap();
     let ask = |core: &str, archive: &str, member: Option<&str>, mounted: bool| {
         check.for_archive(core, Some(Path::new(archive)), member, mounted)
     };
