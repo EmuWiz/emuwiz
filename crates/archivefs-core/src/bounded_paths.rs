@@ -778,7 +778,14 @@ impl PathGate {
         let spent = state.spent.entry(mount.clone()).or_default();
         *spent = spent.saturating_add(took);
         if gave_up || took >= SLOW {
-            log::debug!(
+            // A connected disk that takes this long explains what a page says.
+            let level = if local && (gave_up || took >= WAIT) {
+                log::Level::Info
+            } else {
+                log::Level::Debug
+            };
+            log::log!(
+                level,
                 "path gate: a look on {} took {} ms ({} ms queued){}",
                 mount.display(),
                 took.as_millis(),

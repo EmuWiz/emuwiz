@@ -271,6 +271,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             empty_folders: list.rows.iter().filter(|row| left_empty(row)).count(),
             left_for_review: 3,
             not_connected: 0,
+            drive_busy: 0,
         }
     );
     assert!(totals.empty_folders >= 1);
