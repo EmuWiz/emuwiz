@@ -3408,14 +3408,14 @@ impl App {
                 self.game_enhancements.show(ui, game);
                 super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
             }
-            if self.steamgriddb_pictures.show(ui, game) {
-                self.refresh_artwork_index();
-            }
             self.detail_body(ui, game, &key);
             self.detail_pbp_export(ui, game);
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
             self.detail_cheats_link(ui, game);
+            if self.steamgriddb_pictures.show(ui, game) {
+                self.refresh_artwork_index();
+            }
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
