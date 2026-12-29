@@ -859,10 +859,7 @@ fn a_switched_on_trainer_for_this_exact_disk_becomes_commands_and_nothing_touche
         .iter()
         .map(|(_, s)| s.amiberry_line())
         .collect();
-    assert_eq!(
-        lines,
-        ["READ_MEM 0x0001a2b4 1", "WRITE_MEM 0x0001a2b4 1 0x9"]
-    );
+    assert_eq!(lines, ["READ_MEM\t107188\t1", "WRITE_MEM\t107188\t1\t9"]);
 
     // Another emulator that cannot express it: shown unsupported, not applied.
     let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::FsUae);
@@ -914,4 +911,41 @@ fn a_trainer_with_no_stated_timing_is_unsupported_on_every_emulator_never_applie
     let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
     assert_eq!(standings[0].proof, TrainerProof::Unsupported);
     assert!(script.steps.is_empty());
+}
+
+#[test]
+fn a_hold_cheat_with_guards_becomes_guard_then_held_write_for_each_byte() {
+    let fx = Fx::new();
+    let m = fx.adf("a.adf", "Alpha");
+    let writes = json!([
+        {"width": "byte", "address": "0x1e0d4", "value": 5, "original": 5, "timing": "every_frame"},
+        {"width": "byte", "address": "0x1e0d5", "value": 5, "original": 5, "timing": "every_frame"},
+    ]);
+    let imp = import(vec![entry(&[(&m, Some(1))], "disk", Some(1), writes)]);
+    let p = plan(&imp, &AmigaTrainerContext::for_media(&m));
+    let mut choices = TrainerChoices::default();
+    choices.set(&p.media_sha256, &trainer_key(&imp.trainers[0]), true);
+    let (_, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    let lines: Vec<String> = script
+        .steps
+        .iter()
+        .map(|(_, s)| s.amiberry_line())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "READ_MEM\t123092\t1",
+            "WRITE_MEM\t123092\t1\t5",
+            "READ_MEM\t123093\t1",
+            "WRITE_MEM\t123093\t1\t5",
+        ]
+    );
+    assert!(
+        script
+            .steps
+            .iter()
+            .filter(|(_, s)| matches!(s, RuntimeStep::Hold { .. }))
+            .count()
+            == 2
+    );
 }
