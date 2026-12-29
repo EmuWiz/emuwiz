@@ -149,6 +149,9 @@ mod member_key;
 pub use member_key::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 mod dat_inventory;
 #[cfg(test)]
+#[path = "database/dat_inventory_busy_tests.rs"]
+mod dat_inventory_busy_tests;
+#[cfg(test)]
 #[path = "database/disc_sheet_tests.rs"]
 pub(crate) mod disc_sheet_tests;
 mod editions;
