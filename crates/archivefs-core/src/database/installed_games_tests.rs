@@ -508,7 +508,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/collections.rs", 6),
     // The games of a folder (installed games excluded), and the read-only count of present games
     // that tells Detect Systems whether the library changed since its last look.
-    ("database/confirmed_folders.rs", 2),
+    // 3rd: the size and date of a folder's present files, read only, to see whether a re-mounted
+    // archive folder is the one that was confirmed; it returns no record id and plans no change.
+    ("database/confirmed_folders.rs", 3),
     ("database/dat_current.rs", 8),
     // Read-only, by archive id: the saved archive-member identity.
     ("database/member_key.rs", 1),
