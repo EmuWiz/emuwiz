@@ -3223,6 +3223,8 @@ impl App {
         // drawn above it, which pushed the title and Play off small windows.
         // The shared page scroller carries this page, so its title scrolls too.
         ui.vertical(|ui| {
+            self.steamgriddb_pictures
+                .banner(ui, game, self.artwork.index.as_deref());
             self.vmu_entry(ui);
             if self.moved_game == Some(id) {
                 ui.group(|ui| {
@@ -3416,6 +3418,9 @@ impl App {
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
             self.detail_cheats_link(ui, game);
+            if self.steamgriddb_pictures.show(ui, game) {
+                self.refresh_artwork_index();
+            }
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
