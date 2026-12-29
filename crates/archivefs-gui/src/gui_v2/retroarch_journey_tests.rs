@@ -989,6 +989,7 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+mod amiga_hard_disk;
 mod cartridge_cue;
 mod installation_save;
 mod mounted_archive;

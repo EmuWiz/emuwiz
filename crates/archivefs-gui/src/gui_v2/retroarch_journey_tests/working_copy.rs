@@ -942,7 +942,7 @@ fn child_entry() {
 }
 
 /// A freshly started Blue, showing the game.
-fn open(fixture: &VerifiedGameFixture, archive: &Path) -> Blue {
+pub(super) fn open(fixture: &VerifiedGameFixture, archive: &Path) -> Blue {
     let context = eframe::egui::Context::default();
     context.style_mut(|style| style.animation_time = 0.0);
     let mut app = super::super::tests::fixture(&context);

@@ -85,6 +85,7 @@ mod installed_games;
 mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
 mod arrivals;
+mod cd32_installs;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
@@ -26330,7 +26331,21 @@ echo "$out"
         assert_ne!(listed(&database), expected);
         scan_and_persist(&mut database, &config, "again").unwrap();
         assert_eq!(listed(&database), expected);
+
+        // The same without a search, and with the game files out of reach:
+        // the records alone are enough, and it is done once.
+        database
+            .assign_platform(id, Some("Amiga"), "header_identity")
+            .unwrap();
+        let away = root.join("away");
+        std::fs::rename(&source, &away).unwrap();
+        assert_eq!(database.file_cd32_installs().unwrap(), 1);
+        assert_eq!(listed(&database), expected);
+        assert_eq!(database.file_cd32_installs().unwrap(), 0);
+        std::fs::rename(&away, &source).unwrap();
+        assert_eq!(listed(&database), expected);
         database.set_manual_platform(id, "Amiga").unwrap();
+        assert_eq!(database.file_cd32_installs().unwrap(), 0);
         scan_and_persist(&mut database, &config, "chosen").unwrap();
         assert_eq!(
             listed(&database)["amiga-cd32/Example_v1.0_CD32.hdf"].as_deref(),
