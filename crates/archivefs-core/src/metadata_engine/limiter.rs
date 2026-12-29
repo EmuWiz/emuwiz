@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::http::{EngineTransport, HttpReply, HttpRequest};
+use super::http::{EngineTransport, HttpPostRequest, HttpReply, HttpRequest};
 use crate::metadata_aggregation::Provider;
 
 pub const STATE_FILE_NAME: &str = "limiter.json";
@@ -554,42 +554,65 @@ impl<T> LimitedEngineTransport<T> {
     }
 }
 
-impl<T: EngineTransport> EngineTransport for LimitedEngineTransport<T> {
-    fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String> {
-        let permit = match self.limiter.acquire(self.provider, self.priority, None) {
-            Ok(permit) => permit,
-            Err(held) => {
+impl<T> LimitedEngineTransport<T> {
+    /// Asks the limiter; a held request is answered as `429` with the wait.
+    fn permit_or_held_reply(&self) -> Result<Permit, HttpReply> {
+        self.limiter
+            .acquire(self.provider, self.priority, None)
+            .map_err(|held| {
                 let wait = held
                     .resume_at()
                     .map(|at| at.saturating_sub(self.limiter.now()).max(1))
                     .unwrap_or(DEFAULT_PAUSE_SECONDS);
-                return Ok(HttpReply {
+                HttpReply {
                     status: 429,
                     retry_after_seconds: Some(wait),
                     validator: None,
                     content_range_start: None,
                     body: Box::new(std::io::empty()),
-                });
-            }
-        };
-        match self.inner.get(request) {
-            Err(error) => {
-                permit.finish(RequestOutcome::Failed);
-                Err(error)
-            }
-            Ok(mut reply) => {
-                let outcome = outcome_for_status(reply.status, reply.retry_after_seconds);
-                if outcome == RequestOutcome::Success {
-                    let body = std::mem::replace(&mut reply.body, Box::new(std::io::empty()));
-                    reply.body = Box::new(PermitBody {
-                        inner: body,
-                        permit: Some(permit),
-                    });
-                } else {
-                    permit.finish(outcome);
                 }
-                Ok(reply)
+            })
+    }
+}
+
+/// Settles the permit from the finished call: the body keeps a successful
+/// reply counted as running until it is read or dropped.
+fn settle_reply(permit: Permit, result: Result<HttpReply, String>) -> Result<HttpReply, String> {
+    match result {
+        Err(error) => {
+            permit.finish(RequestOutcome::Failed);
+            Err(error)
+        }
+        Ok(mut reply) => {
+            let outcome = outcome_for_status(reply.status, reply.retry_after_seconds);
+            if outcome == RequestOutcome::Success {
+                let body = std::mem::replace(&mut reply.body, Box::new(std::io::empty()));
+                reply.body = Box::new(PermitBody {
+                    inner: body,
+                    permit: Some(permit),
+                });
+            } else {
+                permit.finish(outcome);
             }
+            Ok(reply)
+        }
+    }
+}
+
+impl<T: EngineTransport> EngineTransport for LimitedEngineTransport<T> {
+    fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String> {
+        match self.permit_or_held_reply() {
+            Ok(permit) => settle_reply(permit, self.inner.get(request)),
+            Err(held) => Ok(held),
+        }
+    }
+
+    /// A POST (IGDB queries, a token sign-in) takes a permit and counts
+    /// against the same limits as a GET.
+    fn post(&self, request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
+        match self.permit_or_held_reply() {
+            Ok(permit) => settle_reply(permit, self.inner.post(request)),
+            Err(held) => Ok(held),
         }
     }
 }
@@ -939,14 +962,11 @@ mod tests {
 
     impl EngineTransport for CountingTransport {
         fn get(&self, _request: &HttpRequest<'_>) -> Result<HttpReply, String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(HttpReply {
-                status: 200,
-                retry_after_seconds: None,
-                validator: None,
-                content_range_start: None,
-                body: Box::new(std::io::Cursor::new(b"ok".to_vec())),
-            })
+            self.reply()
+        }
+
+        fn post(&self, _request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
+            self.reply()
         }
     }
 
@@ -979,6 +999,79 @@ mod tests {
         assert!(held.retry_after_seconds.is_some_and(|wait| wait > 0));
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the third never left");
         assert_eq!(limiter.status(P).in_flight, 0);
+    }
+
+    impl CountingTransport {
+        fn reply(&self) -> Result<HttpReply, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpReply {
+                status: 200,
+                retry_after_seconds: None,
+                validator: None,
+                content_range_start: None,
+                body: Box::new(std::io::Cursor::new(b"ok".to_vec())),
+            })
+        }
+    }
+
+    #[test]
+    fn a_post_is_held_back_at_the_limit_exactly_like_a_get() {
+        let (limiter, _) = limiter(ProviderLimits {
+            per_day: Some(2),
+            ..limits(4)
+        });
+        let calls = Arc::new(AtomicU32::new(0));
+        let transport = LimitedEngineTransport::new(
+            CountingTransport(calls.clone()),
+            limiter.clone(),
+            P,
+            Priority::Foreground,
+        );
+        let post = HttpPostRequest {
+            url: "https://example.invalid/query",
+            bearer: None,
+            headers: &[],
+            content_type: "text/plain",
+            body: b"fields name;",
+        };
+        // One GET and one POST use the day's two requests together.
+        drop(
+            transport
+                .get(&HttpRequest::get("https://example.invalid/a"))
+                .unwrap(),
+        );
+        drop(transport.post(&post).unwrap());
+        let held = transport.post(&post).unwrap();
+        assert_eq!(held.status, 429);
+        assert!(held.retry_after_seconds.is_some_and(|wait| wait > 0));
+        let held_get = transport
+            .get(&HttpRequest::get("https://example.invalid/a"))
+            .unwrap();
+        assert_eq!(held_get.status, 429);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "neither held request left");
+        assert_eq!(limiter.status(P).in_flight, 0);
+    }
+
+    #[test]
+    fn a_transport_that_cannot_post_still_refuses_through_the_wrapper() {
+        struct GetOnly;
+        impl EngineTransport for GetOnly {
+            fn get(&self, _request: &HttpRequest<'_>) -> Result<HttpReply, String> {
+                Err("not used".to_string())
+            }
+        }
+        let (limiter, _) = limiter(limits(1));
+        let transport =
+            LimitedEngineTransport::new(GetOnly, limiter.clone(), P, Priority::Foreground);
+        let post = HttpPostRequest {
+            url: "https://example.invalid/query",
+            bearer: None,
+            headers: &[],
+            content_type: "text/plain",
+            body: b"",
+        };
+        assert!(transport.post(&post).is_err());
+        assert_eq!(limiter.status(P).in_flight, 0, "the slot was given back");
     }
 
     #[test]
