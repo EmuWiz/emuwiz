@@ -20,8 +20,7 @@ use super::sources::audit_run::{
     DatAuditOutcome, DatAuditProgress, DatAuditRequest, run_dat_audit_with_targets,
 };
 use super::sources::audit_targets::{
-    AuditTargets, CatalogueAuditTargets, RemoteCount, RemoteFiles, catalogue_audit_targets_with,
-    read_volume,
+    AuditTargets, CatalogueAuditTargets, RemoteCount, RemoteFiles, read_volume,
 };
 use crate::Database;
 use crate::database::PersistedArchive;
