@@ -121,6 +121,27 @@ impl RuleState {
         self.refresh.look = true;
     }
 
+    /// The library count has just finished: a preview made before it may hold
+    /// games that were "not checked yet" only because the count had not got
+    /// there. Those rows are judged again from what is saved now, on their own
+    /// (no rebuild of the rest, nothing pressed).
+    pub fn count_arrived(&mut self) {
+        if self.rows.iter().any(|row| {
+            row.preview
+                .as_ref()
+                .err()
+                .is_some_and(|why| why == NO_VERIFIED_NAME)
+        }) {
+            self.refresh.look_at_unnamed = true;
+            self.refresh.look = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn will_look_at_unnamed(&self) -> bool {
+        self.refresh.look && self.refresh.look_at_unnamed
+    }
+
     /// A catalogue arrived or changed, whatever page is open: the games still
     /// without a name are judged again, and a system whose list arrived is
     /// offered its check.

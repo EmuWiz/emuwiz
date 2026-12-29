@@ -1730,3 +1730,21 @@ fn a_reload_that_finds_what_the_last_count_read_does_not_count_again() {
     assert!(state.counts_stale);
     assert_eq!(state.library_loaded, loaded + 1);
 }
+
+/// Pages that follow the count (Rename Games' unnamed rows) are told once per
+/// finished count, not every frame and not before it ends.
+#[test]
+fn a_finished_count_is_told_to_the_pages_once() {
+    let mut state = State::default();
+    assert!(!state.take_count_arrived(), "no count yet");
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    assert!(!state.take_count_arrived(), "not before it ends");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never ended");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(state.take_count_arrived(), "told when it ended");
+    assert!(!state.take_count_arrived(), "once");
+}

@@ -195,6 +195,8 @@ pub(super) struct State {
     by_system: Option<Arc<BTreeMap<String, Buckets>>>,
     /// Goes up with each new count, for what is worked out from one.
     pub counts_made: u64,
+    /// The count already told to the pages that follow it.
+    counts_told: u64,
     /// The same count as the shared status shows it.
     status_counts: Option<LastCount>,
     /// The last count of an earlier run, read from its small file.
@@ -300,6 +302,7 @@ impl Default for State {
             counts: None,
             by_system: None,
             counts_made: 0,
+            counts_told: 0,
             status_counts: None,
             last_count: None,
             counts_error: None,
@@ -357,6 +360,11 @@ impl State {
     /// Whether saved results were moved to the installed lists since this was
     /// last asked: a page that read them before read "not checked" for games
     /// whose checks were only waiting under an older list id.
+    /// A count has finished since this was last asked (once per count).
+    pub(super) fn take_count_arrived(&mut self) -> bool {
+        std::mem::replace(&mut self.counts_told, self.counts_made) != self.counts_made
+    }
+
     pub(super) fn take_results_moved(&mut self) -> bool {
         self.results_moved.swap(false, Ordering::Relaxed)
     }
