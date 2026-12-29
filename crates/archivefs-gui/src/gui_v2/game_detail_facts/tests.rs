@@ -649,3 +649,30 @@ fn the_copy_and_its_settings_folder_are_one_note_under_the_emulator() {
         );
     }
 }
+
+#[test]
+fn a_whdload_name_is_shown_as_a_name_from_a_list_and_never_as_verified() {
+    use archivefs_core::identity_source::whdload::names::WhdloadNameIndex;
+    let index = WhdloadNameIndex::from_json(
+        br#"{"games":[{"filename":"Lemmings_v1.1_CD32","name":"Lemmings","slave_default":"L.slave"}]}"#,
+    )
+    .unwrap();
+    let path = std::path::Path::new("/games/Amiga/Lemmings_v1.1_CD32.hdf");
+    let named = index.lookup(path).unwrap().clone();
+    let g = game("/games/Amiga/Lemmings_v1.1_CD32.hdf", "disk_image");
+    let rows = facts(
+        &g,
+        Sources {
+            whdload: Some(&named),
+            ..Sources::default()
+        },
+    );
+    let row = fact(&rows, "Named as");
+    assert_eq!(row.value, "Lemmings · v1.1 · CD32 edition");
+    let note = row.note.unwrap();
+    assert!(note.contains("not content-verified"), "{note}");
+    assert_eq!(row.tone, Tone::Plain);
+    // Without an entry there is no such row, and the system is untouched.
+    let none = facts(&g, Sources::default());
+    assert!(none.iter().all(|row| row.label != "Named as"));
+}
