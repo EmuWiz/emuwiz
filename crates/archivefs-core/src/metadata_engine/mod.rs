@@ -46,6 +46,7 @@ pub mod provider;
 pub mod provider_registry;
 pub mod provider_status;
 pub mod providers;
+pub mod runner;
 pub mod store;
 
 use std::path::PathBuf;

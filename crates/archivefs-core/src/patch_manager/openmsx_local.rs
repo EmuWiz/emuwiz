@@ -13,6 +13,36 @@ use std::path::{Path, PathBuf};
 pub enum OpenMsxInstallationType {
     Native,
     Explicit,
+    /// The Flatpak's launcher script (`exports/bin/org.openmsx.openMSX`).
+    Flatpak,
+}
+
+/// openMSX's Flatpak id.
+pub const FLATPAK_APP_ID: &str = "org.openmsx.openMSX";
+
+/// Whether `path` is the launcher script Flatpak exports for openMSX.
+#[must_use]
+pub fn is_flatpak_launcher(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == FLATPAK_APP_ID)
+}
+
+/// The launcher scripts of an installed openMSX Flatpak: the per-user and the
+/// system-wide export folders. A file is listed only if it exists.
+#[must_use]
+pub fn flatpak_launchers() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+    {
+        folders.push(home.join(".local/share/flatpak/exports/bin"));
+    }
+    folders.push(PathBuf::from("/var/lib/flatpak/exports/bin"));
+    folders
+        .into_iter()
+        .map(|folder| folder.join(FLATPAK_APP_ID))
+        .filter(|path| executable(path))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +91,17 @@ pub struct OpenMsxProfileDiscoveryRoots {
 impl OpenMsxProfileDiscoveryRoots {
     pub fn from_environment() -> Self {
         Self {
-            explicit_executables: crate::emulator_install_choice::chosen_programs("openMSX"),
+            explicit_executables: {
+                let mut programs = crate::emulator_install_choice::chosen_programs("openMSX");
+                // The Flatpak is found like a program on PATH: nothing puts
+                // it there.
+                for launcher in flatpak_launchers() {
+                    if !programs.contains(&launcher) {
+                        programs.push(launcher);
+                    }
+                }
+                programs
+            },
             path_env: env::var_os("PATH"),
         }
     }
@@ -107,7 +147,9 @@ pub fn discover_openmsx_profiles(roots: &OpenMsxProfileDiscoveryRoots) -> OpenMs
         .map(|path| {
             // Only a program set by hand is `Explicit`; the chosen one keeps
             // its location's type (see `emulator_install_choice::set_by_hand`).
-            let installation_type = if crate::emulator_install_choice::set_by_hand(
+            let installation_type = if is_flatpak_launcher(&path) {
+                OpenMsxInstallationType::Flatpak
+            } else if crate::emulator_install_choice::set_by_hand(
                 "openMSX",
                 &path,
                 &roots.explicit_executables,
@@ -182,6 +224,29 @@ mod tests {
             discovery.profiles[0].installation_type,
             OpenMsxInstallationType::Explicit
         );
+    }
+
+    #[test]
+    fn the_flatpak_launcher_is_typed_flatpak_not_hand_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join(FLATPAK_APP_ID);
+        fs::write(&launcher, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = discover_openmsx_profiles(&OpenMsxProfileDiscoveryRoots {
+            explicit_executables: vec![launcher.clone()],
+            path_env: None,
+        });
+        assert_eq!(found.profiles.len(), 1);
+        assert_eq!(
+            found.profiles[0].installation_type,
+            OpenMsxInstallationType::Flatpak
+        );
+        assert!(is_flatpak_launcher(&launcher));
+        assert!(!is_flatpak_launcher(&dir.path().join("openmsx")));
     }
 
     #[test]

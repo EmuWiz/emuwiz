@@ -465,3 +465,47 @@ fn a_library_read_that_meets_the_carry_over_writer_waits_instead_of_failing() {
         assert_eq!(app.library_reload_wanted, waits, "{error}");
     }
 }
+
+/// A lock that is still there after the carry-over is read again a few times by
+/// itself, then shown with its Retry; and Retry really reads the library again.
+#[test]
+fn a_library_that_stays_busy_is_read_again_a_few_times_then_shown_and_retry_reads() {
+    use super::backend::{Backend, Event};
+    let busy = "database error: failed to read current DAT evidence: your library is busy right \
+                now because another task is saving to it (database is locked)";
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.loaded = false;
+    assert!(
+        !app.auto_identify.carrying_over(),
+        "no carry-over is running"
+    );
+    for attempt in 1..=4 {
+        app.load_job = Some(30 + attempt);
+        answers
+            .send(Event::Finished {
+                id: 30 + attempt,
+                outcome: Err(busy.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        // The first three wait and read again; the fourth is shown.
+        assert_eq!(
+            app.library_failure.is_none(),
+            attempt <= 3,
+            "attempt {attempt}"
+        );
+        assert_eq!(app.library_reload_wanted, attempt <= 3, "attempt {attempt}");
+        app.library_reload_wanted = false;
+    }
+    // Retry reads again and counts from the start.
+    while seen.try_recv().is_ok() {}
+    app.load_job = None;
+    app.retry_library_load();
+    assert!(app.load_job.is_some(), "Retry started a read");
+    assert!(seen.try_recv().is_ok(), "Retry asked the backend to read");
+    assert_eq!(app.busy_rereads, 0);
+}
