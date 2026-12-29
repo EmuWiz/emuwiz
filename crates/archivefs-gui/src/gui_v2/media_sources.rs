@@ -1439,17 +1439,45 @@ pub(super) fn esde_artwork_candidates(
     let usable = |availability: Option<
         archivefs_core::emulator_environment::es_de_metadata::EsDeMediaAvailability,
     >| availability.is_some_and(|media| media.exists && media.readable);
+    // Found by ES-DE's own naming convention, which only takes real files;
+    // checked again here because the index may be older than the disk.
+    let still_a_file = |path: &Option<PathBuf>| {
+        path.as_deref().is_some_and(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        })
+    };
+    let media = &entry.entry.media;
     let mut out = Vec::new();
     for (kind, reference, available) in [
         (
             AssetKind::CoverFront,
-            &entry.entry.media.cover,
+            &media.cover,
             usable(entry.media.cover),
         ),
         (
             AssetKind::Screenshot,
-            &entry.entry.media.screenshot,
+            &media.screenshot,
             usable(entry.media.screenshot),
+        ),
+        (
+            AssetKind::Logo,
+            &media.marquee,
+            still_a_file(&media.marquee),
+        ),
+        (
+            AssetKind::TitleScreen,
+            &media.title_screen,
+            still_a_file(&media.title_screen),
+        ),
+        (
+            AssetKind::CoverBack,
+            &media.back_cover,
+            still_a_file(&media.back_cover),
+        ),
+        (
+            AssetKind::HeroBackground,
+            &media.fanart,
+            still_a_file(&media.fanart),
         ),
     ] {
         if let (true, Some(path)) = (available, reference) {
