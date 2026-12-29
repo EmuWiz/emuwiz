@@ -1268,7 +1268,7 @@ impl Library {
         is_absent: impl Fn(&std::path::Path) -> bool,
     ) -> Self {
         use archivefs_core::catalogue_supersession as supersession;
-        let links = supersession::derive_supersessions(&archives, renames, configured_sources);
+        let links = supersession::hiding_supersessions(&archives, renames, configured_sources);
         let retired_reasons: HashMap<i64, supersession::Retirement> = configured_sources
             .map(|configured| {
                 supersession::retire_absent_old_location_rows(
