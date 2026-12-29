@@ -380,18 +380,19 @@ impl ScrapeProvider for SteamGridDb<'_> {
                 Ok(games) => games.unwrap_or_default(),
                 Err(outcome) => return outcome,
             };
-            // Prefer the result with the same title; else the provider's first.
+            // Prefer the result with the same title; else the provider's
+            // first. The title is passed on only when exactly one has it, so
+            // one of several namesakes is never used by itself.
             let wanted = title_key(&title);
-            let Some(game) = games
-                .iter()
-                .find(|game| game.name.as_deref().map(title_key).as_deref() == Some(&wanted))
-                .or(games.first())
-            else {
+            let namesake =
+                |game: &&Game| game.name.as_deref().map(title_key).as_deref() == Some(&wanted);
+            let several = games.iter().filter(namesake).count() > 1;
+            let Some(game) = games.iter().find(namesake).or(games.first()) else {
                 return ScrapeOutcome::NotFound;
             };
             (
                 game.id.to_string(),
-                game.name.clone(),
+                game.name.clone().filter(|_| !several),
                 MatchBasis::TitleOnly,
             )
         };
@@ -623,6 +624,32 @@ mod tests {
         assert_eq!(candidates[0].provider_game_id.as_deref(), Some("5248889"));
         assert_eq!(candidates[0].title.as_deref(), Some("Super Mario World"));
         assert!(server.paths()[0].starts_with("/api/v2/search/autocomplete/Super%20Mario%20World"));
+    }
+
+    #[test]
+    fn one_of_several_namesakes_is_offered_without_a_title() {
+        let server = TestServer::start(|request| {
+            if request.path.starts_with("/api/v2/search/autocomplete/") {
+                Response::ok(
+                    r#"{"success":true,"data":[
+                        {"id":11,"name":"Super Mario World"},
+                        {"id":12,"name":"Super Mario World"}]}"#,
+                )
+            } else if request.path.starts_with("/api/v2/grids/game/11") {
+                Response::ok(
+                    r#"{"success":true,"data":[{"id":2,"url":"https://cdn2.steamgriddb.com/grid/abc.png"}]}"#,
+                )
+            } else {
+                Response::ok(r#"{"success":true,"data":[]}"#)
+            }
+        });
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let ScrapeOutcome::Found(candidates) = ask(&provider, &BTreeMap::new()) else {
+            panic!("expected a candidate");
+        };
+        assert_eq!(candidates[0].title, None);
     }
 
     #[test]
