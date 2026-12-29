@@ -175,6 +175,14 @@ pub(super) fn figure_line(found: &DuplicateFiles, kind: CopyKind) -> String {
     line
 }
 
+/// The figure on its button: how many files.
+fn figure_chip(found: &DuplicateFiles, kind: CopyKind) -> String {
+    if kind == CopyKind::Identical && !found.compared {
+        return figure_line(found, kind);
+    }
+    format!("{}: {}", kind.label(), found.figure(kind).files)
+}
+
 /// Shows `found`, for tests of the window it is in.
 #[cfg(test)]
 pub(super) fn show_for_test(found: DuplicateFiles) {
@@ -224,21 +232,26 @@ fn figures_of(ui: &mut egui::Ui, chosen: Option<CopyKind>, look: &mut Look) {
             ui.label(format!("Could not look for duplicate files: {why}"));
         }
         Look::Found(found) => {
-            for kind in CopyKind::ALL {
-                let clicked = ui
-                    .selectable_label(chosen == Some(kind), figure_line(found, kind))
-                    .on_hover_text(kind.meaning())
-                    .clicked();
-                if clicked {
-                    ui.ctx().data_mut(|data| data.insert_temp(wanted(), kind));
-                }
+            if found.groups.is_empty() && chosen.is_none() {
+                ui.label(if found.compared {
+                    "No copies found."
+                } else {
+                    "No copies known so far. The files have not been compared yet."
+                });
+                return;
             }
-            ui.label(
-                egui::RichText::new(
-                    "Each file is counted once. Found is not removed: moving a copy to quarantine frees nothing yet.",
-                )
-                .small(),
-            );
+            // Side by side, so the page's own actions stay in view.
+            ui.horizontal_wrapped(|ui| {
+                for kind in CopyKind::ALL {
+                    let clicked = ui
+                        .selectable_label(chosen == Some(kind), figure_chip(found, kind))
+                        .on_hover_text(format!("{}\n{}", figure_line(found, kind), kind.meaning()))
+                        .clicked();
+                    if clicked {
+                        ui.ctx().data_mut(|data| data.insert_temp(wanted(), kind));
+                    }
+                }
+            });
             if let Some(kind) = chosen {
                 files_of(ui, found, kind);
             }
@@ -249,8 +262,9 @@ fn figures_of(ui: &mut egui::Ui, chosen: Option<CopyKind>, look: &mut Look) {
 /// The files of one kind, drawn only where the list is looked at.
 fn files_of(ui: &mut egui::Ui, found: &DuplicateFiles, kind: CopyKind) {
     ui.separator();
-    ui.strong(kind.label());
+    ui.strong(figure_line(found, kind));
     ui.label(kind.meaning());
+    ui.label("Each file is counted once. Moving a copy to quarantine frees nothing yet.");
     if kind == CopyKind::Identical && !found.compared {
         ui.label("Choose Find duplicates below to compare the files.");
         return;
@@ -298,7 +312,7 @@ pub(super) fn card(ui: &mut egui::Ui) {
             Look::Found(found) => Some(found.by_system()),
             _ => None,
         });
-        if let Some(systems) = systems {
+        if let Some(systems) = systems.filter(|systems| !systems.is_empty()) {
             egui::CollapsingHeader::new(format!("By system ({})", systems.len()))
                 .id_salt("cleanup-duplicates-by-system")
                 .show(ui, |ui| {

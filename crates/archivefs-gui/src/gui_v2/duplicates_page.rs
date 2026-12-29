@@ -762,11 +762,19 @@ pub(super) fn quarantined(history: &[DuplicateRepairRecord]) -> (u64, usize) {
 // --- page --------------------------------------------------------------------
 
 impl App {
-    pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
-        // The page header already names the page; the notes sit under Advanced.
+    fn copies_section(&mut self, ui: &mut egui::Ui) {
         crate::ui::page_kit::section_title(ui, "What EmuWiz knows about copies");
         super::cleanup_duplicates_ui::figures(ui, self.duplicate_review.kind);
         ui.add_space(theme::SPACE_SM);
+    }
+
+    pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
+        // The page header already names the page; the notes sit under Advanced.
+        // Before anything was compared, comparing comes first.
+        let first = self.duplicate_report.is_some() || self.duplicate_review.kind.is_some();
+        if first {
+            self.copies_section(ui);
+        }
         self.equivalent_duplicates_section(ui);
         crate::ui::page_kit::advanced_section(ui, "duplicates-explained", |ui| {
             ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
@@ -775,6 +783,9 @@ impl App {
         self.duplicates_bulk_parts(ui);
         let Some(report) = self.duplicate_report.take() else {
             self.duplicates_not_checked(ui);
+            if !first {
+                self.copies_section(ui);
+            }
             return;
         };
         // Taken out for the frame rather than copied: it can be large.
