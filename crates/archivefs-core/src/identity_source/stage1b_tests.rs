@@ -4174,7 +4174,7 @@ impl RommTransport for Catalogue {
     }
 }
 
-fn refresh_request<'a, T: RommTransport>(
+fn changes_request<'a, T: RommTransport>(
     source: &'a ValidatedRommSource,
     transport: &'a T,
     capability: &'a RommCapabilityReport,
@@ -4202,7 +4202,7 @@ fn a_refresh_reads_only_what_changed_and_merges_it() {
     let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
     let first = Catalogue::of(250, FilterMode::Honour);
     api.refresh(
-        refresh_request(&source, &first, &capability, &hashes),
+        changes_request(&source, &first, &capability, &hashes),
         observe_facts,
         no_progress,
     )
@@ -4217,7 +4217,7 @@ fn a_refresh_reads_only_what_changed_and_merges_it() {
     let mut notes = Vec::new();
     let outcome = api
         .refresh_changes_with_notes(
-            refresh_request(&source, &later, &capability, &hashes),
+            changes_request(&source, &later, &capability, &hashes),
             false,
             observe_facts,
             no_progress,
@@ -4272,7 +4272,7 @@ fn an_unchanged_library_is_four_requests() {
     let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
     let server = Catalogue::of(250, FilterMode::Honour);
     api.refresh(
-        refresh_request(&source, &server, &capability, &hashes),
+        changes_request(&source, &server, &capability, &hashes),
         observe_facts,
         no_progress,
     )
@@ -4280,7 +4280,7 @@ fn an_unchanged_library_is_four_requests() {
     let again = Catalogue::of(250, FilterMode::Honour);
     let IncrementalRefresh::Done(summary) = api
         .refresh_changes_with_notes(
-            refresh_request(&source, &again, &capability, &hashes),
+            changes_request(&source, &again, &capability, &hashes),
             false,
             observe_facts,
             no_progress,
@@ -4304,7 +4304,7 @@ fn a_server_that_ignores_updated_after_is_not_read_as_changes() {
     let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
     let server = Catalogue::of(250, FilterMode::Ignore);
     api.refresh(
-        refresh_request(&source, &server, &capability, &hashes),
+        changes_request(&source, &server, &capability, &hashes),
         observe_facts,
         no_progress,
     )
@@ -4313,7 +4313,7 @@ fn a_server_that_ignores_updated_after_is_not_read_as_changes() {
     let again = Catalogue::of(250, FilterMode::Ignore);
     let outcome = api
         .refresh_changes_with_notes(
-            refresh_request(&source, &again, &capability, &hashes),
+            changes_request(&source, &again, &capability, &hashes),
             false,
             observe_facts,
             no_progress,
@@ -4342,7 +4342,7 @@ fn a_refused_filter_or_no_earlier_list_is_left_to_the_full_read() {
     let server = Catalogue::of(20, FilterMode::Reject);
     let nothing_held = api
         .refresh_changes_with_notes(
-            refresh_request(&source, &server, &capability, &hashes),
+            changes_request(&source, &server, &capability, &hashes),
             false,
             observe_facts,
             no_progress,
@@ -4355,14 +4355,14 @@ fn a_refused_filter_or_no_earlier_list_is_left_to_the_full_read() {
     );
     assert_eq!(server.rom_calls(), 0, "nothing was asked of the server");
     api.refresh(
-        refresh_request(&source, &server, &capability, &hashes),
+        changes_request(&source, &server, &capability, &hashes),
         observe_facts,
         no_progress,
     )
     .expect("full read");
     let refused = api
         .refresh_changes_with_notes(
-            refresh_request(&source, &server, &capability, &hashes),
+            changes_request(&source, &server, &capability, &hashes),
             false,
             observe_facts,
             no_progress,
@@ -4384,7 +4384,7 @@ fn a_game_removed_from_romm_is_reported_and_not_dropped() {
     let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
     let server = Catalogue::of(250, FilterMode::Honour);
     api.refresh(
-        refresh_request(&source, &server, &capability, &hashes),
+        changes_request(&source, &server, &capability, &hashes),
         observe_facts,
         no_progress,
     )
@@ -4395,7 +4395,7 @@ fn a_game_removed_from_romm_is_reported_and_not_dropped() {
     let mut notes = Vec::new();
     let IncrementalRefresh::Done(summary) = api
         .refresh_changes_with_notes(
-            refresh_request(&source, &later, &capability, &hashes),
+            changes_request(&source, &later, &capability, &hashes),
             false,
             observe_facts,
             no_progress,
