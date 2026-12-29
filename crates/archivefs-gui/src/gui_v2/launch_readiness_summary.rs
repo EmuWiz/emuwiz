@@ -2057,7 +2057,7 @@ fn show_ipf_plugin_install(ui: &mut egui::Ui, summary: &GameReadinessSummary) {
     let needed = summary
         .findings
         .iter()
-        .any(|finding| finding.title == diagnosis::AMIGA_IPF_PLUGIN.title);
+        .any(|finding| finding.title == diagnosis::AMIGA_IPF_PLUGIN_TITLE);
     if let Some(plugins) = crate::launch_readiness_page::component_repair::plugins_dir_for_profile(
         ui,
         &emulator.profile,
