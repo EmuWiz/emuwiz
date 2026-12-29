@@ -216,9 +216,11 @@ fn three_games_in_a_ring_take_each_others_names_and_undo_restores_them() {
     assert_eq!(ids.len(), 4);
     let after = lib.listing();
     assert_eq!(after.len(), 3, "no file lost, no name twice");
-    assert_eq!(after["T [a].nes"], "content of T [a2].nes");
-    assert_eq!(after["T [a2].nes"], "content of T [a3].nes");
-    assert_eq!(after["T [a3].nes"], "content of T [a].nes");
+    // Each game took the name of the next: the first one's name is now the
+    // last one's file.
+    assert_eq!(after["T [a2].nes"], "content of T [a].nes");
+    assert_eq!(after["T [a3].nes"], "content of T [a2].nes");
+    assert_eq!(after["T [a].nes"], "content of T [a3].nes");
     undo_rename_group(&lib.journal(), &ids[3], &AtomicBool::new(false)).unwrap();
     assert_eq!(lib.listing(), before);
 }
@@ -373,8 +375,8 @@ fn rings_of_different_lengths_are_renamed_in_rounds_and_undone_with_one_undo() {
         assert_eq!(after.len(), 5, "no file lost, no name twice");
         assert_eq!(after["W [a].nes"], "content of W [a2].nes");
         assert_eq!(after["W [a2].nes"], "content of W [a].nes");
-        assert_eq!(after["X [a].nes"], "content of X [a2].nes");
-        assert_eq!(after["X [a3].nes"], "content of X [a].nes");
+        assert_eq!(after["X [a2].nes"], "content of X [a].nes");
+        assert_eq!(after["X [a].nes"], "content of X [a3].nes");
         undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
         assert_eq!(lib.listing(), before, "chunk {chunk}");
     }
@@ -422,7 +424,7 @@ fn a_ring_that_changed_is_left_out_and_the_other_ring_is_renamed() {
     assert!(ok("W [a].nes") && ok("W [a2].nes"));
     assert!(!ok("X [a].nes") && !ok("X [a2].nes") && !ok("X [a3].nes"));
     let after = lib.listing();
-    assert_eq!(after["W [a].nes"], "content of W [a2].nes");
+    assert_eq!(after["W [a2].nes"], "content of W [a].nes");
     assert_eq!(after["X [a].nes"], "content of X [a].nes", "left as it was");
     assert_eq!(applied.net_moves.len(), 2);
 }
