@@ -78,7 +78,8 @@ impl State {
     }
 }
 
-/// What the answer means. `true` when it is a reason to act.
+/// What the answer means. `true` for anything but a complete, clean check:
+/// a part nobody could check is never shown as good.
 pub(super) fn words(answer: &Answer) -> (bool, String) {
     let size = super::library_reconciliation::human_bytes;
     match answer {
@@ -87,9 +88,9 @@ pub(super) fn words(answer: &Answer) -> (bool, String) {
             "No damage found: the whole package matches the checksums stored in it.".into(),
         ),
         Ok(PackageCheck::NotAllStated(parts)) => (
-            false,
+            true,
             format!(
-                "No damage found in what could be checked. The package stores no checksum for {}, so that part is not known.",
+                "Only partly checked. The parts with a checksum are undamaged, but this package stores none for {}, so damage there cannot be seen this way.",
                 parts.join(" and ")
             ),
         ),
@@ -184,8 +185,8 @@ mod tests {
             (Ok(PackageCheck::NoDamage), false, "No damage found"),
             (
                 Ok(PackageCheck::NotAllStated(vec!["the game data"])),
-                false,
-                "no checksum for the game data",
+                true,
+                "stores none for the game data",
             ),
             (Ok(PackageCheck::Damaged("the game data")), true, "Damaged"),
             (
