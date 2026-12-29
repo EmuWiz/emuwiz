@@ -409,7 +409,7 @@ fn no_answer(folder: &Path) -> FolderState {
 }
 
 fn is_empty_folder(path: &Path) -> bool {
-    fs::read_dir(path).is_ok_and(|mut names| names.next().is_none())
+    crate::bounded_paths::holds_nothing(path).unwrap_or(false)
 }
 
 /// What the storage that is there now says about a folder with nothing in it.
@@ -447,8 +447,8 @@ pub(crate) fn look_at_source(
         Ok(root) => root,
         Err(error) => return (None, Some(folder_not_open(path, recorded, &error))),
     };
-    let empty = match fs::read_dir(path) {
-        Ok(mut names) => names.next().is_none(),
+    let empty = match crate::bounded_paths::holds_nothing(path) {
+        Ok(empty) => empty,
         Err(error) => return (None, Some(unreadable(&error))),
     };
     let same = recorded.is_some_and(|recorded| root.binding.same_storage(recorded));
@@ -470,11 +470,9 @@ fn folder_not_open(
 ) -> FolderState {
     if error.kind() != std::io::ErrorKind::NotFound {
         // Something is there that is not a plain folder, such as a link.
-        return match fs::read_dir(path) {
-            Ok(mut names) => match names.next() {
-                Some(_) => FolderState::NotConfirmed,
-                None => FolderState::Uncertain,
-            },
+        return match crate::bounded_paths::holds_nothing(path) {
+            Ok(false) => FolderState::NotConfirmed,
+            Ok(true) => FolderState::Uncertain,
             Err(_) => unreadable(error),
         };
     }
