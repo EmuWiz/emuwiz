@@ -87,7 +87,7 @@ pub struct DuplicateGroup {
     pub files: Vec<(PathBuf, u64)>,
     /// The system of the group's files (the first one that has one).
     pub system: Option<String>,
-    /// Why a protected group is protected.
+    /// Why a protected group is protected, or what connects kept versions.
     pub why: Option<String>,
 }
 
@@ -114,6 +114,9 @@ pub struct CopyEvidence {
     pub identical: Vec<(Vec<PathBuf>, Option<String>)>,
     /// One disc or cartridge in different formats.
     pub disc_forms: Vec<Vec<PathBuf>>,
+    /// An original and the playable copy that was made from it, as recorded
+    /// when it was made: versions of one game, both kept.
+    pub playable_copies: Vec<(PathBuf, PathBuf)>,
 }
 
 /// One kind's figure.
@@ -224,7 +227,7 @@ fn group(kind: CopyKind, files: &[&PresentFile], why: Option<String>) -> Option<
     let why = why.or_else(|| arcade.then(|| ARCADE_KEPT.to_owned()));
     let system = files.iter().find_map(|file| file.platform.clone());
     (listed.len() > 1).then_some(DuplicateGroup {
-        kind: if why.is_some() {
+        kind: if why.is_some() && kind != CopyKind::Different {
             CopyKind::Protected
         } else {
             kind
@@ -286,11 +289,27 @@ pub fn group_duplicates(files: &[PresentFile], evidence: &CopyEvidence) -> Dupli
         .collect();
     let mut taken: HashSet<&Path> = HashSet::new();
     let mut groups = Vec::new();
+    let derived: Vec<(Vec<PathBuf>, String)> = evidence
+        .playable_copies
+        .iter()
+        .map(|(original, copy)| {
+            let name = original.file_name().unwrap_or_default().to_string_lossy();
+            (
+                vec![original.clone(), copy.clone()],
+                format!("playable copy made from {name}; both are kept"),
+            )
+        })
+        .collect();
     // What was read and compared. A copy that is gone since leaves its group.
     let read = evidence
         .identical
         .iter()
         .map(|(paths, why)| (CopyKind::Identical, paths, why.clone()))
+        .chain(
+            derived
+                .iter()
+                .map(|(paths, why)| (CopyKind::Different, paths, Some(why.clone()))),
+        )
         .chain(
             evidence
                 .disc_forms
@@ -539,6 +558,8 @@ mod tests {
             // Two disks of one game are not two releases.
             file(15, "/g/sms/F (Disk 1).sms", 1, Some("f1")),
             file(16, "/g/sms/F (Disk 2).sms", 1, Some("f2")),
+            file(17, "/g/amiga/G.ipf", 9, None),
+            file(18, "/g/amiga/G.adf", 8, None),
         ];
         let evidence = CopyEvidence {
             compared: true,
@@ -551,7 +572,13 @@ mod tests {
                 // One of the two is gone since the check.
                 (paths(&["/g/x/D.zip", "/gone/D.zip"]), None),
             ],
-            disc_forms: vec![paths(&["/g/psx/B.cue", "/g/psx/B.chd"])],
+            // A pair recorded as made one from the other is never offered as
+            // two forms of one disc.
+            disc_forms: vec![
+                paths(&["/g/psx/B.cue", "/g/psx/B.chd"]),
+                paths(&["/g/amiga/G.ipf", "/g/amiga/G.adf"]),
+            ],
+            playable_copies: vec![("/g/amiga/G.ipf".into(), "/g/amiga/G.adf".into())],
         };
         let found = group_duplicates(&files, &evidence);
         assert!(found.compared);
@@ -565,7 +592,7 @@ mod tests {
                 (1, 2, 1),
                 (1, 2, 1),
                 (1, 2, 1),
-                (1, 2, 1),
+                (2, 4, 2),
                 (1, 2, 1),
                 (2, 4, 2)
             ],

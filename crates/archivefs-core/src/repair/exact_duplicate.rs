@@ -317,6 +317,9 @@ pub struct ExactDuplicateMember {
     /// Saves and save states of the player's that only this copy finds, by
     /// its name or place ([`super::duplicate_saves`]). The caller fills it in.
     pub own_saves: usize,
+    /// The copies have different names, and these emulators are set up here
+    /// whose saves EmuWiz cannot look through. The caller fills it in.
+    pub saves_unchecked: Option<String>,
 }
 
 impl ExactDuplicateMember {
@@ -1205,6 +1208,7 @@ fn scan_on(
                     part_of_set: ownership.covers(path),
                     linked_from: dependencies.linked_from(path).cloned(),
                     own_saves: 0,
+                    saves_unchecked: None,
                 })
             })
             .collect();

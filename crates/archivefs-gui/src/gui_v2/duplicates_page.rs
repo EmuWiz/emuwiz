@@ -143,13 +143,27 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
     recommend_keeper(&group, &verified, same_system)
 }
 
-/// RetroArch's save folders, read once per check. Tests never read this
-/// machine's own.
-fn save_locations() -> archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations {
-    #[cfg(test)]
-    return Default::default();
-    #[cfg(not(test))]
-    archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations::discover()
+/// Where saves are looked for. Reading it takes seconds, so moving several
+/// groups in a row uses one reading for a minute; the folders themselves are
+/// listed anew for each. Tests never read this machine's own.
+fn save_places(fresh: bool) -> Arc<archivefs_core::repair::duplicate_saves::SavePlaces> {
+    use archivefs_core::repair::duplicate_saves::SavePlaces;
+    use std::time::{Duration, Instant};
+    type Read = Option<(Instant, Arc<SavePlaces>)>;
+    static LAST: std::sync::Mutex<Read> = std::sync::Mutex::new(None);
+    if cfg!(test) {
+        return Arc::default();
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if !fresh
+        && let Some((read, places)) = &*last
+        && read.elapsed() < Duration::from_secs(60)
+    {
+        return places.clone();
+    }
+    let places = Arc::new(SavePlaces::discover());
+    *last = Some((Instant::now(), places.clone()));
+    places
 }
 
 fn paths_of(group: &ExactDuplicateGroup) -> Vec<PathBuf> {
@@ -162,7 +176,7 @@ pub(super) fn saves_refusal(group: &ExactDuplicateGroup) -> Option<String> {
     let paths = paths_of(group);
     let found = archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
         std::slice::from_ref(&paths),
-        &save_locations(),
+        &save_places(false),
     )
     .pop()?;
     match found {
@@ -193,9 +207,10 @@ pub(super) fn build_report(
         .collect();
     let mut groups = Vec::new();
     let mut exact_groups = Vec::new();
+    let places = save_places(true);
     let saves = archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
         &report.groups.iter().map(paths_of).collect::<Vec<_>>(),
-        &save_locations(),
+        &places,
     );
     for (mut group, saves) in report.groups.into_iter().zip(saves) {
         let known: Vec<&Game> = group
@@ -219,8 +234,13 @@ pub(super) fn build_report(
         }
         match saves {
             Ok(saves) => {
+                let unchecked = archivefs_core::repair::duplicate_saves::unchecked_for(
+                    &paths_of(&group),
+                    &places,
+                );
                 for (member, own) in group.members.iter_mut().zip(saves) {
                     member.own_saves = own;
+                    member.saves_unchecked = unchecked.clone();
                 }
             }
             Err(why) => protect_group(
@@ -514,11 +534,13 @@ enum Action {
 
 impl State {
     /// A ready group of single files that is not ignored: the only kind that
-    /// can go with others. A disc set keeps its own review.
+    /// can go with others. A disc set keeps its own review, and so do copies
+    /// whose saves could not all be checked.
     fn tickable(&self, group: &ExactDuplicateGroup) -> bool {
         group.multi_file == archivefs_core::repair::MultiFileProtection::NotMultiFile
             && !self.is_ignored(group)
             && self.effective(group).readiness == GroupQuarantineReadiness::Safe
+            && group.members.iter().all(|m| m.saves_unchecked.is_none())
     }
 
     /// Every ready group in the list as it is filtered now, on all its pages.
@@ -1205,6 +1227,15 @@ fn group_card(
         {
             action = Some(Action::Tick(group.sha256.clone(), on));
         }
+    }
+    if let Some(emulators) = exact
+        .members
+        .iter()
+        .find_map(|m| m.saves_unchecked.as_ref())
+    {
+        ui.label(format!(
+            "EmuWiz could not check these copies' saves in {emulators}. They have different names, and a save there may be kept under one of them, so this group does not move together with others."
+        ));
     }
     ui.heading(format!("{title} · {} copies", group.members.len()));
     ui.label(format!(
