@@ -21,6 +21,7 @@ pub(super) fn media_kind_label(storage_name: &str) -> &'static str {
     }
 }
 use archivefs_core::catalogue_health::{FolderFinding, FolderState};
+use archivefs_core::dat::rom_organisation::switch_kind;
 use archivefs_core::dat::workflow_status::VerifiedNow;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -453,6 +454,9 @@ impl VerificationCounts {
         let mut counts = Self::default();
         for game in games {
             counts.pending |= game.checks_pending;
+            if !game.counts_as_a_game() {
+                continue;
+            }
             if game.storage_away() {
                 counts.away += 1;
                 counts.away_matched += usize::from(game.waits_for_its_drive());
@@ -515,13 +519,33 @@ impl Game {
     }
 
     pub fn shown_title(&self) -> String {
-        clean_title(&self.title, &self.platform)
+        self.marked(clean_title(&self.title, &self.platform))
+    }
+
+    /// Whether it is counted as a game: not a Switch update or DLC (by the
+    /// title ID in its file name), which is listed but in no number of games.
+    pub(super) fn counts_as_a_game(&self) -> bool {
+        self.platform != "Switch"
+            || switch_kind::counts_as_a_game(&self.archive.absolute_path, Some(&self.platform))
+    }
+
+    /// `title` of an update or DLC says so: without its tags it would read
+    /// like the base game.
+    fn marked(&self, title: String) -> String {
+        if self.counts_as_a_game() {
+            return title;
+        }
+        let name = self.archive.absolute_path.file_name();
+        match name.and_then(|name| switch_kind::kind_in_name(&name.to_string_lossy())) {
+            Some(switch_kind::SwitchKind::Update) => format!("{title} \u{b7} Update"),
+            _ => format!("{title} \u{b7} DLC"),
+        }
     }
 
     /// The full title (tags kept) for list rows, links and headings, without a
     /// leading 3DS title ID. Never for a file name or a comparison: `title`.
     pub fn list_title(&self) -> String {
-        without_leading_3ds_title_id(&self.title, &self.platform).to_owned()
+        self.marked(without_leading_3ds_title_id(&self.title, &self.platform).to_owned())
     }
 
     pub fn from_archive(archive: PersistedArchive) -> Self {
@@ -609,7 +633,7 @@ impl Game {
     pub fn storage_silent(&self) -> bool {
         matches!(
             self.storage,
-            Some(FolderState::NotResponding | FolderState::Uncertain)
+            Some(FolderState::NotResponding | FolderState::Busy | FolderState::Uncertain)
         )
     }
     /// Not there now, but no scan has confirmed it gone: its storage is away,
@@ -638,6 +662,7 @@ impl Game {
         match self.storage {
             Some(FolderState::Away) => Some("Storage not connected"),
             Some(FolderState::NotResponding) => Some("Storage not responding"),
+            Some(FolderState::Busy) => Some("Storage busy"),
             Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
             Some(FolderState::Uncertain) => Some("Storage cannot be checked"),
             Some(FolderState::NoPermission) => Some("No permission to read this folder"),
@@ -873,6 +898,9 @@ pub(super) struct Library {
     /// by system. Lists leave them out until then ([`Game::may_be_missing`]),
     /// so the numbers do too and never start higher than they end.
     pub(super) held_back: BTreeMap<String, usize>,
+    /// Updates and DLC, by system: `(in the lists, left out as missing)`.
+    /// Listed, but in no number of games ([`Game::counts_as_a_game`]).
+    pub(super) updates_and_dlc: BTreeMap<String, (usize, usize)>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
     /// Folders whose storage or contents are not there, and how many games
@@ -1091,6 +1119,40 @@ impl Library {
         for game in self.games.iter().filter(|game| game.may_be_missing()) {
             *self.held_back.entry(game.platform.clone()).or_default() += 1;
         }
+        self.recount_updates_and_dlc();
+    }
+
+    /// Worked out where storage is set, never per frame.
+    fn recount_updates_and_dlc(&mut self) {
+        self.updates_and_dlc.clear();
+        for game in self.games.iter().filter(|game| !game.counts_as_a_game()) {
+            let of = self
+                .updates_and_dlc
+                .entry(game.platform.clone())
+                .or_default();
+            if game.may_be_missing() {
+                of.1 += 1;
+            } else {
+                of.0 += 1;
+            }
+        }
+    }
+
+    /// How many updates and DLC a list of `system` (of all: `None`) has beside
+    /// its games.
+    pub(super) fn updates_and_dlc(&self, system: Option<&str>, with_missing: bool) -> usize {
+        self.updates_and_dlc
+            .iter()
+            .filter(|(name, _)| system.is_none_or(|system| system == name.as_str()))
+            .map(|(_, (listed, missing))| listed + if with_missing { *missing } else { 0 })
+            .sum()
+    }
+
+    /// ", plus 2 updates and DLC", to follow [`Self::total`].
+    pub(super) fn plus_updates_and_dlc(&self) -> String {
+        archivefs_core::dat::workflow_status::plus_updates_and_dlc(
+            self.updates_and_dlc(None, false),
+        )
     }
 
     /// The rest of the read failed: nothing is verified, nothing waits.
@@ -1265,9 +1327,12 @@ impl Library {
         self.title_twins.contains(&id)
     }
     /// The number of games the person has, the same on every page: without the
-    /// ones known to be missing, which are listed only on request.
+    /// ones known to be missing, which are listed only on request, and without
+    /// updates and DLC, which are said beside it.
     pub fn total(&self) -> usize {
-        self.games.len().saturating_sub(self.left_out(None))
+        self.games
+            .len()
+            .saturating_sub(self.left_out(None) + self.updates_and_dlc(None, false))
     }
     /// How many games of `system` (of all of them: `None`) a list leaves out
     /// as missing.
@@ -1282,7 +1347,8 @@ impl Library {
     pub(super) fn totals(&self) -> impl Iterator<Item = (&String, usize)> {
         self.systems(false)
     }
-    /// The systems, each with the number of games a list of it has.
+    /// The systems, each with the number of games a list of it has (its
+    /// updates and DLC, listed too, are not in the number).
     /// `with_missing`: the list has the missing ones too
     /// ([`Filter::shows_missing`]).
     pub(super) fn systems(&self, with_missing: bool) -> impl Iterator<Item = (&String, usize)> {
@@ -1291,14 +1357,15 @@ impl Library {
                 true => 0,
                 false => self.left_out(Some(name)),
             };
-            (name, all.saturating_sub(missing))
+            let extra = self.updates_and_dlc(Some(name), with_missing);
+            (name, all.saturating_sub(missing + extra))
         })
     }
     /// Games on a drive that is not connected, with and without a saved match
     /// (see [`VerificationCounts::away`]): worked out here, never per frame.
     pub(super) fn recount_away(&mut self) {
         let (mut away, mut matched, mut disconnected, mut silent) = (0, 0, 0, 0);
-        for game in &self.games {
+        for game in self.games.iter().filter(|game| game.counts_as_a_game()) {
             if game.storage_away() {
                 away += 1;
                 matched += usize::from(game.waits_for_its_drive());
@@ -1320,7 +1387,9 @@ impl Library {
     ) -> Vec<(String, usize)> {
         let mut systems: Vec<(String, usize)> = self
             .systems(with_missing)
-            .filter(|(name, count)| *count > 0 || *name == chosen)
+            .filter(|(name, count)| {
+                *count > 0 || *name == chosen || self.updates_and_dlc(Some(name), with_missing) > 0
+            })
             .map(|(name, count)| (name.clone(), count))
             .collect();
         systems.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1370,6 +1439,7 @@ impl Library {
             *counts.entry(game.platform.clone()).or_default() += 1;
         }
         self.recount_away();
+        self.recount_updates_and_dlc();
         self.storage_findings = findings
             .iter()
             .cloned()

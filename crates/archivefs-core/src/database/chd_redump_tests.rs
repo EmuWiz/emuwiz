@@ -437,6 +437,35 @@ fn many_discs_screened_against_two_catalogues_are_each_read_once() {
 }
 
 #[test]
+fn a_disc_that_cannot_be_decoded_is_not_read_again_for_every_catalogue() {
+    use crate::dat::chd_track_audit::{DECODED, audit_chd_tracks};
+    let lib = library(&game("Orbit (USA)", &TRACKS));
+    let parsed =
+        crate::dat::parsers::parse_dat_file(&lib.root.join("redump.dat"), DatLimits::default())
+            .unwrap()
+            .dat;
+    let index = crate::dat::index::DatIndex::build(&parsed);
+    // Not a CHD at all: it hashes, but nothing can be decoded from it.
+    let broken = lib.chd.with_file_name("Broken Disc.chd");
+    fs::write(&broken, vec![7_u8; 100_000]).unwrap();
+    let cancel = AtomicBool::new(false);
+    for _catalogue in 0..28 {
+        audit_chd_tracks(
+            &broken,
+            &TrustedRoots::none(),
+            &parsed.games,
+            &index,
+            &cancel,
+            false,
+        )
+        .unwrap();
+    }
+    let reads = DECODED.lock().unwrap();
+    let n = reads.iter().filter(|p| **p == broken).count();
+    assert_eq!(n, 1, "the disc was read {n} times for 28 catalogues");
+}
+
+#[test]
 fn a_remembered_read_is_not_used_for_a_changed_file() {
     use crate::dat::chd_track_audit::audit_chd_tracks;
     let lib = library(&game("Orbit (USA)", &TRACKS));

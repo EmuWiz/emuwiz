@@ -681,6 +681,10 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         names::FOLDER_GAME_ROW => {
             "Games kept as folders (such as PS3 and PS4 game folders) are found by their layout, so only the title EmuWiz shows can change: type one behind \u{201c}\u{2026}\u{201d} or use a rule."
         }
+        names::COMPRESSED_SWITCH_ROW => "Title only for now: EmuWiz does not rename NSZ and XCZ files yet. Their library title can change.",
+        names::SPLIT_PACKAGE_ROW => {
+            "A package that comes in several files is only found by the names of its parts, so none is renamed; the title EmuWiz shows can change."
+        }
         names::ARCADE_KEEPS_ITS_NAME_ROW => {
             "Arcade machine games are found by their file names, so only the title EmuWiz shows can change."
         }
@@ -746,8 +750,11 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
         );
         let (label, may_rename) = permissions::show_check(ui, state, &files);
         let may_rename = may_rename && !state.library_loading;
-        let refresh =
-            permissions::show_romm_age(ui, state.permissions.romm_read_on.as_deref());
+        let refresh = permissions::show_romm_age(
+            ui,
+            state.permissions.romm_read_on.as_deref(),
+            state.permissions.romm_refresh_asked,
+        );
         if state.library_loading {
             ui.label(crate::gui_v2::library::APPLY_AFTER_LOADING);
         }
@@ -764,17 +771,16 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
             if again {
                 state.start_permission_check();
             }
-            (yes, ui.button("Cancel").clicked() || refresh, refresh)
+            (yes, ui.button("Cancel").clicked(), refresh)
         })
         .inner
     });
     let (yes, no, refresh) = modal.inner;
     if refresh {
+        // The question stays open: the rows do not change under it and renaming
+        // does not wait for the list.
         actions.refresh_romm = true;
-        state.message = Some(
-            "EmuWiz is reading RomM's list again; Activity shows when it is done. Nothing was renamed: press Rename again then."
-                .into(),
-        );
+        state.permissions.romm_refresh_asked = true;
     }
     if yes {
         actions.apply = true;
@@ -1439,7 +1445,7 @@ fn row(
                     });
                     let size = cover(ui, &row.source, &row.title, &platform);
                     if let Some(c) = &layout {
-                        cell(ui, c.current, |ui| current_name(ui, row, size));
+                        cell(ui, c.current, |ui| current_name(ui, row, size, &platform));
                         middle(ui, 28.0, neon::arrow);
                         if !collection && one_line(row, keep_title) {
                             middle(ui, c.new, |ui| new_name(ui, asks));
@@ -1460,7 +1466,7 @@ fn row(
                             middle(ui, MORE, |ui| more_button(ui, &row_facts(row, keep_title)));
                     } else {
                         ui.vertical(|ui| {
-                            current_name(ui, row, size);
+                            current_name(ui, row, size, &platform);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
                                 let (word, tone) = chip_of(
@@ -1611,7 +1617,20 @@ fn more_button(ui: &mut egui::Ui, facts: &[String]) -> bool {
         .clicked()
 }
 
-fn current_name(ui: &mut egui::Ui, row: &RuleRow, size: Option<u64>) {
+/// The size, and for a Switch file or a PlayStation package whether it is a
+/// base game, update or DLC.
+fn under_name(path: &std::path::Path, size: Option<u64>, platform: &str) -> Option<String> {
+    let kind = archivefs_core::dat::rom_organisation::switch_kind::kind_words(path, platform)
+        .or_else(|| super::titles::package_kind_words(path));
+    let words: Vec<String> = size
+        .map(size_words)
+        .into_iter()
+        .chain(kind.map(str::to_owned))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" \u{b7} "))
+}
+
+fn current_name(ui: &mut egui::Ui, row: &RuleRow, size: Option<u64>, platform: &str) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(&row.current)
@@ -1620,11 +1639,14 @@ fn current_name(ui: &mut egui::Ui, row: &RuleRow, size: Option<u64>) {
         )
         .wrap(),
     );
-    if let Some(size) = size {
-        ui.label(
-            egui::RichText::new(size_words(size))
-                .size(page_kit::SMALL)
-                .color(blue::DIM_TEXT),
+    if let Some(words) = under_name(&row.source, size, platform) {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(words)
+                    .size(page_kit::SMALL)
+                    .color(blue::DIM_TEXT),
+            )
+            .wrap(),
         );
     }
 }
@@ -1939,6 +1961,44 @@ mod offer_layout_tests {
             candidates: vec![candidate],
             preview: Err("Needs a choice.".into()),
         }
+    }
+
+    #[test]
+    fn a_switch_file_says_what_it_is_under_its_name() {
+        let under = |name: &str, platform: &str| {
+            under_name(&std::path::Path::new("/library").join(name), None, platform)
+        };
+        assert!(
+            under("Made Up Game [0100AAAAAAAA8800][v65536].nsp", "Switch")
+                .unwrap()
+                .starts_with("Update")
+        );
+        assert_eq!(
+            under("Made Up Game.nsp", "Switch").as_deref(),
+            Some("Kind not known from the name")
+        );
+        assert_eq!(under("Made Up Game.nsp", "PS4"), None);
+    }
+
+    #[test]
+    fn a_package_says_what_it_is_under_its_name_once_the_worker_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("Made Up.pkg");
+        std::fs::write(&path, b"not a package").unwrap();
+        assert_eq!(under_name(&path, None, "PS4"), None, "never read here");
+        let mut row = row_with(CandidateName {
+            stem: "Made Up".into(),
+            label: "catalogue Made Up".into(),
+            status: CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        });
+        row.source = path.clone();
+        super::super::titles::read_package_kinds(&[row]);
+        assert_eq!(
+            under_name(&path, None, "PS4").as_deref(),
+            Some("Kind not known")
+        );
     }
 
     /// A filter that does not fit goes to the next row whole: its words are

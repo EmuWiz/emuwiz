@@ -19,18 +19,20 @@ use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, Metadata
 use archivefs_core::metadata_engine::assets::{AssetCache, AssetDownloader, DownloadQueue};
 use archivefs_core::metadata_engine::engine::batches::{DEFAULT_BATCH_SIZE, LibraryRun};
 use archivefs_core::metadata_engine::engine::{
-    BulkItem, KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, Scraper,
+    BulkItem, ProviderStep, ScrapeReport, ScrapeRequest, Scraper,
 };
 use archivefs_core::metadata_engine::evidence::{GameEvidence, GameKey, evidence_from_view};
 use archivefs_core::metadata_engine::http::UreqEngineTransport;
 use archivefs_core::metadata_engine::keys::{
     ProviderKey, load_provider_key_files, save_provider_key_files,
 };
+use archivefs_core::metadata_engine::limiter::{LimitedEngineTransport, Priority, RequestLimiter};
 use archivefs_core::metadata_engine::policy::{
     SCRAPE_PROVIDERS, ScrapeMode, load_policy, save_policy,
 };
 use archivefs_core::metadata_engine::provider::ScrapeProvider;
 use archivefs_core::metadata_engine::providers::hasheous::HasheousBridge;
+use archivefs_core::metadata_engine::providers::igdb::Igdb;
 use archivefs_core::metadata_engine::providers::libretro_thumbnails::LibretroThumbnails;
 use archivefs_core::metadata_engine::providers::romm::RommCacheProvider;
 use archivefs_core::metadata_engine::providers::steamgriddb::SteamGridDb;
@@ -487,6 +489,17 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
         ProviderKey::load("TheGamesDB", key_files.thegamesdb_key_file.as_deref()),
         &context.root,
     );
+    // IGDB is POST-only and always asks through the shared limiter; its
+    // credentials come from the private secrets folder.
+    let igdb_limiter = RequestLimiter::shared(&context.root);
+    archivefs_core::metadata_engine::providers::igdb::register_limits(&igdb_limiter);
+    let igdb_transport = LimitedEngineTransport::new(
+        UreqEngineTransport::new(),
+        igdb_limiter,
+        Provider::Igdb,
+        Priority::Foreground,
+    );
+    let igdb = Igdb::new(&igdb_transport, ProviderKey::load_private(Provider::Igdb));
     let steamgriddb = SteamGridDb::new(
         &transport,
         ProviderKey::load("SteamGridDB", key_files.steamgriddb_key_file.as_deref()),
@@ -501,8 +514,14 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
             .ok()
         });
     let romm = RommCacheProvider::new(romm_cache.as_ref());
-    let providers: Vec<&dyn ScrapeProvider> =
-        vec![&hasheous, &thumbnails, &thegamesdb, &steamgriddb, &romm];
+    let providers: Vec<&dyn ScrapeProvider> = vec![
+        &hasheous,
+        &thumbnails,
+        &thegamesdb,
+        &igdb,
+        &steamgriddb,
+        &romm,
+    ];
     let downloader = AssetDownloader::new(&assets, &transport);
     let queue = DownloadQueue::new(&context.root);
     // A provider's rate-limit pause holds across batches and runs.
@@ -534,12 +553,16 @@ fn scrape_with(
     store: &MetadataStore,
     request: &ScrapeRequest,
 ) -> CliResult {
+    // Pictures RetroArch already keeps for a verified game are used where
+    // they are and never downloaded a second time.
+    let local_thumbnails =
+        archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover();
     if let Some(file) = &options.file {
         let mut evidence = evidence_for_file(context, file)?;
         // A file name leaves this machine only when asked for.
         evidence.send_unverified_name = options.search_by_file_name;
-        let report =
-            scraper.scrape_game(&evidence, &KnownFacts::default(), request, now_unix(), None)?;
+        let known = local_thumbnails.known_for(&evidence);
+        let report = scraper.scrape_game(&evidence, &known, request, now_unix(), None)?;
         print_report(&file.display().to_string(), &report);
         return Ok(());
     }
@@ -576,10 +599,8 @@ fn scrape_with(
     let mut item = |archive: &archivefs_core::PersistedArchive| {
         let mut evidence = evidence_of(&database, archive);
         evidence.send_unverified_name = options.search_by_file_name;
-        BulkItem {
-            evidence,
-            known: KnownFacts::default(),
-        }
+        let known = local_thumbnails.known_for(&evidence);
+        BulkItem { evidence, known }
     };
     let report = scraper.run_library(
         LibraryRun {

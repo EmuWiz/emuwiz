@@ -54,6 +54,9 @@ pub(crate) enum RommOperation {
     },
     FullImport,
     Refresh,
+    /// A refresh that reads names, paths and hashes only, for the rename window:
+    /// no per-file lists, and what the last full read knew about them is kept.
+    RefreshNames,
     /// Inspect the bounded local archive population against the published RomM cache.
     CheckLinks {
         local_paths: Vec<PathBuf>,
@@ -156,6 +159,7 @@ impl RommOperation {
                 | Self::SampleImport { .. }
                 | Self::FullImport
                 | Self::Refresh
+                | Self::RefreshNames
                 | Self::Preview { .. }
                 | Self::LoadCover { .. }
                 | Self::LoadScreenshot { .. }
@@ -169,6 +173,7 @@ impl RommOperation {
             Self::SampleImport { .. }
                 | Self::FullImport
                 | Self::Refresh
+                | Self::RefreshNames
                 | Self::StaleSummary
                 | Self::VerifyLocalFile { .. }
         )
@@ -183,6 +188,7 @@ impl RommOperation {
             Self::SampleImport { .. } => "Importing a sample",
             Self::FullImport => "Importing the RomM catalogue",
             Self::Refresh => "Refreshing from RomM",
+            Self::RefreshNames => "Reading RomM's list again (names only)",
             Self::CheckLinks { .. } => "Checking RomM links",
             Self::PlanMappings => "Reviewing RomM path mappings",
             Self::ClearArtwork => "Clearing cover thumbnails",

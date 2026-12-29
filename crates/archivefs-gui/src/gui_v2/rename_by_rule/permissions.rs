@@ -29,6 +29,8 @@ pub(super) struct PermissionCheck {
     looked: Option<std::time::Instant>,
     /// The day EmuWiz last read RomM's list, when it ever did.
     pub romm_read_on: Option<String>,
+    /// The person asked for the optional RomM refresh while this question was open.
+    pub romm_refresh_asked: bool,
     /// The waiting count was read once for this page.
     pub checked: bool,
 }
@@ -73,6 +75,7 @@ impl RuleState {
     pub(super) fn start_permission_check(&mut self) {
         let moves = moves_of(self);
         self.permissions.report = None;
+        self.permissions.romm_refresh_asked = false;
         self.permissions.romm_read_on = (!cfg!(test))
             .then(follow::romm_list_read_at)
             .flatten()
@@ -224,17 +227,33 @@ pub(super) fn show_check(ui: &mut egui::Ui, state: &mut RuleState, files: &str) 
     (label, true)
 }
 
-/// How old the RomM list is that a rename's RomM forecast is made from, with
-/// the choice to read it again first. `true` when that was chosen.
-pub(super) fn show_romm_age(ui: &mut egui::Ui, read_on: Option<&str>) -> bool {
+/// When EmuWiz last read the RomM list that a rename's RomM forecast is made
+/// from, with the optional choice to read it again in the background. `true`
+/// when that was chosen just now. Renaming never waits for it.
+pub(super) fn show_romm_age(ui: &mut egui::Ui, read_on: Option<&str>, asked: bool) -> bool {
     let Some(day) = read_on else {
         return false;
     };
     ui.add_space(6.0);
-    ui.label(format!(
-        "What RomM will do with these games is predicted from its list as EmuWiz read it on {day}. If games were renamed or RomM scanned since, refresh that list first."
-    ));
-    ui.button("Refresh RomM's list first").clicked()
+    ui.label(romm_age_words(day));
+    if asked {
+        ui.add_enabled(
+            false,
+            egui::Button::new("Reading RomM's list in the background"),
+        );
+        ui.weak("Activity shows when it is done. You can rename now.");
+        return false;
+    }
+    ui.button("Read RomM's list again (optional)").clicked()
+}
+
+/// The sentence under the rename question. It says when the list was read and
+/// that renaming works from it; it does not say the list is out of date, because
+/// nothing here tested that.
+pub(super) fn romm_age_words(day: &str) -> String {
+    format!(
+        "What RomM will do with these games is forecast from its list as EmuWiz last read it, on {day}. Renaming works without reading it again. If games were renamed or RomM scanned since, you can read it again in the background."
+    )
 }
 
 /// "Finish pending updates" line for the result box.
@@ -290,5 +309,21 @@ mod finish_words_tests {
         );
         assert!(finish_words(None, 1, "ES-DE is open.").ends_with("ES-DE is open."));
         assert!(!finish_words(None, 4, "").contains("Finished"));
+    }
+}
+
+#[cfg(test)]
+mod romm_age_tests {
+    use super::romm_age_words;
+
+    #[test]
+    fn the_line_says_when_the_list_was_read_and_never_that_it_is_out_of_date() {
+        let line = romm_age_words("2026-12-03");
+        assert!(line.contains("2026-12-03"));
+        assert!(line.contains("Renaming works without"));
+        let lower = line.to_lowercase();
+        for word in ["stale", "out of date", "outdated", "first"] {
+            assert!(!lower.contains(word), "{word}: nothing here tested that");
+        }
     }
 }

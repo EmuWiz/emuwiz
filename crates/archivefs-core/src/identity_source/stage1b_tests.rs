@@ -3677,3 +3677,268 @@ fn the_drift_verdict_follows_what_explains_the_population() {
     // An empty population is not a problem to report.
     assert!(build(0, 0, LocalPresence::Absent).looks_like_drift());
 }
+
+// --- Names-only refresh and resumable reads ----------------------------------
+
+fn multi_file_rom(id: u32, with_files: bool) -> String {
+    let base = rom_json(id, &format!("Game {id}"), &format!("g{id}.zip"), 1024, None).replace(
+        r#""has_multiple_files":false"#,
+        r#""has_multiple_files":true"#,
+    );
+    if with_files {
+        base.replace(
+            r#""files":[]"#,
+            r#""files":[{"id":1,"full_path":"/romm/library/nes/g/disc1.bin","file_name":"disc1.bin"},{"id":2,"full_path":"/romm/library/nes/g/disc2.bin","file_name":"disc2.bin"}]"#,
+        )
+    } else {
+        base
+    }
+}
+
+fn refresh_request<'a>(
+    source: &'a ValidatedRommSource,
+    transport: &'a FakeRomm,
+    hashes: &'a LocalHashCache,
+    capability: &'a RommCapabilityReport,
+) -> RefreshRequest<'a, FakeRomm> {
+    RefreshRequest {
+        source,
+        transport,
+        scope: ImportScope::Full,
+        capability,
+        page_size: DEFAULT_PAGE_SIZE,
+        hashes,
+        cancel: None,
+        import_timeout: Duration::from_secs(600),
+    }
+}
+
+/// A names-only read never asks RomM for per-file lists.
+#[test]
+fn a_names_only_refresh_never_asks_for_file_lists() {
+    let tree = Tree::new("names-only-asks");
+    let api = tree.api();
+    let source = tree.source();
+    let capability = capability();
+    let hashes = LocalHashCache::new();
+    let fake = FakeRomm::with_pages(vec![page_json(&[multi_file_rom(1, false)], 1, 100, 0)]);
+    api.refresh_with_notes(
+        refresh_request(&source, &fake, &hashes, &capability),
+        true,
+        observe_facts,
+        no_progress,
+        &mut |_| {},
+    )
+    .expect("names-only refresh");
+    let urls = fake.urls.lock().expect("lock").clone();
+    assert!(
+        urls.iter()
+            .filter(|url| url.contains("/api/roms"))
+            .all(|url| !url.contains("with_files=true")),
+        "{urls:?}"
+    );
+}
+
+/// A multi-file game keeps its file list, its group and its verdict across a
+/// names-only refresh: nothing is re-decided on less evidence.
+#[test]
+fn a_multi_file_match_is_unchanged_after_a_names_only_refresh() {
+    let tree = Tree::new("names-only-keeps");
+    let api = tree.api();
+    let source = tree.source();
+    let capability = capability();
+    let hashes = LocalHashCache::new();
+
+    let full = FakeRomm::with_pages(vec![page_json(&[multi_file_rom(1, true)], 1, 100, 0)]);
+    let first = api
+        .refresh(
+            refresh_request(&source, &full, &hashes, &capability),
+            observe_facts,
+            no_progress,
+        )
+        .expect("full refresh");
+    let before = api.open_cache(None).expect("cache").records[0].clone();
+    assert_eq!(before.related_files.len(), 2);
+    assert_eq!(first.groups.len(), 1);
+
+    let names = FakeRomm::with_pages(vec![page_json(&[multi_file_rom(1, false)], 1, 100, 0)]);
+    let mut notes = Vec::new();
+    let second = api
+        .refresh_with_notes(
+            refresh_request(&source, &names, &hashes, &capability),
+            true,
+            observe_facts,
+            no_progress,
+            &mut |note| notes.push(note.to_string()),
+        )
+        .expect("names-only refresh");
+    let after = api.open_cache(None).expect("cache").records[0].clone();
+
+    assert_eq!(after.related_files, before.related_files);
+    assert_eq!(after.verification, before.verification);
+    assert_eq!(after.provider_game_id, before.provider_game_id);
+    assert_eq!(second.groups.len(), 1, "the multi-file group survives");
+    assert!(
+        notes.iter().any(|note| note.contains("multi-file")),
+        "the person is told what was kept: {notes:?}"
+    );
+}
+
+fn tiny_pages(count: u32, total: u64) -> Vec<String> {
+    (0..count)
+        .map(|id| {
+            page_json(
+                &[rom_json(
+                    id,
+                    &format!("Game {id}"),
+                    &format!("g{id}.zip"),
+                    1,
+                    None,
+                )],
+                total,
+                1,
+                id,
+            )
+        })
+        .collect()
+}
+
+/// A stopped read goes on from its last saved page, and the finished list is
+/// the same as one uninterrupted read.
+#[test]
+fn a_stopped_read_continues_from_its_last_saved_page() {
+    use crate::identity_source::romm::import::{
+        CHECKPOINT_EVERY_PAGES, ImportCheckpoint, ImportPlan, ResumeState, import_identity_planned,
+    };
+    let tree = Tree::new("resume-continues");
+    let source = tree.source();
+    let capability = capability();
+    let total = u64::from(CHECKPOINT_EVERY_PAGES) + 5;
+    let pages = tiny_pages(CHECKPOINT_EVERY_PAGES + 5, total);
+
+    let saved: std::cell::RefCell<Option<ImportCheckpoint>> = std::cell::RefCell::new(None);
+    let mut keep = |view: &crate::identity_source::romm::import::CheckpointView<'_>| {
+        *saved.borrow_mut() = Some(ImportCheckpoint {
+            server_id: view.server_id.to_string(),
+            source_fingerprint: view.source_fingerprint.to_string(),
+            names_only: view.names_only,
+            imported_at: view.imported_at,
+            next_offset: view.next_offset,
+            page_size: view.page_size,
+            server_total: view.server_total,
+            records: view.records.to_vec(),
+        });
+    };
+    // The read stops one page after the first checkpoint.
+    let stops_after = CHECKPOINT_EVERY_PAGES as usize + 1;
+    let first =
+        FakeRomm::with_pages(pages.clone()).failing_after(stops_after, RommRequestError::Timeout);
+    let failure = import_identity_planned(
+        &source,
+        &first,
+        ImportScope::Full,
+        &capability,
+        1,
+        ImportPlan {
+            names_only: false,
+            resume: None,
+            on_checkpoint: Some(&mut keep),
+        },
+        no_progress,
+        None,
+        Duration::from_secs(600),
+    );
+    assert!(failure.is_err(), "the first read stops part-way");
+    let checkpoint = saved.borrow().clone().expect("a checkpoint was saved");
+    assert_eq!(checkpoint.next_offset, CHECKPOINT_EVERY_PAGES);
+
+    let rest = FakeRomm::with_pages(pages[CHECKPOINT_EVERY_PAGES as usize..].to_vec());
+    let outcome = import_identity_planned(
+        &source,
+        &rest,
+        ImportScope::Full,
+        &capability,
+        1,
+        ImportPlan {
+            names_only: false,
+            resume: Some(checkpoint),
+            on_checkpoint: None,
+        },
+        no_progress,
+        None,
+        Duration::from_secs(600),
+    )
+    .expect("the resumed read finishes");
+    assert_eq!(
+        outcome.resume,
+        ResumeState::Resumed {
+            records: CHECKPOINT_EVERY_PAGES as usize
+        }
+    );
+    assert_eq!(outcome.cache.records.len(), total as usize);
+    assert!(
+        rest.rom_calls() < total as usize,
+        "only the missing pages were asked for"
+    );
+}
+
+/// If the server's total moved, the saved pages belong to another state of the
+/// list: the read starts again from the first record and says so.
+#[test]
+fn a_changed_total_restarts_the_read_instead_of_joining_two_lists() {
+    use crate::identity_source::romm::import::{
+        ImportCheckpoint, ImportPlan, ResumeState, import_identity_planned,
+    };
+    let tree = Tree::new("resume-restarts");
+    let source = tree.source();
+    let capability = capability();
+    let fingerprint = crate::identity_source::romm::import::source_fingerprint(&source);
+    let earlier: Vec<ExternalIdentityRecord> = (0..3)
+        .map(|id| record_for("http://romm:8080", &id.to_string(), None))
+        .collect();
+    let checkpoint = ImportCheckpoint {
+        server_id: source.server_id().to_string(),
+        source_fingerprint: fingerprint,
+        names_only: false,
+        imported_at: 1,
+        next_offset: 3,
+        page_size: 1,
+        server_total: Some(5),
+        records: earlier,
+    };
+    // The server now says 6, so the first page of the resumed read disagrees.
+    let mut pages = vec![page_json(
+        &[rom_json(3, "Game 3", "g3.zip", 1, None)],
+        6,
+        1,
+        3,
+    )];
+    pages.extend(tiny_pages(6, 6));
+    let fake = FakeRomm::with_pages(pages);
+    let outcome = import_identity_planned(
+        &source,
+        &fake,
+        ImportScope::Full,
+        &capability,
+        1,
+        ImportPlan {
+            names_only: false,
+            resume: Some(checkpoint),
+            on_checkpoint: None,
+        },
+        no_progress,
+        None,
+        Duration::from_secs(600),
+    )
+    .expect("the restarted read finishes");
+    assert_eq!(outcome.resume, ResumeState::RestartedTotalChanged);
+    assert_eq!(outcome.cache.records.len(), 6);
+    assert!(
+        outcome
+            .cache
+            .records
+            .iter()
+            .all(|record| record.imported_at_unix_seconds != 1),
+        "none of the saved records were kept"
+    );
+}

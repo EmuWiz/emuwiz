@@ -324,6 +324,9 @@ pub enum FolderState {
     Away,
     /// It did not answer in time.
     NotResponding,
+    /// It did not answer in time while EmuWiz's own background reading was
+    /// using it: nothing is known, and it is looked at again.
+    Busy,
     /// Something is there, but nothing shows it is the storage the library
     /// recorded.
     NotConfirmed,
@@ -346,7 +349,7 @@ impl FolderState {
 
     /// Nothing is at the folder, so no game in it is there.
     pub fn holds_nothing(self) -> bool {
-        !matches!(self, Self::NotConfirmed)
+        !matches!(self, Self::NotConfirmed | Self::Busy)
     }
 }
 
@@ -367,7 +370,7 @@ pub fn finding_at(path: &Path, findings: &[FolderFinding]) -> Option<(usize, Fol
             FolderState::Away | FolderState::NotResponding => 0,
             FolderState::Uncertain | FolderState::NoPermission => 1,
             FolderState::FolderGone | FolderState::FolderEmpty => 2,
-            FolderState::NotConfirmed => 3,
+            FolderState::NotConfirmed | FolderState::Busy => 3,
         })
 }
 
@@ -392,6 +395,17 @@ pub fn storage_findings_or_unconfirmed(
             state: FolderState::NotConfirmed,
         }]
     })
+}
+
+/// What a look that was not answered in time says: not answering, unless our
+/// own background reading is using that very storage just now (then it is
+/// busy, and nothing is concluded).
+fn no_answer(folder: &Path) -> FolderState {
+    if crate::drive_gate::reading_under(folder) {
+        FolderState::Busy
+    } else {
+        FolderState::NotResponding
+    }
 }
 
 fn is_empty_folder(path: &Path) -> bool {
@@ -522,7 +536,7 @@ pub fn storage_findings(
                 let (root, state) = look_at_source(&path, bound.as_ref());
                 (root.map(std::sync::Arc::new), state)
             })
-            .unwrap_or((None, Some(FolderState::NotResponding)));
+            .unwrap_or((None, Some(no_answer(&source.root))));
         if let Some(state) = state {
             let folder = source.root.clone();
             found.push(FolderFinding { folder, state });
@@ -592,7 +606,8 @@ pub(crate) fn nested_mount_states(
             Ok(_) if !is_empty_folder(&path) => Err(FolderState::NotConfirmed),
             Ok(_) | Err(_) => Err(FolderState::Away),
         });
-        states.push((folder, state.unwrap_or(Err(FolderState::NotResponding))));
+        let silent = no_answer(&folder);
+        states.push((folder, state.unwrap_or(Err(silent))));
     }
     Ok(states)
 }
@@ -1142,5 +1157,33 @@ mod nested_mount_tests {
         assert!(same_nested_mount(Some(&recorded), &disk));
         recorded.filesystem_id = vec![2; 8];
         assert!(!same_nested_mount(Some(&recorded), &disk));
+    }
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn silence_is_busy_only_while_our_own_reading_uses_that_storage() {
+        let own = tempfile::tempdir().unwrap();
+        let folder = own.path().to_path_buf();
+        let file = tempfile::NamedTempFile::new_in(&folder).unwrap();
+        assert_eq!(
+            no_answer(&folder),
+            FolderState::NotResponding,
+            "nothing of ours reads there: a real silence says so"
+        );
+        let guard =
+            crate::drive_gate::acquire(file.path(), &AtomicBool::new(false)).expect("a turn");
+        assert_eq!(no_answer(&folder), FolderState::Busy);
+        assert_eq!(
+            no_answer(Path::new("/some-other-drive-we-do-not-read")),
+            FolderState::NotResponding
+        );
+        drop(guard);
+        assert_eq!(no_answer(&folder), FolderState::NotResponding);
+        assert!(!FolderState::Busy.is_away(), "busy is never 'away'");
     }
 }

@@ -58,6 +58,25 @@ fn app_with(report: DuplicateReport, ignore_path: PathBuf) -> (egui::Context, Ap
 const SIZE: [f32; 2] = [1280.0, 4000.0];
 
 #[test]
+fn a_switch_update_is_never_offered_as_a_copy_of_its_base_game() {
+    let mut bench = Bench::new();
+    bench.add("a/Game [0100AAAAAAAA8000][v0].nsp", "Switch", b"same");
+    bench.add("b/Game [0100AAAAAAAA8800][v65536].nsp", "Switch", b"same");
+    bench.add("a/Other [0100BBBBBBBB8800][v1].nsp", "Switch", b"an update");
+    bench.add("b/Other [0100BBBBBBBB8800][v1].nsp", "Switch", b"an update");
+    let report = bench.report();
+    assert_eq!(report.exact_groups.len(), 2);
+    for group in &report.exact_groups {
+        let held = matches!(
+            &group.readiness,
+            GroupQuarantineReadiness::Blocked(why) if why.contains("title IDs")
+        );
+        assert_eq!(held, group.size_bytes == 4, "{:?}", group.readiness);
+        assert!(!held || group.redundant_paths.is_empty());
+    }
+}
+
+#[test]
 fn arcade_and_published_copies_are_protected_and_verified_evidence_is_used() {
     let mut bench = Bench::new();
     bench.add("mame/a.zip", "Arcade", b"arcade set");

@@ -194,14 +194,14 @@ pub fn capability_for_item(
             "dolphin-tool",
             "convert-to-rvz",
             vec!["zstd".into(), "128 KiB blocks".into(), "level 5".into()],
-            StorageRoundTripClass::PlayableNotOriginalReconstructable,
+            StorageRoundTripClass::ByteIdenticalProvenByRestore,
             "Dolphin structural verification plus reconstructed ISO hash.",
         ),
         (StorageFormatClass::Iso, Some(StorageFormatClass::Cso)) => (
             "maxcso",
             "iso-to-cso",
             vec!["CSO1".into()],
-            StorageRoundTripClass::PlayableNotOriginalReconstructable,
+            StorageRoundTripClass::ByteIdenticalProvenByRestore,
             "CSO header/block validation and reconstructed ISO hash.",
         ),
         _ => {

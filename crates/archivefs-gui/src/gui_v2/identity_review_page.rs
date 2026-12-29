@@ -77,11 +77,9 @@ pub(super) fn summarize_platform(
     platform: &str,
 ) -> CheckSummary {
     let mut summary = CheckSummary::default();
-    for game in library
-        .games
-        .iter()
-        .filter(|game| game.platform == platform && !game.may_be_missing())
-    {
+    for game in library.games.iter().filter(|game| {
+        game.platform == platform && !game.may_be_missing() && game.counts_as_a_game()
+    }) {
         let review = review_for(game, &library.identity_context, None);
         match review.state {
             ReviewState::Verified(_) => {

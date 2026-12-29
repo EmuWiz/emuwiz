@@ -571,6 +571,7 @@ fn guarded(
     let why: Mutex<Option<AutoPassHeld>> = Mutex::new(None);
     let finished = AtomicBool::new(false);
     let busy = inputs.busy;
+    let step_began = Mutex::new(std::time::Instant::now());
     let check = || {
         if stop.load(Ordering::Relaxed) {
             return true;
@@ -600,6 +601,7 @@ fn guarded(
             &|p| {
                 progress(AutoPassProgress::Run(p));
                 check();
+                give_way_to_a_person(&mut step_began.lock().unwrap(), &stop, cancel);
             },
         );
         finished.store(true, Ordering::Relaxed);
@@ -617,6 +619,66 @@ fn guarded(
 }
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+static PERSON_PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// Told by the window every frame: someone is at it (input in the last
+/// moments, a page or a system being loaded, a job they started). While true
+/// a pass works at a quarter of its pace, in the gaps between its steps, so
+/// the window's own reads of the drive and library are not starved. It
+/// carries on at full pace by itself as soon as this is false again.
+pub fn set_person_present(present: bool) {
+    PERSON_PRESENT.store(present, Ordering::Relaxed);
+}
+
+/// Whether a person is at the window now (see [`set_person_present`]).
+pub fn person_present() -> bool {
+    PERSON_PRESENT.load(Ordering::Relaxed)
+}
+
+/// For any other background job, between its steps (a page, a file): while a
+/// person is present, waits three times as long as the step since `since`
+/// took (at most 10 s), leaving at once when the person goes or `cancel` is
+/// set; then resets `since`. A job that calls it after every step works at a
+/// quarter of its pace while someone is at the window and at full pace by
+/// itself otherwise. Put `since = Instant::now()` before the first step.
+pub fn pace_for_a_person(since: &mut std::time::Instant, cancel: &AtomicBool) {
+    give_way_to_a_person(since, &AtomicBool::new(false), cancel);
+}
+
+/// While a person is present: waits three times as long as the step just
+/// taken needed (at most 10 s), in slices, leaving at once when the person
+/// goes, the pass is cancelled or it is stopped. `since` is when the last
+/// step finished; it is reset on return.
+fn give_way_to_a_person(since: &mut std::time::Instant, stop: &AtomicBool, cancel: &AtomicBool) {
+    give_way(
+        since,
+        &|| PERSON_PRESENT.load(Ordering::Relaxed),
+        stop,
+        cancel,
+    );
+}
+
+fn give_way(
+    since: &mut std::time::Instant,
+    present: &dyn Fn() -> bool,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) {
+    const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    if present() {
+        let wait = (since.elapsed() * 3).min(LONGEST_WAIT);
+        let until = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < until
+            && present()
+            && !stop.load(Ordering::Relaxed)
+            && !cancel.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(WATCH_INTERVAL);
+        }
+    }
+    *since = std::time::Instant::now();
+}
 
 /// Lowers the calling thread's CPU priority (nice 19) and disk priority
 /// (idle class) for the rest of its life. Only for a thread made for
@@ -638,5 +700,48 @@ pub fn lower_this_thread_priority() -> bool {
             IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
         ) == 0;
         nice && io
+    }
+}
+
+#[cfg(test)]
+mod give_way_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_pass_slows_while_a_person_is_present_and_carries_on_by_itself_after() {
+        let (stop, cancel) = (AtomicBool::new(false), AtomicBool::new(false));
+        let here = AtomicBool::new(true);
+        // A step that took 100 ms: 300 ms of giving way while someone is here.
+        let mut since = Instant::now() - Duration::from_millis(100);
+        let began = Instant::now();
+        give_way(&mut since, &|| here.load(Ordering::Relaxed), &stop, &cancel);
+        assert!(began.elapsed() >= Duration::from_millis(250), "it gave way");
+        // The person goes while it waits: it leaves at once, with nobody
+        // touching the pass.
+        let mut since = Instant::now() - Duration::from_secs(5);
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                here.store(false, Ordering::Relaxed);
+            });
+            give_way(&mut since, &|| here.load(Ordering::Relaxed), &stop, &cancel);
+        });
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "carried on by itself"
+        );
+        // Nobody here: no wait at all.
+        let began = Instant::now();
+        give_way(&mut since, &|| false, &stop, &cancel);
+        assert!(began.elapsed() < Duration::from_millis(100));
+        // A stop is never made to wait for a person.
+        here.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        let mut since = Instant::now() - Duration::from_secs(5);
+        let began = Instant::now();
+        give_way(&mut since, &|| true, &stop, &cancel);
+        assert!(began.elapsed() < Duration::from_millis(200));
     }
 }

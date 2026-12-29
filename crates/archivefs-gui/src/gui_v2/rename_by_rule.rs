@@ -965,6 +965,7 @@ impl RuleState {
                         with_folder,
                         Some(&control),
                         &mut |chunk| {
+                            titles::read_package_kinds(&chunk);
                             let _ = sender.send(PreviewMsg::Rows(chunk));
                         },
                     );
@@ -1952,8 +1953,11 @@ impl App {
             self.rename_rule.start_undo();
         }
         if actions.refresh_romm {
+            // From the rename window only names, paths and hashes are read again:
+            // renaming needs nothing more, and the per-file lists are what made
+            // this take hours. The full read stays on the RomM page.
             self.start_romm_library_operation(
-                crate::gui_v2::romm_library::RommLibraryOperation::Refresh,
+                crate::gui_v2::romm_library::RommLibraryOperation::RefreshNames,
             );
         }
         if actions.finish_pending {
@@ -3634,6 +3638,15 @@ mod tests {
         row.source = "/library/xbox/Made Up Game/default.xbe".into();
         titles::hold_back_file_rename(&mut row);
         assert_eq!(row.preview.unwrap_err(), names::FOLDER_GAME_ROW);
+        // So does one part of a package that comes in several files.
+        let mut row = synthetic_row(1, Vec::new());
+        row.source = "/library/ps4/UP0000-CUSA00000_00-MADEUPGAME000000-A0100-V0100_1.pkg".into();
+        titles::hold_back_file_rename(&mut row);
+        assert_eq!(row.preview.unwrap_err(), names::SPLIT_PACKAGE_ROW);
+        let mut row = synthetic_row(1, Vec::new());
+        row.source = "/library/switch/Made Up Game.nsz".into();
+        titles::hold_back_file_rename(&mut row);
+        assert_eq!(row.preview.unwrap_err(), names::COMPRESSED_SWITCH_ROW);
     }
 
     /// Verified games whose catalogue names no files keep their names: that is

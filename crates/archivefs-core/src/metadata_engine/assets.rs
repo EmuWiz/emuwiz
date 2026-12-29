@@ -46,6 +46,7 @@ pub fn approved_hosts(provider: Provider) -> &'static [&'static str] {
     match provider {
         Provider::LibretroThumbnails => &["thumbnails.libretro.com"],
         Provider::TheGamesDb => &["cdn.thegamesdb.net"],
+        Provider::Igdb => &["images.igdb.com"],
         Provider::SteamGridDb => &["cdn2.steamgriddb.com"],
         _ => &[],
     }

@@ -125,6 +125,27 @@ fn group(files: &[&PresentFile]) -> Option<DuplicateGroup> {
     })
 }
 
+/// `files` as they may be compared: Switch files whose names state different
+/// title IDs (a base game, its update, its DLC) are never copies of each
+/// other, whatever else is the same. Files that state none stay together with
+/// the others unless those disagree, as nothing then says which they are.
+fn apart_by_title_id<'a>(files: &[&'a PresentFile]) -> Vec<Vec<&'a PresentFile>> {
+    let mut by_id: BTreeMap<u64, Vec<&PresentFile>> = BTreeMap::new();
+    for file in files {
+        if let Some(id) = crate::dat::rom_organisation::switch_kind::title_id_of(
+            &file.path,
+            file.platform.as_deref(),
+        ) {
+            by_id.entry(id).or_default().push(file);
+        }
+    }
+    if by_id.len() > 1 {
+        by_id.into_values().collect()
+    } else {
+        vec![files.to_vec()]
+    }
+}
+
 /// Pure: the groups among `files`. A file in a proven group is never also
 /// counted in an unproven one.
 pub fn group_duplicates(files: &[PresentFile]) -> DuplicateFiles {
@@ -134,7 +155,11 @@ pub fn group_duplicates(files: &[PresentFile]) -> DuplicateFiles {
             by_sha1.entry(sha1).or_default().push(file);
         }
     }
-    let proven: Vec<DuplicateGroup> = by_sha1.values().filter_map(|files| group(files)).collect();
+    let proven: Vec<DuplicateGroup> = by_sha1
+        .values()
+        .flat_map(|files| apart_by_title_id(files))
+        .filter_map(|files| group(&files))
+        .collect();
     let in_proven: HashSet<&Path> = proven
         .iter()
         .flat_map(|group| group.files.iter().map(|(path, _)| path.as_path()))
@@ -208,6 +233,39 @@ mod tests {
             ]
         );
         assert_eq!(found.unproven_extra_bytes(), 50);
+    }
+
+    #[test]
+    fn a_switch_update_or_dlc_is_never_a_copy_of_its_base_game() {
+        let base = "/g/Switch/Made Up Game [0100AAAAAAAA8000][v0].nsp";
+        let update = "/g/Switch/Made Up Game [0100AAAAAAAA8800][v65536].nsp";
+        let again = "/new/Switch/Made Up Game [0100AAAAAAAA8800][v65536].nsp";
+        // Even where the checked contents are recorded as the same.
+        let files = [
+            file(1, base, 10, Some("aa")),
+            file(2, update, 10, Some("aa")),
+        ];
+        assert_eq!(group_duplicates(&files), DuplicateFiles::default());
+        // A second copy of the update itself is still a copy.
+        let files = [
+            file(1, base, 10, Some("aa")),
+            file(2, update, 10, Some("aa")),
+            file(3, again, 10, Some("aa")),
+        ];
+        let found = group_duplicates(&files);
+        assert_eq!(found.proven.len(), 1, "{found:?}");
+        assert!(
+            found.proven[0]
+                .files
+                .iter()
+                .all(|(path, _)| path.as_path() != Path::new(base))
+        );
+        // Files that state no kind are compared as before.
+        let files = [
+            file(1, "/g/Switch/Made Up Game.nsp", 10, Some("aa")),
+            file(2, base, 10, Some("aa")),
+        ];
+        assert_eq!(group_duplicates(&files).proven_extra_files(), 1);
     }
 
     #[test]

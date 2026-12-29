@@ -207,10 +207,15 @@ pub struct GameCounts {
     /// Of `games`: installed by an emulator itself, which no catalogue lists.
     /// The other games are each in one of the parts that follow.
     pub installed: usize,
+    /// Switch updates and DLC: listed, but in none of the numbers here.
+    pub updates_and_dlc: usize,
     /// A catalogue lists exactly this file, and it is unchanged since.
     pub verified: usize,
     /// The same, on storage that cannot show whether the file changed since.
     pub matched_before: usize,
+    /// Recognised by ScummVM's own detector from the game folder's files.
+    /// Identified, but not matched to a catalogue entry.
+    pub by_scummvm: usize,
     /// Checked as whole sets against an arcade list.
     pub arcade_sets: usize,
     /// Of those: complete sets.
@@ -303,8 +308,13 @@ impl GameCounts {
             // in none of the parts shown beside it.
             games: all.current_games.saturating_sub(all.file_moved) + counts.installed_games,
             installed: counts.installed_games,
+            // Only those that are here, as the pages count games.
+            updates_and_dlc: counts
+                .updates_and_dlc
+                .saturating_sub(counts.updates_and_dlc_missing),
             verified: all.verified.saturating_sub(all.verified_unconfirmed),
             matched_before: all.verified_unconfirmed,
+            by_scummvm: all.identified_by_scummvm,
             arcade_sets: all.arcade_sets_checked,
             arcade_complete: all.arcade_sets_complete,
             checked_without_match: checked.saturating_sub(compared),
@@ -415,6 +425,15 @@ impl VerifiedNow {
                 "EmuWiz could not read which of your games are verified.".into()
             }
         })
+    }
+}
+
+/// Follows a number of games: ", plus 2 updates and DLC", or nothing for none.
+pub fn plus_updates_and_dlc(left_out: usize) -> String {
+    match left_out {
+        0 => String::new(),
+        1 => ", plus 1 update or DLC".into(),
+        some => format!(", plus {} updates and DLC", number(some)),
     }
 }
 
@@ -913,8 +932,9 @@ impl WorkflowStatus {
             }
             Some(g) => {
                 let mut line = format!(
-                    "{}: {} verified, {} checked without a match, {} still to check, {} waiting",
+                    "{}{}: {} verified, {} checked without a match, {} still to check, {} waiting",
                     counted(g.games, "game", "games"),
+                    plus_updates_and_dlc(g.updates_and_dlc),
                     number(g.verified),
                     number(g.checked_without_match),
                     number(g.to_check),
@@ -928,6 +948,12 @@ impl WorkflowStatus {
                 }
                 if g.matched_before > 0 {
                     line.push_str(&format!(", {} matched before", number(g.matched_before)));
+                }
+                if g.by_scummvm > 0 {
+                    line.push_str(&format!(
+                        ", {} identified by ScummVM itself",
+                        number(g.by_scummvm)
+                    ));
                 }
                 if g.need_choice > 0 {
                     line.push_str(&format!(", {} to choose for", number(g.need_choice)));
@@ -1031,6 +1057,13 @@ impl WorkflowStatus {
                     counted(g.arcade_complete, "set is", "sets are"),
                     number(g.arcade_sets.saturating_sub(g.arcade_complete))
                 ),
+            ));
+        }
+        if g.by_scummvm > 0 {
+            parts.push((
+                "Identified by ScummVM",
+                g.by_scummvm,
+                "ScummVM's own detector recognised these game folders from their files. No catalogue applies, so no exact dump is claimed, and none says they play.".into(),
             ));
         }
         if g.matched_before > 0 {

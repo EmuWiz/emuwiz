@@ -488,7 +488,11 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // database/source_records_removal.rs (its select and delete went with it).
     // +1: the places of the saved games of a check (read only, `games_now_share_a_place`, by
     // path and id, installed games excluded).
-    ("database.rs", 40),
+    // +3 2026-12-28 (CALIBURN's commit-wait tests, inside database.rs's own #[cfg(test)]):
+    // two `SELECT COUNT(*) FROM archives` that make a reader hold the library, and one
+    // `SELECT display_name FROM archives WHERE id = ?1` that reads a name back by id.
+    // Test code only; none plans a change to any game.
+    ("database.rs", 43),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),

@@ -101,6 +101,18 @@ fn published_game_files_in(journals: &Path, legacy: &[PathBuf], views: &Path) ->
     Ok(used)
 }
 
+/// Whether the names state more than one Switch title ID: a base game, its
+/// update and its DLC are never each other's spare copy.
+fn different_switch_titles(known: &[&Game]) -> bool {
+    use archivefs_core::dat::rom_organisation::switch_kind::title_id_of;
+    known
+        .iter()
+        .filter_map(|game| title_id_of(&game.archive.absolute_path, Some(&game.platform)))
+        .collect::<BTreeSet<u64>>()
+        .len()
+        > 1
+}
+
 /// What the library knows that bytes do not: groups that are never changed,
 /// and which copy the evidence points to.
 fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup {
@@ -114,6 +126,11 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
         );
     } else if known.iter().any(|game| game.is_preservation_only()) {
         protect_group(&mut group, "preservation recordings are always kept");
+    } else if different_switch_titles(known) {
+        protect_group(
+            &mut group,
+            "their names carry different Switch title IDs, so one may be an update or DLC and all are kept",
+        );
     }
     let same_system = known
         .windows(2)

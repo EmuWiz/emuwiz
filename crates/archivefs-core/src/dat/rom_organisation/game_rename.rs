@@ -3889,7 +3889,10 @@ fn rewrite_sheets(
     let written = write_sheets(transaction, previews, database);
     crate::dat::rename_apply::journal::write_journal(journal_dir, transaction)
         .map_err(|error| format!("could not record the rewritten sheets: {error}"))?;
-    written
+    written?;
+    // The disc is the one that was checked: only the names in its sheet are new.
+    crate::database::organisation_paths::follow_rewritten_sheets(transaction);
+    Ok(())
 }
 
 #[cfg(test)]

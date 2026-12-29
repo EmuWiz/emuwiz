@@ -53,6 +53,12 @@ pub(super) fn note_working(working: bool) {
     WORKING.store(working, Ordering::Relaxed);
 }
 
+/// Whether the player used the mouse, keyboard or controller within `within`.
+pub(super) fn input_within(within: Duration) -> bool {
+    let last = *LAST_INPUT.lock().unwrap_or_else(|e| e.into_inner());
+    last.is_some_and(|last| Instant::now().saturating_duration_since(last) < within)
+}
+
 fn quiet_now() -> bool {
     let last = *LAST_INPUT.lock().unwrap_or_else(|e| e.into_inner());
     is_quiet(last, WORKING.load(Ordering::Relaxed), Instant::now())

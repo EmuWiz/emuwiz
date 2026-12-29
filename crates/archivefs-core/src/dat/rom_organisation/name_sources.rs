@@ -125,6 +125,14 @@ impl NameSource {
             }
         };
         let new = new.trim().to_owned();
+        // A rule over many games keeps a Switch update or DLC recognisable; a
+        // name typed for one game is used as it was typed.
+        let new =
+            if !matches!(self, Self::Typed(_)) && super::switch_kind::is_switch(input.platform) {
+                super::switch_kind::keep_kind(&stem, new)
+            } else {
+                new
+            };
         if new == stem {
             return Ok(None);
         }
@@ -388,6 +396,26 @@ pub const SCUMMVM_FILES_ROW: &str =
 /// folder): emulators find it by its layout, and only files are renamed.
 pub const FOLDER_GAME_ROW: &str = "A game kept as a folder: emulators find it by the folder's layout, so EmuWiz changes the title it is shown with, not the folder or its files";
 
+/// One part of a package that comes in several files: none is renamed alone.
+pub const SPLIT_PACKAGE_ROW: &str = "One part of a package that comes in several files: they are only found together by their names, so EmuWiz changes the title it is shown with, not the files";
+
+/// A compressed Switch file: title only for now.
+pub const COMPRESSED_SWITCH_ROW: &str =
+    "Title only for now: EmuWiz does not rename NSZ and XCZ files yet.";
+
+/// Why the file at `path` keeps its name, as a row says it, for a name the
+/// naming policy holds.
+#[must_use]
+pub fn kept_name_row(path: &std::path::Path) -> &'static str {
+    use crate::dat::rename_policy as policy;
+    match policy::keeps_its_name_by_name(path) {
+        Some(why) if why == policy::FIXED_NAME_WHY => FOLDER_GAME_ROW,
+        Some(why) if why == policy::SPLIT_PACKAGE_WHY => SPLIT_PACKAGE_ROW,
+        Some(why) if why == policy::COMPRESSED_SWITCH_WHY => COMPRESSED_SWITCH_ROW,
+        _ => KEEPS_ITS_NAME_ROW,
+    }
+}
+
 /// Whether a row's reason says that the file simply keeps its name: nothing is
 /// wrong with it, nothing is waited for, and no check would change that.
 pub fn keeps_its_file_name(why: &str) -> bool {
@@ -399,6 +427,8 @@ pub fn keeps_its_file_name(why: &str) -> bool {
         SCUMMVM_NAME_MATCH_ROW,
         SCUMMVM_FILES_ROW,
         FOLDER_GAME_ROW,
+        SPLIT_PACKAGE_ROW,
+        COMPRESSED_SWITCH_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)
@@ -937,12 +967,8 @@ fn preview_by_rule_streaming_inner(
                     if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..]))
                     {
                         ARCADE_KEEPS_ITS_NAME_ROW
-                    } else if crate::dat::rename_policy::keeps_its_name_by_name(&game.path)
-                        == Some(crate::dat::rename_policy::FIXED_NAME_WHY)
-                    {
-                        FOLDER_GAME_ROW
                     } else {
-                        KEEPS_ITS_NAME_ROW
+                        kept_name_row(&game.path)
                     };
                 (Some(candidate), Err(why.into()))
             }
@@ -1131,6 +1157,31 @@ mod tests {
             .propose(&input(Path::new(file), position))
             .unwrap()
             .map(|c| c.stem)
+    }
+
+    #[test]
+    fn a_rule_keeps_a_switch_update_apart_from_its_base_game() {
+        let named = |source: &NameSource, file: &str, platform: &str| {
+            source
+                .propose(&NameInput {
+                    platform,
+                    ..input(Path::new(file), 1)
+                })
+                .unwrap()
+                .map(|candidate| candidate.stem)
+        };
+        let title = NameSource::Template("{title}".into());
+        let base = "My Title x [0100AAAAAAAA8000][v0].nsp";
+        let update = "My Title x [0100AAAAAAAA8800][v65536].nsp";
+        assert_eq!(named(&title, base, "Switch").as_deref(), Some("My Title"));
+        assert_eq!(
+            named(&title, update, "Switch").as_deref(),
+            Some("My Title [0100AAAAAAAA8800] [v65536]")
+        );
+        // Another system, and a name typed for this one game, are left alone.
+        assert_eq!(named(&title, update, "SNES").as_deref(), Some("My Title"));
+        let typed = NameSource::Typed("Typed".into());
+        assert_eq!(named(&typed, update, "Switch").as_deref(), Some("Typed"));
     }
 
     /// A game whose file already carries its exact catalogue name has nothing

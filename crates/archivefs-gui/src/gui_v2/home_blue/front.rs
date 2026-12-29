@@ -385,6 +385,7 @@ pub(in crate::gui_v2) fn folder_state_name(state: FolderState) -> &'static str {
     match state {
         FolderState::Away => "not connected",
         FolderState::NotResponding => "not answering",
+        FolderState::Busy => "busy",
         FolderState::FolderGone => "folder missing",
         FolderState::FolderEmpty => "folder empty",
         FolderState::NoPermission => "no permission",
@@ -418,6 +419,7 @@ pub(in crate::gui_v2) fn storage_line(finding: &FolderFinding, games: usize) -> 
     let why = match finding.state {
         FolderState::Away => "the drive or mount is not connected",
         FolderState::NotResponding => "the storage is not responding",
+        FolderState::Busy => "the storage is busy with EmuWiz's own reading and is looked at again",
         FolderState::FolderGone => "the storage is connected, but this folder is not there",
         FolderState::FolderEmpty => "the storage is connected, but this folder is empty",
         FolderState::Uncertain => {
@@ -579,7 +581,17 @@ impl App {
             checking,
             note.clone(),
         );
-        let total_note = if checking { None } else { note };
+        let extra = self.library.updates_and_dlc(None, false);
+        // A drive that is away is said first; it matters more.
+        let total_note = match note {
+            _ if checking => None,
+            Some(note) => Some(note),
+            None => (extra > 0).then(|| {
+                archivefs_core::dat::workflow_status::plus_updates_and_dlc(extra)
+                    .trim_start_matches(", ")
+                    .to_owned()
+            }),
+        };
         vec![
             Figure {
                 label: "Total Games",

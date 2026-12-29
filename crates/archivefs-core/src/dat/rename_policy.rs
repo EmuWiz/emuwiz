@@ -50,10 +50,59 @@ pub fn name_is_fixed(name: &str) -> bool {
     .any(|fixed| name.eq_ignore_ascii_case(fixed))
 }
 
-fn path_name_is_fixed(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(name_is_fixed)
+/// Why one part of a package that comes in parts does not get another name.
+pub const SPLIT_PACKAGE_WHY: &str = "this is one part of a package that comes in several files, which are only found together by their names; only the title EmuWiz shows can change";
+
+/// Whether `name` is one part of a PlayStation package that comes in parts:
+/// `<content ID>-A0100-V0100_0.pkg`, `..._1.pkg` and so on, the names the
+/// parts are published under. By that whole shape, so `Made Up Game_2.pkg` is
+/// not taken for a part.
+#[must_use]
+pub fn name_says_split_package(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some((stem, part)) = lower
+        .strip_suffix(".pkg")
+        .and_then(|stem| stem.rsplit_once('_'))
+    else {
+        return false;
+    };
+    let version = |text: &str, letter: char| {
+        text.strip_prefix(letter)
+            .is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut fields = stem.rsplit('-');
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && fields.next().is_some_and(|field| version(field, 'v'))
+        && fields.next().is_some_and(|field| version(field, 'a'))
+        && fields.next().is_some_and(|field| !field.is_empty())
+}
+
+/// Why a compressed Switch file does not get another name.
+pub const COMPRESSED_SWITCH_WHY: &str =
+    "EmuWiz does not rename NSZ and XCZ files yet; only the title EmuWiz shows can change";
+
+/// Whether `name` is a compressed Switch file (`.nsz`, `.xcz`).
+#[must_use]
+pub fn name_says_compressed_switch(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("nsz") || extension.eq_ignore_ascii_case("xcz")
+    })
+}
+
+/// Why the file named so keeps its name for what it is in its game, `None`
+/// for any other name (7z and RAR have their own rule).
+fn held_by_its_part(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?;
+    if name_is_fixed(name) {
+        Some(FIXED_NAME_WHY)
+    } else if name_says_split_package(name) {
+        Some(SPLIT_PACKAGE_WHY)
+    } else if name_says_compressed_switch(name) {
+        Some(COMPRESSED_SWITCH_WHY)
+    } else {
+        None
+    }
 }
 
 /// How a file's name may be treated.
@@ -61,8 +110,9 @@ fn path_name_is_fixed(path: &Path) -> bool {
 pub enum NamePolicy {
     /// The file may get another name (a ZIP, a loose file, anything not a 7z or RAR).
     MayRename,
-    /// A 7z or RAR archive, or a part of one, or a game's program file with a
-    /// fixed name: the name stays; the title may change.
+    /// A 7z or RAR archive, or a part of one, a game's program file with a
+    /// fixed name, a part of a split package or a compressed
+    /// Switch file: the name stays; the title may change.
     KeepsItsName,
 }
 
@@ -109,7 +159,7 @@ pub fn name_policy_by_name(path: &Path) -> NamePolicy {
     if path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name_says_7z_or_rar(name) || name_is_fixed(name))
+        .is_some_and(|name| name_says_7z_or_rar(name) || held_by_its_part(path).is_some())
     {
         NamePolicy::KeepsItsName
     } else {
@@ -120,8 +170,8 @@ pub fn name_policy_by_name(path: &Path) -> NamePolicy {
 /// [`name_policy_by_name`] as the words a refusal carries.
 #[must_use]
 pub fn keeps_its_name_by_name(path: &Path) -> Option<&'static str> {
-    if path_name_is_fixed(path) {
-        return Some(FIXED_NAME_WHY);
+    if let Some(why) = held_by_its_part(path) {
+        return Some(why);
     }
     (name_policy_by_name(path) == NamePolicy::KeepsItsName).then_some(KEEPS_ITS_NAME_WHY)
 }
@@ -134,7 +184,7 @@ pub fn name_policy(path: &Path) -> NamePolicy {
     let by_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name_says_7z_or_rar(name) || name_is_fixed(name));
+        .is_some_and(|name| name_says_7z_or_rar(name) || held_by_its_part(path).is_some());
     // A file that cannot be opened (drive away, no permission) cannot be
     // proved to be a ZIP either: a ".zip" name is not trusted then, so the
     // file keeps its name (it could not be renamed safely anyway).
@@ -152,8 +202,8 @@ pub fn name_policy(path: &Path) -> NamePolicy {
 /// [`name_policy`] as the words a refusal carries, `None` when the file may be renamed.
 #[must_use]
 pub fn keeps_its_name(path: &Path) -> Option<&'static str> {
-    if path_name_is_fixed(path) {
-        return Some(FIXED_NAME_WHY);
+    if let Some(why) = held_by_its_part(path) {
+        return Some(why);
     }
     if name_policy(path) != NamePolicy::KeepsItsName {
         return None;
@@ -313,6 +363,44 @@ mod tests {
             );
         }
         for name in ["Made Up Game.xbe", "default.iso", "Eboot Story.pbp"] {
+            assert_eq!(
+                name_policy_by_name(Path::new(name)),
+                NamePolicy::MayRename,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_compressed_switch_file_keeps_its_name() {
+        for name in ["Made Up Game [0100AAAAAAAA8000][v0].nsz", "Made Up.XCZ"] {
+            let path = Path::new("/games/switch").join(name);
+            assert_eq!(name_policy_by_name(&path), NamePolicy::KeepsItsName);
+            assert_eq!(name_policy(&path), NamePolicy::KeepsItsName);
+            assert_eq!(keeps_its_name(&path), Some(COMPRESSED_SWITCH_WHY));
+        }
+        let plain = Path::new("/games/switch/Made Up Game.nsp");
+        assert_eq!(name_policy_by_name(plain), NamePolicy::MayRename);
+    }
+
+    #[test]
+    fn a_part_of_a_split_package_keeps_its_name() {
+        for name in [
+            "UP0000-CUSA00000_00-MADEUPGAME000000-A0100-V0100_0.pkg",
+            "UP0000-CUSA00000_00-MADEUPGAME000000-A0100-V0100_12.PKG",
+        ] {
+            let path = Path::new("/games/ps4").join(name);
+            assert_eq!(name_policy_by_name(&path), NamePolicy::KeepsItsName);
+            assert_eq!(name_policy(&path), NamePolicy::KeepsItsName);
+            assert_eq!(keeps_its_name(&path), Some(SPLIT_PACKAGE_WHY), "{name}");
+            assert_eq!(keeps_its_name_by_name(&path), Some(SPLIT_PACKAGE_WHY));
+        }
+        for name in [
+            "Made Up Game_2.pkg",
+            "UP0000-CUSA00000_00-MADEUPGAME000000-A0100-V0100.pkg",
+            "UP0000-CUSA00000_00-MADEUPGAME000000-A0100-V0100_x.pkg",
+            "-A0100-V0100_0.iso",
+        ] {
             assert_eq!(
                 name_policy_by_name(Path::new(name)),
                 NamePolicy::MayRename,

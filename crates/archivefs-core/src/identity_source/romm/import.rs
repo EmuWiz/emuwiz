@@ -414,6 +414,8 @@ pub struct ImportOutcome {
     pub progress: ImportProgress,
     pub normalisation: NormalisationReport,
     pub adaptive: AdaptivePagination,
+    /// Whether this read began from a saved checkpoint.
+    pub resume: ResumeState,
 }
 
 /// How much of the catalogue to take. A bounded sample is what a person should
@@ -474,6 +476,136 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
     scope: ImportScope,
     capability: &RommCapabilityReport,
     configured_page_size: u32,
+    on_progress: impl FnMut(ImportProgress),
+    cancel: Option<&AtomicBool>,
+    deadline: Duration,
+) -> Result<ImportOutcome, ImportFailure> {
+    import_identity_planned(
+        source,
+        transport,
+        scope,
+        capability,
+        configured_page_size,
+        ImportPlan::default(),
+        on_progress,
+        cancel,
+        deadline,
+    )
+}
+
+/// After a names-only read, gives each record that has none the file list and
+/// sibling links it had in the last full read. A names-only read leaves those out
+/// because RomM builds them slowly, not because the games lost them, so what was
+/// known stays known: nothing is re-decided on less evidence than before.
+/// Returns how many records took something over.
+pub fn carry_file_detail(
+    records: &mut [ExternalIdentityRecord],
+    previous: &crate::identity_source::cache::IdentityCache,
+) -> usize {
+    const MULTI_FILE_LINE: &str = "RomM reports this as a multi-file game with";
+    let earlier: std::collections::HashMap<&str, &ExternalIdentityRecord> = previous
+        .records
+        .iter()
+        .filter(|old| !old.related_files.is_empty() || !old.sibling_game_ids.is_empty())
+        .map(|old| (old.provider_game_id.as_str(), old))
+        .collect();
+    let mut carried = 0;
+    for record in records.iter_mut() {
+        let Some(old) = earlier.get(record.provider_game_id.as_str()) else {
+            continue;
+        };
+        let mut changed = false;
+        if record.related_files.is_empty() && !old.related_files.is_empty() {
+            record.related_files = old.related_files.clone();
+            changed = true;
+        }
+        if record.sibling_game_ids.is_empty() && !old.sibling_game_ids.is_empty() {
+            record.sibling_game_ids = old.sibling_game_ids.clone();
+            changed = true;
+        }
+        if changed {
+            record
+                .evidence
+                .retain(|line| !line.starts_with(MULTI_FILE_LINE));
+            if let Some(line) = old
+                .evidence
+                .iter()
+                .find(|line| line.starts_with(MULTI_FILE_LINE))
+            {
+                record.evidence.push(line.clone());
+            }
+            record
+                .evidence
+                .push("its file list is from the last full read of RomM's list".to_string());
+            carried += 1;
+        }
+    }
+    carried
+}
+
+/// How many pages are read between two saved checkpoints.
+pub const CHECKPOINT_EVERY_PAGES: u32 = 25;
+
+/// What a read of RomM's list had reached, saved so a stopped read can go on
+/// from there. Never published as the list: it is only a resume point, and it
+/// is thrown away if the server, the settings or the server's total differ.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ImportCheckpoint {
+    pub server_id: String,
+    pub source_fingerprint: String,
+    pub names_only: bool,
+    pub imported_at: i64,
+    pub next_offset: u32,
+    pub page_size: u32,
+    pub server_total: Option<u64>,
+    pub records: Vec<ExternalIdentityRecord>,
+}
+
+/// The same data, borrowed, handed out while the read goes on.
+#[derive(Debug, Serialize)]
+pub struct CheckpointView<'a> {
+    pub server_id: &'a str,
+    pub source_fingerprint: &'a str,
+    pub names_only: bool,
+    pub imported_at: i64,
+    pub next_offset: u32,
+    pub page_size: u32,
+    pub server_total: Option<u64>,
+    pub records: &'a [ExternalIdentityRecord],
+}
+
+/// How a read began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeState {
+    /// From the first record.
+    Fresh,
+    /// From a saved checkpoint, after this many records.
+    Resumed { records: usize },
+    /// A checkpoint existed, but the server's total had changed, so the read
+    /// started again from the first record rather than join two different lists.
+    RestartedTotalChanged,
+}
+
+/// What a read is asked to do beyond the plain full import.
+#[derive(Default)]
+pub struct ImportPlan<'a> {
+    /// Ask for names, paths and hashes only: no per-file lists. A page then
+    /// never carries the very large records.
+    pub names_only: bool,
+    /// Where an earlier read of the same list stopped.
+    pub resume: Option<ImportCheckpoint>,
+    /// Called every [`CHECKPOINT_EVERY_PAGES`] pages with the resume point.
+    pub on_checkpoint: Option<&'a mut dyn FnMut(&CheckpointView<'_>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_identity_planned<T: RommTransport>(
+    source: &ValidatedRommSource,
+    transport: &T,
+    scope: ImportScope,
+    capability: &RommCapabilityReport,
+    configured_page_size: u32,
+    mut plan: ImportPlan<'_>,
     mut on_progress: impl FnMut(ImportProgress),
     cancel: Option<&AtomicBool>,
     deadline: Duration,
@@ -483,7 +615,19 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
     }
     let started = Instant::now();
     let client = RommClient::new(source, transport);
-    let imported_at = now_unix_seconds();
+    let fingerprint = source_fingerprint(source);
+    // A checkpoint is used only for the same server, the same settings and the
+    // same kind of read; anything else is ignored.
+    let resume = plan.resume.take().filter(|saved| {
+        matches!(scope, ImportScope::Full)
+            && saved.server_id == source.server_id()
+            && saved.source_fingerprint == fingerprint
+            && saved.names_only == plan.names_only
+            && saved.next_offset as usize == saved.records.len()
+    });
+    let mut imported_at = resume
+        .as_ref()
+        .map_or_else(now_unix_seconds, |saved| saved.imported_at);
 
     // Platforms first: a small, single request, and it is what the ROM records'
     // platform ids refer to.
@@ -499,9 +643,25 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
     let mut page_size = configured_page_size.clamp(1, MAX_PAGE_SIZE);
     let configured_page_size = page_size;
     let mut adaptive = AdaptivePagination::new(page_size);
+    let names_only = plan.names_only;
+    // The total the saved read saw, checked against the first page of this one.
+    let mut resume_total: Option<u64> = None;
+    let mut resume_state = ResumeState::Fresh;
+    let mut resumed_offset: u32 = 0;
+    if let Some(saved) = resume {
+        resume_total = saved.server_total;
+        resumed_offset = saved.next_offset;
+        page_size = saved.page_size.clamp(1, configured_page_size);
+        adaptive.effective_page_size = page_size;
+        adaptive.smallest_page_size = adaptive.smallest_page_size.min(page_size);
+        resume_state = ResumeState::Resumed {
+            records: saved.records.len(),
+        };
+        records = saved.records;
+    }
     // Per-file detail is asked for by default and only dropped as the last step
-    // before giving up on a record entirely.
-    let mut with_files = true;
+    // before giving up on a record entirely. A names-only read never asks.
+    let mut with_files = !names_only;
     // Consecutive successful pages at the current size, for gated recovery.
     let mut success_streak: u32 = 0;
     let mut progress = ImportProgress {
@@ -512,7 +672,7 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
         reduction: None,
     };
     let record_limit = scope.record_limit();
-    let mut offset: u32 = 0;
+    let mut offset: u32 = resumed_offset;
     let mut last_offset: Option<u32> = None;
     // The last total the server reported. Only ever a hint - and re-read on every
     // page, including the pages of a retry, so a total that changes mid-import
@@ -644,6 +804,23 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
             }
         };
 
+        // The first page of a resumed read must describe the same list as the
+        // saved one: if the server's total has moved, the saved records belong to
+        // another state of the list, so the read starts again from the first
+        // record instead of joining the two.
+        if let Some(expected) = resume_total.take()
+            && page.total != expected
+        {
+            records.clear();
+            report = NormalisationReport::default();
+            adaptive.records_without_file_detail.clear();
+            offset = 0;
+            last_offset = None;
+            success_streak = 0;
+            resume_state = ResumeState::RestartedTotalChanged;
+            imported_at = now_unix_seconds();
+            continue;
+        }
         // The envelope has to describe the request that actually succeeded - the
         // retry's, not the original one - which is why these read `page_size` and
         // `offset` as they now stand. Checking it at all is only possible because
@@ -701,7 +878,7 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
                     // empty file list means "not asked for", not "no files". Saying
                     // so on the record is the difference between a known gap and a
                     // silent inaccuracy.
-                    if !page.with_files {
+                    if !page.with_files && !names_only {
                         record.evidence.push(
                             "RomM's file list for this record was too large to read, so its \
                              per-file detail was not imported"
@@ -731,7 +908,7 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
         // gated on a run of successes and stops entirely once the refusal budget is
         // spent, which is what keeps this from oscillating.
         success_streak = success_streak.saturating_add(1);
-        with_files = true;
+        with_files = !names_only;
         if page_size < configured_page_size
             && success_streak >= RECOVERY_STREAK
             && adaptive.oversized_retries < MAX_OVERSIZED_EVENTS
@@ -790,6 +967,24 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
             .ok_or(ImportFailure::InvalidPagination {
                 detail: "the next offset would overflow".to_string(),
             })?;
+        if progress
+            .pages_fetched
+            .is_multiple_of(CHECKPOINT_EVERY_PAGES)
+            && matches!(scope, ImportScope::Full)
+            && offset as usize == records.len()
+            && let Some(save) = plan.on_checkpoint.as_deref_mut()
+        {
+            save(&CheckpointView {
+                server_id: source.server_id(),
+                source_fingerprint: &fingerprint,
+                names_only,
+                imported_at,
+                next_offset: offset,
+                page_size,
+                server_total,
+                records: &records,
+            });
+        }
     }
 
     // A final guard for the case where the walk ended on a short page before the
@@ -826,6 +1021,7 @@ pub(crate) fn import_identity_with_deadline<T: RommTransport>(
         progress,
         normalisation: report,
         adaptive,
+        resume: resume_state,
     })
 }
 
@@ -875,7 +1071,7 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-fn now_unix_seconds() -> i64 {
+pub(crate) fn now_unix_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)

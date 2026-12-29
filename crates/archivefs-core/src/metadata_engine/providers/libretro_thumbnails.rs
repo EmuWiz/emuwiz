@@ -75,7 +75,9 @@ const SYSTEMS: &[(&str, &str)] = &[
     ("Philips CD-i", "Philips - CD-i"),
 ];
 
-const KINDS: &[(AssetKind, &str)] = &[
+/// Artwork kind -> thumbnail folder, on the server and in the front end's
+/// own local thumbnail folders alike.
+pub(crate) const KINDS: &[(AssetKind, &str)] = &[
     (AssetKind::CoverFront, "Named_Boxarts"),
     (AssetKind::Screenshot, "Named_Snaps"),
     (AssetKind::TitleScreen, "Named_Titles"),

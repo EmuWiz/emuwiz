@@ -57,7 +57,17 @@ struct State {
     /// Mounts that answered a look in this gate (a sleeping disk's first
     /// look gets [`SPIN_UP`]).
     answered: HashSet<PathBuf>,
+    /// When a mount was set aside: it is looked at again after
+    /// [`LOOK_AGAIN_AFTER`], with its time spent forgotten.
+    set_aside_at: HashMap<PathBuf, Instant>,
 }
+
+/// How long a mount that did not answer is left alone before it is asked again.
+const LOOK_AGAIN_AFTER: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(30)
+};
 
 thread_local! {
     /// Set on a gate's look threads: a look asked from inside a look runs
@@ -662,6 +672,15 @@ impl PathGate {
     ) -> Option<T> {
         let (mount, worker, wait) = {
             let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+            if state
+                .set_aside_at
+                .get(&mount)
+                .is_some_and(|at| at.elapsed() >= LOOK_AGAIN_AFTER)
+                && !stuck(|mounts| mounts.contains(&mount))
+            {
+                state.set_aside_at.remove(&mount);
+                state.spent.remove(&mount);
+            }
             let spent = state.spent.get(&mount).copied().unwrap_or_default();
             if spent >= self.budget || stuck(|mounts| mounts.contains(&mount)) {
                 return None;
@@ -761,6 +780,7 @@ impl PathGate {
         }
         if gave_up {
             state.spent.insert(mount.clone(), self.budget);
+            state.set_aside_at.insert(mount.clone(), Instant::now());
             // Its thread may never come back: the next look at this mount gets
             // another, once this one has returned and cleared its mark.
             state.workers.remove(&mount);
@@ -1215,6 +1235,22 @@ mod tests {
             .collect();
         let answers: Vec<_> = askers.into_iter().map(|a| a.join().unwrap()).collect();
         assert!(answers.iter().all(Option::is_some), "{answers:?}");
+    }
+
+    /// A mount that did not answer is left alone for a while, then asked
+    /// again: a drive that was only busy is not written off for good.
+    #[test]
+    fn a_mount_that_did_not_answer_is_looked_at_again_later() {
+        let gate = gate("/net-again-test", 100);
+        let file = Path::new("/net-again-test/a");
+        assert_eq!(
+            gate.ask(file, || std::thread::sleep(Duration::from_millis(300))),
+            None,
+            "no answer in time"
+        );
+        assert_eq!(gate.ask(file, || 1), None, "set aside meanwhile");
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(gate.ask(file, || 2), Some(2), "asked again, and it answers");
     }
 
     /// Review F1: a look that panics answers nothing, and its mount is not

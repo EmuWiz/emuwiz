@@ -2082,7 +2082,7 @@ impl App {
             }
         });
         if !self.filter.platform.is_empty() {
-            ui.label(format!("{}: {} catalogued games before search or health filters. Other systems remain separate.", archivefs_core::platform::display_name_for(&self.filter.platform), self.library.systems(self.filter.shows_missing()).find(|(name, _)| **name == self.filter.platform).map_or(0, |(_, games)| games)));
+            ui.label(format!("{}: {} catalogued games{} before search or health filters. Other systems remain separate.", archivefs_core::platform::display_name_for(&self.filter.platform), self.library.systems(self.filter.shows_missing()).find(|(name, _)| **name == self.filter.platform).map_or(0, |(_, games)| games), archivefs_core::dat::workflow_status::plus_updates_and_dlc(self.library.updates_and_dlc(Some(&self.filter.platform), self.filter.shows_missing()))));
             if self.filter.platform == "Arcade" {
                 ui.label("This is the saved game list, not a count of files on disk. Extracted arcade ROM parts may not be catalogued as games.");
             }
@@ -2385,7 +2385,12 @@ impl App {
         let with_missing = self.filter.shows_missing();
         let total: usize = library.systems(with_missing).map(|(_, games)| games).sum();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{total} catalogued games"));
+            ui.label(format!(
+                "{total} catalogued games{}",
+                archivefs_core::dat::workflow_status::plus_updates_and_dlc(
+                    library.updates_and_dlc(None, with_missing)
+                )
+            ));
             ui.label(format!("{} platforms", library.platforms.len()));
             if self.artwork.index_loading {
                 ui.spinner();
