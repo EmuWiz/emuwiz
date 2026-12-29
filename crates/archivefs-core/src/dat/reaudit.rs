@@ -903,6 +903,8 @@ pub fn plan_first_matching_in(
         mounts
     });
     let zip_kinds = super::zip_kinds::SaveAtEnd(super::zip_kinds::ZipKinds::beside(database_path));
+    // The archives behind each local archive collection, looked at once.
+    let mut backings: HashMap<Vec<PathBuf>, Option<u64>> = HashMap::new();
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
@@ -998,7 +1000,16 @@ pub fn plan_first_matching_in(
         // match this kind of file (a hard-disk image or an Amiga archive when
         // the lists hold floppy images only): it waits as 'no catalogue
         // available', with the import action, instead of costing a read.
-        let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen));
+        let backing = archive_mounts.as_ref().and_then(|mounts| {
+            if !mounts.readable(&archive.absolute_path) {
+                return None;
+            }
+            let sources = mounts.answering_sources(&archive.absolute_path)?;
+            *backings
+                .entry(sources.clone())
+                .or_insert_with(|| super::zip_kinds::backing_digest(&sources))
+        });
+        let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen, backing));
         let at = std::time::Instant::now();
         let kind_not_listed = no_catalogue_lists_kind(&archive.absolute_path, kinds, notes);
         spent.kinds += at.elapsed();
@@ -2566,7 +2577,7 @@ pub(crate) const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
 pub(crate) fn no_catalogue_lists_kind(
     path: &Path,
     kinds: &BTreeSet<String>,
-    notes: Option<(&super::zip_kinds::ZipKinds, &std::fs::Metadata)>,
+    notes: Option<(&super::zip_kinds::ZipKinds, &std::fs::Metadata, Option<u64>)>,
 ) -> bool {
     if kinds.is_empty() {
         return false;
@@ -2579,7 +2590,7 @@ pub(crate) fn no_catalogue_lists_kind(
     };
     if ext == "zip" {
         return match notes {
-            Some((notes, seen)) => notes.unlisted(path, seen, kinds),
+            Some((notes, seen, backing)) => notes.unlisted_backed(path, seen, kinds, backing),
             None => super::zip_kinds::zip_unlisted(path, kinds),
         };
     }
