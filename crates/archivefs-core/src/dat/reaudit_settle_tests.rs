@@ -194,7 +194,12 @@ fn a_release_number_in_one_list_of_a_provider_never_leaves_a_game_unconfirmed() 
     }
     // Every other list's own name is kept with the result, word for word.
     let lists: Vec<String> = ["Plain", "Numbered", "Years"].map(String::from).into();
-    let listed = listed_elsewhere(&[plain.clone(), numbered.clone(), tosec.clone()], &lists, 0);
+    let listed = listed_elsewhere(
+        &[plain.clone(), numbered.clone(), tosec.clone()],
+        &lists,
+        &[0; 3],
+        0,
+    );
     let listed: Vec<_> = listed
         .iter()
         .map(|one| (one.catalogue.as_str(), one.name.as_str()))
