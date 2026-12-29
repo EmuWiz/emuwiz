@@ -1670,8 +1670,12 @@ fn the_start_is_carrying_checks_over_until_its_count_has_reported() {
     state
         .relink_reported
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    state.enabled = true;
     assert!(state.carrying_over());
+    // The early step starts once, as soon as the window is ready, whether or
+    // not identification is on and before any count.
+    assert!(!state.relink_due(false));
+    assert!(state.relink_due(true));
+    assert!(!state.relink_due(true));
     state
         .relink_reported
         .store(true, std::sync::atomic::Ordering::Relaxed);
