@@ -5054,6 +5054,9 @@ impl DatSourcesPageState {
         job.cancel_requested |= job.cancel.load(Ordering::Relaxed);
         let mut finished = false;
         let mut arcade_setup_ready = false;
+        // A check's own result landed: it is recorded after the drain, when
+        // the running job is no longer borrowed.
+        let mut results_ready = false;
         // Read the clock once per drain pass. Every queued message was produced
         // between this pass and the last one, so they all share one elapsed
         // value; timestamping each message afresh would make a drained backlog
@@ -5168,7 +5171,15 @@ impl DatSourcesPageState {
                                     }
                                 }
                             }
-                            JobKind::Validate | JobKind::Audit => finished = true,
+                            JobKind::Validate | JobKind::Audit => {
+                                finished = true;
+                                if job.kind == JobKind::Validate {
+                                    // The check's own result is kept now, like
+                                    // the inventory it saved: it must not wait
+                                    // for a Save press to survive a restart.
+                                    results_ready = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -5192,6 +5203,8 @@ impl DatSourcesPageState {
                     if let Some(bulk) = job.bulk {
                         self.last_validate_all_summary = Some(bulk.summary());
                     }
+                    // One write for the whole run, not one per catalogue.
+                    results_ready = true;
                     // Say what the check found, in the same place Apply is.
                     let safe =
                         archivefs_core::dat::sources::recognition::safe_matches(&self.draft).len();
@@ -5330,6 +5343,9 @@ impl DatSourcesPageState {
             }
             self.finish_import_autosave();
             self.finish_pack_checks();
+        }
+        if results_ready {
+            self.record_validation_results();
         }
         changed
     }
@@ -8036,6 +8052,34 @@ impl DatSourcesPageState {
     fn signal_identification_since(&mut self, before: u64) {
         if self.identity_enrichment_generation == before {
             self.identity_enrichment_generation += 1;
+        }
+    }
+
+    /// Writes the health that checks just run recorded on the draft into the
+    /// saved catalogue list, and nothing else: edits the person made stay
+    /// unsaved drafts, and no result is marked for another look. A validation
+    /// result (Checked time, entry count, health) therefore survives a restart
+    /// without a Save press, like the expected list its check stored. When the
+    /// settings file changed meanwhile or cannot be written, the result stays
+    /// an unsaved change as before and the last saved state is untouched.
+    fn record_validation_results(&mut self) {
+        if self.load_error.is_some() || self.saved_revision.is_none() {
+            return;
+        }
+        let ids: Vec<String> = self.validations.keys().cloned().collect();
+        let mut next = self.saved.clone();
+        let mut any = false;
+        for id in ids {
+            let (Some(drafted), Some(entry)) = (self.draft.get(&id), next.get_mut(&id)) else {
+                continue;
+            };
+            if entry.health != drafted.health {
+                entry.set_health(drafted.health.clone());
+                any = true;
+            }
+        }
+        if any && self.save_checked(&next).is_ok() {
+            self.take_saved(next);
         }
     }
 
