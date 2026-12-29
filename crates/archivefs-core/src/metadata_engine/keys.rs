@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity_source::romm::config::RommToken;
 use crate::identity_source::settings::load_token_file;
+use crate::metadata_aggregation::Provider;
 
 pub const PROVIDER_SETTINGS_FILE_NAME: &str = "providers.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
@@ -163,6 +164,189 @@ impl ProviderKey {
     }
 }
 
+/// Folder (inside the settings folder) that holds every key the owner
+/// enters: the same private folder the ScreenScraper store uses, which the
+/// install backup leaves out.
+pub const PRIVATE_KEYS_DIRECTORY: &str = "secrets";
+
+/// `<settings folder>/secrets/<provider slug>.key`. Only builds the path.
+pub fn private_key_path(provider: Provider) -> Result<PathBuf, String> {
+    let config = crate::app_dirs::config_dir()
+        .map_err(|_| "the settings folder could not be found".to_string())?;
+    Ok(private_key_path_in(&config, provider))
+}
+
+pub fn private_key_path_in(config_root: &Path, provider: Provider) -> PathBuf {
+    config_root
+        .join(PRIVATE_KEYS_DIRECTORY)
+        .join(format!("{}.key", provider.slug()))
+}
+
+/// Refuses a folder (or file) that sits inside a Git worktree: a key that
+/// could be committed is never accepted.
+fn refuse_inside_git_worktree(path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors().skip(1) {
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return Err(
+                "the private key folder is inside a Git folder, which is not allowed".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_private(
+    metadata: &std::fs::Metadata,
+    what: &str,
+    forbidden_mode_bits: u32,
+) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if metadata.uid() != me {
+        return Err(format!("the private key {what} is not owned by you"));
+    }
+    if metadata.permissions().mode() & forbidden_mode_bits != 0 {
+        return Err(format!(
+            "the private key {what} can be read by other users; it must be owner-only"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the private key folder: a real folder (not a link), owned by the
+/// user, closed to everyone else, outside any Git worktree.
+fn check_private_directory(directory: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(directory)
+        .map_err(|_| "the private key folder does not exist".to_string())?;
+    if !metadata.file_type().is_dir() {
+        return Err("the private key folder is a link or not a folder".to_string());
+    }
+    #[cfg(unix)]
+    check_private(&metadata, "folder", 0o077)?;
+    refuse_inside_git_worktree(directory)
+}
+
+/// Saves `value` as `provider`'s key in the private folder: the folder is
+/// created closed (0700) when missing and never changed when it exists, the
+/// file is written owner-only (0600) through a new file and a rename, and a
+/// link in the way is refused. The value is never returned or logged.
+pub fn store_private_key_in(
+    config_root: &Path,
+    provider: Provider,
+    value: &str,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    ProviderKey::parse(value.trim())?;
+    let path = private_key_path_in(config_root, provider);
+    let directory = path
+        .parent()
+        .ok_or_else(|| "the private key folder could not be resolved".to_string())?;
+    match std::fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(directory)
+                .map_err(|_| "the private key folder could not be created".to_string())?;
+        }
+        Err(_) => return Err("the private key folder could not be checked".to_string()),
+    }
+    check_private_directory(directory)?;
+    if let Ok(existing) = std::fs::symlink_metadata(&path)
+        && !existing.file_type().is_file()
+    {
+        return Err("the key file is a link or not a regular file".to_string());
+    }
+    let temporary = directory.join(format!(".{}.key.new", provider.slug()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    // A leftover from an interrupted save is replaced.
+    if std::fs::symlink_metadata(&temporary).is_ok_and(|metadata| metadata.file_type().is_file()) {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|_| "the key file could not be created".to_string())?;
+    let written = file
+        .write_all(format!("{}\n", value.trim()).as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err("the key could not be saved".to_string());
+    }
+    std::fs::rename(&temporary, &path).map_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+        "the key could not be saved".to_string()
+    })?;
+    Ok(path)
+}
+
+pub fn store_private_key(provider: Provider, value: &str) -> Result<PathBuf, String> {
+    let config = crate::app_dirs::config_dir()
+        .map_err(|_| "the settings folder could not be found".to_string())?;
+    store_private_key_in(&config, provider, value)
+}
+
+/// Removes EmuWiz's own key file for `provider`; `Ok(false)` when there was
+/// none. Touches nothing else in the folder.
+pub fn remove_private_key_in(config_root: &Path, provider: Provider) -> Result<bool, String> {
+    let path = private_key_path_in(config_root, provider);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => std::fs::remove_file(&path)
+            .map(|()| true)
+            .map_err(|_| "the key file could not be removed".to_string()),
+        Ok(_) => Err("the key file is a link or not a regular file".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("the key file could not be checked".to_string()),
+    }
+}
+
+pub fn remove_private_key(provider: Provider) -> Result<bool, String> {
+    let config = crate::app_dirs::config_dir()
+        .map_err(|_| "the settings folder could not be found".to_string())?;
+    remove_private_key_in(&config, provider)
+}
+
+impl ProviderKey {
+    /// Reads `provider`'s key from the private folder, re-checking the
+    /// folder, the file and their owner on every read.
+    pub fn load_private_in(config_root: &Path, provider: Provider) -> Result<Self, String> {
+        let path = private_key_path_in(config_root, provider);
+        let directory = path
+            .parent()
+            .ok_or_else(|| "the private key folder could not be resolved".to_string())?;
+        check_private_directory(directory)?;
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|_| format!("no {} key has been entered yet", provider.label()))?;
+        if !metadata.file_type().is_file() {
+            return Err("the key file is a link or not a regular file".to_string());
+        }
+        #[cfg(unix)]
+        check_private(&metadata, "file", 0o177)?;
+        Self::load(provider.label(), Some(&path))
+    }
+
+    pub fn load_private(provider: Provider) -> Result<Self, String> {
+        let config = crate::app_dirs::config_dir()
+            .map_err(|_| "the settings folder could not be found".to_string())?;
+        Self::load_private_in(&config, provider)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +406,92 @@ mod tests {
         };
         save_provider_key_files(root.path(), &files).unwrap();
         assert_eq!(load_provider_key_files(root.path()).unwrap(), files);
+    }
+
+    #[cfg(unix)]
+    mod private {
+        use super::super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// A settings folder that is not inside a Git folder.
+        fn config_root() -> tempfile::TempDir {
+            tempfile::Builder::new()
+                .prefix("emuwiz-keys-test")
+                .tempdir_in(std::env::temp_dir())
+                .unwrap()
+        }
+
+        #[test]
+        fn a_stored_key_is_owner_only_in_a_closed_folder_and_reads_back() {
+            let root = config_root();
+            let path =
+                store_private_key_in(root.path(), Provider::SteamGridDb, "not-a-real-key").unwrap();
+            assert_eq!(
+                path,
+                private_key_path_in(root.path(), Provider::SteamGridDb)
+            );
+            let folder = path.parent().unwrap();
+            assert_eq!(
+                std::fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let key = ProviderKey::load_private_in(root.path(), Provider::SteamGridDb).unwrap();
+            assert_eq!(key.with_value(str::len), "not-a-real-key".len());
+            // A second save replaces the first; nothing else is left behind.
+            store_private_key_in(root.path(), Provider::SteamGridDb, "another-fake-word").unwrap();
+            let names: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(names, vec!["steamgriddb.key".to_string()]);
+            assert!(remove_private_key_in(root.path(), Provider::SteamGridDb).unwrap());
+            assert!(!remove_private_key_in(root.path(), Provider::SteamGridDb).unwrap());
+        }
+
+        #[test]
+        fn an_open_folder_an_open_file_or_a_link_is_refused_and_never_repaired() {
+            let root = config_root();
+            let path = store_private_key_in(root.path(), Provider::Igdb, "not-a-real-key").unwrap();
+            let folder = path.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let error = ProviderKey::load_private_in(root.path(), Provider::Igdb).unwrap_err();
+            assert!(error.contains("owner-only"), "{error}");
+            assert!(store_private_key_in(root.path(), Provider::Igdb, "x-fake").is_err());
+            assert_eq!(
+                std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "an existing folder is never changed"
+            );
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(ProviderKey::load_private_in(root.path(), Provider::Igdb).is_err());
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/nonexistent", &path).unwrap();
+            assert!(ProviderKey::load_private_in(root.path(), Provider::Igdb).is_err());
+            assert!(store_private_key_in(root.path(), Provider::Igdb, "x-fake").is_err());
+        }
+
+        #[test]
+        fn a_folder_inside_a_git_worktree_is_refused() {
+            let root = config_root();
+            std::fs::create_dir(root.path().join(".git")).unwrap();
+            let error = store_private_key_in(root.path(), Provider::MobyGames, "not-a-real-key")
+                .unwrap_err();
+            assert!(error.contains("Git"), "{error}");
+        }
+
+        #[test]
+        fn a_missing_key_and_an_unusable_value_say_so_without_the_value() {
+            let root = config_root();
+            let missing = ProviderKey::load_private_in(root.path(), Provider::Igdb).unwrap_err();
+            assert!(!missing.is_empty());
+            let error =
+                store_private_key_in(root.path(), Provider::Igdb, "bad value\n\u{1}").unwrap_err();
+            assert!(!error.contains("bad value"), "{error}");
+        }
     }
 }
