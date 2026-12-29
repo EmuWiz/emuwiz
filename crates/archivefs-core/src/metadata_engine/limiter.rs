@@ -19,7 +19,7 @@
 //!
 //! The limiter makes no request itself and holds no credential.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -454,11 +454,20 @@ pub struct Permit {
     shared: Arc<Shared>,
     provider: Provider,
     done: bool,
+    refused: Option<Refused>,
 }
 
 impl Permit {
     pub fn finish(mut self, outcome: RequestOutcome) {
         self.done = true;
+        if outcome == RequestOutcome::SignInRefused
+            && let Some(refused) = &self.refused
+        {
+            refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(self.provider);
+        }
         self.shared.settle(self.provider, outcome);
     }
 }
@@ -508,7 +517,11 @@ impl Drop for WaitingInteractive {
 #[derive(Clone)]
 pub struct RequestLimiter {
     shared: Arc<Shared>,
+    /// For one run only: the providers that refused the key or sign-in in it.
+    refused: Option<Refused>,
 }
+
+type Refused = Arc<Mutex<BTreeSet<Provider>>>;
 
 static SHARED: OnceLock<RequestLimiter> = OnceLock::new();
 
@@ -544,6 +557,7 @@ impl RequestLimiter {
 
     pub fn with_clock(clock: Arc<dyn Clock>, state_file: Option<PathBuf>) -> Self {
         Self {
+            refused: None,
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
                     clock,
@@ -553,6 +567,16 @@ impl RequestLimiter {
                     entries: BTreeMap::new(),
                 }),
             }),
+        }
+    }
+
+    /// The same counters, for one run: once a provider refuses the key or
+    /// sign-in (401, 403), nothing more is sent to it through this handle or
+    /// its clones.
+    pub fn for_one_run(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            refused: Some(Refused::default()),
         }
     }
 
@@ -599,6 +623,18 @@ impl RequestLimiter {
 
     /// Takes a slot if every limit allows it right now. Never waits.
     pub fn try_acquire(&self, provider: Provider, priority: Priority) -> Result<Permit, Held> {
+        let refused = self.refused.as_ref().is_some_and(|refused| {
+            refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&provider)
+        });
+        if refused {
+            // Held like a slow-down, so every caller already handles it.
+            return Err(Held::Paused {
+                resume_at: self.now() + DEFAULT_PAUSE_SECONDS,
+            });
+        }
         let mut inner = self.shared.lock();
         let now = inner.evaluate(provider, priority)?;
         let entry = inner
@@ -614,6 +650,7 @@ impl RequestLimiter {
             shared: Arc::clone(&self.shared),
             provider,
             done: false,
+            refused: self.refused.clone(),
         })
     }
 
@@ -2131,5 +2168,25 @@ mod tests {
         let permit = limiter.try_acquire(P, Priority::Background).unwrap();
         permit.finish(RequestOutcome::Failed);
         assert_eq!(limiter.status(P).used_today, 1);
+    }
+
+    #[test]
+    fn a_provider_that_refused_the_key_is_asked_no_more_in_that_run() {
+        let (limiter, _) = limiter(limits(2));
+        let run = limiter.for_one_run();
+        for status in [401, 403] {
+            let run = limiter.for_one_run();
+            let permit = run.try_acquire(P, Priority::Background).unwrap();
+            permit.finish(outcome_for_status(status, None));
+            assert!(run.clone().try_acquire(P, Priority::Background).is_err());
+        }
+        // Another provider, and another run, are not affected.
+        let permit = run.try_acquire(P, Priority::Background).unwrap();
+        permit.finish(RequestOutcome::SignInRefused);
+        assert!(
+            run.try_acquire(Provider::Hasheous, Priority::Background)
+                .is_ok()
+        );
+        assert!(limiter.try_acquire(P, Priority::Background).is_ok());
     }
 }
