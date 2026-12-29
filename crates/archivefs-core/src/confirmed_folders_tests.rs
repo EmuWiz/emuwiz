@@ -792,7 +792,9 @@ fn mounted_again(files: usize, keep_contents: bool, edit: impl FnOnce(&Path)) ->
     assert_eq!(state(&rules.rules[0]), RuleState::Renumbered);
     assert!(!still_applies(&lib.store, &folder.join("G0.tap"), C64));
     edit(&folder);
-    let renewed = renew_where(&lib.db, &lib.store, |_| true).unwrap().len();
+    let renewed = renew_where(&lib.db, &lib.store, |_| Some(Vec::new()))
+        .unwrap()
+        .len();
     (lib, ids[0], renewed)
 }
 
@@ -811,7 +813,7 @@ fn an_archive_mounted_again_with_the_same_files_needs_no_new_confirmation() {
         assert_eq!(lib.current(id), pair(C64, CONFIRMED_FOLDER_SOURCE));
         // Nothing is left to do the next time.
         assert!(
-            renew_where(&lib.db, &lib.store, |_| true)
+            renew_where(&lib.db, &lib.store, |_| Some(Vec::new()))
                 .unwrap()
                 .is_empty()
         );
@@ -835,8 +837,68 @@ fn another_archive_at_the_place_or_too_little_to_tell_is_never_taken_for_it() {
     // Not a mounted archive: never looked at.
     let (lib, ..) = mounted_again(5, true, other);
     assert!(
-        renew_where(&lib.db, &lib.store, |_| false)
+        renew_where(&lib.db, &lib.store, |_| None)
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn another_archive_mounted_at_the_same_place_is_refused_though_its_files_agree() {
+    // Not proven, so the rule is still waiting: `G0` is put back below.
+    let mut first = Vec::new();
+    let (lib, ..) = mounted_again(5, true, |folder| {
+        first = std::fs::read(folder.join("G0.tap")).unwrap();
+        std::fs::remove_file(folder.join("G0.tap")).unwrap();
+    });
+    let game = lib.root.join("mount/C64/G0.tap");
+    std::fs::write(&game, &first).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&game)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+        .unwrap();
+    let archive = lib.root.with_file_name("collection.zip");
+    std::fs::write(&archive, b"the archive").unwrap();
+    let mounted = |lib: &Lib| {
+        renew_where(&lib.db, &lib.store, |_| Some(vec![archive.clone()]))
+            .unwrap()
+            .len()
+    };
+    let keep = |archives: Vec<MountedArchive>| {
+        let mut rules = load(&lib.store).unwrap();
+        rules.rules[0].archives = archives;
+        save(&lib.store, &rules).unwrap();
+    };
+    let then = MountedArchive::look(&archive).unwrap();
+
+    // Another archive under the same name, or the kept one not readable now.
+    keep(vec![then.clone()]);
+    std::fs::write(&archive, b"quite another archive").unwrap();
+    assert_eq!(mounted(&lib), 0);
+    std::fs::remove_file(&archive).unwrap();
+    assert_eq!(mounted(&lib), 0);
+    // The mounting program does not say which archive it is.
+    assert_eq!(
+        renew_where(&lib.db, &lib.store, |_| Some(Vec::new()))
+            .unwrap()
+            .len(),
+        0
+    );
+    // An older confirmation kept no archive: one newer than it is refused.
+    keep(Vec::new());
+    std::fs::write(&archive, b"newer").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&archive)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(mounted(&lib), 0);
+    // The same archive is accepted, and kept.
+    let now = MountedArchive::look(&archive).unwrap();
+    keep(vec![now.clone()]);
+    assert_eq!(mounted(&lib), 1);
+    assert_eq!(load(&lib.store).unwrap().rules[0].archives, [now]);
 }

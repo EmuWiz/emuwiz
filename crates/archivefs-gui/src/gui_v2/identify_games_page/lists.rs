@@ -754,8 +754,9 @@ impl App {
     }
 
     fn not_confirmed_list(&mut self, ui: &mut egui::Ui) -> Option<Pressed> {
-        const ROW: f32 = 48.0;
         let rows = self.not_confirmed_rows();
+        let longest = rows.iter().map(|(_, why)| why.chars().count()).max();
+        let row = not_confirmed_row(longest.unwrap_or(0), ui.available_width());
         let mut pressed = None;
         ui.label(theme::card_title("Checked, but not confirmed"));
         ui.label("There is nothing to choose here. You can still play these games.");
@@ -764,21 +765,21 @@ impl App {
             .id_salt("identify-not-confirmed")
             .max_height(560.0)
             .min_scrolled_height(560.0)
-            .show_rows(ui, ROW, rows.len(), |ui, range| {
+            .show_rows(ui, row, rows.len(), |ui, range| {
                 for (id, why) in &rows[range] {
                     let Some(game) = self.library.game(*id) else {
                         continue;
                     };
-                    let size = egui::vec2(ui.available_width(), ROW);
+                    let size = egui::vec2(ui.available_width(), row);
                     ui.allocate_ui(size, |ui| {
-                        ui.set_min_height(ROW);
+                        ui.set_min_height(row);
                         ui.horizontal(|ui| {
                             ui.strong(&game.title);
                             if ui.link("See why").clicked() {
                                 pressed = Some(Pressed::Go(Route::ReviewIdentity(*id)));
                             }
                         });
-                        ui.add(egui::Label::new(why).truncate()).on_hover_text(why);
+                        ui.add(egui::Label::new(why).wrap());
                     });
                 }
             });
@@ -863,5 +864,25 @@ pub(super) fn library_name(system: &str) -> String {
         UNKNOWN_PLATFORM.to_string()
     } else {
         canonical_platform_name(Some(system))
+    }
+}
+
+/// The height of one row of the games not confirmed: the title, and the
+/// longest reason in full at this width (every row of the list is as high).
+fn not_confirmed_row(longest: usize, width: f32) -> f32 {
+    // A letter of the page's text is under 9 points wide on average.
+    let letters = ((width / 9.0) as usize).max(20);
+    26.0 + 22.0 * longest.div_ceil(letters).clamp(1, 6) as f32
+}
+
+#[cfg(test)]
+mod not_confirmed_row_tests {
+    #[test]
+    fn a_long_reason_has_room_for_all_its_lines() {
+        let row = super::not_confirmed_row;
+        assert_eq!(row(60, 900.0), 48.0);
+        assert!(row(160, 700.0) >= 92.0);
+        assert!(row(160, 500.0) > row(160, 900.0));
+        assert_eq!(row(0, 0.0), 48.0);
     }
 }

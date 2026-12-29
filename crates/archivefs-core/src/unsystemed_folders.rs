@@ -333,6 +333,7 @@ pub fn confirm_effect(
             confirmed_at_unix: 0,
             by_name: false,
             contents: Vec::new(),
+            archives: Vec::new(),
         });
     }
     let mut effect = ConfirmEffect::default();
