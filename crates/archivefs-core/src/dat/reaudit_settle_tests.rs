@@ -56,6 +56,7 @@ fn verified(ecosystem: DatEcosystem, name: &str) -> Seen {
         disc_member_hashes: Vec::new(),
         audit_file: None,
         raw_disks_as_dim: false,
+        also_listed_as: Vec::new(),
         person_choice: None,
     }))
 }
@@ -170,5 +171,60 @@ fn describe(settled: &Settled) -> String {
         Settled::Ambiguous(why) => format!("ambiguous: {why}"),
         Settled::NotListed(_) => "not listed".into(),
         Settled::Unsettled(why) => format!("unsettled: {why}"),
+    }
+}
+
+/// Two lists of one provider, one with its release number in front, beside a
+/// list of the year-and-publisher convention that has the number at the end:
+/// one exact file, so the plain name counts, in whatever order they come.
+#[test]
+fn a_release_number_in_one_list_of_a_provider_never_leaves_a_game_unconfirmed() {
+    let plain = v(DatEcosystem::NoIntro, "Star Miner (Europe)");
+    let numbered = v(DatEcosystem::NoIntro, "0123 - Star Miner (Europe)");
+    let tosec = v(DatEcosystem::Tosec, "Star Miner (1988)(Acme)[0123]");
+    for (seen, named) in [
+        ([plain.clone(), numbered.clone(), tosec.clone()], [0, 1]),
+        ([tosec.clone(), numbered.clone(), plain.clone()], [1, 2]),
+        ([numbered.clone(), plain.clone(), tosec.clone()], [0, 1]),
+    ] {
+        match settle_of(&seen) {
+            Settled::Match(indexes) => assert_eq!(indexes, named, "the number stays on record"),
+            other => panic!("expected a match, got {:?}", describe(&other)),
+        }
+    }
+    // Every other list's own name is kept with the result, word for word.
+    let lists: Vec<String> = ["Plain", "Numbered", "Years"].map(String::from).into();
+    let listed = listed_elsewhere(
+        &[plain.0.clone(), numbered.0.clone(), tosec.0.clone()],
+        &lists,
+        &[0; 3],
+        0,
+    );
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|one| (one.catalogue.as_str(), one.name.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Numbered", "0123 - Star Miner (Europe)"),
+            ("Years", "Star Miner (1988)(Acme)[0123]"),
+        ]
+    );
+    // Two numbers beside the plain name: every list matched the same bytes and
+    // agrees on the name without its number, and no number is claimed.
+    let another_number = v(DatEcosystem::NoIntro, "0124 - Star Miner (Europe)");
+    match settle_of(&[numbered.clone(), another_number, plain.clone()]) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![0, 1, 2]),
+        other => panic!("expected a match, got {:?}", describe(&other)),
+    }
+    // Two numbers without it, or another edition: still two names.
+    for other in ["0124 - Star Miner (Europe)", "Star Miner (Europe) (Rev 1)"] {
+        let seen = [
+            numbered.clone(),
+            v(DatEcosystem::NoIntro, other),
+            tosec.clone(),
+        ];
+        assert!(matches!(settle_of(&seen), Settled::Ambiguous(_)), "{other}");
     }
 }

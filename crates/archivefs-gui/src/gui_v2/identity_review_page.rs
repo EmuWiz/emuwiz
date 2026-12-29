@@ -845,6 +845,16 @@ fn show_state(
                 (None, true) => "Evidence: the file's own contents".to_string(),
                 (None, false) => "Evidence: trusted identification data".to_string(),
             });
+            let saved = knowledge.and_then(|known| known.saved.as_deref());
+            for listed in saved.map_or(&[][..], |saved| &saved.also_listed_as) {
+                ui.add(
+                    egui::Label::new(format!(
+                        "Also listed as: {} ({})",
+                        listed.name, listed.catalogue
+                    ))
+                    .wrap(),
+                );
+            }
             if let Some((source_id, choice)) = knowledge
                 .and_then(|known| known.saved.as_deref())
                 .and_then(|saved| Some((&saved.source.source_id, saved.person_choice.as_ref()?)))

@@ -93,6 +93,7 @@ fn row(source: &str, status: Status, verdict: &str, rom: Option<&str>) -> SavedD
         rank: 1,
         exact: true,
         same_kind: true,
+        file_stem: None,
     }
 }
 
@@ -1258,4 +1259,78 @@ fn a_mame_software_list_verifies_but_never_names_the_file() {
         }
         other => panic!("another catalogue may still name it: {other:?}"),
     }
+}
+
+/// A file that already has its release number in its name keeps it, whether or
+/// not another list has the same name without it.
+#[test]
+fn a_release_number_in_the_file_name_is_never_taken_off() {
+    let mut rows = vec![
+        ranked("plain", 0, "Star Miner (Europe).gba"),
+        ranked("numbered", 0, "0123 - Star Miner (Europe).gba"),
+    ];
+    let mut called = |stem: &str| {
+        for row in &mut rows {
+            row.file_stem = Some(stem.into());
+        }
+        proved(&rows)
+    };
+    assert_eq!(called("star miner"), "Star Miner (Europe).gba");
+    assert_eq!(called("Star Miner (Europe)"), "Star Miner (Europe).gba");
+    assert_eq!(
+        called("0123 - Star Miner (Europe)"),
+        "0123 - Star Miner (Europe).gba"
+    );
+    // Another number is not this release's.
+    assert_eq!(
+        called("0124 - Star Miner (Europe)"),
+        "Star Miner (Europe).gba"
+    );
+}
+
+/// What another catalogue calls the same contents is kept with the saved
+/// result, and changes nothing else in it.
+#[test]
+fn another_catalogues_name_is_kept_word_for_word_with_the_saved_match() {
+    use crate::dat::library_identity_summary::CatalogueListing;
+    let f = verified_fixture();
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    let mut before = db.library_dat_identities_for_item(1).unwrap();
+    let source = before[0].source.source_id.clone();
+    let listed = vec![CatalogueListing {
+        catalogue: "Years".into(),
+        name: "Star Miner (1988)(Acme)[a][0123]".into(),
+    }];
+    let about = |archive_id: i64, source_id: &str| crate::database::OtherCatalogueNames {
+        archive_id,
+        source_id: source_id.into(),
+        name: before[0].canonical.canonical_dat_name.clone(),
+        hashes: before[0].audited_hashes.clone(),
+        listed: listed.clone(),
+    };
+    // Saved again since, from other contents or under another name: these
+    // names are not about that result.
+    let mut other_contents = about(1, &source);
+    other_contents.hashes.sha1 = Some("0".repeat(40));
+    let mut other_name = about(1, &source);
+    other_name.name = Some("Another Game".into());
+    let rows = [
+        about(1, "no such list"),
+        about(999, &source),
+        other_contents,
+        other_name,
+    ];
+    assert_eq!(db.record_other_catalogue_names(&rows).unwrap(), 0);
+    assert_eq!(db.library_dat_identities_for_item(1).unwrap(), before);
+    let rows = [about(1, &source)];
+    assert_eq!(db.record_other_catalogue_names(&rows).unwrap(), 1);
+    before[0].also_listed_as = listed;
+    let after = db.library_dat_identities_for_item(1).unwrap();
+    assert_eq!(after, before);
+    // A build that does not know a field reads the rest.
+    let mut newer = serde_json::to_value(&after[0]).unwrap();
+    newer["a_later_field"] = serde_json::json!(["x"]);
+    let read: crate::dat::library_identity_summary::PersistedLibraryDatIdentity =
+        serde_json::from_value(newer).unwrap();
+    assert_eq!(read, after[0]);
 }

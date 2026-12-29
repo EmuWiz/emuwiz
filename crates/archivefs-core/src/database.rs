@@ -158,6 +158,7 @@ mod tosec_disk_identity;
 pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
+pub(crate) use dat_current::OtherCatalogueNames;
 #[cfg(test)]
 pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
@@ -27074,6 +27075,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                also_listed_as: Vec::new(),
                 person_choice: None,
             }
         }
@@ -27102,6 +27104,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                also_listed_as: Vec::new(),
                 person_choice: None,
             }
         }
