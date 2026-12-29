@@ -53,6 +53,8 @@ pub(crate) enum KnownUnplayable {
     VitaPackage,
     /// The same, listed under the PSP.
     PspPackage,
+    /// A Wii U game packed into one file (.wua).
+    WiiUArchive,
 }
 
 fn disc_kind(bytes: u64) -> Option<KnownUnplayable> {
@@ -175,6 +177,11 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
             "A PSP package (.pkg) can't be started",
             "PPSSPP plays disc images (.iso, .cso) and EBOOT.PBP files, not packages. The game inside has to be unpacked first, and EmuWiz does not do that. Your file is fine and nothing was changed.",
         ),
+        KnownUnplayable::WiiUArchive => (
+            Cause::FormatUnsupported,
+            "This .wua file cannot be played from here yet",
+            "It is a Wii U game packed into one file. EmuWiz starts Wii U games only from an unpacked game folder so far. Cemu can open a .wua file itself: start Cemu and load the file there. Your file was not looked into and nothing was changed.",
+        ),
         KnownUnplayable::PspVitaPackage => (
             Cause::PlatformUnsupported,
             "This is a PSP or PS Vita package, not a PS3 game",
@@ -243,6 +250,10 @@ pub(crate) fn note_known_unplayable(
             .any(|extension| has_extension(path, extension))
     {
         apply(summary, KnownUnplayable::NintendoDsInArchive);
+        return;
+    }
+    if has_extension(path, "wua") {
+        apply(summary, KnownUnplayable::WiiUArchive);
         return;
     }
     if !has_extension(path, "zip") && !has_extension(path, "pkg") {
@@ -531,6 +542,17 @@ pub(crate) mod tests {
             Some("Sega Saturn"),
         );
         assert_eq!(other, before);
+    }
+
+    #[test]
+    fn a_wua_file_says_that_it_cannot_be_played_from_here_yet() {
+        let mut summary = super::super::not_started_summary();
+        let path = std::path::Path::new("/made-up/Made Up.WUA");
+        note_known_unplayable(&mut summary, path, Some("WiiU"));
+        assert_eq!(summary.status, State::Blocked);
+        assert!(summary.headline.contains("cannot be played from here yet"));
+        assert!(summary.explanation.contains("Cemu can open a .wua file"));
+        assert_eq!(summary.primary_action, None);
     }
 
     #[test]

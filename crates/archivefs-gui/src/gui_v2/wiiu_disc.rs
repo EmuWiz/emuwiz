@@ -27,12 +27,31 @@ fn is_container(game: &Game) -> bool {
     )
 }
 
+const PACKED: &str = "This file was made for Cemu, which opens it itself. EmuWiz lists it but does not look inside it, check it or convert it, and cannot start it from here yet.";
+
+fn is_packed(game: &Game) -> bool {
+    game.archive
+        .absolute_path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("wua"))
+}
+
 pub(super) fn applies(game: &Game) -> bool {
     is_wii_u(game) && is_container(game)
 }
 
 pub(super) fn show(ui: &mut egui::Ui, game: &Game) {
     if !applies(game) {
+        return;
+    }
+
+    // Not a disc image: the disc check would call every one malformed.
+    if is_packed(game) {
+        egui::CollapsingHeader::new("Wii U game in one file (.wua)")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(PACKED);
+            });
         return;
     }
 

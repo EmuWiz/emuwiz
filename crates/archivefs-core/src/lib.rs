@@ -12886,17 +12886,18 @@ mod tests {
             .unwrap()
     }
 
-    /// Registration makes `.wud`/`.wux` discoverable and nothing more: the
+    /// Registration makes `.wud`/`.wux`/`.wua` discoverable and nothing more: the
     /// platform comes from the registry, and the bounded inspector alone says
     /// whether a file is really a disc.
     #[test]
-    fn wud_and_wux_are_catalogued_but_never_gain_verified_identity_from_the_extension() {
+    fn wii_u_media_is_catalogued_but_never_gains_verified_identity_from_the_extension() {
         let root = test_root("wiiu-media-registration").join("wiiu");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("Good Game.wux"), synthetic_wux()).unwrap();
         fs::write(root.join("Bad Game.wux"), b"WUX0 not really").unwrap();
         fs::write(root.join("Bad Disc.wud"), vec![0_u8; 4096]).unwrap();
         fs::write(root.join("UPPER.WUX"), synthetic_wux()).unwrap();
+        fs::write(root.join("Packed Game.wua"), b"packed").unwrap();
         fs::write(root.join("Game.key"), b"companion").unwrap();
         fs::write(root.join("Game.rpx"), b"not media").unwrap();
 
@@ -12907,7 +12908,13 @@ mod tests {
                 .iter()
                 .find(|archive| archive.path.ends_with(name))
         };
-        for name in ["Good Game.wux", "Bad Game.wux", "Bad Disc.wud", "UPPER.WUX"] {
+        for name in [
+            "Good Game.wux",
+            "Bad Game.wux",
+            "Bad Disc.wud",
+            "UPPER.WUX",
+            "Packed Game.wua",
+        ] {
             let archive = found(name).unwrap_or_else(|| panic!("{name} must be catalogued"));
             assert_eq!(archive.kind, ArchiveKind::DirectGameImage, "{name}");
             // Platform evidence is registry-derived (here the `wiiu` folder alias)...
@@ -12920,7 +12927,7 @@ mod tests {
             );
         }
         assert!(found("Game.key").is_none() && found("Game.rpx").is_none());
-        assert_eq!(discovery.archives.len(), 4);
+        assert_eq!(discovery.archives.len(), 5);
 
         // The inspector, not the extension, decides validity.
         assert!(
@@ -12937,14 +12944,13 @@ mod tests {
 
     #[test]
     fn wii_u_extensions_follow_the_existing_case_policy_and_stay_unresolved_without_evidence() {
-        for name in ["Game.wud", "Game.WUD", "Game.wux", "Game.WuX"] {
+        for name in ["Game.wud", "Game.WUD", "Game.wux", "Game.WuX", "Game.wua"] {
             assert_eq!(
                 archive_kind(Path::new(name)),
                 Some(ArchiveKind::DirectGameImage),
                 "{name}"
             );
         }
-        assert_eq!(archive_kind(Path::new("Game.wua")), None);
         // An unrelated extension is untouched.
         assert_eq!(archive_kind(Path::new("Game.xyz")), None);
         // Outside a recognised folder, a malformed file is catalogued as media
