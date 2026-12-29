@@ -21,6 +21,12 @@ use crate::{Database, Result};
 /// So many paths are shown as examples of one group.
 const EXAMPLES: usize = 5;
 
+/// A file's size and date, as far as the record has them.
+type SizeAndDate = (Option<u64>, Option<i64>);
+/// The names in a folder; `Err(false)` when it is not there, `Err(true)` when
+/// nothing can be said.
+type Names = std::result::Result<HashSet<OsString>, bool>;
+
 /// One record a clean-up could retire once a person says so.
 #[derive(Debug, Clone)]
 pub(super) struct Candidate {
@@ -100,8 +106,8 @@ pub(super) fn sort(
     if candidates.is_empty() {
         return Ok(out);
     }
-    let mut present: HashMap<&OsStr, Vec<(Option<u64>, Option<i64>)>> = HashMap::new();
-    let mut dates: HashMap<i64, (Option<u64>, Option<i64>)> = HashMap::new();
+    let mut present: HashMap<&OsStr, Vec<SizeAndDate>> = HashMap::new();
+    let mut dates: HashMap<i64, SizeAndDate> = HashMap::new();
     for row in rows.iter().filter(|row| !row.installed) {
         if row.missing || !active.contains(&row.source_id) {
             dates.insert(row.id, (row.size, row.modified));
@@ -213,9 +219,7 @@ fn gone_from(root: &Path, paths: &[PathBuf], tick: &mut dyn FnMut()) -> Vec<usiz
     if !top.is_dir() || crate::bounded_paths::holds_nothing(root).unwrap_or(true) {
         return Vec::new();
     }
-    // A folder: its names when it is there, `Err(false)` when it is not,
-    // `Err(true)` when nothing can be said.
-    let mut known: HashMap<PathBuf, std::result::Result<HashSet<OsString>, bool>> = HashMap::new();
+    let mut known: HashMap<PathBuf, Names> = HashMap::new();
     let mut out = Vec::new();
     for (at, path) in paths.iter().enumerate() {
         // A path that goes back up says nothing about this folder.
