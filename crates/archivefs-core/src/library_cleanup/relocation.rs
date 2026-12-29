@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::catalogue_reconciliation::StrongHash;
+use crate::dat::rename_apply::applied_moves::RecordedFile;
 
 /// What the classification needs to know about one catalogue record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,16 +139,20 @@ fn same_system(old: &Row, twin: &Row) -> bool {
 /// Twins are present records in an `active` source; a record never twins
 /// itself.
 pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
-    classify_with_renames(rows, active, &[])
+    classify_with_renames(rows, active, &[], &HashMap::new())
 }
 
 /// [`classify`], with EmuWiz's own rename history first: a missing record
 /// whose path the history moves to a present record of the same size is a
-/// proven move, whatever the names (unless stored checksums disagree).
-pub fn classify_with_renames(
+/// proven move, whatever the names (unless stored checksums disagree). The
+/// history must be about this record's file: a path can hold another game of
+/// the same size later, so the size and date it recorded must be those of
+/// both records.
+pub(crate) fn classify_with_renames(
     rows: &[Row],
     active: &HashSet<i64>,
     renames: &[(PathBuf, PathBuf)],
+    files: &HashMap<PathBuf, RecordedFile>,
 ) -> Relocation {
     let moves = crate::catalogue_supersession::RenameMoves::new(renames);
     let mut present: HashMap<(&std::ffi::OsStr, u64), Vec<&Row>> = HashMap::new();
@@ -179,6 +184,10 @@ pub fn classify_with_renames(
             && twin.id != old.id
             && old.size.is_some()
             && twin.size == old.size
+            && twin.modified == old.modified
+            && files
+                .get(&old.path)
+                .is_some_and(|file| super::describes_recorded_file(file, old.size, old.modified))
             && same_hash(&old.hashes, &twin.hashes) != Some(false)
         {
             out.clear.push(Match {

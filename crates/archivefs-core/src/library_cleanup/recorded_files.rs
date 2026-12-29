@@ -75,7 +75,7 @@ pub(crate) fn add_proven(
         let Some(file) = files.get(&row.path) else {
             continue;
         };
-        if !describes(file, row.size, row.modified) {
+        if file.inode == 0 || !describes(file, row.size, row.modified) {
             continue;
         }
         let Some(candidates) = present.get(&(row.source_id, file.size, file.modified)) else {

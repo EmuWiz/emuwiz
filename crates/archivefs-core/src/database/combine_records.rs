@@ -342,20 +342,24 @@ fn still_a_pair(
         return Err(stale("a pair no longer has the same size"));
     }
     let same_date = || Ok::<bool, ArchiveFsError>(modified(pair.old)? == modified(pair.twin)?);
+    // The history is about this record's file only when the size and date it
+    // recorded are those of both records.
+    let described = || -> Result<bool> {
+        let size = old.1.and_then(|size| u64::try_from(size).ok());
+        let date = modified(pair.old)?;
+        Ok(same_date()?
+            && files.get(&path(pair.old)?).is_some_and(|file| {
+                crate::library_cleanup::describes_recorded_file(file, size, date)
+            }))
+    };
     match pair.basis {
         Basis::RenamedByEmuWiz => {
-            if !moves.leads_to(&path(pair.old)?, &path(pair.twin)?) {
+            if !moves.leads_to(&path(pair.old)?, &path(pair.twin)?) || !described()? {
                 return Err(stale("EmuWiz's rename history no longer records that move"));
             }
         }
         Basis::SameRecordedFile => {
-            let size = old.1.and_then(|size| u64::try_from(size).ok());
-            let described = files.get(&path(pair.old)?).is_some_and(|file| {
-                modified(pair.old).is_ok_and(|date| {
-                    crate::library_cleanup::describes_recorded_file(file, size, date)
-                })
-            });
-            if !described || !same_date()? {
+            if !described()? {
                 return Err(stale(
                     "EmuWiz's rename history no longer describes that file",
                 ));

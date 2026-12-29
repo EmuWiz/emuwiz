@@ -197,3 +197,25 @@ fn a_rename_recorded_before_seals_existed_is_still_followed() {
     let (list, totals) = lib.look();
     assert_eq!(totals.combine, 1, "{list:#?}");
 }
+
+/// Another game of the same size took the old path after EmuWiz had moved
+/// the first one away. Its record is that of a missing game of its own.
+#[test]
+fn another_game_later_at_a_renamed_path_is_never_taken_for_the_first() {
+    let mut lib = library();
+    let old = lib.games.join("first/pacman.zip");
+    fs::write(&old, "b game").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    lib.look();
+    fs::remove_file(&old).unwrap();
+    let renames = crate::catalogue_supersession::rename_history(lib.db.path());
+    assert_eq!(renames, [(old, lib.games.join("first/Pac-Man.zip"))]);
+    let (list, totals) = lib.look();
+    assert_eq!(totals.combine, 0, "{list:#?}");
+    assert_eq!(lib.paths().len(), 2);
+}

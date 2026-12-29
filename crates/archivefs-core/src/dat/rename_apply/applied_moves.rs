@@ -19,6 +19,7 @@ type Moves = Vec<(PathBuf, PathBuf)>;
 /// and its date in whole seconds. A move within the drive changes none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecordedFile {
+    /// 0 when the journal does not say.
     pub(crate) inode: u64,
     pub(crate) size: u64,
     pub(crate) modified: i64,
@@ -81,8 +82,7 @@ fn moves_of(transaction: &RenameTransaction) -> Moves {
         .collect()
 }
 
-/// The regular files an applied transaction moved, by both paths. A journal
-/// without the file's number describes nothing.
+/// The regular files an applied transaction moved, by both paths.
 fn files_of(transaction: &RenameTransaction) -> Vec<(PathBuf, RecordedFile)> {
     #[cfg(unix)]
     {
@@ -93,7 +93,6 @@ fn files_of(transaction: &RenameTransaction) -> Vec<(PathBuf, RecordedFile)> {
                 entry.state == EntryState::Applied
                     && matches!(entry.operation, TransactionOperation::RenameMove)
                     && entry.identity.kind == super::model::ObjectKind::RegularFile
-                    && entry.identity.ino != 0
             })
             .flat_map(|entry| {
                 let file = RecordedFile {

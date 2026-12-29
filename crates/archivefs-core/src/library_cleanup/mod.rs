@@ -271,7 +271,12 @@ pub fn summarize_library_cleanup(
     let (rows, active, roots) = relocation::load_rows(db)?;
     mark("records", &mut since);
     let renames = crate::catalogue_supersession::rename_history(db.path());
-    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
+    let mut found = relocation::classify_with_renames(
+        &rows,
+        &active,
+        &renames,
+        &crate::catalogue_supersession::recorded_files(db.path()),
+    );
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
@@ -582,7 +587,12 @@ fn classified(db: &Database, gate: &PathGate, only: Option<&[i64]>) -> Result<Cl
         Some(ids) => relocation::load_rows_by_id(db, ids)?,
     };
     let renames = crate::catalogue_supersession::rename_history(db.path());
-    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
+    let mut found = relocation::classify_with_renames(
+        &rows,
+        &active,
+        &renames,
+        &crate::catalogue_supersession::recorded_files(db.path()),
+    );
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
