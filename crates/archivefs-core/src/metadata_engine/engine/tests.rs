@@ -113,6 +113,11 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let mut policy = ProviderPolicy::default();
         policy.set_order_from_slugs(order).unwrap();
+        // These tests are about the engine, not the person's agreement; the
+        // agreement itself is tested in `provider_registry`.
+        for provider in super::super::policy::SCRAPE_PROVIDERS {
+            policy.set_consent(provider, true);
+        }
         Self {
             store: MetadataStore::new(root.path()),
             assets: AssetCache::new(root.path()),

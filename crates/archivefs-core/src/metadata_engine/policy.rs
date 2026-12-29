@@ -30,9 +30,9 @@ pub const SCRAPE_PROVIDERS: [Provider; 7] = [
 ];
 
 /// The providers in use before the consent setting existed; a policy saved
-/// then keeps asking them.
-const LEGACY_CONSENTED: [Provider; 5] = [
-    Provider::Hasheous,
+/// then keeps asking them. Hasheous is not among them: it is sent checksums
+/// of the person's game files, so it waits for an explicit yes.
+const LEGACY_CONSENTED: [Provider; 4] = [
     Provider::LibretroThumbnails,
     Provider::ScreenScraper,
     Provider::TheGamesDb,

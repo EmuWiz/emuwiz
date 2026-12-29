@@ -517,7 +517,7 @@ mod tests {
             .iter()
             .find(|row| row.descriptor.provider == Provider::Hasheous)
             .unwrap();
-        assert_eq!(hasheous.consent, ConsentState::Given);
+        assert_eq!(hasheous.consent, ConsentState::Needed);
         let romm = rows
             .iter()
             .find(|row| row.descriptor.provider == Provider::Romm)
@@ -538,7 +538,7 @@ mod tests {
         assert!(policy.askable_order().contains(&Provider::Igdb));
         assert!(
             policy.askable_order().contains(&Provider::SteamGridDb),
-            "providers already in use stay allowed when the setting is first saved"
+            "title-only providers already in use stay allowed when the setting is first saved"
         );
         set_enabled(engine.path(), Provider::Igdb, false).unwrap();
         assert!(
@@ -553,6 +553,28 @@ mod tests {
                 .unwrap()
                 .askable_order()
                 .contains(&Provider::SteamGridDb)
+        );
+        // No request is made to a hash service without agreement, with the
+        // default policy or an old file that has no consent setting.
+        assert!(
+            !ProviderPolicy::default()
+                .askable_order()
+                .contains(&Provider::Hasheous)
+        );
+        std::fs::write(
+            engine.path().join("policy.json"),
+            br#"{"order":["hasheous","steam_grid_db"],"disabled":[],"mode":"missing_only","not_found_days":30}"#,
+        )
+        .unwrap();
+        let old = load_policy(engine.path()).unwrap();
+        assert!(!old.askable_order().contains(&Provider::Hasheous));
+        assert!(old.askable_order().contains(&Provider::SteamGridDb));
+        set_consent(engine.path(), Provider::Hasheous, true).unwrap();
+        assert!(
+            load_policy(engine.path())
+                .unwrap()
+                .askable_order()
+                .contains(&Provider::Hasheous)
         );
         // An old policy file without the setting still parses.
         std::fs::write(
@@ -580,5 +602,28 @@ mod tests {
         assert!(save_credentials(Provider::LibretroThumbnails, &["x"]).is_err());
         assert!(save_credentials(Provider::Igdb, &["only-one-half"]).is_err());
         assert!(save_credentials(Provider::SteamGridDb, &["", "  "]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod consent_in_the_engine {
+    use super::*;
+    use crate::metadata_engine::policy::SCRAPE_PROVIDERS;
+
+    #[test]
+    fn the_default_policy_asks_no_provider_that_is_sent_checksums() {
+        let order = ProviderPolicy::default().askable_order();
+        for provider in SCRAPE_PROVIDERS {
+            let sends = descriptor(provider).unwrap().sends;
+            if matches!(sends, Sends::Hashes | Sends::HashesAndTitles)
+                && provider != Provider::ScreenScraper
+            {
+                assert!(
+                    !order.contains(&provider),
+                    "{} would be asked",
+                    provider.label()
+                );
+            }
+        }
     }
 }
