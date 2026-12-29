@@ -4045,9 +4045,9 @@ fn a_refresh_logs_one_line_of_what_it_cost() {
         requests: 1431,
         records_fetched: 142_804,
         records_written: 150_000,
-        seconds_fetching: 612.04,
-        seconds_waiting: 31.0,
-        seconds_writing: 9.56,
+        milliseconds_fetching: 612_040,
+        milliseconds_waiting: 31_000,
+        milliseconds_writing: 9_560,
     }
     .log_line();
     assert_eq!(

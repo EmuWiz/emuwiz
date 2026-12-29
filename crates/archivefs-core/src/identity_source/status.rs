@@ -326,9 +326,10 @@ impl IdentitySourceApi {
             requests: timing.requests,
             records_fetched: timing.records_fetched,
             records_written: checkpoint_records.get() + cache.records.len(),
-            seconds_fetching: timing.seconds_fetching,
-            seconds_waiting: timing.seconds_waiting,
-            seconds_writing: checkpoint_seconds.get() + publishing.elapsed().as_secs_f64(),
+            milliseconds_fetching: (timing.seconds_fetching * 1000.0) as u64,
+            milliseconds_waiting: (timing.seconds_waiting * 1000.0) as u64,
+            milliseconds_writing: ((checkpoint_seconds.get() + publishing.elapsed().as_secs_f64())
+                * 1000.0) as u64,
         };
         log::info!(target: "romm_timing", "{}", timing.log_line());
         // Only after a successful publication is it safe to tidy up.
@@ -686,18 +687,18 @@ pub struct RefreshSummary {
 
 /// What one refresh cost, so a real refresh can be measured instead of guessed
 /// at. Only counts and seconds: nothing about the server or its records.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct RefreshTiming {
     /// Requests made while reading the list.
     pub requests: u32,
     pub records_fetched: usize,
     /// Records written to disk: resume points plus the published list.
     pub records_written: usize,
-    pub seconds_fetching: f64,
+    pub milliseconds_fetching: u64,
     /// Time given to a person at the window between pages.
-    pub seconds_waiting: f64,
+    pub milliseconds_waiting: u64,
     /// Time writing resume points and the published list.
-    pub seconds_writing: f64,
+    pub milliseconds_writing: u64,
 }
 
 impl RefreshTiming {
@@ -709,9 +710,9 @@ impl RefreshTiming {
             self.requests,
             self.records_fetched,
             self.records_written,
-            self.seconds_fetching,
-            self.seconds_waiting,
-            self.seconds_writing
+            self.milliseconds_fetching as f64 / 1000.0,
+            self.milliseconds_waiting as f64 / 1000.0,
+            self.milliseconds_writing as f64 / 1000.0
         )
     }
 }
