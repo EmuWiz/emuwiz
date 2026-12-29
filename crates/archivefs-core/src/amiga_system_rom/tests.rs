@@ -112,7 +112,7 @@ fn a_scan_counts_a_kickstart_neither_as_a_game_nor_as_skipped() {
         ratarmount_bin: String::new(),
         master_rom_root: None,
     };
-    let mut database = crate::Database::open_or_create(&temp.path().join("db.sqlite3")).unwrap();
+    let mut database = crate::Database::open_or_create(temp.path().join("db.sqlite3")).unwrap();
     // The second scan has the first one's notes to go by.
     for _ in 0..2 {
         let summary = crate::scan_and_persist(&mut database, &config, "test").unwrap();
