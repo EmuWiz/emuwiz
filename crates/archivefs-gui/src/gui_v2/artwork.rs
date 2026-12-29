@@ -206,7 +206,21 @@ struct Queue {
     stopped: bool,
 }
 type SharedQueue = Arc<(Mutex<Queue>, Condvar)>;
+#[cfg(test)]
 pub(super) type Indexer = Arc<dyn Fn(&SharedLibrary) -> MediaIndex + Send + Sync>;
+/// Builds the index; ends early once the flag is set.
+type StoppableIndexer = Arc<dyn Fn(&SharedLibrary, &AtomicBool) -> MediaIndex + Send + Sync>;
+
+/// One index to build.
+struct IndexRequest {
+    generation: u64,
+    library: SharedLibrary,
+    /// Run the thumbnail-cache eviction after the build; a read-only build
+    /// never does.
+    trim: bool,
+    /// Set when a newer request replaced this one.
+    stop: Arc<AtomicBool>,
+}
 
 enum Reply {
     Index {
@@ -239,9 +253,9 @@ pub(super) enum Picture {
 
 pub(super) struct Artwork {
     queue: SharedQueue,
-    /// (generation, library, trim): `trim` runs the thumbnail-cache eviction
-    /// after the build; a read-only build never does.
-    index_requests: Option<Sender<(u64, SharedLibrary, bool)>>,
+    index_requests: Option<Sender<IndexRequest>>,
+    /// Stops the index build asked for last.
+    index_stop: Arc<AtomicBool>,
     index_replies: Receiver<Reply>,
     replies: Receiver<Reply>,
     pub index: Option<Arc<MediaIndex>>,
@@ -270,24 +284,38 @@ impl Artwork {
         Self::with_cache(context, None)
     }
     pub fn with_cache(context: egui::Context, cache: Option<std::path::PathBuf>) -> Self {
-        Self::with_indexer(
+        Self::with_stoppable_indexer(
             context,
             cache,
-            Arc::new(|library: &SharedLibrary| MediaIndex::discover(library)),
+            Arc::new(|library: &SharedLibrary, stop: &AtomicBool| {
+                MediaIndex::discover_until(library, stop)
+            }),
         )
     }
     /// The index builder is injected so tests never read a developer's real
     /// provider data; production always uses [`MediaIndex::discover`].
+    #[cfg(test)]
     pub fn with_indexer(
         context: egui::Context,
         cache: Option<std::path::PathBuf>,
         indexer: Indexer,
     ) -> Self {
+        Self::with_stoppable_indexer(
+            context,
+            cache,
+            Arc::new(move |library: &SharedLibrary, _: &AtomicBool| indexer(library)),
+        )
+    }
+    fn with_stoppable_indexer(
+        context: egui::Context,
+        cache: Option<std::path::PathBuf>,
+        indexer: StoppableIndexer,
+    ) -> Self {
         let queue: SharedQueue = Arc::default();
         let health = Arc::new(ProviderHealth::new(PROVIDER_BACKOFF).with_local_discovery());
         let (answers, replies) = mpsc::sync_channel(32);
         let (index_answers, index_replies) = mpsc::sync_channel(1);
-        let (index_requests, index_rx) = mpsc::channel::<(u64, SharedLibrary, bool)>();
+        let (index_requests, index_rx) = mpsc::channel::<IndexRequest>();
         {
             let index_answers = index_answers.clone();
             let context = context.clone();
@@ -296,16 +324,17 @@ impl Artwork {
                 // Preparing artwork is background work: the window's own reads
                 // and drawing come first.
                 archivefs_core::dat::auto_identify::lower_this_thread_priority();
+                let mut trim_owed = false;
                 while let Ok(mut request) = index_rx.recv() {
                     // A rescan can supersede a queued index. Only build the newest.
                     // A superseded request's trim is kept, never dropped.
                     while let Ok(newer) = index_rx.try_recv() {
-                        let trim = request.2 || newer.2;
+                        trim_owed |= request.trim;
                         request = newer;
-                        request.2 = trim;
                     }
+                    trim_owed |= request.trim;
                     let index = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        indexer(&request.1)
+                        indexer(&request.library, &request.stop)
                     }))
                     .unwrap_or_else(|_| MediaIndex {
                         warnings: vec![
@@ -314,24 +343,32 @@ impl Artwork {
                         ],
                         ..MediaIndex::default()
                     });
-                    if request.2
+                    // Replaced while it was being built: nobody waits for it.
+                    if request.stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if std::mem::take(&mut trim_owed)
                         && let Ok(root) = trim_root
                             .clone()
                             .map(Ok)
                             .unwrap_or_else(thumbnail::cache_root)
                     {
-                        thumbnail::trim_cache(&root);
+                        // Tidying the cache never costs the index just built.
+                        let _ = std::panic::catch_unwind(|| thumbnail::trim_cache(&root));
                     }
                     if index_answers
                         .send(Reply::Index {
-                            generation: request.0,
+                            generation: request.generation,
                             index: Arc::new(index),
                         })
                         .is_err()
                     {
                         break;
                     }
-                    log::debug!("gui_v2 artwork indexing finished: generation {}", request.0);
+                    log::debug!(
+                        "gui_v2 artwork indexing finished: generation {}",
+                        request.generation
+                    );
                     context.request_repaint();
                 }
             });
@@ -404,6 +441,7 @@ impl Artwork {
         Self {
             queue,
             index_requests: Some(index_requests),
+            index_stop: Arc::default(),
             index_replies,
             replies,
             index: None,
@@ -442,6 +480,10 @@ impl Artwork {
         self.cancel();
         self.paused = false;
         self.generation += 1;
+        // The build under way is for the old rows: it ends now, so the new
+        // one does not wait for it.
+        self.index_stop.store(true, Ordering::Relaxed);
+        self.index_stop = Arc::default();
         self.pending.clear();
         self.index = None;
         self.index_loading = true;
@@ -456,11 +498,16 @@ impl Artwork {
             self.generation,
             library.games.len()
         );
-        if self
-            .index_requests
-            .as_ref()
-            .is_none_or(|sender| sender.send((self.generation, library, trim)).is_err())
-        {
+        if self.index_requests.as_ref().is_none_or(|sender| {
+            sender
+                .send(IndexRequest {
+                    generation: self.generation,
+                    library,
+                    trim,
+                    stop: self.index_stop.clone(),
+                })
+                .is_err()
+        }) {
             // The index worker has stopped and cannot restart, so drop its
             // channel: callers can see that no index is coming this session
             // instead of asking again on every frame.
@@ -476,12 +523,20 @@ impl Artwork {
     pub fn begin_frame(&mut self, context: &egui::Context) {
         self.frame += 1;
         self.wanted.clear();
-        if let Ok(Reply::Index { generation, index }) = self.index_replies.try_recv()
-            && generation == self.generation
-        {
-            self.index = Some(index);
-            self.index_loading = false;
-            context.request_repaint();
+        match self.index_replies.try_recv() {
+            Ok(Reply::Index { generation, index }) if generation == self.generation => {
+                self.index = Some(index);
+                self.index_loading = false;
+                context.request_repaint();
+            }
+            // The index worker is gone and will never answer: nothing is
+            // under way any more.
+            Err(mpsc::TryRecvError::Disconnected) if self.index_loading => {
+                self.index_requests = None;
+                self.index_loading = false;
+                context.request_repaint();
+            }
+            _ => {}
         }
         // Bound uploads per frame; the bounded reply channel supplies backpressure.
         for _ in 0..4 {
@@ -700,6 +755,7 @@ impl Artwork {
 impl Drop for Artwork {
     fn drop(&mut self) {
         self.cancel();
+        self.index_stop.store(true, Ordering::Relaxed);
         self.index_requests.take();
         if let Ok(mut state) = self.queue.0.lock() {
             state.stopped = true;
@@ -1978,6 +2034,49 @@ mod tests {
         assert!(f.detail.is_some());
         // Paused is only shown when nothing more specific is known.
         assert_eq!(picture_label(false, true, None).headline, "Pictures paused");
+    }
+
+    #[test]
+    fn a_replaced_index_build_stops_and_the_newest_is_built_at_once() {
+        let context = egui::Context::default();
+        let (began, builds) = mpsc::channel();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let mut artwork = Artwork::with_stoppable_indexer(
+            context.clone(),
+            None,
+            Arc::new(move |_: &SharedLibrary, stop: &AtomicBool| {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                began.send(first).unwrap();
+                // The first build never ends by itself.
+                while first && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                MediaIndex::default()
+            }),
+        );
+        artwork.reload_read_only(Arc::default());
+        assert_eq!(builds.recv_timeout(Duration::from_secs(20)), Ok(true));
+        artwork.reload_read_only(Arc::default());
+        assert_eq!(builds.recv_timeout(Duration::from_secs(20)), Ok(false));
+        let asked = Instant::now();
+        while artwork.index_loading {
+            assert!(asked.elapsed() < Duration::from_secs(20), "it arrives");
+            std::thread::sleep(Duration::from_millis(5));
+            artwork.begin_frame(&context);
+        }
+        assert!(artwork.index.is_some());
+    }
+
+    #[test]
+    fn a_worker_that_is_gone_ends_the_index_under_way() {
+        let context = egui::Context::default();
+        let mut artwork =
+            Artwork::with_indexer(context.clone(), None, Arc::new(|_| MediaIndex::default()));
+        artwork.index_loading = true;
+        let (_, gone) = mpsc::sync_channel(1);
+        artwork.index_replies = gone;
+        artwork.begin_frame(&context);
+        assert!(!artwork.index_loading && artwork.index_unavailable());
     }
 
     #[test]

@@ -403,6 +403,7 @@ impl State {
             started: Some(Instant::now()),
             finished: None,
             library_work: true,
+            library_work_for: None,
         }
     }
 
