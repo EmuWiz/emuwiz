@@ -201,7 +201,7 @@ pub fn capability_for_item(
             "maxcso",
             "iso-to-cso",
             vec!["CSO1".into()],
-            StorageRoundTripClass::PlayableNotOriginalReconstructable,
+            StorageRoundTripClass::ByteIdenticalProvenByRestore,
             "CSO header/block validation and reconstructed ISO hash.",
         ),
         _ => {

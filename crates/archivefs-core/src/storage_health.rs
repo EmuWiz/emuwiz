@@ -419,7 +419,7 @@ fn opportunity_for(
             let (target, round_trip, explanation) = if platform_is(platform, &["gamecube", "wii"]) {
                 (Some(StorageFormatClass::Rvz), StorageRoundTripClass::ByteIdenticalProvenByRestore, "RVZ is a storage candidate: the converted file is restored and compared with the original (size and SHA-256) before the original is replaced, and nothing is replaced when they differ.")
             } else if platform_is(platform, &["psp"]) {
-                (Some(StorageFormatClass::Cso), StorageRoundTripClass::PlayableNotOriginalReconstructable, "CSO is a PSP compatibility candidate; exact savings and compatibility require verification.")
+                (Some(StorageFormatClass::Cso), StorageRoundTripClass::ByteIdenticalProvenByRestore, "CSO is a PSP compatibility candidate: the converted file is restored (by EmuWiz and by maxcso) and compared with the original (SHA-256) before the original is replaced, and nothing is replaced when they differ. Exact savings and emulator compatibility are not tested.")
             } else if platform_is(platform, &["playstation", "ps2", "saturn", "dreamcast", "sega cd", "pc engine cd", "neogeo cd", "3do"]) {
                 // Listed with its reason, never offered: no ISO to CHD converter is
                 // verified, and nothing here proves CD versus DVD media.
