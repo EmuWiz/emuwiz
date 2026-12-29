@@ -3418,7 +3418,16 @@ impl App {
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
             self.detail_cheats_link(ui, game);
-            if self.steamgriddb_pictures.show(ui, game) {
+            let screenscraper = self.native_workflows.as_mut().and_then(|workflows| {
+                workflows.app.screenscraper_page.poll();
+                workflows.app.screenscraper_page.credentials()
+            });
+            if self.steamgriddb_pictures.show(
+                ui,
+                game,
+                self.artwork.index.as_deref(),
+                screenscraper,
+            ) {
                 self.refresh_artwork_index();
             }
             ui.add_space(theme::SPACE_MD);

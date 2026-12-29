@@ -2,6 +2,7 @@
 //! and the provider's credit. Nothing is asked of the service until a button
 //! is pressed.
 
+use super::provider_status::{status_words, success_for_key};
 use archivefs_core::app_dirs::config_dir;
 use archivefs_core::metadata_aggregation::Provider;
 use archivefs_core::metadata_engine::{
@@ -85,13 +86,26 @@ impl State {
         }
     }
 
-    fn status(&self) -> &'static str {
-        match (self.configured, &self.tested) {
-            (Some(true), Tested::Worked) => "Configured — the key works",
-            (Some(true), Tested::Failed(_)) => "Needs attention",
-            (Some(true), Tested::Not) => "Configured — connection not verified",
-            _ => "Not configured",
-        }
+    fn status(&self) -> String {
+        let last = self
+            .root
+            .as_deref()
+            .and_then(|root| {
+                RequestLimiter::shared(root).last_success_cached(Provider::SteamGridDb)
+            })
+            .and_then(|at| match &self.config {
+                Some(config) => success_for_key(
+                    Some(at),
+                    &private_key_path_in(config, Provider::SteamGridDb),
+                ),
+                None => Some(at),
+            });
+        let verified = match self.tested {
+            Tested::Not => None,
+            Tested::Worked => Some(true),
+            Tested::Failed(_) => Some(false),
+        };
+        status_words(self.configured == Some(true), verified, last)
     }
 
     fn read_configured(&mut self) {
@@ -170,7 +184,10 @@ impl State {
             });
             let transport = transport(&root);
             let tested = match SteamGridDb::new(transport.as_ref(), key).check_key() {
-                Ok(()) => Tested::Worked,
+                Ok(()) => {
+                    RequestLimiter::shared(&root).note_success(Provider::SteamGridDb);
+                    Tested::Worked
+                }
                 Err(
                     ScrapeOutcome::NotConfigured { detail }
                     | ScrapeOutcome::RateLimited { detail, .. }
@@ -314,7 +331,7 @@ mod tests {
         assert!(state.typed.is_empty());
         assert_eq!(state.status(), "Configured — connection not verified");
         assert_eq!(tested(&mut state), Tested::Worked);
-        assert_eq!(state.status(), "Configured — the key works");
+        assert!(state.status().starts_with("Ready"), "{}", state.status());
         state.transport = |_| Box::new(Answers(401));
         assert!(matches!(tested(&mut state), Tested::Failed(_)));
         assert_eq!(state.status(), "Needs attention");

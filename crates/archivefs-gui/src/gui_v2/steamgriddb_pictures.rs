@@ -13,7 +13,7 @@ use archivefs_core::metadata_engine::{
     default_engine_root,
     evidence::{GameKey, strip_catalogue_tags},
     http::{EngineTransport, UreqEngineTransport},
-    keys::{ProviderKey, load_provider_key_files},
+    keys::load_provider_key_files,
     limiter::{LimitedEngineTransport, Priority, RequestLimiter},
     now_unix,
     provider::{AssetReference, ScrapeOutcome},
@@ -418,10 +418,18 @@ impl State {
 
     /// "Choose artwork" for this game. `true` when a choice was stored or
     /// removed, so the page's pictures must be read again.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, game: &Game) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        game: &Game,
+        index: Option<&super::media_sources::MediaIndex>,
+        screenscraper: Option<
+            archivefs_core::identity_source::screenscraper::ScreenScraperCredentials,
+        >,
+    ) -> bool {
         self.turn_to(game.archive.id, &game.title);
         let mut changed = self.receive(ui.ctx());
-        changed |= self.fetch.show(ui, game);
+        changed |= self.fetch.show(ui, game, index, screenscraper);
         let idle = self.working.is_none();
         let mut ask = None;
         egui::CollapsingHeader::new("Choose artwork")

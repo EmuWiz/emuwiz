@@ -21,9 +21,9 @@ pub const SCRAPE_PROVIDERS: [Provider; 7] = [
     Provider::LibretroThumbnails,
     Provider::ScreenScraper,
     Provider::TheGamesDb,
+    Provider::SteamGridDb,
     Provider::Igdb,
     Provider::Romm,
-    Provider::SteamGridDb,
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

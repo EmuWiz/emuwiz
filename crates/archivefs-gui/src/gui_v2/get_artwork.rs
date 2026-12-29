@@ -4,12 +4,16 @@
 //! and the person's own choices are never replaced.
 
 use super::library::Game;
+use super::media_sources::MediaIndex;
 use archivefs_core::PersistedArchive;
 use archivefs_core::game_identity_view::GameIdentityView;
 use archivefs_core::identity_source::cache::{IdentityCacheLocation, load_cache};
 use archivefs_core::identity_source::hasheous::client::UreqTransport as HasheousTransport;
 use archivefs_core::identity_source::model::IdentityProvider;
-use archivefs_core::metadata_aggregation::Provider;
+use archivefs_core::identity_source::screenscraper::{
+    ScreenScraperClient, ScreenScraperConfig, ScreenScraperCredentials,
+};
+use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
     EngineLock,
     assets::{AssetCache, AssetDownloader, DownloadQueue},
@@ -18,15 +22,23 @@ use archivefs_core::metadata_engine::{
     evidence::{GameEvidence, evidence_from_view},
     http::UreqEngineTransport,
     keys::{ProviderKey, load_provider_key_files},
-    limiter::{LimitedEngineTransport, Priority, RequestLimiter, RoutedEngineTransport},
+    limiter::{
+        LimitedEngineTransport, Priority, RequestLimiter, RoutedEngineTransport,
+        limited_screenscraper_transport,
+    },
     now_unix,
     policy::load_policy,
     provider::ScrapeProvider,
     providers::{
-        hasheous::HasheousBridge, libretro_thumbnails::LibretroThumbnails, romm::RommCacheProvider,
-        steamgriddb::SteamGridDb, thegamesdb::TheGamesDb,
+        hasheous::HasheousBridge,
+        igdb::{self, Igdb},
+        libretro_thumbnails::LibretroThumbnails,
+        romm::RommCacheProvider,
+        screenscraper::ScreenScraperProvider,
+        steamgriddb::SteamGridDb,
+        thegamesdb::TheGamesDb,
     },
-    store::MetadataStore,
+    store::{GameRecord, MetadataStore},
 };
 use eframe::egui;
 use std::collections::HashSet;
@@ -66,9 +78,84 @@ fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
     Ok(evidence_from_view(archive, &view))
 }
 
-fn fetch(archive: &PersistedArchive, by_file_name: bool) -> Result<ScrapeReport, String> {
+/// What is already here (local files, earlier answers): it is not asked for.
+fn held(index: Option<&MediaIndex>, game: &Game) -> KnownFacts {
+    let Some(index) = index else {
+        return KnownFacts::default();
+    };
+    let resolved = index.resolved_for(game);
+    KnownFacts {
+        fields: resolved.fields.keys().copied().collect(),
+        assets: resolved.artwork.keys().copied().collect(),
+    }
+}
+
+fn kind_name(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::CoverFront => "Cover",
+        AssetKind::Screenshot => "Screenshot",
+        AssetKind::Hero => "Background",
+        AssetKind::Logo => "Logo",
+        AssetKind::Icon => "Icon",
+        _ => "Other picture",
+    }
+}
+
+/// Who supplied each kind of picture, and the credit each of them asks for.
+fn suppliers(record: &GameRecord, order: &[Provider]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut named = Vec::new();
+    for kind in [
+        AssetKind::CoverFront,
+        AssetKind::Screenshot,
+        AssetKind::Hero,
+        AssetKind::Logo,
+        AssetKind::Icon,
+    ] {
+        if record.manual_assets.contains_key(&kind) {
+            lines.push(format!("{}: your own choice", kind_name(kind)));
+            continue;
+        }
+        let from = order.iter().copied().find(|provider| {
+            record.providers.get(provider).is_some_and(|answer| {
+                answer.state.is_used() && answer.assets.iter().any(|asset| asset.kind == kind)
+            })
+        });
+        if let Some(from) = from {
+            lines.push(format!("{}: {}", kind_name(kind), from.label()));
+            named.push(from);
+        }
+    }
+    if named.contains(&Provider::SteamGridDb) {
+        lines.push(archivefs_core::metadata_engine::providers::steamgriddb::CREDIT.to_string());
+    }
+    if record
+        .providers
+        .get(&Provider::Igdb)
+        .is_some_and(|answer| answer.state.is_used())
+    {
+        lines.push(igdb::CREDIT.to_string());
+    }
+    lines
+}
+
+/// What one run needs from the window.
+struct Asked {
+    archive: PersistedArchive,
+    by_file_name: bool,
+    known: KnownFacts,
+    screenscraper: Option<ScreenScraperCredentials>,
+}
+
+fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
+    let Asked {
+        archive,
+        by_file_name,
+        known,
+        screenscraper,
+    } = asked;
     let root = default_engine_root()?;
-    let mut evidence = evidence_of(archive)?;
+    let mut evidence = evidence_of(&archive)?;
     evidence.send_unverified_name = by_file_name;
     // One scrape or download run at a time, in any EmuWiz process.
     let _job = EngineLock::try_job(&root)?;
@@ -95,6 +182,28 @@ fn fetch(archive: &PersistedArchive, by_file_name: bool) -> Result<ScrapeReport,
         &sgdb_transport,
         super::steamgriddb_panel::read_key(config.as_deref(), keys.steamgriddb_key_file.as_deref()),
     );
+    let screenscraper_client = screenscraper.map(|credentials| {
+        ScreenScraperClient::new(
+            ScreenScraperConfig {
+                enabled: true,
+                ..ScreenScraperConfig::default()
+            },
+            Some(credentials),
+            limited_screenscraper_transport(Priority::Foreground),
+        )
+    });
+    let screenscraper = screenscraper_client
+        .as_ref()
+        .map(ScreenScraperProvider::new);
+    igdb::register_limits(&RequestLimiter::shared(&root));
+    let igdb_transport = limited(&root, Provider::Igdb);
+    let igdb = Igdb::new(
+        &igdb_transport,
+        match config.as_deref() {
+            Some(config) => ProviderKey::load_private_in(config, Provider::Igdb),
+            None => Err("EmuWiz has no settings folder".to_string()),
+        },
+    );
     let romm_cache = archivefs_core::identity_source::settings::default_identity_root()
         .ok()
         .and_then(|root| {
@@ -105,8 +214,17 @@ fn fetch(archive: &PersistedArchive, by_file_name: bool) -> Result<ScrapeReport,
             .ok()
         });
     let romm = RommCacheProvider::new(romm_cache.as_ref());
-    let providers: Vec<&dyn ScrapeProvider> =
-        vec![&hasheous, &thumbnails, &thegamesdb, &steamgriddb, &romm];
+    let mut providers: Vec<&dyn ScrapeProvider> = vec![
+        &hasheous,
+        &thumbnails,
+        &thegamesdb,
+        &steamgriddb,
+        &igdb,
+        &romm,
+    ];
+    if let Some(screenscraper) = &screenscraper {
+        providers.push(screenscraper);
+    }
     // Each file is counted against the provider whose picture host it names.
     let by_host = RoutedEngineTransport::new(
         UreqEngineTransport::new(),
@@ -115,16 +233,18 @@ fn fetch(archive: &PersistedArchive, by_file_name: bool) -> Result<ScrapeReport,
     );
     let downloader = AssetDownloader::new(&assets, &by_host);
     let queue = DownloadQueue::new(&root);
-    Scraper::new(&store, &assets, &policy, providers)
+    let report = Scraper::new(&store, &assets, &policy, providers)
         .with_downloads(Some(&downloader), Some(&queue))
         .with_saved_pauses(&root)?
         .scrape_game(
             &evidence,
-            &KnownFacts::default(),
+            &known,
             &ScrapeRequest::default(),
             now_unix(),
             None,
-        )
+        )?;
+    let supplied = suppliers(&store.load(&report.key)?, &policy.enabled_order());
+    Ok((report, supplied))
 }
 
 /// What the person is told afterwards.
@@ -171,7 +291,13 @@ impl State {
         true
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, game: &Game) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        game: &Game,
+        index: Option<&MediaIndex>,
+        screenscraper: Option<ScreenScraperCredentials>,
+    ) -> bool {
         let changed = self.receive();
         let id = game.archive.id;
         ui.horizontal_wrapped(|ui| {
@@ -184,18 +310,27 @@ impl State {
                 )
                 .clicked()
             {
-                let archive = game.archive.clone();
-                let by_file_name = self.by_file_name;
+                let asked = Asked {
+                    archive: game.archive.clone(),
+                    by_file_name: self.by_file_name,
+                    known: held(index, game),
+                    screenscraper,
+                };
                 let (send, receive) = mpsc::channel();
                 let context = ui.ctx().clone();
                 std::thread::spawn(move || {
-                    let said = fetch(&archive, by_file_name).map(|report| {
-                        summary(
+                    let said = fetch(asked).map(|(report, supplied)| {
+                        let mut said = summary(
                             report.downloaded,
                             report.queued,
                             report.suggestions,
                             report.missing_assets.len(),
-                        )
+                        );
+                        for line in supplied {
+                            said.push('\n');
+                            said.push_str(&line);
+                        }
+                        said
                     });
                     let _ = send.send(said);
                     context.request_repaint();

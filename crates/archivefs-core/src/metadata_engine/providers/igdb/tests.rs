@@ -332,3 +332,25 @@ fn neither_the_secret_nor_the_token_is_in_any_text_the_provider_can_produce() {
     let key = ProviderKey::parse(TEST_KEY).unwrap();
     assert!(!format!("{key:?}").contains("notarealsecret"));
 }
+
+#[test]
+fn the_connection_test_signs_in_and_asks_one_tiny_query() {
+    let fake = Fake::new(&[
+        (
+            200,
+            r#"{"access_token":"not-a-real-token","expires_in":5000}"#,
+        ),
+        (200, "[]"),
+    ]);
+    let igdb = Igdb::new(&fake, ProviderKey::parse(TEST_KEY));
+    assert!(igdb.check_key(100).is_ok());
+    assert_eq!(fake.seen.borrow()[1].body, "fields name; limit 1;");
+
+    let refused = Fake::new(&[(400, "{}")]);
+    let igdb = Igdb::new(&refused, ProviderKey::parse(TEST_KEY));
+    let Err(ScrapeOutcome::NotConfigured { detail }) = igdb.check_key(100) else {
+        panic!("a refused sign-in is a configuration problem");
+    };
+    assert!(!detail.contains("notarealsecret"), "{detail}");
+    assert_eq!(refused.seen.borrow().len(), 1);
+}
