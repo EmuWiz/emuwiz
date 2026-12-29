@@ -44,6 +44,10 @@ const MOTIFS: &[(&str, &[u8])] = &[
         "enterprise",
         include_bytes!("../../assets/motifs/enterprise.png"),
     ),
+    (
+        "msxturbor",
+        include_bytes!("../../assets/motifs/msxturbor.png"),
+    ),
     ("j2me", include_bytes!("../../assets/motifs/j2me.png")),
     ("oric", include_bytes!("../../assets/motifs/oric.png")),
     ("palmos", include_bytes!("../../assets/motifs/palmos.png")),

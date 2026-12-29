@@ -3555,6 +3555,8 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
         "Interton VC 4000",
         "MS-DOS",
         "MSX",
+        "MSX turbo R",
+        "MSX turboR",
         "MSX2",
         "N64",
         "NEC PC-8801",
