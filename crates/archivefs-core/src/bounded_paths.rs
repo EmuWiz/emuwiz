@@ -62,7 +62,8 @@ struct State {
     /// When a mount was set aside: it is looked at again after
     /// [`LOOK_AGAIN_AFTER`], with its time spent forgotten.
     set_aside_at: HashMap<PathBuf, Instant>,
-    /// Local disks a look got no answer from.
+    /// Local disks a look got no answer from, one refused at once because an
+    /// earlier look at that disk is still out included.
     silent_local: HashSet<PathBuf>,
 }
 
@@ -658,15 +659,15 @@ impl PathGate {
 
     /// What `look` says once the local disks it needs have answered: while
     /// one gives no answer, it is waited for and everything is asked again
-    /// through a gate from `fresh` (which takes this gate's place), for
-    /// `patience` in all. A network drive is not waited for.
+    /// through a gate from `fresh` (which takes this gate's place). No wait
+    /// begins or lasts beyond `until`; a look under way then is let finish. A
+    /// network drive is not waited for.
     pub fn asked_again<T>(
         &mut self,
-        patience: Duration,
+        until: Instant,
         mut fresh: impl FnMut() -> Self,
         mut look: impl FnMut(&Self) -> T,
     ) -> T {
-        let until = Instant::now() + patience;
         loop {
             let said = look(self);
             let left = until.saturating_duration_since(Instant::now());
@@ -1190,7 +1191,8 @@ mod tests {
 
         looks.store(0, Ordering::SeqCst);
         let mut kept = gate("/disk-slow-once");
-        let said = kept.asked_again(Duration::from_secs(10), || gate("/disk-slow-once"), slow);
+        let until = Instant::now() + Duration::from_secs(10);
+        let said = kept.asked_again(until, || gate("/disk-slow-once"), slow);
         assert_eq!(said, Some("there"));
         assert_eq!(slow(&kept), Some("there"), "the gate kept is the fresh one");
         assert!(!kept.local_disks_are_back(Duration::ZERO), "all answered");
@@ -1200,7 +1202,7 @@ mod tests {
         let mut stays = gate("/disk-stays-silent");
         let started = Instant::now();
         let said = stays.asked_again(
-            Duration::from_millis(400),
+            started + Duration::from_millis(400),
             || gate("/disk-stays-silent"),
             |gate| {
                 let held = Arc::clone(&held);

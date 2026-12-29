@@ -3164,7 +3164,9 @@ pub(super) fn library_add_the_rest(
     // A disk that is only busy (or asleep) is waited for: the rows are on
     // screen and say "Checking storage…" and "checking" meanwhile. One slow
     // look otherwise had the whole library said to be not answering, and
-    // every saved match on it unproven.
+    // every saved match on it unproven. One time limit for all of it.
+    // (Old-location rows split below through the gate as it was are held
+    // back at most, and judged again by the next load.)
     use archivefs_core::bounded_paths::{LOCAL_PATIENCE, PathGate};
     // The checked renames (each folder looked at once, bounded). A journal
     // held back (its folder is redirected) no longer hides its rows: the
@@ -3191,7 +3193,8 @@ pub(super) fn library_add_the_rest(
     }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();
-    let findings = gate.asked_again(LOCAL_PATIENCE, PathGate::new, |gate| {
+    let until = Instant::now() + LOCAL_PATIENCE;
+    let findings = gate.asked_again(until, PathGate::new, |gate| {
         archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, gate)
     });
     library.set_storage(&findings);
@@ -3233,7 +3236,7 @@ pub(super) fn library_add_the_rest(
     library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
     library.confirmed_orders_problem = confirmed_orders_problem;
     let dat_evidence = gate
-        .asked_again(LOCAL_PATIENCE, PathGate::new, |gate| {
+        .asked_again(until, PathGate::new, |gate| {
             database.current_library_dat_evidence_within(sources, gate)
         })
         .map_err(|error| error.to_string())?;
