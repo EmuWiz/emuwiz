@@ -5894,6 +5894,19 @@ fn names_cd32_install(path: &Path) -> bool {
         })
 }
 
+/// Whether the name and the folder of a hard-disk image both say CD32. The
+/// third part of the rule, a readable Amiga image, is the caller's.
+fn is_cd32_install(path: &Path, source_root: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("hdf") || extension.eq_ignore_ascii_case("hdfx")
+        })
+        && names_cd32_install(path)
+        && detect_platform_from_folder_alias_with_match(path, source_root)
+            .is_some_and(|(platform, _)| platform == amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID)
+}
+
 /// Whether the nearest folder (or the source root) names a platform whose
 /// media never includes `.prg`.
 fn folder_refuses_commodore_program(path: &Path, source_root: &Path) -> bool {
@@ -8953,10 +8966,7 @@ fn row_predates_amiga_media_checks(
         "ipf" => fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity),
         "hdf" | "hdfx" => {
             fingerprint.platform.as_deref() == Some(amiga_cd_evidence::AMIGA_PLATFORM_ID)
-                && names_cd32_install(path)
-                && detect_platform_from_folder_alias_with_match(path, source_root).is_some_and(
-                    |(platform, _)| platform == amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID,
-                )
+                && is_cd32_install(path, source_root)
         }
         "zip" => {
             path.file_name()

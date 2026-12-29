@@ -96,6 +96,34 @@ pub(super) fn sync_installed_games(path: &Path) -> bool {
     record_look(path, reports)
 }
 
+/// Files CD32 games on hard-disk images that an earlier version listed as
+/// Amiga under the CD32, before the library is read. Only EmuWiz's own records
+/// are used, and nothing is written when there is none to file. A problem
+/// never stops the Library from loading: they stay where they are.
+pub(super) fn file_cd32_installs(path: &Path) {
+    if !path.exists()
+        || super::installed_retry::needs_repair(path)
+        || super::library_repair::holds_automatic_changes_to(path)
+    {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let none = Database::open_read_only(path)
+        .and_then(|database| database.cd32_installs_filed_as_amiga())
+        .is_ok_and(|found| found.is_empty());
+    if none {
+        return;
+    }
+    match Database::open_existing(path).and_then(|mut database| database.file_cd32_installs()) {
+        Ok(filed) => log::info!(
+            "gui_v2 library: {filed} CD32 hard-disk game(s) listed under Amiga CD32 from their \
+             records in {} ms",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => log::warn!("gui_v2 library: CD32 hard-disk games not filed: {error}"),
+    }
+}
+
 /// Records what a look found. `None` (no answer in time) leaves every
 /// known entry, marked "could not be checked".
 /// True when something was written that changes what the library lists.

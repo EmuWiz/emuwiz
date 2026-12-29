@@ -1670,6 +1670,7 @@ pub(super) fn execute(
             );
             // The cards remembered from the last complete list, when it was
             // written for the library exactly as it is now.
+            super::installed_look::file_cd32_installs(&path);
             let looked = Instant::now();
             let stamp = Database::open_read_only(&path)
                 .ok()
