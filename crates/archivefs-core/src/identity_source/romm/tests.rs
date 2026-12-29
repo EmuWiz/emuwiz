@@ -1420,3 +1420,17 @@ fn the_production_transport_never_routes_a_token_through_an_environment_proxy() 
     assert!(request.starts_with("GET /api/heartbeat "));
     assert!(request.contains("proxy-isolation-secret"));
 }
+
+/// A timing line names the call, never the address, the query or an id.
+#[test]
+fn a_timing_line_names_the_call_but_never_the_query_or_an_id() {
+    use super::client::call_label;
+    assert_eq!(call_label("/api/roms/12345"), "/api/roms/{id}");
+    assert_eq!(
+        call_label("/api/roms?limit=1&offset=0&with_files=true"),
+        "/api/roms"
+    );
+    assert_eq!(call_label("/api/roms?search_term=anything"), "/api/roms");
+    assert_eq!(call_label("/api/platforms"), "/api/platforms");
+    assert_eq!(call_label("/openapi.json"), "/openapi.json");
+}

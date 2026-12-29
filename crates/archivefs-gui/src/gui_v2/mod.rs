@@ -1229,6 +1229,10 @@ impl App {
                 crate::romm_source::RommOperation::Refresh,
                 "Refreshing RomM data",
             ),
+            romm_library::RommLibraryOperation::RefreshNames => (
+                crate::romm_source::RommOperation::RefreshNames,
+                "Reading RomM's list again for renaming",
+            ),
             romm_library::RommLibraryOperation::PreviewImport => (
                 crate::romm_source::RommOperation::SampleImport {
                     records: crate::romm_source::SAMPLE_IMPORT_RECORDS,
@@ -1241,7 +1245,11 @@ impl App {
             .queue(label, Route::Section(Section::Romm), false);
         self.romm_library.operation = Some((id, operation));
         self.romm_library.operation_error = None;
-        if matches!(operation, romm_library::RommLibraryOperation::Refresh) {
+        if matches!(
+            operation,
+            romm_library::RommLibraryOperation::Refresh
+                | romm_library::RommLibraryOperation::RefreshNames
+        ) {
             self.romm_library.refresh_baseline = self
                 .romm_library
                 .snapshot
@@ -1269,8 +1277,10 @@ impl App {
         };
         match (kind, operation, outcome) {
             (
-                romm_library::RommLibraryOperation::Refresh,
-                crate::romm_source::RommOperation::Refresh,
+                romm_library::RommLibraryOperation::Refresh
+                | romm_library::RommLibraryOperation::RefreshNames,
+                crate::romm_source::RommOperation::Refresh
+                | crate::romm_source::RommOperation::RefreshNames,
                 crate::romm_source::RommOperationOutcome::Import(summary),
             ) => {
                 self.romm_library.last_import = Some(*summary.clone());

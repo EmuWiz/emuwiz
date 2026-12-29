@@ -5,12 +5,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::capability::{MINIMUM_SUPPORTED_MAJOR, RommApiCapability, RommHeartbeat};
-use super::client::{MAX_PAGE_SIZE, REQUEST_TIMEOUT, RommClient, RommRequestError, RommTransport};
+use super::client::{
+    DETAIL_REQUEST_TIMEOUT, MAX_PAGE_SIZE, REQUEST_TIMEOUT, RommClient, RommRequestError,
+    RommTransport,
+};
 use super::config::ValidatedRommSource;
 use super::connectivity::RommConnectivity;
 use super::normalise::{
@@ -22,6 +26,13 @@ use crate::identity_source::model::{
     MediaReference,
 };
 
+/// How long one game's detail may take when a person just clicked it. Short on
+/// purpose: the summary is already on screen, so a slow answer is a state to
+/// explain, not a wait to hide.
+pub const DETAIL_QUICK_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the same request may take when the person chose to keep waiting
+/// for a game with a very large file list (the client's own detail ceiling).
+pub const DETAIL_PATIENT_TIMEOUT: Duration = DETAIL_REQUEST_TIMEOUT;
 pub const MAX_BROWSE_STRING_BYTES: usize = 8192;
 pub const MAX_SEARCH_BYTES: usize = 512;
 pub const MAX_BROWSE_PLATFORMS: usize = 1024;
@@ -258,6 +269,20 @@ impl<'a, T: RommTransport> RommBrowser<'a, T> {
         self.info.as_ref()
     }
 
+    /// A browser that already knows the server (its discovery was read a moment
+    /// ago), so a game click or a page change makes no handshake. Construction
+    /// still performs no I/O.
+    pub fn with_info(
+        source: &'a ValidatedRommSource,
+        transport: &'a T,
+        observed_at: i64,
+        info: RommServerInfo,
+    ) -> Self {
+        let mut browser = Self::new(source, transport, observed_at);
+        browser.info = Some(info);
+        browser
+    }
+
     /// Two public documents plus at most one authenticated, one-item page.
     /// No retries, whole-library import, or artwork/ROM fetch.
     pub fn discover(&mut self, cancel: Option<&AtomicBool>) -> RommServerInfo {
@@ -436,12 +461,24 @@ impl<'a, T: RommTransport> RommBrowser<'a, T> {
         id: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<RommGameDetail, RommBrowseError> {
+        self.game_detail_within(id, REQUEST_TIMEOUT, cancel)
+    }
+
+    /// [`Self::game_detail`] with the wait chosen by the caller: the one request
+    /// that can legitimately be slow, because RomM builds the whole file list of
+    /// a record before it answers.
+    pub fn game_detail_within(
+        &self,
+        id: u64,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RommGameDetail, RommBrowseError> {
         check_id(id)?;
         if !self.ready()?.capabilities.game_detail {
             return Err(RommBrowseError::UnsupportedCapability);
         }
         let path = format!("/api/roms/{id}");
-        let value = self.read(&path, true, cancel)?;
+        let value = self.read_within(&path, true, timeout, cancel)?;
         let game = self.project_game(&value, &path, true)?;
         if game.id != id {
             return Err(RommBrowseError::SchemaIncompatibility);
@@ -476,9 +513,19 @@ impl<'a, T: RommTransport> RommBrowser<'a, T> {
         authenticated: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, RommBrowseError> {
+        self.read_within(path, authenticated, REQUEST_TIMEOUT, cancel)
+    }
+
+    fn read_within(
+        &self,
+        path: &str,
+        authenticated: bool,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, RommBrowseError> {
         let value = self
             .client
-            .get_json(path, authenticated, REQUEST_TIMEOUT, cancel)
+            .get_json(path, authenticated, timeout, cancel)
             .map_err(|e| {
                 if !authenticated && matches!(e, RommRequestError::Unauthorised { .. }) {
                     RommBrowseError::AuthRequired

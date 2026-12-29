@@ -14,6 +14,11 @@ use serde::Serialize;
 use super::cache::{
     CacheRefusal, IdentityCache, IdentityCacheLocation, load_cache, publish_cache, remove_cache,
 };
+/// Where a stopped read of RomM's list leaves its resume point, beside the cache.
+const CHECKPOINT_FILE: &str = "romm-import-checkpoint.json";
+/// A resume point older than this is not used: the list has probably moved on.
+const CHECKPOINT_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
+
 use super::hashing::LocalHashCache;
 use super::matching::{IdentityGroup, LocalFileFacts, PathClaims, build_groups, match_record};
 use super::model::{ExternalIdentityRecord, IdentityImportCounts, IdentityProvider};
@@ -21,7 +26,8 @@ use super::romm::capability::RommCapabilityReport;
 use super::romm::client::{RommClient, RommRequestError, RommTransport};
 use super::romm::config::{RommSourceConfig, ValidatedRommSource};
 use super::romm::import::{
-    ImportFailure, ImportOutcome, ImportScope, import_identity_with_deadline,
+    CheckpointView, ImportCheckpoint, ImportFailure, ImportOutcome, ImportPlan, ImportScope,
+    ResumeState, carry_file_detail, import_identity_planned,
 };
 
 /// Where a source is in its lifecycle.
@@ -206,6 +212,22 @@ impl IdentitySourceApi {
         facts_for: impl FnMut(&ExternalIdentityRecord) -> LocalFileFacts,
         on_progress: impl FnMut(super::romm::import::ImportProgress),
     ) -> Result<RefreshSummary, ImportFailure> {
+        self.refresh_with_notes(request, false, facts_for, on_progress, &mut |_| {})
+    }
+
+    /// [`Self::refresh`] with two additions. `names_only` reads names, paths and
+    /// hashes without the per-file lists (a rename needs nothing more), and keeps
+    /// what the last full read knew about each game's files. Either way, a read
+    /// that stopped part-way is continued from its last saved page when the same
+    /// server reports the same total, and says so through `on_note`.
+    pub fn refresh_with_notes<T: RommTransport>(
+        &self,
+        request: RefreshRequest<'_, T>,
+        names_only: bool,
+        facts_for: impl FnMut(&ExternalIdentityRecord) -> LocalFileFacts,
+        on_progress: impl FnMut(super::romm::import::ImportProgress),
+        on_note: &mut dyn FnMut(&str),
+    ) -> Result<RefreshSummary, ImportFailure> {
         let RefreshRequest {
             source,
             transport,
@@ -216,21 +238,53 @@ impl IdentitySourceApi {
             cancel,
             import_timeout,
         } = request;
+        let resume = if matches!(scope, ImportScope::Full) {
+            self.load_checkpoint()
+        } else {
+            None
+        };
+        let mut save = |view: &CheckpointView<'_>| self.save_checkpoint(view);
         let ImportOutcome {
             mut cache,
             progress,
             normalisation,
             adaptive,
-        } = import_identity_with_deadline(
+            resume: resume_state,
+        } = import_identity_planned(
             source,
             transport,
             scope,
             capability,
             page_size,
+            ImportPlan {
+                names_only,
+                resume,
+                on_checkpoint: Some(&mut save),
+            },
             on_progress,
             cancel,
             import_timeout,
         )?;
+        match resume_state {
+            ResumeState::Fresh => {}
+            ResumeState::Resumed { records } => on_note(&format!(
+                "Continued the earlier read of RomM's list: {records} games were already read."
+            )),
+            ResumeState::RestartedTotalChanged => on_note(
+                "RomM's list changed since the earlier read stopped, so it is being read again from the start.",
+            ),
+        }
+        if names_only
+            && let Ok(previous) = load_cache(&self.location, None)
+            && previous.server_id == cache.server_id
+        {
+            let carried = carry_file_detail(&mut cache.records, &previous);
+            if carried > 0 {
+                on_note(&format!(
+                    "{carried} multi-file game(s) kept the file list from the last full read."
+                ));
+            }
+        }
 
         // Matching happens before publication, so a published cache always has
         // verdicts in it and browsing never has to compute them.
@@ -241,6 +295,7 @@ impl IdentitySourceApi {
         let path = publish_cache(&self.location, &cache).map_err(ImportFailure::Publish)?;
         // Only after a successful publication is it safe to tidy up.
         let _ = super::cache::clean_temporary_files(&self.location);
+        self.drop_checkpoint();
         Ok(RefreshSummary {
             cache_path: path,
             counts: cache.counts(),
@@ -256,6 +311,57 @@ impl IdentitySourceApi {
             progress,
             adaptive,
         })
+    }
+
+    fn checkpoint_path(&self) -> PathBuf {
+        self.location.directory().join(CHECKPOINT_FILE)
+    }
+
+    /// A saved, still usable resume point, if there is one.
+    fn load_checkpoint(&self) -> Option<ImportCheckpoint> {
+        let bytes = std::fs::read(self.checkpoint_path()).ok()?;
+        let saved: ImportCheckpoint = serde_json::from_slice(&bytes).ok()?;
+        let age = super::romm::import::now_unix_seconds() - saved.imported_at;
+        (0..=CHECKPOINT_MAX_AGE_SECONDS)
+            .contains(&age)
+            .then_some(saved)
+    }
+
+    /// Best effort: a checkpoint that cannot be written only means a stopped read
+    /// starts again from the first record, as it always did.
+    fn save_checkpoint(&self, view: &CheckpointView<'_>) {
+        use std::io::Write;
+        let Ok(bytes) = serde_json::to_vec(view) else {
+            return;
+        };
+        let directory = self.location.directory();
+        if std::fs::create_dir_all(directory).is_err() {
+            return;
+        }
+        let temporary = directory.join(format!(
+            ".romm-import-checkpoint-{}.tmp",
+            std::process::id()
+        ));
+        let written = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, self.checkpoint_path())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
+
+    fn drop_checkpoint(&self) {
+        let _ = std::fs::remove_file(self.checkpoint_path());
     }
 
     /// Opens the published cache. Makes no network request, which is what offline
