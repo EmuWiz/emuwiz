@@ -1225,7 +1225,10 @@ fn apply_all_safe_matches_changes_settings_only_and_a_changed_catalogue_never_st
 
     let library_before = database_bytes(&database_path);
     let unmarked = unmarked_identity_rows(&database_path);
-    assert!(unmarked > 0, "the saved evidence is not marked stale");
+    assert_eq!(
+        unmarked, 0,
+        "recording the check marks the old catalogue's evidence stale at once"
+    );
     page.apply(DatSourcesPageAction::ApplyRecognisedSystems { preview });
     assert!(
         matches!(&page.view().recognition.message, Some(Ok(_))),
@@ -1273,8 +1276,7 @@ fn apply_all_safe_matches_changes_settings_only_and_a_changed_catalogue_never_st
     }
     assert!(loaded.disc_members.is_empty());
 
-    // Apply left the newer check unsaved, so Save setup, the existing step
-    // that saves it, still marks the old catalogue's results stale.
+    // Saving setup afterwards still leaves every old result marked stale.
     page.apply(DatSourcesPageAction::Save);
     assert!(page.action_error.is_none(), "{:?}", page.action_error);
     assert_eq!(unmarked_identity_rows(&database_path), 0);

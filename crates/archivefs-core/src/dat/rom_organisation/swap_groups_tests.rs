@@ -1,0 +1,430 @@
+//! Games that trade names: real files, a disposable library and its journals.
+use super::*;
+use crate::dat::rom_organisation::game_rename::{
+    RetroArchSaveLocations, apply_game_rename_batch, undo_rename_group,
+};
+use std::collections::BTreeMap;
+
+struct Ring {
+    temp: tempfile::TempDir,
+    db: Database,
+    folder: PathBuf,
+}
+
+impl Ring {
+    /// Files named as `names`, each holding its own name as content.
+    fn new(names: &[&str]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("games");
+        let folder = root.join("nes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut db = Database::open_or_create(temp.path().join("library.sqlite3")).unwrap();
+        db.register_source_folders(std::slice::from_ref(&root))
+            .unwrap();
+        let source = db.list_source_folders().unwrap()[0].id;
+        for name in names {
+            let path = folder.join(name);
+            std::fs::write(&path, format!("content of {name}")).unwrap();
+            let archive = crate::Archive::from_path_in_root(&path, &root).unwrap();
+            let id = db
+                .upsert_archive(source, &root, &archive)
+                .unwrap()
+                .archive_id;
+            db.set_manual_platform(id, "nes").unwrap();
+        }
+        Self { temp, db, folder }
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.temp.path().join("journal")
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.join(name)
+    }
+
+    /// Every file of the folder with its content.
+    fn listing(&self) -> BTreeMap<String, String> {
+        std::fs::read_dir(&self.folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Previews of a ring: file `i` is to take the name of file `i + 1`.
+    fn previews(&self, names: &[&str]) -> Vec<GameRenamePreview> {
+        self.previews_of(names, &uuid_like())
+    }
+
+    fn previews_of(&self, names: &[&str], ring: &str) -> Vec<GameRenamePreview> {
+        let ring = ring.to_string();
+        (0..names.len())
+            .map(|i| {
+                let source = self.path(names[i]);
+                let destination = self.path(names[(i + 1) % names.len()]);
+                preview_in_ring(
+                    &self.db,
+                    &source,
+                    &destination,
+                    SwapRole {
+                        ring: ring.clone(),
+                        index: i,
+                        size: names.len(),
+                        seen: FileStamp::of(&source).unwrap(),
+                    },
+                    1,
+                    &RetroArchSaveLocations::default(),
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn apply(&self, previews: &[GameRenamePreview]) -> Result<Vec<String>, String> {
+        self.apply_in_chunks(previews, 1000)
+    }
+
+    fn apply_in_chunks(
+        &self,
+        previews: &[GameRenamePreview],
+        chunk: usize,
+    ) -> Result<Vec<String>, String> {
+        let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+        let applied = apply_rings(
+            &refs,
+            &self.db,
+            &self.journal(),
+            &RetroArchSaveLocations::default(),
+            chunk,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        match applied
+            .results
+            .iter()
+            .find_map(|(_, result)| result.as_ref().err())
+        {
+            Some(why) => Err(why.clone()),
+            None => Ok(applied.ids),
+        }
+    }
+}
+
+fn uuid_like() -> String {
+    format!("ring-{}", std::process::id())
+}
+
+fn path(name: &str) -> PathBuf {
+    PathBuf::from("/g").join(name)
+}
+
+fn wish(from: &str, to: &str) -> (PathBuf, PathBuf) {
+    (path(from), path(to))
+}
+
+#[test]
+fn rings_are_found_among_wishes_and_nothing_else_is_one() {
+    // Two swaps, a ring of three, a chain that ends at a free name, a file
+    // that waits for a ring without being in it.
+    let wishes = [
+        wish("a", "b"),
+        wish("b", "a"),
+        wish("c", "d"),
+        wish("d", "e"),
+        wish("e", "c"),
+        wish("f", "g"),
+        wish("g", "free"),
+        wish("h", "a"),
+    ];
+    let mut found = rings(&wishes);
+    found.sort();
+    assert_eq!(found, [vec![0, 1], vec![2, 3, 4]]);
+    assert!(rings(&[wish("x", "y")]).is_empty());
+    assert!(rings(&[]).is_empty());
+}
+
+#[test]
+fn a_ring_starts_at_its_smallest_path_whatever_the_order_given() {
+    let wishes = [wish("c", "a"), wish("b", "c"), wish("a", "b")];
+    assert_eq!(rings(&wishes), [vec![2, 1, 0]]);
+}
+
+#[test]
+fn a_ring_is_renamed_in_steps_that_each_have_a_free_name() {
+    let ring = [wish("a", "b"), wish("b", "c"), wish("c", "a")];
+    let steps = steps(&ring, &path("tmp"));
+    assert_eq!(
+        steps,
+        [
+            wish("a", "tmp"),
+            wish("c", "a"),
+            wish("b", "c"),
+            wish("tmp", "b")
+        ]
+    );
+    // Played on a set of names, no step meets a taken name.
+    let mut names: std::collections::BTreeSet<PathBuf> = ["a", "b", "c"].map(path).into();
+    for (from, to) in steps {
+        assert!(names.remove(&from), "{from:?} is there");
+        assert!(names.insert(to.clone()), "{to:?} was free");
+    }
+}
+
+#[test]
+fn two_games_swap_names_with_one_undo() {
+    let lib = Ring::new(&["Game [a].nes", "Game [a2].nes"]);
+    let before = lib.listing();
+    let previews = lib.previews(&["Game [a].nes", "Game [a2].nes"]);
+    assert_eq!(lib.listing(), before, "a preview changes nothing");
+    let ids = lib.apply(&previews).unwrap();
+    assert_eq!(ids.len(), 3, "two games, one free name between");
+    assert_eq!(
+        lib.listing(),
+        BTreeMap::from([
+            ("Game [a].nes".into(), "content of Game [a2].nes".into()),
+            ("Game [a2].nes".into(), "content of Game [a].nes".into()),
+        ])
+    );
+    assert!(
+        note_folder(&lib.journal())
+            .read_dir()
+            .is_ok_and(|mut left| left.next().is_none()),
+        "the note is gone"
+    );
+    // One Undo from any step puts every name back.
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before);
+    // The library follows the files each way.
+    let id = lib
+        .db
+        .find_archive_id_by_absolute_path(&lib.path("Game [a].nes"));
+    assert!(id.unwrap().is_some());
+}
+
+#[test]
+fn three_games_in_a_ring_take_each_others_names_and_undo_restores_them() {
+    let names = ["T [a].nes", "T [a2].nes", "T [a3].nes"];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    assert_eq!(ids.len(), 4);
+    let after = lib.listing();
+    assert_eq!(after.len(), 3, "no file lost, no name twice");
+    // Each game took the name of the next: the first one's name is now the
+    // last one's file.
+    assert_eq!(after["T [a2].nes"], "content of T [a].nes");
+    assert_eq!(after["T [a3].nes"], "content of T [a2].nes");
+    assert_eq!(after["T [a].nes"], "content of T [a3].nes");
+    undo_rename_group(&lib.journal(), &ids[3], &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before);
+}
+
+/// A crash after `step` steps, then the settling that follows a restart.
+fn crash_after(names: &[&str], step: usize) {
+    let lib = Ring::new(names);
+    let before = lib.listing();
+    let previews = lib.previews(names);
+    CRASH_AFTER.with(|crash| crash.set(Some(step)));
+    let stopped = lib.apply(&previews);
+    CRASH_AFTER.with(|crash| crash.set(None));
+    assert!(stopped.is_err(), "step {step}");
+    // Whatever moment it stopped at: every file is there once, under one name.
+    let middle = lib.listing();
+    assert_eq!(middle.len(), names.len(), "step {step}: {middle:?}");
+    let mut contents: Vec<&String> = middle.values().collect();
+    contents.sort();
+    let mut expected: Vec<&String> = before.values().collect();
+    expected.sort();
+    assert_eq!(contents, expected, "step {step}: no file lost");
+    assert!(
+        note_path_exists(&lib),
+        "step {step}: a ring left part-way is on record"
+    );
+    let settled = settle_unfinished(&lib.journal());
+    assert_eq!(settled.len(), 1, "step {step}");
+    if step == names.len() + 1 {
+        assert!(matches!(settled[0], Settled::Finished(_)), "{settled:?}");
+        assert_ne!(lib.listing(), before);
+    } else {
+        assert!(
+            matches!(settled[0], Settled::PutBack(_)),
+            "step {step}: {settled:?}"
+        );
+        assert_eq!(lib.listing(), before, "step {step}: every name is back");
+    }
+    assert!(!note_path_exists(&lib), "step {step}: settled once");
+    assert!(settle_unfinished(&lib.journal()).is_empty());
+}
+
+fn note_path_exists(lib: &Ring) -> bool {
+    note_folder(&lib.journal())
+        .read_dir()
+        .is_ok_and(|mut found| found.next().is_some())
+}
+
+#[test]
+fn a_crash_at_any_step_of_a_swap_leaves_every_file_once_and_is_put_back() {
+    for step in 1..=3 {
+        crash_after(&["S [a].nes", "S [a2].nes"], step);
+    }
+}
+
+#[test]
+fn a_crash_at_any_step_of_a_ring_of_three_is_put_back() {
+    for step in 1..=4 {
+        crash_after(&["R [a].nes", "R [a2].nes", "R [a3].nes"], step);
+    }
+}
+
+#[test]
+fn a_game_changed_after_the_preview_stops_the_whole_ring_before_anything_moves() {
+    let lib = Ring::new(&["C [a].nes", "C [a2].nes"]);
+    let previews = lib.previews(&["C [a].nes", "C [a2].nes"]);
+    std::fs::write(lib.path("C [a2].nes"), "edited in between and longer").unwrap();
+    let before = lib.listing();
+    let why = lib.apply(&previews).unwrap_err();
+    assert!(why.contains("changed after it was checked"), "{why}");
+    assert_eq!(lib.listing(), before);
+    assert!(!note_path_exists(&lib));
+}
+
+#[test]
+fn a_ring_with_a_game_left_out_is_refused() {
+    let lib = Ring::new(&["L [a].nes", "L [a2].nes"]);
+    let previews = lib.previews(&["L [a].nes", "L [a2].nes"]);
+    let before = lib.listing();
+    let why = lib.apply(&previews[..1]).unwrap_err();
+    assert!(why.contains("must all be renamed together"), "{why}");
+    assert_eq!(lib.listing(), before);
+}
+
+#[test]
+fn a_playlist_that_names_a_game_of_the_ring_stops_it_before_anything_moves() {
+    let lib = Ring::new(&["P [a].nes", "P [a2].nes"]);
+    let previews = lib.previews(&["P [a].nes", "P [a2].nes"]);
+    std::fs::write(lib.path("P.m3u"), "P [a].nes\n").unwrap();
+    let before = lib.listing();
+    let why = lib.apply(&previews).unwrap_err();
+    assert!(why.contains("Nothing was changed"), "{why}");
+    assert_eq!(lib.listing(), before);
+    assert!(!note_path_exists(&lib));
+}
+
+#[test]
+fn a_preview_of_a_swap_is_never_applied_by_the_one_batch_apply() {
+    let lib = Ring::new(&["B [a].nes", "B [a2].nes"]);
+    let previews = lib.previews(&["B [a].nes", "B [a2].nes"]);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let before = lib.listing();
+    let why = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &AtomicBool::new(false),
+        &RetroArchSaveLocations::default(),
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(why.contains("swaps names"), "{why}");
+    assert_eq!(lib.listing(), before);
+}
+
+#[test]
+fn the_notes_of_rings_are_beside_the_journal_folder_not_in_it() {
+    let lib = Ring::new(&["N [a].nes", "N [a2].nes"]);
+    CRASH_AFTER.with(|crash| crash.set(Some(1)));
+    let _ = lib.apply(&lib.previews(&["N [a].nes", "N [a2].nes"]));
+    CRASH_AFTER.with(|crash| crash.set(None));
+    let (_, problems) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(note_folder(&lib.journal()).starts_with(lib.temp.path()));
+    assert_ne!(note_folder(&lib.journal()), lib.journal());
+}
+
+/// A swap and a ring of three in one folder, previewed as two rings.
+fn two_rings(lib: &Ring) -> Vec<GameRenamePreview> {
+    let mut previews = lib.previews_of(&["W [a].nes", "W [a2].nes"], "ring-one");
+    previews.extend(lib.previews_of(&["X [a].nes", "X [a2].nes", "X [a3].nes"], "ring-two"));
+    previews
+}
+
+const TWO_RINGS: [&str; 5] = [
+    "W [a].nes",
+    "W [a2].nes",
+    "X [a].nes",
+    "X [a2].nes",
+    "X [a3].nes",
+];
+
+#[test]
+fn rings_of_different_lengths_are_renamed_in_rounds_and_undone_with_one_undo() {
+    for (chunk, batches) in [(1000, 4), (1, 7)] {
+        let lib = Ring::new(&TWO_RINGS);
+        let before = lib.listing();
+        let ids = lib.apply_in_chunks(&two_rings(&lib), chunk).unwrap();
+        assert_eq!(ids.len(), batches, "chunk {chunk}");
+        let after = lib.listing();
+        assert_eq!(after.len(), 5, "no file lost, no name twice");
+        assert_eq!(after["W [a].nes"], "content of W [a2].nes");
+        assert_eq!(after["W [a2].nes"], "content of W [a].nes");
+        assert_eq!(after["X [a2].nes"], "content of X [a].nes");
+        assert_eq!(after["X [a].nes"], "content of X [a3].nes");
+        undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+        assert_eq!(lib.listing(), before, "chunk {chunk}");
+    }
+}
+
+#[test]
+fn a_crash_in_the_middle_of_two_rings_puts_every_name_back() {
+    for step in 1..=3 {
+        let lib = Ring::new(&TWO_RINGS);
+        let before = lib.listing();
+        let previews = two_rings(&lib);
+        CRASH_AFTER.with(|crash| crash.set(Some(step)));
+        let stopped = lib.apply(&previews);
+        CRASH_AFTER.with(|crash| crash.set(None));
+        assert!(stopped.is_err());
+        assert_eq!(lib.listing().len(), 5, "step {step}: every file once");
+        let settled = settle_unfinished(&lib.journal());
+        assert!(matches!(settled[..], [Settled::PutBack(_)]), "{settled:?}");
+        assert_eq!(lib.listing(), before, "step {step}");
+    }
+}
+
+#[test]
+fn a_ring_that_changed_is_left_out_and_the_other_ring_is_renamed() {
+    let lib = Ring::new(&TWO_RINGS);
+    let previews = two_rings(&lib);
+    std::fs::write(lib.path("X [a2].nes"), "edited, so a different file").unwrap();
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
+    let ok = |name: &str| {
+        applied
+            .results
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .is_some_and(|(_, result)| result.is_ok())
+    };
+    assert!(ok("W [a].nes") && ok("W [a2].nes"));
+    assert!(!ok("X [a].nes") && !ok("X [a2].nes") && !ok("X [a3].nes"));
+    let after = lib.listing();
+    assert_eq!(after["W [a2].nes"], "content of W [a].nes");
+    assert_eq!(after["X [a].nes"], "content of X [a].nes", "left as it was");
+    assert_eq!(applied.net_moves.len(), 2);
+}

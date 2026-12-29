@@ -1,0 +1,660 @@
+//! Games that must trade names: a catalogue gives each of several files the
+//! name another one wears now (an [a] and an [a2] numbered the other way
+//! round, and longer rings of the same kind). A one-file rename refuses each
+//! of them, because its new name is taken, although the file that holds it
+//! moves too.
+//!
+//! A ring of `k` files is renamed in `k + 1` ordinary one-file renames that
+//! pass through one free temporary name in the same folder:
+//!
+//! 1. the first file goes to the temporary name;
+//! 2. each other file, last first, takes the name just freed;
+//! 3. the first file leaves the temporary name for the name freed last.
+//!
+//! Every step is the ordinary rename (its own journal, its saves and sidecars
+//! following, a playlist that names the file refusing it) and every step
+//! carries the same [`RenameGroup`], so History shows the ring as one rename
+//! and one Undo puts every name back, last step first. Nothing is renamed
+//! unless every file of the ring could be renamed to a free name first (a
+//! dry run), and a step that fails puts back the steps before it.
+//!
+//! A note beside the journal folder is written before the first step and
+//! removed after the last one. After a crash it names a ring left part-way:
+//! [`settle_unfinished`] puts those names back through the group's Undo (or,
+//! when every step was done, only removes the note). An older EmuWiz that
+//! knows nothing of the note reads the journals as the ordinary group they
+//! are, so its Undo of the group works the same.
+
+use super::game_rename::{
+    ApprovalSurface, GameRenamePreview, RenameGroup, RetroArchSaveLocations,
+    apply_game_rename_batch_in_group, approve_preview, preview_game_rename, rename_group_of,
+    undo_rename_group,
+};
+use crate::Database;
+use crate::dat::rename_apply::model::TransactionState;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+/// A file as the preview saw it; a ring is renamed only while it is so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub modified: i64,
+}
+
+impl FileStamp {
+    /// The file at `path`, never following a link; `None` when it cannot be seen.
+    #[must_use]
+    pub fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.size(),
+            modified: meta.mtime(),
+        })
+    }
+}
+
+/// What a preview says of a game that belongs to a ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapRole {
+    /// Names the ring; equal for every file of it.
+    pub ring: String,
+    /// Place in the ring: file `i` takes the name file `i + 1` wears.
+    pub index: usize,
+    /// Files in the ring.
+    pub size: usize,
+    /// The file when it was previewed.
+    pub seen: FileStamp,
+}
+
+/// The rings among `wishes` (`(file, the path it is to have)`): the lists of
+/// indexes where each file's new path is the next file's path, the last one
+/// leading back to the first. Each ring starts at its smallest path.
+#[must_use]
+pub fn rings(wishes: &[(PathBuf, PathBuf)]) -> Vec<Vec<usize>> {
+    let place: HashMap<&Path, usize> = wishes
+        .iter()
+        .enumerate()
+        .map(|(index, (from, _))| (from.as_path(), index))
+        .collect();
+    let next: Vec<Option<usize>> = wishes
+        .iter()
+        .map(|(from, to)| place.get(to.as_path()).copied().filter(|_| from != to))
+        .collect();
+    // 0 = not looked at, 1 = on the path being followed, 2 = settled.
+    let mut mark = vec![0_u8; wishes.len()];
+    let mut found = Vec::new();
+    for start in 0..wishes.len() {
+        if mark[start] != 0 {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut at = Some(start);
+        while let Some(index) = at {
+            match mark[index] {
+                0 => {
+                    mark[index] = 1;
+                    path.push(index);
+                    at = next[index];
+                }
+                1 => {
+                    let from = path.iter().position(|&seen| seen == index).unwrap_or(0);
+                    let mut ring = path[from..].to_vec();
+                    if ring.len() > 1 {
+                        let first = (0..ring.len())
+                            .min_by_key(|&i| &wishes[ring[i]].0)
+                            .unwrap_or(0);
+                        ring.rotate_left(first);
+                        found.push(ring);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        for index in path {
+            mark[index] = 2;
+        }
+    }
+    found
+}
+
+/// The renames of a ring through `temporary`: `(path now, path after)` in the
+/// order they are made. `ring` holds `(file, the path it is to have)` with
+/// each new path the next file's path.
+#[must_use]
+pub fn steps(ring: &[(PathBuf, PathBuf)], temporary: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = vec![(ring[0].0.clone(), temporary.to_path_buf())];
+    for (from, to) in ring.iter().skip(1).rev() {
+        out.push((from.clone(), to.clone()));
+    }
+    out.push((temporary.to_path_buf(), ring[0].1.clone()));
+    out
+}
+
+/// A name no file has in `source`'s folder, for the step in the middle: the
+/// file's own name with a word added, and its own extension.
+fn free_name(source: &Path, word: &str) -> Option<PathBuf> {
+    let stem = source.file_stem()?.to_str()?;
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    (0..20).find_map(|attempt| {
+        let tag = if attempt == 0 {
+            String::new()
+        } else {
+            format!(" {attempt}")
+        };
+        let path = source.with_file_name(format!("{stem} ({word}{tag}){extension}"));
+        matches!(
+            std::fs::symlink_metadata(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+        .then_some(path)
+    })
+}
+
+/// The name a dry run gives a file to see whether it could be renamed at all.
+fn dry_run_name(source: &Path) -> Option<PathBuf> {
+    free_name(source, "swap check")
+}
+
+/// A preview of the file as part of a ring, or why it cannot be one. The
+/// preview is for the game's final name; applying it is only through the
+/// ring ([`apply_ring`]).
+///
+/// # Errors
+/// Why the file could not be renamed even to a free name.
+pub fn preview_in_ring(
+    database: &Database,
+    source: &Path,
+    destination: &Path,
+    role: SwapRole,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+) -> Result<GameRenamePreview, String> {
+    let check = dry_run_name(source).ok_or("No free name was found to check the swap.")?;
+    let name = check
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("The name is not text.")?;
+    let mut preview = preview_game_rename(database, source, name, generation, save_locations)?;
+    let new_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("The new name is not text.")?
+        .to_string();
+    preview.destination = destination.to_path_buf();
+    preview.new_file_name = new_name;
+    preview.notes.insert(
+        0,
+        format!(
+            "Swaps names with {} other game{} in this folder: each takes the name another has now. \
+             They are renamed together, and Undo puts every name back.",
+            role.size - 1,
+            if role.size == 2 { "" } else { "s" }
+        ),
+    );
+    preview.swap = Some(role);
+    Ok(preview)
+}
+
+/// What is written before a ring's first step.
+#[derive(Debug, Serialize, Deserialize)]
+struct Note {
+    version: u32,
+    group: String,
+    steps: usize,
+}
+
+/// Where the notes of rings under way for `journal_dir` live: beside it, so
+/// journal readers never see them.
+fn note_folder(journal_dir: &Path) -> PathBuf {
+    let name = journal_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "journal".into());
+    journal_dir.with_file_name(format!("{name}-swap-rings"))
+}
+
+fn note_path(journal_dir: &Path, group: &str) -> PathBuf {
+    note_folder(journal_dir).join(format!("{group}.json"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test stops the ring as a crash would after this many steps: nothing
+    /// is put back and the note stays.
+    static CRASH_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn new_group_id() -> String {
+    format!(
+        "swap-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    )
+}
+
+/// What [`apply_rings`] did.
+#[derive(Debug, Default)]
+pub struct Applied {
+    /// Each game's result: the id of the journal of its last step, or why its
+    /// ring was not renamed.
+    pub results: Vec<(PathBuf, Result<String, String>)>,
+    /// The ids of every journal written, in the order of the steps.
+    pub ids: Vec<String>,
+    /// Where each game ended up from where it began: what a list that names
+    /// the games is to be changed by (never the steps through the free name).
+    pub net_moves: BTreeMap<PathBuf, PathBuf>,
+}
+
+/// One rename of a run: which ring it is a step of.
+struct Hop {
+    ring: usize,
+    from: PathBuf,
+    to: PathBuf,
+}
+
+/// Renames rings (every file of each, in any order) as ordinary one-file
+/// renames of one group, all rings together: the first hop of every ring is
+/// made, then the second of every ring, and so on, each round in batches of
+/// at most `chunk` games of one library folder, so a long list takes as many
+/// batches as its longest ring needs, not one for each ring. A ring that is
+/// incomplete, or one of whose files changed since the preview, is left out
+/// and says why; a step that fails puts back every step made.
+///
+/// `after_batch` is told each journal's id as soon as its batch is made.
+pub fn apply_rings(
+    members: &[&GameRenamePreview],
+    database: &Database,
+    journal_dir: &Path,
+    save_locations: &RetroArchSaveLocations,
+    chunk: usize,
+    cancel: &AtomicBool,
+    after_batch: &mut dyn FnMut(&str),
+) -> Applied {
+    let mut out = Applied::default();
+    let mut by_ring: BTreeMap<String, Vec<&GameRenamePreview>> = BTreeMap::new();
+    for preview in members {
+        match &preview.swap {
+            Some(role) => by_ring.entry(role.ring.clone()).or_default().push(preview),
+            None => out.results.push((
+                preview.source.clone(),
+                Err("This game does not swap names. Nothing was changed.".into()),
+            )),
+        }
+    }
+    let mut rings: Vec<Vec<(PathBuf, PathBuf)>> = Vec::new();
+    for ring_members in by_ring.values() {
+        let refused = |out: &mut Applied, why: &str| {
+            for preview in ring_members {
+                out.results
+                    .push((preview.source.clone(), Err(why.to_string())));
+            }
+        };
+        let ring = match ring_of(ring_members) {
+            Ok(ring) => ring,
+            Err(why) => {
+                refused(&mut out, &why);
+                continue;
+            }
+        };
+        if let Some((preview, _)) = ring
+            .iter()
+            .find(|(preview, role)| FileStamp::of(&preview.source) != Some(role.seen))
+        {
+            refused(
+                &mut out,
+                &format!(
+                    "{} changed after it was checked, so none of the games that swap names with it was renamed. Check the names again. Nothing was changed.",
+                    preview.source.display()
+                ),
+            );
+            continue;
+        }
+        rings.push(
+            ring.iter()
+                .map(|(preview, _)| (preview.source.clone(), preview.destination.clone()))
+                .collect(),
+        );
+    }
+    // The hops of every ring, through a free name each.
+    let mut hops: Vec<Vec<Hop>> = Vec::new();
+    let mut taken_names: Vec<PathBuf> = Vec::new();
+    let mut ready: Vec<usize> = Vec::new();
+    for (number, wishes) in rings.iter().enumerate() {
+        let Some(temporary) =
+            free_name(&wishes[0].0, "swapping").filter(|name| !taken_names.contains(name))
+        else {
+            for (from, _) in wishes {
+                out.results.push((
+                    from.clone(),
+                    Err("No free name was found for the swap. Nothing was changed.".into()),
+                ));
+            }
+            continue;
+        };
+        taken_names.push(temporary.clone());
+        for (round, (from, to)) in steps(wishes, &temporary).into_iter().enumerate() {
+            if hops.len() <= round {
+                hops.push(Vec::new());
+            }
+            hops[round].push(Hop {
+                ring: number,
+                from,
+                to,
+            });
+        }
+        ready.push(number);
+    }
+    // The batches: a round's hops, by library folder, `chunk` at a time.
+    let mut roots: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut batches: Vec<Vec<&Hop>> = Vec::new();
+    for round in &hops {
+        let mut by_root: BTreeMap<PathBuf, Vec<&Hop>> = BTreeMap::new();
+        for hop in round {
+            let folder = hop.from.parent().map(Path::to_path_buf).unwrap_or_default();
+            let root = roots
+                .entry(folder)
+                .or_insert_with_key(|folder| {
+                    super::game_rename::owning_source_root(database, &folder.join("x"))
+                        .unwrap_or_else(|_| folder.clone())
+                })
+                .clone();
+            by_root.entry(root).or_default().push(hop);
+        }
+        for (_, list) in by_root {
+            batches.extend(list.chunks(chunk.max(1)).map(<[&Hop]>::to_vec));
+        }
+    }
+    if batches.is_empty() {
+        return out;
+    }
+    let group_id = new_group_id();
+    if let Err(why) = write_note(journal_dir, &group_id, batches.len()) {
+        for number in &ready {
+            for (from, _) in &rings[*number] {
+                out.results.push((from.clone(), Err(why.clone())));
+            }
+        }
+        return out;
+    }
+    let total = batches.len();
+    let mut last_of_ring: HashMap<usize, String> = HashMap::new();
+    for (number, batch) in batches.iter().enumerate() {
+        let made = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            Err("It was stopped.".to_string())
+        } else {
+            one_batch(
+                database,
+                journal_dir,
+                save_locations,
+                batch,
+                &RenameGroup {
+                    id: group_id.clone(),
+                    step: number + 1,
+                    of: total,
+                    games: ready.iter().map(|n| rings[*n].len()).sum(),
+                },
+            )
+        };
+        match made {
+            Ok(id) => {
+                after_batch(&id);
+                for hop in batch {
+                    last_of_ring.insert(hop.ring, id.clone());
+                }
+                out.ids.push(id);
+            }
+            Err(why) => {
+                let said = put_back(journal_dir, &group_id, &out.ids, &why);
+                out.ids.clear();
+                for number in &ready {
+                    for (from, _) in &rings[*number] {
+                        out.results.push((from.clone(), Err(said.clone())));
+                    }
+                }
+                return out;
+            }
+        }
+        #[cfg(test)]
+        if CRASH_AFTER.with(std::cell::Cell::get) == Some(number + 1) {
+            for number in &ready {
+                for (from, _) in &rings[*number] {
+                    out.results
+                        .push((from.clone(), Err("the program stopped".into())));
+                }
+            }
+            return out;
+        }
+    }
+    remove_note(journal_dir, &group_id);
+    for number in &ready {
+        let id = last_of_ring.get(number).cloned().unwrap_or_default();
+        for (from, to) in &rings[*number] {
+            out.results.push((from.clone(), Ok(id.clone())));
+            out.net_moves.insert(from.clone(), to.clone());
+        }
+    }
+    out
+}
+
+/// The members in ring order, each with its role.
+fn ring_of<'a>(
+    members: &[&'a GameRenamePreview],
+) -> Result<Vec<(&'a GameRenamePreview, SwapRole)>, String> {
+    let mut ring: Vec<(&GameRenamePreview, SwapRole)> = members
+        .iter()
+        .filter_map(|preview| preview.swap.clone().map(|role| (*preview, role)))
+        .collect();
+    ring.sort_by_key(|(_, role)| role.index);
+    let size = ring.first().map_or(0, |(_, role)| role.size);
+    let named_alike = ring
+        .iter()
+        .all(|(_, role)| role.ring == ring[0].1.ring && role.size == size);
+    let in_order = ring
+        .iter()
+        .enumerate()
+        .all(|(place, (_, role))| role.index == place);
+    if ring.len() != members.len()
+        || ring.len() < 2
+        || ring.len() != size
+        || !named_alike
+        || !in_order
+    {
+        return Err("The games that swap names must all be renamed together, and one of them is missing from this rename. Nothing was changed.".into());
+    }
+    let joined = (0..ring.len()).all(|i| {
+        let next = &ring[(i + 1) % ring.len()].0.source;
+        ring[i].0.destination == *next && ring[i].0.source.parent() == next.parent()
+    });
+    if !joined {
+        return Err(
+            "The games that swap names no longer match each other. Check the names again. Nothing was changed."
+                .into(),
+        );
+    }
+    Ok(ring)
+}
+
+fn one_batch(
+    database: &Database,
+    journal_dir: &Path,
+    save_locations: &RetroArchSaveLocations,
+    hops: &[&Hop],
+    group: &RenameGroup,
+) -> Result<String, String> {
+    let mut previews = Vec::with_capacity(hops.len());
+    for hop in hops {
+        let name = hop
+            .to
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("A new name is not text.")?;
+        previews.push(preview_game_rename(
+            database,
+            &hop.from,
+            name,
+            1,
+            save_locations,
+        )?);
+    }
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    apply_game_rename_batch_in_group(
+        &refs,
+        &approval,
+        database,
+        journal_dir,
+        &AtomicBool::new(false),
+        save_locations,
+        Some(group),
+    )
+    .map(|outcome| outcome.transaction.transaction_id)
+}
+
+/// Puts back the steps made, last first, and says how it went.
+fn put_back(journal_dir: &Path, group: &str, done: &[String], why: &str) -> String {
+    let never = AtomicBool::new(false);
+    let failed = done
+        .iter()
+        .rev()
+        .filter(|id| undo_rename_group_step(journal_dir, id, &never).is_err())
+        .count();
+    if failed == 0 {
+        remove_note(journal_dir, group);
+        format!("{why} The names it had changed were put back.")
+    } else {
+        format!(
+            "{why} Some names could not be put back: Undo this rename in History to restore every name."
+        )
+    }
+}
+
+/// Undoes one finished step of a ring on its own.
+fn undo_rename_group_step(
+    journal_dir: &Path,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    super::game_rename::undo_rename_by_id(journal_dir, id, cancel)
+}
+
+fn write_note(journal_dir: &Path, group: &str, steps: usize) -> Result<(), String> {
+    let note = Note {
+        version: 1,
+        group: group.to_string(),
+        steps,
+    };
+    let text = serde_json::to_string(&note).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(note_folder(journal_dir))
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            crate::atomic_write_text(&note_path(journal_dir, group), &text)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|error| {
+            format!(
+                "The swap was not started, because EmuWiz could not write down what it was going to do ({error}). Nothing was changed."
+            )
+        })
+}
+
+fn remove_note(journal_dir: &Path, group: &str) {
+    let path = note_path(journal_dir, group);
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("{}: {error}", path.display());
+    }
+}
+
+/// What [`settle_unfinished`] did with one ring left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settled {
+    /// Every step had been made: only the note was removed.
+    Finished(String),
+    /// The names were put back through the group's Undo.
+    PutBack(String),
+    /// Not yet: a step is still being recovered the ordinary way, or the
+    /// names could not all be put back (the words say which).
+    Waiting(String, String),
+}
+
+/// Settles every ring a crash left part-way, from its note and the journals:
+/// a ring whose steps were all made is finished; any other is put back by the
+/// group's Undo. A step caught in the middle is the ordinary recovery's to
+/// settle first, so the ring waits for it.
+pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(note_folder(journal_dir)) else {
+        return out;
+    };
+    let mut notes: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    notes.sort();
+    for path in notes {
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(note) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Note>(&bytes).ok())
+        else {
+            continue;
+        };
+        let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+        let parts: Vec<_> = journals
+            .iter()
+            .filter(|journal| rename_group_of(journal).is_some_and(|group| group.id == note.group))
+            .collect();
+        let in_flight = parts.iter().any(|part| {
+            matches!(
+                part.state,
+                TransactionState::Applying | TransactionState::RollingBack
+            )
+        });
+        if in_flight {
+            out.push(Settled::Waiting(
+                note.group,
+                "a step is still being recovered".into(),
+            ));
+            continue;
+        }
+        let applied = parts
+            .iter()
+            .filter(|part| part.state == TransactionState::Applied)
+            .count();
+        if parts.is_empty() {
+            remove_note(journal_dir, &note.group);
+            out.push(Settled::PutBack(note.group));
+        } else if applied == note.steps && parts.len() == note.steps {
+            remove_note(journal_dir, &note.group);
+            out.push(Settled::Finished(note.group));
+        } else {
+            let id = parts[0].transaction_id.clone();
+            match undo_rename_group(journal_dir, &id, &AtomicBool::new(false)) {
+                Ok(_) => {
+                    remove_note(journal_dir, &note.group);
+                    out.push(Settled::PutBack(note.group));
+                }
+                Err(why) => out.push(Settled::Waiting(note.group, why)),
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "swap_groups_tests.rs"]
+mod tests;

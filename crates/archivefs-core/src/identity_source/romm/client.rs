@@ -497,12 +497,32 @@ impl<'a, T: RommTransport> RommClient<'a, T> {
         with_files: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<RommRomPage, RommRequestError> {
+        self.roms_page_query(limit, offset, with_files, None, cancel)
+    }
+
+    /// [`Self::roms_page_detail`], optionally only the games RomM changed after
+    /// `updated_after` (`YYYY-MM-DDTHH:MM:SSZ`). A server that does not know the
+    /// filter ignores it and answers with the whole list, so a caller that
+    /// relies on it checks the answer's `total` against the unfiltered one.
+    pub fn roms_page_query(
+        &self,
+        limit: u32,
+        offset: u32,
+        with_files: bool,
+        updated_after: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RommRomPage, RommRequestError> {
         let limit = limit.clamp(1, MAX_PAGE_SIZE);
-        let path = if with_files {
-            format!("/api/roms?limit={limit}&offset={offset}&with_files=true")
-        } else {
-            format!("/api/roms?limit={limit}&offset={offset}")
-        };
+        let mut path = format!("/api/roms?limit={limit}&offset={offset}");
+        if let Some(after) = updated_after {
+            // Only digits, '-', 'T', ':' and 'Z' from our own formatter; the
+            // colons are escaped so no server has to guess.
+            path.push_str("&updated_after=");
+            path.push_str(&after.replace(':', "%3A"));
+        }
+        if with_files {
+            path.push_str("&with_files=true");
+        }
         // A page carrying per-file detail is the one shape that has been
         // observed to legitimately take minutes rather than milliseconds -
         // see [`DETAIL_REQUEST_TIMEOUT`]'s own reasoning. A page without file

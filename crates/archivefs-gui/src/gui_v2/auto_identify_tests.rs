@@ -1748,3 +1748,45 @@ fn a_finished_count_is_told_to_the_pages_once() {
     assert!(state.take_count_arrived(), "told when it ended");
     assert!(!state.take_count_arrived(), "once");
 }
+
+/// Owner r9: a count ran 82 s, then a quiet reload (folder names) that
+/// changed nothing it reads threw it away and it started again. A reload that
+/// finds the library files, lists and settings as they were when the running
+/// count began lets it run on; one after a write stops it holding.
+#[test]
+fn a_reload_during_a_count_that_changes_nothing_lets_it_run_on() {
+    fn files() -> Option<u64> {
+        Some(RUNNING_FILES.load(Ordering::SeqCst))
+    }
+    static RUNNING_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7);
+    let mut state = State {
+        library_state: files,
+        ..State::default()
+    };
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = wait.recv();
+        Ok(CollectionCounts::default())
+    });
+    let loading = Frame {
+        loading: true,
+        ..ready()
+    };
+    let loaded = state.library_loaded;
+    let t = t0 + FIRST_DELAY * 50;
+    state.tick(t, loading);
+    state.tick(t, ready());
+    assert!(!state.counts_stale, "the running count still holds");
+    assert!(state.counts_receiver.is_some(), "and runs on");
+    assert_eq!(state.library_loaded, loaded);
+    // Something wrote to the library meanwhile: the count no longer holds.
+    RUNNING_FILES.store(8, Ordering::SeqCst);
+    let t = t0 + FIRST_DELAY * 100;
+    state.tick(t, loading);
+    state.tick(t, ready());
+    assert!(state.counts_stale);
+    assert_eq!(state.library_loaded, loaded + 1);
+    let _ = release.send(());
+}

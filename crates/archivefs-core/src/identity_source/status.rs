@@ -39,6 +39,7 @@ struct CheckpointHeader {
 /// A resume point older than this is not used: the list has probably moved on.
 const CHECKPOINT_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
 
+use super::earlier_checksums::EarlierChecksums;
 use super::hashing::LocalHashCache;
 use super::matching::{IdentityGroup, LocalFileFacts, PathClaims, build_groups, match_record};
 use super::model::{ExternalIdentityRecord, IdentityImportCounts, IdentityProvider};
@@ -47,8 +48,10 @@ use super::romm::client::{RommClient, RommRequestError, RommTransport};
 use super::romm::config::{RommSourceConfig, ValidatedRommSource};
 use super::romm::import::{
     CheckpointView, ImportCheckpoint, ImportFailure, ImportOutcome, ImportPlan, ImportScope,
-    ResumeState, carry_file_detail, import_identity_planned,
+    ResumeState, carry_file_detail, import_identity_planned, import_identity_walk,
+    source_fingerprint,
 };
+use super::romm::updated::{OVERLAP_SECONDS, format_utc, newest_update};
 
 /// Where a source is in its lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -321,6 +324,16 @@ impl IdentitySourceApi {
         cache.sort_deterministically();
 
         let publishing = std::time::Instant::now();
+        // What RomM read at places this import no longer lists goes on its own
+        // file first: it is the only proof of what was there.
+        if let Ok(previous) = load_cache(&self.location, None)
+            && let Err(error) =
+                EarlierChecksums::of(&self.location).keep_before_replacing(&previous, &cache)
+        {
+            on_note(&format!(
+                "The checksums of files that have moved could not be kept: {error}"
+            ));
+        }
         let path = publish_cache(&self.location, &cache).map_err(ImportFailure::Publish)?;
         let timing = RefreshTiming {
             requests: timing.requests,
@@ -350,7 +363,181 @@ impl IdentitySourceApi {
             progress,
             adaptive,
             timing,
+            incremental: false,
+            changed_game_ids: Vec::new(),
         })
+    }
+
+    /// Reads only what RomM changed since the newest update the held list knows,
+    /// merges it into that list and publishes the result once.
+    ///
+    /// Every verdict already reached stays: only the records read again are
+    /// matched afresh. Two guards keep it honest. A server that ignores
+    /// `updated_after` would answer with everything, so the filtered total must
+    /// be smaller than the unfiltered one or nothing is read this way. And a
+    /// change filter cannot see a game removed from RomM, so when the server
+    /// lists fewer games than are held, that is said and the held games are not
+    /// dropped: a full refresh is what checks for removals.
+    pub fn refresh_changes_with_notes<T: RommTransport>(
+        &self,
+        request: RefreshRequest<'_, T>,
+        names_only: bool,
+        facts_for: impl FnMut(&ExternalIdentityRecord) -> LocalFileFacts,
+        on_progress: impl FnMut(super::romm::import::ImportProgress),
+        on_note: &mut dyn FnMut(&str),
+    ) -> Result<IncrementalRefresh, ImportFailure> {
+        let RefreshRequest {
+            source,
+            transport,
+            scope,
+            capability,
+            hashes,
+            page_size,
+            cancel,
+            import_timeout,
+        } = request;
+        let not_possible = |why: &str| Ok(IncrementalRefresh::NotPossible(why.to_string()));
+        if !matches!(scope, ImportScope::Full) {
+            return not_possible("only a whole list can be refreshed by its changes");
+        }
+        if let Some(reason) = capability.api.blocking_reason() {
+            return Err(ImportFailure::NotCapable { detail: reason });
+        }
+        let Ok(mut cache) = load_cache(&self.location, None) else {
+            return not_possible("there is no earlier list to start from");
+        };
+        if cache.server_id != source.server_id()
+            || cache.source_fingerprint != source_fingerprint(source)
+            || cache.records.is_empty()
+        {
+            return not_possible("the earlier list is from another server or other settings");
+        }
+        let Some(newest) = newest_update(&cache.records) else {
+            return not_possible("the earlier list carries no update times");
+        };
+        let after = format_utc(newest - OVERLAP_SECONDS);
+
+        // Two one-record questions settle whether the filter does anything.
+        let client = RommClient::new(source, transport);
+        let asking = std::time::Instant::now();
+        let unfiltered = client
+            .roms_page_query(1, 0, false, None, cancel)
+            .map_err(ImportFailure::Request)?
+            .total;
+        let narrowed = match client.roms_page_query(1, 0, false, Some(&after), cancel) {
+            Ok(page) => page.total,
+            // An older RomM that rejects the question outright is not an error
+            // of this refresh: the whole list is read instead.
+            Err(super::romm::client::RommRequestError::HttpStatus { .. }) => {
+                return not_possible("this RomM did not accept a question about what changed");
+            }
+            Err(error) => return Err(ImportFailure::Request(error)),
+        };
+        let probing = asking.elapsed().as_secs_f64();
+        if unfiltered > 1 && narrowed >= unfiltered {
+            return not_possible(
+                "RomM did not narrow its answer to what changed, so the whole list is read",
+            );
+        }
+
+        let mut outcome = import_identity_walk(
+            source,
+            transport,
+            ImportScope::Full,
+            capability,
+            page_size,
+            ImportPlan {
+                names_only,
+                resume: None,
+                on_checkpoint: None,
+            },
+            on_progress,
+            cancel,
+            import_timeout,
+            Some(&after),
+        )?;
+        let mut fresh = std::mem::take(&mut outcome.cache.records);
+        if names_only {
+            carry_file_detail(&mut fresh, &cache);
+        }
+        let changed_game_ids: Vec<String> = fresh
+            .iter()
+            .map(|record| record.provider_game_id.clone())
+            .collect();
+        let read_again: std::collections::HashSet<(String, Option<String>)> = fresh
+            .iter()
+            .map(|record| {
+                (
+                    record.provider_game_id.clone(),
+                    record.provider_file_id.clone(),
+                )
+            })
+            .collect();
+        cache.records.retain(|record| {
+            !read_again.contains(&(
+                record.provider_game_id.clone(),
+                record.provider_file_id.clone(),
+            ))
+        });
+        let kept = cache.records.len();
+        cache.records.extend(fresh);
+        super::matching::match_from(&mut cache.records, kept, hashes, facts_for, cancel)
+            .map_err(|_| ImportFailure::Cancelled)?;
+        cache.platforms = outcome.cache.platforms;
+        cache.server_version = outcome.cache.server_version;
+        cache.imported_at_unix_seconds = outcome.cache.imported_at_unix_seconds;
+        cache.server_reported_total = Some(unfiltered);
+        for hash in outcome.cache.rejected_hashes {
+            if !cache.rejected_hashes.contains(&hash) {
+                cache.rejected_hashes.push(hash);
+            }
+        }
+        for platform in outcome.cache.unknown_platforms {
+            if !cache.unknown_platforms.contains(&platform) {
+                cache.unknown_platforms.push(platform);
+            }
+        }
+        cache.sort_deterministically();
+
+        let held = cache.records.len() as u64;
+        if unfiltered < held {
+            on_note(&format!(
+                "RomM now lists {unfiltered} games and {held} are held here, so some may have been \
+                 removed from RomM. A full refresh checks for that; nothing was dropped."
+            ));
+        }
+        on_note(&format!(
+            "Read only what RomM changed: {} game(s) were read again of {unfiltered}.",
+            changed_game_ids.len()
+        ));
+
+        let publishing = std::time::Instant::now();
+        let path = publish_cache(&self.location, &cache).map_err(ImportFailure::Publish)?;
+        let _ = super::cache::clean_temporary_files(&self.location);
+        let timing = RefreshTiming {
+            requests: outcome.timing.requests + 2,
+            records_fetched: outcome.timing.records_fetched,
+            records_written: cache.records.len(),
+            milliseconds_fetching: ((outcome.timing.seconds_fetching + probing) * 1000.0) as u64,
+            milliseconds_waiting: (outcome.timing.seconds_waiting * 1000.0) as u64,
+            milliseconds_writing: (publishing.elapsed().as_secs_f64() * 1000.0) as u64,
+        };
+        log::info!(target: "romm_timing", "{} incremental=true", timing.log_line());
+        Ok(IncrementalRefresh::Done(Box::new(RefreshSummary {
+            cache_path: path,
+            counts: cache.counts(),
+            platforms: cache.platforms.len(),
+            records: cache.records.len(),
+            invalid_hashes: outcome.normalisation.rejected_hashes.len(),
+            unknown_platforms: outcome.normalisation.unknown_platforms.len(),
+            game_information_failed: outcome.normalisation.skipped_records,
+            groups: build_groups(&cache.records),
+            progress: outcome.progress,
+            adaptive: outcome.adaptive,
+            timing,
+            incremental: true,
+            changed_game_ids,
+        })))
     }
 
     pub(crate) fn checkpoint_path(&self) -> PathBuf {
@@ -683,6 +870,22 @@ pub struct RefreshSummary {
     pub adaptive: super::romm::import::AdaptivePagination,
     /// What the refresh cost, as it was logged.
     pub timing: RefreshTiming,
+    /// Whether only what RomM changed was read and merged into the list held.
+    pub incremental: bool,
+    /// The games that were read again, when `incremental`: the only ones whose
+    /// platform enrichment has anything new to say.
+    pub changed_game_ids: Vec<String>,
+}
+
+/// What asking for only the changes came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncrementalRefresh {
+    /// The changes were read and merged, and the list published.
+    Done(Box<RefreshSummary>),
+    /// Reading only the changes was not safe or not possible, and nothing was
+    /// changed: the reason, in a sentence, for the caller to say before it
+    /// reads the whole list instead.
+    NotPossible(String),
 }
 
 /// What one refresh cost, so a real refresh can be measured instead of guessed

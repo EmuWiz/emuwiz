@@ -260,6 +260,10 @@ pub(super) struct State {
     /// opt-in when the last count finished: a reload that finds the same state
     /// has changed nothing the count or the plans read.
     counted_key: Option<u64>,
+    /// [`Self::idle_key_now`] when the running count began: a reload that
+    /// finds the same lets it run on (owner r9: a finished 82 s count was
+    /// thrown away by a reload that changed nothing it reads).
+    counting_key: Option<u64>,
     /// Reads the library's current state; replaced by tests.
     library_state: fn() -> Option<u64>,
     /// Tests of the window set a count without making one.
@@ -303,6 +307,7 @@ impl Default for State {
             pass_began: false,
             idle_key: None,
             counted_key: None,
+            counting_key: None,
             library_state: library_state_now,
             gaming: None,
             beside: None,
@@ -474,11 +479,15 @@ impl State {
                         && self.counts_receiver.is_none()
                         && self.counted_key.is_some()
                         && self.counted_key == now_key)
+                    || (self.counts_receiver.is_some()
+                        && !self.counts_stale
+                        && self.counting_key.is_some()
+                        && self.counting_key == now_key)
                 {
                     // Reloaded, but nothing a pass or a count reads has
-                    // changed since a pass found nothing left to do, or since
-                    // the last count: it is not counted again, and the plans
-                    // made from it stay.
+                    // changed since a pass found nothing left to do, since
+                    // the last count or since the running count began: it
+                    // is not counted again, and the plans made from it stay.
                     self.was_loading = frame.loading;
                     return;
                 }
@@ -809,6 +818,7 @@ impl State {
         self.counts_cancel = Some(cancel.clone());
         self.counts_receiver = Some(receiver);
         self.counts_stale = false;
+        self.counting_key = self.idle_key_now();
         self.counting_lists = (self.lists_changed, self.library_loaded);
         let progress = Arc::new(AtomicU64::new(0));
         self.counts_progress = progress.clone();

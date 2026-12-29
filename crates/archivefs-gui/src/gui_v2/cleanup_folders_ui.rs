@@ -27,6 +27,8 @@ enum Stage {
     Confirm,
     /// "Clean Up Everything": what is certain only, all of it at once.
     ConfirmEverything,
+    /// The old records that hold nothing, of the folders ticked for it.
+    ConfirmEmptyRecords,
     Working,
     Done(FolderCleanup),
     Undone(FolderUndo),
@@ -59,6 +61,8 @@ struct State {
     /// Opened with "Clean Up Everything": its counts are shown to confirm as
     /// soon as the look is done.
     everything_first: bool,
+    /// Folders whose empty old records are ticked for removal.
+    empty_records: BTreeSet<PathBuf>,
 }
 
 thread_local! {
@@ -85,6 +89,7 @@ impl State {
             everywhere: false,
             everything_empty: false,
             everything_first: false,
+            empty_records: BTreeSet::new(),
         }
     }
 }
@@ -277,6 +282,33 @@ fn clean_everything(state: &mut State, ctx: &egui::Context) {
     });
 }
 
+/// Removes the empty old records of the ticked folders, after the question.
+fn remove_empty_records(state: &mut State, ctx: &egui::Context) {
+    let Some(list) = state.list.clone() else {
+        return;
+    };
+    let chosen = state.empty_records.clone();
+    state.stage = Stage::Working;
+    start(state, ctx, move |cancel, say| {
+        let result = (|| {
+            let places = Places::live()?;
+            let mut db = archivefs_core::Database::open_existing(database_path()?)
+                .map_err(|e| e.to_string())?;
+            backend::retire_empty_records(
+                &mut db,
+                &gate(),
+                &places,
+                &list,
+                &chosen,
+                &mut |p| say(Msg::Progress(p)),
+                &cancel,
+            )
+            .map_err(|e| e.to_string())
+        })();
+        say(Msg::Cleaned(result));
+    });
+}
+
 /// The entries of Clean Up Library with their counts, before anything is
 /// pressed.
 fn everything_card(ui: &mut egui::Ui, totals: &backend::EverythingTotals, empty: &mut bool) {
@@ -457,6 +489,8 @@ fn poll(state: &mut State) {
                     std::mem::take(&mut state.everything_first),
                     &list.everything(state.everything_empty),
                 );
+                state.empty_records =
+                    super::cleanup_empty_records_ui::ticked_first(&list.empty_records);
                 state.list = Some(list);
                 state.job = None;
             }
@@ -538,6 +572,12 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ui,
                         &list.everything(state.everything_empty),
                         &mut state.everything_empty,
+                    );
+                    ui.add_space(6.0);
+                    super::cleanup_empty_records_ui::card(
+                        ui,
+                        &list.empty_records,
+                        &mut state.empty_records,
                     );
                     ui.add_space(6.0);
                     super::cleanup_duplicates_ui::card(ui);
@@ -672,6 +712,15 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     ui.add_space(6.0);
                     ui.strong(NO_FILES);
                 }
+                Stage::ConfirmEmptyRecords => {
+                    if let Some(list) = state.list.as_ref() {
+                        super::cleanup_empty_records_ui::confirm(
+                            ui,
+                            &list.empty_records,
+                            &state.empty_records,
+                        );
+                    }
+                }
                 Stage::Working => {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -737,6 +786,13 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         if everything_button(ui, &list.everything(state.everything_empty)) {
                             next = Some(Stage::ConfirmEverything);
                         }
+                        if super::cleanup_empty_records_ui::button(
+                            ui,
+                            &list.empty_records,
+                            &state.empty_records,
+                        ) {
+                            next = Some(Stage::ConfirmEmptyRecords);
+                        }
                         let folders = list.totals(&state.chosen).folders;
                         if ui
                             .add_enabled(
@@ -777,6 +833,14 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     Stage::ConfirmEverything => {
                         if ui.button("Clean Up Everything").clicked() {
                             action = Some(clean_everything);
+                        }
+                        if ui.button("Back").clicked() {
+                            next = Some(Stage::List);
+                        }
+                    }
+                    Stage::ConfirmEmptyRecords => {
+                        if ui.button("Remove the old records").clicked() {
+                            action = Some(remove_empty_records);
                         }
                         if ui.button("Back").clicked() {
                             next = Some(Stage::List);

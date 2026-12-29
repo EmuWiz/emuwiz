@@ -20,8 +20,7 @@ use super::sources::audit_run::{
     DatAuditOutcome, DatAuditProgress, DatAuditRequest, run_dat_audit_with_targets,
 };
 use super::sources::audit_targets::{
-    AuditTargets, CatalogueAuditTargets, RemoteCount, RemoteFiles, catalogue_audit_targets_with,
-    read_volume,
+    AuditTargets, CatalogueAuditTargets, RemoteCount, RemoteFiles, read_volume,
 };
 use crate::Database;
 use crate::database::PersistedArchive;
@@ -1849,7 +1848,7 @@ impl VerificationPreview {
                         )
                     })
                 {
-                    archive_not_read(&archive.completion)
+                    archive_not_read(path, archive)
                 } else if let Some(why) = arcade_machine_set_reason(&outcome, archive) {
                     why
                 } else if super::library_identity_projection::only_exact_members(archive) {
@@ -2005,16 +2004,77 @@ fn reads_through(path: &Path, cancel: &AtomicBool) -> Result<Option<&'static str
     }
 }
 
-/// Why an archive has no result, in the words the list of games shows.
-fn archive_not_read(completion: &super::archive::ArchivePassCompletion) -> String {
-    use super::archive::{ArchivePassCompletion, ArchivePassStopReason};
+/// The file is shorter than its own header or directory says.
+pub const INCOMPLETE_DOWNLOAD: &str = "Incomplete: the end of the file that lists its contents is missing or shorter than its header says, as when a download did not finish or a copy was cut short. Nothing was changed";
+/// It could not be unpacked, and it is as long as it says.
+pub const DAMAGED_ARCHIVE: &str = "Damaged: its list of contents is intact, but a file inside could not be unpacked. Nothing was changed";
+/// A kind of archive or packing EmuWiz does not read.
+pub const UNSUPPORTED_FORMAT: &str =
+    "Not supported: it is encrypted or packed in a way EmuWiz does not read";
+
+/// Why an archive has no result, in the words the list of games shows, once
+/// [`read_failed`] has found that the reading itself was not the cause (a
+/// drive that stopped answering, a timeout, a file that changed: those are
+/// the temporary read failures). The owner's other three cases are kept apart
+/// here (2026-12-29): incomplete, damaged, not supported. Whether a file is shorter than it says
+/// is the one test of [`crate::package_kind::is_shorter_than_it_says`]; it
+/// cannot tell a ZIP cut short from one damaged at its end, and it is only
+/// asked once the unpacking has failed.
+fn archive_not_read(path: &Path, archive: &super::sources::audit_run::DatArchiveAudit) -> String {
+    use super::archive::{
+        ArchiveMemberStatus as Member, ArchivePassCompletion, ArchivePassStopReason as Stop,
+    };
     let too_many = super::archive::limits::too_many_files();
-    match completion {
-        ArchivePassCompletion::Incomplete {
-            reason: ArchivePassStopReason::SourceError { detail },
-        } if *detail == too_many => too_many,
-        _ => "Archive content was unreadable, unsupported or incompletely inspected".into(),
+    let reason = match &archive.completion {
+        ArchivePassCompletion::Incomplete { reason } => Some(reason),
+        ArchivePassCompletion::Complete => None,
+    };
+    if let Some(Stop::SourceError { detail }) = reason
+        && *detail == too_many
+    {
+        return too_many;
     }
+    if crate::package_kind::is_shorter_than_it_says(path) {
+        return INCOMPLETE_DOWNLOAD.into();
+    }
+    let unsupported_member = archive.members.iter().any(|member| {
+        matches!(
+            member.evidence.status,
+            Member::Encrypted | Member::UnsupportedCodec { .. }
+        )
+    });
+    let unsupported_source = matches!(
+        reason,
+        Some(Stop::SourceError { detail })
+            if detail.starts_with("Encrypted") || detail.starts_with("Unsupported")
+    ) || matches!(
+        reason,
+        Some(Stop::MemberRefused {
+            status: Member::Encrypted | Member::UnsupportedCodec { .. },
+            ..
+        })
+    );
+    if unsupported_member || unsupported_source {
+        return UNSUPPORTED_FORMAT.into();
+    }
+    let corrupt_member = archive
+        .members
+        .iter()
+        .any(|member| matches!(member.evidence.status, Member::Corrupt { .. }));
+    let corrupt_source = matches!(
+        reason,
+        Some(Stop::SourceError { detail }) if detail.starts_with("Corrupt")
+    ) || matches!(
+        reason,
+        Some(Stop::MemberRefused {
+            status: Member::Corrupt { .. },
+            ..
+        })
+    );
+    if corrupt_member || corrupt_source {
+        return DAMAGED_ARCHIVE.into();
+    }
+    "Archive content was unreadable, unsupported or incompletely inspected".into()
 }
 
 #[cfg(test)]

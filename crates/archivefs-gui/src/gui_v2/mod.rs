@@ -114,6 +114,7 @@ mod untested_leads_view;
 mod waiting_settings;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 mod cleanup_duplicates_ui;
+mod cleanup_empty_records_ui;
 mod cleanup_folders_ui;
 mod cleanup_window;
 pub(crate) mod launch_readiness_summary;
@@ -335,6 +336,10 @@ use activity::Activity;
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
 /// Most worker messages taken in one frame.
 const EVENTS_A_FRAME: usize = 32;
+/// New games and identification wait this long at most for artwork to be
+/// prepared. Normally it is done far sooner; a drive that never answers must
+/// not hold them up until EmuWiz is restarted.
+const ARTWORK_HOLDS_OTHERS_FOR: Duration = Duration::from_secs(5 * 60);
 /// Shown once the artwork index worker has stopped; it cannot restart.
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
@@ -2461,6 +2466,8 @@ impl App {
         let id = self
             .activity
             .queue(label, Route::Section(Section::Artwork), false);
+        self.activity
+            .library_work_at_most(id, ARTWORK_HOLDS_OTHERS_FOR);
         self.activity.start(id);
         if self.artwork.index_unavailable() {
             self.activity.finish(
@@ -4732,11 +4739,18 @@ impl App {
         if !self.artwork.index_loading
             && let Some(id) = self.index_job.take()
         {
-            self.activity.finish(
-                id,
-                "Artwork locations checked. Pictures load only when you browse them.".into(),
-                None,
-            );
+            let (said, error) = if self.artwork.index_unavailable() {
+                (
+                    ARTWORK_STOPPED,
+                    Some("The artwork index worker stopped while it was working.".into()),
+                )
+            } else {
+                (
+                    "Artwork locations checked. Pictures load only when you browse them.",
+                    None,
+                )
+            };
+            self.activity.finish(id, said.into(), error);
         }
         if self
             .filter_dirty
