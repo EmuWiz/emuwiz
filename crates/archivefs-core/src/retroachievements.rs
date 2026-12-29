@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub mod lookup;
+
 pub const CACHE_FORMAT_VERSION: u32 = 1;
 pub const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_ACHIEVEMENTS: usize = 2_000;
