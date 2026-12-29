@@ -1212,20 +1212,6 @@ impl ReadinessSources<'_> {
                     Checked::Failed(why) => Some(why),
                     _ => None,
                 };
-                {
-                    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-                    let line = format!(
-                        "unverified lane: file={:?} hint={hint:?} verified_system={verified_system:?} prepared_copy={}",
-                        path.file_name(),
-                        prepared_copy.is_some()
-                    );
-                    if let Ok(mut last) = LAST.lock()
-                        && *last != line
-                    {
-                        log::info!("{line}");
-                        *last = line;
-                    }
-                }
                 match crate::emulator_setup::unverified_media::resolve(
                     prepared_copy
                         .as_ref()
