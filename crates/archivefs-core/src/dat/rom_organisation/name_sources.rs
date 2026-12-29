@@ -1055,9 +1055,11 @@ fn preview_by_rule_streaming_inner(
         // A game refused only because another game of this list wears the
         // name it would take may be part of a ring that trades names: kept
         // back until the whole list is known (see [`super::swap_groups`]).
-        let waits_for_a_ring = wanted.is_none()
-            && !with_folder
-            && taken_by_a_file(&game.path, proposed.as_ref(), &preview);
+        let waits_for_a_ring = if wanted.is_none() && !with_folder {
+            taken_by_a_file(&game.path, proposed.as_ref(), &preview)
+        } else {
+            None
+        };
         let row = RuleRow {
             source: game.path.clone(),
             title: game.title.clone(),
