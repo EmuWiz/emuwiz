@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+mod amiga_roms;
 mod information_viewer;
 pub(crate) use information_viewer::FirmwareNavigation;
 
@@ -50,6 +51,7 @@ pub(crate) struct BiosProjectionPageState {
     applied_setup: Option<AppliedBiosSetup>,
     doctor_refresh_requested: bool,
     information: information_viewer::FirmwareInformationViewer,
+    amiga_roms: amiga_roms::AmigaRoms,
     /// Set once the remembered folder has been asked for.
     asked: bool,
     /// The folder EmuWiz remembers, and whether it is there now.
@@ -83,6 +85,7 @@ impl BiosProjectionPageState {
             self.result.as_ref().map(|result| &result.inventory),
             self.inventory_generation,
         );
+        self.amiga_roms.show(ui);
         self.poll(ui.ctx());
         let picked = crate::widgets::folder_picker(ui, "BIOS folder", &mut self.master_root);
         let inspect = crate::widgets::action_button(

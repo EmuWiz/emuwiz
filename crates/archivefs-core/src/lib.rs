@@ -38,6 +38,7 @@ pub mod amiga_adz;
 pub mod amiga_cd_evidence;
 pub mod amiga_disk;
 pub mod amiga_game_readiness;
+pub mod amiga_system_rom;
 /// Bounded WHDLoad `.slave` discovery inside LHA/LZH archives, reusing the
 /// existing archive-member reader and WHDLoad slave parser.
 pub mod amiga_whdload_archive;
@@ -7339,6 +7340,9 @@ pub struct ArchiveScanDiscovery {
     /// replacement for them; call [`Self::skipped_files_truncated`] before
     /// presenting it as complete.
     pub skipped_files: Vec<SkippedFile>,
+    /// Zipped Amiga system ROMs met by the walk: firmware, so neither games
+    /// nor skipped files.
+    pub amiga_system_roms: usize,
     pub timings: ScanPhaseTimings,
     pub entries_seen: usize,
     /// The walk was stopped part-way (see [`ArchiveScanner::with_stop`]):
@@ -8202,6 +8206,7 @@ impl<'a> ArchiveScanner<'a> {
                     // or a cartridge header corroborates them, so one that was
                     // skipped was skipped for an ambiguous platform - not
                     // because the extension is unsupported.
+                    let system_rom = amiga_system_rom::recognise(&path).is_some();
                     let refused_sheet = extension
                         .as_deref()
                         .is_some_and(|e| disc_sheet_platform(&path, source_root, e).is_some());
@@ -8276,12 +8281,17 @@ impl<'a> ArchiveScanner<'a> {
                         discovery.skipped_unsupported_extension += 1;
                         SkipReason::UnsupportedExtension
                     };
-                    discovery.skip_reason_counts.record(reason);
+                    if system_rom {
+                        discovery.skipped_unsupported_extension -= 1;
+                        discovery.amiga_system_roms += 1;
+                    } else {
+                        discovery.skip_reason_counts.record(reason);
+                    }
                     // Bounded: the counters above always stay exact for the
                     // whole scan, but the retained detail list never grows
                     // past `MAX_RETAINED_SKIPPED_FILES` - see
                     // `ArchiveScanDiscovery::skipped_files_truncated`.
-                    if discovery.skipped_files.len() < MAX_RETAINED_SKIPPED_FILES {
+                    if !system_rom && discovery.skipped_files.len() < MAX_RETAINED_SKIPPED_FILES {
                         discovery.skipped_files.push(SkippedFile {
                             path: path.clone(),
                             reason,
@@ -8330,6 +8340,7 @@ impl<'a> ArchiveScanner<'a> {
                                 ingestion: None,
                                 non_archive_kind: Some(
                                     match reason {
+                                        _ if system_rom => amiga_system_rom::SCAN_KIND,
                                         SkipReason::UnsupportedExtension => "unsupported",
                                         SkipReason::InvalidContent => "invalid_content",
                                         SkipReason::UnsupportedVariant => "unsupported_variant",

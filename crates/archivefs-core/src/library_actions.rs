@@ -36,6 +36,8 @@ pub struct RescanReport {
     pub folders_not_read: Vec<(PathBuf, String)>,
     /// What was found instead of games, where the scan knows it.
     pub palm_data: Option<String>,
+    /// How many Amiga system ROMs were found: firmware, not games.
+    pub amiga_system_roms: usize,
     /// The files left out, each with one plain reason, as far as the scan
     /// kept them (at most `MAX_RETAINED_SKIPPED_FILES`). Only in memory, for
     /// this scan: a stored count has no list behind it.
@@ -118,6 +120,7 @@ impl RescanReport {
             unidentified,
             folders_not_read: summary.folder_errors.clone(),
             palm_data: palm_data_line(summary),
+            amiga_system_roms: summary.amiga_system_roms,
             left_out: summary.skipped_files.iter().map(LeftOutFile::of).collect(),
         }
     }
@@ -133,6 +136,7 @@ impl RescanReport {
         self.unidentified = self.unidentified.or(other.unidentified);
         self.folders_not_read.extend(other.folders_not_read);
         self.palm_data = self.palm_data.take().or(other.palm_data);
+        self.amiga_system_roms += other.amiga_system_roms;
         self.left_out.extend(other.left_out);
         self.left_out.truncate(crate::MAX_RETAINED_SKIPPED_FILES);
     }
@@ -140,10 +144,13 @@ impl RescanReport {
     /// One plain sentence for the result card, and what was found instead of
     /// games.
     pub fn headline(&self) -> String {
-        match &self.palm_data {
-            Some(palm) => format!("{} {palm}", self.result()),
-            None => self.result(),
+        let mut line = self.result();
+        let roms = crate::amiga_system_rom::scan_line(self.amiga_system_roms);
+        for more in self.palm_data.iter().chain(&roms) {
+            line.push(' ');
+            line.push_str(more);
         }
+        line
     }
 
     fn result(&self) -> String {

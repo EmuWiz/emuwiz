@@ -8900,6 +8900,7 @@ mod tests {
     #[test]
     fn library_scan_report_shows_each_stored_skip_reason_apart() {
         let summary = ScanPersistSummary {
+            amiga_system_roms: 0,
             changed_during_scan: Vec::new(),
             folder_links_not_followed: Vec::new(),
             system_folder_links_away: Vec::new(),

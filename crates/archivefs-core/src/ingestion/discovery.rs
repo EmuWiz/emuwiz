@@ -512,7 +512,7 @@ fn discover_source_inner(
 
     walk_source(root, |path| {
         if !consumed.contains(path) && extension_lowercase(path).as_deref() != Some("cue") {
-            items.push(discover_file(
+            let item = discover_file(
                 path,
                 root,
                 annotate,
@@ -520,7 +520,12 @@ fn discover_source_inner(
                 cache,
                 &mut archive_evidence,
                 &mut reuse,
-            ));
+            );
+            // Firmware is neither a game nor something that needs attention.
+            // Only a file nothing else recognised is opened to ask.
+            if item.skip_reason.is_none() || crate::amiga_system_rom::recognise(path).is_none() {
+                items.push(item);
+            }
         }
         Ok(())
     })?;

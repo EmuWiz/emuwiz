@@ -1842,6 +1842,7 @@ fn add_games_button_shows_only_for_the_true_first_run_empty_state() {
 #[test]
 fn gamer_view_first_scan_message_uses_plain_language() {
     let mut summary = ScanPersistSummary {
+        amiga_system_roms: 0,
         changed_during_scan: Vec::new(),
         folder_links_not_followed: Vec::new(),
         system_folder_links_away: Vec::new(),
