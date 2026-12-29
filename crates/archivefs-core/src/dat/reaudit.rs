@@ -858,6 +858,10 @@ pub fn plan_first_matching_in(
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
     scope: FirstMatchScope<'_>,
 ) -> Result<FirstMatchPlan, String> {
+    // Where planning spends its time, logged once at the end (owner r9: the
+    // count's planning took 90-150 s with nothing read from disk).
+    let mut spent = PlanTimes::default();
+    let began = std::time::Instant::now();
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
     let unlisted = db.saved_dat_unlisted_sources().map_err(|e| e.to_string())?;
@@ -873,10 +877,15 @@ pub fn plan_first_matching_in(
         .collect();
     let now_unix = crate::retroachievements::now_unix_seconds();
     let not_listed = db.catalogue_set_no_matches().map_err(|e| e.to_string())?;
+    spent.saved_rows = began.elapsed();
+    let at = std::time::Instant::now();
     let mut archives = db.load_archives().map_err(|e| e.to_string())?;
     archives.sort_by_key(|archive| archive.id);
+    spent.games_loaded = at.elapsed();
     let mut first = FirstMatchPlan::default();
+    let at = std::time::Instant::now();
     let old_locations = old_location_rows(&db, database_path, &archives)?;
+    spent.old_locations = at.elapsed();
     archives.retain(|archive| {
         let old = old_locations.contains(&archive.id);
         if old
@@ -925,6 +934,8 @@ pub fn plan_first_matching_in(
             wait((None, FirstMatchWait::SystemUnknown));
             continue;
         };
+        let at = std::time::Instant::now();
+        let fresh = !choice.contains_key(platform);
         let catalogue = choice.entry(platform).or_insert_with(|| {
             catalogues_for(
                 platform,
@@ -935,6 +946,9 @@ pub fn plan_first_matching_in(
                 scope.stop,
             )
         });
+        if fresh {
+            spent.catalogues += at.elapsed();
+        }
         // Borrowed: most games are skipped below, and a system can have many
         // catalogues.
         let Choice {
@@ -972,7 +986,10 @@ pub fn plan_first_matching_in(
         // location, not a game that needs a catalogue.
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
+        let at = std::time::Instant::now();
         let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
+        spent.looks += at.elapsed();
+        spent.looked += 1;
         if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
             wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
             continue;
@@ -982,7 +999,10 @@ pub fn plan_first_matching_in(
         // the lists hold floppy images only): it waits as 'no catalogue
         // available', with the import action, instead of costing a read.
         let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen));
-        if no_catalogue_lists_kind(&archive.absolute_path, kinds, notes) {
+        let at = std::time::Instant::now();
+        let kind_not_listed = no_catalogue_lists_kind(&archive.absolute_path, kinds, notes);
+        spent.kinds += at.elapsed();
+        if kind_not_listed {
             wait((Some(platform.to_string()), FirstMatchWait::KindNotListed));
             continue;
         }
@@ -1011,7 +1031,9 @@ pub fn plan_first_matching_in(
             || archive_mounts
                 .as_ref()
                 .is_some_and(|mounts| mounts.readable(&archive.absolute_path));
+        let at = std::time::Instant::now();
         let cost = remote_cost(&archive.absolute_path, include_remote);
+        spent.storage += at.elapsed();
         let remote = cost.is_some();
         let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
         if remote && !include_remote {
@@ -1082,7 +1104,52 @@ pub fn plan_first_matching_in(
     // A stop while the last system's catalogues were read left a reason that
     // is not true of them: no such plan is ever returned.
     unless_stopped(scope.stop)?;
+    spent.all = began.elapsed();
+    log::info!("first-match plan: {}", spent.words());
     Ok(first)
+}
+
+/// Where [`plan_first_matching_in`] spent its time (a log line only).
+#[derive(Default)]
+struct PlanTimes {
+    all: std::time::Duration,
+    saved_rows: std::time::Duration,
+    games_loaded: std::time::Duration,
+    old_locations: std::time::Duration,
+    catalogues: std::time::Duration,
+    looks: std::time::Duration,
+    looked: usize,
+    kinds: std::time::Duration,
+    storage: std::time::Duration,
+}
+
+impl PlanTimes {
+    fn words(&self) -> String {
+        let s = |d: std::time::Duration| format!("{:.1} s", d.as_secs_f64());
+        let rest = self.all.saturating_sub(
+            self.saved_rows
+                + self.games_loaded
+                + self.old_locations
+                + self.catalogues
+                + self.looks
+                + self.kinds
+                + self.storage,
+        );
+        format!(
+            "{} in all: saved results and notes {}, games loaded {}, old locations {}, catalogues chosen {}, \
+             files looked at {} ({} games), file kinds {}, storage kind {}, the rest {}",
+            s(self.all),
+            s(self.saved_rows),
+            s(self.games_loaded),
+            s(self.old_locations),
+            s(self.catalogues),
+            s(self.looks),
+            self.looked,
+            s(self.kinds),
+            s(self.storage),
+            s(rest)
+        )
+    }
 }
 
 /// The catalogue(s) first-time matching uses for one system.
