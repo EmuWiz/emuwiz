@@ -5553,6 +5553,15 @@ impl Archive {
                     identity.platform = Some(XBOX_PLATFORM.into());
                     identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                 }
+                // A PS3 folder also holds what a PS3 downloader fetched for
+                // the PSP and the Vita: the file's own header says so.
+                if kind == ArchiveKind::DirectGameImage
+                    && metadata.is_some()
+                    && let Some(platform) = other_sony_system(path, identity.platform.as_deref())
+                {
+                    identity.platform = Some(platform.into());
+                    identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+                }
                 // Folder and registry evidence outrank the header; the header
                 // only fills in a platform nothing else could name.
                 if kind == ArchiveKind::DirectGameImage
@@ -8391,7 +8400,12 @@ impl<'a> ArchiveScanner<'a> {
                 );
             }
             if let Some(platform) = game_marker
-                && let Some(game) = recognise_game_folder(&directory, platform)
+                && let Some(game) = recognise_game_folder(&directory, platform).or_else(|| {
+                    // The Vita lays its games out like the PS4.
+                    (platform == "PS4")
+                        .then(|| package_kind::vita_game_folder(&directory))
+                        .flatten()
+                })
             {
                 // One game: the folder itself. Nothing inside it is a game,
                 // and nothing below it is walked.
@@ -8691,6 +8705,7 @@ impl<'a> ArchiveScanner<'a> {
             if fingerprint.non_archive_kind.is_none()
                 && !platform_assignment_needs_re_evaluation(path, fingerprint)
                 && !row_predates_amiga_media_checks(path, source_root, fingerprint)
+                && !row_predates_sony_system_check(path, fingerprint)
                 && fingerprint.cache_version == SCAN_CACHE_VERSION
                 && fingerprint.scanner_version == SCANNER_VERSION
                 && fingerprint.parser_version == ARCHIVE_PARSER_VERSION
@@ -8914,6 +8929,38 @@ fn row_predates_amiga_media_checks(
                 && in_amiga_folder(path, source_root)
         }
         _ => false,
+    }
+}
+
+/// A file listed as PS3 by its folder alone may predate the check for PSP
+/// discs and Vita packages ([`other_sony_system`]). One that really is PS3 is
+/// looked at again on every scan, which costs a few small reads.
+fn row_predates_sony_system_check(path: &Path, fingerprint: &ScanFingerprint) -> bool {
+    fingerprint.platform.as_deref() == Some("PS3")
+        && fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity)
+        && path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("iso") || value.eq_ignore_ascii_case("pkg")
+            })
+}
+
+/// The PSP or the Vita, when a file its folder calls PS3 (or a package no
+/// folder names a system for) is really one of theirs: a disc with the PSP's
+/// own `UMD_DATA.BIN` and a verified disc ID, or a package whose header has
+/// the Vita content type and a Vita title ID.
+fn other_sony_system(path: &Path, platform: Option<&str>) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match (extension.as_str(), platform) {
+        ("iso", Some("PS3")) => game_identity::inspect_library_game_identity(path, Some("PSP"))
+            .verified_psp_disc_id()
+            .is_some()
+            .then_some("PSP"),
+        ("pkg", Some("PS3") | None) => {
+            package_kind::is_vita_package(path).then_some(package_kind::VITA)
+        }
+        _ => None,
     }
 }
 
