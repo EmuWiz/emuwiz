@@ -15,6 +15,9 @@ use archivefs_core::library_cleanup::{
 };
 use eframe::egui;
 
+#[path = "library_cleanup_ui/probable.rs"]
+mod probable;
+
 type Next = Box<dyn FnOnce(&mut State, &egui::Context)>;
 
 enum Stage {
@@ -23,6 +26,7 @@ enum Stage {
     Summary(CleanupSummary),
     Previewing,
     Confirm(CleanupPlan),
+    Review(probable::Review),
     Applying,
     Done(CleanupReceipt),
     Undoing,
@@ -33,6 +37,7 @@ enum Stage {
 enum Msg {
     Summary(Result<CleanupSummary, String>),
     Plan(Result<CleanupPlan, String>),
+    Probable(Result<Vec<backend::ProbableMatch>, String>),
     Progress(CleanupProgress),
     Applied(Result<CleanupReceipt, String>),
     Undone(Result<usize, String>),
@@ -223,6 +228,10 @@ fn poll(state: &mut State) {
                 state.stage = Stage::Confirm(plan);
                 state.job = None;
             }
+            Msg::Probable(Ok(matches)) => {
+                state.stage = Stage::Review(probable::Review::new(matches));
+                state.job = None;
+            }
             Msg::Progress(progress) => state.progress = Some(progress),
             Msg::Applied(Ok(receipt)) => {
                 set_last_receipt(Some(receipt.clone()));
@@ -238,6 +247,7 @@ fn poll(state: &mut State) {
             }
             Msg::Summary(Err(e))
             | Msg::Plan(Err(e))
+            | Msg::Probable(Err(e))
             | Msg::Applied(Err(e))
             | Msg::Undone(Err(e)) => {
                 state.stage = Stage::Failed(e);
@@ -373,8 +383,9 @@ fn show_in(state: &mut State, ctx: &egui::Context) -> bool {
                     super::cleanup_duplicates_ui::card(ui);
                     ui.add_space(8.0);
                 }
-                match &state.stage {
+                match &mut state.stage {
                     Stage::Closed => {}
+                    Stage::Review(review) => review.body(ui),
                     Stage::Summarising | Stage::Previewing | Stage::Undoing => {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -425,7 +436,7 @@ fn show_in(state: &mut State, ctx: &egui::Context) -> bool {
                     }
                 }
             });
-            parts.actions(ui, |ui| match &state.stage {
+            parts.actions(ui, |ui| match &mut state.stage {
                 Stage::Closed => {}
                 Stage::Summarising | Stage::Summary(_) => {
                     open_folders = folders_actions(ui);
@@ -447,6 +458,13 @@ fn show_in(state: &mut State, ctx: &egui::Context) -> bool {
                     if n > 0 && ui.button(format!("Clean up {n} records")).clicked() {
                         let plan = plan.clone();
                         next = Some(Box::new(move |s, c| apply(s, c, plan)));
+                    }
+                }
+                Stage::Review(review) => {
+                    // The first button leaves everything as it is.
+                    close |= ui.button("Keep them listed").clicked();
+                    if let Some(chosen) = review.actions(ui) {
+                        next = Some(Box::new(move |s, c| probable::combine(s, c, chosen)));
                     }
                 }
                 Stage::Applying => {
@@ -635,17 +653,8 @@ fn summary_actions(ui: &mut egui::Ui, summary: &CleanupSummary, next: &mut Optio
             preview(s, c, CleanupGroup::RelocatedClear)
         }));
     }
-    if summary.relocated.probable > 0
-        && ui
-            .button(format!(
-                "Review {} probable matches (not content-checked)",
-                summary.relocated.probable
-            ))
-            .clicked()
-    {
-        *next = Some(Box::new(move |s, c| {
-            preview(s, c, CleanupGroup::RelocatedProbable)
-        }));
+    if probable::offered(summary) && ui.button(probable::OPEN).clicked() {
+        *next = Some(Box::new(probable::open));
     }
     if let Some(last) = last_receipt()
         && ui.button("Undo the last clean-up").clicked()
@@ -658,9 +667,6 @@ fn confirm_body(ui: &mut egui::Ui, plan: &CleanupPlan) {
     ui.label(NEVER);
     ui.add_space(6.0);
     ui.strong("Review before anything changes");
-    if plan.group == CleanupGroup::RelocatedProbable {
-        ui.label("Probable matches: the file names, sizes and systems agree, but the contents were not checked. One backup is taken first, and History can undo this.");
-    }
     ui.label(format!(
         "{} records will be removed and {} combined with their new location. {} stay as they are.",
         plan.counts.remove, plan.counts.combine, plan.counts.keep

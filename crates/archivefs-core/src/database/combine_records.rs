@@ -72,6 +72,10 @@ pub struct CombinePair {
     /// EmuWiz's rename history moved the old path to the twin's path: the
     /// names differ, and the history is checked again when combining.
     pub renamed: bool,
+    /// The old record belongs to a folder taken out of EmuWiz, which no scan
+    /// looks at again, and the file was looked for just now: it is gone and
+    /// its folder answers. It then needs no missing mark of a scan.
+    pub seen_gone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +313,7 @@ fn still_a_pair(
     let (Some(old), Some(twin)) = (row(pair.old)?, row(pair.twin)?) else {
         return Err(stale("a record is gone"));
     };
-    if old.0.is_none() {
+    if old.0.is_none() && (!pair.seen_gone || old.3) {
         return Err(stale("an old record is no longer marked missing"));
     }
     if twin.0.is_some() {

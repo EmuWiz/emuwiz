@@ -504,9 +504,188 @@ fn pair_of(found: &relocation::Match) -> crate::database::combine_records::Combi
     crate::database::combine_records::CombinePair {
         old: found.old,
         twin: found.twin,
-        date_may_differ: found.basis == relocation::Basis::NameSizeSystem,
+        date_may_differ: matches!(
+            found.basis,
+            relocation::Basis::NameSizeSystem | relocation::Basis::NameSizeOnly
+        ),
         renamed: found.basis == relocation::Basis::RenamedByEmuWiz,
+        seen_gone: false,
     }
+}
+
+/// Which matches [`matches_now`] returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// By checksum or EmuWiz's own rename.
+    Proven,
+    /// By name, size and system.
+    Probable,
+    /// The probable ones and those whose systems differ: only for a person
+    /// who looks at them.
+    ForReview,
+}
+
+struct Current {
+    matches: Vec<relocation::Match>,
+    rows: Vec<relocation::Row>,
+    active: std::collections::HashSet<i64>,
+    roots: std::collections::HashMap<i64, PathBuf>,
+    /// Records of removed folders that no scan has marked missing.
+    unmarked: std::collections::HashSet<i64>,
+}
+
+/// The wanted matches from a fresh classification, without those on storage
+/// that is away and those whose two records disagree.
+fn matches_now(
+    db: &Database,
+    gate: &PathGate,
+    wanted: Wanted,
+    only: Option<&[i64]>,
+) -> Result<Current> {
+    let (mut rows, active, roots) = match only {
+        None => relocation::load_rows(db)?,
+        Some(ids) => relocation::load_rows_by_id(db, ids)?,
+    };
+    // No scan looks at a removed folder again, so its records may never have
+    // been marked missing. For a review they count as old records;
+    // `drop_unproven_removed` looks for each file and drops it when it, or
+    // its folder's answer, is there or not certain.
+    let mut unmarked = std::collections::HashSet::new();
+    if wanted == Wanted::ForReview {
+        for row in &mut rows {
+            if !row.missing && !row.installed && !active.contains(&row.source_id) {
+                row.missing = true;
+                unmarked.insert(row.id);
+            }
+        }
+    }
+    let renames = crate::catalogue_supersession::rename_history(db.path());
+    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
+    if wanted == Wanted::ForReview {
+        found.clear.append(&mut found.other_system);
+    }
+    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
+    let by_id: std::collections::HashMap<i64, &relocation::Row> =
+        rows.iter().map(|row| (row.id, row)).collect();
+    // A pair with either side on storage that is away is never offered.
+    let away: Vec<PathBuf> = crate::catalogue_health::storage_findings(db, gate)?
+        .into_iter()
+        .filter(|f| !matches!(f.state, FolderState::FolderGone | FolderState::FolderEmpty))
+        .map(|f| f.folder)
+        .collect();
+    let mut matches = Vec::new();
+    for found_match in found.clear {
+        let reachable = [found_match.old, found_match.twin].iter().all(|id| {
+            by_id
+                .get(id)
+                .is_some_and(|row| !away.iter().any(|folder| row.path.starts_with(folder)))
+        });
+        let proven = matches!(
+            found_match.basis,
+            relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz
+        );
+        if reachable
+            && proven == (wanted == Wanted::Proven)
+            && !db.combine_conflicts(pair_of(&found_match))?
+        {
+            matches.push(found_match);
+        }
+    }
+    Ok(Current {
+        matches,
+        rows,
+        active,
+        roots,
+        unmarked,
+    })
+}
+
+/// One old record that may be a game listed elsewhere now, for a person to
+/// judge. Name and size agree; the contents were never compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbableMatch {
+    pub old: i64,
+    pub old_path: PathBuf,
+    pub new_path: PathBuf,
+    pub size_bytes: u64,
+    /// Both records carry the same file date.
+    pub same_date: bool,
+    /// The systems as recorded. They are shown, never taken as agreement.
+    pub old_system: Option<String>,
+    pub new_system: Option<String>,
+    /// The game folder taken out of EmuWiz that the old record belongs to.
+    pub removed_folder: Option<PathBuf>,
+}
+
+/// Every match a person may look through, by old path. Reads only.
+pub fn probable_matches(db: &Database, gate: &PathGate) -> Result<Vec<ProbableMatch>> {
+    Ok(review_list(db, gate)?
+        .into_iter()
+        .map(|(shown, _)| shown)
+        .collect())
+}
+
+/// [`probable_matches`] with the pair each one stands for.
+fn review_list(
+    db: &Database,
+    gate: &PathGate,
+) -> Result<Vec<(ProbableMatch, crate::database::combine_records::CombinePair)>> {
+    let found = matches_now(db, gate, Wanted::ForReview, None)?;
+    let by_id: std::collections::HashMap<i64, &relocation::Row> =
+        found.rows.iter().map(|row| (row.id, row)).collect();
+    let mut out: Vec<_> = found
+        .matches
+        .iter()
+        .filter_map(|m| {
+            let (old, twin) = (by_id.get(&m.old)?, by_id.get(&m.twin)?);
+            let shown = ProbableMatch {
+                old: old.id,
+                old_path: old.path.clone(),
+                new_path: twin.path.clone(),
+                size_bytes: twin.size.unwrap_or(0),
+                same_date: old.modified.is_some() && old.modified == twin.modified,
+                old_system: old.platform.clone(),
+                new_system: twin.platform.clone(),
+                removed_folder: (!found.active.contains(&old.source_id))
+                    .then(|| found.roots.get(&old.source_id).cloned())
+                    .flatten(),
+            };
+            let mut pair = pair_of(m);
+            pair.seen_gone = found.unmarked.contains(&m.old);
+            Some((shown, pair))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.old_path.cmp(&b.0.old_path));
+    Ok(out)
+}
+
+/// Combines the old records in `chosen`, each picked by the person from
+/// [`probable_matches`], and no others: one verified backup, a receipt, Undo.
+/// Refuses when any of them no longer has the match that was shown.
+pub fn combine_chosen(
+    db: &mut Database,
+    chosen: &[ProbableMatch],
+    progress: &mut dyn FnMut(CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<CleanupReceipt> {
+    let picked: std::collections::HashMap<i64, &ProbableMatch> =
+        chosen.iter().map(|shown| (shown.old, shown)).collect();
+    let mut pairs: Vec<_> = review_list(db, &PathGate::new())?
+        .into_iter()
+        .filter(|(shown, _)| picked.get(&shown.old) == Some(&shown))
+        .map(|(_, pair)| pair)
+        .collect();
+    if pairs.len() != chosen.len() {
+        return Err(library_changed());
+    }
+    pairs.sort_by_key(|pair| (pair.old, pair.twin));
+    apply_pairs(db, &pairs, progress, cancel)
+}
+
+fn library_changed() -> ArchiveFsError {
+    ArchiveFsError::Config(
+        "The library changed since you looked. Nothing was changed; look again.".into(),
+    )
 }
 
 /// The pairs a group would combine, from a fresh classification, in a fixed
@@ -541,44 +720,17 @@ fn pairs_among(
                 .into(),
         ));
     }
-    let (rows, active, roots) = match only {
-        None => relocation::load_rows(db)?,
-        Some(ids) => relocation::load_rows_by_id(db, ids)?,
+    let wanted = match group {
+        CleanupGroup::RelocatedClear => Wanted::Proven,
+        _ => Wanted::Probable,
     };
-    let renames = crate::catalogue_supersession::rename_history(db.path());
-    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
-    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
+    let found = matches_now(db, gate, wanted, only)?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
-        rows.iter().map(|row| (row.id, row)).collect();
-    // A pair with either side on storage that is away is never offered.
-    let away: Vec<PathBuf> = crate::catalogue_health::storage_findings(db, gate)?
-        .into_iter()
-        .filter(|f| !matches!(f.state, FolderState::FolderGone | FolderState::FolderEmpty))
-        .map(|f| f.folder)
-        .collect();
-    found.clear.retain(|m| {
-        [m.old, m.twin].iter().all(|id| {
-            by_id
-                .get(id)
-                .is_some_and(|row| !away.iter().any(|folder| row.path.starts_with(folder)))
-        })
-    });
-    let wanted_checked = group == CleanupGroup::RelocatedClear;
-    let mut kept = Vec::new();
-    for found_match in std::mem::take(&mut found.clear) {
-        let proven = matches!(
-            found_match.basis,
-            relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz
-        );
-        if proven == wanted_checked && !db.combine_conflicts(pair_of(&found_match))? {
-            kept.push(found_match);
-        }
-    }
-    found.clear = kept;
-    let mut pairs: Vec<Pair> = found.clear.iter().map(pair_of).collect();
+        found.rows.iter().map(|row| (row.id, row)).collect();
+    let mut pairs: Vec<Pair> = found.matches.iter().map(pair_of).collect();
     pairs.sort_by_key(|p| (p.old, p.twin));
     let sample = found
-        .clear
+        .matches
         .iter()
         .take(SAMPLE_PAIRS)
         .filter_map(|pair| {
@@ -644,10 +796,18 @@ pub fn apply_cleanup(
 ) -> Result<CleanupReceipt> {
     let (pairs, _) = pairs_for(db, &PathGate::new(), plan.group)?;
     if token_of(&pairs) != plan.token {
-        return Err(ArchiveFsError::Config(
-            "The library changed since you looked. Nothing was changed; look again.".into(),
-        ));
+        return Err(library_changed());
     }
+    apply_pairs(db, &pairs, progress, cancel)
+}
+
+/// One verified backup, then the pairs in batches.
+fn apply_pairs(
+    db: &mut Database,
+    pairs: &[crate::database::combine_records::CombinePair],
+    progress: &mut dyn FnMut(CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<CleanupReceipt> {
     if pairs.is_empty() {
         return Err(ArchiveFsError::Config(
             "There is nothing to combine. Nothing was changed.".into(),
@@ -660,7 +820,7 @@ pub fn apply_cleanup(
     });
     let backup = crate::database::create_verified_library_backup(db.path(), "clean-up")?;
     let result = db.combine_records(
-        &pairs,
+        pairs,
         &backup.backup_path,
         &mut |done, total| {
             progress(CleanupProgress {

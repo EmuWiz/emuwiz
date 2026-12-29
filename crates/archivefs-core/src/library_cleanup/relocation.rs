@@ -53,6 +53,9 @@ pub enum Basis {
     NameSizeDate,
     /// File name, size and platform equal and only one twin; dates differ.
     NameSizeSystem,
+    /// File name and size equal and only one twin, but the systems differ or
+    /// one is not known. Only ever shown for a person to decide.
+    NameSizeOnly,
     /// EmuWiz's own rename history moved this file to the twin's path, and
     /// the sizes agree. Proof of a move, not of the content.
     RenamedByEmuWiz,
@@ -67,6 +70,9 @@ impl Basis {
             }
             Self::NameSizeSystem => {
                 "probable: same file name, size and system (dates differ), not content-checked"
+            }
+            Self::NameSizeOnly => {
+                "same file name and size, but not the same system; not content-checked"
             }
             Self::RenamedByEmuWiz => "moved: EmuWiz's own rename history records the move",
         }
@@ -88,6 +94,9 @@ pub struct Relocation {
     pub ambiguous: Vec<(i64, Vec<i64>)>,
     /// Old record and its twins found by name and size only.
     pub name_size_only: Vec<(i64, Vec<i64>)>,
+    /// One twin by name and size whose system differs or is not known. The
+    /// ones of a folder still in the library are in the two lists above too.
+    pub other_system: Vec<Match>,
     /// Old records with no twin; nothing is done to them.
     pub no_twin: Vec<i64>,
     /// Pairs a stored checksum shows to be different files.
@@ -224,6 +233,15 @@ pub fn classify_with_renames(
             ids.sort_unstable();
             ids
         };
+        if let [only] = viable.as_slice()
+            && !same_system(old, only)
+        {
+            out.other_system.push(Match {
+                old: old.id,
+                twin: only.id,
+                basis: Basis::NameSizeOnly,
+            });
+        }
         match dated.as_slice() {
             [] => match viable.as_slice() {
                 [only] if same_system(old, only) => out.clear.push(Match {
@@ -457,5 +475,23 @@ mod tests {
         let found = classify(&[gone, twin, row(3, "/g/x/A.gb", true)], &active());
         assert_eq!(found.no_twin, [3]);
         assert!(found.clear.is_empty() && found.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn a_removed_folders_game_with_one_match_of_another_system_is_only_for_review() {
+        let mut old = row(1, "/gone/snes/A.zip", true);
+        old.source_id = 9;
+        old.platform = Some("SNES".into());
+        let mut twin = row(2, "/g/gb/A.zip", false);
+        twin.platform = Some("GB".into());
+        let found = classify(&[old.clone(), twin.clone()], &active());
+        assert_eq!(found.other_system.len(), 1);
+        assert_eq!(found.other_system[0].basis, Basis::NameSizeOnly);
+        assert!(found.clear.is_empty() && found.ambiguous.is_empty());
+        let mut second = twin.clone();
+        second.id = 3;
+        second.path = PathBuf::from("/g/other/A.zip");
+        let found = classify(&[old, twin, second], &active());
+        assert!(found.other_system.is_empty(), "several matches: nothing");
     }
 }

@@ -528,3 +528,119 @@ fn a_game_emuwiz_renamed_is_offered_as_a_proven_move_and_checked_again_when_comb
     assert!(apply_cleanup(&mut db, &plan, &mut |_| {}, &cancel).is_err());
     assert_eq!(count(&db), 3);
 }
+
+/// Only what the person picked is combined; a system that differs is shown
+/// and stays out of every count and group that acts by itself.
+#[test]
+fn only_picked_probable_matches_are_combined_and_other_systems_are_only_shown() {
+    let (_dir, mut db, _games) = renamed_folder_library();
+    let cancel = AtomicBool::new(false);
+    let gate = PathGate::new();
+    let first_old = "(SELECT min(id) FROM archives WHERE last_verified_missing_at IS NOT NULL)";
+    db.connection_for_tests()
+        .execute_batch(&format!(
+            "UPDATE platform_assignments SET platform='gbc' WHERE archive_id={first_old}"
+        ))
+        .unwrap();
+    let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+    assert_eq!(summary.relocated.probable, 7);
+    let shown = probable_matches(&db, &gate).unwrap();
+    assert_eq!(shown.len(), 8);
+    let differs: Vec<_> = shown
+        .iter()
+        .filter(|m| m.old_system != m.new_system)
+        .collect();
+    assert_eq!(differs.len(), 1);
+    assert_eq!(differs[0].old_system.as_deref(), Some("gbc"));
+    assert_eq!(differs[0].new_system.as_deref(), Some("gb"));
+    assert_eq!(differs[0].removed_folder, None);
+    let proven = preview_cleanup(&db, &gate, CleanupGroup::RelocatedClear, &cancel).unwrap();
+    assert_eq!(proven.counts.combine, 0);
+
+    let records = |db: &Database| -> i64 {
+        db.connection_for_tests()
+            .query_row("SELECT count(*) FROM archives", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = records(&db);
+    let picked = [differs[0].clone(), shown[7].clone()];
+    let mut stale = picked.clone();
+    stale[0].new_path = "/elsewhere/game.zip".into();
+    assert!(combine_chosen(&mut db, &stale, &mut |_| {}, &cancel).is_err());
+    assert!(combine_chosen(&mut db, &[], &mut |_| {}, &cancel).is_err());
+    assert_eq!(records(&db), before);
+
+    let receipt = combine_chosen(&mut db, &picked, &mut |_| {}, &cancel).unwrap();
+    assert_eq!((receipt.merged, records(&db)), (2, before - 2));
+    let left = probable_matches(&db, &gate).unwrap();
+    assert_eq!(left.len(), 6);
+    assert!(left.iter().all(|m| picked.iter().all(|p| p.old != m.old)));
+    undo_cleanup(&mut db, &receipt, &cancel).unwrap();
+    assert_eq!(probable_matches(&db, &gate).unwrap(), shown);
+}
+
+/// No scan looks at a removed folder again: its records are found by looking
+/// for the files, offered only while the folder answers and they are gone.
+#[test]
+fn a_removed_folders_unmarked_records_are_reviewed_only_when_the_files_are_seen_gone() {
+    use crate::{Config, scan_and_persist};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (before, now) = (root.join("before"), root.join("now"));
+    fs::create_dir_all(&before).unwrap();
+    fs::create_dir_all(&now).unwrap();
+    for name in ["moved.zip", "kept.zip"] {
+        fs::write(before.join(name), name).unwrap();
+    }
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    let config = |folder: &PathBuf| Config {
+        configured_source_roots: None,
+        source_folders: vec![folder.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config(&before), "first").unwrap();
+    for name in ["moved.zip", "kept.zip"] {
+        fs::copy(before.join(name), now.join(name)).unwrap();
+    }
+    fs::remove_file(before.join("moved.zip")).unwrap();
+    scan_and_persist(&mut db, &config(&now), "second").unwrap();
+    db.connection_for_tests()
+        .execute(
+            "UPDATE source_folders SET removed_from_config_at='t' \
+             WHERE id=(SELECT source_folder_id FROM archives ORDER BY id LIMIT 1)",
+            [],
+        )
+        .unwrap();
+    db.connection_for_tests()
+        .execute(
+            "UPDATE archives SET last_verified_missing_at=NULL WHERE source_folder_id=\
+             (SELECT id FROM source_folders WHERE removed_from_config_at IS NOT NULL)",
+            [],
+        )
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    let gate = PathGate::new();
+    let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+    assert_eq!(
+        (summary.relocated.clear, summary.relocated.probable),
+        (0, 0)
+    );
+    let shown = probable_matches(&db, &gate).unwrap();
+    assert_eq!(
+        shown.len(),
+        1,
+        "the file still there is no match: {shown:?}"
+    );
+    assert_eq!(shown[0].old_path, before.join("moved.zip"));
+    assert_eq!(shown[0].removed_folder.as_ref(), Some(&before));
+    let receipt = combine_chosen(&mut db, &shown, &mut |_| {}, &cancel).unwrap();
+    assert_eq!(receipt.merged, 1);
+    undo_cleanup(&mut db, &receipt, &cancel).unwrap();
+    assert_eq!(probable_matches(&db, &gate).unwrap(), shown);
+    // A folder that is empty or gone answers nothing for certain.
+    fs::remove_file(before.join("kept.zip")).unwrap();
+    assert!(probable_matches(&db, &gate).unwrap().is_empty());
+}

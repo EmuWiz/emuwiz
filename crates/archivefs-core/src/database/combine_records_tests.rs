@@ -72,6 +72,7 @@ fn moved_library() -> (tempfile::TempDir, Database, Vec<CombinePair>, PathBuf) {
                 twin: n.0,
                 date_may_differ: false,
                 renamed: false,
+                seen_gone: false,
             }
         })
         .collect();
@@ -381,6 +382,7 @@ fn combining_a_moved_game_keeps_the_title_the_person_gave_it_and_undo_restores_b
         twin,
         date_may_differ: false,
         renamed: false,
+        seen_gone: false,
     });
     let cancel = AtomicBool::new(false);
     let result = db
