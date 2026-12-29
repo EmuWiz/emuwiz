@@ -56,9 +56,21 @@ pub enum Basis {
     /// EmuWiz's own rename history moved this file to the twin's path, and
     /// the sizes agree. Proof of a move, not of the content.
     RenamedByEmuWiz,
+    /// EmuWiz's rename history describes this very file (its number on the
+    /// drive, size and date), and it is the twin's file now. Proof of a
+    /// move, not of the content.
+    SameRecordedFile,
 }
 
 impl Basis {
+    /// Whether it shows that the game moved; the others are probable only.
+    pub const fn is_proof(self) -> bool {
+        matches!(
+            self,
+            Self::SameChecksum | Self::RenamedByEmuWiz | Self::SameRecordedFile
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::SameChecksum => "same checksum",
@@ -69,6 +81,9 @@ impl Basis {
                 "probable: same file name, size and system (dates differ), not content-checked"
             }
             Self::RenamedByEmuWiz => "moved: EmuWiz's own rename history records the move",
+            Self::SameRecordedFile => {
+                "moved: the same file on the drive, by the number EmuWiz recorded when it renamed it"
+            }
         }
     }
 }

@@ -272,6 +272,10 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             left_for_review: 3,
             not_connected: 0,
             drive_busy: 0,
+            kept: KeptReasons {
+                same_name_size_date: 3,
+                ..KeptReasons::default()
+            },
         }
     );
     assert!(totals.empty_folders >= 1);

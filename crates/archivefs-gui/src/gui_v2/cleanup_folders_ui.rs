@@ -17,6 +17,7 @@ use archivefs_core::library_cleanup::CleanupProgress;
 use archivefs_core::library_cleanup::folders::{
     self as backend, FolderCleanup, FolderCleanupRun, FolderKind, FolderList, FolderUndo, Places,
 };
+use archivefs_core::library_cleanup::kept_reasons::KeptReasons;
 use eframe::egui;
 
 enum Stage {
@@ -284,6 +285,19 @@ fn everything_card(ui: &mut egui::Ui, totals: &backend::EverythingTotals, empty:
         for line in everything_lines(totals) {
             ui.label(line);
         }
+        let kept = kept_lines(&totals.kept);
+        if !kept.is_empty() {
+            egui::CollapsingHeader::new(format!(
+                "Why {} old records are kept",
+                totals.kept.total()
+            ))
+            .default_open(true)
+            .show(ui, |ui| {
+                for line in kept {
+                    ui.label(line);
+                }
+            });
+        }
         if totals.empty_folders > 0 || *empty {
             ui.checkbox(
                 empty,
@@ -306,11 +320,50 @@ fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> b
     .clicked()
 }
 
+/// Why old records are kept, one line per reason that has any.
+pub(super) fn kept_lines(kept: &KeptReasons) -> Vec<String> {
+    [
+        (
+            kept.same_name_size_date,
+            "one game here has the same name, size and date (the contents were not compared)",
+        ),
+        (
+            kept.common_date,
+            "one game here has the same name and size; the date is one that archive tools give every file, so it says nothing",
+        ),
+        (
+            kept.several,
+            "several games here have the same name and size: any of them could be it",
+        ),
+        (
+            kept.other_name,
+            "only games with another name have the same size and date",
+        ),
+        (
+            kept.other_date,
+            "one game here has the same name and size, but another date",
+        ),
+        (
+            kept.was_a_copy,
+            "the game here was in the library beside the old one, so it is a copy and not a move",
+        ),
+        (
+            kept.part_of_a_game,
+            "the file is part of an arcade game that is now listed as one game",
+        ),
+        (kept.nothing_like_it, "nothing in your library is like it"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, why)| format!("{count}: {why}"))
+    .collect()
+}
+
 /// The plain-words lines of the entries (counts always shown, also zero).
 pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String> {
     let mut lines = vec![
         format!(
-            "Repair moved games: {} (moved by EmuWiz or the same checksum; their identity, details and collections go with them)",
+            "Repair moved games: {} (EmuWiz's rename history or the same checksum shows where they went; their identity, details and collections go with them)",
             totals.combine
         ),
         format!(
@@ -538,7 +591,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     ui.add_space(4.0);
                     if t.combine > 0 {
                         ui.label(format!(
-                            "• {} combined with the record of their new place (moved by EmuWiz or the same checksum). Their identity, details, collections and system choice go with them.",
+                            "• {} combined with the record of their new place (shown by EmuWiz's rename history or the same checksum). Their identity, details, collections and system choice go with them.",
                             plural(t.combine, "moved game is", "moved games are")
                         ));
                     }
@@ -1056,7 +1109,16 @@ mod everything_tests {
             left_for_review: 12_675,
             not_connected: 9,
             drive_busy: 0,
+            kept: KeptReasons {
+                same_name_size_date: 1_917,
+                nothing_like_it: 6,
+                ..KeptReasons::default()
+            },
         };
+        let kept = kept_lines(&totals.kept);
+        assert_eq!(kept.len(), 2, "only reasons that have any: {kept:?}");
+        assert!(kept[0].starts_with("1917: ") && kept[0].contains("not compared"));
+        assert!(kept[1].starts_with("6: nothing"));
         let lines = everything_lines(&totals);
         assert!(lines[0].starts_with("Repair moved games: 3 "), "{lines:?}");
         assert!(lines[1].starts_with("Remove confirmed missing entries: 680 "));
