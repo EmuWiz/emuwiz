@@ -1413,7 +1413,6 @@ fn relink_by_matched_entry(
     configured: &HashMap<String, ConfiguredCatalogue>,
     installed: &[crate::database::InstalledList],
 ) -> Result<crate::database::RelinkReport, String> {
-    use crate::database::ListedEntry;
     let known: std::collections::HashSet<&str> = installed
         .iter()
         .map(|list| list.source_id.as_str())
@@ -1436,10 +1435,9 @@ fn relink_by_matched_entry(
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
-        let mut same: Vec<(
-            &crate::database::InstalledList,
-            std::collections::HashSet<ListedEntry>,
-        )> = Vec::new();
+        // Per (size, algorithm, value): every (game, file) the list gives it.
+        type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
+        let mut same: Vec<(&crate::database::InstalledList, Dumps)> = Vec::new();
         for list in installed {
             let Some(row) = configured.get(&list.source_id) else {
                 continue;
@@ -1466,7 +1464,7 @@ fn relink_by_matched_entry(
             {
                 continue;
             }
-            let mut entries = std::collections::HashSet::new();
+            let mut entries: Dumps = HashMap::new();
             for game in &parsed.games {
                 for rom in &game.roms {
                     let Some(size) = rom.size_bytes else { continue };
@@ -1477,13 +1475,10 @@ fn relink_by_matched_entry(
                         ("sha256", &rom.sha256),
                     ] {
                         if let Some(value) = value {
-                            entries.insert(ListedEntry {
-                                game: game.name.clone(),
-                                rom: rom.name.clone(),
-                                size,
-                                algorithm: algorithm.into(),
-                                value: value.to_ascii_lowercase(),
-                            });
+                            entries
+                                .entry((size, algorithm.into(), value.to_ascii_lowercase()))
+                                .or_default()
+                                .insert((game.name.clone(), rom.name.clone()));
                         }
                     }
                 }
@@ -1495,11 +1490,19 @@ fn relink_by_matched_entry(
             continue;
         };
         for result in results {
-            let wanted = ListedEntry {
-                algorithm: algorithm_key(&result.entry.algorithm),
-                ..result.entry.clone()
-            };
-            if entries.contains(&wanted) {
+            let entry = &result.entry;
+            let key = (
+                entry.size,
+                algorithm_key(&entry.algorithm),
+                entry.value.clone(),
+            );
+            // The newer list must still give this dump exactly the entry the
+            // result matched, and no other: a second game with the same dump
+            // would make a new check say "several matches", never one.
+            let only = entries.get(&key).is_some_and(|named| {
+                named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
+            });
+            if only {
                 moves.push((result.id, result.archive_id, list));
             }
         }

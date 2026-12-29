@@ -12,13 +12,17 @@ const BETA_THEN: &str = "2222222222222222222222222222222222222222";
 const BETA_NOW: &str = "3333333333333333333333333333333333333333";
 
 fn dat(beta: &str) -> String {
+    dat_with(beta, "")
+}
+
+fn dat_with(beta: &str, more: &str) -> String {
     format!(
         r#"<?xml version="1.0"?>
 <datafile>
   <header><name>{NAME}</name><description>{NAME}</description><version>2026-12-29</version></header>
   <game name="Alpha"><description>Alpha</description><rom name="Alpha.tap" size="24" crc="0000000a" sha1="{ALPHA}"/></game>
   <game name="Beta"><description>Beta</description><rom name="Beta.tap" size="24" crc="0000000b" sha1="{beta}"/></game>
-</datafile>
+{more}</datafile>
 "#
     )
 }
@@ -50,8 +54,16 @@ fn source_of(path: &Path, archive: i64) -> String {
         .unwrap()
 }
 
-#[test]
-fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
+struct Run {
+    _root: tempfile::TempDir,
+    db: PathBuf,
+    ids: Vec<i64>,
+    report: crate::database::RelinkReport,
+}
+
+/// Three games verified against an older list, then the newer list
+/// `list_text` installed under a new id and the carry-over run.
+fn run(list_text: String) -> Run {
     let root = tempfile::tempdir().unwrap();
     let games = root.path().join("games").join("zx");
     fs::create_dir_all(&games).unwrap();
@@ -75,7 +87,7 @@ fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
         .map(|a| a.id)
         .collect();
     let list_path = root.path().join(format!("{NAME} (TOSEC-v2026-12-29).dat"));
-    fs::write(&list_path, dat(BETA_NOW)).unwrap();
+    fs::write(&list_path, list_text).unwrap();
     let ecosystem = serde_json::to_value(
         crate::dat::parsers::parse_dat_file(&list_path, crate::dat::limits::DatLimits::default())
             .unwrap()
@@ -123,6 +135,22 @@ fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
     .into_iter()
     .collect();
     let report = relink_saved_results(&db_path, &configured).unwrap();
+    Run {
+        _root: root,
+        db: db_path,
+        ids,
+        report,
+    }
+}
+
+#[test]
+fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
+    let Run {
+        db: db_path,
+        ids,
+        report,
+        ..
+    } = run(dat(BETA_NOW));
     assert_eq!(report.relinked, 1, "{report:?}");
     assert_eq!(
         source_of(&db_path, ids[0]),
@@ -139,4 +167,18 @@ fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
         "tosec-pack-old",
         "no match is never carried"
     );
+}
+
+/// A newer list that gives the same dump to a second game too: a new check
+/// would say "several matches", so the single match is not carried.
+#[test]
+fn a_result_is_not_carried_when_the_newer_list_gives_its_dump_to_another_game_too() {
+    let twin = format!(
+        "  <game name=\"Alpha (Rev 1)\"><description>Alpha</description><rom name=\"Alpha (Rev 1).tap\" size=\"24\" crc=\"0000000c\" sha1=\"{ALPHA}\"/></game>\n"
+    );
+    let Run {
+        db, ids, report, ..
+    } = run(dat_with(BETA_NOW, &twin));
+    assert_eq!(report.relinked, 0, "{report:?}");
+    assert_eq!(source_of(&db, ids[0]), "tosec-pack-old");
 }
