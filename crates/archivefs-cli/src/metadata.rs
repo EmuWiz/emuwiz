@@ -16,7 +16,7 @@ use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, Metadata
 use archivefs_core::metadata_engine::assets::{AssetCache, AssetDownloader, DownloadQueue};
 use archivefs_core::metadata_engine::engine::batches::{DEFAULT_BATCH_SIZE, LibraryRun};
 use archivefs_core::metadata_engine::engine::{
-    BulkItem, ProviderStep, ScrapeReport, ScrapeRequest, Scraper,
+    BulkItem, ProviderStep, ScrapeReport, ScrapeRequest, Scraper, needs_another_look,
 };
 use archivefs_core::metadata_engine::evidence::{GameEvidence, GameKey, evidence_from_view};
 use archivefs_core::metadata_engine::http::UreqEngineTransport;
@@ -512,10 +512,16 @@ fn scrape_with(
     let name = |archive: &archivefs_core::PersistedArchive| {
         archive.absolute_path.to_string_lossy().into_owned()
     };
+    // Done unless something known since, such as verification, is worth
+    // another look at what was held or not found.
     let done = |archive: &archivefs_core::PersistedArchive| {
         matches!(
             store.find(None, &archive.absolute_path),
-            Ok(Some(record)) if record.has_provider_answers()
+            Ok(Some(record)) if record.has_provider_answers() && {
+                let mut evidence = evidence_of(&database, archive);
+                evidence.send_unverified_name = options.search_by_file_name;
+                !needs_another_look(&record, &evidence)
+            }
         )
     };
     let mut item = |archive: &archivefs_core::PersistedArchive| {
