@@ -380,6 +380,10 @@ pub(super) struct VerifiedFacts {
     pub as_dim_image: bool,
 }
 
+/// The wording for a game known only from its own header and file name.
+pub(super) const BY_HEADER_HEADLINE: &str =
+    "Identified from the file's own header, not checked against a catalogue";
+
 /// Whether a conflict is only that some of the game's disks are missing.
 pub(super) fn partly(detail: &str) -> bool {
     detail.starts_with(archivefs_core::dat::dim_contents::PARTLY)
@@ -423,6 +427,7 @@ impl Review {
     /// A short word for rows and badges.
     pub(super) fn list_label(&self) -> &'static str {
         match &self.state {
+            ReviewState::Verified(facts) if facts.by_file_evidence => BY_HEADER_HEADLINE,
             ReviewState::Verified(_) => "Verified",
             ReviewState::ReferenceMatched => "Matched to reference data",
             ReviewState::NotCompared => "Not verified yet",
@@ -475,7 +480,7 @@ impl Review {
         });
         let base = match &self.state {
             ReviewState::Verified(facts) if facts.by_file_evidence => {
-                "EmuWiz verified this game from the file's own contents.".to_string()
+                format!("{BY_HEADER_HEADLINE}. EmuWiz read it from the file's own header; no identification list has confirmed it.")
             }
             ReviewState::Verified(facts) if facts.as_dim_image => {
                 use archivefs_core::dat::dim_contents::{VERIFIED, VERIFIED_DETAIL};

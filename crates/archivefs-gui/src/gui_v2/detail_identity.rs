@@ -466,8 +466,8 @@ pub(super) fn identity_wording(
         Some(DetailIdentity::Known(known)) => match &known.state {
             ReviewState::Verified(facts) if facts.by_file_evidence => wording(
                 Confidence::Verified,
-                "Verified",
-                "From the file's own contents, not from a catalogue.",
+                "Identified from the file's own header",
+                "Not checked against a catalogue.",
             ),
             ReviewState::Verified(_) => wording(
                 Confidence::Verified,
