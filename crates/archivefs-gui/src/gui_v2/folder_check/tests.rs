@@ -261,3 +261,22 @@ fn remote_games_wait_for_their_own_confirmation() {
     state.poll();
     assert_eq!(state.remote.keys().copied().collect::<Vec<_>>(), [2]);
 }
+
+#[test]
+fn a_hand_started_identify_run_shows_in_activity_and_settles_when_it_ends() {
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    let before = app.activity.running();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.folder_check.receiver = Some(receiver);
+    app.sync_folder_check_activity();
+    assert_eq!(app.activity.running(), before + 1, "Activity says it runs");
+    // Asked again each frame, it is still one entry.
+    app.sync_folder_check_activity();
+    assert_eq!(app.activity.running(), before + 1);
+    drop(sender);
+    app.folder_check.receiver = None;
+    app.sync_folder_check_activity();
+    assert_eq!(app.activity.running(), before, "nothing runs once it ended");
+    assert!(app.folder_check.activity_job.is_none());
+}
