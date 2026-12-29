@@ -29,6 +29,7 @@
 //! - [`assets`]: the artwork cache and resumable downloads.
 //! - [`local_thumbnails`]: thumbnails the libretro front end already keeps on
 //!   this computer, used in place by verified catalogue name.
+//! - [`limiter`]: the one request limiter every provider's requests pass.
 //! - [`provider`] and [`providers`]: the provider interface and its clients.
 //! - [`engine`]: single-game and bulk scraping.
 
@@ -38,6 +39,7 @@ pub mod evidence;
 pub mod http;
 pub mod keys;
 pub mod local_thumbnails;
+pub mod limiter;
 pub mod policy;
 pub mod provider;
 pub mod providers;
