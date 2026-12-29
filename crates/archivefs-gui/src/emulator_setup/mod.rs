@@ -50,6 +50,7 @@ pub(crate) mod ryujinx;
 #[cfg(target_os = "linux")]
 pub(crate) mod shadps4;
 mod state;
+pub(crate) mod openmsx_zip;
 pub(crate) mod stella_zip;
 pub(crate) mod unverified_media;
 pub(crate) mod vita3k_library;
