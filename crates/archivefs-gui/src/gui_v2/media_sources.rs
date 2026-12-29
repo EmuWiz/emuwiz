@@ -199,6 +199,9 @@ pub(super) struct MediaIndex {
     pub(super) fallback_sources: String,
 }
 
+/// Games between two looks at whether a person is waiting on the window.
+const PACE_EVERY: usize = 256;
+
 impl MediaIndex {
     /// Manuals require an unambiguous exact path AND canonical platform.
     /// Artwork-only wrapper matching never establishes a document association.
@@ -726,7 +729,15 @@ impl MediaIndex {
         // Stored results of the metadata engine: corrections, provider
         // answers and downloaded pictures. Read-only here.
         let engine = engine::EngineOverlay::open();
-        for game in &library.games {
+        // Preparing artwork goes through every game of the library: while a
+        // person is at the window it works at a quarter of its pace, in the
+        // gaps between small steps, and at full pace by itself otherwise.
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut since = Instant::now();
+        for (position, game) in library.games.iter().enumerate() {
+            if position % PACE_EVERY == 0 {
+                archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, &never);
+            }
             let id = game.archive.id;
             let path = &game.archive.absolute_path;
             let engine_input = engine.as_ref().and_then(|engine| {
