@@ -96,7 +96,10 @@ pub const fn default_limits(provider: Provider) -> ProviderLimits {
     let (max_concurrent, per_minute) = match provider {
         Provider::Igdb => (4, 240),
         Provider::SteamGridDb => (2, 60),
-        Provider::TheGamesDb | Provider::MobyGames | Provider::OpenRetro => (2, 30),
+        Provider::TheGamesDb
+        | Provider::MobyGames
+        | Provider::OpenRetro
+        | Provider::RetroAchievements => (2, 30),
         Provider::Hasheous => (2, 60),
         Provider::LibretroThumbnails => (4, 120),
         Provider::Romm | Provider::Local | Provider::EsDe => (2, 120),
