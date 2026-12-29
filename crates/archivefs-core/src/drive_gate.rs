@@ -28,7 +28,7 @@ const BUSY_AT_MOST: Duration = Duration::from_secs(300);
 /// Whether a heavy read of ours is going on right now under `folder`. A
 /// comparison of names only: nothing is asked of the drive.
 pub fn reading_under(folder: &Path) -> bool {
-    let busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
+    let busy = crate::lock_note::lock(&BUSY, "the drives being read");
     busy.as_ref().is_some_and(|reads| {
         reads
             .values()
@@ -50,7 +50,7 @@ impl Drop for DriveGuard {
     fn drop(&mut self) {
         HELD_BY_THIS_THREAD.with(|held| held.set(held.get().saturating_sub(1)));
         if let Some(device) = self.device {
-            let mut busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
+            let mut busy = crate::lock_note::lock(&BUSY, "the drives being read");
             if let Some(reads) = busy.as_mut() {
                 reads.remove(&device);
             }
@@ -68,7 +68,7 @@ pub fn acquire(path: &Path, cancel: &AtomicBool) -> Option<DriveGuard> {
         HELD_BY_THIS_THREAD.with(|held| held.set(held.get() + 1));
         return Some(DriveGuard { device: None });
     };
-    let mut busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
+    let mut busy = crate::lock_note::lock(&BUSY, "the drives being read");
     loop {
         if cancel.load(Ordering::Relaxed) {
             return None;

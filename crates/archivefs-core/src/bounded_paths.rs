@@ -44,7 +44,7 @@ fn top_folders(path: &Path) -> String {
 static STUCK: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 fn stuck(change: impl FnOnce(&mut HashSet<PathBuf>) -> bool) -> bool {
-    let mut held = STUCK.lock().unwrap_or_else(|held| held.into_inner());
+    let mut held = crate::lock_note::lock(&STUCK, "the drives that gave no answer");
     change(held.get_or_insert_with(HashSet::new))
 }
 
