@@ -78,15 +78,16 @@ pub(super) fn run_with_endpoints<T: RommTransport>(
     // record would only double the wait.
     let one_record = matches!(
         retry,
-        Request::Detail(_) | Request::DetailPatient(_) | Request::Cover(_) | Request::DetailCover(_)
+        Request::Detail(_)
+            | Request::DetailPatient(_)
+            | Request::Cover(_)
+            | Request::DetailCover(_)
     );
     // Only a connectivity-class failure may start (or refresh) a local Docker
     // route, and the request is retried at most once against it.
     let cause = match &first {
         Err(Problem::Backend(RommBrowseError::Unreachable)) => RommConnectivity::ConnectionFailed,
-        Err(Problem::Backend(RommBrowseError::Timeout)) if !one_record => {
-            RommConnectivity::Timeout
-        }
+        Err(Problem::Backend(RommBrowseError::Timeout)) if !one_record => RommConnectivity::Timeout,
         Ok(Reply::Connection { info, .. }) => match info.error {
             Some(RommBrowseError::Unreachable) => RommConnectivity::ConnectionFailed,
             Some(RommBrowseError::Timeout) => RommConnectivity::Timeout,

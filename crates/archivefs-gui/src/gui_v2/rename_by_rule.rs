@@ -1952,8 +1952,11 @@ impl App {
             self.rename_rule.start_undo();
         }
         if actions.refresh_romm {
+            // From the rename window only names, paths and hashes are read again:
+            // renaming needs nothing more, and the per-file lists are what made
+            // this take hours. The full read stays on the RomM page.
             self.start_romm_library_operation(
-                crate::gui_v2::romm_library::RommLibraryOperation::Refresh,
+                crate::gui_v2::romm_library::RommLibraryOperation::RefreshNames,
             );
         }
         if actions.finish_pending {

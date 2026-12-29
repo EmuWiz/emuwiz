@@ -1578,6 +1578,7 @@ pub(super) fn execute(
             let snapshot = matches!(
                 operation,
                 crate::romm_source::RommOperation::Refresh
+                    | crate::romm_source::RommOperation::RefreshNames
                     | crate::romm_source::RommOperation::FullImport
             )
             .then(crate::gui_v2::romm_library::load_snapshot)

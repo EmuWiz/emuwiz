@@ -1234,7 +1234,10 @@ impl State {
                 ui.weak("The details are large, so RomM is taking a while to build them. What your game list already says is shown below, and you can keep browsing.");
             }
         } else if self.detail_partial
-            && matches!(self.problem, Some(Problem::Backend(RommBrowseError::Timeout)))
+            && matches!(
+                self.problem,
+                Some(Problem::Backend(RommBrowseError::Timeout))
+            )
         {
             ui.label("This game's file list is large and RomM did not finish it in time. What your game list already says is shown below. Press Retry to wait up to four minutes.");
         }
