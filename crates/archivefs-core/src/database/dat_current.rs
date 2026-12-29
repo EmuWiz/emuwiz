@@ -1258,6 +1258,8 @@ pub struct SavedDatNameRow {
     pub exact: bool,
     /// The catalogue lists a file of the same kind (extension) as this one.
     pub same_kind: bool,
+    /// What the file is called now, without its extension.
+    pub file_stem: Option<String>,
 }
 
 /// The one rule: a catalogue of this kind (a MAME software list) names games by
@@ -1452,6 +1454,17 @@ fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
             return D::Open(format!("{why}: {}", names.collect::<Vec<_>>().join(", ")));
         }
     };
+    // A file that already carries the release number one of its lists gives it
+    // keeps it: the number is never taken off without being asked.
+    let chosen = named
+        .iter()
+        .position(|(row, _, _, stem)| {
+            (!proved || row.status == S::Current)
+                && row.exact
+                && row.file_stem.as_deref() == Some(stem)
+                && crate::dat::release_names::only_a_number_apart(stem, &named[chosen].3)
+        })
+        .unwrap_or(chosen);
     let (row, rom, game, stem) = &named[chosen];
     // The file keeps its own extension: any catalogue that lists this kind of
     // file will do for that.
@@ -1694,6 +1707,9 @@ fn judge_name_row(
             rank,
             exact,
             same_kind,
+            file_stem: path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned()),
         },
         raw_sha1,
     )))
@@ -1987,6 +2003,61 @@ impl Database {
             );
         }
         Ok(out)
+    }
+
+    /// Adds to saved verified results what the other catalogues call the same
+    /// contents (`archive id, catalogue, names`). Nothing else in a result
+    /// changes, and a result that is no longer a match is left alone.
+    pub(crate) fn record_other_catalogue_names(
+        &mut self,
+        listed: &[(
+            i64,
+            String,
+            Vec<crate::dat::library_identity_summary::CatalogueListing>,
+        )],
+    ) -> Result<usize> {
+        if listed.is_empty() {
+            return Ok(0);
+        }
+        let failed = |error| db_error("failed to save the other catalogues' names", error);
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        let mut written = 0;
+        for (archive_id, source_id, names) in listed {
+            let saved: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT facts_json FROM library_dat_identities \
+                     WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                     AND verification_state = 'verified_single_match'",
+                    params![archive_id, source_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(failed)?;
+            let Some(mut facts) = saved.and_then(|bytes| {
+                serde_json::from_slice::<
+                    crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+                >(&bytes)
+                .ok()
+            }) else {
+                continue;
+            };
+            facts.also_listed_as.clone_from(names);
+            let facts = serde_json::to_vec(&facts).map_err(|error| {
+                ArchiveFsError::Database(format!("catalogue names not encodable: {error}"))
+            })?;
+            written += tx
+                .execute(
+                    "UPDATE library_dat_identities SET facts_json = ?3 \
+                     WHERE archive_id = ?1 AND dat_source_id = ?2",
+                    params![archive_id, source_id, facts],
+                )
+                .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)?;
+        Ok(written)
     }
 
     /// Saves, in one transaction, that each game in `no_match` was checked

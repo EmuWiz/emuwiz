@@ -785,6 +785,19 @@ pub struct PersistedLibraryDatIdentity {
     /// verified by the hash; only the title is the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_choice: Option<crate::dat::title_choice::PersonTitleChoice>,
+    /// What the other catalogues that matched the very same contents by
+    /// SHA-1 or SHA-256 call it, word for word: release numbers and markers
+    /// of another convention (`0123 - Game`, `Game (1988)(Acme)[0123]`) are
+    /// kept here, whichever name is shown. Evidence to read, never a verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_listed_as: Vec<CatalogueListing>,
+}
+
+/// One catalogue's own name for some contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogueListing {
+    pub catalogue: String,
+    pub name: String,
 }
 
 /// How one disc file recorded at audit time compares with the file now.
@@ -1029,6 +1042,7 @@ impl PersistedLibraryDatIdentity {
             disc_member_hashes: Vec::new(),
             audit_file: None,
             raw_disks_as_dim: false,
+            also_listed_as: Vec::new(),
             person_choice: None,
         }
     }

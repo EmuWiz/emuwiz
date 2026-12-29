@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::catalogue_selection::{CatalogueResolveError, ResolvedCatalogue};
 use super::configured_catalogues::ConfiguredCatalogue;
-use super::library_identity_summary::{DatVerificationState, PersistedLibraryDatIdentity};
+use super::library_identity_summary::{
+    CatalogueListing, DatVerificationState, PersistedLibraryDatIdentity,
+};
 use super::library_verification::{
     FrozenCatalogue, LibraryView, VerificationExclusion, VerificationFindingKind,
     VerificationTotals, preview_rows_verification, preview_rows_verification_frozen,
@@ -2420,6 +2422,54 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     best.get(plain).map(|(index, _)| *index)
 }
 
+/// `best` and every verified answer that is the same name with a release
+/// number in front, or without it: those lists' own results are saved too, so
+/// the number stays on record.
+fn with_its_release_number(seen: &[Seen], best: usize) -> Vec<usize> {
+    let name = |index: usize| match &seen[index] {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.as_deref(),
+        _ => None,
+    };
+    (0..seen.len())
+        .filter(|index| {
+            *index == best
+                || matches!((name(*index), name(best)), (Some(a), Some(b))
+                    if a == b || super::release_names::only_a_number_apart(a, b))
+        })
+        .collect()
+}
+
+/// What every other catalogue that verified the file calls it, for the saved
+/// result of `index`. The settled answer already proved that all of them read
+/// the same contents by an exact hash.
+fn listed_elsewhere(seen: &[Seen], names: &[String], index: usize) -> Vec<CatalogueListing> {
+    let own = match &seen[index] {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.as_deref(),
+        _ => None,
+    };
+    let mut listed = Vec::new();
+    for (other, answer) in seen.iter().enumerate() {
+        let Seen::Verified(identity) = answer else {
+            continue;
+        };
+        let Some(name) = identity.canonical.canonical_dat_name.as_deref() else {
+            continue;
+        };
+        let entry = CatalogueListing {
+            catalogue: names[other].clone(),
+            name: name.to_string(),
+        };
+        if other != index
+            && Some(name) != own
+            && identity.verification_state.exact_match()
+            && !listed.contains(&entry)
+        {
+            listed.push(entry);
+        }
+    }
+    listed
+}
+
 /// A MAME software list only supports. When a catalogue that is no software
 /// list verified the file (a CRC-only "probable" answer does not count: it
 /// neither names nor contradicts, so a list that verified by SHA-1 decides), the list's own answer - its
@@ -2527,7 +2577,7 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         if !others_same_read {
             return Settled::Unsettled("The file changed while it was being checked".into());
         }
-        return Settled::Match(vec![best]);
+        return Settled::Match(with_its_release_number(seen, best));
     }
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
@@ -3004,11 +3054,16 @@ fn run_pool_set(
     };
     let mut to_save: BTreeMap<usize, BTreeMap<i64, PathBuf>> = BTreeMap::new();
     let mut not_listed = Vec::new();
+    let mut elsewhere = Vec::new();
     for (id, seen) in &screen.seen {
         let path = rows[id].clone();
         match settle(seen, &names, &ranks) {
             Settled::Match(verified) => {
                 for index in verified {
+                    let listed = listed_elsewhere(seen, &names, index);
+                    if !listed.is_empty() {
+                        elsewhere.push((*id, group.pool[index].source_id.clone(), listed));
+                    }
                     to_save.entry(index).or_default().insert(*id, path.clone());
                 }
             }
@@ -3135,7 +3190,14 @@ fn run_pool_set(
     let not_listed = if stopped { Vec::new() } else { not_listed };
     if !not_listed.is_empty() || !verified_ids.is_empty() {
         match Database::open_existing(database_path).and_then(|mut db| {
-            db.record_catalogue_set_no_matches(&catalogue_set, &not_listed, &verified_ids)
+            let written =
+                db.record_catalogue_set_no_matches(&catalogue_set, &not_listed, &verified_ids)?;
+            // Only added detail: a failure here never undoes a saved result.
+            elsewhere.retain(|(id, ..)| verified.contains(id));
+            if let Err(error) = db.record_other_catalogue_names(&elsewhere) {
+                log::warn!("other catalogues' names were not saved: {error}");
+            }
+            Ok(written)
         }) {
             Ok(written) => {
                 totals.no_match = written.len();

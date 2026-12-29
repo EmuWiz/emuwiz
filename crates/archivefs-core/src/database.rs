@@ -27074,6 +27074,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                also_listed_as: Vec::new(),
                 person_choice: None,
             }
         }
@@ -27102,6 +27103,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                also_listed_as: Vec::new(),
                 person_choice: None,
             }
         }

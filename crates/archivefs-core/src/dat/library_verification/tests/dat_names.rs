@@ -93,6 +93,7 @@ fn row(source: &str, status: Status, verdict: &str, rom: Option<&str>) -> SavedD
         rank: 1,
         exact: true,
         same_kind: true,
+        file_stem: None,
     }
 }
 
@@ -1258,4 +1259,54 @@ fn a_mame_software_list_verifies_but_never_names_the_file() {
         }
         other => panic!("another catalogue may still name it: {other:?}"),
     }
+}
+
+/// A file that already has its release number in its name keeps it, whether or
+/// not another list has the same name without it.
+#[test]
+fn a_release_number_in_the_file_name_is_never_taken_off() {
+    let mut rows = vec![
+        ranked("plain", 0, "Star Miner (Europe).gba"),
+        ranked("numbered", 0, "0123 - Star Miner (Europe).gba"),
+    ];
+    let mut called = |stem: &str| {
+        for row in &mut rows {
+            row.file_stem = Some(stem.into());
+        }
+        proved(&rows)
+    };
+    assert_eq!(called("star miner"), "Star Miner (Europe).gba");
+    assert_eq!(called("Star Miner (Europe)"), "Star Miner (Europe).gba");
+    assert_eq!(
+        called("0123 - Star Miner (Europe)"),
+        "0123 - Star Miner (Europe).gba"
+    );
+    // Another number is not this release's.
+    assert_eq!(
+        called("0124 - Star Miner (Europe)"),
+        "Star Miner (Europe).gba"
+    );
+}
+
+/// What another catalogue calls the same contents is kept with the saved
+/// result, and changes nothing else in it.
+#[test]
+fn another_catalogues_name_is_kept_word_for_word_with_the_saved_match() {
+    use crate::dat::library_identity_summary::CatalogueListing;
+    let f = verified_fixture();
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    let mut before = db.library_dat_identities_for_item(1).unwrap();
+    let source = before[0].source.source_id.clone();
+    let listed = vec![CatalogueListing {
+        catalogue: "Years".into(),
+        name: "Star Miner (1988)(Acme)[a][0123]".into(),
+    }];
+    let rows = [
+        (1, source.clone(), listed.clone()),
+        (1, "no such list".into(), listed.clone()),
+        (999, source, listed.clone()),
+    ];
+    assert_eq!(db.record_other_catalogue_names(&rows).unwrap(), 1);
+    before[0].also_listed_as = listed;
+    assert_eq!(db.library_dat_identities_for_item(1).unwrap(), before);
 }
