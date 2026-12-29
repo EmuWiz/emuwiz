@@ -547,13 +547,29 @@ impl<'a, T: RommTransport> RommClient<'a, T> {
         })
     }
 
-    /// Performs one GET and parses JSON, applying every bound.
+    /// Performs one GET and parses JSON, applying every bound, and writes one
+    /// timing line for it (see [`log_request`]).
     pub(super) fn get_json(
         &self,
         path: &str,
         authenticate: bool,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
+    ) -> Result<serde_json::Value, RommRequestError> {
+        let started = std::time::Instant::now();
+        let mut seen: Option<(u16, usize)> = None;
+        let result = self.get_json_seen(path, authenticate, timeout, cancel, &mut seen);
+        log_request(path, started.elapsed(), seen, &result);
+        result
+    }
+
+    fn get_json_seen(
+        &self,
+        path: &str,
+        authenticate: bool,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        seen: &mut Option<(u16, usize)>,
     ) -> Result<serde_json::Value, RommRequestError> {
         if cancelled(cancel) {
             return Err(RommRequestError::Cancelled);
@@ -574,6 +590,7 @@ impl<'a, T: RommTransport> RommClient<'a, T> {
         } else {
             self.transport.get(&url, None, MAX_RESPONSE_BYTES, timeout)
         }?;
+        *seen = Some((response.status, response.body.len()));
 
         if cancelled(cancel) {
             return Err(RommRequestError::Cancelled);
@@ -611,6 +628,48 @@ impl<'a, T: RommTransport> RommClient<'a, T> {
             }
         })
     }
+}
+
+/// The call a request path names, with no query and no numbers: `/api/roms/12`
+/// becomes `/api/roms/{id}`. This is all a timing line says about the address.
+pub(crate) fn call_label(path: &str) -> String {
+    let route = path.split(['?', '#']).next().unwrap_or("");
+    route
+        .split('/')
+        .map(|part| {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                "{id}"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// One line per request: which call, milliseconds, bytes read, status and how it
+/// ended. Never the address, a query, a header, a body or a token. Always
+/// "network": a request that reaches this point was not served from a cache.
+fn log_request(
+    path: &str,
+    elapsed: Duration,
+    seen: Option<(u16, usize)>,
+    result: &Result<serde_json::Value, RommRequestError>,
+) {
+    let (status, bytes) = seen.map_or(("-".to_string(), 0), |(s, b)| (s.to_string(), b));
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(error) => error.code(),
+    };
+    log::info!(
+        target: "romm_timing",
+        "romm request call={} source=network ms={} bytes={} status={} outcome={}",
+        call_label(path),
+        elapsed.as_millis(),
+        bytes,
+        status,
+        outcome
+    );
 }
 
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {

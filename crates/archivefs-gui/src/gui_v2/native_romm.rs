@@ -150,6 +150,9 @@ pub(in crate::gui_v2) enum Request {
         filter: RommBrowseFilter,
     },
     Detail(u64),
+    /// The same request after the person chose to keep waiting for a game with a
+    /// very large file list.
+    DetailPatient(u64),
     Cover(Box<RommGameSummary>),
     /// The detail view's larger cover; falls back to the small cover in core.
     DetailCover(Box<RommGameSummary>),
@@ -160,7 +163,7 @@ impl Request {
             Self::Settings => "Checking RomM settings",
             Self::Connect => "Connecting to RomM",
             Self::Games { .. } => "Loading RomM games",
-            Self::Detail(_) => "Loading RomM game details",
+            Self::Detail(_) | Self::DetailPatient(_) => "Loading RomM game details",
             Self::Cover(_) | Self::DetailCover(_) => "Loading RomM artwork",
         }
     }
@@ -186,6 +189,11 @@ pub(in crate::gui_v2) enum Reply {
         id: u64,
         image: Option<egui::ColorImage>,
     },
+}
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| i64::try_from(t.as_secs()).unwrap_or(i64::MAX))
 }
 /// One listed file: name, the size RomM reports, and which hashes it lists.
 fn related_file_line(
@@ -375,6 +383,12 @@ pub(super) struct State {
     selected: Option<u64>,
     last_selected: Option<u64>,
     detail: Option<Arc<RommGameDetail>>,
+    /// `detail` is only what the loaded list already said; the file list is
+    /// still being read from RomM.
+    detail_partial: bool,
+    detail_started: Option<Instant>,
+    /// Unix time of the last answer RomM gave this window, for the status line.
+    last_ok_unix: Option<i64>,
     problem: Option<Problem>,
     /// A live request failed after the last verified reply, so cached pages/details
     /// may be shown but must not be presented as a verified connection.
@@ -416,6 +430,9 @@ impl Default for State {
             selected: None,
             last_selected: None,
             detail: None,
+            detail_partial: false,
+            detail_started: None,
+            last_ok_unix: None,
             problem: None,
             stale: false,
             retry: Request::Connect,
@@ -461,7 +478,20 @@ impl State {
         self.covers.retain(|_, image| image.is_some());
         self.detail_covers.retain(|_, image| image.is_some());
     }
+    /// A game click: only the browse lane is replaced. Covers keep loading, and
+    /// the generation is not bumped, so their answers still count.
+    fn queue_detail(&mut self, request: Request) {
+        self.browse.cancel();
+        self.problem = None;
+        self.retry = request.clone();
+        self.detail_started = Some(Instant::now());
+        self.browse.pending = Some(request);
+    }
     fn queue(&mut self, request: Request) {
+        if matches!(request, Request::Detail(_) | Request::DetailPatient(_)) {
+            self.queue_detail(request);
+            return;
+        }
         self.invalidate();
         if matches!(request, Request::Connect) {
             self.info = None;
@@ -491,6 +521,7 @@ impl State {
         self.offset = offset;
         self.selected = None;
         self.detail = None;
+        self.detail_partial = false;
         self.page = None;
         self.covers.clear();
         self.detail_covers.clear();
@@ -525,14 +556,35 @@ impl State {
         self.selected = Some(id);
         self.last_selected = Some(id);
         self.detail = None;
+        self.detail_partial = false;
         self.text_focused = false;
+        let clicked = Instant::now();
         if let Some(detail) = self.details.get(&id).cloned() {
-            self.invalidate();
+            self.browse.cancel();
             if !self.stale {
                 self.problem = None;
             }
             self.detail = Some(detail);
+            log::info!(
+                target: "romm_timing",
+                "romm game details shown source=cache click_to_shown_ms={}",
+                clicked.elapsed().as_millis()
+            );
         } else {
+            // What the loaded list already says about the game is shown at once;
+            // the file list follows when RomM has built it.
+            if let Some(game) = self
+                .page
+                .as_ref()
+                .and_then(|page| page.games.iter().find(|game| game.id == id))
+                .cloned()
+            {
+                self.detail = Some(Arc::new(RommGameDetail {
+                    game,
+                    files: Vec::new(),
+                }));
+                self.detail_partial = true;
+            }
             self.queue(Request::Detail(id));
         }
     }
@@ -621,7 +673,17 @@ impl State {
                 if matches!(self.retry, Request::Settings) {
                     self.settings_loaded = true;
                 }
-                self.stale = !matches!(self.retry, Request::Settings);
+                let detail_request =
+                    matches!(self.retry, Request::Detail(_) | Request::DetailPatient(_));
+                if detail_request
+                    && error == Problem::Backend(RommBrowseError::Timeout)
+                    && let Request::Detail(id) = self.retry
+                {
+                    // Retry now means: keep waiting, for up to four minutes.
+                    self.retry = Request::DetailPatient(id);
+                }
+                // A slow record says nothing about whether the server is online.
+                self.stale = !matches!(self.retry, Request::Settings) && !detail_request;
                 self.problem = Some(error);
             }
             Ok(Reply::Settings(settings, token)) => {
@@ -647,6 +709,7 @@ impl State {
                 token,
             }) => {
                 self.stale = false;
+                self.last_ok_unix = Some(now_unix());
                 self.problem = info.error.clone().map(Problem::Backend);
                 if self.problem.is_none() && !info.capabilities.games {
                     self.problem = Some(Problem::Backend(RommBrowseError::UnsupportedCapability));
@@ -676,6 +739,7 @@ impl State {
             }
             Ok(Reply::Page(page, token)) => {
                 self.stale = false;
+                self.last_ok_unix = Some(now_unix());
                 let page = Arc::new(page);
                 if self.pages.len() >= 12 {
                     self.pages.clear();
@@ -687,6 +751,15 @@ impl State {
             Ok(Reply::Detail(detail, token)) => {
                 if self.selected == Some(detail.game.id) {
                     self.stale = false;
+                    self.last_ok_unix = Some(now_unix());
+                    self.detail_partial = false;
+                    if let Some(started) = self.detail_started.take() {
+                        log::info!(
+                            target: "romm_timing",
+                            "romm game details shown source=network click_to_shown_ms={}",
+                            started.elapsed().as_millis()
+                        );
+                    }
                     let detail = Arc::new(detail);
                     if self.details.len() >= 32 {
                         self.details.clear();
@@ -819,6 +892,12 @@ impl State {
                 });
             } else if self.connected() && self.problem.is_none() {
                 ui.strong("Connected to your RomM server.");
+                if let Some(at) = self.last_ok_unix {
+                    ui.weak(format!(
+                        "Online. RomM last answered at {}.",
+                        archivefs_core::format_unix_timestamp_utc(at)
+                    ));
+                }
                 if let Some(info) = &self.info {
                     ui.label(format!("Server: {}", self.display(&info.server_id)));
                 }
@@ -828,7 +907,13 @@ impl State {
             }
             if self.stale && (self.page.is_some() || self.detail.is_some()) {
                 ui.strong("Showing saved results");
-                ui.label("These games were loaded earlier. EmuWiz could not verify the connection to RomM just now, so they may be out of date.");
+                ui.label(match self.last_ok_unix {
+                    Some(at) => format!(
+                        "RomM is not answering just now, so this is the list from {}. It may be out of date.",
+                        archivefs_core::format_unix_timestamp_utc(at)
+                    ),
+                    None => "These games were loaded earlier. EmuWiz could not verify the connection to RomM just now, so they may be out of date.".to_string(),
+                });
             }
             if let Some(problem) = &self.problem {
                 let (heading, message, next) = problem.explanation();
@@ -1135,8 +1220,23 @@ impl State {
         if self.browse.active() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Loading game details…");
+                ui.label(if self.detail_partial {
+                    "Reading this game's file list from RomM…"
+                } else {
+                    "Loading game details…"
+                });
             });
+            if self.detail_partial
+                && self
+                    .detail_started
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(4))
+            {
+                ui.weak("The details are large, so RomM is taking a while to build them. What your game list already says is shown below, and you can keep browsing.");
+            }
+        } else if self.detail_partial
+            && matches!(self.problem, Some(Problem::Backend(RommBrowseError::Timeout)))
+        {
+            ui.label("This game's file list is large and RomM did not finish it in time. What your game list already says is shown below. Press Retry to wait up to four minutes.");
         }
         let Some(detail) = self.detail.clone() else {
             return;

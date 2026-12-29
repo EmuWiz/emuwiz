@@ -400,6 +400,43 @@ fn cached_pages_and_details_are_reused_and_reconnect_clears_them() {
     assert!(state.details.is_empty());
 }
 #[test]
+fn clicking_a_game_shows_the_list_entry_at_once_and_keeps_the_covers_going() {
+    let mut state = connected();
+    let generation = state.generation;
+    state.select_game(1);
+    assert!(
+        state.detail.is_some() && state.detail_partial,
+        "what the loaded list already says is shown before RomM answers"
+    );
+    assert_eq!(
+        state.generation, generation,
+        "a click must not make the running covers' answers stale"
+    );
+    assert!(matches!(state.browse.pending, Some(Request::Detail(1))));
+    let reply = call(&Fixture::default(), Request::Detail(1));
+    state.absorb(&egui::Context::default(), state.generation, Ok(reply));
+    assert!(!state.detail_partial);
+    assert!(state.last_ok_unix.is_some());
+}
+#[test]
+fn a_slow_detail_offers_to_keep_waiting_and_is_not_called_offline() {
+    let mut state = connected();
+    state.select_game(1);
+    state.absorb(
+        &egui::Context::default(),
+        state.generation,
+        Err(Problem::Backend(RommBrowseError::Timeout)),
+    );
+    assert!(matches!(state.retry, Request::DetailPatient(1)));
+    assert!(!state.stale, "one slow record is not a lost connection");
+    assert!(state.detail.is_some() && state.detail_partial);
+    state.queue(state.retry.clone());
+    assert!(matches!(
+        state.browse.pending,
+        Some(Request::DetailPatient(1))
+    ));
+}
+#[test]
 fn explicit_refresh_discards_cached_details_as_well_as_pages() {
     let mut state = connected();
     state.select_game(1);
