@@ -1437,8 +1437,7 @@ impl App {
         if let Some(index) = self.artwork.index.take() {
             free_later::free_shared_large(index);
         }
-        self.artwork.index_loading = false;
-        self.index_job = None;
+        self.artwork_index_given_up();
     }
 
     /// The rest of the load failed: the rows stay where they are, no longer
@@ -1664,8 +1663,7 @@ impl App {
         if let Some(index) = self.artwork.index.take() {
             free_later::free_shared_large(index);
         }
-        self.artwork.index_loading = false;
-        self.index_job = None;
+        self.artwork_index_given_up();
         // "Find duplicates" pressed while the results were unavailable.
         if std::mem::take(&mut self.duplicates_after_checks) {
             self.start_duplicate_scan();
@@ -2408,6 +2406,20 @@ impl App {
             && !self.artwork.index_loading
         {
             self.start_artwork_index("Preparing artwork");
+        }
+    }
+    /// The library was read again: the index under way is for the old rows.
+    /// Its Activity entry ends with it. Left open, it counted as library work
+    /// for the rest of the session, and whatever waits for other library work
+    /// (listing new games, identification) waited for ever.
+    fn artwork_index_given_up(&mut self) {
+        self.artwork.index_loading = false;
+        if let Some(id) = self.index_job.take() {
+            self.activity.finish(
+                id,
+                "Started again: the library was read again meanwhile.".into(),
+                None,
+            );
         }
     }
     fn refresh_artwork_index(&mut self) {
