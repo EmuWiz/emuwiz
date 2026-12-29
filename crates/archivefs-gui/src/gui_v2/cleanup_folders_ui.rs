@@ -284,8 +284,7 @@ fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> b
     })
     .inner
     .on_hover_text(
-        "Only what is certain: proven moves, games certainly gone, and folders taken out of your \
-         settings. One History entry and one Undo. No game file is deleted.",
+        "Only what is certain: proven moves and games certainly gone. One History entry and one Undo. No game file is deleted.",
     )
     .clicked()
 }
@@ -302,7 +301,7 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
             totals.missing
         ),
         format!(
-            "Remove obsolete records of folders taken out of your settings: {}",
+            "Records of folders taken out of your settings: {} (nothing proves where their games went; never part of Clean Up Everything: look at the folder in the list below)",
             totals.obsolete
         ),
         format!(
@@ -581,10 +580,6 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         "• {} of games certainly gone removed from the library.",
                         plural(t.missing, "record", "records")
                     ));
-                    ui.label(format!(
-                        "• {} of folders taken out of your settings removed from the library.",
-                        plural(t.obsolete, "record", "records")
-                    ));
                     if state.everything_empty {
                         ui.label(format!(
                             "• {} removed from disk: they hold no file of any kind.",
@@ -592,8 +587,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ));
                     }
                     ui.label(format!(
-                        "Left as they are: {} for review (possible moves), {} on storage that is not connected. Records holding an identity, details, saves or a collection are kept.",
+                        "Left as they are: {} for review (possible moves), {} of folders taken out of your settings, {} on storage that is not connected. Records holding an identity, details, saves or a collection are kept.",
                         plural(t.left_for_review, "record", "records"),
+                        plural(t.obsolete, "record", "records"),
                         plural(t.not_connected, "record", "records")
                     ));
                     ui.add_space(6.0);
@@ -1039,7 +1035,9 @@ mod everything_tests {
         let lines = everything_lines(&totals);
         assert!(lines[0].starts_with("Repair moved games: 3 "), "{lines:?}");
         assert!(lines[1].starts_with("Remove confirmed missing entries: 680 "));
-        assert!(lines[2].ends_with(": 13398"));
+        assert!(lines[2].contains(": 13398 (nothing proves"));
+        assert!(lines[2].contains("never part of Clean Up Everything"));
+        assert_eq!(totals.records(), 683, "only what is certain");
         assert!(lines[3].contains("never part of Clean Up Everything"));
         assert!(lines[4].starts_with("Not connected: 9 records"));
         let zero = everything_lines(&backend::EverythingTotals::default());
