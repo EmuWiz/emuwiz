@@ -1599,7 +1599,7 @@ fn preferred_name<'a>(
         let whole = row.through_archive_member || row.loose_disc;
         for listing in &row.also_listed_as {
             let file = listing.file.as_deref().filter(|_| !whole);
-            let stem = file_stem_for(&listing.name, file);
+            let stem = crate::dat::release_names::file_stem_for(&listing.name, file);
             if stem.contains(['/', '\\']) {
                 continue;
             }
