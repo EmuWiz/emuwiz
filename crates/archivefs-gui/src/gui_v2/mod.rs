@@ -1443,9 +1443,6 @@ impl App {
         }
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
-        // Games that have just become verified: held matches are looked at again, on a worker,
-        // using what the old index still says is held.
-        self.catch_up_newly_verified(&was_exact);
         if let Some(index) = self.artwork.index.take() {
             free_later::free_shared_large(index);
         }
@@ -1505,6 +1502,9 @@ impl App {
         if std::mem::take(&mut self.duplicates_after_checks) {
             self.start_duplicate_scan();
         }
+        // Games that have just become verified: held matches are looked at again, on a worker,
+        // using what the old index still says is held.
+        self.catch_up_newly_verified(&was_exact);
         // An index someone asked for meanwhile lacks the ScreenScraper data.
         if self.artwork.index.is_some() && !self.artwork.index_loading {
             self.refresh_artwork_index();
