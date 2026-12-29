@@ -117,6 +117,19 @@ fn profile_mentions_media(
     }
 }
 
+/// Whether an Amiberry of this version reads IPF without a separate decoder
+/// file: the 8.x AppImage carries `libcapsimage` inside (measured in a jailed
+/// start: the game reached, with no capsimg supplied). This is the evidence
+/// `AmiberryLaunchRequest::ipf_backend_available` asks for. An unknown
+/// version proves nothing, so it answers false.
+pub fn amiberry_has_builtin_ipf_decoder(version: Option<&str>) -> bool {
+    version
+        .map(|v| v.trim().trim_start_matches('v'))
+        .and_then(|v| v.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 8)
+}
+
 pub fn build_amiberry_command_plan(
     identity: &CanonicalIdentityStatus,
     request: &AmiberryLaunchRequest,
@@ -214,6 +227,17 @@ pub fn build_amiberry_command_plan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn amiberry_8_and_later_count_as_reading_ipf_and_an_unknown_version_does_not() {
+        for yes in ["8.5.0", "v8.6.0", "10.1", " 8.0 "] {
+            assert!(amiberry_has_builtin_ipf_decoder(Some(yes)), "{yes}");
+        }
+        for no in ["7.3.1", "unknown", ""] {
+            assert!(!amiberry_has_builtin_ipf_decoder(Some(no)), "{no}");
+        }
+        assert!(!amiberry_has_builtin_ipf_decoder(None));
+    }
+
     use super::*;
     use crate::launch::planning::ResolvedIdentity;
     use std::fs;
