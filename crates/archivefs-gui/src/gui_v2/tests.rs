@@ -142,7 +142,6 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         imagery: super::imagery::Imagery::default(),
         load_job: None,
         frame_watch: None,
-        last_frame_length: std::time::Duration::ZERO,
         scan_job: None,
         artwork_job: None,
         artwork_totals: super::activity::ArtworkTotals::default(),
