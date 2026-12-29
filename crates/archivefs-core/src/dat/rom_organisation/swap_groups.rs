@@ -214,6 +214,17 @@ struct Note {
     version: u32,
     group: String,
     steps: usize,
+    /// The program that is renaming (its id and when it started), so a
+    /// settling in another program never undoes a swap that is under way.
+    #[serde(default)]
+    owner: String,
+}
+
+/// `id:start time` of a program, from the system's own account of it.
+fn process_stamp(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(')')?.1;
+    Some(format!("{pid}:{}", after.split_whitespace().nth(19)?))
 }
 
 /// Where the notes of rings under way for `journal_dir` live: beside it, so
@@ -556,6 +567,7 @@ fn write_note(journal_dir: &Path, group: &str, steps: usize) -> Result<(), Strin
         version: 1,
         group: group.to_string(),
         steps,
+        owner: process_stamp(std::process::id()).unwrap_or_default(),
     };
     let text = serde_json::to_string(&note).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(note_folder(journal_dir))
@@ -613,6 +625,13 @@ pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
         else {
             continue;
         };
+        // Its program is still running: the swap is under way, not left.
+        #[cfg(not(test))]
+        if let Some((pid, _)) = note.owner.split_once(':')
+            && pid.parse().ok().and_then(process_stamp).as_deref() == Some(note.owner.as_str())
+        {
+            continue;
+        }
         let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
         let parts: Vec<_> = journals
             .iter()

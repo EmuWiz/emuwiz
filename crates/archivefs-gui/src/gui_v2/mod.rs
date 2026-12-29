@@ -386,6 +386,17 @@ fn finish_waiting_follows_when_possible() {
             if let Ok(journal) =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
             {
+                // Games left trading names by a program that stopped.
+                for settled in
+                    archivefs_core::dat::rom_organisation::swap_groups::settle_unfinished(&journal)
+                {
+                    if !matches!(
+                        settled,
+                        archivefs_core::dat::rom_organisation::swap_groups::Settled::Waiting(..)
+                    ) {
+                        eprintln!("EmuWiz: swap of game names settled: {settled:?}");
+                    }
+                }
                 let ids = due(&journal, starting);
                 if !ids.is_empty()
                     && let Ok(worker) = catch_up_follows(Some(ids))
