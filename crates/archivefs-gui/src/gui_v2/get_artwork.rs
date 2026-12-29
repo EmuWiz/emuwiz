@@ -6,23 +6,36 @@
 use super::library::Game;
 use super::media_sources::MediaIndex;
 use archivefs_core::PersistedArchive;
+use archivefs_core::dat::configured_catalogues::ConfiguredCatalogue;
 use archivefs_core::game_identity_view::GameIdentityView;
 use archivefs_core::identity_source::screenscraper::ScreenScraperCredentials;
 use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
     engine::{KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, needs_another_look},
     evidence::{GameEvidence, evidence_from_view},
-    limiter::Priority,
+    limiter::{Held, Priority, RequestLimiter},
     now_unix,
     providers::igdb,
     runner::{RunSettings, engine_root, with_engine},
-    store::{GameRecord, MetadataStore},
+    store::{GameRecord, MetadataStore, RecordState},
 };
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 
 fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
+    evidence_with(archive, &mut HashMap::new())
+}
+
+/// The catalogues already read, by the sources that were asked for.
+type Catalogues = HashMap<BTreeSet<String>, Rc<HashMap<String, ConfiguredCatalogue>>>;
+
+fn evidence_with(
+    archive: &PersistedArchive,
+    loaded: &mut Catalogues,
+) -> Result<GameEvidence, String> {
     let path = archivefs_core::default_database_path().map_err(|error| error.to_string())?;
     let database =
         archivefs_core::Database::open_read_only(&path).map_err(|error| error.to_string())?;
@@ -30,14 +43,21 @@ fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
         .library_dat_identities_for_item(archive.id)
         .map(|rows| rows.into_iter().map(|row| row.source.source_id).collect())
         .unwrap_or_default();
-    let configured = archivefs_core::dat::sources::default_dat_sources_config_path()
-        .map(|path| {
-            archivefs_core::dat::configured_catalogues::load_configured_catalogues_among(
-                &path,
-                Some(&sources),
+    let configured = loaded
+        .entry(sources.iter().cloned().collect())
+        .or_insert_with(|| {
+            Rc::new(
+                archivefs_core::dat::sources::default_dat_sources_config_path()
+                    .map(|path| {
+                        archivefs_core::dat::configured_catalogues::load_configured_catalogues_among(
+                            &path,
+                            Some(&sources),
+                        )
+                    })
+                    .unwrap_or_default(),
             )
         })
-        .unwrap_or_default();
+        .clone();
     // A view that cannot be built means "nothing verified", never a guess.
     let view =
         GameIdentityView::load_with_lookup(&database, archive, &configured).unwrap_or_default();
@@ -158,40 +178,204 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
 pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usize, String> {
     let root = engine_root()?;
     let store = MetadataStore::new(&root);
+    let pending_file = root.join(CATCH_UP_PENDING);
+    let saved = read_pending(&pending_file);
+    let started = now_unix();
+    // Games left over from a failed run wait their turn; newly verified
+    // games do not.
+    let waiting = saved.not_before > started;
+    let mut pending = saved.games;
+    let mut loaded = Catalogues::new();
     let mut due = Vec::new();
     for (archive, known) in games {
         let Ok(Some(record)) = store.find(None, &archive.absolute_path) else {
             continue;
         };
-        let evidence = evidence_of(&archive)?;
-        if record.has_provider_answers() && needs_another_look(&record, &evidence) {
-            due.push((evidence, known));
+        let unfinished = pending.contains(&archive.absolute_path);
+        if unfinished && waiting {
+            continue;
+        }
+        // Looked at before anything else is read: only a record that holds a
+        // match, or remembers finding nothing, can have something to gain.
+        if !unfinished && !has_something_held(&record) {
+            continue;
+        }
+        let Ok(evidence) = evidence_with(&archive, &mut loaded) else {
+            continue;
+        };
+        if unfinished || needs_another_look(&record, &evidence) {
+            due.push((archive.absolute_path, evidence, known));
         }
     }
     if due.is_empty() {
         return Ok(0);
     }
-    with_engine(
-        RunSettings {
-            engine_root: &root,
-            priority: Priority::Background,
-            queue_artwork: false,
-            screenscraper: None,
-        },
-        &mut |_| {},
-        |scraper, _, _| {
-            for (evidence, known) in &due {
-                scraper.scrape_game(
-                    evidence,
-                    known,
-                    &ScrapeRequest::default(),
-                    now_unix(),
-                    None,
-                )?;
-            }
-            Ok::<_, String>(due.len())
-        },
-    )?
+    // Written down before the first request, so that a quit, a pause or a
+    // failure leaves the game to be finished at the next start.
+    pending.extend(due.iter().map(|(path, ..)| path.clone()));
+    let mut state = Pending {
+        games: pending,
+        failures: saved.failures,
+        not_before: saved.not_before,
+    };
+    write_pending(&pending_file, &state)?;
+    let limiter = RequestLimiter::shared(&root);
+    let refusals = Refusals::watch(&limiter, started);
+    let mut stopped = false;
+    let mut worked = 0;
+    // A few at a time: "Get artwork" is not locked out until all are done.
+    for group in due.chunks(5) {
+        with_engine(
+            RunSettings {
+                engine_root: &root,
+                priority: Priority::Background,
+                queue_artwork: false,
+                screenscraper: None,
+            },
+            &mut |_| {},
+            |scraper, _, _| {
+                stopped = each_until(
+                    group,
+                    || refusals.any(),
+                    |(path, evidence, known)| {
+                        let report = scraper.scrape_game(
+                            evidence,
+                            known,
+                            &ScrapeRequest::default(),
+                            now_unix(),
+                            None,
+                        );
+                        if report.is_ok_and(|report| finished(&report)) {
+                            state.games.remove(path);
+                        }
+                        worked += 1;
+                    },
+                );
+            },
+        )?;
+        write_pending(&pending_file, &state)?;
+        if stopped {
+            break;
+        }
+    }
+    if state.games.is_empty() {
+        state.failures = 0;
+        state.not_before = 0;
+    } else {
+        state.failures = state.failures.saturating_add(1);
+        state.not_before = now_unix() + back_off_seconds(state.failures);
+    }
+    write_pending(&pending_file, &state)?;
+    Ok(worked)
+}
+
+/// The games a catch-up has started on and not finished, by file.
+const CATCH_UP_PENDING: &str = "catch-up-pending.json";
+
+#[derive(Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+struct Pending {
+    games: BTreeSet<PathBuf>,
+    /// Runs in a row that left something unfinished.
+    #[serde(default)]
+    failures: u32,
+    #[serde(default)]
+    not_before: u64,
+}
+
+/// One hour, then two, four and so on, never more than a day.
+fn back_off_seconds(failures: u32) -> u64 {
+    (3600 << failures.saturating_sub(1).min(5)).min(86_400)
+}
+
+/// The providers a catch-up can ask.
+const ASKED: [Provider; 5] = [
+    Provider::Hasheous,
+    Provider::LibretroThumbnails,
+    Provider::TheGamesDb,
+    Provider::Igdb,
+    Provider::SteamGridDb,
+];
+
+fn paused(limiter: &RequestLimiter, provider: Provider) -> bool {
+    matches!(limiter.status(provider).held, Some(Held::Paused { .. }))
+}
+
+/// Watches for a refusal (401, 403) or a slow-down (429) that happens from
+/// now on. A pause that was already running is not a new one.
+struct Refusals<'a> {
+    limiter: &'a RequestLimiter,
+    started: u64,
+    paused_before: Vec<Provider>,
+}
+
+impl<'a> Refusals<'a> {
+    fn watch(limiter: &'a RequestLimiter, started: u64) -> Self {
+        Self {
+            limiter,
+            started,
+            paused_before: ASKED.into_iter().filter(|p| paused(limiter, *p)).collect(),
+        }
+    }
+
+    fn any(&self) -> bool {
+        ASKED.into_iter().any(|provider| {
+            self.limiter
+                .status(provider)
+                .last_refused
+                .is_some_and(|at| at >= self.started)
+                || (paused(self.limiter, provider) && !self.paused_before.contains(&provider))
+        })
+    }
+}
+
+/// Works through `items` until `stop` says so, asked before each one. True if
+/// it stopped early.
+fn each_until<T>(items: &[T], stop: impl Fn() -> bool, mut work: impl FnMut(&T)) -> bool {
+    for item in items {
+        if stop() {
+            return true;
+        }
+        work(item);
+    }
+    false
+}
+
+fn read_pending(file: &Path) -> Pending {
+    std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_pending(file: &Path, pending: &Pending) -> Result<(), String> {
+    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
+    let next = file.with_extension("json.new");
+    std::fs::write(&next, bytes)
+        .and_then(|()| std::fs::rename(&next, file))
+        .map_err(|error| error.to_string())
+}
+
+fn has_something_held(record: &GameRecord) -> bool {
+    !record.not_found.is_empty()
+        || record
+            .providers
+            .values()
+            .any(|held| matches!(held.state, RecordState::Suggested { .. }))
+}
+
+/// Nothing was put off: no pause, no provider out of reach, no picture left
+/// for later.
+fn finished(report: &ScrapeReport) -> bool {
+    !report.cancelled
+        && report.deferred == 0
+        && !report.steps.iter().any(|(_, step)| {
+            matches!(
+                step,
+                ProviderStep::Paused
+                    | ProviderStep::RateLimited { .. }
+                    | ProviderStep::Unavailable { .. }
+            )
+        })
 }
 
 /// What the person is told afterwards. "Nobody could be reached" and
@@ -346,10 +530,13 @@ impl State {
 mod tests {
     use super::*;
     use archivefs_core::metadata_engine::evidence::GameKey;
+    use archivefs_core::metadata_engine::limiter::{SystemClock, outcome_for_status};
+    use std::sync::Arc;
 
     #[test]
     fn nobody_reachable_nobody_asked_and_nothing_new_read_differently() {
         let report = |steps: Vec<(Provider, ProviderStep)>| ScrapeReport {
+            deferred: 0,
             key: GameKey::from_path(std::path::Path::new("/games/example.sfc")),
             steps,
             missing_fields: Vec::new(),
@@ -399,5 +586,68 @@ mod tests {
         assert!(state.receive());
         assert_eq!(state.note, Some((1, "no data folder".to_string())));
         assert!(!state.receive());
+    }
+
+    #[test]
+    fn an_unfinished_catch_up_is_remembered_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("emuwiz-catch-up-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CATCH_UP_PENDING);
+        assert_eq!(read_pending(&file), Pending::default());
+        let pending = Pending {
+            games: BTreeSet::from([PathBuf::from("/games/one.md")]),
+            failures: 2,
+            not_before: 7200,
+        };
+        write_pending(&file, &pending).unwrap();
+        assert_eq!(read_pending(&file), pending);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_catch_up_waits_longer_each_time() {
+        assert_eq!(back_off_seconds(1), 3600);
+        assert_eq!(back_off_seconds(2), 7200);
+        assert_eq!(back_off_seconds(40), 86_400);
+    }
+
+    /// The games worked on when the first one is answered with `status`.
+    fn worked_when_the_first_answer_is(status: u16) -> Vec<u8> {
+        let limiter = RequestLimiter::with_clock(Arc::new(SystemClock), None);
+        let refusals = Refusals::watch(&limiter, now_unix());
+        let mut worked = Vec::new();
+        each_until(
+            &[1, 2, 3],
+            || refusals.any(),
+            |game| {
+                worked.push(*game);
+                limiter
+                    .try_acquire(Provider::Hasheous, Priority::Background)
+                    .unwrap()
+                    .finish(outcome_for_status(status, None));
+            },
+        );
+        worked
+    }
+
+    #[test]
+    fn a_catch_up_stops_at_the_first_401() {
+        assert_eq!(worked_when_the_first_answer_is(401), [1]);
+    }
+
+    #[test]
+    fn a_catch_up_stops_at_the_first_403() {
+        assert_eq!(worked_when_the_first_answer_is(403), [1]);
+    }
+
+    #[test]
+    fn a_catch_up_stops_at_the_first_429() {
+        assert_eq!(worked_when_the_first_answer_is(429), [1]);
+    }
+
+    #[test]
+    fn a_catch_up_goes_on_after_an_ordinary_answer() {
+        assert_eq!(worked_when_the_first_answer_is(200), [1, 2, 3]);
     }
 }
