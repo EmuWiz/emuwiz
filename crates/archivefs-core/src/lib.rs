@@ -5811,12 +5811,21 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
 }
 
 /// A catalogue's `[BIOS]` ZIP in an Amiga folder that holds only ROM chips (a
-/// Kickstart or bootstrap): firmware, never a game. Anything that cannot be
-/// read stays listed.
+/// Kickstart or bootstrap), or one named for a Kickstart whose contents are a
+/// known system ROM: firmware, never a game. Anything that cannot be read
+/// stays listed.
 fn is_amiga_firmware_zip(path: &Path, source_root: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("[BIOS] "))
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    // The name only says which ZIPs are worth opening; the checksum decides.
+    if name.to_ascii_lowercase().contains("kick")
+        && in_amiga_folder(path, source_root)
+        && amiga_system_rom::recognise(path).is_some()
+    {
+        return true;
+    }
+    name.starts_with("[BIOS] ")
         && in_amiga_folder(path, source_root)
         && game_identity::open_read_only_regular(path, &safe_read::TrustedRoots::none())
             .ok()

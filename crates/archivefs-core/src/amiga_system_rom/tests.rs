@@ -102,7 +102,9 @@ fn a_scan_counts_a_kickstart_neither_as_a_game_nor_as_skipped() {
     std::fs::create_dir_all(&source).unwrap();
     let rom = with_crc(256 * 1024, 0xa6ce_1636, 3);
     zip(&source.join("kick.zip"), &[("kick.rom", &rom)]);
-    zip(&source.join("other.zip"), &[("readme.xyz", b"nothing")]);
+    std::fs::write(source.join("other.xyz"), b"nothing").unwrap();
+    // Named for a Kickstart, but a game: the contents decide.
+    zip(&source.join("Kick Off.zip"), &[("kick.adf", b"a game")]);
     let config = crate::Config {
         configured_source_roots: Some(vec![source.clone()]),
         source_folders: vec![source.clone()],
@@ -115,10 +117,10 @@ fn a_scan_counts_a_kickstart_neither_as_a_game_nor_as_skipped() {
     for _ in 0..2 {
         let summary = crate::scan_and_persist(&mut database, &config, "test").unwrap();
         assert_eq!(summary.amiga_system_roms, 1);
-        assert_eq!(summary.counts.archives_seen, 0);
+        assert_eq!(summary.counts.archives_seen, 1);
         assert_eq!(summary.counts.skipped_unsupported_extension, 1);
         let skipped: Vec<_> = summary.skipped_files.iter().map(|one| &one.path).collect();
-        assert_eq!(skipped, [&source.join("other.zip")]);
+        assert_eq!(skipped, [&source.join("other.xyz")]);
         let attention = summary.ingestion_skipped.iter();
         assert!(
             attention
