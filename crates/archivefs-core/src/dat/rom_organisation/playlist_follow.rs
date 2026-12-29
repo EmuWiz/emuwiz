@@ -1296,15 +1296,7 @@ pub fn finish_follows(
             .enumerate()
         {
             if staged && !moves.is_empty() {
-                lines.extend(follow_in_home_locked(
-                    FollowStage::Artwork,
-                    home,
-                    journal_dir,
-                    &[id.as_str()],
-                    &unsettled,
-                    kind,
-                    &moves,
-                ));
+                // Artwork follows below, in step order.
                 later[slot].push((id.as_str(), group_step(transaction), moves));
             } else {
                 lines.extend(follow_in_home_locked(
@@ -1333,6 +1325,17 @@ pub fn finish_follows(
         batches.sort_by(|a, b| a.1.0.cmp(&b.1.0).then(a.1.1.cmp(&b.1.1)));
         if kind == FollowKind::Undo {
             batches.sort_by(|a, b| a.1.0.cmp(&b.1.0).then(b.1.1.cmp(&a.1.1)));
+        }
+        for (id, _, moves) in &batches {
+            lines.extend(follow_in_home_locked(
+                FollowStage::Artwork,
+                home,
+                journal_dir,
+                &[*id],
+                &unsettled,
+                kind,
+                moves,
+            ));
         }
         let history_ids: Vec<&str> = batches.iter().map(|(id, _, _)| *id).collect();
         let moves = compose_moves(batches.into_iter().map(|(_, _, moves)| moves));
