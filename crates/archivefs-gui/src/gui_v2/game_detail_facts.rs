@@ -41,8 +41,8 @@ pub(super) struct Fact {
     pub value: String,
     pub note: Option<String>,
     pub tone: Tone,
-    /// The entry in the shared format information that explains the value.
-    pub about: Option<&'static str>,
+    /// The shared explanation of the format, shown when asked for.
+    pub about: Option<String>,
 }
 
 /// The evidence available right now. `None` means "not known yet".
@@ -416,12 +416,11 @@ fn is_index_file(game: &Game) -> bool {
 }
 
 fn format(game: &Game, sources: Sources<'_>) -> Fact {
-    if let Some(found) = sources
-        .detail
-        .and_then(|detail| detail.disk_format.as_ref())
+    if let Some(detail) = sources.detail
+        && let Some(found) = &detail.disk_format
     {
         return Fact {
-            about: Some(found.info_id()),
+            about: detail.format_about.clone(),
             ..plain("File format", found.line(), None)
         };
     }
@@ -717,10 +716,12 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
                                 .wrap(),
                         );
                     }
-                    if let Some(id) = row.about {
+                    if let Some(about) = &row.about {
                         egui::CollapsingHeader::new("About this format")
-                            .id_salt(("v2_format_about", id))
-                            .show(ui, |ui| about_format(ui, id));
+                            .id_salt(("v2_format_about", game.archive.id))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(about.trim_end()).wrap());
+                            });
                     }
                 });
                 ui.end_row();
@@ -733,15 +734,6 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
             .clicked()
     {
         ui.ctx().copy_text(path.to_string());
-    }
-}
-
-/// The shared explanation. Which emulators are installed is not asked here,
-/// and the text says so.
-fn about_format(ui: &mut egui::Ui, id: &str) {
-    if let Some(info) = archivefs_core::format_info::by_id(id) {
-        let text = archivefs_core::format_info::explain(&info, &[]);
-        ui.add(egui::Label::new(text.trim_end()).wrap());
     }
 }
 

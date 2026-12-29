@@ -687,6 +687,7 @@ fn an_amiga_disk_format_offers_its_shared_explanation() {
             kind: DiskFormatKind::KryoFlux,
             disks: 2,
         }),
+        format_about: Some("What it is: a recording".into()),
         ..detail(true, true, &[])
     };
     let sources = Sources {
@@ -695,7 +696,7 @@ fn an_amiga_disk_format_offers_its_shared_explanation() {
     };
     let row = format(&game, sources);
     assert_eq!(row.value, "ZIP · 2 disks as KryoFlux recordings");
-    assert_eq!(row.about, Some("kryoflux"));
+    assert_eq!(row.about.as_deref(), Some("What it is: a recording"));
     let plain = format(&game, Sources::default());
     assert_eq!(plain.about, None);
     let drawn = |rows: &[Fact]| {
