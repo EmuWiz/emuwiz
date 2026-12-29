@@ -5119,6 +5119,10 @@ impl eframe::App for App {
         }
         // Results moved to the installed lists: the rows are made again from
         // them, and no check is offered until that has happened.
+        // A preview made before the count finished judges its unnamed games again.
+        if self.auto_identify.take_count_arrived() {
+            self.rename_rule.count_arrived();
+        }
         if self.auto_identify.take_results_moved() {
             self.rename_rule.hold_checks_until_rows_follow();
         }

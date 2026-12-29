@@ -5461,6 +5461,29 @@ mod second_copy_tests {
         assert!(state.busy_saving());
     }
 
+    /// A preview made before the count finished shows games as "not checked
+    /// yet"; when the count's results arrive they are judged again on their
+    /// own, and a preview with nothing unnamed is left alone.
+    #[test]
+    fn a_finished_count_makes_a_preview_judge_its_unnamed_games_again() {
+        let mut state = RuleState {
+            rows: vec![row(
+                "A.zip",
+                archivefs_core::dat::rom_organisation::name_sources::NO_VERIFIED_NAME,
+                None,
+            )],
+            ..Default::default()
+        };
+        state.count_arrived();
+        assert!(state.will_look_at_unnamed());
+        let mut named = RuleState {
+            rows: vec![row("B.zip", NAME_UNCHANGED, None)],
+            ..Default::default()
+        };
+        named.count_arrived();
+        assert!(!named.will_look_at_unnamed());
+    }
+
     #[test]
     fn the_indexed_answer_for_a_second_copy_is_the_single_row_answer() {
         let rows = vec![
