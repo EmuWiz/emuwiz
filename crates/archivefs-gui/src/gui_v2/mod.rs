@@ -973,6 +973,7 @@ impl App {
         let library_repair = library_repair::LibraryRepair::live(&context);
         let backend = Backend::start(context.clone());
         let mut app = Self {
+            catch_up_context: context.clone(),
             router: Router::default(),
             backend,
             library: Arc::new(Library::default()),
@@ -1014,7 +1015,6 @@ impl App {
             artwork_totals: activity::ArtworkTotals::default(),
             index_job: None,
             catch_up_done: Default::default(),
-            catch_up_context: context.clone(),
             browse_play: Default::default(),
             library_selection: Default::default(),
             rename_games: Default::default(),
@@ -1476,6 +1476,7 @@ impl App {
     /// shown. Same games, same order: the place in the list, the selection and
     /// open Details stay, and the library number does not rise again.
     fn first_rows_completed(&mut self, library: SharedLibrary) {
+        let was_exact = catch_up_wiring::exact_ids(&self.library);
         self.busy_rereads = 0;
         self.browse_play_remember_place();
         self.browse_play.keep_list_until_answer = true;
@@ -1673,6 +1674,7 @@ impl App {
         // opened, but it is not needed to make Home or Games usable.
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
+        self.catch_up_newly_verified(&was_exact);
         if let Some(index) = self.artwork.index.take() {
             free_later::free_shared_large(index);
         }
