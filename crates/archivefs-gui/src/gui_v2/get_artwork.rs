@@ -45,7 +45,7 @@ fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
 }
 
 /// What is already here (local files, earlier answers): it is not asked for.
-fn held(index: Option<&MediaIndex>, game: &Game) -> KnownFacts {
+pub(super) fn held(index: Option<&MediaIndex>, game: &Game) -> KnownFacts {
     let Some(index) = index else {
         return KnownFacts::default();
     };
@@ -155,7 +155,6 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
 /// asked about is left alone. Runs on the caller's thread, which must not be
 /// the window's. Returns how many games were worked on.
 // The window calls this when a library load brings newly verified games.
-#[allow(dead_code)]
 pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usize, String> {
     let root = engine_root()?;
     let store = MetadataStore::new(&root);
