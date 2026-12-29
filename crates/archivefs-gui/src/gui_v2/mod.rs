@@ -72,7 +72,6 @@ mod graphics_page;
 mod guidance;
 mod hackhash;
 mod hasheous_check;
-mod retroachievements_panel;
 mod hdf_contents;
 pub(crate) mod hero_panel;
 mod hex_view;
@@ -103,6 +102,7 @@ mod old_location_looks;
 #[cfg(test)]
 mod one_number_tests;
 mod research_coverage;
+mod retroachievements_panel;
 mod setup_target;
 mod untested_leads_view;
 mod waiting_settings;
