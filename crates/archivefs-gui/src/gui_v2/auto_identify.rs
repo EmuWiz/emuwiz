@@ -218,6 +218,9 @@ pub(super) struct State {
     counts_stale: bool,
     /// A running pass saved some games.
     set_saved: bool,
+    /// A count carried saved results to the ids of the installed lists: the
+    /// pages that read results (Rename Games) read them again.
+    results_moved: Arc<AtomicBool>,
     /// Which catalogues are without a system, as the catalogue page last said.
     lists_seen: Option<u64>,
     /// How often the catalogues changed, and how often something else loaded
@@ -261,6 +264,7 @@ impl Default for State {
             others_busy: Arc::new(AtomicBool::new(false)),
             plans: Arc::default(),
             set_saved: false,
+            results_moved: Arc::new(AtomicBool::new(false)),
             saved: false,
             own_reload: false,
             was_loading: false,
@@ -328,7 +332,17 @@ impl State {
     /// Whether a running pass saved some games since this was last asked: a
     /// page that lists games need not wait for the end of the pass.
     pub(super) fn take_set_saved(&mut self) -> bool {
-        std::mem::take(&mut self.set_saved)
+        // Results moved to another list id by the start-up count are news to a
+        // page that read them before: it read "not checked" for games whose
+        // checks were only waiting under an older id.
+        let moved = self.results_moved.swap(false, Ordering::Relaxed);
+        std::mem::take(&mut self.set_saved) | moved
+    }
+
+    /// The flag a count sets when it moved saved results (test seam too).
+    #[cfg(test)]
+    pub(super) fn results_moved_flag(&self) -> Arc<AtomicBool> {
+        self.results_moved.clone()
     }
 
     /// When the application must look again by itself, with no input: soon
@@ -1892,6 +1906,7 @@ impl super::App {
         if let Some(hand_over) = self.auto_identify.count_due(now, frame)
             && !cfg!(test)
         {
+            let results_moved = self.auto_identify.results_moved.clone();
             self.auto_identify.start_counts(move |stop| {
                 log::info!("counting every game");
                 archivefs_core::phase_log::begin("count");
@@ -1910,6 +1925,10 @@ impl super::App {
                 ) {
                     Ok(report) if report.relinked > 0 || report.left() > 0 => {
                         log::info!("saved results across a list update: {}", report.line());
+                        // A page that already read them reads them again.
+                        if report.relinked > 0 {
+                            results_moved.store(true, Ordering::Relaxed);
+                        }
                     }
                     Ok(_) => {}
                     Err(error) => log::warn!("saved results were not carried over: {error}"),

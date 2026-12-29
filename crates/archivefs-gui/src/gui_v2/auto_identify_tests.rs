@@ -1646,3 +1646,16 @@ fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
     let none = "another copy of EmuWiz seems to be running";
     assert!(!gate_plain_text(none).unwrap().contains("process "));
 }
+
+/// A count that carried saved results to the installed lists' ids tells the
+/// pages that read results: one that was opened before reads them again.
+#[test]
+fn results_moved_by_a_count_are_news_to_a_page_once() {
+    let mut state = State::default();
+    assert!(!state.take_set_saved());
+    state
+        .results_moved_flag()
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(state.take_set_saved());
+    assert!(!state.take_set_saved());
+}
