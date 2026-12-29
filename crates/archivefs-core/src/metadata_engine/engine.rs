@@ -27,7 +27,8 @@ use super::assets::{
     AssetCache, AssetDownloader, DownloadError, DownloadQueue, DownloadQueueState,
 };
 use super::evidence::{
-    CandidateIdentity, GameEvidence, GameKey, MatchBasis, MatchDecision, decide,
+    CandidateIdentity, GameEvidence, GameKey, HELD_BEFORE_AUTOMATIC, MatchBasis, MatchDecision,
+    decide, same_title,
 };
 use super::policy::{ProviderPolicy, ScrapeMode};
 use super::provider::{ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery};
@@ -376,6 +377,11 @@ impl<'a> Scraper<'a> {
             let mut new_lookup = false;
             let needs_lookup = match &stored_state {
                 Some(state) if state.is_used() => refresh,
+                Some(RecordState::Suggested { reason })
+                    if HELD_BEFORE_AUTOMATIC.contains(&reason.as_str()) =>
+                {
+                    true
+                }
                 Some(_) => {
                     if !refresh {
                         report.steps.push((provider, ProviderStep::AlreadyAsked));
@@ -532,10 +538,23 @@ impl<'a> Scraper<'a> {
             .collect();
         let several_title_matches = title_matches.len() > 1;
         drop(title_matches);
+        // Every record of this title on the provider, to tell one from many.
+        let namesakes: std::collections::BTreeSet<Option<String>> = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| same_title(evidence, title))
+                    && candidate.platform == evidence.platform
+            })
+            .map(|candidate| candidate.provider_game_id.clone())
+            .collect();
+        let one_namesake = namesakes.len() == 1;
         for candidate in candidates {
             let basis = candidate.basis.unwrap_or(MatchBasis::TitleOnly);
             let ambiguous_title = several_title_matches && basis == MatchBasis::TitlePlatform;
-            let decision = decide(
+            let mut decision = decide(
                 evidence,
                 &CandidateIdentity {
                     title: candidate.title.as_deref(),
@@ -543,6 +562,28 @@ impl<'a> Scraper<'a> {
                     basis,
                 },
             );
+            // Good enough for pictures and descriptions, which is all a
+            // provider record ever supplies: never a title, a platform or
+            // verification. IGDB confirms the platform and must have one
+            // record of the title; SteamGridDB has no platforms and offers a
+            // title only when exactly one of its games has it.
+            if matches!(decision, MatchDecision::Suggestion { .. })
+                && candidate
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| same_title(evidence, title))
+                && match (provider, basis) {
+                    (Provider::Igdb, MatchBasis::TitlePlatform) => {
+                        one_namesake
+                            && evidence.platform.is_some()
+                            && candidate.platform == evidence.platform
+                    }
+                    (Provider::SteamGridDb, MatchBasis::TitleOnly) => true,
+                    _ => false,
+                }
+            {
+                decision = MatchDecision::Accepted;
+            }
             match decision {
                 MatchDecision::Accepted if ambiguous_title => {
                     if first_suggestion.is_none() {

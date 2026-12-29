@@ -1840,3 +1840,116 @@ fn a_linked_game_outside_the_game_folders_is_not_asked_about_until_authorised() 
     assert_eq!(report.steps[0].1, ProviderStep::NotFound);
     assert_eq!(provider.calls(), 1);
 }
+
+fn igdb_record(id: &str, title: &str) -> ProviderCandidate {
+    ProviderCandidate {
+        provider_game_id: Some(id.to_string()),
+        ..candidate(
+            MatchBasis::TitlePlatform,
+            title,
+            &[(MetadataField::Genre, "Platform")],
+        )
+    }
+}
+
+fn scrape_genre(fixture: &Fixture, provider: &Fake, evidence: &GameEvidence) -> ScrapeReport {
+    fixture
+        .scraper(vec![provider])
+        .scrape_game(
+            evidence,
+            &KnownFacts::default(),
+            &fields_only(GENRE),
+            100,
+            None,
+        )
+        .unwrap()
+}
+
+#[test]
+fn one_exact_igdb_title_and_platform_is_used_without_verifying_the_game() {
+    let fixture = Fixture::new(&["igdb"]);
+    let igdb = Fake::new(Provider::Igdb, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![
+            igdb_record("2", "Super Mario World 2"),
+            igdb_record("1", "Super Mario World"),
+        ])
+    });
+    let evidence = game("/games/smw.sfc");
+    scrape_genre(&fixture, &igdb, &evidence);
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert!(record.providers[&Provider::Igdb].state.is_used());
+    let resolved = fixture.resolved(&evidence);
+    assert_eq!(resolved.fields[&MetadataField::Genre].value, "Platform");
+    // The match is the provider's record only: it names nothing and verifies
+    // nothing.
+    assert!(!resolved.fields.contains_key(&MetadataField::Title));
+    assert!(!resolved.fields.contains_key(&MetadataField::Platform));
+    assert!(evidence.verified.is_none());
+}
+
+#[test]
+fn two_igdb_records_of_one_title_are_held_for_an_unverified_game() {
+    let fixture = Fixture::new(&["igdb"]);
+    let igdb = Fake::new(Provider::Igdb, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![
+            igdb_record("1", "Super Mario World"),
+            igdb_record("2", "Super Mario World"),
+        ])
+    });
+    let evidence = game("/games/smw.sfc");
+    scrape_genre(&fixture, &igdb, &evidence);
+    let record = fixture.store.load(&evidence.key).unwrap();
+    assert!(!record.providers[&Provider::Igdb].state.is_used());
+}
+
+#[test]
+fn a_steamgriddb_title_is_used_only_when_it_is_the_games_own() {
+    for (title, used) in [("Super Mario World", true), ("Super Mario World 2", false)] {
+        let fixture = Fixture::new(&["steamgriddb"]);
+        let grid = Fake::new(Provider::SteamGridDb, GENRE, &[], move |_| {
+            ScrapeOutcome::Found(vec![ProviderCandidate {
+                platform: None,
+                ..candidate(MatchBasis::TitleOnly, title, &[])
+            }])
+        });
+        let evidence = game("/games/smw.sfc");
+        scrape_genre(&fixture, &grid, &evidence);
+        let record = fixture.store.load(&evidence.key).unwrap();
+        assert_eq!(
+            record.providers[&Provider::SteamGridDb].state.is_used(),
+            used,
+            "{title}"
+        );
+    }
+}
+
+#[test]
+fn a_match_held_by_an_earlier_version_is_asked_about_once_more() {
+    let fixture = Fixture::new(&["igdb"]);
+    let evidence = game("/games/smw.sfc");
+    let mut record = fixture.store.load(&evidence.key).unwrap();
+    record.put_provider_record(
+        Provider::Igdb,
+        ProviderRecord {
+            provider_game_id: Some("1".to_string()),
+            title: Some("Super Mario World".to_string()),
+            fetched_at_unix_seconds: 1,
+            basis: MatchBasis::TitlePlatform,
+            state: RecordState::Suggested {
+                reason: HELD_BEFORE_AUTOMATIC[0].to_string(),
+            },
+            fields: Default::default(),
+            assets: Vec::new(),
+        },
+    );
+    fixture.store.save_merged(&mut record).unwrap();
+    let igdb = Fake::new(Provider::Igdb, GENRE, &[], |_| {
+        ScrapeOutcome::Found(vec![
+            igdb_record("1", "Super Mario World"),
+            igdb_record("2", "Super Mario World"),
+        ])
+    });
+    scrape_genre(&fixture, &igdb, &evidence);
+    scrape_genre(&fixture, &igdb, &evidence);
+    assert_eq!(igdb.calls(), 1);
+}

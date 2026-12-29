@@ -308,7 +308,7 @@ pub fn decide(evidence: &GameEvidence, candidate: &CandidateIdentity<'_>) -> Mat
                     reason: if evidence.verified.is_some() {
                         "same title, but the provider did not confirm the platform".to_string()
                     } else {
-                        "same title, but the game is not verified against a catalogue".to_string()
+                        "same title; the game is not verified against a catalogue".to_string()
                     },
                 }
             } else {
@@ -318,9 +318,29 @@ pub fn decide(evidence: &GameEvidence, candidate: &CandidateIdentity<'_>) -> Mat
             }
         }
         MatchBasis::TitleOnly => MatchDecision::Suggestion {
-            reason: "found by title only; the provider cannot tell platforms apart".to_string(),
+            reason: "found by title only; it is not clear which game this is".to_string(),
         },
     }
+}
+
+/// Suggestion reasons written before an exact, single title match was used
+/// by itself. A record held for one of these is asked about once more; the
+/// reasons written now are different, so it is not asked about again.
+pub const HELD_BEFORE_AUTOMATIC: [&str; 2] = [
+    "same title, but the game is not verified against a catalogue",
+    "found by title only; the provider cannot tell platforms apart",
+];
+
+/// Whether `title` is this game's own title, by [`title_key`]: its verified
+/// name or, without one, its local title.
+pub fn same_title(evidence: &GameEvidence, title: &str) -> bool {
+    let theirs = title_key(title);
+    !theirs.is_empty()
+        && (evidence
+            .verified
+            .as_ref()
+            .is_some_and(|verified| title_key(&verified.name) == theirs)
+            || evidence.title_hint.as_deref().map(title_key) == Some(theirs))
 }
 
 fn same_platform(left: &str, right: &str) -> bool {
