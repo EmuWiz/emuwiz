@@ -322,6 +322,7 @@ pub(super) fn take_up(
         saves,
         control,
         followed,
+        super::Earlier::default(),
     ))
 }
 
