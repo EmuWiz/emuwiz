@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use super::relocation::Row;
 use crate::bounded_paths::PathGate;
 use crate::catalogue_health::SourceRootBinding;
+use crate::metadata_engine::ENGINE_DIRECTORY_NAME;
+use crate::metadata_engine::store::MetadataStore;
 use crate::{Database, Result};
 
 /// So many paths are shown as examples of one group.
@@ -75,7 +77,7 @@ pub struct EmptyRecords {
     /// The title is not the file's name: someone or something set it.
     pub own_title: usize,
     /// An identity report, checksum, check result, save, cheat or other
-    /// history names it.
+    /// history names it, or details or a picture are kept for it.
     pub holds_something: usize,
     /// The drive did not answer, or it was not shown that the file has gone.
     pub not_shown: usize,
@@ -120,13 +122,23 @@ pub(super) fn sort(
     }
     let marked = db.records_with_marks()?;
     let paths: HashSet<&Path> = candidates.iter().map(|c| c.path.as_path()).collect();
-    let Some(named) = named_in_history(db.path(), &paths) else {
+    // Corrections and pictures a person chose are kept by the game's path.
+    let stored = db.path().parent().and_then(|data| {
+        MetadataStore::new(&data.join(ENGINE_DIRECTORY_NAME))
+            .paths_stored(paths.iter().copied())
+            .ok()
+    });
+    let (Some(named), Some(stored)) = (named_in_history(db.path(), &paths), stored) else {
         out.holds_something = paths.len();
         return Ok(out);
     };
+    let stored: HashSet<PathBuf> = stored.into_iter().map(Path::to_path_buf).collect();
     let mut by_root: BTreeMap<(PathBuf, i64), Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates {
-        if marked.contains(&candidate.id) || named.contains(&candidate.path) {
+        if marked.contains(&candidate.id)
+            || named.contains(&candidate.path)
+            || stored.contains(&candidate.path)
+        {
             out.holds_something += 1;
         } else if !candidate.scan_title {
             out.own_title += 1;

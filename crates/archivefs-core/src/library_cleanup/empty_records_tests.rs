@@ -239,6 +239,20 @@ fn a_record_a_history_names_stays_and_an_unreadable_history_keeps_all() {
 }
 
 #[test]
+fn a_record_with_a_picture_someone_chose_stays() {
+    use crate::metadata_aggregation::AssetKind;
+    use crate::metadata_engine::evidence::GameKey;
+    let lib = library();
+    let store = MetadataStore::new(&lib.root.join(ENGINE_DIRECTORY_NAME));
+    let game = lib.root.join("games/old/game 2.zip");
+    let mut record = crate::metadata_engine::store::GameRecord::new(GameKey::from_path(&game));
+    record.set_manual_asset(AssetKind::Cover, &lib.root.join("mine.png"), 1);
+    store.save(&record).unwrap();
+    let offer = lib.look().empty_records;
+    assert_eq!((offer.holds_something, offer.groups[1].count()), (1, 3));
+}
+
+#[test]
 fn a_file_that_came_back_since_the_look_changes_nothing() {
     let mut lib = library();
     let list = lib.look();

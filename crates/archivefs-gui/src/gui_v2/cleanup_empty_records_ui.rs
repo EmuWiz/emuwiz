@@ -62,7 +62,7 @@ fn staying(offer: &EmptyRecords) -> Vec<String> {
         (offer.own_title, "it has a title of its own"),
         (
             offer.holds_something,
-            "a checksum, check result, save, cheat or other history belongs to it",
+            "a checksum, check result, save, cheat, details or picture belongs to it",
         ),
         (
             offer.not_shown,
