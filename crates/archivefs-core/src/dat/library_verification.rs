@@ -45,6 +45,13 @@ pub const EXACT_NOT_WHOLE: &str = "Every game file in it matches the catalogue e
 /// A game on network or archive-mounted storage, skipped by a check of many
 /// games. It was not read: it neither failed nor is it unmatched.
 pub const REMOTE_NOT_READ: &str = "On network or archive-mounted storage: skipped by a check of many games (check it from its own page, or include such games)";
+/// A game in a local archive collection (an archive mount whose archives are
+/// on local storage and which answered), skipped because the person switched
+/// off reading such collections. Not read: it neither failed nor is unmatched.
+/// A game link that leads to another game already in the library.
+pub const LINK_TO_LISTED_GAME: &str =
+    "A symlink to another game already in your library: shown with that game, not checked twice";
+pub const LOCAL_ARCHIVE_NOT_READ: &str = "In a local archive collection: skipped because \"Include games in local archive collections in background identification\" is off (switch it on to check them)";
 /// EmuWiz may not read the file. It waits until that is allowed.
 const NOT_READABLE: &str = "Unreadable file permissions";
 pub const NO_DEFINITIVE_RESULT: &str =
@@ -202,12 +209,23 @@ pub struct VerificationPreview {
     pub remote_skipped: RemoteCount,
     /// Eligible games on such storage, read because the person asked.
     pub remote_included: RemoteCount,
+    /// Of `remote_skipped`: games in local archive collections (archive
+    /// mounts proven to be backed by local archives, answering), skipped
+    /// only because the person switched reading them off (also in
+    /// `exclusions`, as [`LOCAL_ARCHIVE_NOT_READ`]).
+    pub local_archive_skipped: RemoteCount,
+    /// Eligible games in local archive collections, read as local work
+    /// (not counted in `remote_included`).
+    pub local_archive_included: RemoteCount,
     scope: VerificationScope,
     database_path: PathBuf,
     request: DatAuditRequest,
     /// The disks of a TOSEC list EmuWiz downloaded itself.
     downloaded_disks: Option<super::dim_contents::DownloadedDisks>,
     fingerprints: BTreeMap<PathBuf, std::fs::Metadata>,
+    /// Library rows that are links read through to a game file on this
+    /// computer (results are saved under the link).
+    links_followed: BTreeSet<PathBuf>,
     // Frozen physical audit population, including descriptor companions that
     // are not Library rows. Only scope.eligible may receive saved identities.
     targets: CatalogueAuditTargets,
@@ -229,6 +247,11 @@ pub enum VerificationPopulation {
     Platform {
         collection: Option<PathBuf>,
         include_remote: bool,
+        /// Games in local archive collections (see
+        /// [`crate::dat::archive_mounts::ArchiveMounts::readable`]) are read
+        /// unless the person switched that off. Genuinely remote or
+        /// unanswering storage still needs `include_remote`.
+        include_local_archives: bool,
     },
     /// Exactly one library row, bound to the path the person was shown. Any
     /// other row is never examined, and the preview fails rather than widen.
@@ -285,6 +308,18 @@ fn digest(path: &Path) -> Result<String, String> {
     }
     Ok(hex(&hasher.finalize()))
 }
+/// Whether `path` is still the file object `before` described. A game link
+/// is compared as the file it leads to, so a link pointed elsewhere is a
+/// change.
+fn still_same(path: &Path, before: &std::fs::Metadata) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(now) if now.file_type().is_symlink() => {
+            std::fs::metadata(path).is_ok_and(|after| same_file(before, &after))
+        }
+        now => now.is_ok_and(|after| same_file(before, &after)),
+    }
+}
+
 pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.is_file()
@@ -488,6 +523,7 @@ pub fn preview_library_verification(
         VerificationPopulation::Platform {
             collection,
             include_remote: false,
+            include_local_archives: true,
         },
         None,
         None,
@@ -511,10 +547,59 @@ pub fn preview_library_verification_with_remote(
         VerificationPopulation::Platform {
             collection,
             include_remote: true,
+            include_local_archives: true,
         },
         None,
         None,
     )
+}
+
+/// [`preview_library_verification`] with both storage choices given: games on
+/// genuinely remote storage (`include_remote`, confirmed by the person after
+/// seeing count and size) and games in local archive collections
+/// (`include_local_archives`, the person's standing setting, on unless they
+/// switched it off).
+pub fn preview_library_verification_scoped(
+    resolved: ResolvedCatalogue,
+    database_path: PathBuf,
+    platform: String,
+    collection: Option<PathBuf>,
+    include_remote: bool,
+    include_local_archives: bool,
+) -> Result<VerificationPreview, String> {
+    preview_verification(
+        &resolved,
+        database_path,
+        platform,
+        VerificationPopulation::Platform {
+            collection,
+            include_remote,
+            include_local_archives,
+        },
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the archive mounts a preview sees (no test can rely on a
+    /// real FUSE mount).
+    pub(crate) static ARCHIVE_MOUNTS_OVERRIDE: std::cell::RefCell<
+        Option<super::archive_mounts::ArchiveMounts>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// The archive mounts of this system, each looked at once (a stalled one is
+/// never read). Loaded only when a preview meets a game on weak storage.
+fn local_archive_mounts() -> super::archive_mounts::ArchiveMounts {
+    #[cfg(test)]
+    if let Some(mounts) = ARCHIVE_MOUNTS_OVERRIDE.with(|hook| hook.borrow().clone()) {
+        return mounts;
+    }
+    let mut mounts = super::archive_mounts::ArchiveMounts::load();
+    mounts.probe(std::time::Duration::from_secs(3));
+    mounts
 }
 
 /// The same preview for a bounded set of library rows (see
@@ -680,6 +765,29 @@ fn preview_verification(
         VerificationPopulation::Game { .. } => true,
         VerificationPopulation::Rows { remote, .. } => remote.contains(&id),
     };
+    // Whether a row in a local archive collection may be read: by system on
+    // the person's standing setting (or their confirmation for all remote
+    // storage); a chosen game or chosen rows as for remote storage.
+    let reads_local_archive = |id: i64| match &population {
+        VerificationPopulation::Platform {
+            include_remote,
+            include_local_archives,
+            ..
+        } => *include_local_archives || *include_remote,
+        VerificationPopulation::Game { .. } => true,
+        VerificationPopulation::Rows { remote, .. } => remote.contains(&id),
+    };
+    // Looked at once, and only when a game on weak storage is met.
+    let mut archive_mounts: Option<super::archive_mounts::ArchiveMounts> = None;
+    let mut in_local_archive = |path: &Path| {
+        archive_mounts
+            .get_or_insert_with(local_archive_mounts)
+            .readable(path)
+    };
+    // Game links, followed with the scanner's resolver; made when the first
+    // link is met.
+    let mut links: Option<crate::storage_class::Links> = None;
+    let mut link_mounts: Option<super::archive_mounts::ArchiveMounts> = None;
     if resolved.kind != DatSourceKind::File {
         return Err("Choose one installed DAT file, not an aggregate folder.".into());
     }
@@ -788,6 +896,8 @@ fn preview_verification(
         outside_collection: 0,
         remote_skipped: RemoteCount::default(),
         remote_included: RemoteCount::default(),
+        local_archive_skipped: RemoteCount::default(),
+        local_archive_included: RemoteCount::default(),
         scope: VerificationScope {
             members: view.members.clone(),
             saved: None,
@@ -802,6 +912,7 @@ fn preview_verification(
             .then(|| super::dim_contents::DownloadedDisks::read(&frozen))
             .flatten(),
         fingerprints: BTreeMap::new(),
+        links_followed: BTreeSet::new(),
         targets: CatalogueAuditTargets::default(),
         _snapshot: snapshot,
         single_game: single.is_some() || chosen_rows.is_some(),
@@ -889,7 +1000,69 @@ fn preview_verification(
         }
         preview.selected_games += 1;
         let path = row.absolute_path.clone();
-        let metadata = std::fs::symlink_metadata(&path);
+        let mut metadata = std::fs::symlink_metadata(&path);
+        // A link to a game file on this computer is read through it; the
+        // library row (the link) stays what results are saved under.
+        let mut link_into_archive = false;
+        if metadata
+            .as_ref()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            use crate::storage_class::{Links, Resolved, StorageClass};
+            let mounts = link_mounts.get_or_insert_with(local_archive_mounts);
+            let followed = links
+                .get_or_insert_with(|| Links::new(mounts))
+                .resolve(&path, mounts);
+            match followed {
+                // The same file as another game in the library: that game is
+                // checked, the link is one more place it is found (shown
+                // with it), never a second identity.
+                Resolved::File { target, .. } if path_counts.contains_key(&target) => {
+                    preview.exclusions.push(VerificationExclusion {
+                        path,
+                        reason: format!("{LINK_TO_LISTED_GAME} ({})", target.display()),
+                    });
+                    continue;
+                }
+                Resolved::File {
+                    class: class @ (StorageClass::LocalDisk | StorageClass::LocalArchiveMount),
+                    ..
+                } => {
+                    if class == StorageClass::LocalArchiveMount && !reads_local_archive(row.id) {
+                        let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+                        preview.remote_skipped.add(read_volume(&path, len));
+                        preview.local_archive_skipped.add(read_volume(&path, len));
+                        preview.exclusions.push(VerificationExclusion {
+                            path,
+                            reason: LOCAL_ARCHIVE_NOT_READ.into(),
+                        });
+                        continue;
+                    }
+                    link_into_archive = class == StorageClass::LocalArchiveMount;
+                    metadata = std::fs::metadata(&path);
+                }
+                Resolved::File { target, .. } => {
+                    preview.exclusions.push(VerificationExclusion {
+                        path,
+                        reason: format!(
+                            "A link to a game on network storage or a drive that is not answering ({}): not read",
+                            target.display()
+                        ),
+                    });
+                    continue;
+                }
+                Resolved::Unsupported(why) => {
+                    preview
+                        .exclusions
+                        .push(VerificationExclusion { path, reason: why });
+                    continue;
+                }
+                Resolved::Itself => {}
+            }
+            if metadata.as_ref().is_ok_and(|metadata| metadata.is_file()) {
+                preview.links_followed.insert(path.clone());
+            }
+        }
         let reason = if path_counts[&path] != 1 {
             Some("Ambiguous library path shared by multiple rows")
         } else if metadata.as_ref().is_err() {
@@ -936,7 +1109,27 @@ fn preview_verification(
         }
         let metadata = metadata.unwrap();
         // Last, so only games this check could otherwise read are counted.
-        if crate::identity_source::hashing::is_remote(&path) {
+        if link_into_archive {
+            preview
+                .local_archive_included
+                .add(read_volume(&path, metadata.len()));
+            remote_files.insert(path.clone());
+        } else if preview.links_followed.contains(&path) {
+            // A link to a plain local file: local work.
+        } else if crate::identity_source::hashing::is_remote(&path) && in_local_archive(&path) {
+            let volume = read_volume(&path, metadata.len());
+            if !reads_local_archive(row.id) {
+                preview.remote_skipped.add(volume);
+                preview.local_archive_skipped.add(volume);
+                preview.exclusions.push(VerificationExclusion {
+                    path,
+                    reason: LOCAL_ARCHIVE_NOT_READ.into(),
+                });
+                continue;
+            }
+            preview.local_archive_included.add(volume);
+            remote_files.insert(path.clone());
+        } else if crate::identity_source::hashing::is_remote(&path) {
             if !reads_remote(row.id) {
                 preview
                     .remote_skipped
@@ -986,11 +1179,14 @@ fn preview_verification(
         else {
             continue;
         };
-        let remote: Vec<PathBuf> = companions
+        let (local, remote): (Vec<PathBuf>, Vec<PathBuf>) = companions
             .into_iter()
             .filter(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
             .filter(|file| crate::identity_source::hashing::is_remote(file))
-            .collect();
+            .partition(|file| reads_local_archive(*id) && in_local_archive(file));
+        // Tracks in a local archive collection follow their game as local
+        // work when such collections are read.
+        remote_files.extend(local);
         if remote.is_empty() {
             continue;
         }
@@ -1015,10 +1211,11 @@ fn preview_verification(
             reason: REMOTE_NOT_READ.into(),
         });
     }
-    preview.targets = catalogue_audit_targets_with(
+    preview.targets = super::sources::audit_targets::catalogue_audit_targets_following(
         preview.scope.eligible.keys().cloned(),
         Path::new("/"),
         RemoteFiles::Only(remote_files),
+        &preview.links_followed,
     );
     for path in &preview.targets.files {
         if !preview.fingerprints.contains_key(path) {
@@ -1031,7 +1228,11 @@ fn preview_verification(
             if preview.targets.remote != RemoteFiles::Only(BTreeSet::new())
                 && crate::identity_source::hashing::is_remote(path)
             {
-                preview.remote_included.bytes += metadata.len();
+                if in_local_archive(path) {
+                    preview.local_archive_included.bytes += metadata.len();
+                } else {
+                    preview.remote_included.bytes += metadata.len();
+                }
             }
             preview.fingerprints.insert(path.clone(), metadata);
         }
@@ -1072,6 +1273,9 @@ pub struct VerificationTotals {
     /// Those of `not_checked` that were skipped because they are on network
     /// or archive-mounted storage: not read, so neither failed nor unmatched.
     pub remote_skipped: usize,
+    /// Of `remote_skipped`: those in local archive collections, skipped only
+    /// because reading such collections is switched off.
+    pub local_archive_skipped: usize,
     pub errors: usize,
     pub saved: usize,
     pub protected_prior: usize,
@@ -1140,9 +1344,7 @@ impl VerificationInputWatch {
     pub fn changed(&self) -> Vec<PathBuf> {
         self.fingerprints
             .iter()
-            .filter(|(path, before)| {
-                !std::fs::symlink_metadata(path).is_ok_and(|after| same_file(before, &after))
-            })
+            .filter(|(path, before)| !still_same(path, before))
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -1194,6 +1396,7 @@ impl VerificationPreview {
                         NOT_IN_CATALOGUE_FORMATS
                             | "Unrelated support file"
                             | REMOTE_NOT_READ
+                            | LOCAL_ARCHIVE_NOT_READ
                             | NOT_READABLE
                     )
                 }))
@@ -1202,7 +1405,10 @@ impl VerificationPreview {
                 && self.exclusions.iter().all(|exclusion| {
                     matches!(
                         exclusion.reason.as_str(),
-                        NOT_IN_CATALOGUE_FORMATS | "Unrelated support file" | REMOTE_NOT_READ
+                        NOT_IN_CATALOGUE_FORMATS
+                            | "Unrelated support file"
+                            | REMOTE_NOT_READ
+                            | LOCAL_ARCHIVE_NOT_READ
                     )
                 }))
     }
@@ -1222,6 +1428,7 @@ impl VerificationPreview {
             unchecked: self.exclusions.clone(),
             not_checked: self.selected_games,
             remote_skipped: self.remote_skipped.games,
+            local_archive_skipped: self.local_archive_skipped.games,
             ..Default::default()
         })
     }
@@ -1234,7 +1441,7 @@ impl VerificationPreview {
             return Err("Catalogue bytes changed. Preview again; no results saved.".into());
         }
         for (path, before) in &self.fingerprints {
-            if !std::fs::symlink_metadata(path).is_ok_and(|after| same_file(before, &after)) {
+            if !still_same(path, before) {
                 return Err(format!(
                     "File changed after preview: {}. Preview again; no results saved.",
                     path.display()
@@ -1464,6 +1671,24 @@ impl VerificationPreview {
             .filter(|e| e.reason == "Unavailable file")
             .count();
         let targets = AuditTargets::Catalogue(population);
+        // A followed game link is opened by the reading rules the scanner and
+        // launching use for library links ([`TrustedRoots::with_library_links`]):
+        // a regular file anywhere except the refused places, never through an
+        // unchecked remote mount. Nothing is ever written through it.
+        let with_links;
+        let trusted = if self.links_followed.is_empty() {
+            trusted
+        } else {
+            with_links = TrustedRoots::from_paths(
+                trusted.roots().iter().cloned().chain(
+                    self.links_followed
+                        .iter()
+                        .filter_map(|link| link.parent().map(Path::to_path_buf)),
+                ),
+            )
+            .with_library_links();
+            &with_links
+        };
         let mut outcome =
             run_dat_audit_with_targets(&self.request, trusted, cancel, progress, cache, &targets)
                 .map_err(|e| e.to_string())?;
@@ -1564,6 +1789,7 @@ impl VerificationPreview {
             unchecked: self.exclusions.clone(),
             not_checked: self.selected_games,
             remote_skipped: self.remote_skipped.games,
+            local_archive_skipped: self.local_archive_skipped.games,
             ..Default::default()
         };
         let mut definitive = BTreeSet::new();

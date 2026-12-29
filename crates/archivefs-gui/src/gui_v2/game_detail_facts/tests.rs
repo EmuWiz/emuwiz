@@ -745,3 +745,29 @@ fn an_amiga_disk_format_offers_its_shared_explanation() {
     assert!(drawn(&[row]).contains("About this format"));
     assert!(!drawn(&[plain]).contains("About this format"));
 }
+
+#[test]
+fn a_wii_disc_header_gives_its_region_letter_over_a_missing_record() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Fixture [SMNE01].iso");
+    let mut header = vec![0u8; 0x100];
+    header[..6].copy_from_slice(b"SMNE01");
+    header[0x18..0x1c].copy_from_slice(&[0x5D, 0x1C, 0x9E, 0xA3]);
+    header[0x20..0x30].copy_from_slice(b"Fixture Title\0\0\0");
+    std::fs::write(&path, &header).unwrap();
+    let mut game = game(path.to_str().unwrap(), "iso");
+    game.archive.identity_report = Some(archivefs_core::game_identity::inspect_game_identity(
+        &path,
+        Some("Nintendo Wii"),
+    ));
+    let found = detail(true, true, &[]);
+    let row = region_of(&game, checked_sources(&found));
+    assert!(row.value.starts_with("E "), "{row:?}");
+    assert!(
+        row.note
+            .as_deref()
+            .is_some_and(|note| note.contains("not checked against a catalogue")
+                || note.contains("Not checked against a catalogue")),
+        "{row:?}"
+    );
+}

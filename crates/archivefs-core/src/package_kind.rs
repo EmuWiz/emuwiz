@@ -221,12 +221,31 @@ fn stated_size(block: &[u8]) -> Option<u64> {
     }
 }
 
-/// Whether the package of a library row is shorter than its own header says:
-/// a download still under way or broken off. Never said of a part of a
-/// package in several files, whose header counts all of them.
+/// Whether the file of a library row is empty or shorter than its own
+/// header/directory says: a download still under way or broken off. Never said
+/// of a part of a package in several files, whose header counts all of them.
 pub(crate) fn is_shorter_than_it_says(row: &Path) -> bool {
-    let package = |extension: &std::ffi::OsStr| extension.eq_ignore_ascii_case("pkg");
-    if !row.extension().is_some_and(package) {
+    let Ok(metadata) = std::fs::metadata(row) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let length = metadata.len();
+    if length == 0 {
+        return true;
+    }
+    let Some(extension) = row.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if extension.eq_ignore_ascii_case("zip") {
+        // Only reads the ZIP end-of-central-directory tail (no decompression or hashing).
+        return std::fs::File::open(row).is_ok_and(|file| zip::ZipArchive::new(file).is_err());
+    }
+    if extension.eq_ignore_ascii_case("7z") {
+        return is_truncated_7z(row, length);
+    }
+    if !extension.eq_ignore_ascii_case("pkg") {
         return false;
     }
     let one_of_several = row
@@ -238,11 +257,33 @@ pub(crate) fn is_shorter_than_it_says(row: &Path) -> bool {
             })
         })
         || row.with_extension("pkg.66600").exists();
-    let length = std::fs::metadata(row).map(|metadata| metadata.len());
     !one_of_several
         && first_block(row)
             .and_then(|block| stated_size(&block))
-            .is_some_and(|stated| length.is_ok_and(|length| length < stated))
+            .is_some_and(|stated| length < stated)
+}
+
+fn is_truncated_7z(row: &Path, length: u64) -> bool {
+    use std::io::Read;
+    if length < 32 {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(row) else {
+        return false;
+    };
+    let mut header = [0_u8; 32];
+    if file.read_exact(&mut header).is_err() {
+        return true;
+    }
+    if !header.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return true;
+    }
+    let next_header_offset = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    let next_header_size = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    32_u64
+        .checked_add(next_header_offset)
+        .and_then(|end| end.checked_add(next_header_size))
+        .is_none_or(|needed| length < needed)
 }
 
 fn first_block(row: &Path) -> Option<Vec<u8>> {
