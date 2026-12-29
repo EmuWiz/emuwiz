@@ -1,0 +1,244 @@
+use std::sync::atomic::AtomicBool;
+
+use super::*;
+use crate::library_cleanup::folders::{
+    FolderList, Places, folder_cleanups, folder_list, retire_empty_records, undo_folder_cleanup,
+};
+use crate::{Config, scan_and_persist};
+
+struct Library {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    db: Database,
+    config: Config,
+}
+
+/// `games/old` held six games. Four were moved to `games/new` by hand, with
+/// their dates, one was deleted, and one moved that has a title of its own.
+/// A second folder, `before`, held one game now in `games/new` too.
+fn library() -> Library {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for folder in ["games/old", "games/new", "games/stays", "before/a"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for number in 0..7 {
+        fs::write(root.join(format!("games/stays/{number}.zip")), "stays").unwrap();
+    }
+    for number in 0..6 {
+        let game = root.join(format!("games/old/game {number}.zip"));
+        fs::write(game, format!("game {number}")).unwrap();
+    }
+    fs::write(root.join("before/a/early.zip"), "early").unwrap();
+    fs::write(root.join("before/another file.txt"), "x").unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![root.join("games"), root.join("before")],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    db.connection_for_tests()
+        .execute(
+            "UPDATE archives SET display_name='My own title' WHERE relative_path LIKE '%game 5.zip'",
+            [],
+        )
+        .unwrap();
+    for number in [0, 1, 2, 3, 5] {
+        let name = format!("game {number}.zip");
+        fs::rename(
+            root.join("games/old").join(&name),
+            root.join("games/new").join(&name),
+        )
+        .unwrap();
+    }
+    fs::remove_file(root.join("games/old/game 4.zip")).unwrap();
+    fs::rename(
+        root.join("before/a/early.zip"),
+        root.join("games/new/early.zip"),
+    )
+    .unwrap();
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    db.connection_for_tests()
+        .execute(
+            "UPDATE source_folders SET removed_from_config_at='t' WHERE path LIKE '%before'",
+            [],
+        )
+        .unwrap();
+    Library {
+        _dir: dir,
+        root,
+        db,
+        config,
+    }
+}
+
+impl Library {
+    fn places(&self) -> Places {
+        Places {
+            library_roots: vec![self.root.join("games")],
+            protected: Vec::new(),
+            journal_dir: self
+                .root
+                .join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+        }
+    }
+    fn look(&self) -> FolderList {
+        let cancel = AtomicBool::new(false);
+        folder_list(&self.db, &PathGate::new(), &self.places(), &cancel, &|_| {}).unwrap()
+    }
+    fn retire(&mut self, list: &FolderList, folder: &str) -> Result<usize> {
+        let (places, chosen) = (self.places(), BTreeSet::from([self.root.join(folder)]));
+        let cancel = AtomicBool::new(false);
+        let gate = PathGate::new();
+        retire_empty_records(
+            &mut self.db,
+            &gate,
+            &places,
+            list,
+            &chosen,
+            &mut |_| {},
+            &cancel,
+        )
+        .map(|done| done.retired)
+    }
+    /// The records and everything a scan noted of them.
+    fn everything(&self) -> Vec<String> {
+        let connection = self.db.connection_for_tests();
+        let mut out = Vec::new();
+        for table in ["archives", "archive_scan_observations"] {
+            let mut statement = connection
+                .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+                .unwrap();
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let values: Vec<_> = (0..columns)
+                    .map(|at| format!("{:?}", row.get_ref(at).unwrap()))
+                    .collect();
+                out.push(format!("{table} {}", values.join(",")));
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn empty_records_are_offered_by_place_and_undo_puts_all_of_them_back() {
+    let mut lib = library();
+    let list = lib.look();
+    let offer = &list.empty_records;
+    let counts: Vec<_> = offer
+        .groups
+        .iter()
+        .map(|g| (g.count(), g.likely_elsewhere, g.removed, g.drive_known))
+        .collect();
+    assert_eq!(
+        counts,
+        [(1, 1, true, true), (4, 4, false, true)],
+        "{offer:#?}"
+    );
+    assert_eq!((offer.only_trace, offer.own_title), (1, 1), "{offer:#?}");
+    assert_eq!((offer.holds_something, offer.not_shown), (0, 0));
+
+    let before = lib.everything();
+    let files = |lib: &Library| {
+        let mut names: Vec<_> = fs::read_dir(lib.root.join("games/new"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let on_disk = files(&lib);
+    assert_eq!(lib.retire(&list, "games").unwrap(), 4);
+    assert_ne!(lib.everything(), before);
+    assert_eq!(files(&lib), on_disk, "no game file is touched");
+    let left = lib.look().empty_records;
+    assert_eq!(left.groups.len(), 1, "the other folder was not chosen");
+    assert_eq!((left.only_trace, left.own_title), (1, 1));
+
+    let (places, cancel) = (lib.places(), AtomicBool::new(false));
+    let runs = folder_cleanups(lib.db.path());
+    undo_folder_cleanup(&mut lib.db, &places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(lib.everything(), before);
+}
+
+#[test]
+fn a_folder_whose_drive_was_never_recorded_says_so() {
+    let lib = library();
+    lib.db
+        .connection_for_tests()
+        .execute(
+            "DELETE FROM source_scan_bindings WHERE source_folder_id=\
+             (SELECT id FROM source_folders WHERE path LIKE '%before')",
+            [],
+        )
+        .unwrap();
+    let groups = lib.look().empty_records.groups;
+    assert!(groups[0].removed && !groups[0].drive_known);
+}
+
+#[test]
+fn a_folder_on_another_drive_now_or_with_nothing_in_it_shows_nothing() {
+    let lib = library();
+    fs::remove_file(lib.root.join("before/another file.txt")).unwrap();
+    fs::remove_dir(lib.root.join("before/a")).unwrap();
+    let offer = lib.look().empty_records;
+    assert_eq!(offer.groups.len(), 1, "{offer:#?}");
+    assert_eq!(offer.not_shown, 1, "it may be where a drive goes");
+
+    let lib = library();
+    fs::rename(lib.root.join("before"), lib.root.join("unplugged")).unwrap();
+    fs::create_dir(lib.root.join("before")).unwrap();
+    fs::write(lib.root.join("before/other"), "x").unwrap();
+    let offer = lib.look().empty_records;
+    assert_eq!((offer.groups.len(), offer.not_shown), (1, 1), "{offer:#?}");
+}
+
+#[test]
+fn a_record_a_history_names_stays_and_an_unreadable_history_keeps_all() {
+    let lib = library();
+    let history = lib.root.join("shared-cheat-history");
+    fs::create_dir(&history).unwrap();
+    let named = lib.root.join("games/old/game 0.zip");
+    fs::write(
+        history.join("a.json"),
+        serde_json::json!({"games": [{"path": named}]}).to_string(),
+    )
+    .unwrap();
+    let offer = lib.look().empty_records;
+    assert_eq!((offer.holds_something, offer.groups[1].count()), (1, 3));
+    fs::write(history.join("b.json"), "{").unwrap();
+    let offer = lib.look().empty_records;
+    assert!(offer.groups.is_empty());
+    assert_eq!(offer.holds_something, 7);
+}
+
+#[test]
+fn a_file_that_came_back_since_the_look_changes_nothing() {
+    let mut lib = library();
+    let list = lib.look();
+    let before = lib.everything();
+    fs::write(lib.root.join("games/old/game 1.zip"), "game 1").unwrap();
+    assert!(lib.retire(&list, "games").is_err());
+    assert_eq!(lib.everything(), before);
+    scan_and_persist(&mut lib.db, &lib.config, "third").unwrap();
+}
+
+#[test]
+fn only_a_listing_that_was_read_shows_that_a_file_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("drive");
+    fs::create_dir_all(root.join("here")).unwrap();
+    fs::write(root.join("here/a"), "a").unwrap();
+    std::os::unix::fs::symlink(root.join("here"), root.join("link")).unwrap();
+    let paths: Vec<PathBuf> = ["here/a", "here/b", "no/such/c", "link/d", "../e"]
+        .iter()
+        .map(|path| root.join(path))
+        .collect();
+    assert_eq!(gone_from(&root, &paths, &mut || {}), [1, 2]);
+    assert!(gone_from(&root.join("absent"), &paths, &mut || {}).is_empty());
+}

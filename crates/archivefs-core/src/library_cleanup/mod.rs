@@ -21,6 +21,7 @@
 //!   thread.
 
 pub mod duplicates;
+pub mod empty_records;
 pub mod folders;
 pub mod kept_reasons;
 mod recorded_files;
