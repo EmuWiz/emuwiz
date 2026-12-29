@@ -99,7 +99,7 @@ pub fn for_extension(extension: &str) -> Option<FormatInfo> {
     }
     all()
         .into_iter()
-        .find(|f| f.extensions.iter().any(|e| *e == extension))
+        .find(|f| f.extensions.contains(&extension))
 }
 
 /// A `.raw` file is a CAPS raw image when its first four bytes are "CAPS",
