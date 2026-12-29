@@ -1110,6 +1110,16 @@ fn within_a_display_read_a_folder_whose_drive_does_not_answer_is_unavailable_not
         );
         assert!(!matches!(evidence[0].status, EvidenceStatus::Corrupt(_)));
     }
+    // For showing the Library, a drive that is only silent changes nothing:
+    // the recorded move still counts, and nothing for writing sees it.
+    {
+        let _read = DisplayRead::silent_as_recorded_with(gate());
+        assert_eq!(super::applied_moves::applied_moves(&journal).len(), 1);
+    }
+    {
+        let _read = DisplayRead::begin_with(gate());
+        assert!(super::applied_moves::applied_moves(&journal).is_empty());
+    }
     // The drive answers again: the next read passes the journal.
     release.send(()).unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);

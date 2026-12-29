@@ -26276,6 +26276,66 @@ echo "$out"
         assert_eq!(summary.ingestion_stats.amiga_images, 1);
     }
 
+    /// A CD32 game installed on a hard-disk image counts as a CD32 game only
+    /// when its folder and its own name both say so; a row an earlier version
+    /// listed as Amiga is put right by the next ordinary scan.
+    #[test]
+    fn a_cd32_install_on_a_hard_disk_image_is_listed_as_cd32() {
+        let root = temp_dir("ingestion-cd32-hdf");
+        let source = root.join("games");
+        let image = minimal_amiga_hdf();
+        write_archive_file(&source, "amiga-cd32/Example_v1.0_CD32.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Example_v1.1_CD32_NoVoice.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Workbench.hdf", &image);
+        write_archive_file(&source, "amiga/Other_v1.0_CD32.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Damaged_v1.0_CD32.hdf", b"no disk");
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let listed = |database: &Database| -> std::collections::BTreeMap<String, Option<String>> {
+            database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let name = row.absolute_path.strip_prefix(&source).unwrap();
+                    (name.to_string_lossy().into_owned(), row.platform)
+                })
+                .collect()
+        };
+        let expected: std::collections::BTreeMap<String, Option<String>> = [
+            ("amiga-cd32/Example_v1.0_CD32.hdf", "AmigaCD32"),
+            ("amiga-cd32/Example_v1.1_CD32_NoVoice.hdf", "AmigaCD32"),
+            ("amiga-cd32/Workbench.hdf", "Amiga"),
+            ("amiga/Other_v1.0_CD32.hdf", "Amiga"),
+        ]
+        .into_iter()
+        .map(|(name, system)| (name.to_string(), Some(system.to_string())))
+        .collect();
+        assert_eq!(listed(&database), expected);
+
+        // As an earlier version left it: the file has not changed since.
+        let id = database
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.absolute_path.ends_with("Example_v1.0_CD32.hdf"))
+            .unwrap()
+            .id;
+        database
+            .assign_platform(id, Some("Amiga"), "header_identity")
+            .unwrap();
+        assert_ne!(listed(&database), expected);
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(listed(&database), expected);
+        database.set_manual_platform(id, "Amiga").unwrap();
+        scan_and_persist(&mut database, &config, "chosen").unwrap();
+        assert_eq!(
+            listed(&database)["amiga-cd32/Example_v1.0_CD32.hdf"].as_deref(),
+            Some("Amiga")
+        );
+    }
+
     /// A scan records the one machine an IPF disk names, over a folder that
     /// says otherwise but never over the person's own choice.
     #[test]

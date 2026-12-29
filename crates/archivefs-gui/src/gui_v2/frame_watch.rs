@@ -7,6 +7,7 @@
 //! line says how long the frame took once it ends. It never touches the
 //! drawing thread: no signals, no locks held across work.
 
+use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -201,18 +202,43 @@ impl FrameWatch {
         frame.reported = false;
     }
 
-    pub(super) fn end(&self) {
+    pub(super) fn end(&self) -> Duration {
         let mut frame = lock(&self.shared.frame);
-        if let Some(started) = frame.started.take()
-            && started.elapsed() >= self.stall
-        {
+        let Some(started) = frame.started.take() else {
+            return Duration::ZERO;
+        };
+        let length = started.elapsed();
+        if length >= self.stall {
             (self.sink)(format!(
                 "that frame took {:.1} s in all (page {}).",
                 started.elapsed().as_secs_f32(),
                 frame.page
             ));
         }
+        length
     }
+}
+
+/// A frame this long means what the person pressed while it ran was aimed at a
+/// picture that is no longer there.
+pub(super) const STALE_INPUT_AFTER: Duration = Duration::from_secs(2);
+
+/// Input that waited behind a stalled frame is not replayed onto whatever the
+/// next frame draws: presses, releases and keys are dropped (movement, scrolling
+/// and closing the window stay), so one press can never land on a changed page
+/// or arrive several at once. Returns how many events were dropped.
+pub(super) fn drop_stale_input(raw: &mut egui::RawInput, last_frame: Duration) -> usize {
+    if last_frame < STALE_INPUT_AFTER {
+        return 0;
+    }
+    let before = raw.events.len();
+    raw.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::PointerButton { .. } | egui::Event::Key { .. } | egui::Event::Text(_)
+        )
+    });
+    before - raw.events.len()
 }
 
 impl Drop for FrameWatch {
@@ -224,6 +250,38 @@ impl Drop for FrameWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presses_that_waited_behind_a_stalled_frame_are_not_replayed() {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let events = vec![
+            egui::Event::PointerMoved(egui::pos2(5.0, 5.0)),
+            press(true),
+            press(false),
+            press(true),
+            press(false),
+        ];
+        let mut after_a_stall = egui::RawInput {
+            events: events.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            drop_stale_input(&mut after_a_stall, Duration::from_secs(30)),
+            4
+        );
+        assert_eq!(after_a_stall.events.len(), 1, "movement stays");
+        let mut normal = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        assert_eq!(drop_stale_input(&mut normal, Duration::from_millis(900)), 0);
+        assert_eq!(normal.events.len(), 5, "an ordinary frame loses nothing");
+    }
 
     fn watched() -> (FrameWatch, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));

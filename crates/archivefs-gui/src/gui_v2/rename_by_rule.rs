@@ -525,7 +525,7 @@ pub(super) enum RuleKind {
 
 /// Which rows of the preview are listed. Drawing only: Apply always covers
 /// every ready game that was not taken out, whatever is listed.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub(super) enum RowFilter {
     #[default]
     All,
@@ -657,6 +657,8 @@ pub(super) type CoverPainter<'a> =
 
 #[derive(Default)]
 pub(super) struct RuleState {
+    /// Whole-list answers drawn every frame, kept for a moment on a long list.
+    memo: std::cell::RefCell<frame_memo::FrameMemo>,
     /// Names suggested for games no catalogue verified, and the ones turned
     /// down. Never identity, never saved.
     suggestions: suggestions::Suggestions,
@@ -917,6 +919,18 @@ impl RuleState {
     /// Busy with anything but bringing rows up to date.
     pub(super) fn busy_with_other_work(&self) -> bool {
         self.rows_held() || self.check_games.busy()
+    }
+
+    /// [`Self::busy_with_other_work`] for work that saves: a preview that only
+    /// reads the library is not that.
+    pub(super) fn busy_saving(&self) -> bool {
+        self.applying.is_some()
+            || self.resume.busy()
+            || self.undoing.is_some()
+            || self.rechecking.is_some()
+            || self.permissions.busy()
+            || self.titles.busy()
+            || self.check_games.busy()
     }
 
     /// Work during which no row may change. A check of the games is not: the
@@ -1674,6 +1688,11 @@ impl RuleState {
 
     /// The rows the two filters leave on show.
     fn listed(&self) -> Vec<usize> {
+        let name = format!("listed:{:?}:{}", self.filter, self.system);
+        self.memoised(name, || self.listed_now())
+    }
+
+    fn listed_now(&self) -> Vec<usize> {
         let unchanged_rows =
             (self.filter == RowFilter::SecondCopy).then(|| unchanged_by_place(&self.rows));
         self.rows
@@ -1715,6 +1734,9 @@ impl RuleState {
     }
 
     pub fn ready_count(&self) -> usize {
+        if self.excluded.is_empty() {
+            return self.rows.iter().filter(|row| row.preview.is_ok()).count();
+        }
         self.rows
             .iter()
             .filter(|row| row.preview.is_ok() && !self.excluded.contains(&row.source))
@@ -2514,6 +2536,7 @@ impl super::App {
 
 mod catalogue_route;
 mod check_games;
+mod frame_memo;
 pub(in crate::gui_v2) mod other_system;
 mod permissions;
 mod refresh;
@@ -5380,6 +5403,62 @@ mod second_copy_tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    /// The page asks for every pill, the list and the advice on every frame. On
+    /// a long list those are worked out about once a second, not once per ask:
+    /// thirty asks in a frame look through the rows once.
+    #[test]
+    fn a_long_list_is_looked_through_once_for_many_asks_in_a_frame() {
+        let rows = (0..frame_memo::LONG_LIST + 100)
+            .map(|n| row(&format!("Game {n}.zip"), NAME_UNCHANGED, None))
+            .collect();
+        let state = RuleState {
+            rows,
+            filter: RowFilter::Unchanged,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            assert_eq!(state.listed().len(), frame_memo::LONG_LIST + 100);
+            assert_eq!(
+                view::count_for_tests(&state, RowFilter::Unchanged),
+                frame_memo::LONG_LIST + 100
+            );
+        }
+        assert_eq!(
+            state.worked_out(),
+            2,
+            "one look for the list, one for the pill"
+        );
+        // A short list is always answered fresh.
+        let short = RuleState {
+            rows: vec![row("A.zip", NAME_UNCHANGED, None)],
+            filter: RowFilter::Unchanged,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            short.listed();
+        }
+        assert_eq!(short.worked_out(), 0);
+    }
+
+    /// A preview only reads the library: it is work of the person, but it is
+    /// not work that saves, so a count under way is not given up for it.
+    #[test]
+    fn a_preview_is_not_work_that_saves() {
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let state = RuleState {
+            previewing: Some(receiver),
+            ..Default::default()
+        };
+        assert!(state.busy_with_other_work(), "the page is busy");
+        assert!(!state.busy_saving(), "but nothing is being saved");
+        let (_sender, undo) = std::sync::mpsc::channel();
+        let state = RuleState {
+            undoing: Some(undo),
+            ..Default::default()
+        };
+        assert!(state.busy_saving());
     }
 
     #[test]

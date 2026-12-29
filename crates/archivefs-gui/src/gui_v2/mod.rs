@@ -716,6 +716,8 @@ pub(super) struct App {
     imagery: imagery::Imagery,
     load_job: Option<u64>,
     frame_watch: Option<frame_watch::FrameWatch>,
+    /// How long the last frame took: input that waited behind a long one is dropped.
+    last_frame_length: std::time::Duration,
     /// The `load_job` when it is a folder scan (a catalogue writer), so the
     /// native Sources page refuses its own writers meanwhile (Night Watch S06-04).
     scan_job: Option<u64>,
@@ -996,6 +998,7 @@ impl App {
             imagery: imagery::Imagery::default(),
             load_job: None,
             frame_watch: None,
+            last_frame_length: std::time::Duration::ZERO,
             scan_job: None,
             artwork_job: None,
             artwork_totals: activity::ArtworkTotals::default(),
@@ -4861,6 +4864,19 @@ enum FinderLeave {
 pub(super) const ARTWORK_FINISHED_TITLE: &str = "Artwork";
 
 impl eframe::App for App {
+    /// Presses that waited behind a stalled frame are dropped, not replayed
+    /// onto whatever is drawn next.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let dropped = frame_watch::drop_stale_input(raw_input, self.last_frame_length);
+        if dropped > 0 {
+            log::info!(
+                "{dropped} presses and keys that waited behind a {:.0} s frame were not replayed",
+                self.last_frame_length.as_secs_f32()
+            );
+            self.last_frame_length = std::time::Duration::ZERO;
+        }
+    }
+
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::shutdown::window_closing();
@@ -5138,7 +5154,7 @@ impl eframe::App for App {
         self.ask_wizzy(ui.ctx());
         self.finish_frame();
         if let Some(watch) = &self.frame_watch {
-            watch.end();
+            self.last_frame_length = watch.end();
         }
     }
 }
