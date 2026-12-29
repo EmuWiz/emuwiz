@@ -242,6 +242,8 @@ pub struct FolderOverview {
     /// The folder is there, but not on the drive EmuWiz knows it on: no scan
     /// reads it until the player has checked it.
     pub check_needed: Option<RebindReason>,
+    /// What the player said the folder is for; `Games` until they say.
+    pub role: crate::SourceRole,
 }
 
 /// Every configured source folder with its game count, whether it can be
@@ -289,6 +291,7 @@ pub fn manage_folders(
             last_scan_at: record.and_then(|record| record.last_scan_at.clone()),
             last_scan_problem: record.and_then(|record| record.last_scan_error.clone()),
             check_needed: None,
+            role: record.map_or(crate::SourceRole::Games, |record| record.role),
         });
     }
     // Asked only about folders that just answered, so a stuck drive is never

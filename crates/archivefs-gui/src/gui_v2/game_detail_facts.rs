@@ -232,7 +232,7 @@ pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
     let mut rows = vec![
         system(game, sources),
         region(game, sources),
-        format(game),
+        format(game, sources),
         size(game),
     ];
     rows.push(availability(game, sources));
@@ -412,7 +412,13 @@ fn is_index_file(game: &Game) -> bool {
     extension(game).is_some_and(|extension| matches!(extension.as_str(), "CUE" | "GDI" | "M3U"))
 }
 
-fn format(game: &Game) -> Fact {
+fn format(game: &Game, sources: Sources<'_>) -> Fact {
+    if let Some(found) = sources
+        .detail
+        .and_then(|detail| detail.disk_format.as_ref())
+    {
+        return plain("File format", found.line(), Some(found.note().into()));
+    }
     let kind = media_kind_label(&game.archive.archive_kind);
     let value = match (extension(game), kind) {
         (Some(extension), "ZIP" | "7z" | "RAR" | "LHA" | "Media") => extension,

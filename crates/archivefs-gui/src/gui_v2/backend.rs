@@ -3283,6 +3283,9 @@ fn load_detail(game: &Game) -> Result<Detail, String> {
         saved_checks: checks.len(),
         installed,
         dat_region,
+        disk_format: (metadata.is_some() && game.platform.starts_with("Amiga"))
+            .then(|| archivefs_core::amiga_disk_format::in_zip(&game.archive.absolute_path))
+            .flatten(),
         technical: format!(
             "Saved health: {}\nSaved checks: {}\n{}",
             game.archive.last_known_health,
