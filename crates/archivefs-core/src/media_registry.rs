@@ -676,6 +676,14 @@ pub const MEDIA_FORMATS: &[MediaFormat] = &[
         kind: ArchiveKind::DirectGameImage,
     },
     MediaFormat {
+        extension: "nsz",
+        kind: ArchiveKind::DirectGameImage,
+    },
+    MediaFormat {
+        extension: "xcz",
+        kind: ArchiveKind::DirectGameImage,
+    },
+    MediaFormat {
         extension: "vpk",
         kind: ArchiveKind::DirectGameImage,
     },
@@ -863,6 +871,21 @@ mod tests {
             kind_for_extension("ngc"),
             Some(ArchiveKind::DirectGameImage)
         );
+    }
+
+    #[test]
+    fn compressed_switch_files_are_listed_as_switch_games() {
+        for extension in ["nsz", "xcz"] {
+            assert_eq!(
+                kind_for_extension(extension),
+                Some(ArchiveKind::DirectGameImage),
+                ".{extension}"
+            );
+            assert!(is_watch_relevant_extension(extension));
+            let claims = crate::platform::platforms_with_strong_extension(extension);
+            assert_eq!(claims.len(), 1, ".{extension}");
+            assert_eq!(claims[0].id, "Switch");
+        }
     }
 
     #[test]

@@ -399,6 +399,10 @@ pub const FOLDER_GAME_ROW: &str = "A game kept as a folder: emulators find it by
 /// One part of a package that comes in several files: none is renamed alone.
 pub const SPLIT_PACKAGE_ROW: &str = "One part of a package that comes in several files: they are only found together by their names, so EmuWiz changes the title it is shown with, not the files";
 
+/// A compressed Switch file: title only for now.
+pub const COMPRESSED_SWITCH_ROW: &str =
+    "Title only for now: EmuWiz does not rename NSZ and XCZ files yet.";
+
 /// Why the file at `path` keeps its name, as a row says it, for a name the
 /// naming policy holds.
 #[must_use]
@@ -407,6 +411,7 @@ pub fn kept_name_row(path: &std::path::Path) -> &'static str {
     match policy::keeps_its_name_by_name(path) {
         Some(why) if why == policy::FIXED_NAME_WHY => FOLDER_GAME_ROW,
         Some(why) if why == policy::SPLIT_PACKAGE_WHY => SPLIT_PACKAGE_ROW,
+        Some(why) if why == policy::COMPRESSED_SWITCH_WHY => COMPRESSED_SWITCH_ROW,
         _ => KEEPS_ITS_NAME_ROW,
     }
 }
@@ -423,6 +428,7 @@ pub fn keeps_its_file_name(why: &str) -> bool {
         SCUMMVM_FILES_ROW,
         FOLDER_GAME_ROW,
         SPLIT_PACKAGE_ROW,
+        COMPRESSED_SWITCH_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)

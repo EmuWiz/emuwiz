@@ -16,8 +16,8 @@ GENERATED from the live registries by `archivefs_core::format_coverage_matrix` -
 | Measure | Count |
 |---|---:|
 | Registered platforms | 97 |
-| PLATFORM × EXTENSION rows | 467 |
-| Strong claims | 109 |
+| PLATFORM × EXTENSION rows | 469 |
+| Strong claims | 111 |
 | Strong claims the plain scan does not store | 4 |
 | Platforms with no Library route at all | 0 |
 | Platforms claiming no extension | 5 |
@@ -340,6 +340,8 @@ None.
 | Nintendo Switch | `.xci` | strong | stored (extension) | ROM cartridge | content | Switch (probable) | Switch | - | - | standalone (exact) | none |
 | Nintendo Switch | `.nsp` | strong | stored (extension) | Archive | content | Switch (probable) | Switch | - | - | standalone (exact) | none |
 | Nintendo Switch | `.nca` | strong | stored (extension) | Archive | content | Switch (probable) | Switch | - | - | standalone (exact) | none |
+| Nintendo Switch | `.nsz` | strong | stored (extension) | Archive | content | Switch (probable) | Switch | - | - | standalone (exact) | none |
+| Nintendo Switch | `.xcz` | strong | stored (extension) | ROM cartridge | content | Switch (probable) | Switch | - | - | standalone (exact) | none |
 | Nintendo Switch | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Acorn Atom, Acorn Risc PC, Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, J2ME, MSX, MSX2, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PC-98, PS2, PS3, PSP, PSX, Palm OS, PlayStation Vita, SNES, ScummVM, Sega 32X, Sega Pico, Sharp X68000, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, Wii, WiiU, WonderSwan, WonderSwan Color, Xbox, Xbox360, ZX Spectrum | standalone (exact) | none |
 | Nintendo Virtual Boy | `.vb` | strong | stored (extension) | ROM cartridge | content | Virtual Boy (probable) | Virtual Boy | - | - | standalone (strongly known) | none |
 | Nintendo Virtual Boy | `.vboy` | strong | stored (extension) | ROM cartridge | content | Virtual Boy (probable) | Virtual Boy | - | - | standalone (strongly known) | none |
