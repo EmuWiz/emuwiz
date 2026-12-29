@@ -485,7 +485,7 @@ fn drop_unproven_removed(
     for (root, olds) in asked {
         let folder = root.clone();
         let answer = gate.ask_while_progressing(&root, move |progress| {
-            if !std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some()) {
+            if crate::bounded_paths::holds_nothing(&folder).unwrap_or(true) {
                 return Vec::new();
             }
             olds.into_iter()
