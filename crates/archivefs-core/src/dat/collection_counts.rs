@@ -143,6 +143,8 @@ pub struct CollectionCounts {
     /// and in their own state, but in no part of the counts and not in the
     /// total, so the parts still add up to the games.
     pub updates_and_dlc: usize,
+    /// Of those: known to be missing from their storage (not counted as here).
+    pub updates_and_dlc_missing: usize,
     /// The whole collection, without those.
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
@@ -529,6 +531,7 @@ fn count_gathered(
             platforms.get(&archive.id).map(String::as_str),
         ) {
             counts.updates_and_dlc += 1;
+            counts.updates_and_dlc_missing += usize::from(facts.missing);
             each(archive, &system, None);
             continue;
         }

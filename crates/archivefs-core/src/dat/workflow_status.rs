@@ -305,7 +305,10 @@ impl GameCounts {
             // in none of the parts shown beside it.
             games: all.current_games.saturating_sub(all.file_moved) + counts.installed_games,
             installed: counts.installed_games,
-            updates_and_dlc: counts.updates_and_dlc,
+            // Only those that are here, as the pages count games.
+            updates_and_dlc: counts
+                .updates_and_dlc
+                .saturating_sub(counts.updates_and_dlc_missing),
             verified: all.verified.saturating_sub(all.verified_unconfirmed),
             matched_before: all.verified_unconfirmed,
             arcade_sets: all.arcade_sets_checked,
