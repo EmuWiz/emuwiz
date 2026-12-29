@@ -89,7 +89,9 @@ pub const MAX_LOOSE_ROM_WARNINGS: usize = 16;
 pub const MAX_LOOSE_ROM_METADATA_TOKENS: usize = 16;
 
 const ISO_SECTOR_SIZE: u64 = 2_048;
-const DOLPHIN_HEADER_BYTES: usize = 0x20;
+const DOLPHIN_HEADER_BYTES: usize = 0x60;
+/// The disc title's 64-byte text field in the disc header (0x20..0x60).
+const DOLPHIN_TITLE_OFFSET: usize = 0x20;
 const WII_MAGIC_OFFSET: usize = 0x18;
 const GAMECUBE_MAGIC_OFFSET: usize = 0x1c;
 const WII_MAGIC: [u8; 4] = [0x5d, 0x1c, 0x9e, 0xa3];
@@ -241,6 +243,9 @@ pub enum IdentityKind {
     DolphinRevision,
     DolphinDiscNumber,
     DolphinRegion,
+    /// The disc's own title text from its header. Always a candidate: it is
+    /// what the disc says about itself, never a catalogue match.
+    DolphinDiscTitle,
     LooseRomSha256,
     /// SHA-256 of the byte-order-normalized (canonical `Z64`) image - only
     /// ever emitted for a platform with a tested, reversible representation
@@ -333,6 +338,7 @@ impl fmt::Display for IdentityKind {
             Self::DolphinRevision => "Dolphin revision",
             Self::DolphinDiscNumber => "Dolphin disc number",
             Self::DolphinRegion => "Dolphin region code",
+            Self::DolphinDiscTitle => "Disc title from its header",
             Self::LooseRomSha256 => "Local ROM SHA-256",
             Self::LooseRomCanonicalSha256 => "Canonical byte-order-normalized ROM SHA-256",
             Self::LooseRomFormat => "Loose ROM format",
@@ -5795,6 +5801,29 @@ fn inspect_dolphin_header(
             "Wii outer-header revision is not promoted because Dolphin may use the game-partition header"
         },
     );
+    let title_bytes = &header[DOLPHIN_TITLE_OFFSET..DOLPHIN_HEADER_BYTES];
+    let title_end = title_bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(title_bytes.len());
+    let title = &title_bytes[..title_end];
+    if !title.is_empty()
+        && title
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        push_with_source(
+            report,
+            IdentityKind::DolphinDiscTitle,
+            IdentityStatus::Candidate,
+            Some(String::from_utf8_lossy(title).trim().to_owned()),
+            IdentityConfidence::StructuredMetadata,
+            member_path.clone(),
+            member_index,
+            "disc-header title text, bytes 0x20..0x60",
+            "the disc's own title text; not checked against any catalogue, so never verified",
+        );
+    }
     push_with_source(
         report,
         IdentityKind::DolphinRegion,
@@ -9835,6 +9864,24 @@ mod tests {
         assert!(report.bytes_read > DOLPHIN_HEADER_BYTES as u64);
         assert!(report.bytes_read < 128 * 1024);
         assert!(report.complete);
+    }
+
+    #[test]
+    fn a_disc_header_title_is_only_ever_a_candidate() {
+        let directory = FixtureDir::new("wbfs-title");
+        let mut image = wbfs_fixture(b"SMNE01", 1);
+        let title = b"New Super Mario Bros. Wii";
+        // The WBFS slot's stored disc-header copy starts at the disc-info
+        // sector (512 bytes in the fixture).
+        image[512 + DOLPHIN_TITLE_OFFSET..][..title.len()].copy_from_slice(title);
+        let path = write_fixture(&directory, "game.wbfs", &image);
+        let report = inspect_catalogued_game_identity(&path, Some("Wii"));
+        assert!(report.evidence.iter().any(|item| {
+            item.kind == IdentityKind::DolphinDiscTitle
+                && item.status == IdentityStatus::Candidate
+                && item.value.as_deref() == Some("New Super Mario Bros. Wii")
+        }));
+        assert_eq!(report.verified_value(IdentityKind::DolphinDiscTitle), None);
     }
 
     #[test]

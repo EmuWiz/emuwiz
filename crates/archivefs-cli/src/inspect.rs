@@ -298,6 +298,7 @@ fn category(kind: IdentityKind) -> &'static str {
         DolphinRevision
         | DolphinDiscNumber
         | DolphinRegion
+        | DolphinDiscTitle
         | LooseRomFormat
         | LooseRomTitle
         | N64Cic
