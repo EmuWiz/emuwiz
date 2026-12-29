@@ -528,12 +528,13 @@ pub fn run() -> eframe::Result<()> {
     if let Some(icon) = crate::app_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let title = if handoff.is_some() {
+        "EmuWiz — Legacy / Advanced interface".to_string()
+    } else {
+        crate::build_identity::window_title()
+    };
     eframe::run_native(
-        if handoff.is_some() {
-            "EmuWiz — Legacy / Advanced interface"
-        } else {
-            "EmuWiz — GUI v2"
-        },
+        &title,
         eframe::NativeOptions {
             viewport,
             ..Default::default()

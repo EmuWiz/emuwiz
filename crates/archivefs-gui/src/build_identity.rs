@@ -11,36 +11,31 @@
 /// The published release version (the package version shared by every build of the line).
 pub(crate) const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn is_hex(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// The full source commit recorded at build time, if one was available and well-formed.
 pub(crate) fn build_commit() -> Option<&'static str> {
     valid_commit(option_env!("EMUWIZ_BUILD_COMMIT"))
 }
 
-/// The build label recorded at build time, if any.
+/// The build label recorded at build time (for example `dev.10.8-r10`), if any.
 pub(crate) fn build_label() -> Option<&'static str> {
     valid_label(option_env!("EMUWIZ_BUILD_LABEL"))
 }
 
-/// Accepts only a hexadecimal commit id (7 to 64 characters); anything else is treated as unknown so a
-/// malformed value is never shown as if it were a real commit.
 fn valid_commit(raw: Option<&str>) -> Option<&str> {
-    let c = raw?.trim();
-    ((7..=64).contains(&c.len()) && is_hex(c)).then_some(c)
+    archivefs_core::build_identity::valid_commit(raw)
 }
 
-/// Accepts a short plain label such as `dev.10.4` or `v0.10.3-12-gc37d91c2`. A bare commit id is not a
-/// label (the commit is shown on its own), and anything with spaces or odd characters is dropped.
 fn valid_label(raw: Option<&str>) -> Option<&str> {
-    let l = raw?.trim();
-    let plain = !l.is_empty()
-        && l.len() <= 48
-        && l.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
-    (plain && !is_hex(l)).then_some(l)
+    archivefs_core::build_identity::valid_label(raw)
+}
+
+/// "EmuWiz dev.10.8-r10 (commit c37d91c2)": the one line the window title, `--version` and About share.
+pub(crate) fn version_line() -> String {
+    archivefs_core::build_identity::version_text("EmuWiz", build_label(), build_commit())
+}
+
+pub(crate) fn window_title() -> String {
+    version_line()
 }
 
 fn short(commit: &str) -> &str {
@@ -120,6 +115,17 @@ mod tests {
         let long = "x".repeat(49);
         assert!(valid_label(Some(&long)).is_none());
         assert!(valid_label(Some(&"x".repeat(48))).is_some());
+    }
+
+    #[test]
+    fn the_shown_version_contains_the_build_commit() {
+        let line = version_line();
+        assert!(line.starts_with("EmuWiz "), "{line}");
+        match build_commit() {
+            Some(commit) => assert!(line.contains(&commit[..8.min(commit.len())]), "{line}"),
+            None => assert!(line.contains("commit unknown"), "{line}"),
+        }
+        assert_eq!(window_title(), line);
     }
 
     #[test]

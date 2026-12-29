@@ -81,6 +81,7 @@ pub mod bios_folder;
 pub mod bios_last_check;
 pub mod bios_projection;
 pub mod bounded_paths;
+pub mod build_identity;
 pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;

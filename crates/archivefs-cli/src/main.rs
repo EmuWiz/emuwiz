@@ -6655,7 +6655,11 @@ fn format_statuses_json(statuses: &[ArchiveStatus]) -> Result<String, serde_json
 /// invokes git, parses tags, reads a file at runtime, or duplicates the
 /// version as a separate literal anywhere in this source.
 fn version_line() -> String {
-    format!("emuwiz-cli {}", env!("CARGO_PKG_VERSION"))
+    archivefs_core::build_identity::version_text(
+        "emuwiz-cli",
+        option_env!("EMUWIZ_BUILD_LABEL"),
+        option_env!("EMUWIZ_BUILD_COMMIT"),
+    )
 }
 
 fn print_version() {
@@ -8343,8 +8347,12 @@ mod tests {
     }
 
     #[test]
-    fn version_line_contains_the_cargo_package_version() {
-        assert!(version_line().contains(env!("CARGO_PKG_VERSION")));
+    fn version_line_names_the_build_commit() {
+        let line = version_line();
+        match option_env!("EMUWIZ_BUILD_COMMIT") {
+            Some(commit) if commit.len() >= 8 => assert!(line.contains(&commit[..8]), "{line}"),
+            _ => assert!(line.contains("commit"), "{line}"),
+        }
     }
 
     #[test]
@@ -8352,7 +8360,7 @@ mod tests {
         let line = version_line();
 
         assert!(!line.contains('\n'));
-        assert_eq!(line, format!("emuwiz-cli {}", env!("CARGO_PKG_VERSION")));
+        assert!(line.starts_with("emuwiz-cli "), "{line}");
     }
 
     #[test]
