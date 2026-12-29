@@ -2526,10 +2526,12 @@ fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() 
 
 /// Copies of games on 18 systems, as on a large library.
 fn many_duplicates() -> archivefs_core::library_cleanup::duplicates::DuplicateFiles {
-    use archivefs_core::library_cleanup::duplicates::{DuplicateFiles, DuplicateGroup};
+    use archivefs_core::library_cleanup::duplicates::{CopyKind, DuplicateFiles, DuplicateGroup};
     DuplicateFiles {
-        proven: (1..=18)
+        groups: (1..=18)
             .map(|n| DuplicateGroup {
+                kind: CopyKind::Container,
+                why: None,
                 files: vec![
                     (format!("/games/a/{n}.zip").into(), 2_000_000),
                     (format!("/games/b/{n}.zip").into(), 2_000_000),
@@ -2537,7 +2539,7 @@ fn many_duplicates() -> archivefs_core::library_cleanup::duplicates::DuplicateFi
                 system: Some(format!("Made Up System {n}")),
             })
             .collect(),
-        unproven: Vec::new(),
+        compared: true,
     }
 }
 

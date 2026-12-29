@@ -44,6 +44,7 @@ mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod duplicates_bulk;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
@@ -101,6 +102,7 @@ mod known_discoveries_view;
 mod old_location_looks;
 #[cfg(test)]
 mod one_number_tests;
+mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
 mod setup_target;
@@ -765,6 +767,7 @@ pub(super) struct App {
     dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
+    ps4_package_check: ps4_package_check::State,
     retroachievements: retroachievements_panel::State,
     notice: Option<Notice>,
     /// Non-alarming confirmation that a separate window was opened; cleared on
@@ -1025,6 +1028,7 @@ impl App {
             dat_auto_update: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
+            ps4_package_check: Default::default(),
             retroachievements: Default::default(),
             notice: None,
             handoff_status: None,
@@ -4209,8 +4213,12 @@ impl App {
                                 Payload::DuplicateApplied(record) => {
                                     self.duplicate_applied(id, *record);
                                 }
+                                Payload::DuplicateGroupsApplied(outcome) => {
+                                    self.duplicate_groups_applied(id, *outcome);
+                                }
                                 Payload::DuplicateUndone(result) => {
                                     self.duplicate_undo_done(id, *result);
+                                    self.put_back_next();
                                     continue;
                                 }
                                 Payload::RepairHistoryFailed(error) => {
@@ -4429,6 +4437,12 @@ impl App {
                             );
                         }
                         Err(error) => {
+                            // The start is carrying the earlier checks over, and that
+                            // writer holds the library for a moment: reading it was
+                            // only early. Not an error: the library is read again.
+                            let wait_out_busy = was_load_job
+                                && crate::library_busy::is_busy(&error)
+                                && self.auto_identify.carrying_over();
                             // A check that failed must not leave "Checking…".
                             if let Some(txn) = self.undo_checks.remove(&id) {
                                 self.history_view.check_failed(&txn);
@@ -4469,7 +4483,9 @@ impl App {
                                 }
                                 self.first_rows_of = None;
                                 self.scan_pause.scan_failed();
-                                self.library_load_failed(&error);
+                                if !wait_out_busy {
+                                    self.library_load_failed(&error);
+                                }
                             }
                             if self
                                 .playing_library_job
@@ -4604,6 +4620,13 @@ impl App {
                                     "Stopped at your request. Nothing was changed.".into(),
                                     activity::Settled::Stopped,
                                 );
+                            } else if wait_out_busy {
+                                self.activity.settle(
+                                    id,
+                                    "Your earlier checks are being carried over; the library is read again in a moment.".into(),
+                                    activity::Settled::Done,
+                                );
+                                self.library_reload_wanted = true;
                             } else if let Some(notice) =
                                 notice_for_background_error(title.as_deref(), &error)
                             {

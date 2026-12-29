@@ -154,7 +154,11 @@ fn ignored_groups_are_remembered_come_back_for_a_new_copy_and_never_overwrite_an
     let strings = text(&frame(&context, &mut app, SIZE));
     assert!(strings.iter().any(|s| s == "Ignored (1)"), "{strings:?}");
     assert!(strings.iter().any(|s| s == "All groups (0)"));
-    assert!(strings.iter().any(|s| s == "Redundant data: 0 B"));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == "Found: stored more than once: 0 B")
+    );
 
     // A new session reads the same choice back.
     let (context, mut app) = app_with(report.clone(), saved.clone());
@@ -218,7 +222,11 @@ fn the_page_totals_sorts_filters_and_pages_every_group() {
             .iter()
             .any(|s| s == &format!("{groups} groups · Page 1 of 2"))
     );
-    assert!(strings.iter().any(|s| s == "Actually recovered: 0 B"));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == "Storage actually reclaimed: 0 B")
+    );
     let view = app.duplicate_review.view.as_ref().unwrap();
     assert_eq!(view.space.redundant, redundant);
     assert!(view.space.recoverable >= redundant - 50, "allocated blocks");
@@ -1120,4 +1128,174 @@ fn a_group_whose_link_moved_leaves_the_report() {
         .unwrap();
     assert!(rest.exact_groups.iter().all(|group| group.size_bytes == 4));
     assert_eq!(rest.exact_groups.len(), 1);
+}
+
+// --- several groups at once ---
+
+/// One list, one confirmation: every approved group moves with its own
+/// receipt, a group that changed since the check is left alone and named, and
+/// the whole selection goes back in one press.
+#[test]
+fn several_ready_groups_move_together_and_go_back_together() {
+    use super::super::duplicates_bulk;
+    let mut bench = Bench::new();
+    for (name, body) in [
+        ("Alpha", b"first body".as_slice()),
+        ("Beta", b"second body..".as_slice()),
+        ("Gamma", b"third body.....".as_slice()),
+    ] {
+        bench.pair(name, body);
+    }
+    let report = bench.report();
+    let (context, mut app) = app_with(report, bench.temp.path().join("ignored.json"));
+    let report = app.duplicate_report.clone().unwrap();
+    app.duplicate_review.refresh(&report);
+    let ready = app.duplicate_review.tickable_shown(&report);
+    let groups: Vec<_> = report
+        .exact_groups
+        .iter()
+        .map(|group| {
+            // Whatever the page suggests, the person may have chosen.
+            apply_user_choice(group, &group.members[0].path).unwrap()
+        })
+        .collect();
+    for group in &groups {
+        app.duplicate_review
+            .keepers
+            .insert(group.sha256.clone(), group.members[0].path.clone());
+    }
+    app.duplicate_review.view = None;
+    app.duplicate_review.refresh(&report);
+    assert!(ready.len() <= 3);
+    let ready = app.duplicate_review.tickable_shown(&report);
+    assert_eq!(ready.len(), 3);
+    app.duplicate_review.bulk.tick_all(ready);
+    let groups = app.duplicate_review.ticked_groups(&report);
+    assert_eq!(groups.len(), 3);
+    app.duplicate_review
+        .bulk
+        .open(groups.clone(), report.matched.clone());
+    assert!(app.blue_confirmation_open());
+    app.duplicate_review.bulk.cancel(&context);
+    assert!(!app.blue_confirmation_open());
+
+    // The second one's extra copy is no longer that copy.
+    let changed = groups[1].redundant_paths[0].clone();
+    std::fs::write(&changed, b"changed since the check").unwrap();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let journal_dir = bench.temp.path().join("journals");
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        journal_dir: &journal_dir,
+        published: &none,
+    };
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let outcome = duplicates_bulk::apply(
+        1,
+        groups.clone(),
+        &ground,
+        &AtomicBool::new(false),
+        &answers,
+    )
+    .unwrap();
+    assert_eq!(outcome.records.len(), 2, "{outcome:?}");
+    assert_eq!(outcome.refused.len(), 1);
+    assert_eq!(outcome.failed, None);
+    assert!(changed.exists());
+    for group in [&groups[0], &groups[2]] {
+        assert!(group.recommendation.retained_path().unwrap().exists());
+        assert!(!group.redundant_paths[0].exists());
+    }
+
+    // Stopped before it started: nothing is touched, everything is counted.
+    let stopped = duplicates_bulk::apply(
+        2,
+        vec![groups[1].clone()],
+        &ground,
+        &AtomicBool::new(true),
+        &answers,
+    )
+    .unwrap();
+    assert!(stopped.stopped && stopped.records.is_empty());
+    assert_eq!(stopped.not_reached, 1);
+
+    let id = app
+        .activity
+        .queue("Moving", Route::Section(Section::Duplicates), true);
+    app.activity.start(id);
+    app.repair_job = Some(id);
+    app.duplicate_groups_applied(id, outcome);
+    let said = app.repair_result.clone().unwrap();
+    assert!(said.contains("2 file(s) of 2 group(s)"), "{said}");
+    assert!(said.contains("1 group(s) no longer passed"), "{said}");
+    assert!(app.repair_job.is_none() && app.duplicate_report.is_none());
+    assert_eq!(app.repair_history.len(), 2);
+    let shown = crate::gui_v2::tests::text(&crate::gui_v2::tests::frame(
+        &context,
+        &mut app,
+        [1280.0, 1600.0],
+    ));
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.contains("Put the last selection back (2 groups)")),
+        "{shown:?}"
+    );
+}
+
+/// An emulator whose saves nobody can look through appeared after the check:
+/// the group still says nothing about it, and yet no copy moves.
+#[test]
+fn a_group_checked_before_a_new_emulator_appeared_does_not_move() {
+    use super::super::duplicates_bulk;
+    use archivefs_core::repair::duplicate_saves::SavePlaces;
+    let mut bench = Bench::new();
+    bench.pair("Alpha", b"first body");
+    let report = bench.report();
+    let group = &report.exact_groups[0];
+    let stale = apply_user_choice(group, &group.members[0].path).unwrap();
+    assert!(stale.members.iter().all(|m| m.saves_unchecked.is_none()));
+    assert!(bench.preview(&stale).is_ok());
+
+    let set = |unchecked: &[&str]| {
+        let places = SavePlaces {
+            unchecked: unchecked.iter().map(|name| (*name).to_owned()).collect(),
+            ..SavePlaces::default()
+        };
+        TEST_SAVE_PLACES.with(|slot| *slot.borrow_mut() = Arc::new(places));
+    };
+    set(&["mGBA"]);
+    let why = bench.preview(&stale).err().unwrap();
+    assert!(why.contains("could not check its saves: mGBA"), "{why}");
+
+    // Checked again, the page says so: it can go alone, never with others.
+    let mut told = stale.clone();
+    for member in &mut told.members {
+        member.saves_unchecked = Some("mGBA".into());
+    }
+    assert!(bench.preview(&told).is_ok());
+    let doubt = saves_doubt(&told).unwrap();
+    assert!(doubt.contains("mGBA could not be checked"), "{doubt}");
+    assert_eq!(saves_doubt(&stale), None);
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let journal_dir = bench.temp.path().join("journals");
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        journal_dir: &journal_dir,
+        published: &none,
+    };
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let groups = vec![stale.clone(), told];
+    let outcome = duplicates_bulk::apply(1, groups, &ground, &cancel, &answers).unwrap();
+    assert!(outcome.records.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.refused.len(), 2);
+    assert!(stale.members.iter().all(|member| member.path.exists()));
+    set(&[]);
 }

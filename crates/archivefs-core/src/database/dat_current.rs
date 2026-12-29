@@ -1591,8 +1591,7 @@ fn preferred_name<'a>(
             all.push((row.ecosystem, stem.clone(), own));
         }
     }
-    for (index, (row, ..)) in named.iter().enumerate() {
-        let row: &'a SavedDatNameRow = *row;
+    for (index, &(row, ..)) in named.iter().enumerate() {
         if !usable(row) {
             continue;
         }

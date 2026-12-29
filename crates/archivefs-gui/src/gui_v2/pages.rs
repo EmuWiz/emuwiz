@@ -926,6 +926,13 @@ impl App {
                 if ui.button("Cancel — keep browsing").clicked() { self.confirm_scan = false; }
             });
         }
+        self.share_copy_evidence();
+        if let Some(kind) = super::cleanup_duplicates_ui::take_wanted(context) {
+            super::library_cleanup_ui::close();
+            super::cleanup_folders_ui::close();
+            self.duplicate_review.kind = Some(kind);
+            self.go(Route::Section(Section::Duplicates));
+        }
         if super::library_cleanup_ui::show(context) {
             self.load(false);
         }
@@ -3130,6 +3137,7 @@ impl App {
         if self.repair_confirm {
             // The final confirmation names what stays, what moves and where.
             let plan = super::quarantine_confirm::QuarantinePlan {
+                note: super::duplicates_page::saves_doubt(&preview.group),
                 kept: preview
                     .group
                     .recommendation
@@ -3558,6 +3566,7 @@ impl App {
             },
         );
         super::game_detail_facts::show(ui, game, &rows);
+        self.ps4_package_section(ui, game);
         // Setting sections that used to be only in the Library's side panel
         // (dropped in the compact layout): one shared drawing, same state.
         self.game_setting_sections(ui, game);

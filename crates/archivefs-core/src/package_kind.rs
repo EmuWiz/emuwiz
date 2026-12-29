@@ -9,10 +9,11 @@
 
 use std::path::Path;
 
-use crate::ps3_disc_evidence::parse_pkg_header;
+use crate::ps3_disc_evidence::{derive_title_id_from_content_id, parse_pkg_header};
 use crate::ps3_packages::{package_read_location, parse_metadata};
 use crate::safe_read::{TrustedRoots, open_bounded_read};
 use crate::scan_links::{LinkResolver, runs_through_link};
+use crate::{GameFolder, GameFolderContent};
 
 /// All that is ever read of a package here.
 const FIRST_BLOCK: usize = 4096;
@@ -121,6 +122,67 @@ pub fn kind_of_row(row: &Path, storage: &LinkResolver) -> Option<PackageKind> {
     Some(first_block(row).map_or(PackageKind::NotKnown, |block| kind_in_first_block(&block)))
 }
 
+/// The library's name for the Vita.
+pub(crate) const VITA: &str = "PlayStation Vita";
+
+/// Whether `raw` is the title ID of a retail Vita game: `PCS`, a region
+/// letter and five digits. PS3, PSP and PS4 IDs never have that shape.
+#[must_use]
+pub fn is_vita_title_id(raw: &str) -> bool {
+    let id = raw.as_bytes();
+    id.len() == 9
+        && id.starts_with(b"PCS")
+        && id[3].is_ascii_uppercase()
+        && id[4..].iter().all(u8::is_ascii_digit)
+}
+
+/// Whether the first block is of a Vita package: its content type is the
+/// Vita one (game or add-on) and its content ID names a Vita title.
+fn is_vita_first_block(block: &[u8]) -> bool {
+    let Some(header) = parse_pkg_header(block) else {
+        return false;
+    };
+    let table = usize::try_from(header.metadata_offset)
+        .ok()
+        .and_then(|at| block.get(at..))
+        .unwrap_or_default();
+    let content = parse_metadata(table, header.metadata_count).content;
+    header.revision == 0x8000
+        && header.package_type == 2
+        && matches!(content, Some(0x15 | 0x16))
+        && derive_title_id_from_content_id(&header.content_id)
+            .is_some_and(|id| is_vita_title_id(&id))
+}
+
+/// Whether the `.pkg` of a library row is a Vita package, by its own header:
+/// one small read. Reads the disk.
+pub(crate) fn is_vita_package(row: &Path) -> bool {
+    first_block(row).is_some_and(|block| is_vita_first_block(&block))
+}
+
+/// The unpacked Vita game in `real`, from its own `sce_sys/param.sfo`. A
+/// folder of saves or of system files has the same layout and is not one.
+#[must_use]
+pub fn vita_game_folder(real: &Path) -> Option<GameFolder> {
+    let observed = crate::ps4_layout_evidence::observe_ps4_directory(real);
+    let title_id = observed.raw_title_id()?.trim();
+    if !is_vita_title_id(title_id) {
+        return None;
+    }
+    let content = match observed.category()?.trim() {
+        "gd" => GameFolderContent::Game,
+        "gp" => GameFolderContent::Update,
+        "ac" => GameFolderContent::AddOn,
+        _ => return None,
+    };
+    Some(GameFolder {
+        platform: VITA,
+        title_id: title_id.to_owned(),
+        title: observed.title().map(str::to_owned),
+        content,
+    })
+}
+
 fn first_block(row: &Path) -> Option<Vec<u8>> {
     let real = package_read_location(row)?;
     let mut file = open_bounded_read(&real, &TrustedRoots::from_paths(real.parent())).ok()?;
@@ -214,6 +276,64 @@ mod tests {
         }
         for kind in [PackageKind::Game, PackageKind::Update, PackageKind::Dlc] {
             assert!(!kind.words().contains("not yet"), "{kind:?}");
+        }
+    }
+
+    /// The header above with a content ID in it.
+    fn pkg_of(content: u32, content_id: &str) -> Vec<u8> {
+        let mut bytes = pkg(content, Some(0x0E));
+        bytes[0x30..0x30 + content_id.len()].copy_from_slice(content_id.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_vita_package_is_known_by_its_content_type_and_title_id_together() {
+        assert!(is_vita_first_block(&pkg_of(
+            0x15,
+            "UP0000-PCSE00001_00-MADEUPMADEUP0000"
+        )));
+        assert!(is_vita_first_block(&pkg_of(
+            0x16,
+            "EP0000-PCSB00001_00-MADEUPMADEUP0000"
+        )));
+        for other in [
+            pkg_of(0x05, "UP0000-NPUB00001_00-MADEUPMADEUP0000"),
+            pkg_of(0x06, "UP0000-NPUJ00001_00-MADEUPMADEUP0000"),
+            pkg_of(0x05, "UP0000-PCSE00001_00-MADEUPMADEUP0000"),
+            pkg_of(0x15, "UP0000-NPUB00001_00-MADEUPMADEUP0000"),
+            pkg_of(0x15, ""),
+            ps4(0x1A, 0),
+            Vec::new(),
+        ] {
+            assert!(!is_vita_first_block(&other));
+        }
+    }
+
+    #[test]
+    fn a_vita_package_in_a_ps3_folder_is_listed_as_vita_and_a_ps3_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("ps3")).unwrap();
+        for (name, content, id, system) in [
+            (
+                "Vita.pkg",
+                0x15,
+                "UP0000-PCSE00001_00-MADEUPMADEUP0000",
+                VITA,
+            ),
+            (
+                "Three.pkg",
+                0x05,
+                "UP0000-NPUB00001_00-MADEUPMADEUP0000",
+                "PS3",
+            ),
+        ] {
+            let path = root.join("ps3").join(name);
+            let mut bytes = pkg_of(content, id);
+            bytes.resize(9000, 0xAB);
+            std::fs::write(&path, bytes).unwrap();
+            let row = crate::Archive::from_path_in_root(&path, &root).unwrap();
+            assert_eq!(row.identity.platform.as_deref(), Some(system), "{name}");
         }
     }
 

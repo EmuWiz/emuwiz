@@ -676,3 +676,72 @@ fn a_whdload_name_is_shown_as_a_name_from_a_list_and_never_as_verified() {
     let none = facts(&g, Sources::default());
     assert!(none.iter().all(|row| row.label != "Named as"));
 }
+
+#[test]
+fn a_ps4_package_names_its_game_and_an_incomplete_folder_says_what_it_lacks() {
+    use archivefs_core::package_kind::PackageKind;
+    use archivefs_core::ps4_package::Ps4PackageFacts;
+    let package = Ps4PackageFacts {
+        kind: PackageKind::Game,
+        content_id: None,
+        title_id: Some("CUSA00001".into()),
+        title: Some("Star Miner".into()),
+        version: Some("01.02".into()),
+        needs_system: Some("5.05".into()),
+        artwork: None,
+    };
+    let with_package = Detail {
+        package: Some(package),
+        ..detail(true, true, &[])
+    };
+    let sources = |detail| Sources {
+        detail: Some(detail),
+        ..Sources::default()
+    };
+    let rows = facts(&game("/games/ps4/a.pkg", "direct"), sources(&with_package));
+    let row = fact(&rows, "Package");
+    assert_eq!(row.value, "Star Miner · version 01.02 · CUSA00001");
+    assert!(row.note.unwrap().contains("system software 5.05"));
+    let incomplete = Detail {
+        missing_files: vec!["eboot.bin (the program)".into()],
+        ..detail(true, true, &[])
+    };
+    let rows = facts(&game("/games/ps4/CUSA00001", "dir"), sources(&incomplete));
+    let row = fact(&rows, "File");
+    assert_eq!(row.value, "Incomplete game folder");
+    assert_eq!(row.tone, Tone::Warning);
+    assert!(row.note.unwrap().contains("eboot.bin"));
+}
+
+/// The words come from the shared format information, behind one heading.
+#[test]
+fn an_amiga_disk_format_offers_its_shared_explanation() {
+    use archivefs_core::amiga_disk_format::{DiskFormat, DiskFormatKind};
+    let game = game("/games/amiga/Game.zip", "zip");
+    let detail = Detail {
+        disk_format: Some(DiskFormat {
+            kind: DiskFormatKind::KryoFlux,
+            disks: 2,
+        }),
+        format_about: Some("What it is: a recording".into()),
+        ..detail(true, true, &[])
+    };
+    let sources = Sources {
+        detail: Some(&detail),
+        ..Sources::default()
+    };
+    let row = format(&game, sources);
+    assert_eq!(row.value, "ZIP · 2 disks as KryoFlux recordings");
+    assert_eq!(row.about.as_deref(), Some("What it is: a recording"));
+    let plain = format(&game, Sources::default());
+    assert_eq!(plain.about, None);
+    let drawn = |rows: &[Fact]| {
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| show(ui, &game, rows));
+        });
+        format!("{:?}", output.shapes)
+    };
+    assert!(drawn(&[row]).contains("About this format"));
+    assert!(!drawn(&[plain]).contains("About this format"));
+}

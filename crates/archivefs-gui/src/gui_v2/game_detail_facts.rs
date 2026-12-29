@@ -41,6 +41,8 @@ pub(super) struct Fact {
     pub value: String,
     pub note: Option<String>,
     pub tone: Tone,
+    /// The shared explanation of the format, shown when asked for.
+    pub about: Option<String>,
 }
 
 /// The evidence available right now. `None` means "not known yet".
@@ -235,6 +237,9 @@ pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
         format(game, sources),
         size(game),
     ];
+    if let Some(package) = sources.detail.and_then(|detail| detail.package.as_ref()) {
+        rows.push(ps4_package(package));
+    }
     rows.push(availability(game, sources));
     if !game.is_preservation_only() {
         rows.push(emulator(sources));
@@ -261,6 +266,7 @@ fn plain(label: &'static str, value: String, note: Option<String>) -> Fact {
         value,
         note,
         tone: Tone::Plain,
+        about: None,
     }
 }
 
@@ -413,11 +419,13 @@ fn is_index_file(game: &Game) -> bool {
 }
 
 fn format(game: &Game, sources: Sources<'_>) -> Fact {
-    if let Some(found) = sources
-        .detail
-        .and_then(|detail| detail.disk_format.as_ref())
+    if let Some(detail) = sources.detail
+        && let Some(found) = &detail.disk_format
     {
-        return plain("File format", found.line(), Some(found.note().into()));
+        return Fact {
+            about: detail.format_about.clone(),
+            ..plain("File format", found.line(), None)
+        };
     }
     let kind = media_kind_label(&game.archive.archive_kind);
     let value = match (extension(game), kind) {
@@ -445,6 +453,29 @@ fn size(game: &Game) -> Fact {
     )
 }
 
+/// What a PlayStation 4 package says about itself.
+fn ps4_package(package: &archivefs_core::ps4_package::Ps4PackageFacts) -> Fact {
+    let mut parts: Vec<String> = package.title.iter().cloned().collect();
+    parts.extend(package.version.iter().map(|v| format!("version {v}")));
+    parts.extend(package.title_id.iter().cloned());
+    let value = if parts.is_empty() {
+        "The package does not name its game".to_owned()
+    } else {
+        parts.join(" · ")
+    };
+    let system = package.needs_system.as_ref();
+    let system = system.map(|v| format!(". Made for system software {v} or later"));
+    plain(
+        "Package",
+        value,
+        Some(format!(
+            "{}{}",
+            package.kind.words(),
+            system.unwrap_or_default()
+        )),
+    )
+}
+
 fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     let scope = is_index_file(game)
         .then(|| "This index file only. Can I play it? checks the files it lists.".to_string());
@@ -453,6 +484,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: value.to_string(),
         note,
         tone: Tone::Warning,
+        about: None,
     };
     let Some(detail) = sources.detail else {
         return if sources.detail_failed {
@@ -476,6 +508,15 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
             )),
         );
     }
+    if !detail.missing_files.is_empty() {
+        return warning(
+            "Incomplete game folder",
+            Some(format!(
+                "Missing or empty: {}. Install the game again from its package.",
+                detail.missing_files.join("; ")
+            )),
+        );
+    }
     if is_folder(game) {
         // A folder's own size and date say nothing about the files inside.
         return plain("File", "Folder found".into(), None);
@@ -488,6 +529,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: "Found, unchanged since the last scan".to_string(),
         note: scope,
         tone: Tone::Good,
+        about: None,
     }
 }
 
@@ -708,6 +750,13 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
                             egui::Label::new(RichText::new(note).small().color(theme::muted(ui)))
                                 .wrap(),
                         );
+                    }
+                    if let Some(about) = &row.about {
+                        egui::CollapsingHeader::new("About this format")
+                            .id_salt(("v2_format_about", game.archive.id))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(about.trim_end()).wrap());
+                            });
                     }
                 });
                 ui.end_row();
