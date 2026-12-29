@@ -239,6 +239,11 @@ impl App {
         {
             return cards.clone();
         }
+        // Before the full count there are only first numbers, read in a worker.
+        let first = match self.auto_identify.counts {
+            Some(_) => None,
+            None => Some(self.first_counts_for(made, context)),
+        };
         // Installed games have no file to compare, so they are in no part.
         let mut installed: BTreeMap<&str, usize> = BTreeMap::new();
         for game in self.library.games.iter().filter(|g| g.is_installed_game()) {
@@ -255,7 +260,7 @@ impl App {
                 })
                 .collect(),
             None => {
-                let first = self.first_counts_for(made, context);
+                let first = first.unwrap_or_default();
                 let waiting = first.is_none();
                 let cards: Vec<Card> = self
                     .library
