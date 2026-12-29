@@ -560,6 +560,33 @@ pub(super) enum RowFilter {
 /// The catalogue name this row would take is already the file name of
 /// another game on the page, which itself already has that name (needs no
 /// change): a second copy of the same game, not a game to review.
+/// The reasons the rows that cannot be renamed give, counted, for the log:
+/// one line per reason (its first words, numbers and names left out), most
+/// common first. Only counts and words of the program itself, never a path.
+fn reasons_line(rows: &[RuleRow]) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for row in rows {
+        if let Err(why) = &row.preview {
+            let key: String = why
+                .split(['(', ':'])
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .map(|c| if c.is_ascii_digit() { '#' } else { c })
+                .take(90)
+                .collect();
+            *counts.entry(key.trim().to_string()).or_default() += 1;
+        }
+    }
+    let mut counted: Vec<(String, usize)> = counts.into_iter().collect();
+    counted.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    counted
+        .into_iter()
+        .take(25)
+        .map(|(why, n)| format!("{n} games cannot be renamed: {why}"))
+        .collect()
+}
+
 #[cfg(test)]
 pub(super) fn second_copy(state: &RuleState, row: &RuleRow) -> bool {
     let Some((dest, file)) = second_copy_destination(row) else {
@@ -1198,6 +1225,9 @@ impl RuleState {
                         .take(3)
                         .map(|game| game.path.display().to_string())
                         .collect();
+                    for line in reasons_line(&self.rows) {
+                        log::info!("rename preview: {line}");
+                    }
                     log::info!(
                         "rename preview: finished in {:.1} s: {} of {} games answered{}",
                         began.elapsed().as_secs_f32(),
