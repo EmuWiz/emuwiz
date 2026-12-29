@@ -4967,10 +4967,7 @@ impl NativeWorkflows {
             let state = &self.app.screenscraper_page;
             ui.strong("ScreenScraper");
             ui.label("Optional metadata provider · credentials required for lookup · identity remains independent.");
-            ui.label(format!("Status: {} · configured: {}", state.status().label(), if state.is_configured() { "yes" } else { "no" }));
-            if let Some(timestamp) = state.last_success_unix_seconds() {
-                ui.label(format!("Last successful lookup: session timestamp {timestamp}"));
-            }
+            ui.label(format!("Status: {} · configured: {}", state.status_text(), if state.is_configured() { "yes" } else { "no" }));
             if let Some(error) = state.last_error() {
                 ui.weak(error);
             }
@@ -5275,7 +5272,10 @@ impl NativeWorkflows {
             )
         } else {
             match scraper.status() {
-                crate::screenscraper_page::ScreenScraperUiStatus::Ready => "Optional metadata lookup is ready when you choose to use it.".into(),
+                crate::screenscraper_page::ScreenScraperUiStatus::Ready => match scraper.last_success_text() {
+                    Some(when) => format!("Optional metadata lookup is ready when you choose to use it. Last successful connection: {when}."),
+                    None => "Optional metadata lookup is ready when you choose to use it.".into(),
+                },
                 crate::screenscraper_page::ScreenScraperUiStatus::Testing => "Testing the ScreenScraper connection.".into(),
                 crate::screenscraper_page::ScreenScraperUiStatus::AuthenticationError => "ScreenScraper rejected the configured credentials. Review the developer and optional user details.".into(),
                 crate::screenscraper_page::ScreenScraperUiStatus::QuotaExhausted => "ScreenScraper has reached its request limit. Try again after the quota resets.".into(),
@@ -5303,7 +5303,10 @@ impl NativeWorkflows {
                 "provider_id=screenscraper".into(),
                 "endpoint=https://www.screenscraper.fr/api2".into(),
                 format!("configured={}", scraper.is_configured()),
-                format!("last_success={:?}", scraper.last_success_unix_seconds()),
+                format!(
+                    "last_success={}",
+                    scraper.last_success_text().unwrap_or_else(|| "none".into())
+                ),
                 format!("raw_error={:?}", scraper.last_error()),
             ],
         });

@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use archivefs_core::identity_source::screenscraper::{
     LookupKind, LookupOutcome, QuotaSnapshot, ScreenScraperClient, ScreenScraperConfig,
     ScreenScraperCredentials, ScreenScraperEnrichment, ScreenScraperError, ScreenScraperLookup,
-    UreqTransport,
 };
 use archivefs_core::screenscraper_enrichment::{
     AcceptedScreenScraperMetadata, EnrichmentField, MAX_EXPLICIT_BATCH_SIZE,
@@ -474,7 +473,9 @@ impl ScreenScraperBatchState {
                     ..ScreenScraperConfig::default()
                 },
                 Some(credentials),
-                UreqTransport::default(),
+                archivefs_core::metadata_engine::limiter::limited_screenscraper_transport(
+                    archivefs_core::metadata_engine::limiter::Priority::Foreground,
+                ),
             );
             let result = client.lookup(
                 lookup_kind,
@@ -485,6 +486,7 @@ impl ScreenScraperBatchState {
                     ..ScreenScraperLookup::default()
                 },
             );
+            archivefs_core::metadata_engine::limiter::note_screenscraper_answer(&result);
             let _ = sender.send((result, Instant::now()));
         });
     }

@@ -34,6 +34,7 @@
 //! - [`engine`]: single-game and bulk scraping.
 
 pub mod assets;
+pub mod cache_index;
 pub mod engine;
 pub mod evidence;
 pub mod http;
@@ -42,6 +43,8 @@ pub mod limiter;
 pub mod local_thumbnails;
 pub mod policy;
 pub mod provider;
+pub mod provider_registry;
+pub mod provider_status;
 pub mod providers;
 pub mod store;
 

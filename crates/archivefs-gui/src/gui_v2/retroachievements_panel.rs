@@ -119,7 +119,6 @@ struct Entry {
 
 pub(super) struct State {
     config: Option<PathBuf>,
-    engine_root: Option<PathBuf>,
     lookup: Lookup,
     entries: HashMap<i64, Entry>,
     /// The key being typed. Cleared as soon as it is saved.
@@ -160,12 +159,11 @@ impl State {
 
     pub(super) fn with(
         config: Option<PathBuf>,
-        engine_root: Option<PathBuf>,
+        _engine_root: Option<PathBuf>,
         lookup: Lookup,
     ) -> Self {
         Self {
             config,
-            engine_root,
             lookup,
             entries: HashMap::new(),
             typed_key: String::new(),
@@ -304,6 +302,7 @@ impl State {
     }
 
     /// Plain lines describing what the block shows (also used by tests).
+    #[cfg(test)]
     pub(super) fn summary(&mut self, game: &Game) -> Vec<String> {
         let md5 = match basis(game) {
             Basis::Unavailable(why) => return vec![why.to_string()],
