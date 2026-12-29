@@ -28,6 +28,45 @@ pub fn dat_order_family(format: &str) -> Option<MediaFamily> {
         .flatten()
 }
 
+/// The family of the one image inside a ZIP the catalogue names as one disk.
+/// `raw` is a floppy here only: the catalogue has said it is a disk, which a
+/// loose file of that name does not.
+pub fn zipped_order_family(member_name: &str) -> Option<MediaFamily> {
+    let format = zipped_format(member_name)?;
+    match format.as_str() {
+        "raw" | "jfd" => Some(MediaFamily::Floppy),
+        other => dat_order_family(other).filter(|family| *family != MediaFamily::Optical),
+    }
+}
+
+fn zipped_format(member_name: &str) -> Option<String> {
+    std::path::Path::new(member_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+/// The ZIP's one file, when it holds exactly one: then the disk the catalogue
+/// matched is all there is in it. Reads the ZIP's list of files only.
+pub fn only_file_in_zip(path: &std::path::Path) -> Option<ArchiveMemberLocator> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+    let mut only = None;
+    for index in 0..zip.len() {
+        let file = zip.by_index_raw(index).ok()?;
+        if file.is_dir() {
+            continue;
+        }
+        let found = ArchiveMemberLocator {
+            index,
+            name_bytes: file.name_raw().to_vec(),
+        };
+        if only.replace(found).is_some() {
+            return None;
+        }
+    }
+    only
+}
+
 /// The position a catalogue title states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatDiscToken {
@@ -147,6 +186,8 @@ pub fn catalogue_disc_total<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatDiscCandidate {
     pub path: PathBuf,
+    /// The one file of a ZIP that holds just this disk; `None` for a loose image.
+    pub archive_member: Option<ArchiveMemberLocator>,
     /// Canonical platform id from the catalogue.
     pub platform: String,
     pub format: String,
@@ -225,7 +266,7 @@ pub fn dat_disc_record(
     MediaRecord {
         source: MediaSource {
             path: candidate.path.clone(),
-            archive_member: None,
+            archive_member: candidate.archive_member.clone(),
         },
         platform: Some(candidate.platform.clone()),
         family: Some(family),

@@ -236,7 +236,12 @@ pub(crate) fn dat_order_still_backed(
                         .canonical
                         .canonical_dat_name
                         .as_deref()
-                        .is_some_and(|name| name != entry)
+                        .is_some_and(|name| {
+                            // The same list under two numberings.
+                            name != entry
+                                && archivefs_core::dat::release_names::plain_name(&[name, &entry])
+                                    .is_none()
+                        })
             });
             backed && !contested
         })

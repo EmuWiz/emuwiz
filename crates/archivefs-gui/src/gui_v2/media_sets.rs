@@ -235,14 +235,29 @@ pub(super) fn view_of(set: &MediaSet, ids: &HashMap<PathBuf, i64>) -> SetView {
             count.count,
             name.to_lowercase(),
             if filename_only {
-                " (from file names only)"
+                " (from file names only)."
             } else {
-                ""
+                "."
             }
         ),
         (None, _) => {
             "How many discs there should be is unknown, so completeness can't be confirmed.".into()
         }
+    };
+    // Complete is not the same as playable together: no emulator is handed
+    // disks out of several ZIPs.
+    let zipped = set
+        .members
+        .iter()
+        .flat_map(|member| &member.representations)
+        .any(|r| r.record.source.archive_member.is_some());
+    let completeness = if zipped {
+        format!(
+            "{completeness} Each {} is in a ZIP of its own; EmuWiz does not load them into an emulator together yet.",
+            name.to_lowercase()
+        )
+    } else {
+        completeness
     };
     let mut why = vec![format!("Engine state: {}", state_name(set.state))];
     why.push(format!("Confidence: {:?}", set.confidence));

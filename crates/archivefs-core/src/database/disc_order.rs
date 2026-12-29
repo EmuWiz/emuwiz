@@ -1,14 +1,16 @@
 //! Saves disc order proven by verified DAT identities into the existing
 //! `media_topology_evidence` table. See `crate::media_set::dat_disc_order`
 //! for what counts as proof. Reads only the catalogue database and file
-//! metadata; never opens, hashes or changes a disc image.
+//! metadata, and for a ZIP the catalogue names as one disk its list of files;
+//! never hashes or changes a disc image.
 use super::*;
 use crate::dat::library_identity_summary::{
     DatProvenanceFreshness, DatVerificationState, LibraryItemHashes,
 };
+use crate::dat::release_names::plain_name;
 use crate::media_set::dat_disc_order::{
     DAT_DISC_ORDER_PRODUCER, DatDiscCandidate, catalogue_disc_total, content_evidence,
-    dat_disc_record, dat_disc_token, dat_order_family,
+    dat_disc_record, dat_disc_token, dat_order_family, only_file_in_zip, zipped_order_family,
 };
 use crate::media_set::{TopologyStats, index_media, resolve_index};
 
@@ -107,9 +109,11 @@ impl Database {
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            let Some(family) = dat_order_family(&format) else {
+            let loose = dat_order_family(&format);
+            let zipped = format == "zip";
+            if loose.is_none() && !zipped {
                 continue;
-            };
+            }
             if archive.last_verified_missing_at.is_some() {
                 continue;
             }
@@ -150,25 +154,38 @@ impl Database {
                 if strong
                     && persisted.person_choice.is_none()
                     && summary.provenance_freshness == DatProvenanceFreshness::Current
-                    && persisted.archive_member.is_none()
+                    && persisted.archive_member.is_some() == zipped
                     && let Some(name) = summary.title_name().map(str::to_string)
                     && let Some(revision) = summary.source.source_revision.clone()
                 {
-                    claims.push((summary, name, revision));
+                    let member = persisted.archive_member.map(|m| m.member_name);
+                    claims.push((summary, name, revision, member));
                 }
             }
-            let Some(token) = claims
-                .first()
-                .filter(|_| !ambiguous && named.len() == 1)
-                .and_then(|(_, name, _)| dat_disc_token(name))
-                .filter(|token| token.fits(family))
+            // One list under two numberings says the same thing twice; the name
+            // without the number is the one whose disks belong together.
+            let names = named.iter().map(String::as_str).collect::<Vec<_>>();
+            let agreed = plain_name(&names)
+                .filter(|_| !ambiguous)
+                .map(|at| names[at].to_string());
+            if let Some(agreed) = &agreed {
+                claims.retain(|(_, name, ..)| name == agreed);
+            }
+            let Some((token, family)) =
+                claims
+                    .first()
+                    .filter(|_| agreed.is_some())
+                    .and_then(|(_, name, _, member)| {
+                        let family = loose.or_else(|| zipped_order_family(member.as_deref()?))?;
+                        let token = dat_disc_token(name)?;
+                        token.fits(family).then_some((token, family))
+                    })
             else {
-                outcome.refused +=
-                    usize::from(!claims.is_empty() && (ambiguous || named.len() > 1));
+                outcome.refused += usize::from(!claims.is_empty() && agreed.is_none());
                 continue;
             };
             claims.sort_by(|a, b| a.0.source.source_id.cmp(&b.0.source.source_id));
-            let (summary, name, revision) = claims.swap_remove(0);
+            let (summary, name, revision, member) = claims.swap_remove(0);
             let Some(platform) = catalogue_platform(&archive) else {
                 outcome.refused += 1;
                 continue;
@@ -177,6 +194,17 @@ impl Database {
                 outcome.refused += 1;
                 continue;
             }
+            // A ZIP with anything else in it may hold the other disks too: its
+            // own list of files decides, not the one the catalogue matched.
+            let archive_member = if zipped {
+                let Some(only) = only_file_in_zip(&archive.absolute_path) else {
+                    outcome.refused += 1;
+                    continue;
+                };
+                Some(only)
+            } else {
+                None
+            };
             let source_id = summary.source.source_id.clone();
             if !inventories.contains_key(&source_id) {
                 let inventory = match self.expected_dat_inventory_meta(&source_id)? {
@@ -223,8 +251,12 @@ impl Database {
                 .or_else(|| catalogue_disc_total(&token, entries.iter().map(String::as_str)));
             let candidate = DatDiscCandidate {
                 path: archive.absolute_path.clone(),
+                archive_member,
                 platform,
-                format,
+                format: member
+                    .as_deref()
+                    .and_then(|name| Path::new(name).extension()?.to_str())
+                    .map_or(format, str::to_ascii_lowercase),
                 source_id,
                 source_revision: revision,
                 catalogue_sha256: summary.source.catalogue_sha256.clone(),
@@ -254,5 +286,26 @@ impl Database {
         outcome.unchanged = saved.unchanged;
         outcome.conflicts_kept = saved.conflicts_kept;
         Ok(outcome)
+    }
+
+    /// Whether any of these games was verified as one numbered disk, disc or
+    /// tape: only then can a check of ZIPs have changed an order.
+    pub(crate) fn any_verified_as_one_of_a_set(&self, archive_ids: &[i64]) -> Result<bool> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM library_dat_identities WHERE archive_id = ?1
+                 AND (facts_json LIKE '%(Disk %' OR facts_json LIKE '%(Tape %'))",
+            )
+            .map_err(|error| db_error("failed to look for numbered disks", error))?;
+        for id in archive_ids {
+            let found: bool = statement
+                .query_row([id], |row| row.get(0))
+                .map_err(|error| db_error("failed to look for numbered disks", error))?;
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

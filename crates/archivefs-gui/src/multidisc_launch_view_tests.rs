@@ -585,6 +585,7 @@ fn catalogue_set(
             fs::write(&path, name).unwrap();
             paths.push(path.clone());
             let candidate = DatDiscCandidate {
+                archive_member: None,
                 path,
                 platform: "Amiga".into(),
                 format: extension.into(),
