@@ -4560,6 +4560,8 @@ impl App {
         ui.separator();
         self.hackhash.show(ui);
         ui.separator();
+        self.whdload_names.show(ui);
+        ui.separator();
     }
 
     /// Opened from one game: its system first, marked, with the way back.

@@ -2,6 +2,7 @@
 
 pub mod convert;
 pub mod names;
+pub mod names_source;
 pub mod reconcile;
 pub mod slave;
 
