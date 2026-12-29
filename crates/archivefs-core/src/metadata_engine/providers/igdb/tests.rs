@@ -1,4 +1,4 @@
-use super::super::super::evidence::{GameEvidence, GameKey};
+use super::super::super::evidence::{GameEvidence, GameKey, VerifiedName};
 use super::super::super::http::HttpRequest;
 use super::*;
 use std::collections::VecDeque;
@@ -31,6 +31,8 @@ struct Seen {
 struct Fake {
     answers: RefCell<VecDeque<(u16, String)>>,
     seen: RefCell<Vec<Seen>>,
+    /// Every request fails as a broken connection would.
+    broken: bool,
 }
 
 impl Fake {
@@ -38,6 +40,14 @@ impl Fake {
         Self {
             answers: RefCell::new(answers.iter().map(|(s, b)| (*s, b.to_string())).collect()),
             seen: RefCell::new(Vec::new()),
+            broken: false,
+        }
+    }
+
+    fn broken() -> Self {
+        Self {
+            broken: true,
+            ..Self::new(&[])
         }
     }
 }
@@ -58,6 +68,9 @@ impl EngineTransport for Fake {
                 .collect(),
             bearer: request.bearer.map(str::to_string),
         });
+        if self.broken {
+            return Err("the connection failed".to_string());
+        }
         let (status, body) = self
             .answers
             .borrow_mut()
@@ -82,6 +95,10 @@ fn token(expires_in: u64) -> String {
 fn evidence() -> GameEvidence {
     let mut evidence = GameEvidence::new(GameKey::from_path(Path::new("/games/smw.sfc")));
     evidence.platform = Some("SNES".to_string());
+    evidence.verified = Some(VerifiedName {
+        name: "Super Mario World (USA)".to_string(),
+        source: "No-Intro".to_string(),
+    });
     evidence
 }
 
@@ -272,7 +289,7 @@ fn refusals_are_told_apart_and_never_carry_a_credential() {
 fn a_title_with_quotes_cannot_break_the_query_and_dates_are_calendar_dates() {
     assert_eq!(quoted("Say \"Hi\" \\ there"), "\"Say  Hi    there\"");
     assert_eq!(date_of(0), "1970-01-01");
-    assert_eq!(date_of(658_972_800), "1990-11-21");
+    assert_eq!(date_of(659_145_600), "1990-11-21");
     assert_eq!(date_of(951_782_400), "2000-02-29");
     assert_eq!(date_of(-86_400), "1969-12-31");
 }
@@ -280,9 +297,38 @@ fn a_title_with_quotes_cannot_break_the_query_and_dates_are_calendar_dates() {
 #[test]
 fn igdb_data_is_credited_and_is_not_passed_on_to_other_programs() {
     assert!(!may_export());
-    assert!(!super::super::super::assets::may_export(Provider::Igdb));
-    assert!(super::super::super::assets::may_export(
-        Provider::TheGamesDb
-    ));
+    assert!(!Provider::Igdb.may_export());
     assert!(CREDIT.contains("IGDB"));
+}
+
+#[test]
+fn neither_the_secret_nor_the_token_is_in_any_text_the_provider_can_produce() {
+    // Every way a lookup can fail, asked with a token that was handed out.
+    let transport_fails = Fake::broken();
+    let cases: Vec<Fake> = vec![
+        // sign-in refused
+        Fake::new(&[(400, r#"{"message":"invalid client secret notarealsecret"}"#)]),
+        Fake::new(&[(401, "notarealsecret")]),
+        // an answer that is not what was expected, after sign-in
+        Fake::new(&[(200, &token(3_600)), (200, "not json fake-app-token")]),
+        // the token is refused on a query (expired or revoked)
+        Fake::new(&[(200, &token(3_600)), (401, "fake-app-token")]),
+        // too many requests, a server error, a refused query
+        Fake::new(&[(200, &token(3_600)), (429, "")]),
+        Fake::new(&[(200, &token(3_600)), (500, "fake-app-token")]),
+        Fake::new(&[(200, &token(3_600)), (400, "notarealsecret")]),
+        // a sign-in answer without a token
+        Fake::new(&[(200, r#"{"expires_in": 5}"#)]),
+    ];
+    for fake in cases.iter().chain([&transport_fails]) {
+        let provider = igdb(fake);
+        let outcome = ask(&provider, &BTreeMap::new(), 1_000);
+        let text = format!("{outcome:?}");
+        for secret in ["notarealsecret", "fake-app-token", "notarealclientid"] {
+            assert!(!text.contains(secret), "{secret} appeared in {text}");
+        }
+    }
+    // Neither is ever shown by the provider's own debug-like surfaces.
+    let key = ProviderKey::parse(TEST_KEY).unwrap();
+    assert!(!format!("{key:?}").contains("notarealsecret"));
 }

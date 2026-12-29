@@ -52,13 +52,6 @@ pub fn approved_hosts(provider: Provider) -> &'static [&'static str] {
     }
 }
 
-/// Whether this provider's pictures and data may be handed on to other
-/// programs (a front end's media folders). IGDB's may be kept here but are
-/// not passed on until its terms are clarified (owner 2026-12-29).
-pub const fn may_export(provider: Provider) -> bool {
-    !matches!(provider, Provider::Igdb)
-}
-
 pub const fn max_bytes(kind: AssetKind) -> u64 {
     match kind {
         AssetKind::Video => MAX_VIDEO_BYTES,

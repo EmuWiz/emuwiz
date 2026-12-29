@@ -26,6 +26,7 @@ use archivefs_core::metadata_engine::http::UreqEngineTransport;
 use archivefs_core::metadata_engine::keys::{
     ProviderKey, load_provider_key_files, save_provider_key_files,
 };
+use archivefs_core::metadata_engine::limiter::{LimitedEngineTransport, Priority, RequestLimiter};
 use archivefs_core::metadata_engine::policy::{
     SCRAPE_PROVIDERS, ScrapeMode, load_policy, save_policy,
 };
@@ -155,7 +156,6 @@ fn status(context: &Context, args: Vec<String>) -> CliResult {
     for (index, provider) in policy.order.iter().enumerate() {
         let setup = match provider {
             Provider::TheGamesDb => key_state(keys.thegamesdb_key_file.as_deref()),
-            Provider::Igdb => key_state(keys.igdb_key_file.as_deref()),
             Provider::SteamGridDb => key_state(keys.steamgriddb_key_file.as_deref()),
             Provider::Hasheous => match keys.hasheous_key_file.as_deref() {
                 None => {
@@ -298,7 +298,6 @@ fn key_file(context: &Context, mut args: Vec<String>) -> CliResult {
     };
     match provider {
         Provider::TheGamesDb => files.thegamesdb_key_file = path,
-        Provider::Igdb => files.igdb_key_file = path,
         Provider::SteamGridDb => files.steamgriddb_key_file = path,
         Provider::Hasheous => files.hasheous_key_file = path,
         other => return Err(format!("{} does not use a key file", other.label()).into()),
@@ -490,10 +489,17 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
         ProviderKey::load("TheGamesDB", key_files.thegamesdb_key_file.as_deref()),
         &context.root,
     );
-    let igdb = Igdb::new(
-        &transport,
-        ProviderKey::load("IGDB", key_files.igdb_key_file.as_deref()),
+    // IGDB is POST-only and always asks through the shared limiter; its
+    // credentials come from the private secrets folder.
+    let igdb_limiter = RequestLimiter::shared(&context.root);
+    archivefs_core::metadata_engine::providers::igdb::register_limits(&igdb_limiter);
+    let igdb_transport = LimitedEngineTransport::new(
+        UreqEngineTransport::new(),
+        igdb_limiter,
+        Provider::Igdb,
+        Priority::Foreground,
     );
+    let igdb = Igdb::new(&igdb_transport, ProviderKey::load_private(Provider::Igdb));
     let steamgriddb = SteamGridDb::new(
         &transport,
         ProviderKey::load("SteamGridDB", key_files.steamgriddb_key_file.as_deref()),

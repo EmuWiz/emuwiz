@@ -2,7 +2,8 @@
 //!
 //! IGDB is reached only with a POST query, and only with a short-lived app
 //! token that Twitch hands out for the user's own Client ID and Secret. The
-//! key file holds both on one line as `client-id:client-secret`. The token
+//! key (entered once, kept in the private secrets folder and read with
+//! `ProviderKey::load_private`) holds both on one line as `client-id:client-secret`. The token
 //! is held in memory for this run only (never written anywhere), is renewed
 //! before it expires, and is never part of any error text or log. The secret
 //! goes in the token request's body, never in an address.
@@ -29,6 +30,7 @@ use super::super::http::{
     EngineTransport, HttpPostRequest, HttpReply, MAX_JSON_BYTES, approved_https_url,
 };
 use super::super::keys::ProviderKey;
+use super::super::limiter::{ProviderLimits, RequestLimiter};
 use super::super::provider::{
     AssetReference, Capabilities, ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery,
 };
@@ -51,10 +53,24 @@ pub const CREDIT: &str = "Game data and pictures from IGDB.com. Used for persona
 non-commercial purposes with your own Twitch application; kept on this computer and \
 not passed on to other programs.";
 
+/// What IGDB allows: 4 requests a second (so 240 a minute) and at most 8
+/// open at once; 4 are used. No daily or unsuccessful-request cap is published.
+pub const LIMITS: ProviderLimits = ProviderLimits {
+    max_concurrent: 4,
+    per_minute: Some(240),
+    per_day: None,
+    unsuccessful_per_day: None,
+};
+
+/// Tells the shared limiter IGDB's allowance. The one place that knows it.
+pub fn register_limits(limiter: &RequestLimiter) {
+    limiter.set_limits(Provider::Igdb, LIMITS);
+}
+
 /// IGDB's data is kept here and is not exported to other programs until the
-/// owner says otherwise.
+/// owner says otherwise: `Provider::may_export` is the one place that says so.
 pub const fn may_export() -> bool {
-    super::super::assets::may_export(Provider::Igdb)
+    Provider::Igdb.may_export()
 }
 
 /// Canonical EmuWiz platform -> IGDB platform ids. A wrong or missing id
@@ -331,7 +347,7 @@ impl<'a> Igdb<'a> {
             })?;
         let Some((client_id, secret)) = credentials(key) else {
             return Err(ScrapeOutcome::NotConfigured {
-                detail: "the IGDB key file must hold the Twitch application's Client ID and \
+                detail: "the IGDB key must hold the Twitch application's Client ID and \
                          Client Secret on one line, as client-id:client-secret"
                     .to_string(),
             });
