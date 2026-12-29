@@ -115,6 +115,14 @@ impl ArchiveMounts {
         Self { mounts }
     }
 
+    /// Whether `path` is inside an archive mount that answered its quick
+    /// look, wherever the archive is. Call [`Self::probe`] first.
+    pub fn answers(&self, path: &Path) -> bool {
+        self.mounts
+            .iter()
+            .any(|mount| path.starts_with(&mount.point) && mount.responsive == Some(true))
+    }
+
     /// Whether `path` is inside an archive mount.
     pub fn covers(&self, path: &Path) -> bool {
         self.mounts

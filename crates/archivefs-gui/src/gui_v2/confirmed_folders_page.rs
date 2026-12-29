@@ -574,11 +574,35 @@ Next, identify your games so EmuWiz can check them against trusted catalogues.";
 pub(super) fn state_text(state: RuleState) -> &'static str {
     match state {
         RuleState::Active => "In use",
-        RuleState::OtherStorage => {
-            "Not in use: a different drive or share is at this path now. Confirm it again if it is the right one."
-        }
-        RuleState::Away => "Not in use: the folder cannot be reached now",
+        _ => "Not in use now",
     }
+}
+
+/// Why a confirmed folder is not in use, and what its buttons do. Shown in
+/// full on the card, never only in the chip.
+pub(super) fn not_in_use_text(state: RuleState, platform: &str, by_name: bool) -> Option<String> {
+    let why = match state {
+        RuleState::Active => return None,
+        RuleState::Away => {
+            return Some(
+                "The folder cannot be reached now: its drive or mounted archive is not connected, or the folder was moved or renamed. It is used again by itself when it is back at this place."
+                    .into(),
+            );
+        }
+        RuleState::OtherStorage => {
+            "Another drive or share is at this place now, not the one that was there before."
+        }
+        RuleState::Replaced => {
+            "The drive is the same, but another folder is at this place now: the first one was moved, or made again under the same name."
+        }
+        RuleState::Renumbered => {
+            "This folder is inside a mounted archive, or on a drive that gets a new number each time it is connected, so after a restart it no longer looks the same. EmuWiz compares a few of its files by itself; they did not prove yet that it is the same folder. It does not mean that anything is wrong."
+        }
+    };
+    let undo = if by_name { "Remove" } else { "Undo" };
+    Some(format!(
+        "{why} \u{201c}Confirm again here\u{201d} says that the folder there now holds {platform} games, and they play without asking again. \u{201c}{undo}\u{201d} forgets it, and each game gets back the system EmuWiz had before. Neither changes a game file or a catalogue check."
+    ))
 }
 
 /// The activity of reading this page.
@@ -1142,6 +1166,14 @@ impl App {
                         Chip::Attention
                     };
                     page_kit::status_chip(ui, state_text(*rule_state), tone);
+                    if let Some(why) = not_in_use_text(
+                        *rule_state,
+                        archivefs_core::platform::display_name_for(&rule.platform),
+                        rule.by_name,
+                    ) {
+                        ui.label(rule.folder.display().to_string());
+                        ui.label(why);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
@@ -1157,7 +1189,7 @@ impl App {
                         {
                             action = Some(FolderAction::Undo(vec![rule.folder.clone()]));
                         }
-                        if *rule_state == RuleState::OtherStorage
+                        if !matches!(rule_state, RuleState::Active | RuleState::Away)
                             && ui
                                 .add_enabled(!busy, egui::Button::new("Confirm again here"))
                                 .clicked()
@@ -2100,7 +2132,28 @@ mod tests {
             "{note}"
         );
         assert!(!note.to_lowercase().contains("verified"), "{note}");
-        assert!(state_text(RuleState::OtherStorage).contains("different drive"));
+        // Each reason has its own words, and says what the buttons do.
+        let says = |state| not_in_use_text(state, "Sharp X68000", false).unwrap();
+        assert!(says(RuleState::OtherStorage).starts_with("Another drive or share"));
+        assert!(says(RuleState::Replaced).starts_with("The drive is the same"));
+        assert!(says(RuleState::Renumbered).contains("mounted archive"));
+        assert!(says(RuleState::Away).contains("not connected"));
+        for state in [
+            RuleState::OtherStorage,
+            RuleState::Replaced,
+            RuleState::Renumbered,
+        ] {
+            let text = says(state);
+            for part in [
+                "Confirm again here",
+                "Sharp X68000 games",
+                "Undo",
+                "Neither changes a game file",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+        assert_eq!(not_in_use_text(RuleState::Active, "MSX", false), None);
     }
 }
 

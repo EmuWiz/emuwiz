@@ -46,6 +46,16 @@ impl Lib {
         id
     }
 
+    /// The library's record of the file as it is now.
+    fn rescan(&mut self, relative: &str) {
+        let folder = self.db.list_source_folders().unwrap()[0].id;
+        let archive =
+            crate::Archive::from_path_in_root(&self.root.join(relative), &self.root).unwrap();
+        self.db
+            .upsert_archive(folder, &self.root, &archive)
+            .unwrap();
+    }
+
     fn current(&self, id: i64) -> Option<(String, String)> {
         rusqlite::Connection::open(self.db.path())
             .unwrap()
@@ -216,13 +226,10 @@ fn other_storage_at_the_same_path_does_not_inherit_the_confirmation() {
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("A.tap"), b"other drive").unwrap();
     let rule = load(&lib.store).unwrap().rules.remove(0);
-    assert_eq!(state(&rule), RuleState::OtherStorage);
+    assert_eq!(state(&rule), RuleState::Replaced);
 
     let done = apply(&mut lib.db, &lib.store).unwrap();
-    assert_eq!(
-        done.inactive,
-        vec![(folder.clone(), RuleState::OtherStorage)]
-    );
+    assert_eq!(done.inactive, vec![(folder.clone(), RuleState::Replaced)]);
     assert_eq!(lib.current(a), pair(C64, "folder_alias"));
 
     // Unreachable: not applied, nothing taken back.
@@ -238,7 +245,7 @@ fn other_storage_at_the_same_path_does_not_inherit_the_confirmation() {
     std::fs::rename(&folder, &moved).unwrap();
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("A.tap"), b"other drive").unwrap();
-    assert_eq!(state(&rule), RuleState::OtherStorage);
+    assert_eq!(state(&rule), RuleState::Replaced);
     confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
     let rebound = load(&lib.store).unwrap().rules.remove(0);
     assert_eq!(state(&rebound), RuleState::Active);
@@ -747,4 +754,89 @@ fn the_preview_totals_equal_what_the_confirmation_does_nested_folders_included()
     assert!(c64.replaced <= c64.games);
     assert_eq!(c64.left_out, done.left_out.len());
     assert_eq!(c64.conflicts, done.conflicts.len() + done.own_choice);
+}
+
+/// A confirmed folder inside an archive that is mounted again: `edit` changes
+/// what is there in between.
+fn mounted_again(files: usize, keep_contents: bool, edit: impl FnOnce(&Path)) -> (Lib, i64, usize) {
+    let mut lib = Lib::new();
+    let ids: Vec<i64> = (0..files)
+        .map(|n| lib.game(&format!("mount/C64/G{n}.tap"), Some((C64, "folder_alias"))))
+        .collect();
+    let folder = lib.root.join("mount/C64");
+    // Older than the confirmation, as games are.
+    for n in 0..files {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(folder.join(format!("G{n}.tap")))
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+            .unwrap();
+        lib.rescan(&format!("mount/C64/G{n}.tap"));
+    }
+    confirm(&mut lib.db, &lib.store, &[(folder.clone(), C64.into())]).unwrap();
+    let mut rules = load(&lib.store).unwrap();
+    let rule = &mut rules.rules[0];
+    rule.contents = if keep_contents {
+        lib.db.files_known_in_folder(&folder, None, 24).unwrap()
+    } else {
+        Vec::new()
+    };
+    assert_eq!(rule.contents.len(), if keep_contents { files } else { 0 });
+    // The next mount: other numbers, and no identity of its own.
+    let then = rule.binding.as_mut().unwrap();
+    then.device += 1;
+    then.inode += 1;
+    then.filesystem_id = vec![0; then.filesystem_id.len()];
+    save(&lib.store, &rules).unwrap();
+    assert_eq!(state(&rules.rules[0]), RuleState::Renumbered);
+    assert!(!still_applies(&lib.store, &folder.join("G0.tap"), C64));
+    edit(&folder);
+    let renewed = renew_where(&lib.db, &lib.store, |_| true).unwrap().len();
+    (lib, ids[0], renewed)
+}
+
+#[test]
+fn an_archive_mounted_again_with_the_same_files_needs_no_new_confirmation() {
+    // Also one confirmed before its files were kept beside it.
+    for keep_contents in [true, false] {
+        let (mut lib, id, renewed) = mounted_again(5, keep_contents, |_| {});
+        assert_eq!(renewed, 1, "kept: {keep_contents}");
+        assert!(still_applies(
+            &lib.store,
+            &lib.root.join("mount/C64/G0.tap"),
+            C64
+        ));
+        assert!(apply(&mut lib.db, &lib.store).unwrap().inactive.is_empty());
+        assert_eq!(lib.current(id), pair(C64, CONFIRMED_FOLDER_SOURCE));
+        // Nothing is left to do the next time.
+        assert!(
+            renew_where(&lib.db, &lib.store, |_| true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn another_archive_at_the_place_or_too_little_to_tell_is_never_taken_for_it() {
+    // One file of the five is another one.
+    let other = |folder: &Path| std::fs::write(folder.join("G3.tap"), b"another game").unwrap();
+    assert_eq!(mounted_again(5, true, other).2, 0);
+    assert_eq!(mounted_again(5, false, other).2, 0);
+    let gone = |folder: &Path| std::fs::remove_file(folder.join("G0.tap")).unwrap();
+    assert_eq!(mounted_again(5, true, gone).2, 0);
+    // Two files prove nothing.
+    let (mut lib, id, renewed) = mounted_again(2, true, |_| {});
+    assert_eq!(renewed, 0);
+    // Not proven: what was confirmed is not used, as before.
+    apply(&mut lib.db, &lib.store).unwrap();
+    assert_eq!(lib.current(id), pair(C64, "folder_alias"));
+    // Not a mounted archive: never looked at.
+    let (lib, ..) = mounted_again(5, true, other);
+    assert!(
+        renew_where(&lib.db, &lib.store, |_| false)
+            .unwrap()
+            .is_empty()
+    );
 }

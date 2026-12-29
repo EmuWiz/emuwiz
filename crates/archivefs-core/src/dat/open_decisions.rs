@@ -321,6 +321,7 @@ mod tests {
             binding: None,
             confirmed_at_unix: 0,
             by_name: false,
+            contents: Vec::new(),
         };
         let mut disk = game(1, "dreamcast/d.d64");
         disk.archive_kind = "direct_game_image".into();
