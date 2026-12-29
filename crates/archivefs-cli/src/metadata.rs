@@ -27,7 +27,9 @@ use archivefs_core::metadata_engine::limiter::Priority;
 use archivefs_core::metadata_engine::policy::{
     SCRAPE_PROVIDERS, ScrapeMode, load_policy, save_policy,
 };
-use archivefs_core::metadata_engine::runner::{RunSettings, optional_hasheous_key, with_engine};
+#[cfg(test)]
+use archivefs_core::metadata_engine::runner::optional_hasheous_key;
+use archivefs_core::metadata_engine::runner::{RunSettings, with_engine};
 use archivefs_core::metadata_engine::store::{
     GameRecord, MetadataStore, Reconciled, Suggestion, resolve_game, suggestions,
 };
