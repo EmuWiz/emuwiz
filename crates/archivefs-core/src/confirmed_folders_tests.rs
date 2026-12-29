@@ -50,7 +50,7 @@ impl Lib {
     fn rescan(&mut self, relative: &str) {
         let folder = self.db.list_source_folders().unwrap()[0].id;
         let archive =
-            crate::Archive::from_path_in_root(&self.root.join(relative), &self.root).unwrap();
+            crate::Archive::from_path_in_root(self.root.join(relative), &self.root).unwrap();
         self.db
             .upsert_archive(folder, &self.root, &archive)
             .unwrap();

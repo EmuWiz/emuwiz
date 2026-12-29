@@ -215,7 +215,7 @@ pub fn recognise(list: &ConsoleGameList, md5: &str) -> Recognition {
     let found: Vec<&ListedGame> = list
         .games
         .iter()
-        .filter(|game| game.hashes.iter().any(|hash| *hash == wanted))
+        .filter(|game| game.hashes.contains(&wanted))
         .collect();
     let ids: BTreeSet<u32> = found.iter().map(|game| game.id).collect();
     match ids.len() {
