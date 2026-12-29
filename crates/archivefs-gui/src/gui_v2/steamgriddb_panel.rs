@@ -2,11 +2,15 @@
 //! and the provider's credit. Nothing is asked of the service until a button
 //! is pressed.
 
+use archivefs_core::app_dirs::config_dir;
 use archivefs_core::metadata_aggregation::Provider;
 use archivefs_core::metadata_engine::{
     default_engine_root,
     http::{EngineTransport, UreqEngineTransport},
-    keys::{ProviderKey, load_provider_key_files, save_provider_key_files, store_typed_key},
+    keys::{
+        ProviderKey, load_provider_key_files, private_key_path_in, remove_private_key_in,
+        save_provider_key_files, store_private_key_in,
+    },
     limiter::{LimitedEngineTransport, Priority, RequestLimiter},
     provider::ScrapeOutcome,
     providers::steamgriddb::{CREDIT, SteamGridDb},
@@ -14,8 +18,6 @@ use archivefs_core::metadata_engine::{
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-
-const KEY_FILE_NAME: &str = "steamgriddb-key";
 
 type Transport = fn(&Path) -> Box<dyn EngineTransport>;
 
@@ -35,8 +37,20 @@ enum Tested {
     Failed(String),
 }
 
+/// The key in `path`, with the private folder's own checks when it is there.
+fn read_key(config: Option<&Path>, path: Option<&Path>) -> Result<ProviderKey, String> {
+    match config {
+        Some(config) if path == Some(&private_key_path_in(config, Provider::SteamGridDb)) => {
+            ProviderKey::load_private_in(config, Provider::SteamGridDb)
+        }
+        _ => ProviderKey::load("SteamGridDB", path),
+    }
+}
+
 pub(super) struct State {
     root: Option<PathBuf>,
+    /// The settings folder, whose private folder keeps a typed key.
+    config: Option<PathBuf>,
     transport: Transport,
     /// The key being typed. Cleared as soon as it is saved.
     typed: String,
@@ -49,14 +63,19 @@ pub(super) struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self::at(default_engine_root().ok(), provider_transport)
+        Self::at(
+            default_engine_root().ok(),
+            config_dir().ok(),
+            provider_transport,
+        )
     }
 }
 
 impl State {
-    fn at(root: Option<PathBuf>, transport: Transport) -> Self {
+    fn at(root: Option<PathBuf>, config: Option<PathBuf>, transport: Transport) -> Self {
         Self {
             root,
+            config,
             transport,
             typed: String::new(),
             configured: None,
@@ -103,10 +122,10 @@ impl State {
     fn save_key(&mut self) {
         let typed = std::mem::take(&mut self.typed);
         let saved = self
-            .root
+            .config
             .as_deref()
-            .ok_or_else(|| "EmuWiz has no data folder".to_string())
-            .and_then(|root| store_typed_key(root, KEY_FILE_NAME, &typed))
+            .ok_or_else(|| "EmuWiz has no settings folder".to_string())
+            .and_then(|config| store_private_key_in(config, Provider::SteamGridDb, &typed))
             .and_then(|path| self.name_key_file(Some(path)));
         self.note = Some(match saved {
             Ok(()) => {
@@ -121,20 +140,11 @@ impl State {
     /// Forgets the key. A file EmuWiz made for it is removed; one the user
     /// chose elsewhere is left where it is.
     fn remove_key(&mut self) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
-        let own = root
-            .join(archivefs_core::metadata_engine::keys::KEYS_DIRECTORY_NAME)
-            .join(KEY_FILE_NAME);
         let removed = self
             .name_key_file(None)
-            .and_then(|()| match std::fs::remove_file(&own) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
-                    "the key file could not be removed ({})",
-                    error.kind()
-                )),
-                _ => Ok(()),
+            .and_then(|()| match self.config.as_deref() {
+                Some(config) => remove_private_key_in(config, Provider::SteamGridDb).map(|_| ()),
+                None => Ok(()),
             });
         self.note = Some(match removed {
             Ok(()) => {
@@ -152,10 +162,11 @@ impl State {
         };
         let (send, receive) = mpsc::channel();
         let transport = self.transport;
+        let config = self.config.clone();
         let context = context.clone();
         std::thread::spawn(move || {
             let key = load_provider_key_files(&root).and_then(|files| {
-                ProviderKey::load("SteamGridDB", files.steamgriddb_key_file.as_deref())
+                read_key(config.as_deref(), files.steamgriddb_key_file.as_deref())
             });
             let transport = transport(&root);
             let tested = match SteamGridDb::new(transport.as_ref(), key).check_key() {
@@ -292,7 +303,10 @@ mod tests {
     #[test]
     fn a_key_is_saved_tested_and_removed() {
         let root = tempfile::tempdir().unwrap();
-        let mut state = State::at(Some(root.path().to_path_buf()), |_| Box::new(Answers(200)));
+        let config = root.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let engine = Some(root.path().to_path_buf());
+        let mut state = State::at(engine, Some(config.clone()), |_| Box::new(Answers(200)));
         state.read_configured();
         assert_eq!(state.status(), "Not configured");
         state.typed = "not-a-real-key".to_string();
@@ -306,7 +320,7 @@ mod tests {
         assert_eq!(state.status(), "Needs attention");
         state.remove_key();
         assert_eq!(state.status(), "Not configured");
-        assert!(!root.path().join("keys").join(KEY_FILE_NAME).exists());
+        assert!(!private_key_path_in(&config, Provider::SteamGridDb).exists());
         let files = load_provider_key_files(root.path()).unwrap();
         assert_eq!(files.steamgriddb_key_file, None);
     }
