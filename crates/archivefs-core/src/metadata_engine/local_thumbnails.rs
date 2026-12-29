@@ -19,7 +19,7 @@ use crate::emulator_environment::retroarch::{
     PathPurpose, ResolutionState, RetroArchEnvironmentReport,
 };
 use crate::metadata_aggregation::AssetKind;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -42,7 +42,7 @@ pub struct LocalThumbnail {
 pub struct LocalThumbnails {
     roots: Vec<PathBuf>,
     /// (root index, system folder, kind) -> file stems present.
-    names: HashMap<(usize, String, AssetKind), HashSet<String>>,
+    names: BTreeMap<(usize, String, AssetKind), HashSet<String>>,
     /// True when a root held more names than were read.
     pub truncated: bool,
 }
