@@ -218,6 +218,13 @@ fn gone_from(root: &Path, paths: &[PathBuf], tick: &mut dyn FnMut()) -> Vec<usiz
     let mut known: HashMap<PathBuf, std::result::Result<HashSet<OsString>, bool>> = HashMap::new();
     let mut out = Vec::new();
     for (at, path) in paths.iter().enumerate() {
+        // A path that goes back up says nothing about this folder.
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            continue;
+        }
         let mut child = path.as_path();
         while let Some(folder) = child.parent().filter(|folder| folder.starts_with(root)) {
             tick();

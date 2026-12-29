@@ -13,9 +13,19 @@ struct Library {
     config: Config,
 }
 
-/// `games/old` held six games. Four were moved to `games/new` by hand, with
-/// their dates, one was deleted, and one moved that has a title of its own.
-/// A second folder, `before`, held one game now in `games/new` too.
+/// Copies a game with its date and takes the first one away, as a move from
+/// one drive to another does: nothing but name, size and date match.
+fn carry(from: &Path, to: &Path) {
+    let date = fs::metadata(from).unwrap().modified().unwrap();
+    fs::copy(from, to).unwrap();
+    let copy = fs::File::options().write(true).open(to).unwrap();
+    copy.set_modified(date).unwrap();
+    fs::remove_file(from).unwrap();
+}
+
+/// `games/old` held six games and is gone. Four were carried to `games/new`,
+/// one was deleted, and one was carried that has a title of its own. A second
+/// folder, `before`, held one game now in `games/new` too.
 fn library() -> Library {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -48,18 +58,17 @@ fn library() -> Library {
         .unwrap();
     for number in [0, 1, 2, 3, 5] {
         let name = format!("game {number}.zip");
-        fs::rename(
-            root.join("games/old").join(&name),
-            root.join("games/new").join(&name),
-        )
-        .unwrap();
+        carry(
+            &root.join("games/old").join(&name),
+            &root.join("games/new").join(&name),
+        );
     }
     fs::remove_file(root.join("games/old/game 4.zip")).unwrap();
-    fs::rename(
-        root.join("before/a/early.zip"),
-        root.join("games/new/early.zip"),
-    )
-    .unwrap();
+    fs::remove_dir(root.join("games/old")).unwrap();
+    carry(
+        &root.join("before/a/early.zip"),
+        &root.join("games/new/early.zip"),
+    );
     scan_and_persist(&mut db, &config, "second").unwrap();
     db.connection_for_tests()
         .execute(
@@ -158,7 +167,19 @@ fn empty_records_are_offered_by_place_and_undo_puts_all_of_them_back() {
     assert_eq!(files(&lib), on_disk, "no game file is touched");
     let left = lib.look().empty_records;
     assert_eq!(left.groups.len(), 1, "the other folder was not chosen");
-    assert_eq!((left.only_trace, left.own_title), (1, 1));
+    for kept in ["game 4.zip", "game 5.zip"] {
+        let path = format!("%games/old/{kept}");
+        let count: i64 = lib
+            .db
+            .connection_for_tests()
+            .query_row(
+                "SELECT count(*) FROM archives WHERE CAST(absolute_path_cached AS TEXT) LIKE ?1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{kept} stays");
+    }
 
     let (places, cancel) = (lib.places(), AtomicBool::new(false));
     let runs = folder_cleanups(lib.db.path());
@@ -222,6 +243,8 @@ fn a_file_that_came_back_since_the_look_changes_nothing() {
     let mut lib = library();
     let list = lib.look();
     let before = lib.everything();
+    assert_eq!(list.empty_records.groups[1].count(), 4);
+    fs::create_dir(lib.root.join("games/old")).unwrap();
     fs::write(lib.root.join("games/old/game 1.zip"), "game 1").unwrap();
     assert!(lib.retire(&list, "games").is_err());
     assert_eq!(lib.everything(), before);
