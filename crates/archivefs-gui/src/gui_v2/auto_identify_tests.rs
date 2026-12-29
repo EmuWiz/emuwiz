@@ -1659,3 +1659,21 @@ fn results_moved_by_a_count_are_news_to_a_page_once() {
     assert!(state.take_set_saved());
     assert!(!state.take_set_saved());
 }
+
+/// The window says the earlier checks are being carried over until the start's
+/// count has reported, or ended, or stopped for a pause, or waited long enough.
+#[test]
+fn the_start_is_carrying_checks_over_until_its_count_has_reported() {
+    let mut state = State::default();
+    // A test has no start to wait for.
+    assert!(!state.carrying_over());
+    state
+        .relink_reported
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    state.enabled = true;
+    assert!(state.carrying_over());
+    state
+        .relink_reported
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!state.carrying_over());
+}

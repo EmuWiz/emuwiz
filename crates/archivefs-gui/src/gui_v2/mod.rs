@@ -5064,6 +5064,10 @@ impl eframe::App for App {
         if self.auto_identify.take_set_saved() || reload_library {
             self.rename_rule.saved_checks_changed();
         }
+        // Until the start has carried the earlier checks over, a check would
+        // only repeat saved work: none is offered.
+        self.rename_rule
+            .set_carrying_over(self.auto_identify.carrying_over());
 
         if self.library_reload_due(reload_library) {
             self.load(false);

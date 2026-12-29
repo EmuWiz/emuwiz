@@ -825,6 +825,12 @@ impl RuleState {
         self.applying.is_some() || self.undoing.is_some() || self.resume.busy()
     }
 
+    /// The window says, every frame, whether the start is still carrying the
+    /// earlier checks over to the installed lists: no check is offered then.
+    pub fn set_carrying_over(&mut self, carrying: bool) {
+        self.check_games.set_carrying_over(carrying);
+    }
+
     /// Checks exactly the games waiting for a check, on a worker. The
     /// preview is rebuilt when it finishes ([`Self::poll`]).
     pub fn start_check_games(&mut self) {

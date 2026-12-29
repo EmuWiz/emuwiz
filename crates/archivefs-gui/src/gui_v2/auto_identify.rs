@@ -35,6 +35,9 @@ mod tests;
 pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
 /// A first count that has looked at nothing new for this long (its storage does
 /// not answer, say) does not hold the first pass back any more.
+/// How long after the start a page waits for the count's report on carrying
+/// saved results over; a count that never starts must not hold a page for ever.
+pub(super) const CARRY_OVER_WAIT: Duration = Duration::from_secs(180);
 pub(super) const COUNT_STANDS_STILL: Duration = Duration::from_secs(120);
 /// Counts the first pass waits for: at most two per start, whatever the reason
 /// the first one's plan does not hold (the library was read again, a Pause).
@@ -221,6 +224,11 @@ pub(super) struct State {
     /// A count carried saved results to the ids of the installed lists: the
     /// pages that read results (Rename Games) read them again.
     results_moved: Arc<AtomicBool>,
+    /// The start's count has reported on carrying saved results over (done or
+    /// nothing to do), or ended without doing so.
+    relink_reported: Arc<AtomicBool>,
+    /// When this state was made: the wait for the report has a limit.
+    born: Instant,
     /// Which catalogues are without a system, as the catalogue page last said.
     lists_seen: Option<u64>,
     /// How often the catalogues changed, and how often something else loaded
@@ -265,6 +273,9 @@ impl Default for State {
             plans: Arc::default(),
             set_saved: false,
             results_moved: Arc::new(AtomicBool::new(false)),
+            // A test has no start to wait for.
+            relink_reported: Arc::new(AtomicBool::new(cfg!(test))),
+            born: Instant::now(),
             saved: false,
             own_reload: false,
             was_loading: false,
@@ -337,6 +348,17 @@ impl State {
         // checks were only waiting under an older id.
         let moved = self.results_moved.swap(false, Ordering::Relaxed);
         std::mem::take(&mut self.set_saved) | moved
+    }
+
+    /// Whether the start is still carrying saved results over to the installed
+    /// lists: until its count has reported, games can look unchecked that are
+    /// only waiting under an older list id. Ends when the count reports or
+    /// ends, or after [`CARRY_OVER_WAIT`] with none running.
+    pub(super) fn carrying_over(&self) -> bool {
+        !self.relink_reported.load(Ordering::Relaxed)
+            && self.enabled
+            && !self.stopped_for_session
+            && self.born.elapsed() < CARRY_OVER_WAIT
     }
 
     /// The flag a count sets when it moved saved results (test seam too).
@@ -768,7 +790,12 @@ impl State {
         let Some(receiver) = self.counts_receiver.as_ref() else {
             return;
         };
-        match receiver.try_recv() {
+        let received = receiver.try_recv();
+        // However it ended, the count no longer holds the pages back.
+        if !matches!(received, Err(TryRecvError::Empty)) {
+            self.relink_reported.store(true, Ordering::Relaxed);
+        }
+        match received {
             Err(TryRecvError::Empty) => {}
             // Given up for a Pause: what was counted before stays shown.
             Ok(Err(_))
@@ -1907,6 +1934,7 @@ impl super::App {
             && !cfg!(test)
         {
             let results_moved = self.auto_identify.results_moved.clone();
+            let relink_reported = self.auto_identify.relink_reported.clone();
             self.auto_identify.start_counts(move |stop| {
                 log::info!("counting every game");
                 archivefs_core::phase_log::begin("count");
@@ -1933,6 +1961,7 @@ impl super::App {
                     Ok(_) => {}
                     Err(error) => log::warn!("saved results were not carried over: {error}"),
                 }
+                relink_reported.store(true, Ordering::Relaxed);
                 archivefs_core::phase_log::mark(
                     "count: saved results carried over to the installed lists",
                 );
