@@ -48,6 +48,9 @@ pub(super) struct State {
     /// check has numbers), worked out off the drawing thread: it reads every
     /// game of the library, 148,000 in the largest one.
     first_counts: Option<FirstCounts>,
+    /// The arcade card's state, read at most once a second: it is built from
+    /// the whole DAT registry page, which the card used to rebuild every frame.
+    arcade: Option<(std::time::Instant, ArcadeSetupState)>,
     rows: Option<(Made, String, Rows)>,
     not_confirmed: Option<(Made, NotConfirmedRows)>,
 }
@@ -396,14 +399,24 @@ impl App {
         let has_arcade = cards
             .iter()
             .any(|card| card.platform.eq_ignore_ascii_case("Arcade"));
+        let fresh = self
+            .identify_games
+            .arcade
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(1))
+            .map(|(_, state)| state);
         let arcade_state = has_arcade.then(|| {
+            if let Some(state) = fresh {
+                return state;
+            }
             let workflows = self.native_workflows.get_or_insert_with(|| {
                 Box::new(super::native_workflows::NativeWorkflows::new(
                     ui.ctx().clone(),
                 ))
             });
             let _ = workflows.app.ensure_dat_sources_page_loaded();
-            workflows.app.arcade_setup_state()
+            let state = workflows.app.arcade_setup_state();
+            self.identify_games.arcade = Some((std::time::Instant::now(), state));
+            state
         });
         let mut pressed = None;
         let settled = self.identify_settled();
@@ -497,7 +510,7 @@ impl App {
         let cards = self.identify_cards(ui.ctx());
         let decisions = self.auto_identify.counts.as_ref().map(|counts| {
             (
-                self.open_titles().len(),
+                self.open_title_count(),
                 counts.decisions.folders_to_ask().count(),
                 counts.decisions.games_to_ask(),
             )
