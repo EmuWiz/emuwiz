@@ -343,6 +343,11 @@ pub const ES_DE_SYSTEM_MAP: &[EsDeSystemMapping] = &[
         es_de_fullname: "MSX2",
     },
     EsDeSystemMapping {
+        platform_id: "MSX turboR",
+        es_de_system: "msxturbor",
+        es_de_fullname: "MSX Turbo R",
+    },
+    EsDeSystemMapping {
         platform_id: "Commodore 64",
         es_de_system: "c64",
         es_de_fullname: "Commodore 64",
@@ -957,6 +962,7 @@ mod tests {
         ("Virtual Boy", "virtualboy", "Nintendo Virtual Boy"),
         ("MSX", "msx", "MSX"),
         ("MSX2", "msx2", "MSX2"),
+        ("MSX turboR", "msxturbor", "MSX Turbo R"),
         ("Commodore 64", "c64", "Commodore 64"),
         ("ZX Spectrum", "zxspectrum", "Sinclair ZX Spectrum"),
         (
@@ -1266,6 +1272,7 @@ mod tests {
             ("Virtual Boy", "vb"),
             ("MSX", "msx1"),
             ("MSX2", "msx2plus"),
+            ("MSX turboR", "msx-turbo"),
             ("Commodore 64", "c64"),
             ("ZX Spectrum", "speccy"),
             ("Intellivision", "intv"),

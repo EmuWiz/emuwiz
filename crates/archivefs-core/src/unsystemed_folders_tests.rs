@@ -38,16 +38,21 @@ impl Lib {
         let path = self.root.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, relative.as_bytes()).unwrap();
-        let folder = self.db.list_source_folders().unwrap()[0].id;
-        let archive = crate::Archive::from_path_in_root(&path, &self.root).unwrap();
-        let id = self
-            .db
-            .upsert_archive(folder, &self.root, &archive)
-            .unwrap()
-            .archive_id;
+        let id = self.record(relative);
         if let Some((platform, source)) = system {
             self.db.assign_platform(id, Some(platform), source).unwrap();
         }
+    }
+
+    /// Lists the file that is there, as a scan would.
+    fn record(&mut self, relative: &str) -> i64 {
+        let path = self.root.join(relative);
+        let folder = self.db.list_source_folders().unwrap()[0].id;
+        let archive = crate::Archive::from_path_in_root(&path, &self.root).unwrap();
+        self.db
+            .upsert_archive(folder, &self.root, &archive)
+            .unwrap()
+            .archive_id
     }
 
     /// Where choices are saved by content, beside the library.
@@ -368,4 +373,25 @@ fn a_choice_for_some_games_leaves_an_old_record_at_the_same_place_alone() {
     let chosen = lib.db.manual_choice_rows().unwrap();
     assert_eq!(chosen.len(), 1);
     assert_eq!(chosen[0].archive_id, now);
+}
+
+#[test]
+fn disks_that_name_two_systems_are_asked_about_with_both_and_nothing_is_set() {
+    let mut lib = Lib::new();
+    let ipf = crate::ipf_info::tests::ipf_naming;
+    for (name, platforms) in [("ipf/Two.ipf", [1, 2]), ("ipf/Also.ipf", [1, 2])] {
+        let path = lib.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, ipf(&platforms)).unwrap();
+        lib.record(name);
+    }
+    let found = lib.read();
+    let [folder] = &found.folders[..] else {
+        panic!("{found:?}")
+    };
+    let says = folder.disks_say.as_ref().expect("the disks say it");
+    assert_eq!(says.systems, ["Amiga", "AtariST"]);
+    assert_eq!((says.read, says.said), (2, 2));
+    assert!(says.systems.iter().all(|id| folder.together.contains(id)));
+    assert_eq!(folder.suggested, None, "two systems: no guess");
 }

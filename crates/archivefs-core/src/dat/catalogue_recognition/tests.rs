@@ -791,11 +791,32 @@ fn an_extended_msx_list_serves_the_system_the_person_chose() {
     }
 }
 
+/// The turbo R list names its own system by itself, and never another MSX.
+#[test]
+fn a_turbo_r_list_is_for_the_turbo_r_alone() {
+    assert_eq!(
+        tosec("MSX TurboR - Games - [DSK]"),
+        CatalogueRecognition::Games {
+            platform: "MSX turboR"
+        }
+    );
+    assert!(matches!(
+        tosec("MSX TurboR - Educational - [DSK]"),
+        CatalogueRecognition::Extras {
+            platform: "MSX turboR",
+            ..
+        }
+    ));
+    let of = |name| crate::platform::platform_for_alias(name).map(|p| p.id);
+    assert_eq!(of("MSX TurboR"), Some("MSX turboR"));
+    assert_eq!(of("msx2plus"), Some("MSX2"));
+    assert_eq!(of("msx"), Some("MSX"));
+}
+
 #[test]
 fn different_or_extended_machines_get_no_system_by_themselves() {
     for name in [
         "MSX MSX2+ - Games",
-        "MSX TurboR - Games",
         "Tangerine Oric Telestrat - Games",
         "Dragon Data Dragon Alpha - Applications",
         "Dragon Data Dragon Beta - Applications",

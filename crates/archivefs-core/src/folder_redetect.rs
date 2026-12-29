@@ -381,6 +381,15 @@ pub fn look_again_stoppable(
     store: &Path,
     stop: &dyn Fn() -> bool,
 ) -> crate::Result<Option<Looked>> {
+    // An archive mounted again since: the folder confirmed in it is in use
+    // again without asking, once its files prove it is the same.
+    match folders::renew_proven(store) {
+        Ok(renewed) if !renewed.is_empty() => {
+            folders::apply(database, store)?;
+        }
+        Ok(_) => {}
+        Err(error) => log::warn!("confirmed folders were not looked at again: {error}"),
+    }
     let path = record_path(database_path);
     let mut record = load(&path)?;
     let version = fingerprint(database)?;

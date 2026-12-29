@@ -97,9 +97,15 @@ fn a_folder_name_added_to_the_list_gives_its_games_a_system_once() {
 #[test]
 fn hardware_that_differs_from_a_shorter_name_still_asks() {
     let mut lib = Lib::new();
+    lib.game("amiga-cd/Game.iso", None);
     lib.game("msx-turbo/Game.dsk", None);
     lib.look();
-    assert_eq!(lib.system_of("msx-turbo/Game.dsk"), None);
+    assert_eq!(lib.system_of("amiga-cd/Game.iso"), None);
+    // The turbo R has its own system, never the shorter "msx".
+    assert_eq!(
+        lib.system_of("msx-turbo/Game.dsk"),
+        folder_alias("MSX turboR")
+    );
 }
 
 #[test]
@@ -630,7 +636,7 @@ fn an_apple_ii_game_in_an_apple_ii_folder_stays_apple_ii() {
 #[test]
 fn a_filled_in_choice_saves_nothing_until_the_person_presses_the_button() {
     let mut lib = Lib::new();
-    lib.game("msx-turbo/Disk.dsk", None);
+    lib.game("msx-collection/Disk.dsk", None);
     lib.game("msxy-things/Other.dsk", None);
     let before: Vec<_> = lib
         .db
@@ -652,7 +658,7 @@ fn a_filled_in_choice_saves_nothing_until_the_person_presses_the_button() {
             .find(|folder| folder.folder.ends_with(name))
             .and_then(|folder| folder.suggested.clone())
     };
-    assert_eq!(suggested("msx-turbo").as_deref(), Some("MSX"));
+    assert_eq!(suggested("msx-collection").as_deref(), Some("MSX"));
     // A short system name at the start of an ordinary word fills in nothing.
     assert_eq!(suggested("msxy-things"), None);
     // Nothing was saved by showing the choice.

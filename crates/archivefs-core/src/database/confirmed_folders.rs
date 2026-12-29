@@ -58,6 +58,56 @@ impl Database {
         self.folder_games(Some(&prefix), false)
     }
 
+    /// Up to `limit` present files of `folder`, spread over all of them, with
+    /// the size and date the library has. A scan
+    /// refreshes both, so they say what is there, never what was.
+    pub(crate) fn files_known_in_folder(
+        &self,
+        folder: &Path,
+        limit: usize,
+    ) -> Result<Vec<crate::confirmed_folders::KnownFile>> {
+        let mut prefix = folder.as_os_str().as_bytes().to_vec();
+        if prefix.last() != Some(&b'/') {
+            prefix.push(b'/');
+        }
+        let length = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT CAST(absolute_path_cached AS BLOB), size_bytes, \
+                 modified_time_unix_seconds FROM archives \
+                 WHERE last_verified_missing_at IS NULL \
+                 AND substr(CAST(absolute_path_cached AS BLOB), 1, ?1) = ?2 \
+                 AND size_bytes IS NOT NULL \
+                 AND modified_time_unix_seconds IS NOT NULL ORDER BY id",
+            )
+            .map_err(|error| db_error("failed to prepare the files of a folder", error))?;
+        let rows = statement
+            .query_map(params![length, prefix], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .and_then(Iterator::collect::<std::result::Result<Vec<_>, _>>)
+            .map_err(|error| db_error("failed to read the files of a folder", error))?;
+        let step = rows.len().div_ceil(limit.max(1)).max(1);
+        Ok(rows
+            .into_iter()
+            .step_by(step)
+            .filter_map(|(path, size, modified_unix)| {
+                Some(crate::confirmed_folders::KnownFile {
+                    relative: PathBuf::from(std::ffi::OsString::from_vec(
+                        path[prefix.len()..].to_vec(),
+                    )),
+                    size: u64::try_from(size).ok()?,
+                    modified_unix,
+                })
+            })
+            .collect())
+    }
+
     /// [`Self::games_in_folder`], with games marked missing too.
     pub fn games_in_folder_with_missing(&self, folder: &Path) -> Result<Vec<FolderGame>> {
         let mut prefix = folder.as_os_str().as_bytes().to_vec();

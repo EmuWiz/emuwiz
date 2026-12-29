@@ -69,6 +69,10 @@ const ROWS: &[Row] = &[
         systems: &["Microsoft MSX2"],
     },
     Row {
+        platform: "MSX turboR",
+        systems: &["MSX TurboR"],
+    },
+    Row {
         platform: "NEC PC-8801",
         systems: &["NEC PC-8801"],
     },

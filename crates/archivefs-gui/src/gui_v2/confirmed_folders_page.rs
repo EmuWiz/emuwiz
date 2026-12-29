@@ -574,11 +574,35 @@ Next, identify your games so EmuWiz can check them against trusted catalogues.";
 pub(super) fn state_text(state: RuleState) -> &'static str {
     match state {
         RuleState::Active => "In use",
-        RuleState::OtherStorage => {
-            "Not in use: a different drive or share is at this path now. Confirm it again if it is the right one."
-        }
-        RuleState::Away => "Not in use: the folder cannot be reached now",
+        _ => "Not in use now",
     }
+}
+
+/// Why a confirmed folder is not in use, and what its buttons do. Shown in
+/// full on the card, never only in the chip.
+pub(super) fn not_in_use_text(state: RuleState, platform: &str, by_name: bool) -> Option<String> {
+    let why = match state {
+        RuleState::Active => return None,
+        RuleState::Away => {
+            return Some(
+                "The folder cannot be reached now: its drive or mounted archive is not connected, or the folder was moved or renamed. It is used again by itself when it is back at this place."
+                    .into(),
+            );
+        }
+        RuleState::OtherStorage => {
+            "Another drive or share is at this place now, not the one that was there before."
+        }
+        RuleState::Replaced => {
+            "The drive is the same, but another folder is at this place now: the first one was moved, or made again under the same name."
+        }
+        RuleState::Renumbered => {
+            "This folder is inside a mounted archive, or on a drive that gets a new number each time it is connected, so after a restart it no longer looks the same. It does not mean that anything is wrong, but EmuWiz cannot prove that it is the same folder. For a mounted archive, a confirmation made now also remembers the archive, so that EmuWiz can know it again by itself."
+        }
+    };
+    let undo = if by_name { "Remove" } else { "Undo" };
+    Some(format!(
+        "{why} \u{201c}Confirm again here\u{201d} says that the folder there now holds {platform} games, and they play without asking again. \u{201c}{undo}\u{201d} forgets it, and each game gets back the system EmuWiz had before. Neither changes a game file or a catalogue check."
+    ))
 }
 
 /// The activity of reading this page.
@@ -1142,6 +1166,14 @@ impl App {
                         Chip::Attention
                     };
                     page_kit::status_chip(ui, state_text(*rule_state), tone);
+                    if let Some(why) = not_in_use_text(
+                        *rule_state,
+                        archivefs_core::platform::display_name_for(&rule.platform),
+                        rule.by_name,
+                    ) {
+                        ui.label(rule.folder.display().to_string());
+                        ui.label(why);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
@@ -1157,7 +1189,7 @@ impl App {
                         {
                             action = Some(FolderAction::Undo(vec![rule.folder.clone()]));
                         }
-                        if *rule_state == RuleState::OtherStorage
+                        if !matches!(rule_state, RuleState::Active | RuleState::Away)
                             && ui
                                 .add_enabled(!busy, egui::Button::new("Confirm again here"))
                                 .clicked()
@@ -1501,6 +1533,13 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
             )
             .on_hover_text(folder.folder.display().to_string());
             ui.label(unsystemed_summary(folder));
+            let named: &[&'static str] = match &folder.disks_say {
+                Some(says) => {
+                    ui.label(disks_say_text(says));
+                    &says.systems
+                }
+                None => &[],
+            };
             if folder
                 .reach
                 .is_some_and(|reach| reach != folders::Reach::Reachable)
@@ -1514,7 +1553,7 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
                     let label = kind_label(kind.extension.as_deref(), kind.games);
                     ui.horizontal_wrapped(|ui| {
                     ui.label(&label);
-                    system_list(ui, &key, &kind.systems, None, picked);
+                    system_list(ui, &key, &kind.systems, None, named, picked);
                     let chosen = picked.get(&key).cloned();
                     if ui
                         .add_enabled(
@@ -1537,6 +1576,7 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
                         &key,
                         &folder.together,
                         folder.suggested.as_deref(),
+                        named,
                         picked,
                     );
                 });
@@ -1644,6 +1684,33 @@ const UNSYSTEMED_INTRO: &str = "EmuWiz could not tell which system these games a
 const MIXED_TEXT: &str = "This folder holds several kinds of games that no single system shares, so choose for each kind.";
 
 /// What is in the folder, in a sentence.
+/// What the disks themselves name, and why EmuWiz still asks.
+fn disks_say_text(says: &archivefs_core::disk_system_names::FolderSays) -> String {
+    let names: Vec<&str> = says
+        .systems
+        .iter()
+        .map(|id| archivefs_core::platform::display_name_for(id))
+        .collect();
+    let of = if says.said == says.read {
+        String::new()
+    } else {
+        format!(" of the {} looked at", says.read)
+    };
+    let say = if says.said == 1 {
+        format!("1 disk{of} says it is for")
+    } else {
+        format!("{} disks{of} say they are for", says.said)
+    };
+    match names.as_slice() {
+        [one] => format!("{say} {one}. Choose it below if that is right."),
+        [first @ .., last] => format!(
+            "{say} {} or {last}. A disk cannot say which of these is right, so EmuWiz asks you.",
+            first.join(", ")
+        ),
+        [] => String::new(),
+    }
+}
+
 fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
     let kinds: Vec<String> = folder
         .kinds
@@ -1686,6 +1753,7 @@ fn system_list(
     key: &(PathBuf, Option<String>),
     systems: &[&'static str],
     suggested: Option<&str>,
+    named: &[&'static str],
     picked: &mut std::collections::HashMap<(PathBuf, Option<String>), String>,
 ) {
     let current = picked.get(key).cloned();
@@ -1696,7 +1764,9 @@ fn system_list(
     egui::ComboBox::from_id_salt(("unsystemed", &key.0, &key.1))
         .selected_text(shown)
         .show_ui(ui, |ui| {
+            // What the disks themselves name comes before the rest.
             let mut ordered: Vec<&str> = systems.to_vec();
+            ordered.sort_by_key(|id| !named.contains(id));
             if let Some(first) = suggested.filter(|first| ordered.contains(first)) {
                 ordered.retain(|id| *id != first);
                 ordered.insert(0, first);
@@ -1828,6 +1898,25 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_disks_for_two_systems_says_which_and_why_it_asks() {
+        let says = |systems: &[&'static str], read, said| {
+            disks_say_text(&archivefs_core::disk_system_names::FolderSays {
+                systems: systems.to_vec(),
+                read,
+                said,
+            })
+        };
+        assert_eq!(
+            says(&["Amiga", "AtariST"], 5, 5),
+            "5 disks say they are for Commodore Amiga or Atari ST. A disk cannot say which of these is right, so EmuWiz asks you."
+        );
+        assert_eq!(
+            says(&["MSX", "MSX2", "MSX turboR"], 2, 1),
+            "1 disk of the 2 looked at says it is for MSX, MSX2 or MSX turbo R. A disk cannot say which of these is right, so EmuWiz asks you."
+        );
+    }
+
+    #[test]
     fn the_first_number_is_only_the_games_without_any_system() {
         let folder = |games, guessed| UnsystemedFolder {
             folder: "/home/user/games/Disks".into(),
@@ -1841,6 +1930,7 @@ mod tests {
             }],
             together: Vec::new(),
             suggested: None,
+            disks_say: None,
             reach: None,
         };
         let says = |games, guessed| unsystemed_summary(&folder(games, guessed));
@@ -2042,7 +2132,28 @@ mod tests {
             "{note}"
         );
         assert!(!note.to_lowercase().contains("verified"), "{note}");
-        assert!(state_text(RuleState::OtherStorage).contains("different drive"));
+        // Each reason has its own words, and says what the buttons do.
+        let says = |state| not_in_use_text(state, "Sharp X68000", false).unwrap();
+        assert!(says(RuleState::OtherStorage).starts_with("Another drive or share"));
+        assert!(says(RuleState::Replaced).starts_with("The drive is the same"));
+        assert!(says(RuleState::Renumbered).contains("mounted archive"));
+        assert!(says(RuleState::Away).contains("not connected"));
+        for state in [
+            RuleState::OtherStorage,
+            RuleState::Replaced,
+            RuleState::Renumbered,
+        ] {
+            let text = says(state);
+            for part in [
+                "Confirm again here",
+                "Sharp X68000 games",
+                "Undo",
+                "Neither changes a game file",
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+        assert_eq!(not_in_use_text(RuleState::Active, "MSX", false), None);
     }
 }
 

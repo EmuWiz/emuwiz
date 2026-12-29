@@ -56,11 +56,18 @@ pub struct UnsystemedFolder {
     pub together: Vec<&'static str>,
     /// The one system every guess agrees on, to offer first.
     pub suggested: Option<String>,
+    /// What the disks themselves say they are for, read from their first bytes
+    /// for the same folders whose reach is asked. Only a help for the choice.
+    pub disks_say: Option<crate::disk_system_names::FolderSays>,
     /// Whether the folder can be reached now. Asked only for the folders a
     /// page can show first (a network drive can be slow to answer); `None`
     /// for the rest, which the worker checks again when asked to act.
     pub reach: Option<Reach>,
 }
+
+/// No more disks are looked into once this has passed, so a slow drive never
+/// holds the page up for a hint.
+const DISKS_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Folders whose reach is asked; the rest are left unasked.
 pub const REACH_ASKED: usize = 60;
@@ -158,6 +165,7 @@ pub fn unsystemed_folders(
     let mut listed: Vec<(PathBuf, Vec<Entry>)> = by_folder.into_iter().collect();
     listed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     let mut out = Vec::new();
+    let mut disks_took = std::time::Duration::ZERO;
     for (position, (folder, games)) in listed.into_iter().enumerate() {
         let mut kinds: BTreeMap<Option<String>, Kind> = BTreeMap::new();
         let mut guesses: Vec<String> = Vec::new();
@@ -223,8 +231,22 @@ pub fn unsystemed_folders(
                 id
             })
         });
+        let reach = (position < REACH_ASKED).then(|| folders::reach(prober, &folder));
+        let began = std::time::Instant::now();
+        let disks_say = (reach == Some(Reach::Reachable) && disks_took < DISKS_TIME)
+            .then(|| {
+                crate::disk_system_names::folder_says(
+                    kinds
+                        .iter()
+                        .filter(|kind| matches!(kind.extension.as_deref(), Some(".ipf" | ".dsk")))
+                        .flat_map(|kind| kind.paths.iter().map(PathBuf::as_path)),
+                )
+            })
+            .flatten();
+        disks_took += began.elapsed();
         out.push(UnsystemedFolder {
-            reach: (position < REACH_ASKED).then(|| folders::reach(prober, &folder)),
+            disks_say,
+            reach,
             folder,
             games: games.len(),
             guessed,
@@ -310,6 +332,8 @@ pub fn confirm_effect(
             binding: None,
             confirmed_at_unix: 0,
             by_name: false,
+            contents: Vec::new(),
+            archives: Vec::new(),
         });
     }
     let mut effect = ConfirmEffect::default();
@@ -484,7 +508,8 @@ mod prefix_tests {
             starts("commodore-cdtv-champion-collection").as_deref(),
             Some("Commodore CDTV")
         );
-        assert_eq!(starts("msx-turbo").as_deref(), Some("MSX"));
+        assert_eq!(starts("msx-turbo").as_deref(), Some("MSX turboR"));
+        assert_eq!(starts("msx-collection").as_deref(), Some("MSX"));
     }
 
     #[test]
@@ -500,7 +525,9 @@ mod prefix_tests {
         assert_eq!(starts("amiga-cd32-cdtv-mix"), None);
         assert_eq!(starts("pc-88-pc-98-collection"), None);
         // One system named twice is still clear.
-        assert_eq!(starts("msx-msx-turbo").as_deref(), Some("MSX"));
+        assert_eq!(starts("msx-msx-games").as_deref(), Some("MSX"));
+        // The MSX and the turbo R are two systems.
+        assert_eq!(starts("msx-msx-turbo"), None);
         assert_eq!(starts("cdtv-games").as_deref(), Some("Commodore CDTV"));
     }
 }
