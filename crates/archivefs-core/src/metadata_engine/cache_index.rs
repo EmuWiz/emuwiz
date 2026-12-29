@@ -635,7 +635,7 @@ mod tests {
         let engine = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let cache = AssetCache::new(engine.path());
-        let mut add = |name: &str, provider: Provider, region: Option<&str>, byte: u8| {
+        let add = |name: &str, provider: Provider, region: Option<&str>, byte: u8| {
             let path = elsewhere.path().join(name);
             write(&path, &png(byte));
             let mut artwork = local("a", AssetKind::CoverFront, provider, path.clone());
