@@ -372,6 +372,12 @@ impl State {
         !self.relink_reported.load(Ordering::Relaxed) && self.born.elapsed() < CARRY_OVER_WAIT
     }
 
+    /// A start whose carry-over has not reported yet (tests start as reported).
+    #[cfg(test)]
+    pub(super) fn carry_over_running(&self) {
+        self.relink_reported.store(false, Ordering::Relaxed);
+    }
+
     /// The flag a count sets when it moved saved results (test seam too).
     #[cfg(test)]
     pub(super) fn results_moved_flag(&self) -> Arc<AtomicBool> {

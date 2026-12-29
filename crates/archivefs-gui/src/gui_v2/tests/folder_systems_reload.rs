@@ -449,6 +449,7 @@ fn a_library_read_that_meets_the_carry_over_writer_waits_instead_of_failing() {
         app.backend = Backend::with_channels(requests, events);
         app.loaded = false;
         app.load_job = Some(21);
+        app.auto_identify.carry_over_running();
         assert!(
             app.auto_identify.carrying_over(),
             "a fresh start carries over"
