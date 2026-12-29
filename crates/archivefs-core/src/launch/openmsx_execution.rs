@@ -160,11 +160,14 @@ pub fn preflight_openmsx_launch(
         .selected_content_path
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected_extension))
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case(expected_extension)
+                || extension.eq_ignore_ascii_case("rom")
+        })
     {
         return Err(error(
             OpenMsxLaunchPreflightErrorKind::ContentFormatUnsupported,
-            format!("only direct .{expected_extension} cartridges are supported"),
+            format!("only direct .{expected_extension} or .rom cartridges are supported"),
         ));
     }
     if crate::archive_kind(&request.selected_content_path).is_some_and(|kind| kind.is_mount_input())

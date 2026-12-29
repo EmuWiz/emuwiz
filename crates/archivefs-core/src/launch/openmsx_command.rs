@@ -1,8 +1,9 @@
 //! Read-only openMSX cartridge command planning.
 //!
-//! Only canonical MSX `.mx1` and MSX2 `.mx2` cartridges are accepted. The
-//! machine profile is explicit and deterministic; generic `.rom`, disk, and
-//! cassette inputs are refused.
+//! Loose cartridge files are accepted: canonical MSX `.mx1` / MSX2 `.mx2`, and
+//! plain `.rom` (what the dumps of an MSX collection usually are; the cartridge
+//! mapper is left to openMSX's own database). The machine profile is explicit
+//! and deterministic; disk and cassette inputs are refused.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -26,10 +27,12 @@ pub struct OpenMsxCommandPlan {
     pub blockers: Vec<LaunchBlocker>,
 }
 
-fn extension(path: &Path, expected: &str) -> bool {
+/// Whether `path` is a cartridge file for the platform whose canonical
+/// extension is `canonical`: that extension, or a plain `.rom`.
+pub(crate) fn cartridge_extension(path: &Path, canonical: &str) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(expected))
+        .is_some_and(|e| e.eq_ignore_ascii_case(canonical) || e.eq_ignore_ascii_case("rom"))
 }
 
 pub fn build_openmsx_command_plan(
@@ -113,11 +116,11 @@ pub fn build_openmsx_command_plan(
         };
     };
     if let Some((expected_ext, _)) = expected_ext
-        && !extension(&content, expected_ext)
+        && !cartridge_extension(&content, expected_ext)
     {
         blockers.push(LaunchBlocker::new(
             LaunchBlockerKind::OpenMsxContentFormatUnsupported,
-            format!("only .{expected_ext} is accepted for {platform}"),
+            format!("only .{expected_ext} or .rom is accepted for {platform}"),
         ));
     }
     let Some(profile_path) = profile_path.clone() else {
@@ -220,9 +223,20 @@ mod tests {
         assert_eq!(c.arguments, expected);
     }
     #[test]
-    fn generic_rom_and_mismatched_extensions_refuse() {
+    fn a_plain_rom_is_started_with_the_platforms_machine() {
+        for (platform, machine) in [("MSX", "C-BIOS_MSX1"), ("MSX2", "C-BIOS_MSX2")] {
+            let c = build_openmsx_command_plan(
+                &id(platform),
+                &candidate("/rom/Game (Japan).ROM", "/usr/bin/openmsx"),
+            )
+            .command
+            .unwrap();
+            assert_eq!(c.machine, machine);
+        }
+    }
+    #[test]
+    fn mismatched_and_non_cartridge_extensions_refuse() {
         for (platform, path) in [
-            ("MSX", "/rom/game.rom"),
             ("MSX2", "/rom/game.mx1"),
             ("MSX", "/rom/game.dsk"),
             ("MSX2", "/rom/game.cas"),
