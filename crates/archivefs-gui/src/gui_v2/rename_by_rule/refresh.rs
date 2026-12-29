@@ -313,6 +313,7 @@ impl RuleState {
                     with_folder,
                     &theirs,
                     &mut |made| {
+                        super::titles::read_package_kinds(&made);
                         let _ = rows.send(Msg::Rows(made));
                     },
                 );

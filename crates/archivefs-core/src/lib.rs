@@ -626,6 +626,7 @@ pub mod psp_pbp_evidence;
 
 /// Pure, read-only PS3 boot/layout evidence (`PS3_GAME/` + `PARAM.SFO` +
 /// SELF magic).
+pub mod package_kind;
 pub mod ps3_boot_evidence;
 
 /// Pure, read-only PS4 extracted-game layout evidence (`sce_sys/param.sfo`

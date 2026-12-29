@@ -965,6 +965,7 @@ impl RuleState {
                         with_folder,
                         Some(&control),
                         &mut |chunk| {
+                            titles::read_package_kinds(&chunk);
                             let _ = sender.send(PreviewMsg::Rows(chunk));
                         },
                     );
