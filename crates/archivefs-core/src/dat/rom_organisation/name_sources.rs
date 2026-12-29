@@ -125,14 +125,16 @@ impl NameSource {
             }
         };
         let new = new.trim().to_owned();
-        // A rule over many games keeps a Switch update or DLC recognisable; a
+        // A rule over many games keeps an update or DLC recognisable; a
         // name typed for one game is used as it was typed.
-        let new =
-            if !matches!(self, Self::Typed(_)) && super::switch_kind::is_switch(input.platform) {
-                super::switch_kind::keep_kind(&stem, new)
-            } else {
-                new
-            };
+        let new = if !matches!(self, Self::Typed(_))
+            && (super::switch_kind::is_switch(input.platform)
+                || super::switch_kind::is_wii_u(input.platform))
+        {
+            super::switch_kind::keep_kind(&stem, new)
+        } else {
+            new
+        };
         if new == stem {
             return Ok(None);
         }

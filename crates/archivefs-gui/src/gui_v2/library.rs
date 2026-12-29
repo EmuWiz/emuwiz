@@ -522,10 +522,10 @@ impl Game {
         self.marked(clean_title(&self.title, &self.platform))
     }
 
-    /// Whether it is counted as a game: not a Switch update or DLC (by the
+    /// Whether it is counted as a game: not a Switch or Wii U update or DLC (by the
     /// title ID in its file name), which is listed but in no number of games.
     pub(super) fn counts_as_a_game(&self) -> bool {
-        self.platform != "Switch"
+        !matches!(self.platform.as_str(), "Switch" | "WiiU")
             || switch_kind::counts_as_a_game(&self.archive.absolute_path, Some(&self.platform))
     }
 
@@ -535,8 +535,7 @@ impl Game {
         if self.counts_as_a_game() {
             return title;
         }
-        let name = self.archive.absolute_path.file_name();
-        match name.and_then(|name| switch_kind::kind_in_name(&name.to_string_lossy())) {
+        match switch_kind::kind_of(&self.archive.absolute_path, Some(&self.platform)) {
             Some(switch_kind::SwitchKind::Update) => format!("{title} \u{b7} Update"),
             _ => format!("{title} \u{b7} DLC"),
         }
@@ -901,6 +900,10 @@ pub(super) struct Library {
     /// Updates and DLC, by system: `(in the lists, left out as missing)`.
     /// Listed, but in no number of games ([`Game::counts_as_a_game`]).
     pub(super) updates_and_dlc: BTreeMap<String, (usize, usize)>,
+    /// Wii U updates and DLC whose game is in the library, each with that
+    /// game (indexes of [`Self::games`]): shown on the game's page, and in a
+    /// list only when the game is not in it.
+    pub(super) under_game: BTreeMap<usize, usize>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
     /// Folders whose storage or contents are not there, and how many games
@@ -1124,6 +1127,7 @@ impl Library {
 
     /// Worked out where storage is set, never per frame.
     fn recount_updates_and_dlc(&mut self) {
+        self.find_games_of_updates_and_dlc();
         self.updates_and_dlc.clear();
         for game in self.games.iter().filter(|game| !game.counts_as_a_game()) {
             let of = self
@@ -1136,6 +1140,59 @@ impl Library {
                 of.0 += 1;
             }
         }
+    }
+
+    fn find_games_of_updates_and_dlc(&mut self) {
+        self.under_game.clear();
+        let title = |game: &Game| {
+            switch_kind::wii_u_title(&game.archive.absolute_path, &game.platform)
+                .filter(|_| game.platform == "WiiU")
+        };
+        let mut bases = HashMap::new();
+        for (at, game) in self.games.iter().enumerate() {
+            if let Some((switch_kind::SwitchKind::Base, half)) = title(game)
+                && !game.may_be_missing()
+            {
+                bases.entry(half).or_insert(at);
+            }
+        }
+        if bases.is_empty() {
+            return;
+        }
+        for (at, game) in self.games.iter().enumerate() {
+            if let Some((switch_kind::SwitchKind::Update | switch_kind::SwitchKind::Dlc, half)) =
+                title(game)
+                && let Some(base) = bases.get(&half)
+            {
+                self.under_game.insert(at, *base);
+            }
+        }
+    }
+
+    /// The updates and DLC of the game at `base`.
+    pub(super) fn updates_and_dlc_of(&self, base: usize) -> impl Iterator<Item = &Game> {
+        self.under_game
+            .iter()
+            .filter(move |(_, of)| **of == base)
+            .filter_map(|(at, _)| self.games.get(*at))
+    }
+
+    /// `rows` without the updates and DLC whose game is among them.
+    pub(super) fn with_updates_under_their_game(&self, rows: &[usize]) -> Vec<usize> {
+        let bases: std::collections::HashSet<usize> = self.under_game.values().copied().collect();
+        let listed: std::collections::HashSet<usize> = rows
+            .iter()
+            .copied()
+            .filter(|at| bases.contains(at))
+            .collect();
+        rows.iter()
+            .copied()
+            .filter(|at| {
+                self.under_game
+                    .get(at)
+                    .is_none_or(|base| !listed.contains(base))
+            })
+            .collect()
     }
 
     /// How many updates and DLC a list of `system` (of all: `None`) has beside
