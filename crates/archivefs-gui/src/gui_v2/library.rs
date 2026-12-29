@@ -2439,6 +2439,8 @@ pub(super) struct Detail {
     pub technical: String,
     /// Region and catalogue from a saved exact DAT match of this same file.
     pub dat_region: Option<(String, String)>,
+    /// Which kind of Amiga disk image a ZIP holds, read from the ZIP.
+    pub disk_format: Option<archivefs_core::amiga_disk_format::DiskFormat>,
 }
 
 impl Detail {
