@@ -18,6 +18,7 @@ use crate::{
     multidisc_launch_view::{DiscGuidance, MultiDiscLaunchContext},
     ui::theme,
 };
+use archivefs_core::identity_source::whdload::names::{NAMED_FROM_WHDLOAD_DATA, WhdloadName};
 use archivefs_core::{
     ArchiveKind, MANUAL_PLATFORM_SOURCE,
     media_set::{MediaRecord, index_media, resolve_index},
@@ -40,6 +41,8 @@ pub(super) struct Fact {
     pub value: String,
     pub note: Option<String>,
     pub tone: Tone,
+    /// The shared explanation of the format, shown when asked for.
+    pub about: Option<String>,
 }
 
 /// The evidence available right now. `None` means "not known yet".
@@ -55,6 +58,9 @@ pub(super) struct Sources<'a> {
     pub dat_region: Option<(&'a str, &'a str)>,
     /// That match still holds against the current catalogue.
     pub dat_current: bool,
+    /// What the WHDLoad name list says this install is called, when it has an
+    /// entry for exactly this name. A name from a list, never verification.
+    pub whdload: Option<&'a WhdloadName>,
     pub discs: Option<&'a str>,
     /// The copy the launch check names, when known exactly (else the row
     /// names the copy and says nothing about who chose it).
@@ -228,15 +234,28 @@ pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
     let mut rows = vec![
         system(game, sources),
         region(game, sources),
-        format(game),
+        format(game, sources),
         size(game),
     ];
+    if let Some(package) = sources.detail.and_then(|detail| detail.package.as_ref()) {
+        rows.push(ps4_package(package));
+    }
     rows.push(availability(game, sources));
     if !game.is_preservation_only() {
         rows.push(emulator(sources));
     }
     if let Some(discs) = sources.discs {
         rows.push(plain("Discs", discs.to_string(), None));
+    }
+    if let Some(named) = sources.whdload {
+        rows.push(plain(
+            "Named as",
+            named.line(),
+            Some(format!(
+                "{NAMED_FROM_WHDLOAD_DATA}. EmuWiz did not compare the file's contents, and \
+                 this does not change the game's system or file name."
+            )),
+        ));
     }
     rows
 }
@@ -247,6 +266,7 @@ fn plain(label: &'static str, value: String, note: Option<String>) -> Fact {
         value,
         note,
         tone: Tone::Plain,
+        about: None,
     }
 }
 
@@ -398,7 +418,15 @@ fn is_index_file(game: &Game) -> bool {
     extension(game).is_some_and(|extension| matches!(extension.as_str(), "CUE" | "GDI" | "M3U"))
 }
 
-fn format(game: &Game) -> Fact {
+fn format(game: &Game, sources: Sources<'_>) -> Fact {
+    if let Some(detail) = sources.detail
+        && let Some(found) = &detail.disk_format
+    {
+        return Fact {
+            about: detail.format_about.clone(),
+            ..plain("File format", found.line(), None)
+        };
+    }
     let kind = media_kind_label(&game.archive.archive_kind);
     let value = match (extension(game), kind) {
         (Some(extension), "ZIP" | "7z" | "RAR" | "LHA" | "Media") => extension,
@@ -425,6 +453,29 @@ fn size(game: &Game) -> Fact {
     )
 }
 
+/// What a PlayStation 4 package says about itself.
+fn ps4_package(package: &archivefs_core::ps4_package::Ps4PackageFacts) -> Fact {
+    let mut parts: Vec<String> = package.title.iter().cloned().collect();
+    parts.extend(package.version.iter().map(|v| format!("version {v}")));
+    parts.extend(package.title_id.iter().cloned());
+    let value = if parts.is_empty() {
+        "The package does not name its game".to_owned()
+    } else {
+        parts.join(" · ")
+    };
+    let system = package.needs_system.as_ref();
+    let system = system.map(|v| format!(". Made for system software {v} or later"));
+    plain(
+        "Package",
+        value,
+        Some(format!(
+            "{}{}",
+            package.kind.words(),
+            system.unwrap_or_default()
+        )),
+    )
+}
+
 fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     let scope = is_index_file(game)
         .then(|| "This index file only. Can I play it? checks the files it lists.".to_string());
@@ -433,6 +484,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: value.to_string(),
         note,
         tone: Tone::Warning,
+        about: None,
     };
     let Some(detail) = sources.detail else {
         return if sources.detail_failed {
@@ -456,6 +508,15 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
             )),
         );
     }
+    if !detail.missing_files.is_empty() {
+        return warning(
+            "Incomplete game folder",
+            Some(format!(
+                "Missing or empty: {}. Install the game again from its package.",
+                detail.missing_files.join("; ")
+            )),
+        );
+    }
     if is_folder(game) {
         // A folder's own size and date say nothing about the files inside.
         return plain("File", "Folder found".into(), None);
@@ -468,6 +529,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: "Found, unchanged since the last scan".to_string(),
         note: scope,
         tone: Tone::Good,
+        about: None,
     }
 }
 
@@ -688,6 +750,13 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
                             egui::Label::new(RichText::new(note).small().color(theme::muted(ui)))
                                 .wrap(),
                         );
+                    }
+                    if let Some(about) = &row.about {
+                        egui::CollapsingHeader::new("About this format")
+                            .id_salt(("v2_format_about", game.archive.id))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(about.trim_end()).wrap());
+                            });
                     }
                 });
                 ui.end_row();

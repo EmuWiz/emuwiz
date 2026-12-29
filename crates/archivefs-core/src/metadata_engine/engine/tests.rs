@@ -113,6 +113,11 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let mut policy = ProviderPolicy::default();
         policy.set_order_from_slugs(order).unwrap();
+        // These tests are about the engine, not the person's agreement; the
+        // agreement itself is tested in `provider_registry`.
+        for provider in super::super::policy::SCRAPE_PROVIDERS {
+            policy.set_consent(provider, true);
+        }
         Self {
             store: MetadataStore::new(root.path()),
             assets: AssetCache::new(root.path()),
@@ -722,6 +727,40 @@ fn artwork_already_on_disk_or_chosen_by_the_user_is_not_fetched() {
         .scrape_game(&evidence, &KnownFacts::default(), &request, 100, None)
         .unwrap();
     assert_eq!(provider.calls(), 0);
+}
+
+#[test]
+fn no_request_is_made_for_a_picture_a_local_source_already_supplies() {
+    use super::super::cache_index::LocalArtwork;
+    let fixture = Fixture::new(&["steamgriddb", "thegamesdb"]);
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER, |_| {
+        panic!("the cover is already held from a local source")
+    });
+    let other = Fake::new(Provider::TheGamesDb, &[], COVER, |_| {
+        panic!("the cover is already held from a local source")
+    });
+    let evidence = game("/games/local.sfc");
+    let front_end = fixture.root.path().join("front-end-cover.png");
+    std::fs::write(&front_end, test_png(7)).unwrap();
+    fixture
+        .assets
+        .adopt_local(LocalArtwork {
+            key: evidence.key.clone(),
+            kind: AssetKind::CoverFront,
+            region: None,
+            provider: Provider::Local,
+            path: front_end,
+        })
+        .unwrap();
+    let scraper = fixture.scraper(vec![&provider, &other]);
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    scraper
+        .scrape_game(&evidence, &KnownFacts::default(), &request, 100, None)
+        .unwrap();
+    assert_eq!((provider.calls(), other.calls()), (0, 0));
 }
 
 #[test]

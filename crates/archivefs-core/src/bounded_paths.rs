@@ -63,11 +63,7 @@ struct State {
 }
 
 /// How long a mount that did not answer is left alone before it is asked again.
-const LOOK_AGAIN_AFTER: Duration = if cfg!(test) {
-    Duration::from_millis(400)
-} else {
-    Duration::from_secs(30)
-};
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 thread_local! {
     /// Set on a gate's look threads: a look asked from inside a look runs
@@ -418,6 +414,8 @@ pub struct PathGate {
     storage: StorageMap,
     wait: Duration,
     budget: Duration,
+    /// How long a mount that did not answer is left alone before it is asked again.
+    look_again_after: Duration,
     /// Local disks are bounded too, except the one named here (EmuWiz's own
     /// data); without it local disks are asked directly.
     bound_local: Option<Option<PathBuf>>,
@@ -454,12 +452,21 @@ impl PathGate {
             storage,
             wait,
             budget,
+            look_again_after: LOOK_AGAIN_AFTER,
             bound_local: None,
             state: Mutex::default(),
             noted: Mutex::default(),
             remembered: Mutex::default(),
             jobs_given_up: Mutex::default(),
         }
+    }
+
+    /// Asks a mount that did not answer again after this long instead of
+    /// after [`LOOK_AGAIN_AFTER`]: for a test's own clock only.
+    #[cfg(test)]
+    pub(crate) fn with_look_again_after(mut self, after: Duration) -> Self {
+        self.look_again_after = after;
+        self
     }
 
     /// The jobs ([`bounded_job`]) of this gate given up, by name, each once.
@@ -675,7 +682,7 @@ impl PathGate {
             if state
                 .set_aside_at
                 .get(&mount)
-                .is_some_and(|at| at.elapsed() >= LOOK_AGAIN_AFTER)
+                .is_some_and(|at| at.elapsed() >= self.look_again_after)
                 && !stuck(|mounts| mounts.contains(&mount))
             {
                 state.set_aside_at.remove(&mount);
@@ -1241,7 +1248,7 @@ mod tests {
     /// again: a drive that was only busy is not written off for good.
     #[test]
     fn a_mount_that_did_not_answer_is_looked_at_again_later() {
-        let gate = gate("/net-again-test", 100);
+        let gate = gate("/net-again-test", 100).with_look_again_after(Duration::from_millis(400));
         let file = Path::new("/net-again-test/a");
         assert_eq!(
             gate.ask(file, || std::thread::sleep(Duration::from_millis(300))),

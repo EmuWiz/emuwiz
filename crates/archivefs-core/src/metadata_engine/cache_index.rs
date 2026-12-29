@@ -412,6 +412,22 @@ impl AssetCache {
         Ok(entry)
     }
 
+    /// How many games have a stored picture of each kind from each provider
+    /// (entries recorded; a file that has since gone is not checked here).
+    pub fn coverage(&self) -> BTreeMap<(Provider, AssetKind), u32> {
+        let mut counts = BTreeMap::new();
+        let _ = self.with_memo(|memo| {
+            for entries in memo.by_game.values() {
+                for entry in entries {
+                    if !entry.removed {
+                        *counts.entry((entry.provider, entry.kind)).or_insert(0) += 1;
+                    }
+                }
+            }
+        });
+        counts
+    }
+
     /// Removes an entry from the cache. A file the cache downloaded (inside
     /// the cache folder) is deleted; a picture adopted by reference is only
     /// forgotten, and its file is never touched.
@@ -619,7 +635,7 @@ mod tests {
         let engine = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let cache = AssetCache::new(engine.path());
-        let mut add = |name: &str, provider: Provider, region: Option<&str>, byte: u8| {
+        let add = |name: &str, provider: Provider, region: Option<&str>, byte: u8| {
             let path = elsewhere.path().join(name);
             write(&path, &png(byte));
             let mut artwork = local("a", AssetKind::CoverFront, provider, path.clone());

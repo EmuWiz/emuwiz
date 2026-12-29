@@ -470,6 +470,7 @@ impl ScreenScraperPageState {
         self.status
     }
 
+    #[cfg(test)]
     pub(crate) fn last_success_unix_seconds(&self) -> Option<u64> {
         self.last_success_unix_seconds
     }
@@ -797,7 +798,7 @@ pub(crate) fn show_screen_scraper_settings(
     widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.heading("ScreenScraper");
-            widgets::status_badge(ui, &state.status_text(), state.status.tone());
+            widgets::status_badge(ui, state.status_text(), state.status.tone());
         });
         ui.label(
             "Optional online metadata enrichment for titles, descriptions, release information, and media references. EmuWiz identity remains independent.",

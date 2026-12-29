@@ -158,6 +158,7 @@ mod tosec_disk_identity;
 pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
+pub(crate) use dat_current::OtherCatalogueNames;
 #[cfg(test)]
 pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
@@ -4615,6 +4616,9 @@ pub struct ScanPersistSummary {
     /// this is in-memory detail for the caller of *this* scan only, exactly
     /// like `folder_errors`/`platform_assignment_warnings` above.
     pub skipped_files: Vec<crate::SkippedFile>,
+    /// Zipped Amiga system ROMs seen this run: firmware, neither games nor
+    /// skipped files.
+    pub amiga_system_roms: usize,
     /// One plain sentence when an arcade folder was scanned but its games
     /// could not be checked against the MAME catalogue this time (catalogue
     /// file missing or unusable, DAT settings unreadable). The scan itself
@@ -6898,6 +6902,29 @@ impl Database {
             .query_map([folder.id], |row| {
                 let path = OsString::from_vec(row.get(0)?);
                 Ok((folder.path.join(path), row.get(1)?))
+            })
+            .map_err(failed)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(failed)
+    }
+
+    /// The files inside the present source folders that a scan noted as this
+    /// kind of non-game (`scan_fingerprints.non_archive_kind`). Stored paths:
+    /// a file may be gone since.
+    pub(crate) fn scanned_non_archives_of_kind(&self, kind: &str) -> Result<Vec<PathBuf>> {
+        let failed = |error| db_error("failed to load the files a scan noted", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT folder.path, noted.relative_path FROM scan_fingerprints noted \
+                 JOIN source_folders folder ON folder.id = noted.source_folder_id \
+                 WHERE noted.non_archive_kind = ?1 AND folder.removed_from_config_at IS NULL",
+            )
+            .map_err(failed)?;
+        statement
+            .query_map([kind], |row| {
+                let folder = PathBuf::from(OsString::from_vec(row.get(0)?));
+                Ok(folder.join(OsString::from_vec(row.get(1)?)))
             })
             .map_err(failed)?
             .collect::<std::result::Result<_, _>>()
@@ -12834,6 +12861,7 @@ fn scan_and_persist_folders_transaction(
     let mut nested_mounts = Vec::new();
     let mut scummvm_report = ScummVmScanReport::default();
     let mut skipped_files: Vec<crate::SkippedFile> = Vec::new();
+    let mut amiga_system_roms = 0;
     let mut ingestion_stats = crate::ingestion::DiscoveryStats::default();
     let mut ingestion_skip_reasons = crate::ingestion::SkipReasonCounts::default();
     let mut ingestion_platform_counts: std::collections::BTreeMap<String, i64> =
@@ -13166,6 +13194,7 @@ fn scan_and_persist_folders_transaction(
         counts.skipped_unsupported_extension += discovery.skipped_unsupported_extension as i64;
         counts.skipped_ambiguous_platform += discovery.skipped_ambiguous_platform as i64;
         database.record_scan_skip_counts(scan_run_id, folder.id, &discovery.skip_reason_counts)?;
+        amiga_system_roms += discovery.amiga_system_roms;
         // Re-bounded across the whole multi-folder run, not just within one
         // folder's own `ArchiveScanDiscovery::skipped_files` (each of which
         // is already independently capped at `MAX_RETAINED_SKIPPED_FILES` -
@@ -13973,6 +14002,7 @@ fn scan_and_persist_folders_transaction(
         platform_assignment_warnings,
         preservation_fingerprint_warnings,
         skipped_files,
+        amiga_system_roms,
         arcade_check_note: None,
         ingestion_stats,
         ingestion_skip_reasons,
@@ -27074,6 +27104,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                also_listed_as: Vec::new(),
                 person_choice: None,
             }
         }
@@ -27102,6 +27133,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                also_listed_as: Vec::new(),
                 person_choice: None,
             }
         }

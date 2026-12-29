@@ -1,12 +1,16 @@
-//! Clean Up Library's "Review duplicate files" and "Potential storage
-//! savings" card: present game files that are copies of each other, read on
-//! a worker through [`archivefs_core::library_cleanup::duplicates`]. Review
-//! only: nothing here deletes, moves or merges a file or a record.
-use std::sync::Mutex;
+//! What EmuWiz knows about copies, in one place for the whole program: the six
+//! figures on Clean Up Library and on Duplicates come from one reading through
+//! [`archivefs_core::library_cleanup::duplicates`]. Presentation only: nothing
+//! here deletes, moves or merges a file or a record.
+use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, channel};
 
-use archivefs_core::library_cleanup::duplicates::{DuplicateFiles, DuplicateGroup};
+use archivefs_core::library_cleanup::duplicates::{
+    CopyEvidence, CopyKind, DuplicateFiles, find_duplicate_files,
+};
 use eframe::egui;
+
+use super::App;
 
 enum Look {
     NotStarted,
@@ -15,16 +19,26 @@ enum Look {
     Failed(String),
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look::NotStarted);
-
-/// Reads the duplicates again next time the card is drawn (after a clean-up
-/// or a scan changed the library).
-#[allow(dead_code)] // for the clean-up page to call after a clean-up; not wired yet
-pub(super) fn forget() {
-    *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = Look::NotStarted;
+thread_local! {
+    /// Only the interface thread draws or refreshes the figures.
+    static LOOK: RefCell<Look> = const { RefCell::new(Look::NotStarted) };
+    /// What the checks that read files found, and which results that was.
+    static EVIDENCE: RefCell<Option<(Seen, CopyEvidence)>> = const { RefCell::new(None) };
 }
 
+/// Identity of the results: the library shown, and each list by place and length.
+type Seen = [(usize, usize); 4];
+
 fn start() -> Look {
+    // A test never reads the library of the machine it runs on.
+    if cfg!(test) {
+        return Look::Found(DuplicateFiles::default());
+    }
+    let evidence = EVIDENCE.with_borrow(|held| {
+        held.as_ref()
+            .map(|(_, evidence)| evidence.clone())
+            .unwrap_or_default()
+    });
     let (sender, receiver) = channel();
     super::backend::spawn_worker(move || {
         let found = archivefs_core::default_database_path()
@@ -32,13 +46,66 @@ fn start() -> Look {
             .and_then(|path| {
                 archivefs_core::Database::open_read_only(path).map_err(|error| error.to_string())
             })
-            .and_then(|db| {
-                archivefs_core::library_cleanup::duplicates::find_duplicate_files(&db)
-                    .map_err(|error| error.to_string())
-            });
+            .and_then(|db| find_duplicate_files(&db, &evidence).map_err(|error| error.to_string()));
         let _ = sender.send(found);
     });
     Look::Reading(receiver)
+}
+
+impl App {
+    /// Hands the results of the checks to the shared figures when they, or the
+    /// library, are others than last time. Compared by place, so it costs
+    /// nothing on a frame where nothing changed.
+    pub(super) fn share_copy_evidence(&self) {
+        use archivefs_core::repair::GroupQuarantineReadiness as Ready;
+        fn at<T>(list: Option<&Vec<T>>) -> (usize, usize) {
+            list.map_or((0, 0), |list| (list.as_ptr() as usize, list.len()))
+        }
+        let exact = self.duplicate_report.as_ref().map(|r| &r.exact_groups);
+        let optical = self.equiv.optical.as_ref().map(|r| &r.groups);
+        let n64 = self.equiv.n64.as_ref().map(|r| &r.groups);
+        let seen = [
+            (std::sync::Arc::as_ptr(&self.library) as usize, 0),
+            at(exact),
+            at(optical),
+            at(n64),
+        ];
+        let first = EVIDENCE.with_borrow(Option::is_none);
+        if EVIDENCE.with_borrow(|held| held.as_ref().is_some_and(|(last, _)| *last == seen)) {
+            return;
+        }
+        let mut evidence = CopyEvidence {
+            compared: exact.is_some(),
+            ..CopyEvidence::default()
+        };
+        for group in exact.into_iter().flatten() {
+            let why = match &group.readiness {
+                Ready::Blocked(why) => Some(why.clone()),
+                _ => None,
+            };
+            let paths = group.members.iter().map(|m| m.path.clone()).collect();
+            evidence.identical.push((paths, why));
+        }
+        let forms = optical
+            .into_iter()
+            .flatten()
+            .map(|group| (&group.preferred, &group.quarantine_candidates))
+            .chain(
+                n64.into_iter()
+                    .flatten()
+                    .map(|group| (&group.preferred, &group.quarantine_candidates)),
+            );
+        for (preferred, others) in forms {
+            evidence
+                .disc_forms
+                .push(std::iter::once(preferred).chain(others).cloned().collect());
+        }
+        EVIDENCE.set(Some((seen, evidence)));
+        // Nothing was read yet with older results the first time.
+        if !first {
+            LOOK.set(Look::NotStarted);
+        }
+    }
 }
 
 /// "1.2 GB" style sizes.
@@ -85,48 +152,59 @@ pub(super) fn size_words(bytes: u64) -> String {
     }
 }
 
-/// The savings sentence: proven and unproven apart, always as potential.
-pub(super) fn savings_sentence(found: &DuplicateFiles) -> String {
-    let proven = found.proven_extra_files();
-    let unproven = found.unproven_extra_files();
-    format!(
-        "Potential storage savings: {} in {proven} proven extra cop{} (the same checked game data), \
-         and {} in {unproven} unproven one{} (same file name and size only, not checked). \
-         Nothing is deleted from here.",
-        size_words(found.proven_extra_bytes()),
-        if proven == 1 { "y" } else { "ies" },
-        size_words(found.unproven_extra_bytes()),
-        if unproven == 1 { "" } else { "s" },
-    )
+/// One kind's figure in words.
+pub(super) fn figure_line(found: &DuplicateFiles, kind: CopyKind) -> String {
+    let figure = found.figure(kind);
+    if kind == CopyKind::Identical && !found.compared {
+        return format!("{}: not compared yet", kind.label());
+    }
+    let files = if figure.files == 1 { "file" } else { "files" };
+    let mut line = format!(
+        "{}: {} {files} in {} group{}",
+        kind.label(),
+        figure.files,
+        figure.groups,
+        if figure.groups == 1 { "" } else { "s" },
+    );
+    if figure.files > 0 && (kind.is_extra() || kind == CopyKind::Unproven) {
+        line.push_str(&format!(
+            ", {} beyond one of each",
+            size_words(figure.extra_bytes)
+        ));
+    }
+    line
 }
 
-fn group_lines(ui: &mut egui::Ui, groups: &[DuplicateGroup], id: &str) {
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height(220.0)
-        .min_scrolled_height(80.0)
-        .show(ui, |ui| {
-            for group in groups.iter().take(500) {
-                for (path, size) in &group.files {
-                    ui.label(format!("{}  ({})", path.display(), size_words(*size)));
-                }
-                ui.separator();
-            }
-            if groups.len() > 500 {
-                ui.label(format!("…and {} more groups.", groups.len() - 500));
-            }
-        });
+/// The figure on its button: how many files.
+fn figure_chip(found: &DuplicateFiles, kind: CopyKind) -> String {
+    if kind == CopyKind::Identical && !found.compared {
+        return figure_line(found, kind);
+    }
+    format!("{}: {}", kind.label(), found.figure(kind).files)
 }
 
-/// Shows `found` on the card, for tests of the window it is in.
+/// Shows `found`, for tests of the window it is in.
 #[cfg(test)]
 pub(super) fn show_for_test(found: DuplicateFiles) {
-    *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = Look::Found(found);
+    LOOK.set(Look::Found(found));
 }
 
-/// The card. Starts its read the first time it is drawn.
-pub(super) fn card(ui: &mut egui::Ui) {
-    let mut look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+fn wanted() -> egui::Id {
+    egui::Id::new("v2_copies_of_kind")
+}
+
+/// The kind whose files the person asked to see on Duplicates.
+pub(super) fn take_wanted(context: &egui::Context) -> Option<CopyKind> {
+    context.data_mut(|data| data.remove_temp::<CopyKind>(wanted()))
+}
+
+/// The six figures, each a button that shows its files on Duplicates.
+/// `chosen` is the one shown there now.
+pub(super) fn figures(ui: &mut egui::Ui, chosen: Option<CopyKind>) {
+    LOOK.with_borrow_mut(|look| figures_of(ui, chosen, look));
+}
+
+fn figures_of(ui: &mut egui::Ui, chosen: Option<CopyKind>, look: &mut Look) {
     if matches!(*look, Look::NotStarted) {
         *look = start();
     }
@@ -143,58 +221,105 @@ pub(super) fn card(ui: &mut egui::Ui) {
             }
         }
     }
+    match &*look {
+        Look::NotStarted | Look::Reading(_) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for copies of the same game…");
+            });
+        }
+        Look::Failed(why) => {
+            ui.label(format!("Could not look for duplicate files: {why}"));
+        }
+        Look::Found(found) => {
+            if found.groups.is_empty() && chosen.is_none() {
+                ui.label(if found.compared {
+                    "No copies found."
+                } else {
+                    "No copies known so far. The files have not been compared yet."
+                });
+                return;
+            }
+            // Side by side, so the page's own actions stay in view.
+            ui.horizontal_wrapped(|ui| {
+                for kind in CopyKind::ALL {
+                    let clicked = ui
+                        .selectable_label(chosen == Some(kind), figure_chip(found, kind))
+                        .on_hover_text(format!("{}\n{}", figure_line(found, kind), kind.meaning()))
+                        .clicked();
+                    if clicked {
+                        ui.ctx().data_mut(|data| data.insert_temp(wanted(), kind));
+                    }
+                }
+            });
+            if let Some(kind) = chosen {
+                files_of(ui, found, kind);
+            }
+        }
+    }
+}
+
+/// The files of one kind, drawn only where the list is looked at.
+fn files_of(ui: &mut egui::Ui, found: &DuplicateFiles, kind: CopyKind) {
+    ui.separator();
+    ui.strong(figure_line(found, kind));
+    ui.label(kind.meaning());
+    ui.label("Each file is counted once. Moving a copy to quarantine frees nothing yet.");
+    if kind == CopyKind::Identical && !found.compared {
+        ui.label("Choose Find duplicates below to compare the files.");
+        return;
+    }
+    let groups: Vec<_> = found.of(kind).collect();
+    if groups.is_empty() {
+        ui.label("There are none.");
+        return;
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        lines.extend((0..group.files.len()).map(|file| (index, file)));
+    }
+    let height = ui.text_style_height(&egui::TextStyle::Body);
+    egui::ScrollArea::both()
+        .id_salt("copies-of-kind")
+        .max_height(260.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, height, lines.len(), |ui, rows| {
+            for (group, file) in &lines[rows] {
+                let (path, size) = &groups[*group].files[*file];
+                let lead = if *file == 0 { "\u{2022}" } else { "   =" };
+                let why = match (&groups[*group].why, file) {
+                    (Some(why), 0) => format!("  \u{2014} {why}"),
+                    _ => String::new(),
+                };
+                ui.add(
+                    egui::Label::new(format!(
+                        "{lead} {}  ({}){why}",
+                        path.display(),
+                        size_words(*size)
+                    ))
+                    .extend(),
+                );
+            }
+        });
+}
+
+/// The card on Clean Up Library.
+pub(super) fn card(ui: &mut egui::Ui) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong("Review duplicate files");
-        match &*look {
-            Look::NotStarted | Look::Reading(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Looking for copies of the same game…");
+        figures(ui, None);
+        let systems = LOOK.with_borrow(|look| match look {
+            Look::Found(found) => Some(found.by_system()),
+            _ => None,
+        });
+        if let Some(systems) = systems.filter(|systems| !systems.is_empty()) {
+            egui::CollapsingHeader::new(format!("By system ({})", systems.len()))
+                .id_salt("cleanup-duplicates-by-system")
+                .show(ui, |ui| {
+                    for line in &systems {
+                        ui.label(system_line(line));
+                    }
                 });
-            }
-            Look::Failed(why) => {
-                ui.label(format!("Could not look for duplicate files: {why}"));
-            }
-            Look::Found(found) => {
-                if found.proven.is_empty() && found.unproven.is_empty() {
-                    ui.label("No game file is a copy of another.");
-                    return;
-                }
-                ui.label(savings_sentence(found));
-                let systems = found.by_system();
-                egui::CollapsingHeader::new(format!("By system ({})", systems.len()))
-                    .id_salt("cleanup-duplicates-by-system")
-                    .show(ui, |ui| {
-                        for line in &systems {
-                            ui.label(system_line(line));
-                        }
-                    });
-                ui.label(
-                    egui::RichText::new(
-                        "Each copy is a separate file and keeps its own library record. Removing a \
-                         file from your storage is a separate step you take yourself.",
-                    )
-                    .small(),
-                );
-                if !found.proven.is_empty() {
-                    egui::CollapsingHeader::new(format!(
-                        "Proven copies: {} groups",
-                        found.proven.len()
-                    ))
-                    .id_salt("dup-proven")
-                    .show(ui, |ui| group_lines(ui, &found.proven, "dup-proven-list"));
-                }
-                if !found.unproven.is_empty() {
-                    egui::CollapsingHeader::new(format!(
-                        "Possible copies, not checked: {} groups",
-                        found.unproven.len()
-                    ))
-                    .id_salt("dup-unproven")
-                    .show(ui, |ui| {
-                        group_lines(ui, &found.unproven, "dup-unproven-list")
-                    });
-                }
-            }
         }
     });
 }
@@ -202,26 +327,35 @@ pub(super) fn card(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::library_cleanup::duplicates::DuplicateGroup;
     use std::path::PathBuf;
 
     #[test]
-    fn the_savings_are_potential_and_proven_apart_from_unproven() {
-        let found = DuplicateFiles {
-            proven: vec![DuplicateGroup {
+    fn a_figure_says_what_was_found_and_never_what_was_not_compared() {
+        let mut found = DuplicateFiles {
+            groups: vec![DuplicateGroup {
+                kind: CopyKind::Container,
                 files: vec![
                     (PathBuf::from("/a/x.zip"), 3_000_000),
                     (PathBuf::from("/b/x.7z"), 1_500_000),
                 ],
                 system: None,
+                why: None,
             }],
-            unproven: Vec::new(),
+            compared: false,
         };
-        let text = savings_sentence(&found);
-        assert!(
-            text.starts_with("Potential storage savings: 1.5 MB in 1 proven extra copy"),
-            "{text}"
+        assert_eq!(
+            figure_line(&found, CopyKind::Container),
+            "Same game contents: 2 files in 1 group, 1.5 MB beyond one of each"
         );
-        assert!(text.contains("0 bytes in 0 unproven ones"), "{text}");
-        assert!(text.ends_with("Nothing is deleted from here."), "{text}");
+        assert_eq!(
+            figure_line(&found, CopyKind::Identical),
+            "Identical files: not compared yet"
+        );
+        found.compared = true;
+        assert_eq!(
+            figure_line(&found, CopyKind::Identical),
+            "Identical files: 0 files in 0 groups"
+        );
     }
 }

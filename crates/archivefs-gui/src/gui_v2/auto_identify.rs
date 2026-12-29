@@ -35,6 +35,9 @@ mod tests;
 pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
 /// A first count that has looked at nothing new for this long (its storage does
 /// not answer, say) does not hold the first pass back any more.
+/// How long after the start a page waits for the count's report on carrying
+/// saved results over; a count that never starts must not hold a page for ever.
+pub(super) const CARRY_OVER_WAIT: Duration = Duration::from_secs(180);
 pub(super) const COUNT_STANDS_STILL: Duration = Duration::from_secs(120);
 /// Counts the first pass waits for: at most two per start, whatever the reason
 /// the first one's plan does not hold (the library was read again, a Pause).
@@ -218,6 +221,16 @@ pub(super) struct State {
     counts_stale: bool,
     /// A running pass saved some games.
     set_saved: bool,
+    /// A count carried saved results to the ids of the installed lists: the
+    /// pages that read results (Rename Games) read them again.
+    results_moved: Arc<AtomicBool>,
+    /// The start's count has reported on carrying saved results over (done or
+    /// nothing to do), or ended without doing so.
+    relink_reported: Arc<AtomicBool>,
+    /// The early step that carries results over has been started.
+    relink_started: bool,
+    /// When this state was made: the wait for the report has a limit.
+    born: Instant,
     /// Which catalogues are without a system, as the catalogue page last said.
     lists_seen: Option<u64>,
     /// How often the catalogues changed, and how often something else loaded
@@ -261,6 +274,11 @@ impl Default for State {
             others_busy: Arc::new(AtomicBool::new(false)),
             plans: Arc::default(),
             set_saved: false,
+            results_moved: Arc::new(AtomicBool::new(false)),
+            // A test has no start to wait for.
+            relink_reported: Arc::new(AtomicBool::new(cfg!(test))),
+            relink_started: false,
+            born: Instant::now(),
             saved: false,
             own_reload: false,
             was_loading: false,
@@ -331,6 +349,35 @@ impl State {
         std::mem::take(&mut self.set_saved)
     }
 
+    /// Whether saved results were moved to the installed lists since this was
+    /// last asked: a page that read them before read "not checked" for games
+    /// whose checks were only waiting under an older list id.
+    pub(super) fn take_results_moved(&mut self) -> bool {
+        self.results_moved.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether the early step that carries saved results over should start
+    /// now: once per run, when the window is ready.
+    pub(super) fn relink_due(&mut self, ready: bool) -> bool {
+        let due = ready && !self.relink_started;
+        self.relink_started |= due;
+        due
+    }
+
+    /// Whether the start is still carrying saved results over to the installed
+    /// lists: until its count has reported, games can look unchecked that are
+    /// only waiting under an older list id. Ends when the count reports or
+    /// ends, or after [`CARRY_OVER_WAIT`] with none running.
+    pub(super) fn carrying_over(&self) -> bool {
+        !self.relink_reported.load(Ordering::Relaxed) && self.born.elapsed() < CARRY_OVER_WAIT
+    }
+
+    /// The flag a count sets when it moved saved results (test seam too).
+    #[cfg(test)]
+    pub(super) fn results_moved_flag(&self) -> Arc<AtomicBool> {
+        self.results_moved.clone()
+    }
+
     /// When the application must look again by itself, with no input: soon
     /// while a pass runs (its messages do not wake the window), and when the
     /// next pass is due. `None` when nothing is pending.
@@ -377,6 +424,9 @@ impl State {
             && !frame.others_busy
             && !frame.loading
             && !self.waits_for_the_plan()
+            // Not before the saved results are on the installed lists: a pass
+            // would plan the games that only look unchecked.
+            && !self.carrying_over()
             && self.due.is_some_and(|due| now >= due)
     }
 
@@ -754,7 +804,12 @@ impl State {
         let Some(receiver) = self.counts_receiver.as_ref() else {
             return;
         };
-        match receiver.try_recv() {
+        let received = receiver.try_recv();
+        // However it ended, the count no longer holds the pages back.
+        if !matches!(received, Err(TryRecvError::Empty)) {
+            self.relink_reported.store(true, Ordering::Relaxed);
+        }
+        match received {
             Err(TryRecvError::Empty) => {}
             // Given up for a Pause: what was counted before stays shown.
             Ok(Err(_))
@@ -1579,6 +1634,54 @@ fn count(n: usize) -> String {
 /// A key for the library's files as they are now: size and change time of the
 /// database and its write-ahead log. Any write by anyone changes it; `None`
 /// when it cannot be read, which is never taken as "unchanged".
+/// Moves saved results to the installed lists with the same content (see
+/// [`archivefs_core::dat::reaudit::relink_saved_results`]); logs what it did,
+/// tells the pages when results moved and that it has reported. Reads no game
+/// and hashes no list that is already known by its saved digest.
+fn carry_results_over(
+    database: &std::path::Path,
+    inputs: archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs<'_>,
+    results_moved: &AtomicBool,
+    reported: &AtomicBool,
+) {
+    let started = Instant::now();
+    // Two starters (this step and a count) may meet: the one that finds the
+    // library held by the other's transaction asks again after it has ended,
+    // and says nothing is carried over only once it really was or could not be.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match archivefs_core::dat::reaudit::relink_saved_results(
+            database,
+            &archivefs_core::dat::configured_catalogues::configured_catalogues(inputs),
+        ) {
+            Ok(report) => {
+                if report.relinked > 0 || report.left() > 0 {
+                    log::info!(
+                        "saved results across a list update: {} ({:.1} s)",
+                        report.line(),
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                // A page that already read them reads them again.
+                if report.relinked > 0 {
+                    results_moved.store(true, Ordering::Relaxed);
+                }
+                break;
+            }
+            Err(error) if tries < 3 => {
+                log::info!("saved results were not carried over yet ({error}); asking again");
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Err(error) => {
+                log::warn!("saved results were not carried over: {error}");
+                break;
+            }
+        }
+    }
+    reported.store(true, Ordering::Relaxed);
+}
+
 fn library_state_now() -> Option<u64> {
     use std::hash::{Hash, Hasher};
     use std::os::unix::fs::MetadataExt;
@@ -1892,9 +1995,43 @@ impl super::App {
         if self.auto_identify.last_count.is_none() && !cfg!(test) {
             self.auto_identify.read_last_count(load_last_count);
         }
+        // Carrying the saved results over to the installed lists is a step of
+        // its own, at the start, ahead of any count and whatever page is open:
+        // a page that reads results waits for its report, browsing does not.
+        if !cfg!(test) && self.auto_identify.relink_due(frame.ready) {
+            let results_moved = self.auto_identify.results_moved.clone();
+            let relink_reported = self.auto_identify.relink_reported.clone();
+            crate::gui_v2::backend::spawn_worker(move || {
+                crate::gui_v2::backend::name_this_worker(c"carry-results-over");
+                lower_this_thread_priority();
+                archivefs_core::phase_log::begin("carry over");
+                let carried = archivefs_core::default_database_path()
+                    .map_err(|e| e.to_string())
+                    .and_then(|database| {
+                        let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
+                            .map_err(|e| e.to_string())?;
+                        archivefs_core::phase_log::mark("carry over: catalogue inventory loaded");
+                        carry_results_over(
+                            &database,
+                            snapshot.inputs(),
+                            &results_moved,
+                            &relink_reported,
+                        );
+                        Ok(())
+                    });
+                if let Err(error) = carried {
+                    log::warn!("saved results were not carried over: {error}");
+                }
+                // However it ended, the pages no longer wait for it.
+                relink_reported.store(true, Ordering::Relaxed);
+                archivefs_core::phase_log::mark("carry over: done");
+            });
+        }
         if let Some(hand_over) = self.auto_identify.count_due(now, frame)
             && !cfg!(test)
         {
+            let results_moved = self.auto_identify.results_moved.clone();
+            let relink_reported = self.auto_identify.relink_reported.clone();
             self.auto_identify.start_counts(move |stop| {
                 log::info!("counting every game");
                 archivefs_core::phase_log::begin("count");
@@ -1904,19 +2041,16 @@ impl super::App {
                     .map_err(|e| e.to_string())?;
                 archivefs_core::phase_log::mark("count: catalogue inventory loaded");
                 // A newer pack names every list again: results of a list
-                // whose content is the same move to its new id, unread.
-                match archivefs_core::dat::reaudit::relink_saved_results(
+                // whose content is the same move to its new id, unread. The
+                // start did this already, on its own; this is for a list
+                // update that arrives while EmuWiz runs (nothing left to move
+                // costs one index read).
+                carry_results_over(
                     &database,
-                    &archivefs_core::dat::configured_catalogues::configured_catalogues(
-                        snapshot.inputs(),
-                    ),
-                ) {
-                    Ok(report) if report.relinked > 0 || report.left() > 0 => {
-                        log::info!("saved results across a list update: {}", report.line());
-                    }
-                    Ok(_) => {}
-                    Err(error) => log::warn!("saved results were not carried over: {error}"),
-                }
+                    snapshot.inputs(),
+                    &results_moved,
+                    &relink_reported,
+                );
                 archivefs_core::phase_log::mark(
                     "count: saved results carried over to the installed lists",
                 );

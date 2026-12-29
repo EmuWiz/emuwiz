@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::catalogue_selection::{CatalogueResolveError, ResolvedCatalogue};
 use super::configured_catalogues::ConfiguredCatalogue;
-use super::library_identity_summary::{DatVerificationState, PersistedLibraryDatIdentity};
+use super::library_identity_summary::{
+    CatalogueListing, DatVerificationState, PersistedLibraryDatIdentity,
+};
 use super::library_verification::{
     FrozenCatalogue, LibraryView, VerificationExclusion, VerificationFindingKind,
     VerificationTotals, preview_rows_verification, preview_rows_verification_frozen,
@@ -1310,17 +1312,19 @@ pub struct ReauditCatalogues {
     local: super::sources::DatSourceRegistry,
     managed: super::managed_sources::ManagedDatSources,
     managed_root: PathBuf,
+    naming: super::naming_preference::NamingPreference,
 }
 
 impl ReauditCatalogues {
     /// Loads the person's own DAT sources and the managed catalogues from
     /// their usual places. Reads configuration only.
     pub fn load_default() -> Result<Self, String> {
-        let config = super::sources::default_dat_sources_config_path()
-            .and_then(|path| super::sources::load_dat_sources_config_from(&path))
-            .map_err(|e| e.to_string())?;
+        let path = super::sources::default_dat_sources_config_path().map_err(|e| e.to_string())?;
+        let config =
+            super::sources::load_dat_sources_config_from(&path).map_err(|e| e.to_string())?;
         let (local, _) = super::sources::DatSourceRegistry::from_config(&config);
         Ok(Self {
+            naming: super::naming_preference::NamingPreference::beside(&path),
             local,
             managed: super::managed_sources::load_managed_dat_sources_default()
                 .map_err(|e| e.to_string())?,
@@ -1339,7 +1343,10 @@ impl ReauditCatalogues {
 
     /// Every usable catalogue with its current content digest.
     pub fn configured(&self) -> HashMap<String, ConfiguredCatalogue> {
-        super::configured_catalogues::configured_catalogues(self.inputs())
+        super::configured_catalogues::named_as_chosen(
+            super::configured_catalogues::configured_catalogues(self.inputs()),
+            self.naming.clone(),
+        )
     }
 
     /// The catalogue saved rows name by `source_id`, as it is right now.
@@ -1941,8 +1948,9 @@ impl Seen {
 const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
 /// A new wording on purpose: a disagreement saved before catalogues that name
 /// one exact file differently were settled by hash is not a definitive answer
-/// now, so those games are read once more.
-const CATALOGUES_DISAGREE: &str = "The catalogues name it differently: ";
+/// now, so those games are read once more. The same again for lists of one
+/// provider that differ by a release number.
+const CATALOGUES_DISAGREE: &str = "Catalogues of the system name it differently: ";
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
@@ -2384,10 +2392,11 @@ pub(crate) fn no_catalogue_lists_kind(
 /// the same read, the file is one exact dump whatever each list calls it: the
 /// names differ by naming convention, not identity. Then the catalogue of the
 /// best rank names it. Two equally ranked catalogues that name it differently
-/// stay a disagreement.
+/// stay a disagreement, unless a release number in front is all that differs
+/// (`0123 - Game (Europe)` beside `Game (Europe)`): then the plain name.
 fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
-    let mut best: Option<(u8, usize, &str)> = None;
-    let mut tied = false;
+    let mut best: Vec<(usize, &str)> = Vec::new();
+    let mut best_rank = u8::MAX;
     for (index, answer) in seen.iter().enumerate() {
         match answer {
             Seen::Verified(identity) => {
@@ -2401,20 +2410,78 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                     return None;
                 }
                 let rank = *ranks.get(index)?;
-                match best {
-                    Some((r, _, other)) if r == rank => tied |= other != name,
-                    Some((r, ..)) if r < rank => {}
-                    _ => {
-                        best = Some((rank, index, name));
-                        tied = false;
-                    }
+                if rank < best_rank {
+                    best.clear();
+                    best_rank = rank;
+                }
+                if rank == best_rank {
+                    best.push((index, name));
                 }
             }
             Seen::Probable(_) => return None,
             _ => {}
         }
     }
-    best.filter(|_| !tied).map(|(_, index, _)| index)
+    let names: Vec<&str> = best.iter().map(|(_, name)| *name).collect();
+    let plain = super::release_names::plain_name(&names)?;
+    best.get(plain).map(|(index, _)| *index)
+}
+
+/// `best` and every verified answer that is the same name with a release
+/// number in front, or without it: those lists' own results are saved too, so
+/// the number stays on record.
+fn with_its_release_number(seen: &[Seen], best: usize) -> Vec<usize> {
+    let name = |index: usize| match &seen[index] {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.as_deref(),
+        _ => None,
+    };
+    (0..seen.len())
+        .filter(|index| {
+            *index == best
+                || matches!((name(*index), name(best)), (Some(a), Some(b))
+                    if a == b || super::release_names::only_a_number_apart(a, b))
+        })
+        .collect()
+}
+
+/// What every other catalogue that verified the file calls it, for the saved
+/// result of `index`. The settled answer already proved that all of them read
+/// the same contents by an exact hash.
+/// A MAME software list names by short codes and is left out.
+fn listed_elsewhere(
+    seen: &[Seen],
+    names: &[String],
+    ranks: &[u8],
+    index: usize,
+) -> Vec<CatalogueListing> {
+    let own = match &seen[index] {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.as_deref(),
+        _ => None,
+    };
+    let mut listed = Vec::new();
+    for (other, answer) in seen.iter().enumerate() {
+        let Seen::Verified(identity) = answer else {
+            continue;
+        };
+        let Some(name) = identity.canonical.canonical_dat_name.as_deref() else {
+            continue;
+        };
+        let entry = CatalogueListing {
+            catalogue: names[other].clone(),
+            provider: identity.source.ecosystem,
+            name: name.to_string(),
+            file: identity.canonical.canonical_rom_name.clone(),
+        };
+        if other != index
+            && ranks.get(other) != Some(&u8::MAX)
+            && Some(name) != own
+            && identity.verification_state.exact_match()
+            && !listed.contains(&entry)
+        {
+            listed.push(entry);
+        }
+    }
+    listed
 }
 
 /// A MAME software list only supports. When a catalogue that is no software
@@ -2524,7 +2591,7 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         if !others_same_read {
             return Settled::Unsettled("The file changed while it was being checked".into());
         }
-        return Settled::Match(vec![best]);
+        return Settled::Match(with_its_release_number(seen, best));
     }
     if distinct.contains(&None) || (distinct.len() > 1 && !one_release(seen)) {
         return Settled::Ambiguous(format!(
@@ -3001,11 +3068,22 @@ fn run_pool_set(
     };
     let mut to_save: BTreeMap<usize, BTreeMap<i64, PathBuf>> = BTreeMap::new();
     let mut not_listed = Vec::new();
+    let mut elsewhere = Vec::new();
     for (id, seen) in &screen.seen {
         let path = rows[id].clone();
         match settle(seen, &names, &ranks) {
             Settled::Match(verified) => {
                 for index in verified {
+                    let listed = listed_elsewhere(seen, &names, &ranks, index);
+                    if let (false, Seen::Verified(read)) = (listed.is_empty(), &seen[index]) {
+                        elsewhere.push(crate::database::OtherCatalogueNames {
+                            archive_id: *id,
+                            source_id: group.pool[index].source_id.clone(),
+                            name: read.canonical.canonical_dat_name.clone(),
+                            hashes: read.audited_hashes.clone(),
+                            listed,
+                        });
+                    }
                     to_save.entry(index).or_default().insert(*id, path.clone());
                 }
             }
@@ -3132,7 +3210,14 @@ fn run_pool_set(
     let not_listed = if stopped { Vec::new() } else { not_listed };
     if !not_listed.is_empty() || !verified_ids.is_empty() {
         match Database::open_existing(database_path).and_then(|mut db| {
-            db.record_catalogue_set_no_matches(&catalogue_set, &not_listed, &verified_ids)
+            let written =
+                db.record_catalogue_set_no_matches(&catalogue_set, &not_listed, &verified_ids)?;
+            // Only added detail: a failure here never undoes a saved result.
+            elsewhere.retain(|one| verified.contains(&one.archive_id));
+            if let Err(error) = db.record_other_catalogue_names(&elsewhere) {
+                log::warn!("other catalogues' names were not saved: {error}");
+            }
+            Ok(written)
         }) {
             Ok(written) => {
                 totals.no_match = written.len();
@@ -3464,6 +3549,25 @@ fn run_locked(
                 .is_some_and(|e| crate::media_set::dat_disc_order::dat_order_family(e).is_some())
         })
     });
+    // A ZIP may hold one disk of a set: only a catalogue's word for it says so.
+    let orders_media = orders_media
+        || (report.sets_saved > 0 && {
+            let zips = plan
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .filter(|item| {
+                    item.path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                })
+                .map(|item| item.archive_id)
+                .collect::<Vec<_>>();
+            !zips.is_empty()
+                && Database::open_existing(database_path)
+                    .and_then(|db| db.any_verified_as_one_of_a_set(&zips))
+                    .unwrap_or(true)
+        });
     log::info!(
         "re-check: {} sets saved; {} disc order",
         report.sets_saved,

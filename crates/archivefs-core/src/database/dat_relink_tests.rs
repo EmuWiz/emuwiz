@@ -248,3 +248,36 @@ fn a_busy_library_is_waited_for_and_a_wait_that_runs_out_says_nothing_was_saved(
     assert!(text.contains("Check again"), "{text}");
     writer.join().unwrap();
 }
+
+/// The Rename page marks what was saved about each game when it made its row,
+/// and makes again the rows whose mark changed. A relink moves the result to
+/// another list id: that must change the mark, or a page opened before the
+/// relink keeps saying "not checked" for a game whose result only moved.
+#[test]
+fn a_relinked_result_changes_the_mark_a_page_made_its_row_with() {
+    let (mut database, ids) = library();
+    save(&database, ids[0], OLD, "verified_single_match", SAME);
+    save(
+        &database,
+        ids[1],
+        "tosec-pack-cccccccccccccccccccccccc",
+        "verified_single_match",
+        OTHER,
+    );
+    let before: Vec<u64> = ids
+        .iter()
+        .map(|id| database.dat_evidence_mark(*id).unwrap())
+        .collect();
+    database
+        .relink_results_to_unchanged_lists(&[installed(NEW, SAME)])
+        .unwrap();
+    let after: Vec<u64> = ids
+        .iter()
+        .map(|id| database.dat_evidence_mark(*id).unwrap())
+        .collect();
+    assert_ne!(before[0], after[0], "the moved result must show as changed");
+    assert_eq!(
+        before[1], after[1],
+        "a result that did not move is not news"
+    );
+}

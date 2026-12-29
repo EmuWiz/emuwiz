@@ -2526,10 +2526,12 @@ fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() 
 
 /// Copies of games on 18 systems, as on a large library.
 fn many_duplicates() -> archivefs_core::library_cleanup::duplicates::DuplicateFiles {
-    use archivefs_core::library_cleanup::duplicates::{DuplicateFiles, DuplicateGroup};
+    use archivefs_core::library_cleanup::duplicates::{CopyKind, DuplicateFiles, DuplicateGroup};
     DuplicateFiles {
-        proven: (1..=18)
+        groups: (1..=18)
             .map(|n| DuplicateGroup {
+                kind: CopyKind::Container,
+                why: None,
                 files: vec![
                     (format!("/games/a/{n}.zip").into(), 2_000_000),
                     (format!("/games/b/{n}.zip").into(), 2_000_000),
@@ -2537,7 +2539,7 @@ fn many_duplicates() -> archivefs_core::library_cleanup::duplicates::DuplicateFi
                 system: Some(format!("Made Up System {n}")),
             })
             .collect(),
-        unproven: Vec::new(),
+        compared: true,
     }
 }
 
@@ -2630,9 +2632,12 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
                 |context| app.show(context),
             );
             let layout = frame(&context, &mut app, size);
-            end_seen |= text_bounds(&layout, "680 game files that are really gone")
-                .iter()
-                .any(|rect| window.contains_rect(*rect));
+            end_seen |= text_bounds(
+                &layout,
+                "\u{2022} 13405 records of game folders you removed from EmuWiz",
+            )
+            .iter()
+            .any(|rect| window.contains_rect(*rect));
         }
         assert!(end_seen, "{size:?}: the end is not reached with the wheel");
         // A click outside reaches nothing and closes nothing.

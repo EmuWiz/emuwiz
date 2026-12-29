@@ -24,6 +24,8 @@ pub(super) struct QuarantinePlan {
     pub moved: Vec<String>,
     /// Where the moved copies go, as precisely as it is known now.
     pub destination: String,
+    /// What was looked for before, and what nobody could check.
+    pub note: Option<String>,
 }
 
 pub(super) const NOTHING_DELETED: &str = "Nothing is deleted. Everything is re-checked immediately before anything moves. If a file changed, nothing is moved.";
@@ -93,6 +95,9 @@ pub(super) fn show(context: &egui::Context, id: egui::Id, plan: &QuarantinePlan)
                         ui.label(RichText::new("Moved to:").strong());
                         ui.monospace(&plan.destination);
                     });
+                    if let Some(note) = &plan.note {
+                        ui.colored_label(theme::warning(ui), note);
+                    }
                     ui.label(NOTHING_DELETED);
                     ui.label(UNDO_NOT_PROMISED);
                 });
@@ -169,6 +174,7 @@ mod tests {
 
     fn plan(kept: Option<&str>, moved: &[&str]) -> QuarantinePlan {
         QuarantinePlan {
+            note: None,
             kept: kept.map(Into::into),
             moved: moved.iter().map(|path| path.to_string()).collect(),
             destination: "/games/.emuwiz-quarantine".into(),
@@ -258,12 +264,14 @@ mod tests {
 
     #[test]
     fn the_dialog_names_what_stays_what_moves_and_where_and_cancel_comes_first() {
-        let plan = plan(
+        let mut plan = plan(
             Some("/games/ssd/Game.chd"),
             &["/games/hdd/Game.chd", "/games/old/Game copy.chd"],
         );
+        plan.note = Some("Your saves in mGBA could not be checked.".into());
         let (texts, answer, focused) = render(&plan, None);
         for wanted in [
+            "Your saves in mGBA could not be checked.",
             "KEPT · stays exactly where it is",
             "QUARANTINED · moved, not deleted",
             "/games/ssd/Game.chd",

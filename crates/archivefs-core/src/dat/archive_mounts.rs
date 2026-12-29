@@ -41,6 +41,9 @@ struct ArchiveMount {
     /// never from where the mount point sits; `false` when the archives
     /// cannot be told.
     local_backing: bool,
+    /// The archives it serves, from the same command line; empty when they
+    /// cannot be told.
+    sources: Vec<PathBuf>,
     /// Whether the mount answered a quick look; `None` until probed.
     responsive: Option<bool>,
 }
@@ -107,12 +110,25 @@ impl ArchiveMounts {
                     });
                 ArchiveMount {
                     local_backing,
+                    sources,
                     point,
                     responsive: None,
                 }
             })
             .collect();
         Self { mounts }
+    }
+
+    /// The archives behind `path`, when it is inside an archive mount that
+    /// answered its quick look (call [`Self::probe`] first). Empty when the
+    /// mounting program does not say which.
+    pub fn answering_sources(&self, path: &Path) -> Option<Vec<PathBuf>> {
+        self.mounts
+            .iter()
+            .filter(|mount| path.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.as_os_str().len())
+            .filter(|mount| mount.responsive == Some(true))
+            .map(|mount| mount.sources.clone())
     }
 
     /// Whether `path` is inside an archive mount.

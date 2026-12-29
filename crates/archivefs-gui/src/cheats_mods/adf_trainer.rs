@@ -1,5 +1,8 @@
-//! User-visible recovery of the existing ADF trainer planner. This surface has
-//! no installer, launch mutation, emulator command or runtime injection path.
+//! User-visible recovery of the existing ADF trainer planner, with per-disk
+//! switches for the cheats a running emulator applies (Option C). The switches
+//! are kept in EmuWiz's own folder; nothing is written to the disk image, saves
+//! or the emulator's settings. The cheats themselves are sent by the start step,
+//! not by this panel.
 //! WHDLoad CUSTOM switches remain exclusively in whdload_trainer_flow.
 use archivefs_core::{amiga_adf_trainer::*, patch_manager::CheatReviewChoice};
 use eframe::egui;
@@ -147,6 +150,8 @@ pub(crate) struct AdfTrainerState {
     selected: BTreeSet<usize>,
     preview: Option<String>,
     error: Option<String>,
+    /// The person's per-disk switches, kept in EmuWiz's own folder.
+    switches: Option<TrainerChoices>,
     worker: Option<Receiver<Result<WorkResult, String>>>,
 }
 impl AdfTrainerState {
@@ -262,6 +267,22 @@ fn blocker_label(b: &AmigaTrainerBlocker) -> String {
     }
 }
 
+impl PreviewEmulator {
+    /// The emulator the run-time switches are judged against; the ones EmuWiz
+    /// has no control route for are not judged.
+    fn runtime(self) -> Option<AmigaEmulator> {
+        match self {
+            PreviewEmulator::Amiberry => Some(AmigaEmulator::Amiberry),
+            PreviewEmulator::FsUae => Some(AmigaEmulator::FsUae),
+            PreviewEmulator::WinUae | PreviewEmulator::Other => None,
+        }
+    }
+}
+
+fn switches_folder() -> Option<PathBuf> {
+    archivefs_core::app_dirs::config_dir().ok()
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     game: &Path,
@@ -271,7 +292,7 @@ pub(crate) fn show(
     state.poll();
     ui.heading("Amiga ADF trainers");
     ui.label("Import and review trainers for this exact floppy image. WHDLoad CUSTOM switches are separate and do not apply here.");
-    ui.strong("Preview only — trainers cannot be enabled in-game from this panel.");
+    ui.strong("Choose which trainers are switched on for this game. They are applied by the emulator when the game starts; the disk is never changed.");
     ui.label("Your disk, game identity evidence and saved launch settings stay unchanged.");
     ui.label(format!("Selected disk: {}", game.display()));
     let busy = state.worker.is_some();
@@ -357,6 +378,23 @@ pub(crate) fn show(
         ));
     }
     let mut changed = false;
+    if state.switches.is_none() {
+        state.switches = Some(
+            switches_folder()
+                .and_then(|folder| TrainerChoices::load(&folder).ok())
+                .unwrap_or_default(),
+        );
+    }
+    let standings = state.emulator.runtime().map(|emulator| {
+        build_start(
+            &loaded.plan,
+            &loaded.import.trainers,
+            state.switches.as_ref().expect("loaded above"),
+            emulator,
+        )
+        .0
+    });
+    let mut switch_change: Option<(String, bool)> = None;
     ui.add_enabled_ui(!busy, |ui| {
         for t in &loaded.import.trainers {
             let Some(a) = loaded.plan.assessments.iter().find(|a| a.index == t.index) else {
@@ -402,6 +440,42 @@ pub(crate) fn show(
                 }
                 for b in &a.blockers {
                     ui.label(blocker_label(b));
+                }
+                if let Some(standing) = standings
+                    .as_ref()
+                    .and_then(|all| all.iter().find(|s| s.index == t.index))
+                {
+                    let key = trainer_key(t);
+                    let usable = eligible
+                        && standing.not_for_this_version.is_none()
+                        && standing.proof != TrainerProof::Unsupported;
+                    let mut on = standing.switched_on;
+                    if ui
+                        .add_enabled(
+                            usable,
+                            egui::Checkbox::new(
+                                &mut on,
+                                format!("Switch on for this game ({})", state.emulator.label()),
+                            ),
+                        )
+                        .changed()
+                    {
+                        switch_change = Some((key, on));
+                    }
+                    ui.label(format!(
+                        "{} on {}",
+                        standing.proof.label(),
+                        state.emulator.label()
+                    ));
+                    if let Some(why) = &standing.not_for_this_version {
+                        ui.label(why);
+                    }
+                    if let Some(why) = &standing.unsupported_reason {
+                        ui.label(format!(
+                            "Not supported on {}: {why}",
+                            state.emulator.label()
+                        ));
+                    }
                 }
                 for w in &t.writes {
                     ui.monospace(format!(
@@ -466,6 +540,17 @@ pub(crate) fn show(
             });
         }
     });
+    if let (Some((key, on)), Some(loaded)) = (switch_change, state.loaded.as_ref()) {
+        let disk = loaded.plan.media_sha256.clone();
+        if let Some(choices) = state.switches.as_mut() {
+            choices.set(&disk, &key, on);
+            if let Some(folder) = switches_folder() {
+                if choices.save(&folder).is_err() {
+                    state.error = Some("Your trainer switches could not be saved.".into());
+                }
+            }
+        }
+    }
     if changed {
         state.invalidate();
         if let Some(loaded) = &mut state.loaded {

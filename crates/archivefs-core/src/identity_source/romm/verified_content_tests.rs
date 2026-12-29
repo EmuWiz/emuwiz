@@ -114,6 +114,7 @@ impl Fixture {
             disc_member_hashes: Vec::new(),
             audit_file: FileFingerprint::observe(path),
             raw_disks_as_dim: false,
+            also_listed_as: Vec::new(),
             person_choice: None,
         };
         self.database
@@ -158,6 +159,7 @@ fn configure_at(content: &mut RommVerifiedContent, dat: &Path) {
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
             needs_system: false,
+            naming: Default::default(),
         },
     );
     content.catalogues_read.insert(SOURCE.into());
@@ -504,6 +506,7 @@ fn a_managed_catalogue_updated_to_a_new_snapshot_is_a_change() {
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
             needs_system: false,
+            naming: Default::default(),
         },
     );
     matcher.content.catalogues_read.insert(SOURCE.into());

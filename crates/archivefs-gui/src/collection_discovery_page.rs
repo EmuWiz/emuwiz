@@ -1165,6 +1165,7 @@ mod tests {
         };
 
         let summary = ScanPersistSummary {
+            amiga_system_roms: 0,
             changed_during_scan: Vec::new(),
             folder_links_not_followed: Vec::new(),
             system_folder_links_away: Vec::new(),
@@ -1282,6 +1283,7 @@ mod tests {
             ..Default::default()
         };
         ScanPersistSummary {
+            amiga_system_roms: 0,
             changed_during_scan: Vec::new(),
             folder_links_not_followed: Vec::new(),
             system_folder_links_away: Vec::new(),

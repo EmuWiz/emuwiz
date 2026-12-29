@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use archivefs_core::SourceRole;
 use archivefs_core::library_actions::{self, FolderOverview, FolderReach, RescanReport};
 use eframe::egui;
 
@@ -47,6 +48,8 @@ pub(super) struct State {
     /// Games without a system, counted once per shown library (never on every
     /// redraw): `(App::library_number, games without a system)`.
     without_system: Option<(u64, usize)>,
+    /// A folder's new purpose, chosen but not saved yet.
+    role_choice: Option<(PathBuf, SourceRole)>,
 }
 
 /// What the background job does.
@@ -58,6 +61,8 @@ pub(super) enum FolderAction {
     Rescan(Vec<PathBuf>),
     /// Add `folder` as a game folder, scan it, then read the list again.
     Add(PathBuf),
+    /// Save what the folder is for. No file and no game record is touched.
+    SetRole(PathBuf, SourceRole),
 }
 
 /// Where the check of one folder's drive stands.
@@ -85,6 +90,10 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
     let mut report = None;
     match action {
         FolderAction::Load => {}
+        FolderAction::SetRole(folder, role) => {
+            archivefs_core::set_source_role_default(folder, *role)
+                .map_err(|error| error.to_string())?;
+        }
         FolderAction::Rescan(folders) => {
             report = Some((
                 named(folders),
@@ -261,6 +270,9 @@ impl App {
             FolderAction::Load => "Reading your game folders".to_string(),
             FolderAction::Rescan(folders) => format!("Scanning {}", named(folders)),
             FolderAction::Add(folder) => format!("Adding and scanning {}", folder.display()),
+            FolderAction::SetRole(folder, _) => {
+                format!("Saving what {} is for", folder.display())
+            }
         };
         let job =
             self.activity
@@ -504,6 +516,8 @@ impl App {
         }
         let mut choice = None;
         let mut check = None;
+        let mut set_role = None;
+        let mut role_choice = self.library_folders.role_choice.take();
         if page_kit::action_bar(ui, "Add New Folder", &[]) == Some(0) && !busy {
             choice = Some(None);
         }
@@ -557,12 +571,19 @@ impl App {
                     check = Some(folder.path.clone());
                 }
             }
-            let can = !busy && matches!(folder.reach, FolderReach::Available);
+            if let Some(role) = role_chooser(ui, folder, &mut role_choice, busy) {
+                set_role = Some((folder.path.clone(), role));
+            }
+            let can = !busy
+                && matches!(folder.reach, FolderReach::Available)
+                && folder.role.may_enter_game_scan();
             if folder.check_needed.is_none()
                 && ui
                     .add_enabled(can, egui::Button::new("Rescan this folder"))
                     .on_disabled_hover_text(if busy {
                         "Another scan is running"
+                    } else if !folder.role.may_enter_game_scan() {
+                        "You said this folder holds no games"
                     } else {
                         "This folder cannot be reached right now"
                     })
@@ -587,6 +608,10 @@ impl App {
                 }
             });
         });
+        self.library_folders.role_choice = role_choice;
+        if let Some((folder, role)) = set_role {
+            self.start_library_folders(FolderAction::SetRole(folder, role));
+        }
         if let Some(folder) = check {
             self.check_folder_drive(ui.ctx(), folder);
         }
@@ -596,6 +621,60 @@ impl App {
             None => {}
         }
     }
+}
+
+/// "This folder holds: Games". Another choice says what it means and is saved
+/// only by its own button; returns the choice to save.
+fn role_chooser(
+    ui: &mut egui::Ui,
+    folder: &FolderOverview,
+    choice: &mut Option<(PathBuf, SourceRole)>,
+    busy: bool,
+) -> Option<SourceRole> {
+    let mut picked = match choice {
+        Some((path, role)) if *path == folder.path => *role,
+        _ => folder.role,
+    };
+    let before = picked;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("This folder holds");
+        egui::ComboBox::from_id_salt(("folder-holds", &folder.path))
+            .selected_text(picked.label())
+            .show_ui(ui, |ui| {
+                for role in crate::sources_page::source_role_choices() {
+                    // "Unknown" is a state, not an answer to give.
+                    if role != SourceRole::Unknown || folder.role == role {
+                        ui.selectable_value(&mut picked, role, role.label());
+                    }
+                }
+            });
+    });
+    if picked != before {
+        *choice = (picked != folder.role).then(|| (folder.path.clone(), picked));
+    }
+    if picked == folder.role {
+        return None;
+    }
+    ui.label(crate::sources_page::source_role_explanation(picked));
+    if folder.role.may_enter_game_scan() && !picked.may_enter_game_scan() {
+        ui.label(
+            "Scans will no longer look for games here. Games already in your library from this folder stay there, and no file is touched.",
+        );
+    }
+    let mut save = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Save this choice"))
+            .clicked()
+        {
+            save = Some(picked);
+            *choice = None;
+        }
+        if ui.button("Keep as it was").clicked() {
+            *choice = None;
+        }
+    });
+    save
 }
 
 /// A saved time (`2026-12-22T04:57:07Z`) as a person reads it, without the
@@ -708,6 +787,40 @@ mod tests {
         assert!(!only_about(&format!("{one}\n\nAnother problem"), games));
     }
 
+    /// The choice says what it means and that nothing is lost, and only its own
+    /// button saves it.
+    #[test]
+    fn a_folders_purpose_is_explained_before_it_is_saved() {
+        use crate::gui_v2::tests::{frame, text};
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.router.current = Route::LibraryFolders;
+        app.library_folders.loaded = true;
+        let folder = FolderOverview {
+            path: "/nowhere/bios".into(),
+            enabled: true,
+            games: Some(3),
+            unidentified: 0,
+            reach: FolderReach::Available,
+            last_scan_at: None,
+            last_scan_problem: None,
+            check_needed: None,
+            role: SourceRole::Games,
+        };
+        app.library_folders.folders = vec![folder.clone()];
+        frame(&context, &mut app, [1280.0, 1600.0]);
+        let shown = text(&frame(&context, &mut app, [1280.0, 1600.0]));
+        let has = |shown: &[String], part: &str| shown.iter().any(|line| line.contains(part));
+        assert!(has(&shown, "This folder holds"), "{shown:?}");
+        assert!(!has(&shown, "Save this choice"));
+        app.library_folders.role_choice = Some((folder.path.clone(), SourceRole::BiosFirmware));
+        frame(&context, &mut app, [1280.0, 1600.0]);
+        let shown = text(&frame(&context, &mut app, [1280.0, 1600.0]));
+        assert!(has(&shown, "Save this choice"), "{shown:?}");
+        assert!(has(&shown, "stay there, and no file is touched"));
+        assert_eq!(app.library_folders.folders[0].role, SourceRole::Games);
+    }
+
     #[test]
     fn a_folder_on_another_drive_says_so_and_leads_to_its_check() {
         use crate::gui_v2::tests::{frame, text};
@@ -724,6 +837,7 @@ mod tests {
             last_scan_at: None,
             last_scan_problem: None,
             check_needed: Some(archivefs_core::catalogue_health::RebindReason::BackingChanged),
+            role: SourceRole::Games,
         };
         app.library_folders.folders = vec![folder.clone()];
         frame(&context, &mut app, [1280.0, 1600.0]);

@@ -926,6 +926,13 @@ impl App {
                 if ui.button("Cancel — keep browsing").clicked() { self.confirm_scan = false; }
             });
         }
+        self.share_copy_evidence();
+        if let Some(kind) = super::cleanup_duplicates_ui::take_wanted(context) {
+            super::library_cleanup_ui::close();
+            super::cleanup_folders_ui::close();
+            self.duplicate_review.kind = Some(kind);
+            self.go(Route::Section(Section::Duplicates));
+        }
         if super::library_cleanup_ui::show(context) {
             self.load(false);
         }
@@ -3130,6 +3137,7 @@ impl App {
         if self.repair_confirm {
             // The final confirmation names what stays, what moves and where.
             let plan = super::quarantine_confirm::QuarantinePlan {
+                note: super::duplicates_page::saves_doubt(&preview.group),
                 kept: preview
                     .group
                     .recommendation
@@ -3522,6 +3530,11 @@ impl App {
         }
         let index = self.artwork.index.as_deref();
         let region = super::game_detail_blue::region(game, index);
+        let whdload = super::whdload_name_lookup::name_for(&game.archive.absolute_path);
+        if super::whdload_name_lookup::reading() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
         let rows = super::game_detail_facts::facts(
             game,
             super::game_detail_facts::Sources {
@@ -3542,6 +3555,7 @@ impl App {
                     game,
                     self.review.verification_guidance.result_for(id),
                 ),
+                whdload: whdload.as_ref(),
                 discs: self
                     .game_detail_facts
                     .discs_for(id, &self.library)
@@ -3561,6 +3575,7 @@ impl App {
             },
         );
         super::game_detail_facts::show(ui, game, &rows);
+        self.ps4_package_section(ui, game);
         // Setting sections that used to be only in the Library's side panel
         // (dropped in the compact layout): one shared drawing, same state.
         self.game_setting_sections(ui, game);
@@ -4043,6 +4058,10 @@ impl App {
             Some(super::hasheous_check::Request::Cancel) => self.hasheous_check.cancel(game),
             None => {}
         }
+        // RetroAchievements: only an explicit click contacts the service.
+        ui.add_space(theme::SPACE_MD);
+        ui.label(theme::section_title("Achievements"));
+        self.retroachievements.show(ui, game);
         // Everything below is reference material, closed by default and
         // always last so it never pushes the useful parts down.
         if super::dreamcast_ipbin::applies(game)
@@ -4562,6 +4581,8 @@ impl App {
         self.show_find_missing_artwork(ui);
         ui.separator();
         self.hackhash.show(ui);
+        ui.separator();
+        self.whdload_names.show(ui);
         ui.separator();
     }
 
@@ -5303,6 +5324,15 @@ impl App {
                 super::kept_copies::settings(self, ui);
                 super::disc_play_settings::show(ui, &mut self.disc_play);
                 super::vmu_window::settings(ui);
+            },
+        );
+        collapsible_section(
+            ui,
+            "settings_naming",
+            "Name my games by",
+            false,
+            &mut |ui| {
+                super::naming_settings::show(ui, &mut self.naming);
             },
         );
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {

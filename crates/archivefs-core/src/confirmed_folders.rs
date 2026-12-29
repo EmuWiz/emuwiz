@@ -48,6 +48,78 @@ pub struct Rule {
     /// Kept in its own file ([`AUTO_FILE_NAME`]), never in the person's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_name: bool,
+    /// A few of its files as they were when it was confirmed. An archive
+    /// mounted as a folder gets new numbers at every mount, so these are what
+    /// tells it is the same one ([`renew_proven`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contents: Vec<KnownFile>,
+    /// The archives it was mounted from, when that could be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archives: Vec<MountedArchive>,
+}
+
+/// The archive (or folder) a mount shows, by its own identity on its drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedArchive {
+    pub path: PathBuf,
+    /// The drive and folder it is in.
+    pub storage: SourceRootBinding,
+    pub inode: u64,
+    /// `None` for a folder, whose size and date change with what is added.
+    pub size: Option<u64>,
+    pub modified_unix: Option<i64>,
+}
+
+impl MountedArchive {
+    fn look(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::metadata(path).ok()?;
+        let file = now.is_file();
+        Some(Self {
+            path: path.to_path_buf(),
+            storage: SourceRootBinding::inspect(path.parent()?)?,
+            inode: now.ino(),
+            size: file.then_some(now.size()),
+            modified_unix: file.then_some(now.mtime()),
+        })
+    }
+
+    /// Every one of `paths`, or nothing when one cannot be read.
+    fn look_at_all(paths: &[PathBuf]) -> Option<Vec<Self>> {
+        (!paths.is_empty())
+            .then(|| paths.iter().map(|path| Self::look(path)).collect())
+            .flatten()
+    }
+
+    fn same(&self, now: &Self) -> bool {
+        self.storage.same_storage(&now.storage)
+            && (&self.path, self.inode, self.size, self.modified_unix)
+                == (&now.path, now.inode, now.size, now.modified_unix)
+    }
+}
+
+/// Whether the archives mounted now are the ones `rule` was confirmed for:
+/// those kept with it, all readable and the same. A confirmation that kept
+/// none (made by an earlier version) is never answered for: what the library
+/// knows of the files is refreshed by every scan, so it proves nothing.
+fn archives_agree(rule: &Rule, now: Option<&[MountedArchive]>) -> bool {
+    now.is_some_and(|now| {
+        !now.is_empty()
+            && rule.archives.len() == now.len()
+            && rule
+                .archives
+                .iter()
+                .zip(now)
+                .all(|(then, now)| then.same(now))
+    })
+}
+
+/// One file of a confirmed folder: where it is in it, its size and its date.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownFile {
+    pub relative: PathBuf,
+    pub size: u64,
+    pub modified_unix: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,8 +132,13 @@ pub struct Rules {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleState {
     Active,
-    /// The folder is there, but on other storage than the one confirmed.
+    /// The folder is there, but on another drive than the one confirmed.
     OtherStorage,
+    /// The same drive, but another folder at this place.
+    Replaced,
+    /// The numbers of its storage changed, which they do at every mount of an
+    /// archive and at a restart for some drives: it may well be the same.
+    Renumbered,
     /// The folder cannot be reached now.
     Away,
 }
@@ -160,8 +237,94 @@ pub fn state(rule: &Rule) -> RuleState {
     match (SourceRootBinding::inspect(&rule.folder), &rule.binding) {
         (None, _) => RuleState::Away,
         (Some(now), Some(then)) if now.same_storage(then) => RuleState::Active,
-        _ => RuleState::OtherStorage,
+        (Some(now), Some(then)) => {
+            // A FUSE mount's numbers say nothing after the next mount.
+            let fuse = |of: &SourceRootBinding| {
+                crate::catalogue_health::is_supported_area_filesystem(of.filesystem_type)
+            };
+            match then.same_filesystem(&now) {
+                _ if fuse(then) && fuse(&now) => RuleState::Renumbered,
+                Some(true) => RuleState::Replaced,
+                Some(false) => RuleState::OtherStorage,
+                None => RuleState::Renumbered,
+            }
+        }
+        (Some(_), None) => RuleState::Renumbered,
     }
+}
+
+/// Files that must agree before a folder counts as the one confirmed, and how
+/// many are looked at.
+const PROOF_MIN: usize = 3;
+const PROOF_FILES: usize = 24;
+
+/// The file is there with the same size and date.
+fn is_there(folder: &Path, file: &KnownFile) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(folder.join(&file.relative)).is_ok_and(|now| {
+        now.is_file() && now.size() == file.size && now.mtime() == file.modified_unix
+    })
+}
+
+/// Every known file is there. One that is not means it is not proven.
+fn holds(folder: &Path, known: &[KnownFile]) -> bool {
+    known.len() >= PROOF_MIN && known.iter().all(|file| is_there(folder, file))
+}
+
+/// Confirmed folders inside an archive that was mounted again: each whose
+/// files and the mounted archive itself prove it is the same one is bound to the new numbers, so the person
+/// need not confirm it again. Another drive, another folder at the place, or
+/// an archive with other files is never taken for it. Returns the folders.
+/// Reads no game: only the size and date of a few files.
+pub fn renew_proven(store: &Path) -> crate::Result<Vec<PathBuf>> {
+    let mut mounts = None;
+    renew_where(store, |folder| {
+        mounts
+            .get_or_insert_with(answering_mounts)
+            .answering_sources(folder)
+    })
+}
+
+/// The archive mounts of this system, each given a moment to answer.
+fn answering_mounts() -> crate::dat::archive_mounts::ArchiveMounts {
+    let mut mounts = crate::dat::archive_mounts::ArchiveMounts::load();
+    mounts.probe(std::time::Duration::from_secs(2));
+    mounts
+}
+
+fn renew_where(
+    store: &Path,
+    mut mounted_from: impl FnMut(&Path) -> Option<Vec<PathBuf>>,
+) -> crate::Result<Vec<PathBuf>> {
+    let mut rules = load(store)?;
+    let mut renewed = Vec::new();
+    for rule in &mut rules.rules {
+        if state(rule) != RuleState::Renumbered {
+            continue;
+        }
+        let Some(sources) = mounted_from(&rule.folder) else {
+            continue;
+        };
+        let archives = MountedArchive::look_at_all(&sources);
+        if !archives_agree(rule, archives.as_deref()) {
+            continue;
+        }
+        let Some(now) = SourceRootBinding::inspect(&rule.folder) else {
+            continue;
+        };
+        // The same mount before and after the look.
+        if holds(&rule.folder, &rule.contents)
+            && SourceRootBinding::inspect(&rule.folder).as_ref() == Some(&now)
+        {
+            rule.binding = Some(now);
+            rule.archives = archives.unwrap_or_default();
+            renewed.push(rule.folder.clone());
+        }
+    }
+    if !renewed.is_empty() {
+        save(store, &rules)?;
+    }
+    Ok(renewed)
 }
 
 /// Whether `game` may still play as `platform` because its folder was
@@ -232,7 +395,7 @@ pub fn confirm(
     store: &Path,
     folders: &[(PathBuf, String)],
 ) -> crate::Result<Applied> {
-    let rules = save_rules_for(store, folders, false)?;
+    let rules = save_rules_for(database, store, folders, false)?;
     apply_rules(database, &rules.rules)
 }
 
@@ -244,7 +407,7 @@ pub fn confirm_by_name(
     store: &Path,
     folders: &[(PathBuf, String)],
 ) -> crate::Result<Applied> {
-    let rules = save_rules_for(store, folders, true)?;
+    let rules = save_rules_for(database, store, folders, true)?;
     apply_rules(database, &rules.rules)
 }
 
@@ -257,7 +420,7 @@ pub fn confirm_by_name_stoppable(
     stop: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(ConfirmProgress),
 ) -> crate::Result<Applied> {
-    let rules = save_rules_for(store, folders, true)?;
+    let rules = save_rules_for(database, store, folders, true)?;
     apply_rules_with(database, &rules.rules, Some((stop, progress)))
 }
 
@@ -298,7 +461,7 @@ pub fn confirm_with_progress(
     progress: &mut dyn FnMut(ConfirmProgress),
 ) -> crate::Result<Applied> {
     let before = load(store)?;
-    let rules = save_rules_for(store, folders, false)?;
+    let rules = save_rules_for(database, store, folders, false)?;
     let mut applied = apply_rules_with(database, &rules.rules, Some((cancel, progress)))?;
     if applied.cancelled {
         let touched: Vec<PathBuf> = folders.iter().map(|(folder, _)| folder.clone()).collect();
@@ -320,12 +483,14 @@ pub fn confirm_with_progress(
 }
 
 fn save_rules_for(
+    database: &Database,
     store: &Path,
     folders: &[(PathBuf, String)],
     by_name: bool,
 ) -> crate::Result<Rules> {
     let mut rules = load(store)?;
     let now = crate::dat::sources::now_unix();
+    let mut mounts = None;
     for (folder, platform) in folders {
         let binding = SourceRootBinding::inspect(folder).ok_or_else(|| {
             crate::ArchiveFsError::Database(format!(
@@ -339,8 +504,29 @@ fn save_rules_for(
                 folder.display()
             )));
         }
+        // Where the storage has no identity of its own: the archive mounted
+        // there and some files as they are now, to know it again by. Both, or
+        // neither.
+        let mut contents = Vec::new();
+        let mut archives = Vec::new();
+        if !crate::catalogue_health::own_filesystem_id(binding.device, &binding.filesystem_id)
+            && let Some(mounted) = mounts
+                .get_or_insert_with(answering_mounts)
+                .answering_sources(folder)
+                .and_then(|sources| MountedArchive::look_at_all(&sources))
+        {
+            contents = database.files_known_in_folder(folder, PROOF_FILES)?;
+            contents.retain(|file| is_there(folder, file));
+            if contents.len() >= PROOF_MIN {
+                archives = mounted;
+            } else {
+                contents.clear();
+            }
+        }
         rules.rules.retain(|rule| &rule.folder != folder);
         rules.rules.push(Rule {
+            contents,
+            archives,
             folder: folder.clone(),
             platform: platform.clone(),
             binding: Some(binding),
@@ -386,6 +572,9 @@ pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate
 /// games found since get the confirmed system. Rules whose folder is away
 /// or on other storage are not applied, and what they set is taken back.
 pub fn apply(database: &mut Database, store: &Path) -> crate::Result<Applied> {
+    if let Err(error) = renew_proven(store) {
+        log::warn!("confirmed folders were not looked at again: {error}");
+    }
     let rules = load(store)?;
     if rules.rules.is_empty() {
         return Ok(Applied::default());
@@ -415,7 +604,7 @@ fn apply_rules_with(
             RuleState::Active => active.push(rule.clone()),
             other => {
                 // Another drive at this path: what was confirmed is not its.
-                if other == RuleState::OtherStorage {
+                if other != RuleState::Away {
                     let mut covered_games = Vec::new();
                     for game in database.games_in_folder_with_missing(&rule.folder)? {
                         let covered = nearest(rules, &game.path)
@@ -745,7 +934,12 @@ pub fn preview_with(
     // One read of the library. Each candidate folder used to scan every row
     // again (a path prefix cannot use an index), once per folder.
     let started = std::time::Instant::now();
-    let all_games = database.all_folder_games()?;
+    let mut all_games = database.all_folder_games()?;
+    // Records left by a game folder the person removed are not games to
+    // confirm: their folders were listed as "cannot be reached now".
+    let every: Vec<&FolderGame> = all_games.iter().collect();
+    let old = crate::unsystemed_folders::old_records(database, store, &every)?;
+    all_games.retain(|game| !old.contains(&game.archive_id));
     log::info!(
         "confirmed folders: read {} games in {:?}",
         all_games.len(),
@@ -815,6 +1009,8 @@ pub fn preview_with(
                 binding: None,
                 confirmed_at_unix: 0,
                 by_name: false,
+                contents: Vec::new(),
+                archives: Vec::new(),
             });
         }
         let mut count = Candidate {

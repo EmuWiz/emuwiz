@@ -321,6 +321,7 @@ fn unmatched_files_and_a_missing_catalogue_inventory_save_nothing() {
 
 fn claim(path: &Path, entry: &str) -> MediaRecord {
     let candidate = DatDiscCandidate {
+        archive_member: None,
         path: path.to_path_buf(),
         platform: "psx".into(),
         format: "cue".into(),
@@ -799,4 +800,131 @@ fn a_persons_chosen_disk_title_orders_nothing() {
     assert_eq!(changed, 2);
     let outcome = amiga.database.refresh_dat_disc_order(2).unwrap();
     assert_eq!(outcome.discs, 0, "{outcome:?}");
+}
+
+/// Each disk of the game in a ZIP of its own, as a preservation set keeps them.
+#[test]
+fn disks_in_separate_zips_are_one_set_in_the_catalogues_order() {
+    use std::io::Write;
+    let disk = |n: u8| format!("Orbit Quest (Disk {n}) (Sweden)");
+    let bytes = |n: u8| format!("disc bytes for {}", disk(n));
+    let entries = [1, 2, 3].map(|n| (disk(n), bytes(n)));
+    let listed = entries
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_str()))
+        .collect::<Vec<_>>();
+    let mut amiga = library_in("amiga", &listed, &[]);
+    let zip = |file: &str, members: &[(&str, String)]| {
+        let mut zip = zip::ZipWriter::new(fs::File::create(amiga.games.join(file)).unwrap());
+        for (name, bytes) in members {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    };
+    // Misleading names: the catalogue orders the set, not they.
+    zip("orbit c.zip", &[("x.raw", bytes(1))]);
+    zip("orbit a.zip", &[("x.raw", bytes(2))]);
+    zip("orbit b.zip", &[("x.raw", bytes(3))]);
+    amiga.rescan();
+    let outcome = amiga.audit_and_refresh();
+    assert_eq!((outcome.discs, outcome.written), (3, 1), "{outcome:?}");
+    let sets = amiga.sets();
+    assert_eq!(
+        sets[0].state,
+        MediaSetState::CompleteSet,
+        "{:?}",
+        sets[0].conflicts
+    );
+    assert_eq!(sets[0].family, Some(MediaFamily::Floppy));
+    assert_eq!(
+        Library::order(&sets[0]),
+        ["orbit c.zip", "orbit a.zip", "orbit b.zip"]
+    );
+    // The same list again, with a number in front of every name.
+    let body: String = entries
+        .iter()
+        .enumerate()
+        .map(|(n, (name, bytes))| {
+            format!(
+                r#"<game name="{0} - {name}"><rom name="{0} - {name}.raw" size="{1}" sha1="{2}"/></game>"#,
+                3778 + n,
+                bytes.len(),
+                sha1_hex(bytes.as_bytes())
+            )
+        })
+        .collect();
+    fs::write(
+        amiga.root.join("numbered.dat"),
+        format!(
+            r#"<?xml version="1.0"?><datafile><header><name>Commodore Amiga - Games - [ADF]</name><version>7</version></header>{body}</datafile>"#
+        ),
+    )
+    .unwrap();
+    let numbered = run_dat_audit_with_cache(
+        &DatAuditRequest {
+            source_id: "numbered".into(),
+            source_display_name: "Numbered".into(),
+            dat_path: amiga.root.join("numbered.dat"),
+            dat_kind: DatSourceKind::File,
+            scan_root: amiga.root.join("games"),
+            limits: DatLimits::default(),
+            policy: None,
+            platform: None,
+        },
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+        AuditCacheConfig::Disabled,
+    )
+    .unwrap();
+    amiga
+        .database
+        .persist_library_dat_identities_from_audit(&numbered)
+        .unwrap();
+    let outcome = amiga.database.refresh_dat_disc_order(2).unwrap();
+    assert_eq!(
+        (outcome.discs, outcome.refused, outcome.unchanged),
+        (3, 0, 1),
+        "{outcome:?}"
+    );
+    let ids = amiga
+        .database
+        .load_archives()
+        .unwrap()
+        .iter()
+        .map(|a| a.id)
+        .collect::<Vec<_>>();
+    assert!(amiga.database.any_verified_as_one_of_a_set(&ids).unwrap());
+    assert!(!amiga.database.any_verified_as_one_of_a_set(&[-1]).unwrap());
+}
+
+#[test]
+fn only_a_zip_with_one_file_in_it_is_one_disk() {
+    use crate::media_set::dat_disc_order::{only_file_in_zip, zipped_order_family};
+    use std::io::Write;
+    let folder = tempfile::tempdir().unwrap();
+    let make = |file: &str, members: &[&str]| {
+        let path = folder.path().join(file);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for name in members {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"disk").unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    };
+    let one = only_file_in_zip(&make("one.zip", &["a.raw"])).unwrap();
+    assert_eq!((one.index, one.name_bytes.as_slice()), (0, &b"a.raw"[..]));
+    assert_eq!(
+        only_file_in_zip(&make("two.zip", &["a.raw", "b.raw"])),
+        None
+    );
+    assert_eq!(only_file_in_zip(&folder.path().join("none.zip")), None);
+    assert_eq!(zipped_order_family("a.RAW"), Some(MediaFamily::Floppy));
+    assert_eq!(zipped_order_family("a.adf"), Some(MediaFamily::Floppy));
+    assert_eq!(zipped_order_family("a.iso"), None);
+    assert_eq!(zipped_order_family("a.nes"), None);
 }

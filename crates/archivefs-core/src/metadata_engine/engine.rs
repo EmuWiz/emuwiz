@@ -271,6 +271,13 @@ impl<'a> Scraper<'a> {
                         .manual_assets
                         .get(kind)
                         .is_some_and(|manual| manual.path.is_file())
+                    // A picture the cache already holds from a local source
+                    // (the front-end's own artwork, a RomM copy, one the person
+                    // picked) is used before any provider is asked for that kind.
+                    && !self
+                        .assets
+                        .get(&record.key, *kind, &[], &[])
+                        .is_some_and(|held| held.origin == super::cache_index::AssetSource::LocalReference)
                     && !used().any(|(provider, provider_record)| {
                         provider_record
                             .assets
@@ -331,7 +338,7 @@ impl<'a> Scraper<'a> {
             .local_path
             .as_deref()
             .and_then(|path| crate::scan_links::online_lookup_allowed(path).err());
-        for provider in self.policy.enabled_order() {
+        for provider in self.policy.askable_order() {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 report.cancelled = true;
                 break;

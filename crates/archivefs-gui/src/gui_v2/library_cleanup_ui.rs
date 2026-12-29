@@ -70,6 +70,22 @@ pub(super) fn working() -> bool {
     STATE.with_borrow(|state| state.job.is_some())
 }
 
+/// Closes the window when the person goes to another page from it. A running
+/// clean-up keeps it open: Stop is the way out of that.
+pub(super) fn close() {
+    STATE.with_borrow_mut(|state| {
+        if matches!(state.stage, Stage::Applying | Stage::Undoing) {
+            return;
+        }
+        if let Some(cancel) = &state.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        state.stage = Stage::Closed;
+        state.job = None;
+        state.progress = None;
+    });
+}
+
 /// Closed again for the next test on the same thread.
 #[cfg(test)]
 pub(super) fn reset() {
@@ -232,6 +248,97 @@ fn poll(state: &mut State) {
 }
 
 const NEVER: &str = "Your game files and saves are never deleted or moved. Only EmuWiz's own library records change, after one backup, and you can undo it.";
+
+/// The old records in words. The first line is all of them, each counted
+/// once; the lines below are its parts, and a record in two parts is said.
+fn record_lines(summary: &CleanupSummary, so_far: bool) -> Vec<String> {
+    let r = &summary.relocated;
+    let all = summary.old_records();
+    if all == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "Old library records{}: {all} in all. These are entries in EmuWiz's list whose file is no \
+         longer where it was, or whose game folder you removed from EmuWiz. They are not the \
+         duplicate files above.",
+        if so_far { " found so far" } else { "" }
+    )];
+    let mut part = |count: usize, words: String| {
+        if count > 0 {
+            out.push(format!("\u{2022} {count} {words}"));
+        }
+    };
+    part(
+        r.clear,
+        "moved games, proven by the same checksum or EmuWiz's own rename".into(),
+    );
+    part(
+        r.probable,
+        "games that probably moved: one match by name, size and system, contents not checked"
+            .into(),
+    );
+    part(
+        r.ambiguous + r.name_size_only,
+        "games that may have moved: the match is not certain, so nothing is done with them".into(),
+    );
+    part(
+        summary.missing_files,
+        match summary.missing_directories {
+            0 => "game files that were not found, with no match elsewhere".into(),
+            folders => format!(
+                "game files that were not found, with no match elsewhere ({} of them were in {folders} \
+                 folder{} that no longer exist{})",
+                summary.missing_in_gone_folders,
+                if folders == 1 { "" } else { "s" },
+                if folders == 1 { "s" } else { "" },
+            ),
+        },
+    );
+    part(
+        summary.obsolete_records,
+        match summary.obsolete_also_moved {
+            0 => "records of game folders you removed from EmuWiz".into(),
+            both => format!(
+                "records of game folders you removed from EmuWiz ({both} of them are also among the \
+                 moved games above)"
+            ),
+        },
+    );
+    out.extend(summary.removed_folders.iter().map(removed_folder_words));
+    out
+}
+
+/// A removed folder's records by what is known of them. Only the same
+/// checksum, or EmuWiz's own rename, is called a move.
+fn removed_folder_words(folder: &backend::RemovedFolder) -> String {
+    let mut parts = Vec::new();
+    for (count, words) in [
+        (
+            folder.proven,
+            "moved, proven by the same checksum or EmuWiz's own rename",
+        ),
+        (
+            folder.same_name_and_size,
+            "have the same name and size as a game listed now, which is likely the same game but not proven",
+        ),
+        (
+            folder.same_name,
+            "have the same name as a game listed now, but another size",
+        ),
+        (folder.no_match, "match nothing listed now"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {words}"));
+        }
+    }
+    format!(
+        "\u{2022} {} is no longer one of your game folders. Of its {} records: {}. EmuWiz keeps \
+         every one that is not proven, with its system and history.",
+        folder.folder.display(),
+        folder.records,
+        parts.join("; "),
+    )
+}
 
 fn line(ui: &mut egui::Ui, count: usize, what: &str) {
     if count > 0 {
@@ -454,7 +561,10 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
         ui.add_space(6.0);
     }
     let relocated = summary.relocated.clear;
-    if summary.resolvable_total == 0 && summary.temporarily_unavailable.is_empty() {
+    if summary.old_records() == 0
+        && summary.empty_or_removed_sources == 0
+        && summary.temporarily_unavailable.is_empty()
+    {
         ui.strong("Your library is tidy. Nothing needs cleaning up.");
     } else {
         if relocated > 0 {
@@ -467,37 +577,14 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
                  buttons below",
             );
         }
-        let listed = summary.missing_directories
-            + summary.missing_files
-            + summary.obsolete_records
-            + summary.empty_or_removed_sources;
-        if listed > 0 {
-            ui.add_space(4.0);
-            ui.weak(if left_out.is_some() {
-                "Also found so far:"
-            } else {
-                "Also found:"
-            });
+        for words in record_lines(summary, left_out.is_some()) {
+            ui.label(words);
         }
-        line(
-            ui,
-            summary.missing_directories,
-            "folders that no longer exist",
-        );
-        line(ui, summary.missing_files, "game files that are really gone");
-        line(ui, summary.obsolete_records, "old or duplicate records");
         line(
             ui,
             summary.empty_or_removed_sources,
             "empty or removed game folders",
         );
-        let r = &summary.relocated;
-        if r.ambiguous + r.name_size_only > 0 {
-            ui.weak(format!(
-                "{} possible matches are not certain; they stay listed for you to review.",
-                r.ambiguous + r.name_size_only
-            ));
-        }
     }
     if !summary.temporarily_unavailable.is_empty() {
         ui.add_space(6.0);
@@ -652,4 +739,49 @@ pub(super) fn history_section(ui: &mut egui::Ui) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod record_line_tests {
+    use super::*;
+
+    #[test]
+    fn the_parts_say_what_they_share_and_the_total_counts_each_record_once() {
+        let mut summary = CleanupSummary {
+            missing_directories: 2,
+            missing_files: 8,
+            missing_in_gone_folders: 5,
+            obsolete_records: 134,
+            obsolete_also_moved: 35,
+            removed_folders: vec![backend::RemovedFolder {
+                folder: "/games/before".into(),
+                records: 134,
+                same_name_and_size: 120,
+                same_name: 4,
+                no_match: 10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        summary.relocated.probable = 170;
+        summary.relocated.ambiguous = 40;
+        summary.relocated.name_size_only = 7;
+        let lines = record_lines(&summary, false);
+        assert!(lines[0].starts_with("Old library records: 324 in all."));
+        assert!(lines[0].contains("not the duplicate files"));
+        let has = |words: &str| lines.iter().any(|line| line.contains(words));
+        assert!(has("170 games that probably moved"), "{lines:?}");
+        assert!(has("47 games that may have moved"), "{lines:?}");
+        assert!(has("(5 of them were in 2 folders that no longer exist)"));
+        assert!(has("(35 of them are also among the moved games above)"));
+        let folder = lines.last().unwrap();
+        assert!(folder.contains("/games/before is no longer one of your game folders"));
+        assert!(
+            folder.contains("120 have the same name and size"),
+            "{folder}"
+        );
+        assert!(folder.contains("not proven") && folder.contains("10 match nothing"));
+        assert!(!folder.contains("moved, proven"), "{folder}");
+        assert!(record_lines(&CleanupSummary::default(), false).is_empty());
+    }
 }

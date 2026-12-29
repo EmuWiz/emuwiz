@@ -706,23 +706,24 @@ pub(crate) fn reviewed_tosec_system(system: &str) -> Option<&'static str> {
         .map(|(_, platform)| *platform)
 }
 
-/// TOSEC systems that extend the MSX2. Dropping their last word would read
-/// them as the plain MSX, and a person's choice of MSX2 would be refused as a
+/// The TOSEC system that extends the MSX2. Dropping its last word would read
+/// it as the plain MSX, and a person's choice of MSX2 would be refused as a
 /// contradiction. The person says which system such a catalogue is for.
 pub(crate) fn is_extended_msx(system: &str) -> bool {
-    matches!(system, "MSX MSX2+" | "MSX TurboR")
+    system == "MSX MSX2+"
 }
 
 /// TOSEC system names the alias registry does not spell, reviewed by hand:
 /// each names one machine, or one family EmuWiz keeps as one system. Left out
-/// on purpose, because they name a different or an extended machine: MSX2+ and
-/// turboR, Oric Telestrat, Dragon Alpha and Beta, Famicom Disk System, DSi,
+/// on purpose, because they name a different or an extended machine: MSX2+,
+/// Oric Telestrat, Dragon Alpha and Beta, Famicom Disk System, DSi,
 /// Falcon030, C64DTV and C65.
 const REVIEWED_TOSEC_SYSTEMS: &[(&str, &str)] = &[
     ("Nintendo Famicom & Entertainment System", "NES"),
     ("Atari 2600 & VCS", "Atari2600"),
     ("MSX MSX", "MSX"),
     ("MSX MSX2", "MSX2"),
+    ("MSX TurboR", "MSX turboR"),
     (
         "Nintendo Super Famicom & Super Entertainment System",
         "SNES",

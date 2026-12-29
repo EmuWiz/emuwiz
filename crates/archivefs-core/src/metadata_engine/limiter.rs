@@ -29,6 +29,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::http::{EngineTransport, HttpPostRequest, HttpReply, HttpRequest};
+use crate::identity_source::hasheous::client::{
+    HasheousHttpResponse, HasheousRequestError, HasheousTransport, HasheousWireResponse,
+};
 use crate::metadata_aggregation::Provider;
 
 pub const STATE_FILE_NAME: &str = "limiter.json";
@@ -96,7 +99,10 @@ pub const fn default_limits(provider: Provider) -> ProviderLimits {
     let (max_concurrent, per_minute) = match provider {
         Provider::Igdb => (4, 240),
         Provider::SteamGridDb => (2, 60),
-        Provider::TheGamesDb | Provider::MobyGames | Provider::OpenRetro => (2, 30),
+        Provider::TheGamesDb
+        | Provider::MobyGames
+        | Provider::OpenRetro
+        | Provider::RetroAchievements => (2, 30),
         Provider::Hasheous => (2, 60),
         Provider::LibretroThumbnails => (4, 120),
         Provider::Romm | Provider::Local | Provider::EsDe => (2, 120),
@@ -750,6 +756,108 @@ impl RequestLimiter {
     }
 }
 
+/// Hasheous's own transport trait, under the same limiter as every other
+/// provider. A held request is answered with the client's own "rate limited"
+/// error and the wait, so its existing handling applies; no request is sent.
+pub struct LimitedHasheousTransport<T> {
+    inner: T,
+    limiter: RequestLimiter,
+    priority: Priority,
+}
+
+impl<T> LimitedHasheousTransport<T> {
+    pub fn new(inner: T, limiter: RequestLimiter, priority: Priority) -> Self {
+        Self {
+            inner,
+            limiter,
+            priority,
+        }
+    }
+
+    fn limited<R>(
+        &self,
+        call: impl FnOnce() -> Result<R, HasheousRequestError>,
+        status_of: impl FnOnce(&Result<R, HasheousRequestError>) -> RequestOutcome,
+    ) -> Result<R, HasheousRequestError> {
+        let permit = match self
+            .limiter
+            .acquire(Provider::Hasheous, self.priority, None)
+        {
+            Ok(permit) => permit,
+            Err(held) => {
+                let wait = held
+                    .resume_at()
+                    .map(|at| at.saturating_sub(self.limiter.now()).max(1))
+                    .unwrap_or(HELD_RETRY_SECONDS);
+                return Err(HasheousRequestError::RateLimited {
+                    status: 429,
+                    retry_after_secs: Some(wait),
+                });
+            }
+        };
+        let result = call();
+        permit.finish(status_of(&result));
+        result
+    }
+}
+
+fn hasheous_outcome<R>(
+    result: &Result<R, HasheousRequestError>,
+    status: impl Fn(&R) -> u16,
+) -> RequestOutcome {
+    match result {
+        Ok(reply) => outcome_for_status(status(reply), None),
+        Err(HasheousRequestError::RateLimited {
+            retry_after_secs, ..
+        }) => RequestOutcome::RateLimited {
+            retry_after: retry_after_secs.map(Duration::from_secs),
+        },
+        Err(HasheousRequestError::Authentication { .. })
+        | Err(HasheousRequestError::PermissionDenied { .. }) => RequestOutcome::SignInRefused,
+        Err(HasheousRequestError::HttpStatus { .. }) => RequestOutcome::Unsuccessful,
+        Err(_) => RequestOutcome::Failed,
+    }
+}
+
+impl<T: HasheousTransport> HasheousTransport for LimitedHasheousTransport<T> {
+    fn post_json(
+        &self,
+        url: &str,
+        body: &[u8],
+    ) -> Result<HasheousHttpResponse, HasheousRequestError> {
+        self.limited(
+            || self.inner.post_json(url, body),
+            |result| hasheous_outcome(result, |reply| reply.status),
+        )
+    }
+
+    fn post_json_with_metadata(
+        &self,
+        url: &str,
+        body: &[u8],
+    ) -> Result<HasheousWireResponse, HasheousRequestError> {
+        self.limited(
+            || self.inner.post_json_with_metadata(url, body),
+            |result| hasheous_outcome(result, |reply| reply.status),
+        )
+    }
+
+    fn post_json_with_client_key(
+        &self,
+        url: &str,
+        body: &[u8],
+        client_api_key: Option<&str>,
+    ) -> Result<HasheousWireResponse, HasheousRequestError> {
+        self.limited(
+            || {
+                self.inner
+                    .post_json_with_client_key(url, body, client_api_key)
+            },
+            |result| hasheous_outcome(result, |reply| reply.status),
+        )
+    }
+}
+
 /// A [`ScreenScraperTransport`] that asks the limiter before every request.
 /// A held request is answered as `429` with the wait, which the client turns
 /// into its "allowance" answer; no request is made. The service's 429, 430
@@ -891,7 +999,7 @@ fn with_commas(figure: u32) -> String {
     let digits = figure.to_string();
     let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -1933,6 +2041,65 @@ mod tests {
             "an unknown host is refused"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct CountingHasheous(Arc<AtomicU32>);
+
+    impl HasheousTransport for CountingHasheous {
+        fn post_json(
+            &self,
+            _url: &str,
+            _body: &[u8],
+        ) -> Result<HasheousHttpResponse, HasheousRequestError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(HasheousHttpResponse {
+                status: 200,
+                body: b"{}".to_vec(),
+                retry_after_secs: None,
+            })
+        }
+    }
+
+    #[test]
+    fn hasheous_goes_through_the_limiter_like_every_other_provider() {
+        let clock = FakeClock::new();
+        let limiter = RequestLimiter::with_clock(clock.clone(), None);
+        limiter.set_limits(
+            Provider::Hasheous,
+            ProviderLimits {
+                per_minute: Some(2),
+                ..limits(4)
+            },
+        );
+        let calls = Arc::new(AtomicU32::new(0));
+        let transport = LimitedHasheousTransport::new(
+            CountingHasheous(calls.clone()),
+            limiter.clone(),
+            Priority::Background,
+        );
+        // Every entry point is counted once: the default chain through
+        // post_json_with_client_key does not take a second permit.
+        assert!(transport.post_json("https://x.invalid", b"{}").is_ok());
+        assert!(
+            transport
+                .post_json_with_client_key("https://x.invalid", b"{}", None)
+                .is_ok()
+        );
+        match transport.post_json_with_metadata("https://x.invalid", b"{}") {
+            Err(HasheousRequestError::RateLimited {
+                retry_after_secs: Some(wait),
+                ..
+            }) => assert!((1..=60).contains(&wait)),
+            other => panic!("expected the limiter to hold the request: {other:?}"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a held request is never sent"
+        );
+        clock.advance(61);
+        assert!(transport.post_json("https://x.invalid", b"{}").is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]

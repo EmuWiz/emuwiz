@@ -186,6 +186,7 @@ SYSTEMS = {
     "vc4000": ("cartridge", YELLOW),
     "j2me": ("handheld", ORANGE),
     "pokemonmini": ("small", RED),
+    "msxturbor": ("floppy", BLUE),
     "oric": ("cassette", RED),
     "palmos": ("pda", BLUE),
     "videopac": ("cartridge", ORANGE),

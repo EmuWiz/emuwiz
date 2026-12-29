@@ -95,6 +95,10 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("MSX2", &["openMSX"], &["bluemsx", "fmsx"]),
     row("ZX Spectrum", &["Fuse"], &["fuse", "vaporspec"]),
     row("Apple II", &[], &["applewin"]),
+    // openMSX and blueMSX know the turbo R, but only with that computer's own
+    // system files; EmuWiz has no way to start it yet, and never offers the
+    // MSX2 one for it.
+    row("MSX turboR", &[], &[]),
     // Their own systems, with no emulator set up yet (not the Apple II one).
     row("Apple IIGS", &[], &[]),
     row("VC 4000", &[], &[]),

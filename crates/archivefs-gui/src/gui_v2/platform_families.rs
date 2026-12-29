@@ -162,6 +162,7 @@ pub(super) const FAMILIES: &[Family] = &[
             "AmstradGX4000",
             "MSX",
             "MSX2",
+            "MSX turboR",
             "Apple II",
             "Macintosh",
             "Sharp X68000",

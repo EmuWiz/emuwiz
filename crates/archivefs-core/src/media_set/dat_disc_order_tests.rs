@@ -121,6 +121,7 @@ fn a_total_needs_every_disc_from_one_listed_by_the_catalogue() {
 
 fn candidate(name: &str, path: &str) -> DatDiscCandidate {
     DatDiscCandidate {
+        archive_member: None,
         path: path.into(),
         platform: "psx".into(),
         format: "cue".into(),

@@ -293,6 +293,9 @@ impl Artwork {
             let context = context.clone();
             let trim_root = cache.clone();
             crate::gui_v2::backend::spawn_worker(move || {
+                // Preparing artwork is background work: the window's own reads
+                // and drawing come first.
+                archivefs_core::dat::auto_identify::lower_this_thread_priority();
                 while let Ok(mut request) = index_rx.recv() {
                     // A rescan can supersede a queued index. Only build the newest.
                     // A superseded request's trim is kept, never dropped.

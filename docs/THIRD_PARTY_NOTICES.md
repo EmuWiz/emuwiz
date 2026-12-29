@@ -78,3 +78,34 @@ EmuWiz does not ship or bundle these files. It downloads per-system lists from t
 - The lists are a community snapshot of Redump data. They are kept separate from official
   Redump data, labelled "via libretro (snapshot of Redump data, not Redump-verified)", and may
   lag behind Redump. EmuWiz never downloads from redump.org game lists automatically.
+
+## Orbis (layout of PlayStation 4 packages)
+
+The places of the entry table and of the stored checksums in
+`crates/archivefs-core/src/ps4_package.rs` follow Orbis,
+https://github.com/Antti/orbis (commit 21aa0899), MIT OR Apache-2.0; EmuWiz uses it under MIT.
+No key and no decryption code of Orbis is part of EmuWiz.
+
+```
+MIT License
+
+Copyright (c) 2026 videobitva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

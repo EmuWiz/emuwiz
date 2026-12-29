@@ -594,6 +594,9 @@ pub(crate) struct ChipFit {
     pub width: f32,
 }
 
+/// The least room in which a chip's text goes on over more lines.
+const CHIP_WRAP_MIN: f32 = 160.0;
+
 /// The narrowest a chip is ever made, so a tiny row cannot make it a sliver.
 const CHIP_FLOOR: f32 = 64.0;
 
@@ -642,9 +645,10 @@ pub(crate) fn chip_text_width(ui: &egui::Ui, text: &egui::RichText) -> f32 {
 }
 
 /// A rounded status chip: always a word, never colour alone. On a wrapping
-/// row it moves to the next line when it does not fit, and a chip wider than
-/// the whole row is shortened with the full text on hover, so a long word
-/// never turns into a narrow vertical column of letters.
+/// row it moves to the next line when it does not fit, and text wider than the
+/// whole row goes on over more lines, so nothing important is hidden. Only a
+/// place too narrow for words ([`CHIP_WRAP_MIN`]) shortens it, with the full
+/// text on hover, so it never turns into a vertical column of letters.
 pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Response {
     let colour = match tone {
         Chip::Good => blue::OK,
@@ -655,7 +659,9 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
     const SIDE_MARGIN: f32 = 12.0;
     let rich = egui::RichText::new(text).size(SMALL).strong().color(colour);
     let needed = chip_text_width(ui, &rich) + 2.0 * SIDE_MARGIN + 2.0;
-    let limit = place_chip(ui, needed);
+    let limit =
+        place_chip(ui, needed).or_else(|| ui.layout().is_vertical().then(|| ui.available_width()));
+    let wrap = limit.is_some_and(|limit| needed > limit && limit >= CHIP_WRAP_MIN);
     let response = egui::Frame::new()
         .fill(colour.gamma_multiply(0.18))
         .stroke(egui::Stroke::new(1.0_f32, colour.gamma_multiply(0.7)))
@@ -665,10 +671,14 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, text: &str, tone: Chip) -> egui::Re
             if let Some(limit) = limit {
                 ui.set_max_width((limit - 2.0 * SIDE_MARGIN - 2.0).max(1.0));
             }
-            ui.add(egui::Label::new(rich).truncate());
+            if wrap {
+                ui.vertical(|ui| ui.add(egui::Label::new(rich).wrap()));
+            } else {
+                ui.add(egui::Label::new(rich).truncate());
+            }
         })
         .response;
-    if limit.is_some_and(|limit| needed > limit) {
+    if !wrap && limit.is_some_and(|limit| needed > limit) {
         return response.on_hover_text(text);
     }
     response
@@ -732,6 +742,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_long_status_is_shown_whole_over_more_lines() {
+        // A card's width at 1280 and at 1024, and a wrapping row in it.
+        for (width, wrapping) in [(560.0, false), (340.0, false), (340.0, true)] {
+            let context = egui::Context::default();
+            let mut rect = egui::Rect::NOTHING;
+            let text = "Not in use: the folder at this place is not the one you confirmed, so its games keep the system EmuWiz finds";
+            let out = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    ui.set_max_width(width);
+                    let mut chip = |ui: &mut egui::Ui| {
+                        rect = status_chip(ui, text, Chip::Attention).rect;
+                    };
+                    if wrapping {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Before");
+                            chip(ui);
+                        });
+                    } else {
+                        chip(ui);
+                    }
+                });
+            });
+            assert!(rect.width() <= width + 1.0, "{} in {width}", rect.width());
+            assert!(rect.height() > 45.0, "{} high", rect.height());
+            let whole = out.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(drawn) => drawn.galley.text() == text && !drawn.galley.elided,
+                _ => false,
+            });
+            assert!(whole, "the whole sentence is drawn at {width}");
+        }
+    }
 
     #[test]
     fn a_chip_that_fits_stays_on_the_line() {

@@ -514,6 +514,7 @@ mod candidate_name_tests {
             },
             audit_file: Some(FileFingerprint::observe(&path).expect("fingerprint")),
             raw_disks_as_dim: false,
+            also_listed_as: Vec::new(),
             person_choice: None,
         };
         database
@@ -544,6 +545,7 @@ mod candidate_name_tests {
                 sha256: Some(sha256.into()),
                 revision: Some(revision.into()),
                 needs_system: false,
+                naming: Default::default(),
             },
         )])
     }

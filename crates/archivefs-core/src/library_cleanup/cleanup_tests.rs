@@ -161,6 +161,8 @@ fn the_summary_tells_moved_games_from_gone_ones_and_never_counts_unavailable_sto
     assert_eq!(summary.missing_files, 5, "{summary:?}");
     assert_eq!(summary.relocated.no_twin, 5);
     assert_eq!(summary.missing_directories, 1);
+    assert_eq!(summary.missing_in_gone_folders, 5);
+    assert_eq!(summary.old_records(), 13, "each record once: {summary:?}");
     assert!(summary.temporarily_unavailable.is_empty());
     assert!(summary.relocated.sample.len() <= SAMPLE_PAIRS);
 }
@@ -327,6 +329,29 @@ fn games_moved_out_of_a_removed_folder_are_offered_only_while_it_can_be_read() {
     assert_eq!(probable(&db), 0);
     std::fs::write(elsewhere.join("something else"), "x").unwrap();
     assert_eq!(probable(&db), 8);
+    // The same eight records are the removed folder's records: counted once.
+    let summary =
+        summarize_library_cleanup(&db, &PathGate::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        (
+            summary.obsolete_records,
+            summary.obsolete_also_moved,
+            summary.old_records(),
+            summary.resolvable_total,
+        ),
+        (8, 8, 8, 8),
+        "{summary:?}"
+    );
+    // The folder is named; no stored checksum, so none is called proven.
+    assert_eq!(
+        summary.removed_folders,
+        [RemovedFolder {
+            folder: elsewhere,
+            records: 8,
+            same_name_and_size: 8,
+            ..RemovedFolder::default()
+        }]
+    );
 }
 
 /// A content digest of every ordinary table, row by row and column by column.

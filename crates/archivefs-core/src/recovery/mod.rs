@@ -20,6 +20,7 @@
 
 pub mod bulk;
 pub mod capability;
+pub mod capsimg_fetch;
 pub mod component_install;
 pub mod cue_sheet;
 pub mod diagnose;

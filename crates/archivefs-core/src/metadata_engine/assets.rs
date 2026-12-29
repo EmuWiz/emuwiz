@@ -137,6 +137,17 @@ impl AssetCache {
             entries
                 .flatten()
                 .map(|entry| match entry.metadata() {
+                    // The index is bookkeeping, not downloaded artwork.
+                    Ok(metadata)
+                        if depth == 0
+                            && metadata.file_type().is_file()
+                            && matches!(
+                                entry.file_name().to_str(),
+                                Some("index.jsonl" | "index.lock")
+                            ) =>
+                    {
+                        0
+                    }
                     Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
                     Ok(metadata) if metadata.file_type().is_dir() && depth < 4 => {
                         walk(&entry.path(), depth + 1)

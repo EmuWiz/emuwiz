@@ -6475,6 +6475,9 @@ pub(crate) fn show_launch_readiness_panel(
     action
 }
 
+/// The turbo R is never offered an MSX2: its games need the real machine.
+const MSX_TURBO_R_CANNOT_PLAY: &str = "EmuWiz cannot start MSX turbo R games yet. openMSX and RetroArch's blueMSX know this computer, but only with its own system files (ROMs), which EmuWiz cannot supply. The game stays in your library, checked against your lists.";
+
 // This is the UI boundary for the complete launch plan and its per-adapter
 // state; keeping these inputs explicit makes ownership and dispatch visible.
 #[allow(clippy::too_many_arguments)]
@@ -6522,6 +6525,8 @@ fn show_plan(
             "No launch options found",
             if matches!(plan.platform_id.as_deref(), Some("MSX" | "MSX2")) {
                 "No openMSX installation or compatible RetroArch core was found. Install openMSX or configure it on PATH, then check readiness again. No configuration was changed."
+            } else if plan.platform_id.as_deref() == Some("MSX turboR") {
+                MSX_TURBO_R_CANNOT_PLAY
             } else {
                 "No installed RetroArch core is a candidate for this game's platform yet."
             },

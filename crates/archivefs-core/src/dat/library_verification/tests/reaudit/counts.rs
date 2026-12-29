@@ -256,8 +256,11 @@ fn a_3ds_installer_is_named_as_one_and_other_reasons_keep_their_words() {
     assert!(unsettled_text(raw, "cia").contains("3DS installer package"));
     assert!(!unsettled_text(raw, "gbc").contains("3DS"));
     assert!(
-        unsettled_text("The catalogues name it differently: A says x", "n64")
-            .contains("catalogues")
+        unsettled_text(
+            "Catalogues of the system name it differently: A says x",
+            "n64"
+        )
+        .contains("catalogues")
     );
 }
 

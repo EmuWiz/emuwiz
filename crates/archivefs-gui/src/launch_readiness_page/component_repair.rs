@@ -14,6 +14,48 @@ enum RepairState {
     Confirming(ComponentInstallPlan),
     Installed(InstallReceipt),
     Message(String),
+    /// No copy of the library on this computer: offer to fetch it.
+    Offer(String),
+    /// The fetch runs in the background; its answer lands in the slot.
+    Fetching(std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>),
+}
+
+/// Every folder that may hold a `capsimg.so` to install FS-UAE's plugin from:
+/// RetroArch's system folders and EmuWiz's own fetched copy.
+fn plugin_sources() -> Vec<PathBuf> {
+    use archivefs_core::recovery::capsimg_fetch;
+    let mut sources = archivefs_core::launch::amiga_caps_plugin::retroarch_system_folders();
+    if let Some(folder) = archivefs_core::app_dirs::data_dir()
+        .ok()
+        .and_then(|root| capsimg_fetch::usable_managed_folder(&root))
+    {
+        sources.push(folder);
+    }
+    sources
+}
+
+fn start_fetch() -> std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>> {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let done = slot.clone();
+    std::thread::spawn(move || {
+        use archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport;
+        use archivefs_core::recovery::capsimg_fetch;
+        let answer = archivefs_core::app_dirs::data_dir()
+            .map_err(|e| e.to_string())
+            .and_then(|root| {
+                capsimg_fetch::fetch(
+                    &root,
+                    &HttpsManagedSourceTransport::default(),
+                    capsimg_fetch::PINNED_ARCHIVE_SHA256,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            });
+        if let Ok(mut guard) = done.lock() {
+            *guard = Some(answer);
+        }
+    });
+    slot
 }
 
 fn state_id(root: &Path) -> egui::Id {
@@ -36,11 +78,12 @@ pub(super) fn show_fsuae_plugin_repair(ui: &mut egui::Ui, plugins_dir: &Path) {
             ui.label("FS-UAE needs its IPF plugin to start this game.");
             if ui.button("Install missing plugin").clicked() {
                 next = Some(
-                    match component_install::plan_fsuae_caps_plugin(
-                        plugins_dir,
-                        &archivefs_core::launch::amiga_caps_plugin::retroarch_system_folders(),
-                    ) {
+                    match component_install::plan_fsuae_caps_plugin(plugins_dir, &plugin_sources())
+                    {
                         Ok(plan) => RepairState::Confirming(plan),
+                        Err(reason) if reason.starts_with("No usable capsimg.so") => {
+                            RepairState::Offer(reason)
+                        }
                         Err(reason) => RepairState::Message(reason),
                     },
                 );
@@ -100,6 +143,44 @@ pub(super) fn show_fsuae_plugin_repair(ui: &mut egui::Ui, plugins_dir: &Path) {
                     next = Some(RepairState::Idle);
                 }
             });
+        }
+        RepairState::Offer(reason) => {
+            ui.label(reason.as_str());
+            ui.label(egui::RichText::new(archivefs_core::recovery::capsimg_fetch::NOTICE).small());
+            ui.horizontal(|ui| {
+                if ui.button("Get capsimg").clicked() {
+                    next = Some(RepairState::Fetching(start_fetch()));
+                }
+                if ui.button("Not now").clicked() {
+                    next = Some(RepairState::Idle);
+                }
+            });
+        }
+        RepairState::Fetching(slot) => {
+            let answer = slot.lock().ok().and_then(|mut guard| guard.take());
+            match answer {
+                None => {
+                    ui.label("Fetching capsimg…");
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(300));
+                }
+                Some(Err(why)) => {
+                    next = Some(RepairState::Message(format!(
+                        "capsimg was not fetched: {why}. Nothing was changed."
+                    )));
+                }
+                Some(Ok(())) => {
+                    next = Some(
+                        match component_install::plan_fsuae_caps_plugin(
+                            plugins_dir,
+                            &plugin_sources(),
+                        ) {
+                            Ok(plan) => RepairState::Confirming(plan),
+                            Err(reason) => RepairState::Message(reason),
+                        },
+                    );
+                }
+            }
         }
         RepairState::Message(text) => {
             ui.label(text.as_str());

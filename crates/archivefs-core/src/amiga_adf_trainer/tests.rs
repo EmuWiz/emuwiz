@@ -819,3 +819,99 @@ fn one_trainer_is_never_selected_for_a_write_that_it_does_not_have() {
     assert_eq!(t.writes[1].value, 0xDEAD_BEEF);
     assert_eq!(t.writes[1].timing, AmigaTrainerTiming::EveryFrame);
 }
+
+// ---- Option C: cheats applied by the running emulator -----------------------
+
+fn timed_lives(timing: &str, original: Option<u32>) -> Value {
+    let mut write = json!({"width": "byte", "address": "0x0001A2B4", "value": 9, "timing": timing});
+    if let Some(original) = original {
+        write["original"] = json!(original);
+    }
+    json!([write])
+}
+
+#[test]
+fn a_switched_on_trainer_for_this_exact_disk_becomes_commands_and_nothing_touches_the_image() {
+    let fx = Fx::new();
+    let m = fx.adf("a.adf", "Alpha");
+    let before = std::fs::read(&m.path).unwrap();
+    let imp = import(vec![entry(
+        &[(&m, Some(1))],
+        "disk",
+        Some(1),
+        timed_lives("after_boot", Some(3)),
+    )]);
+    let p = plan(&imp, &AmigaTrainerContext::for_media(&m));
+    let key = trainer_key(&imp.trainers[0]);
+
+    // Switched off: standing is shown, nothing is sent.
+    let mut choices = TrainerChoices::default();
+    let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    assert!(script.steps.is_empty());
+    assert_eq!(standings[0].proof, TrainerProof::Untested);
+    assert!(standings[0].not_for_this_version.is_none());
+
+    // Switched on: a guard read, then the write.
+    choices.set(&p.media_sha256, &key, true);
+    let (_, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    let lines: Vec<String> = script
+        .steps
+        .iter()
+        .map(|(_, s)| s.amiberry_line())
+        .collect();
+    assert_eq!(
+        lines,
+        ["READ_MEM 0x0001a2b4 1", "WRITE_MEM 0x0001a2b4 1 0x9"]
+    );
+
+    // Another emulator that cannot express it: shown unsupported, not applied.
+    let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::FsUae);
+    assert_eq!(standings[0].proof, TrainerProof::Unsupported);
+    assert!(script.steps.is_empty());
+
+    // A recorded run makes it "Tested" on that emulator only.
+    choices.record_tested(&p.media_sha256, AmigaEmulator::Amiberry, &key);
+    let (standings, _) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    assert_eq!(standings[0].proof, TrainerProof::Tested);
+
+    assert_eq!(
+        std::fs::read(&m.path).unwrap(),
+        before,
+        "the image is never written"
+    );
+}
+
+#[test]
+fn a_trainer_for_another_release_is_not_for_this_version_and_never_sent() {
+    let fx = Fx::new();
+    let m = fx.adf("a.adf", "Alpha");
+    let other = fx.adf("b.adf", "Beta");
+    let imp = import(vec![entry(
+        &[(&other, Some(1))],
+        "disk",
+        Some(1),
+        timed_lives("after_boot", None),
+    )]);
+    let p = plan(&imp, &AmigaTrainerContext::for_media(&m));
+    let mut choices = TrainerChoices::default();
+    choices.set(&p.media_sha256, &trainer_key(&imp.trainers[0]), true);
+    let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    assert_eq!(
+        standings[0].not_for_this_version.as_deref(),
+        Some("Not for this version of the game")
+    );
+    assert!(script.steps.is_empty());
+}
+
+#[test]
+fn a_trainer_with_no_stated_timing_is_unsupported_on_every_emulator_never_applied_blind() {
+    let fx = Fx::new();
+    let m = fx.adf("a.adf", "Alpha");
+    let imp = import(vec![disk1_entry(&m)]);
+    let p = plan(&imp, &AmigaTrainerContext::for_media(&m));
+    let mut choices = TrainerChoices::default();
+    choices.set(&p.media_sha256, &trainer_key(&imp.trainers[0]), true);
+    let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    assert_eq!(standings[0].proof, TrainerProof::Unsupported);
+    assert!(script.steps.is_empty());
+}

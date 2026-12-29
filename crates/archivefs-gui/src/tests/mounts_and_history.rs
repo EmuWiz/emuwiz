@@ -904,6 +904,7 @@ fn heuristic_and_unknown_provenance_are_clear_and_never_show_raw_sources() {
 #[test]
 fn scan_completion_and_activity_use_every_truthful_non_overlapping_count() {
     let summary = ScanPersistSummary {
+        amiga_system_roms: 0,
         changed_during_scan: Vec::new(),
         folder_links_not_followed: Vec::new(),
         system_folder_links_away: Vec::new(),
@@ -1080,6 +1081,7 @@ fn skipped_files_window_redirects_to_collection_discovery_instead_of_duplicating
         skip_reason: Some(archivefs_core::ingestion::SkipReason::MissingPairedFile),
     };
     let summary = ScanPersistSummary {
+        amiga_system_roms: 0,
         changed_during_scan: Vec::new(),
         folder_links_not_followed: Vec::new(),
         system_folder_links_away: Vec::new(),

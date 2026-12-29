@@ -1565,6 +1565,7 @@ fn skipped_files_summary(
     skipped_ambiguous_platform: i64,
 ) -> ScanPersistSummary {
     ScanPersistSummary {
+        amiga_system_roms: 0,
         changed_during_scan: Vec::new(),
         folder_links_not_followed: Vec::new(),
         system_folder_links_away: Vec::new(),

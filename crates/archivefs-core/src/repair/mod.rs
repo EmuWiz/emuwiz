@@ -39,6 +39,7 @@ mod archive_loose_layout;
 pub mod archive_loose_scan;
 pub mod duplicate;
 pub(crate) mod duplicate_dependencies;
+pub mod duplicate_saves;
 pub mod duplicate_scan;
 pub mod duplicate_storage;
 pub mod empty_folders;

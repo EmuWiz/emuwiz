@@ -44,6 +44,7 @@ mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod duplicates_bulk;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
@@ -103,7 +104,9 @@ mod known_discoveries_view;
 mod old_location_looks;
 #[cfg(test)]
 mod one_number_tests;
+mod ps4_package_check;
 mod research_coverage;
+mod retroachievements_panel;
 mod setup_target;
 mod untested_leads_view;
 mod waiting_settings;
@@ -224,6 +227,7 @@ mod installed_game_guard_tests;
 mod keep_progress_view;
 mod kept_copies;
 mod mods_patches;
+mod naming_settings;
 mod nav_groups;
 mod page_memory;
 mod play_history_settings;
@@ -313,6 +317,8 @@ mod view_history_page;
 mod visual_pages;
 mod vmu_window;
 mod whats_new;
+mod whdload_name_lookup;
+mod whdload_names_panel;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod wizzy_line;
@@ -765,6 +771,8 @@ pub(super) struct App {
     dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
+    ps4_package_check: ps4_package_check::State,
+    retroachievements: retroachievements_panel::State,
     notice: Option<Notice>,
     /// Non-alarming confirmation that a separate window was opened; cleared on
     /// navigation or dismissal.
@@ -842,6 +850,7 @@ pub(super) struct App {
     recently_played: recently_played::State,
     /// Settings: the play-history switch and "Clear play history".
     play_history: play_history_settings::State,
+    naming: naming_settings::State,
     /// Settings: how zipped discs are played, and their kept copies.
     disc_play: disc_play_settings::State,
     canonical_organisation_generation: u64,
@@ -901,6 +910,7 @@ pub(super) struct App {
     enhancements: enhancements_panel::EnhancementsState,
     pcsx2_controller: controller_panel::ControllerState,
     hackhash: hackhash::HackHashPageState,
+    whdload_names: whdload_names_panel::WhdloadNamesPanel,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
     reset_page_scroll: bool,
@@ -1022,6 +1032,8 @@ impl App {
             dat_auto_update: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
+            ps4_package_check: Default::default(),
+            retroachievements: Default::default(),
             notice: None,
             handoff_status: None,
             confirm_scan: false,
@@ -1082,6 +1094,7 @@ impl App {
             link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
+            naming: Default::default(),
             disc_play: Default::default(),
             canonical_organisation_generation: 0,
             canonical_organisation_history: Vec::new(),
@@ -1119,6 +1132,7 @@ impl App {
             enhancements: enhancements_panel::EnhancementsState::default(),
             pcsx2_controller: controller_panel::ControllerState::default(),
             hackhash: hackhash::HackHashPageState::new(),
+            whdload_names: whdload_names_panel::WhdloadNamesPanel::default(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
             reset_page_scroll: false,
@@ -4203,8 +4217,12 @@ impl App {
                                 Payload::DuplicateApplied(record) => {
                                     self.duplicate_applied(id, *record);
                                 }
+                                Payload::DuplicateGroupsApplied(outcome) => {
+                                    self.duplicate_groups_applied(id, *outcome);
+                                }
                                 Payload::DuplicateUndone(result) => {
                                     self.duplicate_undo_done(id, *result);
+                                    self.put_back_next();
                                     continue;
                                 }
                                 Payload::RepairHistoryFailed(error) => {
@@ -5071,6 +5089,18 @@ impl eframe::App for App {
         // Rename Games follows whatever saved something, on its own.
         if self.auto_identify.take_set_saved() || reload_library {
             self.rename_rule.saved_checks_changed();
+        }
+        // Results moved to the installed lists: the rows are made again from
+        // them, and no check is offered until that has happened.
+        if self.auto_identify.take_results_moved() {
+            self.rename_rule.hold_checks_until_rows_follow();
+        }
+        // Until the start has carried the earlier checks over, a check would
+        // only repeat saved work: none is offered.
+        let carrying = self.auto_identify.carrying_over();
+        if self.rename_rule.set_carrying_over(carrying) {
+            // The line that says so goes away at once, not at the next input.
+            ui.ctx().request_repaint();
         }
 
         if self.library_reload_due(reload_library) {

@@ -95,6 +95,9 @@ pub fn advice_for(platform: &str, extension: &str) -> String {
             Some("A TOSEC \"Apple IIGS - [2MG]\" catalogue lists .2mg images.")
         }
         ("MSX2", "dsk") => Some("A TOSEC \"MSX2 - Games - [DSK]\" catalogue lists disk images."),
+        ("MSX turboR", "dsk") => {
+            Some("A TOSEC \"MSX TurboR - Games - [DSK]\" catalogue lists disk images.")
+        }
         ("AtariST", "stx") => {
             Some("A TOSEC \"Atari ST - Games - [STX]\" catalogue lists Pasti (.stx) images.")
         }
