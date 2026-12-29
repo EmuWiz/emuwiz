@@ -41,6 +41,8 @@ pub(super) struct Fact {
     pub value: String,
     pub note: Option<String>,
     pub tone: Tone,
+    /// The shared explanation of the format, shown when asked for.
+    pub about: Option<String>,
 }
 
 /// The evidence available right now. `None` means "not known yet".
@@ -264,6 +266,7 @@ fn plain(label: &'static str, value: String, note: Option<String>) -> Fact {
         value,
         note,
         tone: Tone::Plain,
+        about: None,
     }
 }
 
@@ -416,11 +419,13 @@ fn is_index_file(game: &Game) -> bool {
 }
 
 fn format(game: &Game, sources: Sources<'_>) -> Fact {
-    if let Some(found) = sources
-        .detail
-        .and_then(|detail| detail.disk_format.as_ref())
+    if let Some(detail) = sources.detail
+        && let Some(found) = &detail.disk_format
     {
-        return plain("File format", found.line(), Some(found.note().into()));
+        return Fact {
+            about: detail.format_about.clone(),
+            ..plain("File format", found.line(), None)
+        };
     }
     let kind = media_kind_label(&game.archive.archive_kind);
     let value = match (extension(game), kind) {
@@ -479,6 +484,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: value.to_string(),
         note,
         tone: Tone::Warning,
+        about: None,
     };
     let Some(detail) = sources.detail else {
         return if sources.detail_failed {
@@ -523,6 +529,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: "Found, unchanged since the last scan".to_string(),
         note: scope,
         tone: Tone::Good,
+        about: None,
     }
 }
 
@@ -743,6 +750,13 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
                             egui::Label::new(RichText::new(note).small().color(theme::muted(ui)))
                                 .wrap(),
                         );
+                    }
+                    if let Some(about) = &row.about {
+                        egui::CollapsingHeader::new("About this format")
+                            .id_salt(("v2_format_about", game.archive.id))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(about.trim_end()).wrap());
+                            });
                     }
                 });
                 ui.end_row();

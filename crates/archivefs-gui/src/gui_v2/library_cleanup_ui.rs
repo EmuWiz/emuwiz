@@ -70,6 +70,22 @@ pub(super) fn working() -> bool {
     STATE.with_borrow(|state| state.job.is_some())
 }
 
+/// Closes the window when the person goes to another page from it. A running
+/// clean-up keeps it open: Stop is the way out of that.
+pub(super) fn close() {
+    STATE.with_borrow_mut(|state| {
+        if matches!(state.stage, Stage::Applying | Stage::Undoing) {
+            return;
+        }
+        if let Some(cancel) = &state.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        state.stage = Stage::Closed;
+        state.job = None;
+        state.progress = None;
+    });
+}
+
 /// Closed again for the next test on the same thread.
 #[cfg(test)]
 pub(super) fn reset() {

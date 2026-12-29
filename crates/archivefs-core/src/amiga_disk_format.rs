@@ -40,16 +40,13 @@ impl DiskFormat {
         )
     }
 
-    pub fn note(&self) -> &'static str {
+    /// Its entry in [`crate::format_info`], which holds the explanation.
+    pub fn info_id(&self) -> &'static str {
         match self.kind {
-            DiskFormatKind::Ipf => {
-                "A finished preservation copy of the disk, with its copy protection"
-            }
-            DiskFormatKind::KryoFlux => {
-                "The drive's own signal, one file per track: the raw material a disk image is made from, not the same as an IPF"
-            }
-            DiskFormatKind::CapsRaw => "The untouched dump an IPF is made from, not an IPF itself",
-            DiskFormatKind::Adf => "The disk's contents, without its copy protection",
+            DiskFormatKind::Ipf => "ipf",
+            DiskFormatKind::KryoFlux => "kryoflux",
+            DiskFormatKind::CapsRaw => "caps-raw",
+            DiskFormatKind::Adf => "adf",
         }
     }
 }
@@ -149,5 +146,20 @@ mod tests {
         assert_eq!(read(&[("A.ipf", b"CAPS"), ("A.adf", b"DOS")]), None);
         assert_eq!(read(&[("a.nes", b"NES")]), None);
         assert_eq!(in_zip(&folder.path().join("none.zip")), None);
+    }
+
+    #[test]
+    fn every_disk_format_has_its_shared_explanation() {
+        let mut names = BTreeSet::new();
+        for kind in [
+            DiskFormatKind::Ipf,
+            DiskFormatKind::KryoFlux,
+            DiskFormatKind::CapsRaw,
+            DiskFormatKind::Adf,
+        ] {
+            let id = DiskFormat { kind, disks: 1 }.info_id();
+            names.insert(crate::format_info::by_id(id).expect(id).name);
+        }
+        assert_eq!(names.len(), 4);
     }
 }

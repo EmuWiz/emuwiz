@@ -712,3 +712,36 @@ fn a_ps4_package_names_its_game_and_an_incomplete_folder_says_what_it_lacks() {
     assert_eq!(row.tone, Tone::Warning);
     assert!(row.note.unwrap().contains("eboot.bin"));
 }
+
+/// The words come from the shared format information, behind one heading.
+#[test]
+fn an_amiga_disk_format_offers_its_shared_explanation() {
+    use archivefs_core::amiga_disk_format::{DiskFormat, DiskFormatKind};
+    let game = game("/games/amiga/Game.zip", "zip");
+    let detail = Detail {
+        disk_format: Some(DiskFormat {
+            kind: DiskFormatKind::KryoFlux,
+            disks: 2,
+        }),
+        format_about: Some("What it is: a recording".into()),
+        ..detail(true, true, &[])
+    };
+    let sources = Sources {
+        detail: Some(&detail),
+        ..Sources::default()
+    };
+    let row = format(&game, sources);
+    assert_eq!(row.value, "ZIP · 2 disks as KryoFlux recordings");
+    assert_eq!(row.about.as_deref(), Some("What it is: a recording"));
+    let plain = format(&game, Sources::default());
+    assert_eq!(plain.about, None);
+    let drawn = |rows: &[Fact]| {
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| show(ui, &game, rows));
+        });
+        format!("{:?}", output.shapes)
+    };
+    assert!(drawn(&[row]).contains("About this format"));
+    assert!(!drawn(&[plain]).contains("About this format"));
+}

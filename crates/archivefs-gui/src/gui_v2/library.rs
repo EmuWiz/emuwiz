@@ -2446,6 +2446,8 @@ pub(super) struct Detail {
     pub package_picture: Option<eframe::egui::ColorImage>,
     /// What an extracted PlayStation 4 game lacks to be played.
     pub missing_files: Vec<String>,
+    /// The shared explanation of that format, for the emulators found here.
+    pub format_about: Option<String>,
 }
 
 impl Detail {

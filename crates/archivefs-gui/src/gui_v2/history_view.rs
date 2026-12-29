@@ -461,7 +461,7 @@ fn summary_of(transaction: &RenameTransaction, source: Source) -> String {
         }
         Source::PbpExport => "PS1 PBP playing-copy export".into(),
         Source::DuplicateQuarantine => format!(
-            "Moved {} to quarantine",
+            "Moved {} to quarantine (no disk space freed yet)",
             plural(count, "redundant file", "redundant files")
         ),
         Source::PlayingLibrary => format!(

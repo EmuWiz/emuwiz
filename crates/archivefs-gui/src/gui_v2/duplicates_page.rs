@@ -28,7 +28,7 @@ pub(super) const PAGE_SIZE: usize = 25;
 const IGNORE_FILE: &str = "duplicate-review.json";
 const IGNORE_VERSION: u32 = 1;
 /// Systems whose file names are part of a set's identity.
-pub(super) const SET_NAMED_SYSTEMS: &[&str] = &["Arcade", "NeoGeo"];
+pub(super) use archivefs_core::library_cleanup::duplicates::SET_NAMED_SYSTEMS;
 
 // --- building the report (worker thread) -------------------------------------
 
@@ -122,7 +122,7 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
     {
         protect_group(
             &mut group,
-            "arcade sets depend on each other by file name, so identical sets are kept",
+            archivefs_core::library_cleanup::duplicates::ARCADE_KEPT,
         );
     } else if known.iter().any(|game| game.is_preservation_only()) {
         protect_group(&mut group, "preservation recordings are always kept");
@@ -143,6 +143,102 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
     recommend_keeper(&group, &verified, same_system)
 }
 
+/// What the save check before a move covers, for the page and the question.
+pub(super) const SAVES_CHECKED: &str = "Before copies move, EmuWiz looks for your saves in RetroArch's folders, beside the game, and by the game's name in the save folders it knows. RetroArch settings kept for one game file are not checked.";
+
+#[cfg(test)]
+thread_local! {
+    /// What the save check finds in a test, which never reads this machine's.
+    pub(super) static TEST_SAVE_PLACES: std::cell::RefCell<Arc<archivefs_core::repair::duplicate_saves::SavePlaces>> =
+        std::cell::RefCell::default();
+}
+
+/// Where saves are looked for. Reading it takes seconds, so moving several
+/// groups in a row uses one reading for a minute; the folders themselves are
+/// listed anew for each. `Err` when a drive with saves does not answer.
+pub(super) fn save_places(
+    fresh: bool,
+) -> Result<Arc<archivefs_core::repair::duplicate_saves::SavePlaces>, String> {
+    use archivefs_core::bounded_paths::{Looked, PathGate, bounded_job, current_gate, with_gate};
+    use archivefs_core::repair::duplicate_saves::SavePlaces;
+    use std::time::{Duration, Instant};
+    type Read = Option<(Instant, Arc<SavePlaces>)>;
+    static LAST: std::sync::Mutex<Read> = std::sync::Mutex::new(None);
+    #[cfg(test)]
+    if cfg!(test) {
+        return Ok(TEST_SAVE_PLACES.with(|places| places.borrow().clone()));
+    }
+    let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if !fresh
+        && let Some((read, places)) = &*last()
+        && read.elapsed() < Duration::from_secs(60)
+    {
+        return Ok(places.clone());
+    }
+    // Read without holding the lock: a silent drive keeps nobody else waiting.
+    let gate = current_gate().unwrap_or_else(|| Arc::new(PathGate::new()));
+    let started = Instant::now();
+    match with_gate(&gate, || bounded_job("save folders", SavePlaces::discover)) {
+        Looked::Answered(places) => {
+            let places = Arc::new(places);
+            *last() = Some((started, places.clone()));
+            Ok(places)
+        }
+        _ => Err("a drive that holds saves does not answer".into()),
+    }
+}
+
+fn paths_of(group: &ExactDuplicateGroup) -> Vec<PathBuf> {
+    group.members.iter().map(|m| m.path.clone()).collect()
+}
+
+/// For the question before a group moves alone: whose saves nobody checked.
+pub(super) fn saves_doubt(group: &ExactDuplicateGroup) -> Option<String> {
+    let emulators = group
+        .members
+        .iter()
+        .find_map(|member| member.saves_unchecked.as_ref())?;
+    Some(format!(
+        "Your saves in {emulators} could not be checked. The copies have different names, and a save may be kept under one of them. {SAVES_CHECKED}"
+    ))
+}
+
+/// Why this group may not move now because of the player's saves: a game may
+/// have been played, or an emulator added, since the check. Without an answer
+/// for every copy nothing moves.
+pub(super) fn saves_refusal(group: &ExactDuplicateGroup) -> Option<String> {
+    use archivefs_core::repair::duplicate_saves::{saves_only_one_copy_finds, unchecked_for};
+    let paths = paths_of(group);
+    let places = match save_places(false) {
+        Ok(places) => places,
+        Err(why) => return Some(format!("EmuWiz could not check its saves: {why}")),
+    };
+    // A doubt the group already showed was there to read when it was approved.
+    let unchecked = unchecked_for(&paths, &places);
+    if let Some(emulators) = &unchecked
+        && group.members.iter().any(|m| m.saves_unchecked != unchecked)
+    {
+        return Some(format!(
+            "EmuWiz could not check its saves: {emulators}. Check for duplicates again"
+        ));
+    }
+    let saves = match saves_only_one_copy_finds(std::slice::from_ref(&paths), &places).pop() {
+        Some(Ok(saves)) if saves.len() == paths.len() => saves,
+        Some(Err(why)) => return Some(why),
+        _ => return Some("EmuWiz could not check its saves".into()),
+    };
+    paths
+        .iter()
+        .zip(saves)
+        .find(|(path, saves)| *saves > 0 && group.redundant_paths.contains(path))
+        .map(|(path, _)| {
+            format!(
+                "your saves are found by the name and place of '{}', so it is not moved",
+                path.display()
+            )
+        })
+}
+
 /// Joins the core scan with what the library knows, protects groups whose
 /// bytes cannot tell the whole story, and asks core for a keeper suggestion.
 pub(super) fn build_report(
@@ -156,7 +252,15 @@ pub(super) fn build_report(
         .collect();
     let mut groups = Vec::new();
     let mut exact_groups = Vec::new();
-    for mut group in report.groups {
+    let places = save_places(true);
+    let saves = match &places {
+        Ok(places) => archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
+            &report.groups.iter().map(paths_of).collect::<Vec<_>>(),
+            places,
+        ),
+        Err(why) => vec![Err(why.clone()); report.groups.len()],
+    };
+    for (mut group, saves) in report.groups.into_iter().zip(saves) {
         let known: Vec<&Game> = group
             .members
             .iter()
@@ -174,6 +278,24 @@ pub(super) fn build_report(
             Err(why) => protect_group(
                 &mut group,
                 &format!("EmuWiz cannot tell which files your published libraries use: {why}"),
+            ),
+        }
+        match saves {
+            Ok(saves) => {
+                let unchecked = places.as_ref().ok().and_then(|places| {
+                    archivefs_core::repair::duplicate_saves::unchecked_for(
+                        &paths_of(&group),
+                        places,
+                    )
+                });
+                for (member, own) in group.members.iter_mut().zip(saves) {
+                    member.own_saves = own;
+                    member.saves_unchecked = unchecked.clone();
+                }
+            }
+            Err(why) => protect_group(
+                &mut group,
+                &format!("EmuWiz cannot tell which copy your saves belong to: {why}"),
             ),
         }
         let group = judge(group, &known);
@@ -439,6 +561,10 @@ pub(super) struct State {
     page: usize,
     pub(super) view: Option<View>,
     reveal_preview: bool,
+    /// The kind of copies whose files are listed at the top.
+    pub(super) kind: Option<archivefs_core::library_cleanup::duplicates::CopyKind>,
+    /// Several groups at once.
+    pub(super) bulk: super::duplicates_bulk::State,
     /// Tests: where ignored groups are saved instead of the settings folder.
     pub(super) ignore_path: Option<PathBuf>,
 }
@@ -450,9 +576,47 @@ enum Action {
     Restore(String),
     Preview(usize),
     CheckAgain,
+    Tick(String, bool),
+    TickShown,
+    ClearTicks,
+    PreviewTicked,
 }
 
 impl State {
+    /// A ready group of single files that is not ignored: the only kind that
+    /// can go with others. A disc set keeps its own review, and so do copies
+    /// whose saves could not all be checked.
+    fn tickable(&self, group: &ExactDuplicateGroup) -> bool {
+        group.multi_file == archivefs_core::repair::MultiFileProtection::NotMultiFile
+            && !self.is_ignored(group)
+            && self.effective(group).readiness == GroupQuarantineReadiness::Safe
+            && group.members.iter().all(|m| m.saves_unchecked.is_none())
+    }
+
+    /// Every ready group in the list as it is filtered now, on all its pages.
+    fn tickable_shown(&self, report: &DuplicateReport) -> Vec<String> {
+        let shown = self.view.iter().flat_map(|view| &view.shown);
+        shown
+            .filter_map(|index| {
+                report
+                    .exact_groups
+                    .get(report.groups.get(*index)?.exact_index)
+            })
+            .filter(|group| self.tickable(group))
+            .map(|group| group.sha256.clone())
+            .collect()
+    }
+
+    /// The ticked groups that may still go, with the copy to keep as chosen.
+    fn ticked_groups(&self, report: &DuplicateReport) -> Vec<ExactDuplicateGroup> {
+        report
+            .exact_groups
+            .iter()
+            .filter(|group| self.bulk.has(&group.sha256) && self.tickable(group))
+            .map(|group| self.effective(group))
+            .collect()
+    }
+
     /// `group` with the person's own choice of copy applied, when there is one
     /// and it still fits.
     pub(super) fn effective(&self, group: &ExactDuplicateGroup) -> ExactDuplicateGroup {
@@ -648,15 +812,31 @@ pub(super) fn quarantined(history: &[DuplicateRepairRecord]) -> (u64, usize) {
 // --- page --------------------------------------------------------------------
 
 impl App {
+    fn copies_section(&mut self, ui: &mut egui::Ui) {
+        crate::ui::page_kit::section_title(ui, "What EmuWiz knows about copies");
+        super::cleanup_duplicates_ui::figures(ui, self.duplicate_review.kind);
+        ui.add_space(theme::SPACE_SM);
+    }
+
     pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
         // The page header already names the page; the notes sit under Advanced.
+        // Before anything was compared, comparing comes first.
+        let first = self.duplicate_report.is_some() || self.duplicate_review.kind.is_some();
+        if first {
+            self.copies_section(ui);
+        }
         self.equivalent_duplicates_section(ui);
         crate::ui::page_kit::advanced_section(ui, "duplicates-explained", |ui| {
             ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
+            ui.label(SAVES_CHECKED);
         });
         self.duplicate_repair_status(ui);
+        self.duplicates_bulk_parts(ui);
         let Some(report) = self.duplicate_report.take() else {
             self.duplicates_not_checked(ui);
+            if !first {
+                self.copies_section(ui);
+            }
             return;
         };
         // Taken out for the frame rather than copied: it can be large.
@@ -686,6 +866,26 @@ impl App {
                 None
             }
             Action::Preview(index) => Some(index),
+            Action::Tick(sha, on) => {
+                self.duplicate_review.bulk.tick(sha, on);
+                None
+            }
+            Action::TickShown => {
+                let ready = self.duplicate_review.tickable_shown(&report);
+                self.duplicate_review.bulk.tick_all(ready);
+                None
+            }
+            Action::ClearTicks => {
+                self.duplicate_review.bulk.clear();
+                None
+            }
+            Action::PreviewTicked => {
+                let groups = self.duplicate_review.ticked_groups(&report);
+                self.duplicate_review
+                    .bulk
+                    .open(groups, report.matched.clone());
+                None
+            }
             Action::CheckAgain => {
                 again = true;
                 None
@@ -870,6 +1070,11 @@ impl App {
                 count(view.matched_tabs[Show::Ignored as usize] as u64),
             ));
         }
+        if focus.is_none()
+            && let Some(chosen) = bulk_bar(ui, state, report, busy)
+        {
+            action = Some(chosen);
+        }
         let page = state.page;
         let picked = pager(ui, page, total, "groups");
         for index in shown {
@@ -901,15 +1106,15 @@ impl App {
         ui.add_space(theme::SPACE_SM);
         for (title, amount, meaning) in [
             (
-                "Redundant data",
+                "Found: stored more than once",
                 bytes(space.redundant),
                 "Stored more than once in the groups below, whichever copy you keep.".to_string(),
             ),
             (
-                "Potentially recoverable",
+                "Could be freed one day",
                 bytes(space.recoverable),
                 format!(
-                    "Disk space held by the extra copies in {} ready group(s). Nothing is freed by a quarantine.",
+                    "Held by the extra copies in {} ready group(s). Moving them to quarantine frees nothing yet.",
                     count(view.counts[Show::Ready as usize] as u64)
                 ),
             ),
@@ -922,7 +1127,7 @@ impl App {
                 ),
             ),
             (
-                "Actually recovered",
+                "Storage actually reclaimed",
                 bytes(space.recovered),
                 "EmuWiz has not permanently removed anything.".to_string(),
             ),
@@ -1020,6 +1225,45 @@ pub(super) fn pager(ui: &mut egui::Ui, page: usize, total: usize, what: &str) ->
     go
 }
 
+/// Ticking several ready groups and reviewing them together.
+fn bulk_bar(
+    ui: &mut egui::Ui,
+    state: &State,
+    report: &DuplicateReport,
+    busy: bool,
+) -> Option<Action> {
+    let ticked = state.ticked_groups(report);
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Select all ready in this list"))
+            .on_hover_text("Every group in the list below that is ready, on all its pages")
+            .clicked()
+        {
+            action = Some(Action::TickShown);
+        }
+        if ticked.is_empty() {
+            ui.label("Tick ready groups to move their extra copies together.");
+            return;
+        }
+        if ui.button("Clear the selection").clicked() {
+            action = Some(Action::ClearTicks);
+        }
+        let files: usize = ticked.iter().map(|group| group.redundant_paths.len()).sum();
+        let label = format!(
+            "Review {} group{} ({} file{})",
+            count(ticked.len() as u64),
+            if ticked.len() == 1 { "" } else { "s" },
+            count(files as u64),
+            if files == 1 { "" } else { "s" },
+        );
+        if ui.add_enabled_ui(!busy, |ui| primary(ui, &label)).inner {
+            action = Some(Action::PreviewTicked);
+        }
+    });
+    action
+}
+
 fn group_card(
     ui: &mut egui::Ui,
     state: &State,
@@ -1037,6 +1281,24 @@ fn group_card(
         .or(group.members.first())
         .map_or("", |m| m.title.as_str());
     let system = group.members.first().map_or("", |m| m.platform.as_str());
+    if state.tickable(exact) {
+        let mut on = state.bulk.has(&group.sha256);
+        if ui
+            .add_enabled(!busy, egui::Checkbox::new(&mut on, "Move with the others"))
+            .changed()
+        {
+            action = Some(Action::Tick(group.sha256.clone(), on));
+        }
+    }
+    if let Some(emulators) = exact
+        .members
+        .iter()
+        .find_map(|m| m.saves_unchecked.as_ref())
+    {
+        ui.label(format!(
+            "EmuWiz could not check these copies' saves in {emulators}. They have different names, and a save there may be kept under one of them, so this group does not move together with others."
+        ));
+    }
     ui.heading(format!("{title} · {} copies", group.members.len()));
     ui.label(format!(
         "{system} · {} each · {} redundant",
