@@ -330,7 +330,7 @@ impl<'a> Scraper<'a> {
             .local_path
             .as_deref()
             .and_then(|path| crate::scan_links::online_lookup_allowed(path).err());
-        for provider in self.policy.enabled_order() {
+        for provider in self.policy.askable_order() {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 report.cancelled = true;
                 break;

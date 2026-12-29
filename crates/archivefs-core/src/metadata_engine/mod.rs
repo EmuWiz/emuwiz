@@ -40,6 +40,7 @@ pub mod keys;
 pub mod limiter;
 pub mod policy;
 pub mod provider;
+pub mod provider_registry;
 pub mod provider_status;
 pub mod providers;
 pub mod store;

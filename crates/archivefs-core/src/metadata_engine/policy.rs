@@ -29,6 +29,16 @@ pub const SCRAPE_PROVIDERS: [Provider; 7] = [
     Provider::TheGamesDb,
 ];
 
+/// The providers in use before the consent setting existed; a policy saved
+/// then keeps asking them.
+const LEGACY_CONSENTED: [Provider; 5] = [
+    Provider::Hasheous,
+    Provider::LibretroThumbnails,
+    Provider::ScreenScraper,
+    Provider::TheGamesDb,
+    Provider::SteamGridDb,
+];
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrapeMode {
@@ -56,6 +66,12 @@ pub struct ProviderPolicy {
     /// Empty means no preference.
     #[serde(default)]
     pub regions: Vec<String>,
+    /// Providers the user allowed to receive library hashes or names. `None`
+    /// is a policy saved before this setting existed: the providers that
+    /// were already in use stay allowed, every newer one is off until the user
+    /// turns it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<BTreeSet<Provider>>,
 }
 
 fn default_not_found_days() -> u32 {
@@ -70,6 +86,7 @@ impl Default for ProviderPolicy {
             mode: ScrapeMode::MissingOnly,
             not_found_days: DEFAULT_NOT_FOUND_DAYS,
             regions: Vec::new(),
+            consent: None,
         }
     }
 }
@@ -103,6 +120,42 @@ impl ProviderPolicy {
             .order
             .into_iter()
             .filter(|provider| !self.disabled.contains(provider))
+            .collect()
+    }
+
+    /// Whether the user allowed `provider` to receive what it needs to
+    /// answer (hashes, names). A provider that is sent nothing needs none.
+    pub fn has_consent(&self, provider: Provider) -> bool {
+        if super::provider_registry::descriptor(provider)
+            .is_none_or(|descriptor| descriptor.sends == super::provider_registry::Sends::Nothing)
+        {
+            return true;
+        }
+        match &self.consent {
+            Some(allowed) => allowed.contains(&provider),
+            None => LEGACY_CONSENTED.contains(&provider),
+        }
+    }
+
+    pub fn set_consent(&mut self, provider: Provider, allowed: bool) {
+        let mut set = self
+            .consent
+            .take()
+            .unwrap_or_else(|| LEGACY_CONSENTED.iter().copied().collect());
+        if allowed {
+            set.insert(provider);
+        } else {
+            set.remove(&provider);
+        }
+        self.consent = Some(set);
+    }
+
+    /// The providers a scrape may actually ask, highest priority first:
+    /// enabled and, where library data leaves the computer, allowed.
+    pub fn askable_order(&self) -> Vec<Provider> {
+        self.enabled_order()
+            .into_iter()
+            .filter(|provider| self.has_consent(*provider))
             .collect()
     }
 
