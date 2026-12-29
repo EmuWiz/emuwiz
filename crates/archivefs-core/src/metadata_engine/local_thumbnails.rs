@@ -191,8 +191,9 @@ impl LocalThumbnails {
                     if name.is_empty() || !names.contains(&name) {
                         continue;
                     }
-                    let path = root.join(system).join(folder).join(format!("{name}.png"));
-                    if usable_picture(&path, *kind) {
+                    let kind_folder = root.join(system).join(folder);
+                    let path = kind_folder.join(format!("{name}.png"));
+                    if let Some(path) = usable_picture(&path, &kind_folder, *kind) {
                         out.push(LocalThumbnail {
                             kind: *kind,
                             path,
@@ -215,21 +216,30 @@ pub fn known_assets(found: &[LocalThumbnail]) -> BTreeSet<AssetKind> {
     found.iter().map(|thumbnail| thumbnail.kind).collect()
 }
 
-fn usable_picture(path: &Path, kind: AssetKind) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
+/// The file to show for `path`, if it is a usable picture. The thumbnail
+/// sets name regional variants with links to another picture in the same
+/// folder; such a link is followed only when its target is a regular file in
+/// that same folder, and the target itself is returned, so nothing outside
+/// the folder is ever read and a later change of the link is not followed.
+fn usable_picture(path: &Path, kind_folder: &Path, kind: AssetKind) -> Option<PathBuf> {
+    let link = std::fs::symlink_metadata(path).ok()?;
+    let path = if link.file_type().is_symlink() {
+        let folder = std::fs::canonicalize(kind_folder).ok()?;
+        let target = std::fs::canonicalize(path).ok()?;
+        if target.parent() != Some(folder.as_path()) {
+            return None;
+        }
+        target
+    } else {
+        path.to_path_buf()
     };
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
     if !metadata.file_type().is_file() || metadata.len() == 0 || metadata.len() > max_bytes(kind) {
-        return false;
+        return None;
     }
     let mut head = [0u8; 16];
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(read) = file.read(&mut head) else {
-        return false;
-    };
-    accepted_extension(kind, &head[..read]) == Some("png")
+    let read = std::fs::File::open(&path).ok()?.read(&mut head).ok()?;
+    (accepted_extension(kind, &head[..read]) == Some("png")).then_some(path)
 }
 
 #[cfg(test)]

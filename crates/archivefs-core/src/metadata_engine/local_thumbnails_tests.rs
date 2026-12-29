@@ -81,7 +81,7 @@ fn nothing_is_offered_without_a_verified_name_or_on_another_system() {
 }
 
 #[test]
-fn a_link_a_folder_or_a_file_that_is_not_a_png_is_never_offered() {
+fn a_link_leaving_its_folder_a_folder_or_a_file_that_is_not_a_png_is_never_offered() {
     let root = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let outside = elsewhere.path().join("private.png");
@@ -100,6 +100,39 @@ fn a_link_a_folder_or_a_file_that_is_not_a_png_is_never_offered() {
     put(root.path(), SNES, "Named_Boxarts", "Empty (USA)", b"");
     let thumbnails = LocalThumbnails::index(&[root.path().to_path_buf()]);
     for name in ["Linked (USA)", "Folder (USA)", "Jpeg (USA)", "Empty (USA)"] {
+        assert!(
+            thumbnails.find("SNES", &names(&[name])).is_empty(),
+            "{name} was offered"
+        );
+    }
+}
+
+#[test]
+fn a_regional_alias_link_to_a_picture_in_the_same_folder_is_followed_to_that_picture() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(SNES).join("Named_Boxarts");
+    let target = put(root.path(), SNES, "Named_Boxarts", "Zed (USA)", PNG);
+    std::os::unix::fs::symlink("Zed (USA).png", dir.join("Zed (USA, Europe).png")).unwrap();
+    // A link into another system's folder is not this folder's picture,
+    // and neither is a chain of links that ends outside it.
+    put(
+        root.path(),
+        "Sega - Game Gear",
+        "Named_Boxarts",
+        "Other (USA)",
+        PNG,
+    );
+    std::os::unix::fs::symlink(
+        "../../Sega - Game Gear/Named_Boxarts/Other (USA).png",
+        dir.join("Other (USA).png"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("Other (USA).png", dir.join("Chain (USA).png")).unwrap();
+    let thumbnails = LocalThumbnails::index(&[root.path().to_path_buf()]);
+    let found = thumbnails.find("SNES", &names(&["Zed (USA, Europe)"]));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, fs::canonicalize(&target).unwrap());
+    for name in ["Other (USA)", "Chain (USA)"] {
         assert!(
             thumbnails.find("SNES", &names(&[name])).is_empty(),
             "{name} was offered"
