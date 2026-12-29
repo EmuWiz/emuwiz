@@ -856,7 +856,6 @@ fn preview_by_rule_streaming_inner(
         None => (None, Default::default()),
     };
     let mut rows = Vec::with_capacity(PREVIEW_CHUNK);
-    let mut blocked: Vec<(RuleRow, std::path::PathBuf)> = Vec::new();
     let mut given_at = std::time::Instant::now();
     // Read once for the whole list. When it cannot be read, a game with no
     // verified name is simply said to be waiting for a check, as before.
@@ -1054,15 +1053,7 @@ fn preview_by_rule_streaming_inner(
                 (Some(candidate), preview)
             }
         };
-        // A game refused only because another game of this list wears the
-        // name it would take may be part of a ring that trades names: kept
-        // back until the whole list is known (see [`super::swap_groups`]).
-        let waits_for_a_ring = if wanted.is_none() && !with_folder {
-            taken_by_a_file(&game.path, proposed.as_ref(), &preview)
-        } else {
-            None
-        };
-        let row = RuleRow {
+        rows.push(RuleRow {
             source: game.path.clone(),
             title: game.title.clone(),
             current,
@@ -1070,12 +1061,7 @@ fn preview_by_rule_streaming_inner(
             candidates,
             agreed: agreed.ok(),
             preview,
-        };
-        if let Some(destination) = waits_for_a_ring {
-            blocked.push((row, destination));
-            continue;
-        }
-        rows.push(row);
+        });
         // Rows someone watches change are handed over as they are made.
         let waited = wanted.is_some() && given_at.elapsed() >= GIVE_EVERY;
         if rows.len() >= PREVIEW_CHUNK || waited {
@@ -1083,98 +1069,9 @@ fn preview_by_rule_streaming_inner(
             given_at = std::time::Instant::now();
         }
     }
-    if !blocked.is_empty() {
-        rows.extend(resolve_rings(database, blocked, generation, save_locations));
-    }
     if !rows.is_empty() {
         sink(rows);
     }
-}
-
-/// The path a refused game would take, when the only thing in its way is a
-/// file already there under that name.
-fn taken_by_a_file(
-    source: &Path,
-    proposed: Option<&CandidateName>,
-    preview: &Result<super::game_rename::GameRenamePreview, String>,
-) -> Option<std::path::PathBuf> {
-    let why = preview.as_ref().err()?;
-    if keeps_its_file_name(why) || !why.contains("already exists") {
-        return None;
-    }
-    let name = super::game_rename::normalise_new_file_name(source, &proposed?.stem).ok()?;
-    let destination = source.with_file_name(name);
-    (destination != source && std::fs::symlink_metadata(&destination).is_ok())
-        .then_some(destination)
-}
-
-/// The games kept back, with rings that trade names made ready as a group;
-/// every other game keeps the reason it was refused for.
-fn resolve_rings(
-    database: &crate::Database,
-    blocked: Vec<(RuleRow, std::path::PathBuf)>,
-    generation: u64,
-    save_locations: &super::game_rename::RetroArchSaveLocations,
-) -> Vec<RuleRow> {
-    use super::swap_groups::{FileStamp, SwapRole, preview_in_ring, rings};
-    let wishes: Vec<(std::path::PathBuf, std::path::PathBuf)> = blocked
-        .iter()
-        .map(|(row, destination)| (row.source.clone(), destination.clone()))
-        .collect();
-    let mut rows: Vec<RuleRow> = blocked.into_iter().map(|(row, _)| row).collect();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let (mut ready, mut refused, mut first_why) = (0, 0, None);
-    for (number, ring) in rings(&wishes).iter().enumerate() {
-        let name = format!("ring-{stamp}-{number}");
-        let made: Result<Vec<_>, String> = ring
-            .iter()
-            .enumerate()
-            .map(|(index, &at)| {
-                let (source, destination) = &wishes[at];
-                let seen = FileStamp::of(source).ok_or("The file cannot be seen.")?;
-                let role = SwapRole {
-                    ring: name.clone(),
-                    index,
-                    size: ring.len(),
-                    seen,
-                };
-                preview_in_ring(
-                    database,
-                    source,
-                    destination,
-                    role,
-                    generation,
-                    save_locations,
-                )
-                .map(|preview| (at, preview))
-            })
-            .collect();
-        match made {
-            Ok(previews) => {
-                ready += ring.len();
-                for (at, preview) in previews {
-                    rows[at].preview = Ok(preview);
-                }
-            }
-            Err(why) => {
-                refused += ring.len();
-                first_why.get_or_insert(why);
-            }
-        }
-    }
-    if ready + refused > 0 {
-        log::info!(
-            "rename preview: {ready} games that trade names with others are ready to be renamed together; \
-             {refused} more could not be{}",
-            first_why.map_or_else(String::new, |why| format!(
-                " (first reason: {})",
-                why.chars().take(120).collect::<String>()
-            ))
-        );
-    }
-    rows
 }
 
 /// The previews a rule's reviewed rows would apply, with the person's

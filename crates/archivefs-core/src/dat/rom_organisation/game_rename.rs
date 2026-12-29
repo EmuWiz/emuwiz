@@ -69,10 +69,6 @@ pub struct GameRenamePreview {
     pub uncertain_saves: Vec<UncertainSave>,
     /// What the person chose for [`Self::uncertain_saves`].
     pub uncertain_choice: Option<UncertainSaveChoice>,
-    /// Set when the game trades names with others (see [`super::swap_groups`]):
-    /// its new name is taken until they move, so it is applied only with them,
-    /// never by [`apply_game_rename_batch`].
-    pub swap: Option<super::swap_groups::SwapRole>,
 }
 
 /// A save named after the game that another library game could also own,
@@ -2436,7 +2432,6 @@ fn preview_game_rename_with(
         disc_set,
         uncertain_saves,
         uncertain_choice: None,
-        swap: None,
     })
 }
 
@@ -2968,10 +2963,6 @@ fn apply_batch_inner(
     // Before anything is read or changed: the go-ahead must be for exactly
     // these previews, fresh, unused, with a History record writable.
     consume_approval(approval, previews, journal_dir)?;
-    // A game that trades names with others is renamed only with them.
-    if previews.iter().any(|preview| preview.swap.is_some()) {
-        return Err("A game that swaps names with others can only be renamed together with them. Nothing was changed.".into());
-    }
     // A 7z or RAR keeps its file name (owner decision 26 Nov 2026), whatever
     // an old preview says: checked again here, by name and by content, on the
     // apply side only (undo and recovery never come through here). The other

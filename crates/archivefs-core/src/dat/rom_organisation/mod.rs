@@ -48,7 +48,6 @@ pub mod protected_catalogue;
 pub mod rename_guard;
 pub(crate) mod run_cache;
 mod split_disc_lock;
-pub mod swap_groups;
 pub mod switch_kind;
 pub mod tombstones;
 pub mod transaction;

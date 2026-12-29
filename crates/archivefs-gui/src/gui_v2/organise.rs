@@ -293,23 +293,6 @@ fn settle_folder_moves(journal: &Path, report: &mut Report) {
             )),
         }
     }
-    // Games that were trading names when the program stopped.
-    for settled in archivefs_core::dat::rom_organisation::swap_groups::settle_unfinished(journal) {
-        use archivefs_core::dat::rom_organisation::swap_groups::Settled;
-        match settled {
-            Settled::Finished(_) => report.recovered.push(
-                "A swap of game names that was being finished when the program stopped was already complete."
-                    .into(),
-            ),
-            Settled::PutBack(_) => report.recovered.push(
-                "A swap of game names was interrupted. Every game has its earlier name again."
-                    .into(),
-            ),
-            Settled::Waiting(_, why) => report.failed.push(format!(
-                "A swap of game names was interrupted and is not settled yet: {why}. Undo it in History to put every name back."
-            )),
-        }
-    }
 }
 
 /// What the worker has done so far, read by the page every frame. The worker
