@@ -346,11 +346,14 @@ impl State {
     /// Whether a running pass saved some games since this was last asked: a
     /// page that lists games need not wait for the end of the pass.
     pub(super) fn take_set_saved(&mut self) -> bool {
-        // Results moved to another list id by the start-up count are news to a
-        // page that read them before: it read "not checked" for games whose
-        // checks were only waiting under an older id.
-        let moved = self.results_moved.swap(false, Ordering::Relaxed);
-        std::mem::take(&mut self.set_saved) | moved
+        std::mem::take(&mut self.set_saved)
+    }
+
+    /// Whether saved results were moved to the installed lists since this was
+    /// last asked: a page that read them before read "not checked" for games
+    /// whose checks were only waiting under an older list id.
+    pub(super) fn take_results_moved(&mut self) -> bool {
+        self.results_moved.swap(false, Ordering::Relaxed)
     }
 
     /// Whether the early step that carries saved results over should start
@@ -421,6 +424,9 @@ impl State {
             && !frame.others_busy
             && !frame.loading
             && !self.waits_for_the_plan()
+            // Not before the saved results are on the installed lists: a pass
+            // would plan the games that only look unchecked.
+            && !self.carrying_over()
             && self.due.is_some_and(|due| now >= due)
     }
 
@@ -1636,23 +1642,39 @@ fn carry_results_over(
     reported: &AtomicBool,
 ) {
     let started = Instant::now();
-    match archivefs_core::dat::reaudit::relink_saved_results(
-        database,
-        &archivefs_core::dat::configured_catalogues::configured_catalogues(inputs),
-    ) {
-        Ok(report) if report.relinked > 0 || report.left() > 0 => {
-            log::info!(
-                "saved results across a list update: {} ({:.1} s)",
-                report.line(),
-                started.elapsed().as_secs_f64()
-            );
-            // A page that already read them reads them again.
-            if report.relinked > 0 {
-                results_moved.store(true, Ordering::Relaxed);
+    // Two starters (this step and a count) may meet: the one that finds the
+    // library held by the other's transaction asks again after it has ended,
+    // and says nothing is carried over only once it really was or could not be.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match archivefs_core::dat::reaudit::relink_saved_results(
+            database,
+            &archivefs_core::dat::configured_catalogues::configured_catalogues(inputs),
+        ) {
+            Ok(report) => {
+                if report.relinked > 0 || report.left() > 0 {
+                    log::info!(
+                        "saved results across a list update: {} ({:.1} s)",
+                        report.line(),
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                // A page that already read them reads them again.
+                if report.relinked > 0 {
+                    results_moved.store(true, Ordering::Relaxed);
+                }
+                break;
+            }
+            Err(error) if tries < 3 => {
+                log::info!("saved results were not carried over yet ({error}); asking again");
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Err(error) => {
+                log::warn!("saved results were not carried over: {error}");
+                break;
             }
         }
-        Ok(_) => {}
-        Err(error) => log::warn!("saved results were not carried over: {error}"),
     }
     reported.store(true, Ordering::Relaxed);
 }

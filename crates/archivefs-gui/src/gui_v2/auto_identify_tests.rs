@@ -1652,12 +1652,14 @@ fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
 #[test]
 fn results_moved_by_a_count_are_news_to_a_page_once() {
     let mut state = State::default();
-    assert!(!state.take_set_saved());
+    assert!(!state.take_results_moved());
     state
         .results_moved_flag()
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(state.take_set_saved());
+    // A saving pass and moved results are different news.
     assert!(!state.take_set_saved());
+    assert!(state.take_results_moved());
+    assert!(!state.take_results_moved());
 }
 
 /// The window says the earlier checks are being carried over until the start's

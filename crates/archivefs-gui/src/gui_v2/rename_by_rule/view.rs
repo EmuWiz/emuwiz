@@ -1790,6 +1790,7 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
     let review = count(state, RowFilter::Review);
     let exact = exact_names_to_accept(state);
     let carrying = state.check_games.carrying_over()
+        && matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && !super::check_games::unchecked_paths_whenever(
             &state.rows,
             &state.excluded,
@@ -1797,6 +1798,11 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
         )
         .is_empty();
     let words = match (ready, review) {
+        _ if carrying && ready > 0 => format!(
+            "I have new names for {}. {}",
+            games_word(ready),
+            super::check_games::CARRYING_OVER
+        ),
         _ if carrying => super::check_games::CARRYING_OVER.to_owned(),
         _ if state.waiting_for_text().is_some() && ready == 0 => {
             "No rule is entered yet, so there are no new names. Type it above, or use the catalogue names."

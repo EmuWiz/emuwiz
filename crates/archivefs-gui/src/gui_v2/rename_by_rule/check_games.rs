@@ -199,6 +199,8 @@ pub(super) struct CheckGames {
     /// installed lists: games may look unchecked only because their results
     /// still wait under an older list id. Nothing is offered meanwhile.
     carrying_over: bool,
+    /// Results just moved to other list ids and the rows have not followed yet.
+    settling: bool,
 }
 
 /// The selection a check was made for: the games on the page, as a set.
@@ -320,12 +322,20 @@ impl CheckGames {
     }
 
     /// The window says whether the start still carries earlier checks over.
-    pub fn set_carrying_over(&mut self, carrying: bool) {
-        self.carrying_over = carrying;
+    pub fn set_carrying_over(&mut self, carrying: bool) -> bool {
+        std::mem::replace(&mut self.carrying_over, carrying) != carrying
+    }
+
+    pub fn set_settling(&mut self, settling: bool) {
+        self.settling = settling;
+    }
+
+    pub fn settling(&self) -> bool {
+        self.settling
     }
 
     pub fn carrying_over(&self) -> bool {
-        self.carrying_over
+        self.carrying_over || self.settling
     }
 
     /// The last check read this game and found a firm answer (no entry
@@ -439,7 +449,7 @@ pub(super) fn unchecked_paths(
 ) -> Vec<PathBuf> {
     // Not before the start has carried the earlier checks over: a check now
     // could only repeat work that is saved.
-    if checks.carrying_over {
+    if checks.carrying_over || checks.settling {
         return Vec::new();
     }
     unchecked_paths_whenever(rows, excluded, checks)
@@ -1065,8 +1075,17 @@ mod tests {
         assert!(unchecked_paths(&rows, &none, &checks).is_empty());
         assert_eq!(unchecked_paths_whenever(&rows, &none, &checks).len(), 2);
         assert!(CARRYING_OVER.starts_with("Carrying your earlier checks over"));
-        // Once the start has reported, the same games are offered as before.
-        checks.set_carrying_over(false);
+        // Once the start has reported, the same games are offered as before,
+        // but not while the rows have yet to follow results that moved.
+        assert!(checks.set_carrying_over(false), "a change is reported");
+        assert!(
+            !checks.set_carrying_over(false),
+            "no change, nothing to say"
+        );
+        checks.set_settling(true);
+        assert!(unchecked_paths(&rows, &none, &checks).is_empty());
+        assert!(checks.carrying_over());
+        checks.set_settling(false);
         assert_eq!(unchecked_paths(&rows, &none, &checks).len(), 2);
     }
 

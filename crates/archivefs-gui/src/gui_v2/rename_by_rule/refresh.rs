@@ -157,6 +157,10 @@ impl RuleState {
     pub(super) fn poll_refresh(&mut self) {
         self.poll_answers();
         self.take_new_rows();
+        // Rows made again after results moved: checks may be offered again.
+        if self.check_games.settling() && !self.refresh.pending() {
+            self.check_games.set_settling(false);
+        }
         if !self.refresh.wanted.is_empty() && !self.busy_with_other_work() {
             // An open "Rename N games?" would count the old rows.
             self.confirming = false;
