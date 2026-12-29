@@ -10,13 +10,13 @@ use archivefs_core::game_identity_view::GameIdentityView;
 use archivefs_core::identity_source::screenscraper::ScreenScraperCredentials;
 use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
-    engine::{KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest},
+    engine::{KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, needs_another_look},
     evidence::{GameEvidence, evidence_from_view},
     limiter::Priority,
     now_unix,
     providers::igdb,
     runner::{RunSettings, engine_root, with_engine},
-    store::GameRecord,
+    store::{GameRecord, MetadataStore},
 };
 use eframe::egui;
 use std::collections::HashSet;
@@ -147,6 +147,52 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
     )??;
     lines.append(&mut notes);
     Ok((report, lines))
+}
+
+/// Games asked about earlier whose answers are worth another look, because
+/// they have since been verified: held matches are used, and their pictures
+/// fetched. No name is sent that was not already allowed, and a game never
+/// asked about is left alone. Runs on the caller's thread, which must not be
+/// the window's. Returns how many games were worked on.
+// The window calls this when a library load brings newly verified games.
+#[allow(dead_code)]
+pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usize, String> {
+    let root = engine_root()?;
+    let store = MetadataStore::new(&root);
+    let mut due = Vec::new();
+    for (archive, known) in games {
+        let Ok(Some(record)) = store.find(None, &archive.absolute_path) else {
+            continue;
+        };
+        let evidence = evidence_of(&archive)?;
+        if record.has_provider_answers() && needs_another_look(&record, &evidence) {
+            due.push((evidence, known));
+        }
+    }
+    if due.is_empty() {
+        return Ok(0);
+    }
+    with_engine(
+        RunSettings {
+            engine_root: &root,
+            priority: Priority::Background,
+            queue_artwork: false,
+            screenscraper: None,
+        },
+        &mut |_| {},
+        |scraper, _, _| {
+            for (evidence, known) in &due {
+                scraper.scrape_game(
+                    evidence,
+                    known,
+                    &ScrapeRequest::default(),
+                    now_unix(),
+                    None,
+                )?;
+            }
+            Ok::<_, String>(due.len())
+        },
+    )?
 }
 
 /// What the person is told afterwards. "Nobody could be reached" and

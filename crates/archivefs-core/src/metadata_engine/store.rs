@@ -89,6 +89,10 @@ pub struct GameRecord {
     /// When each provider last answered "not found".
     #[serde(default)]
     pub not_found: BTreeMap<Provider, u64>,
+    /// The verified identity the providers were last asked about. When it
+    /// changes, what was held or not found is looked at again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked_up_as: Option<String>,
     /// Other providers' ids for this game, learned from a hash lookup.
     #[serde(default)]
     pub provider_ids: BTreeMap<Provider, String>,
@@ -169,6 +173,7 @@ impl GameRecord {
             key,
             providers: BTreeMap::new(),
             not_found: BTreeMap::new(),
+            looked_up_as: None,
             provider_ids: BTreeMap::new(),
             dismissed_provider_ids: BTreeMap::new(),
             manual_fields: BTreeMap::new(),

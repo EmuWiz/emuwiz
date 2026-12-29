@@ -1982,3 +1982,45 @@ fn a_held_file_name_match_is_used_once_the_name_may_be_used() {
     assert!(used(&fixture, &evidence));
     assert_eq!(libretro.calls(), 2);
 }
+
+#[test]
+fn verification_uses_a_held_name_match_from_the_stored_answer_without_asking() {
+    let fixture = Fixture::new(&["libretro-thumbnails"]);
+    let libretro = Fake::new(Provider::LibretroThumbnails, GENRE, &[], |_| {
+        ScrapeOutcome::NotFound
+    });
+    let mut evidence = game("/games/smw.sfc");
+    let mut record = fixture.store.load(&evidence.key).unwrap();
+    record.put_provider_record(
+        Provider::LibretroThumbnails,
+        ProviderRecord {
+            provider_game_id: Some("System/Super Mario World (USA)".to_string()),
+            title: None,
+            fetched_at_unix_seconds: 1,
+            basis: MatchBasis::VerifiedNamePlatform,
+            state: RecordState::Suggested {
+                reason: HELD_FILE_NAME.to_string(),
+            },
+            fields: Default::default(),
+            assets: Vec::new(),
+        },
+    );
+    record.not_found.insert(Provider::Igdb, 1);
+    fixture.store.save_merged(&mut record).unwrap();
+    assert!(!needs_another_look(&record, &evidence));
+    evidence.verified = Some(VerifiedName {
+        name: "Super Mario World (USA)".to_string(),
+        source: "No-Intro".to_string(),
+    });
+    assert!(needs_another_look(&record, &evidence));
+    scrape_genre(&fixture, &libretro, &evidence);
+    let after = fixture.store.load(&evidence.key).unwrap();
+    assert!(
+        after.providers[&Provider::LibretroThumbnails]
+            .state
+            .is_used()
+    );
+    assert!(after.not_found.is_empty(), "the old not-found is stale");
+    assert_eq!(libretro.calls(), 0);
+    assert!(!needs_another_look(&after, &evidence));
+}

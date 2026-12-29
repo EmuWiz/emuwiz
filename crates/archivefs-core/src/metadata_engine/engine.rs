@@ -27,11 +27,12 @@ use super::assets::{
     AssetCache, AssetDownloader, DownloadError, DownloadQueue, DownloadQueueState,
 };
 use super::evidence::{
-    CandidateIdentity, GameEvidence, GameKey, HELD_BEFORE_AUTOMATIC, HELD_FILE_NAME, MatchBasis,
-    MatchDecision, decide, same_title,
+    CandidateIdentity, GameEvidence, GameKey, HELD_BEFORE_AUTOMATIC, HELD_FILE_NAME,
+    HELD_TITLE_ONLY, MatchBasis, MatchDecision, decide, same_title, title_key,
 };
 use super::policy::{ProviderPolicy, ScrapeMode};
 use super::provider::{ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery};
+use super::providers::libretro_thumbnails::thumbnail_name;
 use super::store::{GameRecord, IDENTITY_FIELDS, MetadataStore, ProviderRecord, RecordState};
 use crate::metadata_aggregation::{AssetKind, MetadataField, Provider};
 
@@ -313,6 +314,9 @@ impl<'a> Scraper<'a> {
             self.store.reconcile(path, &evidence.key)?;
         }
         let mut record = self.store.load(&evidence.key)?;
+        if reconsider(&mut record, evidence) && !record.is_empty() {
+            self.store.save_merged(&mut record)?;
+        }
         let pauses_before = self.paused_until.borrow().clone();
         let mut queue_state = match self.queue {
             Some(queue) => queue.load()?,
@@ -377,11 +381,7 @@ impl<'a> Scraper<'a> {
             let mut new_lookup = false;
             let needs_lookup = match &stored_state {
                 Some(state) if state.is_used() => refresh,
-                Some(RecordState::Suggested { reason })
-                    if HELD_BEFORE_AUTOMATIC.contains(&reason.as_str())
-                        || (reason == HELD_FILE_NAME
-                            && (evidence.verified.is_some() || evidence.send_unverified_name)) =>
-                {
+                Some(RecordState::Suggested { reason }) if held_is_outdated(reason, evidence) => {
                     true
                 }
                 Some(_) => {
@@ -575,7 +575,7 @@ impl<'a> Scraper<'a> {
                 .is_some_and(|title| same_title(evidence, title));
             if matches!(decision, MatchDecision::Suggestion { .. })
                 && match (provider, basis) {
-                    (Provider::Igdb, MatchBasis::TitlePlatform) => {
+                    (Provider::Igdb | Provider::TheGamesDb, MatchBasis::TitlePlatform) => {
                         titled
                             && one_namesake
                             && evidence.platform.is_some()
@@ -810,6 +810,89 @@ fn to_record(
         fields,
         assets: candidate.assets,
     }
+}
+
+/// What a verified game is looked up as. `None` while it is not verified.
+fn identity_of(evidence: &GameEvidence) -> Option<String> {
+    let verified = evidence.verified.as_ref()?;
+    Some(format!(
+        "{}|{}",
+        evidence.platform.as_deref().unwrap_or_default(),
+        title_key(&verified.name)
+    ))
+}
+
+/// Judges a stored record again against what is known about the game now,
+/// from the stored answers alone: no request is made. A held match that now
+/// holds is used; when the game has a new verified identity, answers that do
+/// not fit it and "not found" results are dropped so they are asked again.
+/// What the person confirmed or dismissed is never touched. `true` when the
+/// record changed.
+pub fn reconsider(record: &mut GameRecord, evidence: &GameEvidence) -> bool {
+    let identity = identity_of(evidence);
+    let newly_identified = identity.is_some() && record.looked_up_as != identity;
+    let file_name = evidence
+        .verified
+        .as_ref()
+        .map(|verified| verified.name.as_str())
+        .or(evidence.sendable_hint())
+        .map(|name| thumbnail_name(name.trim()));
+    let mut changed = false;
+    let mut ask_again = Vec::new();
+    for (provider, held) in &mut record.providers {
+        let RecordState::Suggested { reason } = &held.state else {
+            continue;
+        };
+        let titled = held
+            .title
+            .as_deref()
+            .is_some_and(|title| same_title(evidence, title));
+        let holds = match (*provider, held.basis) {
+            (Provider::LibretroThumbnails, MatchBasis::VerifiedNamePlatform) => {
+                evidence.platform.is_some()
+                    && held
+                        .provider_game_id
+                        .as_deref()
+                        .and_then(|id| id.split_once('/'))
+                        .is_some_and(|(_, name)| Some(name) == file_name.as_deref())
+            }
+            // The title is passed on only when one game has it.
+            (Provider::SteamGridDb, MatchBasis::TitleOnly) => titled && reason == HELD_TITLE_ONLY,
+            _ => false,
+        };
+        if holds {
+            held.state = RecordState::Accepted;
+            changed = true;
+        } else if newly_identified && !titled {
+            ask_again.push(*provider);
+        }
+    }
+    for provider in ask_again {
+        record.providers.remove(&provider);
+        changed = true;
+    }
+    if newly_identified {
+        record.not_found.clear();
+        record.looked_up_as = identity;
+        changed = true;
+    }
+    changed
+}
+
+/// Whether a game that already has answers is worth another run.
+pub fn needs_another_look(record: &GameRecord, evidence: &GameEvidence) -> bool {
+    reconsider(&mut record.clone(), evidence)
+        || record.providers.values().any(|held| match &held.state {
+            RecordState::Suggested { reason } => held_is_outdated(reason, evidence),
+            _ => false,
+        })
+}
+
+/// Whether a match held for `reason` would be asked about again.
+fn held_is_outdated(reason: &str, evidence: &GameEvidence) -> bool {
+    HELD_BEFORE_AUTOMATIC.contains(&reason)
+        || (reason == HELD_FILE_NAME
+            && (evidence.verified.is_some() || evidence.send_unverified_name))
 }
 
 /// One game of a bulk run.

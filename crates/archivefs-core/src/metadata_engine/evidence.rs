@@ -317,10 +317,13 @@ pub fn decide(evidence: &GameEvidence, candidate: &CandidateIdentity<'_>) -> Mat
             }
         }
         MatchBasis::TitleOnly => MatchDecision::Suggestion {
-            reason: "found by title only; it is not clear which game this is".to_string(),
+            reason: HELD_TITLE_ONLY.to_string(),
         },
     }
 }
+
+/// Why a match found by title alone is held.
+pub const HELD_TITLE_ONLY: &str = "found by title only; it is not clear which game this is";
 
 /// Suggestion reasons written before an exact, single title match was used
 /// by itself. A record held for one of these is asked about once more; the
