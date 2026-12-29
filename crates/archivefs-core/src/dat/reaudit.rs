@@ -794,7 +794,7 @@ pub(crate) fn old_location_rows(
         .into_iter()
         .map(|source| source.id)
         .collect();
-    let links = supersession::derive_supersessions(archives, &renames, Some(&configured));
+    let links = supersession::hiding_supersessions(archives, &renames, Some(&configured));
     let retired =
         supersession::retire_absent_old_location_rows(archives, &links, &configured, |path| {
             std::fs::symlink_metadata(path)

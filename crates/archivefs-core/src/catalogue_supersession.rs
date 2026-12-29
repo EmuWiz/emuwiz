@@ -435,6 +435,41 @@ pub fn derive_supersessions(
     result
 }
 
+/// The links of [`derive_supersessions`] by which an old row may be left out
+/// of a list of games. A path can hold another game later: a recorded rename
+/// of that path hides a row only when nothing the two rows say of their file
+/// (size, date) differs. The others stay listed as what they are, while
+/// everything that could remove a record goes on holding them back.
+pub fn hiding_supersessions(
+    archives: &[PersistedArchive],
+    renames: &[(PathBuf, PathBuf)],
+    configured_sources: Option<&HashSet<i64>>,
+) -> BTreeMap<i64, Supersession> {
+    let mut links = derive_supersessions(archives, renames, configured_sources);
+    let by_id: HashMap<i64, &PersistedArchive> = archives.iter().map(|a| (a.id, a)).collect();
+    fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if a != b)
+    }
+    links.retain(|_, link| {
+        if !matches!(
+            link.evidence,
+            SupersessionEvidence::JournalRename | SupersessionEvidence::FolderThenJournalRename
+        ) {
+            return true;
+        }
+        let (Some(old), Some(current)) = (by_id.get(&link.old_id), by_id.get(&link.current_id))
+        else {
+            return false;
+        };
+        !differ(old.size_bytes, current.size_bytes)
+            && !differ(
+                old.modified_time_unix_seconds,
+                current.modified_time_unix_seconds,
+            )
+    });
+    links
+}
+
 /// How many files must be in a folder's new place, under their old names and
 /// at their old sizes, before the folder itself counts as renamed.
 const FILES_THAT_SHOW_A_RENAMED_FOLDER: usize = 3;
@@ -1047,6 +1082,23 @@ mod tests {
             last_verified_missing_at: missing.then(|| "2026-01-01T00:00:00Z".into()),
             identity_report: None,
         }
+    }
+
+    #[test]
+    fn another_game_later_at_a_renamed_path_is_held_back_but_never_hidden() {
+        let renames = [(PathBuf::from("/games/a.adf"), PathBuf::from("/games/b.adf"))];
+        let mut rows = vec![
+            row(1, "a.adf", 901_120, true, None),
+            row(2, "b.adf", 901_120, false, None),
+        ];
+        assert_eq!(hiding_supersessions(&rows, &renames, None).len(), 1);
+        rows[0].modified_time_unix_seconds = Some(2);
+        assert!(hiding_supersessions(&rows, &renames, None).is_empty());
+        assert_eq!(derive_supersessions(&rows, &renames, None).len(), 1);
+        rows[0].modified_time_unix_seconds = None;
+        assert_eq!(hiding_supersessions(&rows, &renames, None).len(), 1);
+        rows[0].size_bytes = Some(5);
+        assert!(hiding_supersessions(&rows, &renames, None).is_empty());
     }
 
     fn derive(rows: &[PersistedArchive]) -> BTreeMap<i64, Supersession> {
