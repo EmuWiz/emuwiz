@@ -3773,6 +3773,7 @@ impl App {
             }
         }
         ui.add_space(theme::SPACE_SM);
+        self.updates_and_dlc_panel(ui, game);
         self.editions_panel(ui, game);
         // Amiga format, machine and readiness; links only, never Play.
         if super::amiga_game::machine(game).is_some() {

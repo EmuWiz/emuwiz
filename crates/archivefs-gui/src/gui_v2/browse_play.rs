@@ -400,6 +400,9 @@ pub(super) struct BrowsePlayState {
     pub(super) breakdown_open: bool,
     /// The list's length before and after One per Game grouping, as last drawn.
     pub(super) list_counts: Option<(usize, usize)>,
+    /// The list with updates and DLC under their game, and what it was made
+    /// from: worked out again only when that changes.
+    under_games: Option<UnderGames>,
     /// The selected game and when it was first shown, for the settle delay.
     settling: Option<(i64, f64)>,
     /// The compact layout's "Collections, systems and view" panel is open.
@@ -831,6 +834,7 @@ impl App {
         } else {
             let indices = self.browse_play_indices();
             let before_grouping = indices.len();
+            let indices = self.updates_under_their_game(indices);
             let indices = self.one_per_game_rows(ui.ctx(), indices);
             self.browse_play.list_counts = Some((before_grouping, indices.len()));
             self.library_selection_shortcuts(ui.ctx(), &indices);
@@ -927,7 +931,7 @@ impl App {
                             ui.end_row();
                         };
                         row(ui, "Games and archives shown now", b.shown, "The list on the Games page right now.");
-                        row(ui, "Extra versions grouped under one game", b.grouped, "One per Game shows a single row for several versions of a game. Turn it off in View to list every file.");
+                        row(ui, "Versions, updates and DLC shown under one game", b.grouped, "One per Game shows a single row for several versions of a game. Turn it off in View to list every file. Wii U updates and DLC are shown on their game's page.");
                         row(ui, "Hidden by your system, search or filters", b.filtered, "Choose All systems and clear the search to list them.");
                         if b.storage_pending {
                             ui.label("Missing games, hidden").on_hover_text("Known once your storage has been looked at.");
@@ -1378,6 +1382,89 @@ impl App {
 
     /// The games matching the current search and system. Recomputed only when
     /// the filter or the library changes.
+    /// A Wii U game's updates and DLC, each one click away; on the page of an
+    /// update or DLC, its game, or that it is not in the library.
+    pub(super) fn updates_and_dlc_panel(&mut self, ui: &mut egui::Ui, game: &super::library::Game) {
+        if game.platform != "WiiU" {
+            return;
+        }
+        let library = self.library.clone();
+        let Some(at) = library.by_id.get(&game.archive.id).copied() else {
+            return;
+        };
+        let mut open = None;
+        let mut link = |ui: &mut egui::Ui, other: &super::library::Game| {
+            let words = archivefs_core::dat::rom_organisation::switch_kind::kind_words(
+                &other.archive.absolute_path,
+                &other.platform,
+            );
+            if ui
+                .link(other.list_title())
+                .on_hover_text(words.unwrap_or_default())
+                .clicked()
+            {
+                open = Some(other.archive.id);
+            }
+        };
+        if !game.counts_as_a_game() {
+            ui.add_space(theme::SPACE_SM);
+            match library
+                .under_game
+                .get(&at)
+                .and_then(|base| library.games.get(*base))
+            {
+                Some(base) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("This is not a game of its own. It belongs to:");
+                        link(ui, base);
+                    });
+                }
+                None => {
+                    ui.label("This is an update or DLC, not a game of its own. The game it belongs to is not in your library.");
+                }
+            }
+        } else {
+            let extras: Vec<_> = library.updates_and_dlc_of(at).collect();
+            if extras.is_empty() {
+                return;
+            }
+            ui.add_space(theme::SPACE_SM);
+            ui.strong("Updates and DLC");
+            for extra in extras {
+                link(ui, extra);
+            }
+            ui.small(
+                "Told apart by the title ID in each file's name. EmuWiz does not install them.",
+            );
+        }
+        if let Some(id) = open {
+            self.go(Route::Game(id));
+        }
+    }
+
+    /// The list without the updates and DLC whose game is in it. A collection
+    /// lists the exact files it was made of.
+    pub(super) fn updates_under_their_game(&mut self, list: Arc<Vec<usize>>) -> Arc<Vec<usize>> {
+        if self.library.under_game.is_empty() || self.collections.scoped().is_some() {
+            self.browse_play.under_games = None;
+            return list;
+        }
+        let library = Arc::downgrade(&self.library);
+        if let Some(made) = &self.browse_play.under_games
+            && made.library.ptr_eq(&library)
+            && Arc::ptr_eq(&made.from, &list)
+        {
+            return made.rows.clone();
+        }
+        let rows = Arc::new(self.library.with_updates_under_their_game(&list));
+        self.browse_play.under_games = Some(UnderGames {
+            library,
+            from: list,
+            rows: rows.clone(),
+        });
+        rows
+    }
+
     pub(super) fn browse_play_indices(&mut self) -> Arc<Vec<usize>> {
         let key = (
             self.filter.platform.clone(),
@@ -2567,6 +2654,16 @@ impl App {
             {
                 self.browse_play.breakdown_open = true;
             }
+            let under = (self.browse_play.under_games.as_ref())
+                .map_or(0, |made| made.from.len() - made.rows.len());
+            if let Some((note, detail)) = under_games_note(under) {
+                ui.label(
+                    RichText::new(note)
+                        .size(theme::METADATA_SIZE)
+                        .color(theme::SECONDARY_TEXT),
+                )
+                .on_hover_text(detail);
+            }
             if let Some((note, detail)) = retired_note(&self.library) {
                 ui.label(
                     RichText::new(note)
@@ -3109,6 +3206,7 @@ impl App {
                                 Self::play_row(self, ui, game, inner - 12.0, tight);
                             }
                             ui.add_space(theme::SPACE_LG);
+                            self.updates_and_dlc_panel(ui, game);
                             self.edition_summary(ui, game);
                             // A visible entry point: opens Rename Games for
                             // this game (or the whole selection when the
@@ -3731,6 +3829,26 @@ fn readiness_filter_hint(filter: ReadinessFilter) -> &'static str {
             "Games whose launch is not checked yet (this is not about verification)."
         }
     }
+}
+
+/// See `State::under_games`.
+struct UnderGames {
+    library: std::sync::Weak<super::library::Library>,
+    from: Arc<Vec<usize>>,
+    rows: Arc<Vec<usize>>,
+}
+
+/// How many updates and DLC the list shows under their game, and where.
+fn under_games_note(left_out: usize) -> Option<(String, &'static str)> {
+    let what = match left_out {
+        0 => return None,
+        1 => "1 update or DLC is".to_owned(),
+        some => format!("{} updates and DLC are", thousands(some)),
+    };
+    Some((
+        format!("{what} shown under the game"),
+        "Told apart by the title ID in each file's name. Open the game to see them. An update or DLC whose game is not in this list is listed by itself. No file or record was changed.",
+    ))
 }
 
 /// How many records of removed library locations are not listed, and why.
