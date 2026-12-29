@@ -10,7 +10,7 @@ use archivefs_core::game_identity_view::GameIdentityView;
 use archivefs_core::identity_source::screenscraper::ScreenScraperCredentials;
 use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
-    engine::{KnownFacts, ScrapeReport, ScrapeRequest},
+    engine::{KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest},
     evidence::{GameEvidence, evidence_from_view},
     limiter::Priority,
     now_unix,
@@ -149,22 +149,59 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
     Ok((report, lines))
 }
 
-/// What the person is told afterwards.
-fn summary(downloaded: usize, queued: usize, suggestions: usize, missing: usize) -> String {
+/// What the person is told afterwards. "Nobody could be reached" and
+/// "asked, nothing new" are different answers.
+fn summary(report: &ScrapeReport, by_file_name: bool) -> String {
+    let mut answered = false;
+    let mut unreached = Vec::new();
+    for (provider, step) in &report.steps {
+        match step {
+            ProviderStep::Unavailable { .. }
+            | ProviderStep::RateLimited { .. }
+            | ProviderStep::Paused => unreached.push(provider.label()),
+            // RomM answers from its copy on this computer: it says nothing
+            // about the network.
+            ProviderStep::Used { .. }
+            | ProviderStep::Suggested { .. }
+            | ProviderStep::NotFound
+            | ProviderStep::AlreadyAsked
+            | ProviderStep::NotFoundRecently => answered |= *provider != Provider::Romm,
+            _ => {}
+        }
+    }
+    let downloaded = report.downloaded;
+    let nothing_came = downloaded == 0 && report.queued == 0 && report.suggestions == 0;
     let mut said = match downloaded {
+        0 if nothing_came && !answered && !unreached.is_empty() => format!(
+            "No provider could be reached ({}). Check your network connection and try again.",
+            unreached.join(", ")
+        ),
+        0 if nothing_came && !answered => {
+            let mut said = "No online provider was asked.".to_string();
+            if !by_file_name {
+                said.push_str(
+                    " This game may have no checked catalogue name: tick \"Also search by \
+                     the file's name\" to try that.",
+                );
+            }
+            return said;
+        }
         0 => "No new picture was found.".to_string(),
         1 => "1 new picture was saved.".to_string(),
         many => format!("{many} new pictures were saved."),
     };
-    if queued > 0 {
-        said.push_str(&format!(" {queued} more will be fetched later."));
+    if (answered || !nothing_came) && !unreached.is_empty() {
+        said.push_str(&format!(" Could not reach: {}.", unreached.join(", ")));
     }
-    if suggestions > 0 {
+    if report.queued > 0 {
+        said.push_str(&format!(" {} more will be fetched later.", report.queued));
+    }
+    if report.suggestions > 0 {
         said.push_str(
             " Some matches were not certain and were not used: use Search below to pick one.",
         );
     }
-    if missing > 0 {
+    if !report.missing_assets.is_empty() {
         said.push_str(" Some kinds of picture are still missing.");
     }
     said
@@ -178,6 +215,15 @@ pub(super) struct State {
 }
 
 impl State {
+    /// A run that never ends, for page tests. While the sender stays
+    /// connected, that run is still the one in progress.
+    #[cfg(test)]
+    pub(super) fn hold_a_run(&mut self, game: i64) -> mpsc::Sender<Result<String, String>> {
+        let (send, receive) = mpsc::channel();
+        self.working = Some((game, receive));
+        send
+    }
+
     /// Takes a finished run in. `true` when the stored pictures may differ.
     fn receive(&mut self) -> bool {
         let Some((game, working)) = &self.working else {
@@ -220,14 +266,10 @@ impl State {
                 };
                 let (send, receive) = mpsc::channel();
                 let context = ui.ctx().clone();
+                let by_file_name = self.by_file_name;
                 std::thread::spawn(move || {
                     let said = fetch(asked).map(|(report, supplied)| {
-                        let mut said = summary(
-                            report.downloaded,
-                            report.queued,
-                            report.suggestions,
-                            report.missing_assets.len(),
-                        );
+                        let mut said = summary(&report, by_file_name);
                         for line in supplied {
                             said.push('\n');
                             said.push_str(&line);
@@ -258,13 +300,49 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::metadata_engine::evidence::GameKey;
 
     #[test]
-    fn the_person_is_told_what_happened_in_plain_words() {
-        assert_eq!(summary(0, 0, 0, 0), "No new picture was found.");
-        let said = summary(2, 1, 1, 1);
-        assert!(said.starts_with("2 new pictures were saved. 1 more will be fetched later."));
-        assert!(said.contains("to pick one"));
+    fn nobody_reachable_nobody_asked_and_nothing_new_read_differently() {
+        let report = |steps: Vec<(Provider, ProviderStep)>| ScrapeReport {
+            key: GameKey::from_path(std::path::Path::new("/games/example.sfc")),
+            steps,
+            missing_fields: Vec::new(),
+            missing_assets: vec![AssetKind::CoverFront],
+            lookups: 0,
+            downloaded: 0,
+            queued: 0,
+            suggestions: 0,
+            cancelled: false,
+        };
+        let down = ProviderStep::Unavailable {
+            detail: "offline".into(),
+        };
+        let said = summary(
+            &report(vec![
+                (Provider::Romm, ProviderStep::NotFound),
+                (Provider::SteamGridDb, down.clone()),
+            ]),
+            true,
+        );
+        assert!(
+            said.starts_with("No provider could be reached (SteamGridDB)"),
+            "{said}"
+        );
+        let said = summary(&report(Vec::new()), false);
+        assert!(said.starts_with("No online provider was asked."), "{said}");
+        assert!(said.contains("file's name"), "{said}");
+        let said = summary(
+            &report(vec![
+                (Provider::LibretroThumbnails, ProviderStep::NotFound),
+                (Provider::SteamGridDb, down),
+            ]),
+            true,
+        );
+        assert!(
+            said.starts_with("No new picture was found. Could not reach: SteamGridDB."),
+            "{said}"
+        );
     }
 
     #[test]

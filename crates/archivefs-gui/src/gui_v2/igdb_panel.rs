@@ -205,12 +205,12 @@ impl State {
         self.receive();
         let configured = self.configured == Some(true);
         crate::ui::components::card(ui, |ui| {
+            ui.strong(self.status());
             egui::CollapsingHeader::new(
                 "IGDB: descriptions, dates, genres, covers and screenshots",
             )
             .default_open(false)
             .show(ui, |ui| {
-                ui.strong(self.status());
                 ui.label(
                     "Optional. It needs your own free Twitch application: its Client ID \
                          and Client Secret, from the Twitch developer console.",

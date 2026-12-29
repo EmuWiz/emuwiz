@@ -308,6 +308,14 @@ pub(super) const ENTRIES: &[NavEntry] = &[
         target: route!(Route::Section(Section::Dat)),
     },
     NavEntry {
+        id: "sources-providers",
+        label: "Sources & Providers",
+        purpose: "Where your game information and artwork come from, and your keys.",
+        group: NavGroup::ManageMaintain,
+        icon: NavIcon::Sparkle,
+        target: route!(Route::Section(Section::SourcesProviders)),
+    },
+    NavEntry {
         id: "storage",
         label: "Storage",
         purpose: "Space used, and verified conversions that shrink it.",
@@ -1239,6 +1247,7 @@ mod tests {
         for (id, name) in [
             ("duplicates", "Duplicates"),
             ("dat-catalogues", "DAT Catalogues"),
+            ("sources-providers", "Sources & Providers"),
             ("storage", "Storage"),
             ("import-export", "Import & Export"),
             ("repair", "Repair & Recovery"),

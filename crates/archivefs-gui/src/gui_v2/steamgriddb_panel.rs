@@ -227,10 +227,10 @@ impl State {
         self.receive();
         let configured = self.configured == Some(true);
         crate::ui::components::card(ui, |ui| {
+            ui.strong(self.status());
             egui::CollapsingHeader::new("SteamGridDB: covers, backgrounds, logos and icons")
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.strong(self.status());
                     ui.label(
                         "Optional. It needs your own free API key, from your SteamGridDB \
                          account preferences.",
