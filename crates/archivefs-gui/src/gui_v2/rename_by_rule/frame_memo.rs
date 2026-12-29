@@ -58,10 +58,8 @@ impl RuleState {
         let answer = compute();
         if let Ok(mut memo) = self.memo.try_borrow_mut() {
             memo.worked_out += 1;
-            memo.slots.insert(
-                name,
-                (Instant::now(), self.rows.len(), Box::new(answer.clone())),
-            );
+            memo.slots
+                .insert(name, (Instant::now(), key, Box::new(answer.clone())));
         }
         answer
     }
