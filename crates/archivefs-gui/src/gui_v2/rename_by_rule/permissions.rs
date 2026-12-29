@@ -87,8 +87,16 @@ impl RuleState {
             return;
         }
         let (sender, receiver) = channel();
+        let asked = moves.len();
         std::thread::spawn(move || {
-            let _ = sender.send(permission_preflight::check(&moves, home.as_deref()));
+            let began = std::time::Instant::now();
+            let report = permission_preflight::check(&moves, home.as_deref());
+            // The check's own time, apart from how soon a slow frame notices it.
+            log::info!(
+                "rename permission check: {asked} moves looked at in {:.1} s",
+                began.elapsed().as_secs_f32()
+            );
+            let _ = sender.send(report);
         });
         self.permissions.running = Some(receiver);
     }

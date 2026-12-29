@@ -892,7 +892,7 @@ impl RuleState {
     /// it was made for.
     fn shown_summary(&self) -> Option<&check_games::Summary> {
         self.check_games
-            .summary_for(check_games::scope_key(&self.rows))
+            .summary_for(self.memoised("scope".to_owned(), || check_games::scope_key(&self.rows)))
     }
 
     /// What the page is busy with, in the words the status bar uses after
@@ -1734,6 +1734,10 @@ impl RuleState {
     }
 
     pub fn ready_count(&self) -> usize {
+        self.memoised("ready".to_owned(), || self.ready_count_now())
+    }
+
+    fn ready_count_now(&self) -> usize {
         if self.excluded.is_empty() {
             return self.rows.iter().filter(|row| row.preview.is_ok()).count();
         }

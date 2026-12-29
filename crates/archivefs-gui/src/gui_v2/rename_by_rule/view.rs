@@ -911,11 +911,13 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             }
         });
         if matches!(state.effective_kind(), super::RuleKind::Catalogue) {
-            let unchecked = super::check_games::unchecked_paths(
-                &state.rows,
-                &state.excluded,
-                &state.check_games,
-            );
+            let unchecked = state.memoised("advice:unchecked".to_owned(), || {
+                super::check_games::unchecked_paths(
+                    &state.rows,
+                    &state.excluded,
+                    &state.check_games,
+                )
+            });
             // Not offered once it cannot help: no installed catalogue covers
             // these games' system, and a check would only say so.
             if !super::check_games::needs_a_catalogue(state)
@@ -924,7 +926,9 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
                 actions.check_games = true;
             }
         }
-        super::titles::controls(ui, state, busy);
+        crate::gui_v2::frame_watch::timed("header: title controls", || {
+            super::titles::controls(ui, state, busy)
+        });
         if wide {
             let ready = state.ready_count();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -950,7 +954,9 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             .color(blue::SECONDARY_TEXT),
         );
     } else {
-        let kept = kept_names(state);
+        let kept = crate::gui_v2::frame_watch::timed("header: kept names", || {
+            state.memoised("kept".to_owned(), || kept_names(state))
+        });
         let nothing_waits = kept.is_some() && count(state, RowFilter::Review) == 0;
         if busy || !nothing_waits {
             // With no catalogue for the system there is no Check button, so
@@ -968,7 +974,9 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             );
         }
     }
-    if let Some(summary) = state.shown_summary() {
+    if let Some(summary) =
+        crate::gui_v2::frame_watch::timed("header: summary", || state.shown_summary())
+    {
         ui.label(
             egui::RichText::new(summary.line())
                 .size(page_kit::SMALL)
@@ -977,7 +985,9 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     }
     // Nothing ready: why, grouped by system and cause, each with its action.
     if matches!(state.effective_kind(), super::RuleKind::Catalogue)
-        && let Some(asked) = super::why_not_ready::show(ui, state, busy)
+        && let Some(asked) = crate::gui_v2::frame_watch::timed("header: why not ready", || {
+            super::why_not_ready::show(ui, state, busy)
+        })
     {
         if asked == super::why_not_ready::WhyAction::Tidy {
             actions.use_tidy = true;
@@ -988,17 +998,23 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     // The way out of a dead end sits right under the line that names it:
     // first each system whose list is known by name, then any other.
     if matches!(state.effective_kind(), super::RuleKind::Catalogue)
-        && let Some(asked) = super::catalogue_route::show(ui, state, busy)
+        && let Some(asked) = crate::gui_v2::frame_watch::timed("header: catalogue route", || {
+            super::catalogue_route::show(ui, state, busy)
+        })
     {
         state.route_asked = Some(asked);
     }
     if matches!(state.effective_kind(), super::RuleKind::Catalogue)
-        && super::check_games::show_no_catalogue(ui, state)
+        && crate::gui_v2::frame_watch::timed("header: no catalogue", || {
+            super::check_games::show_no_catalogue(ui, state)
+        })
     {
         actions.open_catalogues = true;
     }
     if matches!(state.effective_kind(), super::RuleKind::Catalogue)
-        && super::check_games::show_tidy_alternative(ui, state)
+        && crate::gui_v2::frame_watch::timed("header: tidy alternative", || {
+            super::check_games::show_tidy_alternative(ui, state)
+        })
     {
         actions.use_tidy = true;
     }
@@ -1807,12 +1823,18 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 
 /// Mr Wizzy's line, from the counts on this page.
 fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
-    let unchecked = state.memoised("advice:unchecked".to_owned(), || {
-        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games)
+    let unchecked = crate::gui_v2::frame_watch::timed("advice: unchecked", || {
+        state.memoised("advice:unchecked".to_owned(), || {
+            super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games)
+        })
     });
     let ready = state.ready_count();
-    let review = count(state, RowFilter::Review);
-    let exact = state.memoised("advice:exact".to_owned(), || exact_names_to_accept(state));
+    let review = crate::gui_v2::frame_watch::timed("advice: review count", || {
+        count(state, RowFilter::Review)
+    });
+    let exact = crate::gui_v2::frame_watch::timed("advice: exact names", || {
+        state.memoised("advice:exact".to_owned(), || exact_names_to_accept(state))
+    });
     let carrying = state.check_games.carrying_over()
         && matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && !state.memoised("advice:carrying".to_owned(), || {
