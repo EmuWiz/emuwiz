@@ -93,13 +93,21 @@ pub fn accepted_extension(kind: AssetKind, head: &[u8]) -> Option<&'static str> 
 pub struct AssetCache {
     root: PathBuf,
     max_total_bytes: u64,
+    /// The cache index (see `cache_index`), read when the file changes.
+    pub(super) memo: std::sync::Arc<std::sync::Mutex<super::cache_index::IndexMemo>>,
 }
 
 impl AssetCache {
     pub fn new(engine_root: &Path) -> Self {
+        Self::at_root(engine_root.join(ASSETS_DIRECTORY_NAME))
+    }
+
+    /// A cache in a folder the user chose (see `from_settings`).
+    pub(super) fn at_root(root: PathBuf) -> Self {
         Self {
-            root: engine_root.join(ASSETS_DIRECTORY_NAME),
+            root,
             max_total_bytes: DEFAULT_MAX_CACHE_BYTES,
+            memo: Default::default(),
         }
     }
 
@@ -129,6 +137,17 @@ impl AssetCache {
             entries
                 .flatten()
                 .map(|entry| match entry.metadata() {
+                    // The index is bookkeeping, not downloaded artwork.
+                    Ok(metadata)
+                        if depth == 0
+                            && metadata.file_type().is_file()
+                            && matches!(
+                                entry.file_name().to_str(),
+                                Some("index.jsonl" | "index.lock")
+                            ) =>
+                    {
+                        0
+                    }
                     Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
                     Ok(metadata) if metadata.file_type().is_dir() && depth < 4 => {
                         walk(&entry.path(), depth + 1)
@@ -458,6 +477,15 @@ impl<'a> AssetDownloader<'a> {
         }
         fs::remove_file(&part).map_err(storage)?;
         self.used_bytes.set(Some(self.used_bytes() + written));
+        // The index is a shortcut and never decides whether a download
+        // worked: a failure to record it is not a failed download.
+        let _ = self.cache.record_download(
+            key,
+            reference.kind,
+            reference.region.as_deref(),
+            provider,
+            &destination,
+        );
         Ok(destination)
     }
 }
