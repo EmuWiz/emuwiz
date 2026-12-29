@@ -33,6 +33,19 @@ const ASSETS: &[AssetKind] = &[
     AssetKind::Icon,
 ];
 
+/// Still pictures only, with the provider's adult and humour filters on.
+const FILTERS: [(&str, &str); 3] = [("types", "static"), ("nsfw", "false"), ("humor", "false")];
+
+fn endpoint(kind: AssetKind) -> Option<&'static str> {
+    match kind {
+        AssetKind::CoverFront => Some("grids"),
+        AssetKind::HeroBackground => Some("heroes"),
+        AssetKind::Logo => Some("logos"),
+        AssetKind::Icon => Some("icons"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct Envelope<T> {
     #[serde(default)]
@@ -52,6 +65,8 @@ struct Game {
 struct Picture {
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    thumb: Option<String>,
     #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
@@ -100,6 +115,22 @@ fn is_still_picture(url: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".webp"]
         .iter()
         .any(|end| lower.ends_with(end))
+}
+
+/// How many pictures of one kind are offered for the person to choose from.
+/// Each preview is a request of its own.
+pub const MAX_CHOICES: usize = 8;
+
+/// One picture the person can choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub url: String,
+    /// A small version to look at; the picture itself when there is none.
+    pub preview: String,
+}
+
+fn approved_picture(url: &str) -> bool {
+    approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok() && is_still_picture(url)
 }
 
 pub struct SteamGridDb<'a> {
@@ -187,6 +218,62 @@ impl<'a> SteamGridDb<'a> {
         }
     }
 
+    fn loaded_key(&self) -> Result<&ProviderKey, ScrapeOutcome> {
+        self.key
+            .as_ref()
+            .map_err(|detail| ScrapeOutcome::NotConfigured {
+                detail: detail.clone(),
+            })
+    }
+
+    /// The provider's games for a name the person typed or accepted: id and
+    /// name. They choose; nothing is matched by itself.
+    pub fn search(&self, title: &str) -> Result<Vec<(String, String)>, ScrapeOutcome> {
+        let games: Vec<Game> = self
+            .get(self.loaded_key()?, &["search", "autocomplete", title], &[])?
+            .unwrap_or_default();
+        Ok(games
+            .into_iter()
+            .filter_map(|game| game.name.map(|name| (game.id.to_string(), name)))
+            .collect())
+    }
+
+    /// The first pictures of one kind for a game found by [`Self::search`].
+    pub fn choices(&self, game_id: &str, kind: AssetKind) -> Result<Vec<Choice>, ScrapeOutcome> {
+        let Some(endpoint) = endpoint(kind) else {
+            return Ok(Vec::new());
+        };
+        if game_id.is_empty() || !game_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Ok(Vec::new());
+        }
+        let mut pictures: Vec<Picture> = self
+            .get(self.loaded_key()?, &[endpoint, "game", game_id], &FILTERS)?
+            .unwrap_or_default();
+        pictures.sort_by_key(|picture| picture.rank(kind));
+        Ok(pictures
+            .into_iter()
+            .filter_map(|picture| {
+                let url = picture.url.filter(|url| approved_picture(url))?;
+                let preview = picture
+                    .thumb
+                    .filter(|thumb| approved_picture(thumb))
+                    .unwrap_or_else(|| url.clone());
+                Some(Choice { url, preview })
+            })
+            .take(MAX_CHOICES)
+            .collect())
+    }
+
+    /// The bytes of one preview. No key is sent to the picture host.
+    pub fn preview(&self, choice: &Choice) -> Result<Vec<u8>, String> {
+        let url = approved_https_url(&choice.preview, approved_hosts(Provider::SteamGridDb))?;
+        let reply = self.transport.get(&HttpRequest::get(url.as_str()))?;
+        if reply.status != 200 {
+            return Err(format!("the picture host answered HTTP {}", reply.status));
+        }
+        reply.read_limited(MAX_JSON_BYTES)
+    }
+
     fn pictures(
         &self,
         key: &ProviderKey,
@@ -195,28 +282,20 @@ impl<'a> SteamGridDb<'a> {
     ) -> Result<Vec<AssetReference>, ScrapeOutcome> {
         let mut assets = Vec::new();
         // One request a kind: shapes and styles are chosen from the answer.
-        for (kind, endpoint) in [
-            (AssetKind::CoverFront, "grids"),
-            (AssetKind::HeroBackground, "heroes"),
-            (AssetKind::Logo, "logos"),
-            (AssetKind::Icon, "icons"),
-        ] {
+        for &kind in ASSETS {
+            let Some(endpoint) = endpoint(kind) else {
+                continue;
+            };
             if !wanted.contains(&kind) {
                 continue;
             }
-            let parameters = [("types", "static"), ("nsfw", "false"), ("humor", "false")];
             let pictures: Vec<Picture> = self
-                .get(key, &[endpoint, "game", game_id], &parameters)?
+                .get(key, &[endpoint, "game", game_id], &FILTERS)?
                 .unwrap_or_default();
             // The provider lists its best-scored picture first.
             if let Some(url) = pictures
                 .into_iter()
-                .filter(|picture| {
-                    picture.url.as_deref().is_some_and(|url| {
-                        approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok()
-                            && is_still_picture(url)
-                    })
-                })
+                .filter(|picture| picture.url.as_deref().is_some_and(approved_picture))
                 .min_by_key(|picture| picture.rank(kind))
                 .and_then(|picture| picture.url)
             {
@@ -556,6 +635,28 @@ mod tests {
             wrong.check_key(),
             Err(ScrapeOutcome::NotConfigured { .. })
         ));
+    }
+
+    #[test]
+    fn the_person_is_offered_the_games_and_their_pictures() {
+        let server = server();
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let games = provider.search("Super Mario World").unwrap();
+        assert_eq!(
+            games[1],
+            ("5248889".to_string(), "Super Mario World".to_string())
+        );
+        let choices = provider.choices("5248889", AssetKind::CoverFront).unwrap();
+        // The unapproved host is left out; with no preview, the picture itself.
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].preview, choices[0].url);
+        assert_eq!(
+            provider.choices("../1", AssetKind::CoverFront),
+            Ok(Vec::new())
+        );
+        assert_eq!(server.paths().len(), 2);
     }
 
     #[test]

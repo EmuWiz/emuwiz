@@ -3218,6 +3218,8 @@ impl App {
         // drawn above it, which pushed the title and Play off small windows.
         // The shared page scroller carries this page, so its title scrolls too.
         ui.vertical(|ui| {
+            self.steamgriddb_pictures
+                .banner(ui, game, self.artwork.index.as_deref());
             self.vmu_entry(ui);
             if self.moved_game == Some(id) {
                 ui.group(|ui| {
@@ -3405,6 +3407,9 @@ impl App {
             if blue {
                 self.game_enhancements.show(ui, game);
                 super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
+            }
+            if self.steamgriddb_pictures.show(ui, game) {
+                self.refresh_artwork_index();
             }
             self.detail_body(ui, game, &key);
             self.detail_pbp_export(ui, game);
