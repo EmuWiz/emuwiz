@@ -3558,6 +3558,7 @@ impl App {
             },
         );
         super::game_detail_facts::show(ui, game, &rows);
+        self.ps4_package_section(ui, game);
         // Setting sections that used to be only in the Library's side panel
         // (dropped in the compact layout): one shared drawing, same state.
         self.game_setting_sections(ui, game);

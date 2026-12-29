@@ -235,6 +235,9 @@ pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
         format(game, sources),
         size(game),
     ];
+    if let Some(package) = sources.detail.and_then(|detail| detail.package.as_ref()) {
+        rows.push(ps4_package(package));
+    }
     rows.push(availability(game, sources));
     if !game.is_preservation_only() {
         rows.push(emulator(sources));
@@ -445,6 +448,29 @@ fn size(game: &Game) -> Fact {
     )
 }
 
+/// What a PlayStation 4 package says about itself.
+fn ps4_package(package: &archivefs_core::ps4_package::Ps4PackageFacts) -> Fact {
+    let mut parts: Vec<String> = package.title.iter().cloned().collect();
+    parts.extend(package.version.iter().map(|v| format!("version {v}")));
+    parts.extend(package.title_id.iter().cloned());
+    let value = if parts.is_empty() {
+        "The package does not name its game".to_owned()
+    } else {
+        parts.join(" · ")
+    };
+    let system = package.needs_system.as_ref();
+    let system = system.map(|v| format!(". Made for system software {v} or later"));
+    plain(
+        "Package",
+        value,
+        Some(format!(
+            "{}{}",
+            package.kind.words(),
+            system.unwrap_or_default()
+        )),
+    )
+}
+
 fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     let scope = is_index_file(game)
         .then(|| "This index file only. Can I play it? checks the files it lists.".to_string());
@@ -473,6 +499,15 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
             Some(format!(
                 "Saved status: {}. The file exists, but a scan flagged a problem.",
                 game.archive.last_known_health
+            )),
+        );
+    }
+    if !detail.missing_files.is_empty() {
+        return warning(
+            "Incomplete game folder",
+            Some(format!(
+                "Missing or empty: {}. Install the game again from its package.",
+                detail.missing_files.join("; ")
             )),
         );
     }

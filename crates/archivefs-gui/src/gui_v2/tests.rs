@@ -109,6 +109,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         dat_auto_update: Default::default(),
         folder_check: Default::default(),
         hasheous_check: Default::default(),
+        ps4_package_check: Default::default(),
         retroachievements: super::retroachievements_panel::State::offline(),
         indices: Vec::new(),
         filter: Filter::default(),
