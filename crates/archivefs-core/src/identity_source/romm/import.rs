@@ -643,6 +643,7 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
 /// [`import_identity_planned`], optionally only the games RomM changed after
 /// `updated_after`. The walk, its paging, limits and normalisation are the same;
 /// the outcome then holds only what changed, for the caller to merge.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn import_identity_walk<T: RommTransport>(
     source: &ValidatedRommSource,
     transport: &T,
