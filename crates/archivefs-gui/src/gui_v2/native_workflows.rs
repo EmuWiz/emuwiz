@@ -782,10 +782,13 @@ impl NativeWorkflows {
             && self
                 .filed_system(path)
                 .is_none_or(|system| system.eq_ignore_ascii_case("PS3"))
-            && !matches!(
-                media_checks::unplayable(path),
-                Checked::Known(Some(KnownUnplayable::PspVitaPackage))
-            )
+            && match media_checks::unplayable(path) {
+                Checked::Known(kind) => kind != Some(KnownUnplayable::PspVitaPackage),
+                // Not shown before the file has answered; a box already
+                // open for it stays (it may be following an install).
+                Checked::Checking => self.app.emulator_readiness.ps3_package.is_about(path),
+                Checked::Failed(_) => true,
+            }
     }
 
     /// The system the library lists `path` under, as last handed over.

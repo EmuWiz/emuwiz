@@ -541,7 +541,7 @@ fn a_cd32_hard_disk_game_is_planned_as_an_amiga_hard_disk() {
 fn the_ps3_package_box_is_only_for_ps3_packages() {
     let directory = tempfile::tempdir().unwrap();
     let context = egui::Context::default();
-    let mut workflows = NativeWorkflows::new(context);
+    let mut workflows = NativeWorkflows::new(context.clone());
     for (made_for, filed, shown) in [
         (1_u8, "PS3", true),
         (2, "PS3", false),
@@ -551,6 +551,15 @@ fn the_ps3_package_box_is_only_for_ps3_packages() {
         let path = directory.path().join(format!("{filed}-{made_for}.pkg"));
         std::fs::write(&path, [0x7f, b'P', b'K', b'G', 0x80, 0, 0, made_for]).unwrap();
         workflows.app.catalogued_platform_hint = Some((path.clone(), filed.into()));
+        for _ in 0..500 {
+            use crate::emulator_setup::media_checks::{self, Checked};
+            media_checks::poll(&context);
+            if !matches!(media_checks::unplayable(&path), Checked::Checking) {
+                break;
+            }
+            assert!(!workflows.is_ps3_package(&path), "not before it is known");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(workflows.is_ps3_package(&path), shown, "{filed} {made_for}");
     }
     assert!(!workflows.is_ps3_package(&directory.path().join("disc.iso")));
