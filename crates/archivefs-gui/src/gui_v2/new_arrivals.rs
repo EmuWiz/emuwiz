@@ -192,8 +192,9 @@ impl App {
                 self.new_arrivals.switch(on);
             }
             ui.label(
-                "While EmuWiz is open, a game that finishes downloading or copying into your \
-                 game folders is added to the library. Files are not moved, renamed or installed.",
+                "A game that finishes downloading or copying into your game folders is added to \
+                 the library, including completed downloads found when EmuWiz starts. Files are \
+                 not moved, renamed or installed.",
             );
             let state = &self.new_arrivals;
             if let Some(error) = &state.not_started {
@@ -274,5 +275,38 @@ mod tests {
         assert!(watching(&report)[0].starts_with("Getting ready"));
         (report.started, report.game_folders) = (true, 1);
         assert_eq!(watching(&report), ["Watching 1 game folder."]);
+    }
+
+    #[test]
+    fn startup_catch_up_dispatches_on_background_worker_without_blocking_gui() {
+        let temp = tempfile::tempdir().unwrap();
+        let games = temp.path().canonicalize().unwrap().join("games");
+        std::fs::create_dir_all(games.join("ps3")).unwrap();
+
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        (app.loaded, app.load_job) = (true, None);
+        app.new_arrivals.enabled = true;
+        let waking = context.clone();
+        let watch = FolderWatch::start(
+            {
+                let games = games.clone();
+                move || vec![games]
+            },
+            move || waking.request_repaint(),
+        )
+        .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !watch.report().started && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        app.new_arrivals.watch = Some(watch);
+
+        // Poll returns quickly on the UI thread and queues a background job.
+        let started = std::time::Instant::now();
+        assert!(!app.poll_new_arrivals(&context, false));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(app.library_folders.job.is_some());
+        assert_eq!(app.new_arrivals.asked, vec![games.join("ps3")]);
     }
 }

@@ -43,6 +43,9 @@ struct Seen {
 #[derive(Debug, Default)]
 struct Settling {
     seen: BTreeMap<PathBuf, Seen>,
+    /// Watched local folders and top-level game files to check once after
+    /// startup so completed downloads that arrived while closed are found.
+    startup: Vec<PathBuf>,
     /// Folders made since the last look, to be watched too.
     new_folders: Vec<PathBuf>,
     /// The system lost some events.
@@ -147,12 +150,12 @@ impl Settling {
 
     /// Whether something is ready to be looked at.
     fn is_ready(&self, now: Instant) -> bool {
-        self.seen.values().any(|seen| Self::settled(seen, now))
+        !self.startup.is_empty() || self.seen.values().any(|seen| Self::settled(seen, now))
     }
 
     /// The paths that have been still long enough, and those still changing.
     fn take_ready(&mut self, now: Instant) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.startup);
         self.seen.retain(|path, seen| {
             let settled = Self::settled(seen, now);
             if settled {
@@ -344,6 +347,7 @@ fn run(
     };
     let resolver = LinkResolver::live(None);
     let mut systems = Vec::new();
+    let mut startup = Vec::new();
     // Every game folder and system folder first, then what is below them.
     for source in sources {
         if resolver.is_remote(source) {
@@ -376,18 +380,27 @@ fn run(
                     locked(report).not_local.push(path);
                     continue;
                 }
-            } else if !kind.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            } else if resolver.is_remote(&path) {
-                locked(report).not_local.push(path);
-                continue;
+                systems.push(path);
+            } else if kind.is_file() {
+                if matters(&path) {
+                    startup.push(path);
+                }
+            } else if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                if resolver.is_remote(&path) {
+                    locked(report).not_local.push(path);
+                    continue;
+                }
+                systems.push(path);
             }
-            systems.push(path);
         }
     }
     let mut room = systems.iter().all(|system| watching.add(system, true));
     for system in &systems {
         room = room && !stop.load(Ordering::Relaxed) && watching.below(system, stop);
+    }
+    startup.extend(systems.iter().cloned());
+    if !stop.load(Ordering::Relaxed) && !startup.is_empty() {
+        locked(settling).startup = startup;
     }
     locked(report).started = true;
     wake();
@@ -510,5 +523,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("not noticed: {:?}", locked(&watch.settling));
+    }
+
+    #[test]
+    fn startup_queues_local_system_folders_and_top_level_games_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (games, drive) = (root.join("games"), root.join("drive"));
+        std::fs::create_dir_all(games.join("snes")).unwrap();
+        std::fs::create_dir_all(games.join(".hidden")).unwrap();
+        std::fs::create_dir_all(&drive).unwrap();
+        std::os::unix::fs::symlink(&drive, games.join("ps3")).unwrap();
+        std::fs::write(games.join("TopLevel.zip"), b"zip").unwrap();
+        std::fs::write(games.join("Partial.zip.part"), b"partial").unwrap();
+        std::fs::write(games.join(".Hidden.zip"), b"hidden").unwrap();
+        std::fs::write(games.join("readme.txt"), b"note").unwrap();
+
+        let watch = FolderWatch::start(
+            {
+                let games = games.clone();
+                move || vec![games]
+            },
+            || {},
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !watch.report().started && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(watch.report().started);
+
+        let (ready, busy) = watch.take_ready().expect("startup targets ready once");
+        assert!(busy.is_empty(), "{busy:?}");
+        let ready_set: BTreeSet<_> = ready.into_iter().collect();
+        assert_eq!(
+            ready_set,
+            BTreeSet::from([
+                games.join("snes"),
+                games.join("ps3"),
+                games.join("TopLevel.zip"),
+            ])
+        );
+        assert!(watch.take_ready().is_none(), "startup targets drained once");
     }
 }
