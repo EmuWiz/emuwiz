@@ -311,6 +311,7 @@ mod visual_pages;
 mod vmu_window;
 mod whats_new;
 mod whdload_name_lookup;
+mod whdload_names_panel;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod wizzy_line;
@@ -900,6 +901,7 @@ pub(super) struct App {
     enhancements: enhancements_panel::EnhancementsState,
     pcsx2_controller: controller_panel::ControllerState,
     hackhash: hackhash::HackHashPageState,
+    whdload_names: whdload_names_panel::WhdloadNamesPanel,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
     reset_page_scroll: bool,
@@ -1119,6 +1121,7 @@ impl App {
             enhancements: enhancements_panel::EnhancementsState::default(),
             pcsx2_controller: controller_panel::ControllerState::default(),
             hackhash: hackhash::HackHashPageState::new(),
+            whdload_names: whdload_names_panel::WhdloadNamesPanel::default(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
             reset_page_scroll: false,

@@ -263,6 +263,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         enhancements: super::enhancements_panel::EnhancementsState::default(),
         pcsx2_controller: super::controller_panel::ControllerState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
+        whdload_names: super::whdload_names_panel::WhdloadNamesPanel::default(),
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
         reset_page_scroll: false,

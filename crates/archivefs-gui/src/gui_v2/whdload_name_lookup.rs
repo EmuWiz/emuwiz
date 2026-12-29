@@ -1,47 +1,66 @@
 //! The WHDLoad name list for Game Details: read once, off the UI thread.
 //!
-//! The list is a file the person (or the existing downloader) put in the data
-//! folder (`whdload/whdload_db.json`). Nothing is fetched here. Until the
-//! first read is done, and when there is no file, a game simply has no such
-//! row.
+//! The list is the copy the "Get WHDLoad names" button keeps in the data
+//! folder (see `archivefs_core::identity_source::whdload::names_source`).
+//! Nothing is fetched here. Until the first read is done, and when no copy was
+//! ever fetched, a game simply has no such row. After the button keeps a new
+//! copy, [`reload`] makes the next lookup read it.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
-use archivefs_core::identity_source::whdload::names::{
-    DATA_FILE_NAME, WhdloadName, WhdloadNameIndex,
-};
+use archivefs_core::identity_source::whdload::names::{WhdloadName, WhdloadNameIndex};
+use archivefs_core::identity_source::whdload::names_source;
 
-/// The list once read (`None` inside: no file or an unreadable one).
-static INDEX: OnceLock<Option<WhdloadNameIndex>> = OnceLock::new();
-/// Set when the one read has been started.
-static STARTED: OnceLock<()> = OnceLock::new();
-
-/// The list's place: the `whdload` folder of the data folder.
-fn data_file() -> Option<std::path::PathBuf> {
-    Some(
-        archivefs_core::app_dirs::data_dir()
-            .ok()?
-            .join("whdload")
-            .join(DATA_FILE_NAME),
-    )
+#[derive(Default)]
+struct State {
+    /// A read has been started and has not finished.
+    reading: bool,
+    /// A read is wanted (never read yet, or a new copy was kept).
+    wanted: bool,
+    index: Option<Arc<WhdloadNameIndex>>,
 }
 
-/// True while the first read is still going on (the caller repaints).
+static STATE: Mutex<State> = Mutex::new(State {
+    reading: false,
+    wanted: true,
+    index: None,
+});
+
+/// True while a read is going on (the caller repaints).
 pub(super) fn reading() -> bool {
-    STARTED.get().is_some() && INDEX.get().is_none()
+    STATE.lock().is_ok_and(|state| state.reading)
 }
 
-/// What the list says about `path`, or `None` (no list, still reading, no
+/// A new copy was kept: the next lookup reads it.
+pub(super) fn reload() {
+    if let Ok(mut state) = STATE.lock() {
+        state.wanted = true;
+    }
+}
+
+fn read_kept_copy() -> Option<WhdloadNameIndex> {
+    let root = archivefs_core::app_dirs::data_dir().ok()?;
+    names_source::load_index(&names_source::store_in(&root).ok()?)
+}
+
+/// What the list says about `path`, or `None` (no copy kept, still reading, no
 /// entry that names exactly this install).
 pub(super) fn name_for(path: &Path) -> Option<WhdloadName> {
-    if STARTED.set(()).is_ok() {
-        std::thread::spawn(|| {
-            let index = data_file()
-                .and_then(|file| WhdloadNameIndex::from_file(&file))
-                .and_then(Result::ok);
-            let _ = INDEX.set(index);
-        });
-    }
-    INDEX.get()?.as_ref()?.lookup(path).cloned()
+    let index = {
+        let mut state = STATE.lock().ok()?;
+        if state.wanted && !state.reading {
+            state.wanted = false;
+            state.reading = true;
+            std::thread::spawn(|| {
+                let index = read_kept_copy().map(Arc::new);
+                if let Ok(mut state) = STATE.lock() {
+                    state.index = index;
+                    state.reading = false;
+                }
+            });
+        }
+        state.index.clone()?
+    };
+    index.lookup(path).cloned()
 }
