@@ -143,27 +143,49 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
     recommend_keeper(&group, &verified, same_system)
 }
 
+/// What the save check before a move covers, for the page and the question.
+pub(super) const SAVES_CHECKED: &str = "Before copies move, EmuWiz looks for your saves in RetroArch's folders, beside the game, and by the game's name in the save folders it knows. RetroArch settings kept for one game file are not checked.";
+
+#[cfg(test)]
+thread_local! {
+    /// What the save check finds in a test, which never reads this machine's.
+    pub(super) static TEST_SAVE_PLACES: std::cell::RefCell<Arc<archivefs_core::repair::duplicate_saves::SavePlaces>> =
+        std::cell::RefCell::default();
+}
+
 /// Where saves are looked for. Reading it takes seconds, so moving several
 /// groups in a row uses one reading for a minute; the folders themselves are
-/// listed anew for each. Tests never read this machine's own.
-fn save_places(fresh: bool) -> Arc<archivefs_core::repair::duplicate_saves::SavePlaces> {
+/// listed anew for each. `Err` when a drive with saves does not answer.
+pub(super) fn save_places(
+    fresh: bool,
+) -> Result<Arc<archivefs_core::repair::duplicate_saves::SavePlaces>, String> {
+    use archivefs_core::bounded_paths::{Looked, PathGate, bounded_job, current_gate, with_gate};
     use archivefs_core::repair::duplicate_saves::SavePlaces;
     use std::time::{Duration, Instant};
     type Read = Option<(Instant, Arc<SavePlaces>)>;
     static LAST: std::sync::Mutex<Read> = std::sync::Mutex::new(None);
+    #[cfg(test)]
     if cfg!(test) {
-        return Arc::default();
+        return Ok(TEST_SAVE_PLACES.with(|places| places.borrow().clone()));
     }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
     if !fresh
-        && let Some((read, places)) = &*last
+        && let Some((read, places)) = &*last()
         && read.elapsed() < Duration::from_secs(60)
     {
-        return places.clone();
+        return Ok(places.clone());
     }
-    let places = Arc::new(SavePlaces::discover());
-    *last = Some((Instant::now(), places.clone()));
-    places
+    // Read without holding the lock: a silent drive keeps nobody else waiting.
+    let gate = current_gate().unwrap_or_else(|| Arc::new(PathGate::new()));
+    let started = Instant::now();
+    match with_gate(&gate, || bounded_job("save folders", SavePlaces::discover)) {
+        Looked::Answered(places) => {
+            let places = Arc::new(places);
+            *last() = Some((started, places.clone()));
+            Ok(places)
+        }
+        _ => Err("a drive that holds saves does not answer".into()),
+    }
 }
 
 fn paths_of(group: &ExactDuplicateGroup) -> Vec<PathBuf> {
@@ -171,27 +193,39 @@ fn paths_of(group: &ExactDuplicateGroup) -> Vec<PathBuf> {
 }
 
 /// Why this group may not move now because of the player's saves: a game may
-/// have been played since the check.
+/// have been played, or an emulator added, since the check. Without an answer
+/// for every copy nothing moves.
 pub(super) fn saves_refusal(group: &ExactDuplicateGroup) -> Option<String> {
+    use archivefs_core::repair::duplicate_saves::{saves_only_one_copy_finds, unchecked_for};
     let paths = paths_of(group);
-    let found = archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
-        std::slice::from_ref(&paths),
-        &save_places(false),
-    )
-    .pop()?;
-    match found {
-        Err(why) => Some(why),
-        Ok(saves) => paths
-            .iter()
-            .zip(saves)
-            .find(|(path, saves)| *saves > 0 && group.redundant_paths.contains(path))
-            .map(|(path, _)| {
-                format!(
-                    "your saves are found by the name and place of '{}', so it is not moved",
-                    path.display()
-                )
-            }),
+    let places = match save_places(false) {
+        Ok(places) => places,
+        Err(why) => return Some(format!("EmuWiz could not check its saves: {why}")),
+    };
+    // A doubt the group already showed was there to read when it was approved.
+    let unchecked = unchecked_for(&paths, &places);
+    if let Some(emulators) = &unchecked
+        && group.members.iter().any(|m| m.saves_unchecked != unchecked)
+    {
+        return Some(format!(
+            "EmuWiz could not check its saves: {emulators}. Check for duplicates again"
+        ));
     }
+    let saves = match saves_only_one_copy_finds(std::slice::from_ref(&paths), &places).pop() {
+        Some(Ok(saves)) if saves.len() == paths.len() => saves,
+        Some(Err(why)) => return Some(why),
+        _ => return Some("EmuWiz could not check its saves".into()),
+    };
+    paths
+        .iter()
+        .zip(saves)
+        .find(|(path, saves)| *saves > 0 && group.redundant_paths.contains(path))
+        .map(|(path, _)| {
+            format!(
+                "your saves are found by the name and place of '{}', so it is not moved",
+                path.display()
+            )
+        })
 }
 
 /// Joins the core scan with what the library knows, protects groups whose
@@ -208,10 +242,13 @@ pub(super) fn build_report(
     let mut groups = Vec::new();
     let mut exact_groups = Vec::new();
     let places = save_places(true);
-    let saves = archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
-        &report.groups.iter().map(paths_of).collect::<Vec<_>>(),
-        &places,
-    );
+    let saves = match &places {
+        Ok(places) => archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
+            &report.groups.iter().map(paths_of).collect::<Vec<_>>(),
+            places,
+        ),
+        Err(why) => vec![Err(why.clone()); report.groups.len()],
+    };
     for (mut group, saves) in report.groups.into_iter().zip(saves) {
         let known: Vec<&Game> = group
             .members
@@ -234,10 +271,12 @@ pub(super) fn build_report(
         }
         match saves {
             Ok(saves) => {
-                let unchecked = archivefs_core::repair::duplicate_saves::unchecked_for(
-                    &paths_of(&group),
-                    &places,
-                );
+                let unchecked = places.as_ref().ok().and_then(|places| {
+                    archivefs_core::repair::duplicate_saves::unchecked_for(
+                        &paths_of(&group),
+                        places,
+                    )
+                });
                 for (member, own) in group.members.iter_mut().zip(saves) {
                     member.own_saves = own;
                     member.saves_unchecked = unchecked.clone();
@@ -778,6 +817,7 @@ impl App {
         self.equivalent_duplicates_section(ui);
         crate::ui::page_kit::advanced_section(ui, "duplicates-explained", |ui| {
             ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
+            ui.label(SAVES_CHECKED);
         });
         self.duplicate_repair_status(ui);
         self.duplicates_bulk_parts(ui);

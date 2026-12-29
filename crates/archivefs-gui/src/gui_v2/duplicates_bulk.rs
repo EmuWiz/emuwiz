@@ -59,6 +59,11 @@ pub(super) fn apply(
 ) -> Result<Outcome, String> {
     std::fs::create_dir_all(ground.journal_dir)
         .map_err(|error| format!("Could not prepare repair history: {error}"))?;
+    // Read once more now, so a save made a moment ago counts. When it cannot be
+    // read, every group is refused below with that reason.
+    if let Err(why) = super::duplicates_page::save_places(true) {
+        log::warn!("the save folders could not be read before moving duplicates: {why}");
+    }
     let total = groups.len();
     let mut outcome = Outcome::default();
     for (done, group) in groups.into_iter().enumerate() {
@@ -117,6 +122,15 @@ fn one(
         .recommendation
         .retained_path()
         .ok_or_else(|| NotMoved::Refused("no copy is chosen to stay".into()))?;
+    if let Some(emulators) = group
+        .members
+        .iter()
+        .find_map(|member| member.saves_unchecked.as_ref())
+    {
+        return Err(NotMoved::Refused(format!(
+            "EmuWiz could not check its saves: {emulators}"
+        )));
+    }
     let trusted_root = trusted_root_for(retained, ground.sources).map_err(NotMoved::Refused)?;
     let trusted = TrustedRoots::from_paths(ground.sources.to_vec());
     let proposals = prove_duplicate_group_now(
@@ -424,6 +438,7 @@ fn confirm(context: &egui::Context, review: &Review) -> Option<bool> {
                     }
                 });
             ui.label(NOTHING_DELETED);
+            ui.label(super::duplicates_page::SAVES_CHECKED);
             ui.label("A group that no longer passes the check is left alone; the others still move. The quarantine is on the same disk, so no space is freed yet.");
             ui.label(UNDO_NOT_PROMISED);
             ui.horizontal(|ui| {

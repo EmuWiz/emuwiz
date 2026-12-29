@@ -1245,3 +1245,54 @@ fn several_ready_groups_move_together_and_go_back_together() {
         "{shown:?}"
     );
 }
+
+/// An emulator whose saves nobody can look through appeared after the check:
+/// the group still says nothing about it, and yet no copy moves.
+#[test]
+fn a_group_checked_before_a_new_emulator_appeared_does_not_move() {
+    use super::super::duplicates_bulk;
+    use archivefs_core::repair::duplicate_saves::SavePlaces;
+    let mut bench = Bench::new();
+    bench.pair("Alpha", b"first body");
+    let report = bench.report();
+    let group = &report.exact_groups[0];
+    let stale = apply_user_choice(group, &group.members[0].path).unwrap();
+    assert!(stale.members.iter().all(|m| m.saves_unchecked.is_none()));
+    assert!(bench.preview(&stale).is_ok());
+
+    let set = |unchecked: &[&str]| {
+        let places = SavePlaces {
+            unchecked: unchecked.iter().map(|name| (*name).to_owned()).collect(),
+            ..SavePlaces::default()
+        };
+        TEST_SAVE_PLACES.with(|slot| *slot.borrow_mut() = Arc::new(places));
+    };
+    set(&["mGBA"]);
+    let why = bench.preview(&stale).err().unwrap();
+    assert!(why.contains("could not check its saves: mGBA"), "{why}");
+
+    // Checked again, the page says so: it can go alone, never with others.
+    let mut told = stale.clone();
+    for member in &mut told.members {
+        member.saves_unchecked = Some("mGBA".into());
+    }
+    assert!(bench.preview(&told).is_ok());
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let journal_dir = bench.temp.path().join("journals");
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        journal_dir: &journal_dir,
+        published: &none,
+    };
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let groups = vec![stale.clone(), told];
+    let outcome = duplicates_bulk::apply(1, groups, &ground, &cancel, &answers).unwrap();
+    assert!(outcome.records.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.refused.len(), 2);
+    assert!(stale.members.iter().all(|member| member.path.exists()));
+    set(&[]);
+}

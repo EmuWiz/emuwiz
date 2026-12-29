@@ -301,14 +301,16 @@ pub fn group_duplicates(files: &[PresentFile], evidence: &CopyEvidence) -> Dupli
         })
         .collect();
     // What was read and compared. A copy that is gone since leaves its group.
-    let read = evidence
-        .identical
+    // An original and its playable copy go first: neither is then counted as
+    // an extra copy of anything else.
+    let read = derived
         .iter()
-        .map(|(paths, why)| (CopyKind::Identical, paths, why.clone()))
+        .map(|(paths, why)| (CopyKind::Different, paths, Some(why.clone())))
         .chain(
-            derived
+            evidence
+                .identical
                 .iter()
-                .map(|(paths, why)| (CopyKind::Different, paths, Some(why.clone()))),
+                .map(|(paths, why)| (CopyKind::Identical, paths, why.clone())),
         )
         .chain(
             evidence
@@ -608,5 +610,30 @@ mod tests {
                 .all(|group| group.why.is_some())
         );
         assert_eq!(found.figure(CopyKind::DiscForm).extra_bytes, 40);
+    }
+
+    #[test]
+    fn an_original_with_a_twin_stays_with_its_playable_copy() {
+        let files = [
+            file(1, "/g/amiga/G.ipf", 9, Some("aa")),
+            file(2, "/h/amiga/G.ipf", 9, Some("aa")),
+            file(3, "/g/amiga/G.adf", 8, None),
+        ];
+        let evidence = CopyEvidence {
+            compared: true,
+            identical: vec![(vec!["/g/amiga/G.ipf".into(), "/h/amiga/G.ipf".into()], None)],
+            playable_copies: vec![("/g/amiga/G.ipf".into(), "/g/amiga/G.adf".into())],
+            ..CopyEvidence::default()
+        };
+        let found = group_duplicates(&files, &evidence);
+        assert_eq!(found.groups.len(), 1, "{found:?}");
+        let pair = &found.groups[0];
+        assert_eq!(pair.kind, CopyKind::Different);
+        let named: Vec<_> = pair.files.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(
+            named,
+            [PathBuf::from("/g/amiga/G.adf"), "/g/amiga/G.ipf".into()]
+        );
+        assert!(pair.why.as_ref().unwrap().contains("made from G.ipf"));
     }
 }
