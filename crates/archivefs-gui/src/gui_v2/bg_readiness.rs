@@ -577,9 +577,13 @@ pub(super) fn build_input(
         crate::emulator_setup::media_checks::loose_content(kind, p)
     };
     let platform_hint = |p: &Path| {
-        (p == archive.absolute_path)
-            .then(|| archive.platform.clone())
-            .flatten()
+        archive
+            .platform
+            .as_deref()
+            .filter(|_| p == archive.absolute_path)
+            .map(|platform| {
+                archivefs_core::amiga_game_readiness::system_that_starts(platform, p).to_owned()
+            })
     };
     let platform_source = |p: &Path| {
         (p == archive.absolute_path)

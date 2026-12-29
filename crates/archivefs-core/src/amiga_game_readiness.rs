@@ -113,6 +113,20 @@ pub fn machine_for_platform(platform_id: &str) -> Option<AmigaCdMachine> {
     }
 }
 
+/// The system whose emulator setup starts `path`, for a game listed under
+/// `platform`. A CD32 game installed on a hard-disk image is a CD32 game in the
+/// library, but no disc is started: it runs on an Amiga with that hard disk,
+/// like every other WHDLoad install. Any other game starts as what it is
+/// listed as.
+pub fn system_that_starts<'a>(platform: &'a str, path: &Path) -> &'a str {
+    let installed = AmigaMediaKind::from_path(path) == AmigaMediaKind::HardDisk;
+    if installed && machine_for_platform(platform) == Some(AmigaCdMachine::Cd32) {
+        AMIGA_PLATFORM_ID
+    } else {
+        platform
+    }
+}
+
 pub fn machine_label(machine: AmigaCdMachine) -> &'static str {
     match machine {
         AmigaCdMachine::OrdinaryAmiga => "Amiga",

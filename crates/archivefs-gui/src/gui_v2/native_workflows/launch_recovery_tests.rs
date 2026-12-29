@@ -524,3 +524,15 @@ fn game_details_forgets_a_remembered_launch_choice() {
     assert_eq!(remembered::remembered_launch_system_at(&store, &path), None);
     assert!(details(Vec::new()).is_none());
 }
+
+/// A CD32 game on a hard-disk image is listed as CD32 and started as Amiga.
+#[test]
+fn a_cd32_hard_disk_game_is_planned_as_an_amiga_hard_disk() {
+    let path = std::path::Path::new("/games/amiga-cd32/Example_v1.0_CD32.hdf");
+    let mut workflows = NativeWorkflows::new(egui::Context::default());
+    let row = catalogue_row(path, Some("AmigaCD32"));
+    workflows.note_catalogue_row(&row);
+    let (planned, system) = workflows.app.catalogued_platform_hint.clone().unwrap();
+    assert_eq!((planned.as_path(), system.as_str()), (path, "Amiga"));
+    assert_eq!(row.platform.as_deref(), Some("AmigaCD32"));
+}
