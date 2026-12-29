@@ -475,6 +475,26 @@ impl ScreenScraperPageState {
         self.last_success_unix_seconds
     }
 
+    /// The one status line every place shows (the provider row, the
+    /// credential panel, the provider card): the status, and when the last
+    /// request succeeded as a local date and time, never a raw stamp.
+    pub(crate) fn status_text(&self) -> String {
+        match self.last_success_text() {
+            Some(when) if self.status == ScreenScraperUiStatus::Ready => {
+                format!(
+                    "{} · last successful connection {when}",
+                    self.status.label()
+                )
+            }
+            _ => self.status.label().to_string(),
+        }
+    }
+
+    /// "28 December 2026, 01:18" in the computer's time zone.
+    pub(crate) fn last_success_text(&self) -> Option<String> {
+        self.last_success_unix_seconds.map(local_date_time_text)
+    }
+
     pub(crate) fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -688,6 +708,55 @@ fn public_error(error: &ScreenScraperError) -> String {
     }
 }
 
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// `28 December 2026, 01:18` for a Unix time seen from `offset`.
+pub(crate) fn human_date_time(unix_seconds: u64, offset: time::UtcOffset) -> String {
+    let Some(utc) = i64::try_from(unix_seconds)
+        .ok()
+        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+    else {
+        return "an unknown time".to_string();
+    };
+    let local = utc.to_offset(offset);
+    format!(
+        "{} {} {}, {:02}:{:02}",
+        local.day(),
+        MONTHS[usize::from(u8::from(local.month())) - 1],
+        local.year(),
+        local.hour(),
+        local.minute()
+    )
+}
+
+/// The same in the computer's time zone; when that cannot be read safely the
+/// time is given in UTC and says so.
+pub(crate) fn local_date_time_text(unix_seconds: u64) -> String {
+    let probe = i64::try_from(unix_seconds)
+        .ok()
+        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok());
+    match probe.and_then(|moment| time::UtcOffset::local_offset_at(moment).ok()) {
+        Some(offset) => human_date_time(unix_seconds, offset),
+        None => format!(
+            "{} UTC",
+            human_date_time(unix_seconds, time::UtcOffset::UTC)
+        ),
+    }
+}
+
 pub(crate) fn show_screen_scraper_settings(
     ui: &mut egui::Ui,
     state: &mut ScreenScraperPageState,
@@ -702,7 +771,7 @@ pub(crate) fn show_screen_scraper_settings(
     widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.heading("ScreenScraper");
-            widgets::status_badge(ui, state.status.label(), state.status.tone());
+            widgets::status_badge(ui, &state.status_text(), state.status.tone());
         });
         ui.label(
             "Optional online metadata enrichment for titles, descriptions, release information, and media references. EmuWiz identity remains independent.",
@@ -888,10 +957,8 @@ pub(crate) fn show_screen_scraper_settings(
                 ui.label(format!("Quota reset information: {reset} seconds"));
             }
         }
-        if let Some(last_success) = state.last_success_unix_seconds {
-            ui.label(format!(
-                "Last successful request: session timestamp {last_success}"
-            ));
+        if let Some(when) = state.last_success_text() {
+            ui.label(format!("Last successful connection: {when}"));
         }
         widgets::technical_details(ui, "screenscraper_settings_advanced", |ui| {
             ui.label("Provider endpoint: https://api.screenscraper.fr/api2");
@@ -1392,6 +1459,52 @@ mod tests {
             status_for_error(&ScreenScraperError::MalformedResponse { detail: "x".into() }),
             ScreenScraperUiStatus::UnreadableAnswer
         );
+    }
+
+    #[test]
+    fn the_last_success_is_a_readable_local_date_and_time_never_a_raw_stamp() {
+        let stamp = 1_798_420_680; // 28 December 2026, 01:18 UTC
+        assert_eq!(
+            human_date_time(stamp, time::UtcOffset::UTC),
+            "28 December 2026, 01:18"
+        );
+        let plus_two = time::UtcOffset::from_hms(2, 0, 0).unwrap();
+        assert_eq!(human_date_time(stamp, plus_two), "28 December 2026, 03:18");
+        let minus_five = time::UtcOffset::from_hms(-5, 0, 0).unwrap();
+        assert_eq!(
+            human_date_time(stamp, minus_five),
+            "27 December 2026, 20:18"
+        );
+        assert!(!local_date_time_text(stamp).contains("1798420680"));
+    }
+
+    #[test]
+    fn every_place_reads_one_status_and_a_passed_test_never_sits_beside_not_verified() {
+        let mut state = ScreenScraperPageState {
+            status: ScreenScraperUiStatus::Testing,
+            ..Default::default()
+        };
+        state.finish_request(Ok(LookupOutcome::NoResult { quota: None }));
+        assert_eq!(state.status(), ScreenScraperUiStatus::Ready);
+        // The credential panel's badge, the provider card's status line and
+        // the provider row all use this one text.
+        let text = state.status_text();
+        assert!(text.starts_with("Ready"), "{text}");
+        assert!(text.contains("last successful connection"), "{text}");
+        assert!(!text.contains("not verified"), "{text}");
+        assert!(
+            !text
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>()
+                .contains(&state.last_success_unix_seconds().unwrap().to_string()),
+            "a raw stamp is never shown: {text}"
+        );
+        // Saving new credentials makes an earlier pass say nothing about
+        // them, in every place at once.
+        state.after_save();
+        assert_eq!(state.status(), ScreenScraperUiStatus::ConfiguredNotVerified);
+        assert_eq!(state.status_text(), "Configured — connection not verified");
     }
 
     #[test]
