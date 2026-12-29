@@ -685,6 +685,18 @@ fn status_line(
             },
         );
     }
+    // Several records that are the same file stand as one card: say so after the status.
+    if game.copies > 1 {
+        job.append(
+            &format!("  ·  {} copies", game.copies),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: colour,
+                ..Default::default()
+            },
+        );
+    }
     // One status per card. The catalogue half is added only where it says
     // something the status does not: "Verified · DAT: Not checked" and
     // "Verified · DAT: Verified" were two statements about one question.
@@ -2798,7 +2810,29 @@ impl App {
                 )
             })
             .flatten();
-        copy.map(|copy| format!("{}\n{}\n{copy}", game.title, game.platform))
+        let places = self.library.copy_places(game.archive.id);
+        let copies = (places.len() > 1).then(|| {
+            let words: Vec<&str> = places.iter().map(|(_, place)| *place).collect();
+            format!(
+                "{} copies of this file: {}. Each one has its own page; nothing was merged.",
+                places.len(),
+                words.join(", ")
+            )
+        });
+        match (copy, copies) {
+            (None, None) => None,
+            (copy, copies) => Some(
+                [
+                    Some(format!("{}\n{}", game.title, game.platform)),
+                    copy,
+                    copies,
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ),
+        }
     }
 
     /// A whole-card button: picture, two-line title, and "system · status".
