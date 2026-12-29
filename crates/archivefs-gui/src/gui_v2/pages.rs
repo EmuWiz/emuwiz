@@ -2645,14 +2645,19 @@ impl App {
                 self.identify_list(ui, listed);
                 return;
             }
+            super::frame_watch::checkpoint("Identify Games: header");
             self.identify_wizzy(ui);
+            super::frame_watch::checkpoint("Identify Games: Mr Wizzy line");
             self.identify_what_is_left(ui);
+            super::frame_watch::checkpoint("Identify Games: what is left");
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
+            super::frame_watch::checkpoint("Identify Games: the identify card");
             if self.saved_recheck.show(ui) {
                 self.go(Route::Section(Section::Home));
             }
+            super::frame_watch::checkpoint("Identify Games: saved checks");
             self.identify_read_only_note(ui);
             // The systems come first where there is little height: the
             // optional online step must not push them all below the window.
@@ -2662,6 +2667,7 @@ impl App {
             }
             ui.add_space(8.0);
             self.identify_system_cards(ui);
+            super::frame_watch::checkpoint("Identify Games: the system cards");
             if systems_first {
                 self.identify_online_entry(ui);
             }
