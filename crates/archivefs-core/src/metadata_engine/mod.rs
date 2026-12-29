@@ -27,6 +27,7 @@
 //! - [`store`]: per-game provider results with provenance, suggestions and
 //!   the user's corrections.
 //! - [`assets`]: the artwork cache and resumable downloads.
+//! - [`limiter`]: the one request limiter every provider's requests pass.
 //! - [`provider`] and [`providers`]: the provider interface and its clients.
 //! - [`engine`]: single-game and bulk scraping.
 
@@ -35,6 +36,7 @@ pub mod engine;
 pub mod evidence;
 pub mod http;
 pub mod keys;
+pub mod limiter;
 pub mod policy;
 pub mod provider;
 pub mod providers;

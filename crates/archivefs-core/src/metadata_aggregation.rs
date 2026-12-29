@@ -88,6 +88,13 @@ impl Provider {
         }
     }
 
+    /// Whether pictures from this provider may be copied into another
+    /// application's folders (the export to front ends). The provider's terms
+    /// decide; `false` means cache for EmuWiz's own display only.
+    pub const fn may_export(self) -> bool {
+        !matches!(self, Self::SteamGridDb | Self::Igdb)
+    }
+
     pub fn from_slug(slug: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -550,6 +557,13 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn steamgriddb_and_igdb_pictures_are_not_for_export() {
+        assert!(!Provider::SteamGridDb.may_export());
+        assert!(!Provider::Igdb.may_export());
+        assert!(Provider::EsDe.may_export() && Provider::Manual.may_export());
+    }
+
     #[test]
     fn a_configured_order_decides_between_providers_but_never_beats_a_stronger_class() {
         let input = || AggregationInput {
