@@ -235,6 +235,40 @@ impl SystemRom {
     }
 }
 
+/// EmuWiz's own folder for Kickstart files made from these ZIPs. Emulator
+/// setup (Amiberry's Kickstart search, `launch::amiberry_kickstarts`) looks
+/// here as well as in the BIOS folder the person picked.
+pub fn managed_folder() -> Option<PathBuf> {
+    crate::app_dirs::data_dir()
+        .ok()
+        .map(|data| data.join("amiga-kickstarts"))
+}
+
+impl SystemRom {
+    /// Writes the whole ROM into `folder` as `<crc32>.rom` (a name that says
+    /// nothing a person must keep; emulators know a Kickstart by content)
+    /// and returns the file. Only a ROM whose joined checksum is the known one
+    /// is written; the file is made beside its final name and renamed, and an
+    /// identical file already there is left alone. The ZIP is only read.
+    pub fn write_into(&self, folder: &Path) -> Result<PathBuf, String> {
+        let bytes = self.read_whole()?;
+        let crc = self
+            .crc32
+            .ok_or_else(|| format!("no emulator can be given the {}", self.name))?;
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("{} could not be made: {error}", folder.display()))?;
+        let target = folder.join(format!("{crc:08x}.rom"));
+        if std::fs::read(&target).is_ok_and(|held| held == bytes) {
+            return Ok(target);
+        }
+        let part = folder.join(format!(".{crc:08x}.rom.part"));
+        std::fs::write(&part, &bytes)
+            .and_then(|()| std::fs::rename(&part, &target))
+            .map_err(|error| format!("{} could not be written: {error}", target.display()))?;
+        Ok(target)
+    }
+}
+
 /// Two 16-bit chips side by side on a 32-bit bus, each kept with its bytes
 /// swapped.
 fn join(first: &[u8], second: &[u8]) -> Vec<u8> {
