@@ -233,6 +233,64 @@ fn poll(state: &mut State) {
 
 const NEVER: &str = "Your game files and saves are never deleted or moved. Only EmuWiz's own library records change, after one backup, and you can undo it.";
 
+/// The old records in words. The first line is all of them, each counted
+/// once; the lines below are its parts, and a record in two parts is said.
+fn record_lines(summary: &CleanupSummary, so_far: bool) -> Vec<String> {
+    let r = &summary.relocated;
+    let all = summary.old_records();
+    if all == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "Old library records{}: {all} in all. These are entries in EmuWiz's list whose file is no \
+         longer where it was, or whose game folder you removed from EmuWiz. They are not the \
+         duplicate files above.",
+        if so_far { " found so far" } else { "" }
+    )];
+    let mut part = |count: usize, words: String| {
+        if count > 0 {
+            out.push(format!("\u{2022} {count} {words}"));
+        }
+    };
+    part(
+        r.clear,
+        "moved games, proven by the same checksum or EmuWiz's own rename".into(),
+    );
+    part(
+        r.probable,
+        "games that probably moved: one match by name, size and system, contents not checked"
+            .into(),
+    );
+    part(
+        r.ambiguous + r.name_size_only,
+        "games that may have moved: the match is not certain, so nothing is done with them".into(),
+    );
+    part(
+        summary.missing_files,
+        match summary.missing_directories {
+            0 => "game files that are really gone, with no match elsewhere".into(),
+            folders => format!(
+                "game files that are really gone, with no match elsewhere ({} of them were in {folders} \
+                 folder{} that no longer exist{})",
+                summary.missing_in_gone_folders,
+                if folders == 1 { "" } else { "s" },
+                if folders == 1 { "s" } else { "" },
+            ),
+        },
+    );
+    part(
+        summary.obsolete_records,
+        match summary.obsolete_also_moved {
+            0 => "records of game folders you removed from EmuWiz".into(),
+            both => format!(
+                "records of game folders you removed from EmuWiz ({both} of them are also among the \
+                 moved games above)"
+            ),
+        },
+    );
+    out
+}
+
 fn line(ui: &mut egui::Ui, count: usize, what: &str) {
     if count > 0 {
         ui.label(format!("{count} {what}"));
@@ -467,37 +525,14 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
                  buttons below",
             );
         }
-        let listed = summary.missing_directories
-            + summary.missing_files
-            + summary.obsolete_records
-            + summary.empty_or_removed_sources;
-        if listed > 0 {
-            ui.add_space(4.0);
-            ui.weak(if left_out.is_some() {
-                "Also found so far:"
-            } else {
-                "Also found:"
-            });
+        for words in record_lines(summary, left_out.is_some()) {
+            ui.label(words);
         }
-        line(
-            ui,
-            summary.missing_directories,
-            "folders that no longer exist",
-        );
-        line(ui, summary.missing_files, "game files that are really gone");
-        line(ui, summary.obsolete_records, "old or duplicate records");
         line(
             ui,
             summary.empty_or_removed_sources,
             "empty or removed game folders",
         );
-        let r = &summary.relocated;
-        if r.ambiguous + r.name_size_only > 0 {
-            ui.weak(format!(
-                "{} possible matches are not certain; they stay listed for you to review.",
-                r.ambiguous + r.name_size_only
-            ));
-        }
     }
     if !summary.temporarily_unavailable.is_empty() {
         ui.add_space(6.0);
@@ -652,4 +687,33 @@ pub(super) fn history_section(ui: &mut egui::Ui) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod record_line_tests {
+    use super::*;
+
+    #[test]
+    fn the_parts_say_what_they_share_and_the_total_counts_each_record_once() {
+        let mut summary = CleanupSummary {
+            missing_directories: 2,
+            missing_files: 8,
+            missing_in_gone_folders: 5,
+            obsolete_records: 134,
+            obsolete_also_moved: 35,
+            ..Default::default()
+        };
+        summary.relocated.probable = 170;
+        summary.relocated.ambiguous = 40;
+        summary.relocated.name_size_only = 7;
+        let lines = record_lines(&summary, false);
+        assert!(lines[0].starts_with("Old library records: 324 in all."));
+        assert!(lines[0].contains("not the duplicate files"));
+        let has = |words: &str| lines.iter().any(|line| line.contains(words));
+        assert!(has("170 games that probably moved"), "{lines:?}");
+        assert!(has("47 games that may have moved"), "{lines:?}");
+        assert!(has("(5 of them were in 2 folders that no longer exist)"));
+        assert!(has("(35 of them are also among the moved games above)"));
+        assert!(record_lines(&CleanupSummary::default(), false).is_empty());
+    }
 }

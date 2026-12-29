@@ -171,7 +171,8 @@ pub(super) fn card(ui: &mut egui::Ui) {
                     });
                 ui.label(
                     egui::RichText::new(
-                        "Each copy is a separate file and keeps its own library record. Removing a \
+                        "These are files you have now, each in one group only. \
+                         Each copy is a separate file and keeps its own library record. Removing a \
                          file from your storage is a separate step you take yourself.",
                     )
                     .small(),
