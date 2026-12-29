@@ -2100,7 +2100,7 @@ fn copy_place(game: &Game) -> &'static str {
 mod tests {
     use super::{
         Filter, Game, Library, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION,
-        VerificationCounts, canonical_platform_name,
+        VerificationCounts, canonical_platform_name, identical_copy_groups,
     };
     use archivefs_core::PersistedArchive;
 
