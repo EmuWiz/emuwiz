@@ -15,15 +15,18 @@ const MAX_POLICY_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_NOT_FOUND_DAYS: u32 = 30;
 
 /// Providers the engine can fetch from or read a cache of, in the default
-/// order: sources keyed by proven evidence first, name searches last.
+/// order: what EmuWiz already holds (Hasheous ids, the RomM cache) first, then
+/// the free thumbnail sets, then ScreenScraper, SteamGridDB and IGDB, and
+/// the rest last. (Pictures already on disk are never asked for again: the
+/// engine only asks a provider for what is still missing.)
 pub const SCRAPE_PROVIDERS: [Provider; 7] = [
     Provider::Hasheous,
+    Provider::Romm,
     Provider::LibretroThumbnails,
     Provider::ScreenScraper,
-    Provider::TheGamesDb,
     Provider::SteamGridDb,
     Provider::Igdb,
-    Provider::Romm,
+    Provider::TheGamesDb,
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

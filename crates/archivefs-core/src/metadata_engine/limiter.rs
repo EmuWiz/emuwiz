@@ -86,6 +86,30 @@ impl Default for ProviderLimits {
     }
 }
 
+/// What each provider is registered with until its own account answer or the
+/// owner's settings say otherwise. IGDB publishes four requests a second and
+/// eight open at once; we use four and four. SteamGridDB, TheGamesDB and
+/// Hasheous publish no figure: a conservative two at once and thirty a
+/// minute (SteamGridDB sixty). ScreenScraper starts at the safe floor of one
+/// at a time and its account answer replaces it.
+pub const fn default_limits(provider: Provider) -> ProviderLimits {
+    let (max_concurrent, per_minute) = match provider {
+        Provider::Igdb => (4, 240),
+        Provider::SteamGridDb => (2, 60),
+        Provider::TheGamesDb | Provider::MobyGames | Provider::OpenRetro => (2, 30),
+        Provider::Hasheous => (2, 60),
+        Provider::LibretroThumbnails => (4, 120),
+        Provider::Romm | Provider::Local | Provider::EsDe => (2, 120),
+        Provider::ScreenScraper | Provider::Bundled | Provider::Manual => (1, 20),
+    };
+    ProviderLimits {
+        max_concurrent,
+        per_minute: Some(per_minute),
+        per_day: None,
+        unsuccessful_per_day: None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     /// The person asked for it and is waiting.
@@ -107,6 +131,8 @@ pub enum RequestOutcome {
     },
     /// A network or server failure.
     Failed,
+    /// The provider refused the key or the sign-in (401, 403).
+    SignInRefused,
 }
 
 /// Why a request was not allowed to start, and when it may.
@@ -174,6 +200,8 @@ pub struct LimiterStatus {
     pub unsuccessful_today: u32,
     /// When an answer last came back usable (Unix seconds).
     pub last_success: Option<u64>,
+    /// When the provider last refused the key (Unix seconds).
+    pub last_refused: Option<u64>,
     /// Why a foreground request would be held right now, if it would.
     pub held: Option<Held>,
 }
@@ -188,6 +216,9 @@ struct Saved {
     /// When an answer last came back readable and usable (Unix seconds).
     #[serde(default)]
     last_success: u64,
+    /// When the provider last refused the key or sign-in (401/403).
+    #[serde(default)]
+    last_refused: u64,
     /// Start times of requests in the last minute, ascending.
     recent: Vec<u64>,
 }
@@ -201,6 +232,7 @@ impl Saved {
             self.unsuccessful_today = self.unsuccessful_today.max(other.unsuccessful_today);
             self.paused_until = self.paused_until.max(other.paused_until);
             self.last_success = self.last_success.max(other.last_success);
+            self.last_refused = self.last_refused.max(other.last_refused);
             self.recent.extend(other.recent);
             self.recent.sort_unstable();
             self.recent.dedup();
@@ -233,6 +265,13 @@ struct Entry {
 }
 
 impl Entry {
+    fn new(provider: Provider) -> Self {
+        Self {
+            limits: default_limits(provider),
+            ..Self::default()
+        }
+    }
+
     fn check(&self, priority: Priority, person_present: bool, now: u64) -> Result<(), Held> {
         let limits = self.limits;
         if self.saved.paused_until > now {
@@ -304,7 +343,11 @@ impl Inner {
             Ok(Some(file)) => {
                 self.state_unreadable = false;
                 for (provider, saved) in file.providers {
-                    self.entries.entry(provider).or_default().saved.merge(saved);
+                    self.entries
+                        .entry(provider)
+                        .or_insert_with(|| Entry::new(provider))
+                        .saved
+                        .merge(saved);
                 }
             }
             Ok(None) => self.state_unreadable = false,
@@ -337,7 +380,10 @@ impl Inner {
             });
         }
         let person_present = self.person_present;
-        let entry = self.entries.entry(provider).or_default();
+        let entry = self
+            .entries
+            .entry(provider)
+            .or_insert_with(|| Entry::new(provider));
         entry.saved.roll(now);
         entry.check(priority, person_present, now).map(|()| now)
     }
@@ -357,10 +403,25 @@ impl Shared {
     fn settle(&self, provider: Provider, outcome: RequestOutcome) {
         let mut inner = self.lock();
         let now = inner.clock.now();
-        let entry = inner.entries.entry(provider).or_default();
+        let entry = inner
+            .entries
+            .entry(provider)
+            .or_insert_with(|| Entry::new(provider));
         entry.in_flight = entry.in_flight.saturating_sub(1);
         match outcome {
-            RequestOutcome::Success | RequestOutcome::Failed => {}
+            RequestOutcome::Failed => {}
+            RequestOutcome::Success => {
+                // A usable answer from a key-based provider. ScreenScraper
+                // can answer 200 with an error in the body, so it is marked
+                // only where the answer has been read (note_success).
+                if provider != Provider::ScreenScraper {
+                    entry.saved.last_success = entry.saved.last_success.max(now);
+                }
+            }
+            RequestOutcome::SignInRefused => {
+                entry.saved.unsuccessful_today = entry.saved.unsuccessful_today.saturating_add(1);
+                entry.saved.last_refused = entry.saved.last_refused.max(now);
+            }
             RequestOutcome::Unsuccessful => {
                 entry.saved.unsuccessful_today = entry.saved.unsuccessful_today.saturating_add(1);
             }
@@ -412,7 +473,7 @@ impl WaitingInteractive {
             .lock()
             .entries
             .entry(provider)
-            .or_default()
+            .or_insert_with(|| Entry::new(provider))
             .waiting_interactive += 1;
         Self {
             shared: Arc::clone(shared),
@@ -424,7 +485,10 @@ impl WaitingInteractive {
 impl Drop for WaitingInteractive {
     fn drop(&mut self) {
         let mut inner = self.shared.lock();
-        let entry = inner.entries.entry(self.provider).or_default();
+        let entry = inner
+            .entries
+            .entry(self.provider)
+            .or_insert_with(|| Entry::new(self.provider));
         entry.waiting_interactive = entry.waiting_interactive.saturating_sub(1);
     }
 }
@@ -489,7 +553,7 @@ impl RequestLimiter {
             .lock()
             .entries
             .entry(provider)
-            .or_default()
+            .or_insert_with(|| Entry::new(provider))
             .limits = limits;
     }
 
@@ -500,7 +564,10 @@ impl RequestLimiter {
     pub fn note_success(&self, provider: Provider) {
         let mut inner = self.shared.lock();
         let now = inner.clock.now();
-        let entry = inner.entries.entry(provider).or_default();
+        let entry = inner
+            .entries
+            .entry(provider)
+            .or_insert_with(|| Entry::new(provider));
         entry.saved.last_success = entry.saved.last_success.max(now);
         inner.save();
     }
@@ -523,7 +590,10 @@ impl RequestLimiter {
     pub fn try_acquire(&self, provider: Provider, priority: Priority) -> Result<Permit, Held> {
         let mut inner = self.shared.lock();
         let now = inner.evaluate(provider, priority)?;
-        let entry = inner.entries.entry(provider).or_default();
+        let entry = inner
+            .entries
+            .entry(provider)
+            .or_insert_with(|| Entry::new(provider));
         entry.in_flight += 1;
         entry.saved.used_today = entry.saved.used_today.saturating_add(1);
         entry.saved.recent.push(now);
@@ -591,7 +661,10 @@ impl RequestLimiter {
         let mut inner = self.shared.lock();
         let held = inner.evaluate(provider, Priority::Foreground).err();
         let now = inner.clock.now();
-        let entry = inner.entries.entry(provider).or_default();
+        let entry = inner
+            .entries
+            .entry(provider)
+            .or_insert_with(|| Entry::new(provider));
         entry.saved.roll(now);
         LimiterStatus {
             limits: entry.limits,
@@ -601,6 +674,7 @@ impl RequestLimiter {
             used_today: entry.saved.used_today,
             unsuccessful_today: entry.saved.unsuccessful_today,
             last_success: Some(entry.saved.last_success).filter(|at| *at > 0),
+            last_refused: Some(entry.saved.last_refused).filter(|at| *at > 0),
             held,
         }
     }
@@ -642,7 +716,10 @@ impl RequestLimiter {
     ) {
         let mut inner = self.shared.lock();
         let now = inner.clock.now();
-        let entry = inner.entries.entry(provider).or_default();
+        let entry = inner
+            .entries
+            .entry(provider)
+            .or_insert_with(|| Entry::new(provider));
         entry.saved.roll(now);
         let narrow = |value: u64| value.min(u64::from(u32::MAX)) as u32;
         if let Some(used) = used_today {
@@ -887,6 +964,7 @@ fn outcome_for_status(status: u16, retry_after_seconds: Option<u64>) -> RequestO
         429 => RequestOutcome::RateLimited {
             retry_after: retry_after_seconds.map(Duration::from_secs),
         },
+        401 | 403 => RequestOutcome::SignInRefused,
         500..=599 => RequestOutcome::Failed,
         _ => RequestOutcome::Unsuccessful,
     }
