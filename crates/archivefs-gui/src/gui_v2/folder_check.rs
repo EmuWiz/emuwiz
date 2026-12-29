@@ -782,8 +782,9 @@ impl App {
                 if self.folder_check.ran && !self.folder_check.has_more() {
                     self.folder_check.ran = false;
                 }
-                let games = self.library.games.clone();
-                self.folder_check.start(&games);
+                // No copy of the library on the click: it is shared and only read.
+                let library = self.library.clone();
+                self.folder_check.start(&library.games);
             }
             if busy && ui.button("Cancel").clicked() {
                 self.folder_check.cancel();

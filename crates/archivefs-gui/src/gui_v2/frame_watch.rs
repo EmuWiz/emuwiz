@@ -84,8 +84,17 @@ fn waiting_for_now() -> String {
     })
 }
 
-/// A frame slower than this is reported.
-const STALL: Duration = Duration::from_secs(3);
+/// A frame slower than this is reported: the owner's limit, one second.
+/// `EMUWIZ_FRAME_WATCH_MS` sets another figure (read once at start).
+const STALL: Duration = Duration::from_secs(1);
+
+fn stall_limit() -> Duration {
+    std::env::var("EMUWIZ_FRAME_WATCH_MS")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|ms| *ms >= 100)
+        .map_or(STALL, Duration::from_millis)
+}
 const SAMPLE: Duration = Duration::from_millis(500);
 
 /// The drawing thread's own counters, as the kernel keeps them.
@@ -162,7 +171,7 @@ impl FrameWatch {
         // SAFETY: gettid takes no arguments and cannot fail.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
         Self::start(
-            STALL,
+            stall_limit(),
             SAMPLE,
             Arc::new(move || kernel_probe(tid)),
             Arc::new(|line| eprintln!("EmuWiz: {line}")),
