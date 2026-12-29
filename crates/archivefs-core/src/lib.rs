@@ -290,7 +290,7 @@ pub use database::{
     archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
     restore_archived, verify_backup,
 };
-pub use database::{Arrived, list_arrivals_at};
+pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,

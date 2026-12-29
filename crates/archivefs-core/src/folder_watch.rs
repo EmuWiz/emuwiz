@@ -10,6 +10,12 @@
 //! still noticed. Network storage and archive mounts are not watched: they
 //! do not report changes, and asking them could hang.
 
+mod start_look;
+
+pub use start_look::WatchMemory;
+
+use crate::Arrived;
+use crate::bounded_paths::PathGate;
 use crate::scan_links::LinkResolver;
 use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind, RenameMode};
 use notify::{RecursiveMode, Watcher};
@@ -18,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use start_look::StartLook;
 
 /// A path has arrived when nothing happened to it for this long.
 const QUIET: Duration = Duration::from_secs(20);
@@ -43,9 +51,12 @@ struct Seen {
 #[derive(Debug, Default)]
 struct Settling {
     seen: BTreeMap<PathBuf, Seen>,
-    /// Watched local folders and top-level game files to check once after
-    /// startup so completed downloads that arrived while closed are found.
-    startup: Vec<PathBuf>,
+    /// The folders that changed while EmuWiz was closed, to be checked once
+    /// after startup so completed downloads that arrived then are found.
+    startup: Option<StartLook>,
+    /// That check while it is being listed, and what came of it.
+    listing: Option<StartLook>,
+    listed: Option<(StartLook, Arrived)>,
     /// Folders made since the last look, to be watched too.
     new_folders: Vec<PathBuf>,
     /// The system lost some events.
@@ -150,12 +161,24 @@ impl Settling {
 
     /// Whether something is ready to be looked at.
     fn is_ready(&self, now: Instant) -> bool {
-        !self.startup.is_empty() || self.seen.values().any(|seen| Self::settled(seen, now))
+        self.start_is_ready(now) || self.seen.values().any(|seen| Self::settled(seen, now))
+    }
+
+    fn start_is_ready(&self, now: Instant) -> bool {
+        self.startup
+            .as_ref()
+            .is_some_and(|look| now >= look.not_before)
     }
 
     /// The paths that have been still long enough, and those still changing.
     fn take_ready(&mut self, now: Instant) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let mut ready = std::mem::take(&mut self.startup);
+        // By itself, since it leaves folders out that others may be in.
+        if self.start_is_ready(now) {
+            self.listing = self.startup.take();
+            let paths = self.listing.iter().flat_map(|look| look.paths.clone());
+            return (paths.collect(), self.seen.keys().cloned().collect());
+        }
+        let mut ready = Vec::new();
         self.seen.retain(|path, seen| {
             let settled = Self::settled(seen, now);
             if settled {
@@ -204,6 +227,16 @@ impl FolderWatch {
         sources: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
+        Self::start_remembering(sources, None, wake)
+    }
+
+    /// [`Self::start`]; the look for what arrived while EmuWiz was closed
+    /// asks only the folders that changed since the look `memory` holds.
+    pub fn start_remembering(
+        sources: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
+        memory: Option<WatchMemory>,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
         let watch = Self {
             settling: Arc::default(),
             report: Arc::default(),
@@ -218,7 +251,14 @@ impl FolderWatch {
             .name("folder-watch".into())
             .spawn(move || {
                 crate::dat::auto_identify::lower_this_thread_priority();
-                run(&sources(), &settling, &report, &stop, &wake);
+                run(
+                    &sources(),
+                    memory.as_ref(),
+                    &settling,
+                    &report,
+                    &stop,
+                    &wake,
+                );
             })?;
         Ok(watch)
     }
@@ -229,6 +269,35 @@ impl FolderWatch {
         let now = Instant::now();
         let mut settling = locked(&self.settling);
         settling.is_ready(now).then(|| settling.take_ready(now))
+    }
+
+    /// While what arrived before the start is being listed: the folders in
+    /// the same systems that did not change and need no look.
+    pub fn unchanged_at_start(&self) -> Option<Vec<PathBuf>> {
+        let settling = locked(&self.settling);
+        settling.listing.as_ref().map(|look| look.skip.clone())
+    }
+
+    /// The paths taken were listed, and this came of it.
+    pub fn listed(&self, arrived: &Arrived) {
+        let mut settling = locked(&self.settling);
+        if let Some(look) = settling.listing.take() {
+            settling.listed = Some((look, arrived.clone()));
+        }
+    }
+
+    /// `paths`, taken, could not be listed now: they are ready again later.
+    pub fn not_listed(&self, paths: &[PathBuf]) {
+        let start = {
+            let mut settling = locked(&self.settling);
+            let start = settling.listing.take();
+            let had = start.is_some();
+            settling.startup = start.map(StartLook::later);
+            had
+        };
+        if !start {
+            self.look_again(paths);
+        }
     }
 
     /// Paths that were not ready after all: looked at again in a minute.
@@ -253,6 +322,17 @@ impl Drop for FolderWatch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Size and change time of a file that was not whole.
+fn size_and_time(file: &Path) -> Option<(u64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(file).ok()?;
+    let nanoseconds = metadata.mtime().saturating_mul(1_000_000_000);
+    Some((
+        metadata.len(),
+        nanoseconds.saturating_add(metadata.mtime_nsec()),
+    ))
 }
 
 struct Watching<'a> {
@@ -315,6 +395,7 @@ impl Watching<'_> {
 
 fn run(
     sources: &[PathBuf],
+    memory: Option<&WatchMemory>,
     settling: &Arc<Mutex<Settling>>,
     report: &Mutex<WatchReport>,
     stop: &AtomicBool,
@@ -347,7 +428,7 @@ fn run(
     };
     let resolver = LinkResolver::live(None);
     let mut systems = Vec::new();
-    let mut startup = Vec::new();
+    let mut startup: Vec<start_look::Source> = Vec::new();
     // Every game folder and system folder first, then what is below them.
     for source in sources {
         if resolver.is_remote(source) {
@@ -361,6 +442,8 @@ fn run(
             continue;
         };
         locked(report).game_folders += 1;
+        let first = systems.len();
+        let mut files = Vec::new();
         if !watching.add(source, true) {
             break;
         }
@@ -383,7 +466,7 @@ fn run(
                 systems.push(path);
             } else if kind.is_file() {
                 if matters(&path) {
-                    startup.push(path);
+                    files.push(path);
                 }
             } else if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
                 if resolver.is_remote(&path) {
@@ -393,19 +476,36 @@ fn run(
                 systems.push(path);
             }
         }
+        startup.push(start_look::Source {
+            path: source.clone(),
+            systems: systems[first..].to_vec(),
+            files,
+        });
     }
     let mut room = systems.iter().all(|system| watching.add(system, true));
     for system in &systems {
         room = room && !stop.load(Ordering::Relaxed) && watching.below(system, stop);
     }
-    startup.extend(systems.iter().cloned());
-    if !stop.load(Ordering::Relaxed) && !startup.is_empty() {
-        locked(settling).startup = startup;
+    let look = start_look::find(startup, memory, &PathGate::new(), stop);
+    if !stop.load(Ordering::Relaxed) {
+        let mut settling = locked(settling);
+        if look.paths.is_empty() {
+            settling.listed = Some((look, Arrived::default()));
+        } else {
+            settling.startup = Some(look);
+        }
     }
     locked(report).started = true;
     wake();
     let mut told = false;
-    while !stop.load(Ordering::Relaxed) {
+    loop {
+        let listed = locked(settling).listed.take();
+        if let (Some((look, arrived)), Some(memory)) = (listed, memory) {
+            look.remember(memory, &arrived);
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let (made, missed, ready) = {
             let mut settling = locked(settling);
             (
