@@ -313,6 +313,29 @@ fn bulk_preview_lists_folder_systems_with_exclusions_and_conflicts() {
     assert!(!lib.store.exists());
 }
 
+/// A game folder taken out of the settings whose files are gone left records
+/// behind: its folders were offered, and then said to be unreachable.
+#[test]
+fn records_of_a_removed_game_folder_are_not_folders_to_confirm() {
+    let mut lib = Lib::new();
+    lib.game("C64/A.tap", Some((C64, "folder_alias")));
+    lib.game("Amiga/X.adf", Some(("Amiga", "folder_alias")));
+    let kept = lib.root.parent().unwrap().join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    lib.db
+        .register_source_folders(std::slice::from_ref(&kept))
+        .unwrap();
+    std::fs::remove_dir_all(lib.root.join("C64")).unwrap();
+
+    let folders: Vec<PathBuf> = preview(&lib.db, &lib.store)
+        .unwrap()
+        .into_iter()
+        .map(|candidate| candidate.folder)
+        .collect();
+    // The one whose file is still there stays listed.
+    assert_eq!(folders, [lib.root.join("Amiga")]);
+}
+
 #[test]
 fn a_bulk_confirmation_reports_progress_and_a_cancel_takes_everything_back() {
     use std::sync::atomic::{AtomicBool, Ordering};

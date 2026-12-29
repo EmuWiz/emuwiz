@@ -95,14 +95,37 @@ pub struct UnavailableGroup {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CleanupSummary {
     pub checked_at: String,
+    /// Folders of the missing files that are not there any more.
     pub missing_directories: usize,
     pub missing_files: usize,
+    /// Of `missing_files`, those that were in one of `missing_directories`.
+    pub missing_in_gone_folders: usize,
+    /// Records of game folders taken out of the settings.
     pub obsolete_records: usize,
+    /// Of `obsolete_records`, those also counted as a moved game
+    /// (`relocated.clear` or `relocated.probable`).
+    pub obsolete_also_moved: usize,
     pub relocated: RelocatedSummary,
     pub empty_or_removed_sources: usize,
     pub temporarily_unavailable: Vec<UnavailableGroup>,
     /// Everything `CleanupGroup::All` would resolve.
     pub resolvable_total: usize,
+}
+
+impl CleanupSummary {
+    /// Old records in all, each counted once: the moved games, the uncertain
+    /// ones, the missing files and the removed folders' records.
+    #[must_use]
+    pub fn old_records(&self) -> usize {
+        let r = &self.relocated;
+        r.clear
+            + r.probable
+            + r.ambiguous
+            + r.name_size_only
+            + self.missing_files
+            + self.obsolete_records
+            - self.obsolete_also_moved
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -263,6 +286,7 @@ pub fn summarize_library_cleanup(
     folders.sort();
     folders.dedup();
     let mut missing_directories = 0;
+    let mut missing_in_gone_folders = 0;
     for folder in folders.into_iter().take(MAX_FOLDERS_CHECKED) {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -270,6 +294,10 @@ pub fn summarize_library_cleanup(
         let probe = folder.clone();
         if gate.ask(&folder, move || probe.symlink_metadata().is_err()) == Some(true) {
             missing_directories += 1;
+            missing_in_gone_folders += missing_ids
+                .iter()
+                .filter(|row| row.path.parent() == Some(folder.as_path()))
+                .count();
         }
     }
     // Records of source folders taken out of the library.
@@ -296,7 +324,18 @@ pub fn summarize_library_cleanup(
             })
             .count();
 
-    let resolvable_total = found.clear.len() + missing_ids.len() + obsolete_records;
+    // A moved game's old record can be one of a removed folder: counted once.
+    let obsolete_also_moved = found
+        .clear
+        .iter()
+        .filter(|m| {
+            by_id
+                .get(&m.old)
+                .is_some_and(|row| removed_sources.contains(&row.source_id))
+        })
+        .count();
+    let resolvable_total =
+        found.clear.len() + missing_ids.len() + obsolete_records - obsolete_also_moved;
     mark("folders", &mut since);
     log::info!(
         "clean up library summary: {} ms ({})",
@@ -311,7 +350,9 @@ pub fn summarize_library_cleanup(
         checked_at: crate::database::now_utc_string(),
         missing_directories,
         missing_files: missing_ids.len(),
+        missing_in_gone_folders,
         obsolete_records,
+        obsolete_also_moved,
         relocated: RelocatedSummary {
             clear: verified,
             probable,

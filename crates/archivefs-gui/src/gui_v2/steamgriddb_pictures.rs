@@ -13,7 +13,7 @@ use archivefs_core::metadata_engine::{
     default_engine_root,
     evidence::{GameKey, strip_catalogue_tags},
     http::{EngineTransport, UreqEngineTransport},
-    keys::{ProviderKey, load_provider_key_files},
+    keys::load_provider_key_files,
     limiter::{LimitedEngineTransport, Priority, RequestLimiter},
     now_unix,
     provider::{AssetReference, ScrapeOutcome},
