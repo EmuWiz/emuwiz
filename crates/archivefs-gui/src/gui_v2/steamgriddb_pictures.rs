@@ -439,7 +439,10 @@ impl State {
             archivefs_core::identity_source::screenscraper::ScreenScraperCredentials,
         >,
     ) -> bool {
-        self.turn_to(game.archive.id, &game.title);
+        self.turn_to(
+            game.archive.id,
+            without_extension(&game.title, &game.archive.absolute_path),
+        );
         let mut changed = self.receive(ui.ctx());
         let idle = self.working.is_none();
         let mut ask = None;
@@ -514,6 +517,16 @@ impl State {
         }
         changed
     }
+}
+
+/// A title that is still the file's name, without the file's extension: the
+/// search words are the game, not its format.
+fn without_extension<'a>(title: &'a str, file: &std::path::Path) -> &'a str {
+    file.extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(|extension| title.strip_suffix(extension))
+        .and_then(|rest| rest.strip_suffix('.'))
+        .unwrap_or(title)
 }
 
 #[cfg(test)]
@@ -606,5 +619,15 @@ mod tests {
         assert!(send.send(Answer::Stored("late")).is_err());
         assert!(!state.receive(&egui::Context::default()));
         assert_eq!(state.note, None);
+    }
+
+    #[test]
+    fn the_search_words_leave_out_the_file_extension() {
+        let file = std::path::Path::new("/games/Example Game (USA).md");
+        assert_eq!(
+            without_extension("Example Game (USA).md", file),
+            "Example Game (USA)"
+        );
+        assert_eq!(without_extension("Example Game", file), "Example Game");
     }
 }
