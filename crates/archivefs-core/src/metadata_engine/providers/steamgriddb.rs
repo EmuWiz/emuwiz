@@ -22,6 +22,10 @@ use crate::metadata_aggregation::{AssetKind, Provider};
 
 pub const API_BASE: &str = "https://www.steamgriddb.com/api/v2";
 
+/// Shown wherever providers are credited.
+pub const CREDIT: &str = "Artwork from SteamGridDB (steamgriddb.com), made by its community. \
+                          Shown inside EmuWiz only; not exported to other programs.";
+
 const ASSETS: &[AssetKind] = &[
     AssetKind::CoverFront,
     AssetKind::HeroBackground,
@@ -165,6 +169,22 @@ impl<'a> SteamGridDb<'a> {
         let envelope: Envelope<T> = serde_json::from_slice(&bytes)
             .map_err(|_| unavailable("the answer was not in the expected form".to_string()))?;
         Ok(envelope.success.then_some(envelope.data).flatten())
+    }
+
+    /// One small search, to learn whether the provider accepts the key.
+    pub fn check_key(&self) -> Result<(), ScrapeOutcome> {
+        let key = self
+            .key
+            .as_ref()
+            .map_err(|detail| ScrapeOutcome::NotConfigured {
+                detail: detail.clone(),
+            })?;
+        match self.get::<Vec<Game>>(key, &["search", "autocomplete", "tetris"], &[])? {
+            Some(_) => Ok(()),
+            None => Err(ScrapeOutcome::Unavailable {
+                detail: "SteamGridDB: the answer was not in the expected form".to_string(),
+            }),
+        }
     }
 
     fn pictures(
@@ -518,6 +538,23 @@ mod tests {
         assert!(matches!(
             ask(&provider, &BTreeMap::new()),
             ScrapeOutcome::RateLimited { .. }
+        ));
+    }
+
+    #[test]
+    fn checking_a_key_takes_one_small_request() {
+        let server = server();
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        // The fixture answers any search.
+        assert_eq!(provider.check_key(), Ok(()));
+        assert_eq!(server.paths().len(), 1);
+        let wrong =
+            SteamGridDb::new(&transport, ProviderKey::parse("another-test-word")).with_base(&base);
+        assert!(matches!(
+            wrong.check_key(),
+            Err(ScrapeOutcome::NotConfigured { .. })
         ));
     }
 
