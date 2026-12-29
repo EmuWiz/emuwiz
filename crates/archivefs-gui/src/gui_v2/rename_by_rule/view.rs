@@ -349,6 +349,10 @@ pub(super) fn count_for_tests(state: &RuleState, filter: RowFilter) -> usize {
 }
 
 fn count(state: &RuleState, filter: RowFilter) -> usize {
+    state.memoised(format!("count:{filter:?}"), || count_now(state, filter))
+}
+
+fn count_now(state: &RuleState, filter: RowFilter) -> usize {
     let unchanged_rows =
         (filter == RowFilter::SecondCopy).then(|| super::unchanged_by_place(&state.rows));
     state
@@ -1793,19 +1797,22 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 
 /// Mr Wizzy's line, from the counts on this page.
 fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
-    let unchecked =
-        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games);
+    let unchecked = state.memoised("advice:unchecked".to_owned(), || {
+        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games)
+    });
     let ready = state.ready_count();
     let review = count(state, RowFilter::Review);
-    let exact = exact_names_to_accept(state);
+    let exact = state.memoised("advice:exact".to_owned(), || exact_names_to_accept(state));
     let carrying = state.check_games.carrying_over()
         && matches!(state.effective_kind(), super::RuleKind::Catalogue)
-        && !super::check_games::unchecked_paths_whenever(
-            &state.rows,
-            &state.excluded,
-            &state.check_games,
-        )
-        .is_empty();
+        && !state.memoised("advice:carrying".to_owned(), || {
+            super::check_games::unchecked_paths_whenever(
+                &state.rows,
+                &state.excluded,
+                &state.check_games,
+            )
+            .is_empty()
+        });
     let words = match (ready, review) {
         _ if carrying && ready > 0 => format!(
             "I have new names for {}. {}",
