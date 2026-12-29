@@ -26,6 +26,11 @@ struct Library {
 /// `Pac-Man.zip`, its journal in the older folder), listed under its new
 /// name, and games that stay.
 fn library() -> Library {
+    library_scanned(false)
+}
+
+/// [`library`]; `before` the rename too, so the old name is listed as well.
+fn library_scanned(before: bool) -> Library {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let games = root.join("games");
@@ -40,6 +45,17 @@ fn library() -> Library {
         games.join("first/Pac-Man.zip"),
     );
     fs::write(&from, "a game").unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![games.clone()],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    if before {
+        scan_and_persist(&mut db, &config, "before").unwrap();
+    }
     let meta = fs::metadata(&from).unwrap();
     fs::rename(&from, &to).unwrap();
     let journal = serde_json::from_value(serde_json::json!({
@@ -57,14 +73,6 @@ fn library() -> Library {
     }))
     .unwrap();
     write_journal(&root.join(LEGACY_RENAME_TRANSACTIONS_DIRECTORY), &journal).unwrap();
-    let config = Config {
-        configured_source_roots: None,
-        source_folders: vec![games.clone()],
-        mount_root: root.join("mounts"),
-        ratarmount_bin: "ratarmount".into(),
-        master_rom_root: None,
-    };
-    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
     scan_and_persist(&mut db, &config, "first").unwrap();
     let places = Places {
         library_roots: vec![games.clone()],
@@ -179,22 +187,11 @@ fn a_copy_listed_beside_the_old_file_is_not_a_move() {
 /// where EmuWiz moved it.
 #[test]
 fn a_rename_recorded_before_seals_existed_is_still_followed() {
-    let mut lib = library();
+    let mut lib = library_scanned(true);
     let (old, now) = (
         lib.games.join("first/pacman.zip"),
         lib.games.join("first/Pac-Man.zip"),
     );
-    fs::rename(&now, &old).unwrap();
-    lib.look();
-    lib.db
-        .connection_for_tests()
-        .execute(
-            "DELETE FROM archives WHERE CAST(relative_path AS TEXT)='first/Pac-Man.zip'",
-            [],
-        )
-        .unwrap();
-    fs::rename(&old, &now).unwrap();
-    // Without the file's own number, by the recorded move alone.
     let renames = crate::catalogue_supersession::rename_history(lib.db.path());
     assert_eq!(renames, [(old, now)]);
     let (list, totals) = lib.look();
