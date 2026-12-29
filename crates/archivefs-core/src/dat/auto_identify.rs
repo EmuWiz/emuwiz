@@ -88,6 +88,10 @@ pub struct AutoPassInputs<'a> {
     /// unless they switched it on; the same bounded, low-priority,
     /// cancellable pass reads them, and nothing already current is read.
     pub include_remote: bool,
+    /// The person's standing setting (on unless switched off) to read games
+    /// in local archive collections: archive mounts proven to serve archives
+    /// on local storage, and answering. Off, they wait like remote games.
+    pub include_local_archives: bool,
 }
 
 /// Which half of a pass is running.
@@ -312,7 +316,7 @@ fn plan_run(
             inputs.for_platform,
             inputs.resolve,
             FirstMatchScope {
-                archive_mounts: true,
+                archive_mounts: inputs.include_local_archives,
                 include_remote: inputs.include_remote,
                 stop: Some(cancel),
                 ..Default::default()

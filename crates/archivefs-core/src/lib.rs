@@ -360,6 +360,7 @@ pub mod game_identity;
 pub mod ipf_info;
 pub mod scan_links;
 pub mod scummvm_detection;
+pub mod storage_class;
 pub mod text_damage;
 pub mod zip_cartridge_stage;
 pub mod zip_disc_set;

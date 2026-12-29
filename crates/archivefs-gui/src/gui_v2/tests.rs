@@ -3869,6 +3869,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             amiga_display: Default::default(),
             auto_identify: true,
             auto_identify_remote: false,
+            auto_identify_local_archives: true,
             list_new_games: false,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
