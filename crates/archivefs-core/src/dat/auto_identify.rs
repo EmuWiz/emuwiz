@@ -669,10 +669,46 @@ fn give_way(
     stop: &AtomicBool,
     cancel: &AtomicBool,
 ) {
-    const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    give_way_scaled(
+        since,
+        present,
+        stop,
+        cancel,
+        3,
+        std::time::Duration::from_secs(10),
+    );
+}
+
+/// [`pace_for_a_person`] for a job whose steps are a request to a server: waits
+/// only as long as the step took (at most 2 s) instead of three times as long
+/// (at most 10 s), so a long read of a remote list is slowed by half, not to a
+/// quarter. Returns how long it waited, so the job can say so in its log.
+pub fn pace_for_a_person_lightly(
+    since: &mut std::time::Instant,
+    cancel: &AtomicBool,
+) -> std::time::Duration {
+    give_way_scaled(
+        since,
+        &|| PERSON_PRESENT.load(Ordering::Relaxed),
+        &AtomicBool::new(false),
+        cancel,
+        1,
+        std::time::Duration::from_secs(2),
+    )
+}
+
+fn give_way_scaled(
+    since: &mut std::time::Instant,
+    present: &dyn Fn() -> bool,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    times_the_step: u32,
+    longest: std::time::Duration,
+) -> std::time::Duration {
+    let began = std::time::Instant::now();
     if present() {
-        let wait = (since.elapsed() * 3).min(LONGEST_WAIT);
-        let until = std::time::Instant::now() + wait;
+        let wait = (since.elapsed() * times_the_step).min(longest);
+        let until = began + wait;
         while std::time::Instant::now() < until
             && present()
             && !stop.load(Ordering::Relaxed)
@@ -681,7 +717,9 @@ fn give_way(
             std::thread::sleep(WATCH_INTERVAL);
         }
     }
+    let waited = began.elapsed();
     *since = std::time::Instant::now();
+    waited
 }
 
 /// Lowers the calling thread's CPU priority (nice 19) and disk priority
@@ -747,5 +785,41 @@ mod give_way_tests {
         let began = Instant::now();
         give_way(&mut since, &|| true, &stop, &cancel);
         assert!(began.elapsed() < Duration::from_millis(200));
+    }
+
+    /// A request-bound job waits as long as its step took, never three times
+    /// that, and says how long it waited.
+    #[test]
+    fn the_light_pace_waits_one_step_not_three_and_reports_it() {
+        let (stop, cancel) = (AtomicBool::new(false), AtomicBool::new(false));
+        // A 200 ms step: 200 ms of giving way (the full pace would be 600 ms).
+        let mut since = Instant::now() - Duration::from_millis(200);
+        let waited = give_way_scaled(
+            &mut since,
+            &|| true,
+            &stop,
+            &cancel,
+            1,
+            Duration::from_secs(2),
+        );
+        assert!(
+            waited >= Duration::from_millis(150),
+            "it gave way: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_millis(450),
+            "once, not thrice: {waited:?}"
+        );
+        // A long step is held to the 2 s ceiling, here with the person leaving.
+        let mut since = Instant::now() - Duration::from_secs(30);
+        let waited = give_way_scaled(
+            &mut since,
+            &|| false,
+            &stop,
+            &cancel,
+            1,
+            Duration::from_secs(2),
+        );
+        assert!(waited < Duration::from_millis(100), "nobody here, no wait");
     }
 }

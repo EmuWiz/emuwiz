@@ -3942,3 +3942,117 @@ fn a_changed_total_restarts_the_read_instead_of_joining_two_lists() {
         "none of the saved records were kept"
     );
 }
+
+fn checkpoint_view<'a>(
+    records: &'a [ExternalIdentityRecord],
+    imported_at: i64,
+) -> CheckpointView<'a> {
+    CheckpointView {
+        server_id: "https://romm.example",
+        source_fingerprint: "fixture",
+        names_only: false,
+        imported_at,
+        next_offset: records.len() as u32,
+        page_size: 100,
+        server_total: Some(3000),
+        records,
+    }
+}
+
+/// Saving a resume point after every 100 records writes each record once, not
+/// once per save: 30 saves of a growing list of 3,000 write 3,000 records, where
+/// rewriting the whole list each time wrote 46,500.
+#[test]
+fn saving_resume_points_writes_each_record_once() {
+    let tree = Tree::new("checkpoint-linear");
+    let api = tree.api();
+    let now = now_unix_seconds();
+    let records: Vec<ExternalIdentityRecord> = (0..3000)
+        .map(|id| record_for("https://romm.example", &id.to_string(), None))
+        .collect();
+    let mut written = 0;
+    for step in 1..=30 {
+        written += api.save_checkpoint(&checkpoint_view(&records[..step * 100], now));
+    }
+    assert_eq!(written, 3000, "each record was written exactly once");
+    let loaded = api.load_checkpoint().expect("the resume point loads");
+    assert_eq!(loaded.records.len(), 3000);
+    assert_eq!(loaded.next_offset, 3000);
+    assert_eq!(loaded.records[0].provider_game_id, "0");
+    assert_eq!(loaded.records[2999].provider_game_id, "2999");
+}
+
+/// A different read starts its own file; an unfinished write is cut off; a
+/// resume point saved in the earlier single-file form is still read.
+#[test]
+fn a_resume_point_survives_a_new_read_a_torn_write_and_the_old_form() {
+    let tree = Tree::new("checkpoint-forms");
+    let api = tree.api();
+    let now = now_unix_seconds();
+    let records: Vec<ExternalIdentityRecord> = (0..300)
+        .map(|id| record_for("https://romm.example", &id.to_string(), None))
+        .collect();
+    assert_eq!(
+        api.save_checkpoint(&checkpoint_view(&records[..100], now)),
+        100
+    );
+    // A different read of the same server begins again from nothing.
+    assert_eq!(
+        api.save_checkpoint(&checkpoint_view(&records[..100], now - 5)),
+        100
+    );
+    assert_eq!(api.load_checkpoint().expect("loads").records.len(), 100);
+    // A write that stopped half-way leaves a line the header does not count.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(api.checkpoint_records_path())
+            .expect("records file");
+        file.write_all(b"{\"torn\":").expect("write");
+    }
+    assert_eq!(
+        api.save_checkpoint(&checkpoint_view(&records[..200], now - 5)),
+        100
+    );
+    let loaded = api.load_checkpoint().expect("loads after a torn write");
+    assert_eq!(loaded.records.len(), 200);
+    assert_eq!(loaded.records[199].provider_game_id, "199");
+    // The single-file form from before the split.
+    let old = serde_json::json!({
+        "server_id": "https://romm.example",
+        "source_fingerprint": "fixture",
+        "names_only": false,
+        "imported_at": now,
+        "next_offset": 50,
+        "page_size": 100,
+        "server_total": 300,
+        "records": &records[..50],
+    });
+    std::fs::write(
+        api.checkpoint_path(),
+        serde_json::to_vec(&old).expect("json"),
+    )
+    .expect("write old form");
+    let loaded = api.load_checkpoint().expect("the old form loads");
+    assert_eq!(loaded.records.len(), 50);
+}
+
+/// The line a refresh logs says what it cost, in the order a person reads it.
+#[test]
+fn a_refresh_logs_one_line_of_what_it_cost() {
+    let line = RefreshTiming {
+        requests: 1431,
+        records_fetched: 142_804,
+        records_written: 150_000,
+        milliseconds_fetching: 612_040,
+        milliseconds_waiting: 31_000,
+        milliseconds_writing: 9_560,
+    }
+    .log_line();
+    assert_eq!(
+        line,
+        "romm refresh requests=1431 records_fetched=142804 records_written=150000 \
+         seconds_fetching=612.0 seconds_waiting=31.0 seconds_writing=9.6"
+    );
+}
