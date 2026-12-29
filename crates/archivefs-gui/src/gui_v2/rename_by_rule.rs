@@ -3639,6 +3639,10 @@ mod tests {
         row.source = "/library/ps4/UP0000-CUSA00000_00-MADEUPGAME000000-A0100-V0100_1.pkg".into();
         titles::hold_back_file_rename(&mut row);
         assert_eq!(row.preview.unwrap_err(), names::SPLIT_PACKAGE_ROW);
+        let mut row = synthetic_row(1, Vec::new());
+        row.source = "/library/switch/Made Up Game.nsz".into();
+        titles::hold_back_file_rename(&mut row);
+        assert_eq!(row.preview.unwrap_err(), names::COMPRESSED_SWITCH_ROW);
     }
 
     /// Verified games whose catalogue names no files keep their names: that is

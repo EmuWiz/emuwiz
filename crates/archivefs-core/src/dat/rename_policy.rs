@@ -78,6 +78,18 @@ pub fn name_says_split_package(name: &str) -> bool {
         && fields.next().is_some_and(|field| !field.is_empty())
 }
 
+/// Why a compressed Switch file does not get another name.
+pub const COMPRESSED_SWITCH_WHY: &str =
+    "EmuWiz does not rename NSZ and XCZ files yet; only the title EmuWiz shows can change";
+
+/// Whether `name` is a compressed Switch file (`.nsz`, `.xcz`).
+#[must_use]
+pub fn name_says_compressed_switch(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("nsz") || extension.eq_ignore_ascii_case("xcz")
+    })
+}
+
 /// Why the file named so keeps its name for what it is in its game, `None`
 /// for any other name (7z and RAR have their own rule).
 fn held_by_its_part(path: &Path) -> Option<&'static str> {
@@ -86,6 +98,8 @@ fn held_by_its_part(path: &Path) -> Option<&'static str> {
         Some(FIXED_NAME_WHY)
     } else if name_says_split_package(name) {
         Some(SPLIT_PACKAGE_WHY)
+    } else if name_says_compressed_switch(name) {
+        Some(COMPRESSED_SWITCH_WHY)
     } else {
         None
     }
@@ -97,7 +111,8 @@ pub enum NamePolicy {
     /// The file may get another name (a ZIP, a loose file, anything not a 7z or RAR).
     MayRename,
     /// A 7z or RAR archive, or a part of one, a game's program file with a
-    /// fixed name, or a part of a split package: the name stays; the title may change.
+    /// fixed name, a part of a split package or a compressed
+    /// Switch file: the name stays; the title may change.
     KeepsItsName,
 }
 
@@ -144,9 +159,7 @@ pub fn name_policy_by_name(path: &Path) -> NamePolicy {
     if path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name_says_7z_or_rar(name) || name_is_fixed(name) || name_says_split_package(name)
-        })
+        .is_some_and(|name| name_says_7z_or_rar(name) || held_by_its_part(path).is_some())
     {
         NamePolicy::KeepsItsName
     } else {
@@ -171,9 +184,7 @@ pub fn name_policy(path: &Path) -> NamePolicy {
     let by_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name_says_7z_or_rar(name) || name_is_fixed(name) || name_says_split_package(name)
-        });
+        .is_some_and(|name| name_says_7z_or_rar(name) || held_by_its_part(path).is_some());
     // A file that cannot be opened (drive away, no permission) cannot be
     // proved to be a ZIP either: a ".zip" name is not trusted then, so the
     // file keeps its name (it could not be renamed safely anyway).
@@ -358,6 +369,18 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_compressed_switch_file_keeps_its_name() {
+        for name in ["Made Up Game [0100AAAAAAAA8000][v0].nsz", "Made Up.XCZ"] {
+            let path = Path::new("/games/switch").join(name);
+            assert_eq!(name_policy_by_name(&path), NamePolicy::KeepsItsName);
+            assert_eq!(name_policy(&path), NamePolicy::KeepsItsName);
+            assert_eq!(keeps_its_name(&path), Some(COMPRESSED_SWITCH_WHY));
+        }
+        let plain = Path::new("/games/switch/Made Up Game.nsp");
+        assert_eq!(name_policy_by_name(plain), NamePolicy::MayRename);
     }
 
     #[test]

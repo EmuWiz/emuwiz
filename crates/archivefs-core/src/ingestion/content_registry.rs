@@ -285,6 +285,8 @@ const CONTENT_FORMATS: &[ContentFormat] = &[
     cf("cia", ContentKind::Archive),       // Nintendo 3DS installable title
     cf("nsp", ContentKind::Archive),       // Switch installable package
     cf("nca", ContentKind::Archive),       // Switch content archive
+    cf("nsz", ContentKind::Archive),       // Switch package, compressed
+    cf("xcz", ContentKind::RomCartridge),  // Switch game card image, compressed
     cf("vpk", ContentKind::Archive),       // PS Vita package
     cf("rpx", ContentKind::Executable),    // Wii U executable
 ];
