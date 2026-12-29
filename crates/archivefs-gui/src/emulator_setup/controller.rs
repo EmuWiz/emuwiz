@@ -1096,7 +1096,17 @@ impl ArchiveFsApp {
             "verified-system",
             path,
             crate::storage_gate::also(&system),
-            move |path| system.current_for(path),
+            move |path| {
+                let current = system.current_for(path);
+                // Why a verified match did or did not count here: the look
+                // runs once per held answer, off this thread.
+                log::info!(
+                    "verified-system look: current_for={current:?} changed_since={:?} path_ok={}",
+                    system.changed_since_verified(path),
+                    path.exists()
+                );
+                current
+            },
         )
         .map(|found| Checked::Known(found.and_then(|found| *found)))
     }

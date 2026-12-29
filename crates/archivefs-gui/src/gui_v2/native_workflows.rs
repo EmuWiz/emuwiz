@@ -736,11 +736,36 @@ impl NativeWorkflows {
     /// catalogue match says its system is, when `verified` (the caller's own
     /// current answer) holds. Read for launch only; nothing is saved.
     pub(super) fn note_verified_system(&mut self, game: &super::library::Game, verified: bool) {
-        self.app.catalogued_verified_system = game
+        let answer = game
             .verified_system
             .clone()
             .filter(|_| verified && game.dat_exact.is_some() && !game.dat_proof_invalidated)
             .map(|system| (game.archive.absolute_path.clone(), system));
+        {
+            // One line per change of the facts, never one per frame.
+            static LAST: std::sync::Mutex<Option<[bool; 5]>> = std::sync::Mutex::new(None);
+            let facts = [
+                answer.is_some(),
+                verified,
+                game.dat_exact.is_some(),
+                game.dat_proof_invalidated,
+                game.verified_system.is_some(),
+            ];
+            if let Ok(mut last) = LAST.lock()
+                && *last != Some(facts)
+            {
+                *last = Some(facts);
+                log::info!(
+                    "verified-system hand-over: handed={} caller_verified={} dat_exact={} invalidated={} library_has_system={}",
+                    facts[0],
+                    facts[1],
+                    facts[2],
+                    facts[3],
+                    facts[4]
+                );
+            }
+        }
+        self.app.catalogued_verified_system = answer;
         self.app.catalogued_proof_pending = false;
     }
 
