@@ -376,11 +376,9 @@ fn loss_place(
                     if depth > 0 {
                         return Some(LossPlace::FolderGone);
                     }
-                    return Some(match std::fs::read_dir(place) {
-                        Ok(mut names) => match names.next() {
-                            None => LossPlace::FolderEmpty,
-                            Some(_) => LossPlace::GamesGone,
-                        },
+                    return Some(match crate::bounded_paths::holds_nothing(place) {
+                        Ok(true) => LossPlace::FolderEmpty,
+                        Ok(false) => LossPlace::GamesGone,
                         Err(_) => LossPlace::MaybeNotConnected,
                     });
                 }
