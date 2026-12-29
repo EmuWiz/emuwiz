@@ -561,27 +561,57 @@ pub(super) enum RowFilter {
 /// another game on the page, which itself already has that name (needs no
 /// change): a second copy of the same game, not a game to review.
 pub(super) fn second_copy(state: &RuleState, row: &RuleRow) -> bool {
-    let Err(why) = &row.preview else {
+    let Some((dest, file)) = second_copy_destination(row) else {
         return false;
+    };
+    state
+        .rows
+        .iter()
+        .any(|other| other.source == dest && other.current == file && unchanged(other))
+}
+
+/// The games that need no change, by place: what a second copy's destination
+/// is looked up in. Made once for a count or a list, never once per row: a
+/// system with tens of thousands of named games would otherwise look through
+/// every row for every row, on each frame.
+pub(super) fn unchanged_by_place(
+    rows: &[RuleRow],
+) -> std::collections::HashMap<&std::path::Path, &str> {
+    rows.iter()
+        .filter(|row| unchanged(row))
+        .map(|row| (row.source.as_path(), row.current.as_str()))
+        .collect()
+}
+
+/// [`second_copy`] against [`unchanged_by_place`].
+pub(super) fn second_copy_in(
+    unchanged_rows: &std::collections::HashMap<&std::path::Path, &str>,
+    row: &RuleRow,
+) -> bool {
+    second_copy_destination(row).is_some_and(|(dest, file)| {
+        unchanged_rows
+            .get(dest.as_path())
+            .is_some_and(|current| *current == file)
+    })
+}
+
+/// Where this row's catalogue name would go, when its rename is only refused
+/// because that place is taken: the place and the file name. `None` for any
+/// other row. Reads only this row.
+fn second_copy_destination(row: &RuleRow) -> Option<(std::path::PathBuf, String)> {
+    let Err(why) = &row.preview else {
+        return None;
     };
     if !why.contains("the destination already exists") || !from_catalogue(row) {
-        return false;
+        return None;
     }
-    let Some(name) = row.proposed.as_ref() else {
-        return false;
-    };
+    let name = row.proposed.as_ref()?;
     let file = match row.source.extension().and_then(|e| e.to_str()) {
         Some(ext) => format!("{}.{ext}", name.stem),
         None => name.stem.clone(),
     };
-    let Some(dest) = row.source.parent().map(|dir| dir.join(&file)) else {
-        return false;
-    };
-    dest != row.source
-        && state
-            .rows
-            .iter()
-            .any(|other| other.source == dest && other.current == file && unchanged(other))
+    let dest = row.source.parent().map(|dir| dir.join(&file))?;
+    (dest != row.source).then_some((dest, file))
 }
 
 /// The games shown (system and filter) that a check can still help: not
@@ -1593,6 +1623,8 @@ impl RuleState {
 
     /// The rows the two filters leave on show.
     fn listed(&self) -> Vec<usize> {
+        let unchanged_rows =
+            (self.filter == RowFilter::SecondCopy).then(|| unchanged_by_place(&self.rows));
         self.rows
             .iter()
             .enumerate()
@@ -1614,7 +1646,9 @@ impl RuleState {
                         RowFilter::NoMatch | RowFilter::NotChecked => {
                             check_pill(self, row, self.filter)
                         }
-                        RowFilter::SecondCopy => second_copy(self, row),
+                        RowFilter::SecondCopy => unchanged_rows
+                            .as_ref()
+                            .is_some_and(|index| second_copy_in(index, row)),
                     }
             })
             .map(|(index, _)| index)
@@ -5260,6 +5294,72 @@ mod second_copy_tests {
             .map(|row| row.current.clone())
             .collect();
         assert_eq!(copies, ["3D Tanx (Europe).zip"]);
+    }
+
+    /// A system of tens of thousands of games, many of them second copies,
+    /// is counted and listed on every frame: looking through every row for
+    /// every row took minutes there. Same answers, in a moment.
+    #[test]
+    fn counting_and_listing_second_copies_does_not_look_through_every_row_for_each() {
+        let games = 20_000;
+        let mut rows = Vec::new();
+        for n in 0..games {
+            rows.push(row(
+                &format!("Game {n} (1984)(Acme).zip"),
+                NAME_UNCHANGED,
+                None,
+            ));
+            rows.push(row(
+                &format!("Game {n} (Europe).zip"),
+                TAKEN,
+                Some(&format!("Game {n} (1984)(Acme)")),
+            ));
+        }
+        let state = RuleState {
+            rows,
+            filter: RowFilter::SecondCopy,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let counted = view::count_for_tests(&state, RowFilter::SecondCopy);
+        let listed = state.listed().len();
+        assert_eq!((counted, listed), (games, games));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_indexed_answer_for_a_second_copy_is_the_single_row_answer() {
+        let rows = vec![
+            row("A (1984)(X).zip", NAME_UNCHANGED, None),
+            row("A (Europe).zip", TAKEN, Some("A (1984)(X)")),
+            row("B (Europe).zip", TAKEN, Some("B (1985)(Y)")),
+            row("C (Europe).zip", NAME_UNCHANGED, None),
+        ];
+        let state = RuleState {
+            rows,
+            ..Default::default()
+        };
+        let index = unchanged_by_place(&state.rows);
+        for row in &state.rows {
+            assert_eq!(
+                second_copy(&state, row),
+                second_copy_in(&index, row),
+                "{}",
+                row.current
+            );
+        }
+        assert_eq!(
+            state
+                .rows
+                .iter()
+                .filter(|row| second_copy_in(&index, row))
+                .count(),
+            1
+        );
     }
 }
 
