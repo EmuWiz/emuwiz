@@ -366,6 +366,10 @@ fn catch_up_follows_in_background() {
 /// compete with it for the disks waits until the library is on screen.
 static LIBRARY_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set when the start-up settling put games' names back (or found them
+/// done): the library read before it holds the old paths, so it is read again.
+static SWAP_SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn finish_waiting_follows_when_possible() {
     use archivefs_core::dat::rom_organisation::follow_waiting::due;
     if cfg!(test) {
@@ -395,6 +399,7 @@ fn finish_waiting_follows_when_possible() {
                         archivefs_core::dat::rom_organisation::swap_groups::Settled::Waiting(..)
                     ) {
                         eprintln!("EmuWiz: swap of game names settled: {settled:?}");
+                        SWAP_SETTLED.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
                 let ids = due(&journal, starting);
@@ -5075,6 +5080,11 @@ impl eframe::App for App {
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {
             reasons.push("re-check saved");
+        }
+        if self.load_job.is_none() && SWAP_SETTLED.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.send(0, Command::LoadRepairHistory);
+            reasons.push("an interrupted swap of names was settled");
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reasons.push("games renamed");
