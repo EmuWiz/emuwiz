@@ -10642,6 +10642,58 @@ mod persist_expected_inventory {
         path
     }
 
+    /// The result line itself names why a save failed; the person is not sent
+    /// to the technical details to find out whether the library was merely busy.
+    #[test]
+    fn a_busy_library_is_named_on_the_result_line() {
+        let report = report(DatHealthState::Valid, "no-intro-nes");
+        let mut result = DatSaveResult::validation(&report);
+        result.failed(
+            "saving expected DAT inventory",
+            archivefs_core::ArchiveFsError::Database(
+                "Not saved: your library is busy right now: other work kept it. (database is locked)"
+                    .to_string(),
+            ),
+        );
+        assert!(result.is_failure());
+        assert!(
+            result.explanation.contains("busy with other work"),
+            "{}",
+            result.explanation
+        );
+        assert!(
+            result.explanation.contains("last saved catalogue"),
+            "{}",
+            result.explanation
+        );
+        assert!(
+            result
+                .technical_details
+                .iter()
+                .any(|line| line.contains("database is locked"))
+        );
+    }
+
+    #[test]
+    fn any_other_save_failure_shows_its_real_cause_on_the_result_line() {
+        let report = report(DatHealthState::Valid, "no-intro-nes");
+        let mut result = DatSaveResult::validation(&report);
+        result.failed(
+            "saving expected DAT inventory",
+            archivefs_core::ArchiveFsError::Database(
+                "failed to persist expected DAT entry: no such table: dat_expected_entries"
+                    .to_string(),
+            ),
+        );
+        assert!(
+            result
+                .explanation
+                .contains("no such table: dat_expected_entries"),
+            "{}",
+            result.explanation
+        );
+    }
+
     #[test]
     fn a_valid_report_persists_its_projected_entries() {
         let fixture = Fixture::new();

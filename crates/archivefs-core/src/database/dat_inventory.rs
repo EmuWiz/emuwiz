@@ -168,6 +168,31 @@ pub(super) fn replace_inventory(
     Ok(written)
 }
 
+/// Runs one catalogue's whole save again while the library answers busy,
+/// then says plainly that nothing was changed when the wait runs out. The
+/// sentence keeps the words `says_library_is_busy` looks for.
+fn retry_inventory_save_while_busy<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(ArchiveFsError::Database(message))
+                if says_library_is_busy(&message) && tries + 1 < SAVE_BUSY_TRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(SAVE_BUSY_PAUSE);
+            }
+            Err(ArchiveFsError::Database(message)) if says_library_is_busy(&message) => {
+                return Err(ArchiveFsError::Database(format!(
+                    "Not saved: your library is busy right now: other work (such as identifying \
+                     games) kept it for the whole wait. This catalogue's previous saved list is \
+                     unchanged and nothing is damaged. Validate it again in a moment. ({message})"
+                )));
+            }
+            other => return other,
+        }
+    }
+}
+
 impl Database {
     pub fn expected_dat_inventory_sha256(&self, source_id: &str) -> Result<Option<String>> {
         self.connection
@@ -214,20 +239,32 @@ impl Database {
                 _ => None,
             })
             .unwrap_or((None, None));
-        let tx = self.connection.transaction().map_err(|error| {
-            db_error("failed to start validated DAT inventory transaction", error)
+        // One IMMEDIATE transaction, taken before anything is read or deleted:
+        // it either waits for another writer (see `SAVE_BUSY_TRIES`) or never
+        // starts, and a failure at any later step rolls the whole replacement
+        // back, so the previous saved list of this catalogue is exactly as it
+        // was. The identification pass writes to the same library in batches:
+        // a save that gave up after one 5 s wait lost the whole validation.
+        let connection = &mut self.connection;
+        let count = retry_inventory_save_while_busy(|| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| {
+                    db_error("failed to start validated DAT inventory transaction", error)
+                })?;
+            let count = replace_inventory(
+                &tx,
+                &report.source_id,
+                revision,
+                ecosystem,
+                &expected.entries,
+                expected.duplicate_names_skipped as u64,
+                expected.catalogue_sha256.as_deref(),
+            )?;
+            tx.commit()
+                .map_err(|error| db_error("failed to commit validated DAT inventory", error))?;
+            Ok(count)
         })?;
-        let count = replace_inventory(
-            &tx,
-            &report.source_id,
-            revision,
-            ecosystem,
-            &expected.entries,
-            expected.duplicate_names_skipped as u64,
-            expected.catalogue_sha256.as_deref(),
-        )?;
-        tx.commit()
-            .map_err(|error| db_error("failed to commit validated DAT inventory", error))?;
         Ok(count)
     }
 }
