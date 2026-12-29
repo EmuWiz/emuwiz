@@ -3157,31 +3157,27 @@ pub(super) fn library_add_the_rest(
         configured,
     } = rest;
     // The checked renames (each folder looked at once, bounded). A journal
-    // held back (redirected, or its drive did not answer) no longer hides
-    // its rows: the split is made again from the checked answer.
+    // held back (its folder is redirected) no longer hides its rows: the
+    // split is made again from the checked answer. A drive that did not
+    // answer in time changes nothing.
     let checked = path
         .parent()
         .map(|dir| {
-            let read =
-                archivefs_core::dat::rename_apply::journal::display_read::DisplayRead::begin();
-            let renames = archivefs_core::catalogue_supersession::applied_renames_from_journals(
+            archivefs_core::catalogue_supersession::applied_renames_shown(
                 &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
-            );
-            log::debug!(
-                "gui_v2 library: renames checked, {} folders looked at",
-                read.folders_looked_at()
-            );
-            renames
+            )
         })
         .unwrap_or_default();
-    if checked.as_slice() != recorded.for_display() {
+    if checked != recorded {
         log::info!(
             "gui_v2 library: {} recorded renames, {} after checking; the list is split again",
             recorded.for_display().len(),
-            checked.len()
+            checked.for_display().len()
         );
         let looks = super::old_location_looks::OldLocationLooks::new(&gate);
-        library.split_again(&checked, Some(&configured), |path| looks.is_absent(path));
+        library.split_again(checked.for_display(), Some(&configured), |path| {
+            looks.is_absent(path)
+        });
     }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();

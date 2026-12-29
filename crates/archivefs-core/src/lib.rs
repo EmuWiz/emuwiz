@@ -5535,6 +5535,7 @@ impl Archive {
             kind,
             identity: {
                 let mut identity = ArchiveIdentity::from_path(path, source_root, metadata.as_ref());
+                let folder_system = identity.platform.clone();
                 if kind == ArchiveKind::DirectGameImage && metadata.is_some() {
                     let (header, problems) = detect_direct_image_header_platform(path);
                     identity.inspection_problems.extend(problems);
@@ -5597,7 +5598,17 @@ impl Archive {
                 {
                     match amiga_disk::inspect_amiga_image(path) {
                         Ok(_) => {
-                            identity.platform = Some("Amiga".into());
+                            let cd32 = folder_system.as_deref()
+                                == Some(amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID)
+                                && names_cd32_install(path);
+                            identity.platform = Some(
+                                if cd32 {
+                                    amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID
+                                } else {
+                                    amiga_cd_evidence::AMIGA_PLATFORM_ID
+                                }
+                                .into(),
+                            );
                             identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                         }
                         Err(amiga_disk::DiskError::Io(problem)) => {
@@ -5863,6 +5874,22 @@ fn in_amiga_folder(path: &Path, source_root: &Path) -> bool {
             .and_then(|name| name.to_str())
             .and_then(folder_platform_alias)
             == Some("Amiga")
+}
+
+/// Whether a hard-disk image's own name says it is the CD32 edition of a game
+/// installed for WHDLoad (`Game_v1.0_CD32.hdf`). The image itself only proves
+/// an Amiga disk, and a folder alone proves nothing, so a CD32 game needs all
+/// three: a readable Amiga image, this name and a folder named for the CD32.
+/// Which emulator setup starts it is a separate question:
+/// [`amiga_game_readiness::system_that_starts`].
+fn names_cd32_install(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.split('_')
+                .skip(1)
+                .any(|part| part.eq_ignore_ascii_case("CD32"))
+        })
 }
 
 /// Whether the nearest folder (or the source root) names a platform whose
@@ -8922,6 +8949,13 @@ fn row_predates_amiga_media_checks(
     };
     match extension.as_str() {
         "ipf" => fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity),
+        "hdf" | "hdfx" => {
+            fingerprint.platform.as_deref() == Some(amiga_cd_evidence::AMIGA_PLATFORM_ID)
+                && names_cd32_install(path)
+                && detect_platform_from_folder_alias_with_match(path, source_root).is_some_and(
+                    |(platform, _)| platform == amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID,
+                )
+        }
         "zip" => {
             path.file_name()
                 .and_then(|name| name.to_str())
