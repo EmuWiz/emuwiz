@@ -4367,7 +4367,7 @@ impl NativeWorkflows {
         // Loose ADF trainers are exact-image previews, never WHDLoad CUSTOM
         // options or a generic RetroArch install. Keep the current launch choice.
         let library_says_amiga =
-            archivefs_core::canonical_platform_for_alias(&game.system_name()) == Some("Amiga");
+            archivefs_core::canonical_platform_for_alias(game.system_name()) == Some("Amiga");
         if crate::cheats_mods::adf_trainer::is_candidate(&game.archive.absolute_path)
             || crate::cheats_mods::adf_trainer::is_ipf_candidate(
                 &game.archive.absolute_path,
