@@ -274,7 +274,10 @@ pub fn summarize_library_cleanup(
     let renames = crate::catalogue_supersession::rename_history(db.path());
     let mut found = relocation::classify_with_renames(&rows, &active, &renames);
     mark("matches", &mut since);
-    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
+    let unknown = drop_unproven_removed(db, &mut found, &rows, &active, &roots, gate)?;
+    // Their files may be on a drive that is not connected: only the review
+    // page shows them, and the person answers there.
+    found.clear.retain(|m| !unknown.contains(&m.old));
     mark("old places", &mut since);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
 
@@ -448,49 +451,117 @@ pub fn summarize_library_cleanup(
 /// The most folders whose existence one summary checks.
 const MAX_FOLDERS_CHECKED: usize = 2000;
 
+/// A removed folder that is there and holds something, as one look saw it.
+#[derive(PartialEq, Eq)]
+struct RemovedThere {
+    storage: crate::catalogue_health::SourceRootBinding,
+    /// That is the storage recorded for the folder; `false` when none ever was.
+    recorded: bool,
+    /// Remembered drives below it that are not there as they were.
+    away: Vec<PathBuf>,
+}
+
+/// `None` when the folder is away, empty, on another drive than the recorded
+/// one, or did not answer.
+fn removed_folder_there(
+    db: &Database,
+    source: i64,
+    root: &std::path::Path,
+    gate: &PathGate,
+) -> Result<Option<RemovedThere>> {
+    use crate::catalogue_health::{SourceRootBinding, look_at_source, nested_mount_states};
+    let recorded = db
+        .catalogue_source_binding(source)?
+        .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
+    let known = recorded.is_some();
+    let folder = root.to_path_buf();
+    let look = gate.ask(root, move || {
+        let (opened, state) = look_at_source(&folder, recorded.as_ref());
+        (opened.map(std::sync::Arc::new), state)
+    });
+    let Some((Some(opened), state)) = look else {
+        return Ok(None);
+    };
+    // Without a record the folder's storage can only be "not confirmed".
+    let as_expected = match state {
+        None => known,
+        Some(FolderState::NotConfirmed) => !known,
+        Some(_) => false,
+    };
+    if !as_expected {
+        return Ok(None);
+    }
+    let away = nested_mount_states(db, source, &opened, gate)?
+        .into_iter()
+        .filter(|(_, state)| state.is_err())
+        .map(|(folder, _)| folder)
+        .collect();
+    Ok(Some(RemovedThere {
+        storage: opened.binding.clone(),
+        recorded: known,
+        away,
+    }))
+}
+
 /// A removed folder is never scanned again, so its old record is offered only
-/// while that folder can be read, holds something, and the file is not in it.
+/// while that folder can be read, holds something, is on the storage recorded
+/// for it, and the file is not in it. The folder is looked at before and
+/// after its files: a drive that goes away meanwhile proves nothing.
+///
+/// Returns the old records whose folder has no storage recorded. There a
+/// missing file can also mean that its drive is not connected.
 fn drop_unproven_removed(
+    db: &Database,
     found: &mut relocation::Relocation,
     rows: &[relocation::Row],
     active: &std::collections::HashSet<i64>,
     roots: &std::collections::HashMap<i64, PathBuf>,
     gate: &PathGate,
-) {
-    let by_id: std::collections::HashMap<i64, &relocation::Row> =
-        rows.iter().map(|row| (row.id, row)).collect();
-    // One bounded look per removed root, not one per record: the root
-    // still answers and holds something, and which old paths are gone.
-    let mut asked: std::collections::HashMap<PathBuf, Vec<(i64, PathBuf)>> =
-        std::collections::HashMap::new();
+) -> Result<std::collections::HashSet<i64>> {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
+    // One bounded look per removed root, not one per record.
+    let mut asked: HashMap<i64, Vec<(i64, PathBuf)>> = HashMap::new();
     for m in &found.clear {
         if let Some(old) = by_id.get(&m.old)
             && !active.contains(&old.source_id)
-            && let Some(root) = roots.get(&old.source_id)
         {
             asked
-                .entry(root.clone())
+                .entry(old.source_id)
                 .or_default()
                 .push((old.id, old.path.clone()));
         }
     }
-    let mut gone: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    for (root, olds) in asked {
-        let folder = root.clone();
-        let answer = gate.ask_while_progressing(&root, move |progress| {
-            if !std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some()) {
-                return Vec::new();
-            }
-            olds.into_iter()
-                .filter(|(_, path)| {
-                    progress.tick();
-                    path.symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                })
-                .map(|(id, _)| id)
-                .collect()
-        });
-        gone.extend(answer.unwrap_or_default());
+    let mut gone: HashSet<i64> = HashSet::new();
+    let mut storage_unknown: HashSet<i64> = HashSet::new();
+    for (source, mut olds) in asked {
+        let Some(root) = roots.get(&source) else {
+            continue;
+        };
+        let Some(before) = removed_folder_there(db, source, root, gate)? else {
+            continue;
+        };
+        olds.retain(|(_, path)| !before.away.iter().any(|folder| path.starts_with(folder)));
+        let answer = gate
+            .ask_while_progressing(root, move |progress| {
+                olds.into_iter()
+                    .filter(|(_, path)| {
+                        progress.tick();
+                        path.symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    })
+                    .map(|(id, _)| id)
+                    .collect::<Vec<i64>>()
+            })
+            .unwrap_or_default();
+        let recorded = before.recorded;
+        if removed_folder_there(db, source, root, gate)? != Some(before) {
+            continue;
+        }
+        if !recorded {
+            storage_unknown.extend(answer.iter().copied());
+        }
+        gone.extend(answer);
     }
     found.clear.retain(|m| {
         let Some(old) = by_id.get(&m.old) else {
@@ -498,6 +569,7 @@ fn drop_unproven_removed(
         };
         active.contains(&old.source_id) || gone.contains(&old.id)
     });
+    Ok(storage_unknown)
 }
 
 fn pair_of(found: &relocation::Match) -> crate::database::combine_records::CombinePair {
@@ -532,6 +604,8 @@ struct Current {
     roots: std::collections::HashMap<i64, PathBuf>,
     /// Records of removed folders that no scan has marked missing.
     unmarked: std::collections::HashSet<i64>,
+    /// Old records whose removed folder has no storage recorded.
+    storage_unknown: std::collections::HashSet<i64>,
 }
 
 /// The wanted matches from a fresh classification, without those on storage
@@ -564,7 +638,7 @@ fn matches_now(
     if wanted == Wanted::ForReview {
         found.clear.append(&mut found.other_system);
     }
-    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
+    let storage_unknown = drop_unproven_removed(db, &mut found, &rows, &active, &roots, gate)?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
     // A pair with either side on storage that is away is never offered.
@@ -584,7 +658,9 @@ fn matches_now(
             found_match.basis,
             relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz
         );
+        let drive_known = !storage_unknown.contains(&found_match.old);
         if reachable
+            && (drive_known || wanted == Wanted::ForReview)
             && proven == (wanted == Wanted::Proven)
             && !db.combine_conflicts(pair_of(&found_match))?
         {
@@ -597,6 +673,7 @@ fn matches_now(
         active,
         roots,
         unmarked,
+        storage_unknown,
     })
 }
 
@@ -615,6 +692,9 @@ pub struct ProbableMatch {
     pub new_system: Option<String>,
     /// The game folder taken out of EmuWiz that the old record belongs to.
     pub removed_folder: Option<PathBuf>,
+    /// EmuWiz never recorded which drive `removed_folder` was on: the file
+    /// may be gone, or its drive may not be connected. Only the person knows.
+    pub storage_unknown: bool,
 }
 
 /// Every match a person may look through, by old path. Reads only.
@@ -649,6 +729,7 @@ fn review_list(
                 removed_folder: (!found.active.contains(&old.source_id))
                     .then(|| found.roots.get(&old.source_id).cloned())
                     .flatten(),
+                storage_unknown: found.storage_unknown.contains(&m.old),
             };
             let mut pair = pair_of(m);
             pair.seen_gone = found.unmarked.contains(&m.old);
@@ -661,13 +742,30 @@ fn review_list(
 
 /// Combines the old records in `chosen`, each picked by the person from
 /// [`probable_matches`], and no others: one verified backup, a receipt, Undo.
-/// Refuses when any of them no longer has the match that was shown.
+/// Refuses when any of them no longer has the match that was shown, and any
+/// whose drive is unknown unless the person said, for that folder, that its
+/// drive is connected and the files are gone (`said_gone`).
 pub fn combine_chosen(
     db: &mut Database,
     chosen: &[ProbableMatch],
+    said_gone: &[PathBuf],
     progress: &mut dyn FnMut(CleanupProgress),
     cancel: &AtomicBool,
 ) -> Result<CleanupReceipt> {
+    let unanswered = chosen.iter().any(|shown| {
+        shown.storage_unknown
+            && !shown
+                .removed_folder
+                .as_ref()
+                .is_some_and(|folder| said_gone.contains(folder))
+    });
+    if unanswered {
+        return Err(ArchiveFsError::Config(
+            "EmuWiz does not know whether the old files are gone or their drive is not \
+             connected. Nothing was changed."
+                .into(),
+        ));
+    }
     let picked: std::collections::HashMap<i64, &ProbableMatch> =
         chosen.iter().map(|shown| (shown.old, shown)).collect();
     let mut pairs: Vec<_> = review_list(db, &PathGate::new())?

@@ -31,15 +31,27 @@ pub(super) fn open(state: &mut State, ctx: &egui::Context) {
     });
 }
 
-pub(super) fn combine(state: &mut State, ctx: &egui::Context, chosen: Vec<ProbableMatch>) {
+/// What the person picked, and the folders they said the files are gone from.
+pub(super) struct Picked {
+    matches: Vec<ProbableMatch>,
+    said_gone: Vec<PathBuf>,
+}
+
+pub(super) fn combine(state: &mut State, ctx: &egui::Context, picked: Picked) {
     state.stage = Stage::Applying;
     state.progress = None;
     start(state, ctx, move |cancel, say| {
         let result = (|| {
             let mut db = archivefs_core::Database::open_existing(database_path()?)
                 .map_err(|e| e.to_string())?;
-            backend::combine_chosen(&mut db, &chosen, &mut |p| say(Msg::Progress(p)), &cancel)
-                .map_err(|e| e.to_string())
+            backend::combine_chosen(
+                &mut db,
+                &picked.matches,
+                &picked.said_gone,
+                &mut |p| say(Msg::Progress(p)),
+                &cancel,
+            )
+            .map_err(|e| e.to_string())
         })();
         say(Msg::Applied(result));
     });
@@ -58,6 +70,9 @@ pub(super) struct Review {
     matches: Vec<ProbableMatch>,
     groups: Vec<Group>,
     ticked: HashSet<usize>,
+    /// Removed folders whose drive EmuWiz never recorded, and whether the
+    /// person said that the files are gone from it.
+    unknown_drives: BTreeMap<PathBuf, bool>,
     filter: String,
     page: usize,
     /// The question before anything changes is showing.
@@ -75,8 +90,11 @@ fn system(name: Option<&String>) -> &str {
 /// What is known of one game, in words.
 fn row_words(found: &ProbableMatch) -> String {
     let from = match &found.removed_folder {
-        Some(folder) => format!("from the removed folder {}: ", folder.display()),
-        None => String::new(),
+        Some(folder) => format!(
+            "from the removed folder {}, not found there now: ",
+            folder.display()
+        ),
+        None => "not found there now: ".to_owned(),
     };
     let date = if found.same_date {
         "same name, size and date"
@@ -118,9 +136,16 @@ impl Review {
             })
             .collect();
         groups.sort_by_key(|group| std::cmp::Reverse(group.games.len()));
+        let unknown_drives = matches
+            .iter()
+            .filter(|found| found.storage_unknown)
+            .filter_map(|found| found.removed_folder.clone())
+            .map(|folder| (folder, false))
+            .collect();
         Self {
             matches,
             groups,
+            unknown_drives,
             ticked: HashSet::new(),
             filter: String::new(),
             page: 0,
@@ -153,6 +178,23 @@ impl Review {
             "Artwork was not checked. EmuWiz does not know whether these old records have \
              pictures of their own that the game listed now lacks.",
         );
+        for (folder, said_gone) in &mut self.unknown_drives {
+            ui.add_space(6.0);
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "EmuWiz never recorded which drive {} was on. It cannot tell whether these \
+                     files are gone or their drive is not connected.",
+                    folder.display()
+                ),
+            );
+            let words = "I know that drive is connected and the files are gone from it";
+            if ui.checkbox(said_gone, words).changed() && !*said_gone {
+                let matches = &self.matches;
+                self.ticked
+                    .retain(|index| matches[*index].removed_folder.as_ref() != Some(folder));
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("Find");
@@ -210,9 +252,11 @@ impl Review {
         ui.separator();
         let mut all = chosen == group.games.len();
         let words = format!("{} games ({chosen} ticked)", group.games.len());
+        // Every game of a group lies in one folder, so in one removed folder.
+        let answered = self.answered(group);
         let tick = egui::Checkbox::new(&mut all, words)
             .indeterminate(chosen > 0 && chosen < group.games.len());
-        if ui.add(tick).changed() {
+        if ui.add_enabled(answered, tick).changed() {
             for game in &group.games {
                 if all {
                     self.ticked.insert(*game);
@@ -239,7 +283,8 @@ impl Review {
                     let found = &self.matches[*game];
                     let name = found.old_path.file_name().unwrap_or_default();
                     let mut on = self.ticked.contains(game);
-                    if ui.checkbox(&mut on, name.to_string_lossy()).changed() {
+                    let tick = egui::Checkbox::new(&mut on, name.to_string_lossy());
+                    if ui.add_enabled(answered, tick).changed() {
                         if on {
                             self.ticked.insert(*game);
                         } else {
@@ -255,6 +300,19 @@ impl Review {
                     ));
                 }
             });
+    }
+
+    /// Whether the group may be ticked: its drive is known, or the person
+    /// answered for it.
+    fn answered(&self, group: &Group) -> bool {
+        group.games.iter().all(|index| {
+            let found = &self.matches[*index];
+            !found.storage_unknown
+                || found
+                    .removed_folder
+                    .as_ref()
+                    .is_some_and(|folder| self.unknown_drives.get(folder) == Some(&true))
+        })
     }
 
     fn question(&self, ui: &mut egui::Ui) {
@@ -281,7 +339,7 @@ impl Review {
     }
 
     /// The picked records, once the person confirmed them.
-    pub(super) fn actions(&mut self, ui: &mut egui::Ui) -> Option<Vec<ProbableMatch>> {
+    pub(super) fn actions(&mut self, ui: &mut egui::Ui) -> Option<Picked> {
         if self.asking {
             if ui.button("Back to the list").clicked() {
                 self.asking = false;
@@ -319,6 +377,7 @@ mod tests {
             old_system: Some(was.into()),
             new_system: Some("NES".into()),
             removed_folder: from.starts_with("/gone").then(|| "/gone".into()),
+            storage_unknown: false,
         }
     }
 
@@ -362,15 +421,32 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_drive_is_said_and_its_games_wait_for_the_persons_answer() {
+        let mut unknown = found(1, "/gone/snes", "NES");
+        unknown.storage_unknown = true;
+        let mut review = Review::new(vec![unknown, found(2, "/games/old", "NES")]);
+        let shapes = drawn(&mut review);
+        assert!(shapes.contains("never recorded which drive /gone was on"));
+        assert!(shapes.contains("I know that drive is connected"));
+        let waits = |review: &Review| {
+            let answers = review.groups.iter().map(|group| review.answered(group));
+            answers.filter(|answered| !answered).count()
+        };
+        assert_eq!(waits(&review), 1);
+        review.unknown_drives.insert("/gone".into(), true);
+        assert_eq!(waits(&review), 0);
+    }
+
+    #[test]
     fn a_row_names_the_removed_folder_and_both_systems() {
         assert_eq!(
             row_words(&found(1, "/gone/snes", "SNES")),
-            "from the removed folder /gone: same name and size, contents never compared. \
+            "from the removed folder /gone, not found there now: same name and size, contents never compared. \
              Listed as SNES before and as NES now"
         );
         assert_eq!(
             row_words(&found(2, "/games/old", "NES")),
-            "same name and size, contents never compared"
+            "not found there now: same name and size, contents never compared"
         );
     }
 }

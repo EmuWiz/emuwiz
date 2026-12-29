@@ -566,11 +566,11 @@ fn only_picked_probable_matches_are_combined_and_other_systems_are_only_shown() 
     let picked = [differs[0].clone(), shown[7].clone()];
     let mut stale = picked.clone();
     stale[0].new_path = "/elsewhere/game.zip".into();
-    assert!(combine_chosen(&mut db, &stale, &mut |_| {}, &cancel).is_err());
-    assert!(combine_chosen(&mut db, &[], &mut |_| {}, &cancel).is_err());
+    assert!(combine_chosen(&mut db, &stale, &[], &mut |_| {}, &cancel).is_err());
+    assert!(combine_chosen(&mut db, &[], &[], &mut |_| {}, &cancel).is_err());
     assert_eq!(records(&db), before);
 
-    let receipt = combine_chosen(&mut db, &picked, &mut |_| {}, &cancel).unwrap();
+    let receipt = combine_chosen(&mut db, &picked, &[], &mut |_| {}, &cancel).unwrap();
     assert_eq!((receipt.merged, records(&db)), (2, before - 2));
     let left = probable_matches(&db, &gate).unwrap();
     assert_eq!(left.len(), 6);
@@ -636,7 +636,61 @@ fn a_removed_folders_unmarked_records_are_reviewed_only_when_the_files_are_seen_
     );
     assert_eq!(shown[0].old_path, before.join("moved.zip"));
     assert_eq!(shown[0].removed_folder.as_ref(), Some(&before));
-    let receipt = combine_chosen(&mut db, &shown, &mut |_| {}, &cancel).unwrap();
+    assert!(!shown[0].storage_unknown, "the scan recorded its storage");
+    // Another drive at that place now: nothing there is known to be gone.
+    let source: i64 = db
+        .connection_for_tests()
+        .query_row(
+            "SELECT id FROM source_folders WHERE removed_from_config_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (recorded, _) = db.catalogue_source_binding(source).unwrap().unwrap();
+    let record = |db: &Database, json: &str| {
+        db.connection_for_tests()
+            .execute(
+                "UPDATE source_scan_bindings SET root_identity_json=?1 WHERE source_folder_id=?2",
+                (json, source),
+            )
+            .unwrap();
+    };
+    let mut other: crate::catalogue_health::SourceRootBinding =
+        serde_json::from_str(&recorded).unwrap();
+    other.inode += 1;
+    record(&db, &serde_json::to_string(&other).unwrap());
+    assert!(probable_matches(&db, &gate).unwrap().is_empty());
+    // No storage was ever recorded: listed as unknown, and combined only
+    // when the person answers for that folder.
+    record(&db, "{}");
+    let unknown = probable_matches(&db, &gate).unwrap();
+    assert!(unknown.len() == 1 && unknown[0].storage_unknown);
+    // Nothing that acts by itself counts or offers it, a proven move included.
+    db.connection_for_tests()
+        .execute(
+            "UPDATE archives SET archive_hash=?1, last_verified_missing_at=\
+             CASE WHEN source_folder_id=?2 THEN 't' END WHERE file_name_cached LIKE 'moved%'",
+            ("a".repeat(64), source),
+        )
+        .unwrap();
+    let summary = summarize_library_cleanup(&db, &gate, &cancel).unwrap();
+    assert_eq!(
+        (summary.relocated.clear, summary.relocated.probable),
+        (0, 0)
+    );
+    db.connection_for_tests()
+        .execute(
+            "UPDATE archives SET archive_hash=NULL, last_verified_missing_at=NULL",
+            [],
+        )
+        .unwrap();
+    let folder = std::slice::from_ref(&before);
+    assert!(combine_chosen(&mut db, &unknown, &[], &mut |_| {}, &cancel).is_err());
+    let receipt = combine_chosen(&mut db, &unknown, folder, &mut |_| {}, &cancel).unwrap();
+    assert_eq!(receipt.merged, 1);
+    undo_cleanup(&mut db, &receipt, &cancel).unwrap();
+    record(&db, &recorded);
+    let receipt = combine_chosen(&mut db, &shown, &[], &mut |_| {}, &cancel).unwrap();
     assert_eq!(receipt.merged, 1);
     undo_cleanup(&mut db, &receipt, &cancel).unwrap();
     assert_eq!(probable_matches(&db, &gate).unwrap(), shown);
