@@ -172,6 +172,23 @@ pub(super) fn open(ctx: &egui::Context) {
     open_for(ctx, None);
 }
 
+/// Closes the window when the person goes to another page from it, never while
+/// it is changing the library.
+pub(super) fn close() {
+    with_state(|state| {
+        if matches!(state.stage, Stage::Working) {
+            return;
+        }
+        if let Some(cancel) = &state.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        state.job = None;
+        state.stage = Stage::Closed;
+        state.list = None;
+        state.chosen.clear();
+    });
+}
+
 /// Whether the window is showing.
 pub(super) fn is_open() -> bool {
     with_state(|state| !matches!(state.stage, Stage::Closed))

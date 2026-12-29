@@ -224,7 +224,10 @@ fn summaries_follow_the_recorded_operation_not_message_text() {
         renames(2, EntryState::Applied),
     );
     let q = entry_of(&quarantine, Source::DuplicateQuarantine);
-    assert_eq!(q.summary, "Moved 2 redundant files to quarantine");
+    assert_eq!(
+        q.summary,
+        "Moved 2 redundant files to quarantine (no disk space freed yet)"
+    );
     assert_eq!(q.family, Family::Repair);
     // A moved (different-folder) rename is "Moved", a same-folder one "Renamed".
     let mut moved = renames(2, EntryState::Applied);

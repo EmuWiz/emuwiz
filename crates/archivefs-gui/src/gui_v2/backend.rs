@@ -274,6 +274,13 @@ pub(super) enum Command {
         library: Arc<Library>,
         cancel: Arc<AtomicBool>,
     },
+    /// Several ready groups the person approved in one list.
+    ApplyDuplicateGroups {
+        groups: Vec<archivefs_core::repair::ExactDuplicateGroup>,
+        library: Arc<Library>,
+        matched: Arc<Vec<PathBuf>>,
+        cancel: Arc<AtomicBool>,
+    },
     UndoDuplicateRepair {
         generation: u64,
         record: Box<DuplicateRepairRecord>,
@@ -489,6 +496,7 @@ impl Command {
             Command::TitleChoices { .. } => "TitleChoices",
             Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
             Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
+            Command::ApplyDuplicateGroups { .. } => "ApplyDuplicateGroups",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
             Command::LoadRepairHistory => "LoadRepairHistory",
             Command::LooseChecksums { .. } => "LooseChecksums",
@@ -764,6 +772,7 @@ pub(super) enum Payload {
     Duplicates(DuplicateReport),
     DuplicatePreview(Box<DuplicateRepairPreview>),
     DuplicateApplied(Box<DuplicateRepairRecord>),
+    DuplicateGroupsApplied(Box<super::duplicates_bulk::Outcome>),
     DuplicateUndone(Box<super::duplicate_undo::DuplicateUndoResult>),
     RepairHistory {
         duplicates: Vec<DuplicateRepairRecord>,
@@ -1985,6 +1994,33 @@ pub(super) fn execute(
             )?;
             Ok(Payload::DuplicateApplied(Box::new(record)))
         }
+        Command::ApplyDuplicateGroups {
+            groups,
+            library,
+            matched,
+            cancel,
+        } => {
+            let sources = archivefs_core::Config::load_default()
+                .map_err(|error| error.to_string())?
+                .source_folders;
+            let journal_dir =
+                archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+                    .map_err(|error| error.to_string())?;
+            super::duplicates_bulk::apply(
+                id,
+                groups,
+                &super::duplicates_bulk::Ground {
+                    library: &library,
+                    matched: &matched,
+                    sources: &sources,
+                    journal_dir: &journal_dir,
+                    published: &super::duplicates_page::published_game_files,
+                },
+                &cancel,
+                answers,
+            )
+            .map(|outcome| Payload::DuplicateGroupsApplied(Box::new(outcome)))
+        }
         #[cfg(test)]
         Command::Block(gate) | Command::PageBlock(gate) => {
             let (open, signal) = &*gate;
@@ -2761,6 +2797,9 @@ pub(super) fn prove_duplicate_group_now(
         trusted,
         cancel,
     )?;
+    if let Some(why) = super::duplicates_page::saves_refusal(group) {
+        return Err(why);
+    }
     // Last: a library published while the files were read counts too.
     let published = published().map_err(|why| {
         format!("EmuWiz cannot tell which files your published libraries use: {why}")
@@ -2816,17 +2855,55 @@ pub(super) fn apply_duplicate_group(
     {
         return Err("The preview no longer describes these files. Preview again.".into());
     }
-    let mut cache = archivefs_core::repair::DuplicateHashCache::new();
-    let mut transaction = archivefs_core::repair::build_quarantine_transaction(
+    move_proven_group(
+        id,
         &current,
         retained,
         &preview.trusted_root,
+        &preview.journal_dir,
+        trusted,
+        cancel,
+        cancel,
+        answers,
+    )
+    .map_err(|error| match error {
+        NotMoved::Refused(error) => format!("The preview is no longer safe: {error}"),
+        NotMoved::Uncertain(error) => error,
+    })
+}
+
+/// Why a proven group was not moved.
+pub(super) enum NotMoved {
+    /// Before anything was touched.
+    Refused(String),
+    /// While moving: the receipt says what happened.
+    Uncertain(String),
+}
+
+/// Moves what [`prove_duplicate_group_now`] has just proven, as one receipt.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn move_proven_group(
+    id: u64,
+    current: &[archivefs_core::repair::RepairProposal],
+    retained: &Path,
+    trusted_root: &Path,
+    journal_dir: &Path,
+    trusted: archivefs_core::safe_read::TrustedRoots,
+    cancel_reading: &AtomicBool,
+    cancel_moving: &AtomicBool,
+    answers: &Sender<Event>,
+) -> Result<DuplicateRepairRecord, NotMoved> {
+    let mut cache = archivefs_core::repair::DuplicateHashCache::new();
+    let mut transaction = archivefs_core::repair::build_quarantine_transaction(
+        current,
+        retained,
+        trusted_root,
         0,
         &mut cache,
         &trusted,
-        Some(cancel),
+        Some(cancel_reading),
     )
-    .map_err(|error| format!("The preview is no longer safe: {error}"))?;
+    .map_err(|error| NotMoved::Refused(error.to_string()))?;
     let _ = answers.send(Event::Progress {
         id,
         progress: super::activity::JobProgress::new("Validating the approved files", "files")
@@ -2835,14 +2912,14 @@ pub(super) fn apply_duplicate_group(
     let outcome = archivefs_core::repair::apply_quarantine_transaction(
         &mut transaction,
         retained,
-        &preview.trusted_root,
+        trusted_root,
         0,
         trusted,
-        &preview.journal_dir,
-        cancel,
+        journal_dir,
+        cancel_moving,
         &mut cache,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     let _ = answers.send(Event::Progress {
         id,
         progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
@@ -2851,8 +2928,8 @@ pub(super) fn apply_duplicate_group(
     });
     Ok(DuplicateRepairRecord {
         transaction: outcome.transaction,
-        trusted_root: preview.trusted_root.clone(),
-        journal_dir: preview.journal_dir.clone(),
+        trusted_root: trusted_root.to_path_buf(),
+        journal_dir: journal_dir.to_path_buf(),
     })
 }
 
