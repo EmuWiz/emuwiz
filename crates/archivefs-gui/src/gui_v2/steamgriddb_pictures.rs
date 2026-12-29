@@ -441,12 +441,13 @@ impl State {
     ) -> bool {
         self.turn_to(game.archive.id, &game.title);
         let mut changed = self.receive(ui.ctx());
-        changed |= self.fetch.show(ui, game, index, screenscraper);
         let idle = self.working.is_none();
         let mut ask = None;
-        egui::CollapsingHeader::new("Choose artwork")
+        egui::CollapsingHeader::new("Get or choose artwork")
             .id_salt(("steamgriddb-choose", game.archive.id))
             .show(ui, |ui| {
+                changed |= self.fetch.show(ui, game, index, screenscraper);
+                ui.separator();
                 ui.label(
                     "Searches SteamGridDB for this game. Only the words in the box are sent. \
                      Set up your key on Sources & Providers first.",

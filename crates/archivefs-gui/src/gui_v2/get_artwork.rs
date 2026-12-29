@@ -252,7 +252,7 @@ fn summary(downloaded: usize, queued: usize, suggestions: usize, missing: usize)
     }
     if suggestions > 0 {
         said.push_str(
-            " Some matches were not certain and were not used: use Choose artwork to pick.",
+            " Some matches were not certain and were not used: use Search below to pick one.",
         );
     }
     if missing > 0 {
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(summary(0, 0, 0, 0), "No new picture was found.");
         let said = summary(2, 1, 1, 1);
         assert!(said.starts_with("2 new pictures were saved. 1 more will be fetched later."));
-        assert!(said.contains("Choose artwork"));
+        assert!(said.contains("to pick one"));
     }
 
     #[test]
