@@ -1312,17 +1312,19 @@ pub struct ReauditCatalogues {
     local: super::sources::DatSourceRegistry,
     managed: super::managed_sources::ManagedDatSources,
     managed_root: PathBuf,
+    naming: super::naming_preference::NamingPreference,
 }
 
 impl ReauditCatalogues {
     /// Loads the person's own DAT sources and the managed catalogues from
     /// their usual places. Reads configuration only.
     pub fn load_default() -> Result<Self, String> {
-        let config = super::sources::default_dat_sources_config_path()
-            .and_then(|path| super::sources::load_dat_sources_config_from(&path))
-            .map_err(|e| e.to_string())?;
+        let path = super::sources::default_dat_sources_config_path().map_err(|e| e.to_string())?;
+        let config =
+            super::sources::load_dat_sources_config_from(&path).map_err(|e| e.to_string())?;
         let (local, _) = super::sources::DatSourceRegistry::from_config(&config);
         Ok(Self {
+            naming: super::naming_preference::NamingPreference::beside(&path),
             local,
             managed: super::managed_sources::load_managed_dat_sources_default()
                 .map_err(|e| e.to_string())?,
@@ -1341,7 +1343,10 @@ impl ReauditCatalogues {
 
     /// Every usable catalogue with its current content digest.
     pub fn configured(&self) -> HashMap<String, ConfiguredCatalogue> {
-        super::configured_catalogues::configured_catalogues(self.inputs())
+        super::configured_catalogues::named_as_chosen(
+            super::configured_catalogues::configured_catalogues(self.inputs()),
+            self.naming.clone(),
+        )
     }
 
     /// The catalogue saved rows name by `source_id`, as it is right now.
@@ -2463,7 +2468,9 @@ fn listed_elsewhere(
         };
         let entry = CatalogueListing {
             catalogue: names[other].clone(),
+            provider: identity.source.ecosystem,
             name: name.to_string(),
+            file: identity.canonical.canonical_rom_name.clone(),
         };
         if other != index
             && ranks.get(other) != Some(&u8::MAX)

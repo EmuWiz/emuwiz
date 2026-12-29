@@ -3220,6 +3220,18 @@ pub(crate) fn choose_name(
             skipped_archive: true,
         };
     }
+    // The person keeps their own names for this system: RomM's is no reason to
+    // change one either.
+    if let V::NotUsable(why) = &dat
+        && why == archivefs_core::dat::naming_preference::KEEPS_YOUR_NAMES
+    {
+        return NameChoice {
+            name: None,
+            source: NameSource::Original,
+            note: Some(why.clone()),
+            skipped_archive: false,
+        };
+    }
     let extension = |p: &Path| {
         p.extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())

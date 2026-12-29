@@ -24,6 +24,20 @@ pub struct ConfiguredCatalogue {
     /// Not an ordinary game list, and the person has set no system for it: a
     /// check with it is refused before any game is read.
     pub needs_system: bool,
+    /// Whose names the person wants; the same for every list.
+    pub naming: std::sync::Arc<super::naming_preference::NamingPreference>,
+}
+
+/// The same lists, with the person's choice of names.
+pub(crate) fn named_as_chosen(
+    mut rows: HashMap<String, ConfiguredCatalogue>,
+    naming: super::naming_preference::NamingPreference,
+) -> HashMap<String, ConfiguredCatalogue> {
+    let naming = std::sync::Arc::new(naming);
+    for row in rows.values_mut() {
+        row.naming = std::sync::Arc::clone(&naming);
+    }
+    rows
 }
 
 impl ConfiguredCatalogue {
@@ -141,6 +155,7 @@ pub fn configured_catalogues_among(
             sha256,
             revision,
             needs_system: needs_system(entry),
+            naming: Default::default(),
         });
     }
     crate::phase_log::mark("  lists: own catalogues looked at and hashed");
@@ -177,6 +192,7 @@ pub fn configured_catalogues_among(
             // Transport revision (e.g. a git SHA) is not the DAT's <version>.
             revision: None,
             needs_system: false,
+            naming: Default::default(),
         });
     }
     crate::phase_log::mark("  lists: managed catalogues looked at and hashed");
@@ -202,7 +218,7 @@ pub fn load_configured_catalogues_among(
     let Ok(root) = managed_dat_root() else {
         return HashMap::new();
     };
-    configured_catalogues_among(
+    let rows = configured_catalogues_among(
         CatalogueInventoryInputs {
             local_registry: &local,
             managed_sources: &managed,
@@ -210,7 +226,9 @@ pub fn load_configured_catalogues_among(
             limits: super::limits::DatLimits::default(),
         },
         wanted,
-    )
+    );
+    let naming = super::naming_preference::NamingPreference::beside(local_config);
+    named_as_chosen(rows, naming)
 }
 
 /// The files a load of these sources reads or would read: each wanted local

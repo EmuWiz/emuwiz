@@ -183,6 +183,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         problem_summary: None,
         problem_summary_job: None,
         duplicate_review: Default::default(),
+        naming: Default::default(),
         problem_selected: None,
         problem_filter: super::problems::ProblemFilter::default(),
         problem_nav: Default::default(),

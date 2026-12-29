@@ -797,7 +797,13 @@ pub struct PersistedLibraryDatIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogueListing {
     pub catalogue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<super::model::DatEcosystem>,
     pub name: String,
+    /// The listed file, which says more than the game's name for one disk or
+    /// side of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 /// How one disc file recorded at audit time compares with the file now.
