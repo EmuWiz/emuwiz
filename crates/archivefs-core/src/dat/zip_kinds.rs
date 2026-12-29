@@ -219,6 +219,7 @@ impl ZipKinds {
 
     /// [`zip_unlisted`], opening the ZIP only when it is new or changed. `seen`
     /// is what looking at `path` just now gave (a link itself, not followed).
+    #[cfg(test)]
     pub(crate) fn unlisted(&self, path: &Path, seen: &Metadata, listed: &BTreeSet<String>) -> bool {
         self.unlisted_backed(path, seen, listed, None)
     }
