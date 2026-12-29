@@ -676,3 +676,35 @@ fn a_whdload_name_is_shown_as_a_name_from_a_list_and_never_as_verified() {
     let none = facts(&g, Sources::default());
     assert!(none.iter().all(|row| row.label != "Named as"));
 }
+
+/// The words come from the shared format information, behind one heading.
+#[test]
+fn an_amiga_disk_format_offers_its_shared_explanation() {
+    use archivefs_core::amiga_disk_format::{DiskFormat, DiskFormatKind};
+    let game = game("/games/amiga/Game.zip", "zip");
+    let detail = Detail {
+        disk_format: Some(DiskFormat {
+            kind: DiskFormatKind::KryoFlux,
+            disks: 2,
+        }),
+        ..detail(true, true, &[])
+    };
+    let sources = Sources {
+        detail: Some(&detail),
+        ..Sources::default()
+    };
+    let row = format(&game, sources);
+    assert_eq!(row.value, "ZIP · 2 disks as KryoFlux recordings");
+    assert_eq!(row.about, Some("kryoflux"));
+    let plain = format(&game, Sources::default());
+    assert_eq!(plain.about, None);
+    let drawn = |rows: &[Fact]| {
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| show(ui, &game, rows));
+        });
+        format!("{:?}", output.shapes)
+    };
+    assert!(drawn(&[row]).contains("About this format"));
+    assert!(!drawn(&[plain]).contains("About this format"));
+}

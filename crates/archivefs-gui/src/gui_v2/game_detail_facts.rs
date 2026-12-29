@@ -41,6 +41,8 @@ pub(super) struct Fact {
     pub value: String,
     pub note: Option<String>,
     pub tone: Tone,
+    /// The entry in the shared format information that explains the value.
+    pub about: Option<&'static str>,
 }
 
 /// The evidence available right now. `None` means "not known yet".
@@ -261,6 +263,7 @@ fn plain(label: &'static str, value: String, note: Option<String>) -> Fact {
         value,
         note,
         tone: Tone::Plain,
+        about: None,
     }
 }
 
@@ -417,7 +420,10 @@ fn format(game: &Game, sources: Sources<'_>) -> Fact {
         .detail
         .and_then(|detail| detail.disk_format.as_ref())
     {
-        return plain("File format", found.line(), Some(found.note().into()));
+        return Fact {
+            about: Some(found.info_id()),
+            ..plain("File format", found.line(), None)
+        };
     }
     let kind = media_kind_label(&game.archive.archive_kind);
     let value = match (extension(game), kind) {
@@ -453,6 +459,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: value.to_string(),
         note,
         tone: Tone::Warning,
+        about: None,
     };
     let Some(detail) = sources.detail else {
         return if sources.detail_failed {
@@ -488,6 +495,7 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
         value: "Found, unchanged since the last scan".to_string(),
         note: scope,
         tone: Tone::Good,
+        about: None,
     }
 }
 
@@ -709,6 +717,11 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
                                 .wrap(),
                         );
                     }
+                    if let Some(id) = row.about {
+                        egui::CollapsingHeader::new("About this format")
+                            .id_salt(("v2_format_about", id))
+                            .show(ui, |ui| about_format(ui, id));
+                    }
                 });
                 ui.end_row();
             }
@@ -720,6 +733,15 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, rows: &[Fact]) {
             .clicked()
     {
         ui.ctx().copy_text(path.to_string());
+    }
+}
+
+/// The shared explanation. Which emulators are installed is not asked here,
+/// and the text says so.
+fn about_format(ui: &mut egui::Ui, id: &str) {
+    if let Some(info) = archivefs_core::format_info::by_id(id) {
+        let text = archivefs_core::format_info::explain(&info, &[]);
+        ui.add(egui::Label::new(text.trim_end()).wrap());
     }
 }
 
