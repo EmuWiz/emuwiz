@@ -192,8 +192,14 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
             .iter()
             .filter(|path| is_dir(path) && device(path) == device(&folder))
             .flat_map(|path| entries(path));
+        // Only a file named like a renamed game, before or after, is ever asked
+        // about below: every other entry of a folder of tens of thousands of
+        // games is not looked at again (one look at each took a minute and a
+        // half on a slow drive).
+        let wanted: BTreeSet<&OsString> = names.keys().chain(names.values().flatten()).collect();
         for path in entries(&folder).into_iter().chain(inside) {
             if let Some(name) = stem(&path)
+                && wanted.contains(&name)
                 && !is_dir(&path)
             {
                 beside.entry(name).or_default().push(path);
