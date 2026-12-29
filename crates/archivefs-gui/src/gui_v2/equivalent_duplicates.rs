@@ -618,6 +618,7 @@ impl App {
         }
         .unzip();
         let plan = super::quarantine_confirm::QuarantinePlan {
+            note: None,
             kept: preferred.map(|path| path.display().to_string()),
             moved: candidates
                 .unwrap_or_default()

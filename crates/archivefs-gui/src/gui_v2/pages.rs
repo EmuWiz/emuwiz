@@ -3137,6 +3137,7 @@ impl App {
         if self.repair_confirm {
             // The final confirmation names what stays, what moves and where.
             let plan = super::quarantine_confirm::QuarantinePlan {
+                note: super::duplicates_page::saves_doubt(&preview.group),
                 kept: preview
                     .group
                     .recommendation

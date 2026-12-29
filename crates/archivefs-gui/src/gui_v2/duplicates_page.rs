@@ -192,6 +192,17 @@ fn paths_of(group: &ExactDuplicateGroup) -> Vec<PathBuf> {
     group.members.iter().map(|m| m.path.clone()).collect()
 }
 
+/// For the question before a group moves alone: whose saves nobody checked.
+pub(super) fn saves_doubt(group: &ExactDuplicateGroup) -> Option<String> {
+    let emulators = group
+        .members
+        .iter()
+        .find_map(|member| member.saves_unchecked.as_ref())?;
+    Some(format!(
+        "Your saves in {emulators} could not be checked. The copies have different names, and a save may be kept under one of them. {SAVES_CHECKED}"
+    ))
+}
+
 /// Why this group may not move now because of the player's saves: a game may
 /// have been played, or an emulator added, since the check. Without an answer
 /// for every copy nothing moves.

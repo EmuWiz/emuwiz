@@ -1277,6 +1277,9 @@ fn a_group_checked_before_a_new_emulator_appeared_does_not_move() {
         member.saves_unchecked = Some("mGBA".into());
     }
     assert!(bench.preview(&told).is_ok());
+    let doubt = saves_doubt(&told).unwrap();
+    assert!(doubt.contains("mGBA could not be checked"), "{doubt}");
+    assert_eq!(saves_doubt(&stale), None);
     let library = bench.library();
     let sources = [bench.temp.path().to_path_buf()];
     let journal_dir = bench.temp.path().join("journals");
