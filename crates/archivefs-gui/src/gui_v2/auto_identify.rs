@@ -60,6 +60,10 @@ pub(super) const ANYWAY: &str = "Identify now anyway";
 pub(super) const REMOTE_TOGGLE: &str =
     "Identify games on archive-mounted and network storage automatically in the background";
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
+/// The standing setting for local archive collections: archive mounts whose
+/// archives are on this computer's own drives (Ratarmount and the like).
+pub const LOCAL_ARCHIVES_TOGGLE: &str =
+    "Include games in local archive collections in background identification";
 
 /// The plans a run keeps between passes, and how often they were dropped:
 /// a pass puts back what is left only when nothing dropped them meanwhile.
@@ -138,6 +142,10 @@ pub(super) struct State {
     /// default) to also identify games on network storage and on archive
     /// mounts not backed by local storage, in the same bounded pass.
     pub include_remote: bool,
+    /// The person's standing setting (saved with the Blue preferences; on by
+    /// default) to read games in local archive collections: archive mounts
+    /// proven to serve archives on local storage, and answering.
+    pub include_local_archives: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
     /// Something asked for a pass, not before this moment.
@@ -264,6 +272,7 @@ impl Default for State {
         Self {
             enabled: true,
             include_remote: false,
+            include_local_archives: true,
             stopped_for_session: false,
             due: None,
             running: None,
@@ -499,7 +508,8 @@ impl State {
             library
                 .rotate_left(17)
                 .wrapping_add(self.lists_changed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                .wrapping_add(u64::from(self.include_remote)),
+                .wrapping_add(u64::from(self.include_remote))
+                .wrapping_add(u64::from(self.include_local_archives) << 1),
         )
     }
 
@@ -547,6 +557,9 @@ impl State {
         self.count_plans
             && self.counts_receiver.is_some()
             && !self.include_remote
+            // The count plans local archive collections in; without them its
+            // plan is not this pass's.
+            && self.include_local_archives
             && !self.counts_stand_still
     }
 
@@ -1047,6 +1060,23 @@ impl State {
     /// The standing opt-in for network and archive-mounted storage. Plans
     /// made without it are dropped, so the next pass includes (or leaves out)
     /// those games; results already saved are kept and never read again.
+    /// The local archive collections setting changed: plans made with the
+    /// other choice are dropped, and a pass is asked for when it was
+    /// switched on (a running one is stopped when it was switched off).
+    pub(super) fn set_include_local_archives(&mut self, include: bool, now: Instant) {
+        if self.include_local_archives == include {
+            return;
+        }
+        self.include_local_archives = include;
+        self.forget_plans();
+        self.make_stale();
+        if include && self.enabled {
+            self.ask(now);
+        } else if !include {
+            self.request_stop();
+        }
+    }
+
     pub(super) fn set_include_remote(&mut self, include: bool, now: Instant) {
         if self.include_remote == include {
             return;
@@ -1410,6 +1440,12 @@ impl State {
             self.include_remote,
         ));
         ui.weak("Off by default. You can pause or stop it any time from Activity.");
+        let mut local = self.include_local_archives;
+        if ui.checkbox(&mut local, LOCAL_ARCHIVES_TOGGLE).changed() {
+            self.set_include_local_archives(local, now);
+            changed = true;
+        }
+        ui.weak("On by default. Archive collections mounted from archives on this computer's own drives are read like other local games: slowly, in the background, and never changed.");
         changed
     }
 
@@ -1799,6 +1835,7 @@ fn production_pass(
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
     include_remote: bool,
+    include_local_archives: bool,
 ) -> Result<AutoPassReport, String> {
     crate::gui_v2::backend::name_this_worker(c"identify-games");
     lower_this_thread_priority();
@@ -1820,6 +1857,7 @@ fn production_pass(
         .unwrap_or((None, (None, 0)));
     if kept.is_none()
         && !include_remote
+        && include_local_archives
         && let Some(counted) = counted
     {
         kept = AutoPassPlans::from_count(&database, &configured, counted, cancel);
@@ -1845,6 +1883,7 @@ fn production_pass(
             },
             busy: &|| others.load(Ordering::Relaxed),
             include_remote,
+            include_local_archives,
         },
         AutoPassLimits::default(),
         cancel,
@@ -2118,9 +2157,17 @@ impl super::App {
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
             let include_remote = self.auto_identify.include_remote;
+            let include_local_archives = self.auto_identify.include_local_archives;
             self.auto_identify
                 .start_with(move |cancel, others, progress| {
-                    production_pass(cancel, others, progress, &plans, include_remote)
+                    production_pass(
+                        cancel,
+                        others,
+                        progress,
+                        &plans,
+                        include_remote,
+                        include_local_archives,
+                    )
                 });
         }
     }

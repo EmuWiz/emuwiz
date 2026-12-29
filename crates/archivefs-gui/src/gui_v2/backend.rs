@@ -59,6 +59,15 @@ pub(super) struct Preferences {
     /// pass. Off unless switched on; the default is not written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_identify_remote: bool,
+    /// The person's standing setting to read games in local archive
+    /// collections (archive mounts proven to serve archives on local
+    /// storage) in background identification and in checks of many games.
+    /// On unless switched off; the default is not written.
+    #[serde(
+        default = "default_auto_identify",
+        skip_serializing_if = "is_default_auto_identify"
+    )]
+    pub auto_identify_local_archives: bool,
     /// Games that finish arriving in a game folder while EmuWiz is open are
     /// listed. Off unless switched on; the default is not written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -132,6 +141,7 @@ impl Default for Preferences {
             amiga_display: Default::default(),
             auto_identify: true,
             auto_identify_remote: false,
+            auto_identify_local_archives: true,
             list_new_games: false,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),

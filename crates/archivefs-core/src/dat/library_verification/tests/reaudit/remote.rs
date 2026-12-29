@@ -4,6 +4,7 @@
 //! mount of a local synthetic archive where Ratarmount is installed.
 use super::first_matching::{inputs_for, plan_with, run_with};
 use super::*;
+use crate::dat::archive_mounts::ArchiveMounts;
 use crate::dat::reaudit::{
     FirstMatchPlan, FirstMatchScope, FirstMatchWait, plan_first_matching_in, plan_reaudit_for_game,
     plan_reaudit_with_remote,
@@ -25,6 +26,7 @@ struct World {
 impl Drop for World {
     fn drop(&mut self) {
         FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+        set_archive_mounts(None);
         if self.mounted {
             let _ = std::process::Command::new("fusermount3")
                 .args(["-u", "-z"])
@@ -35,6 +37,38 @@ impl Drop for World {
 }
 
 const BYTES: u64 = 2 * "synthetic tape number 0001".len() as u64;
+
+/// The archive mounts previews see on this thread (`None`: the real ones).
+fn set_archive_mounts(mounts: Option<ArchiveMounts>) {
+    crate::dat::library_verification::ARCHIVE_MOUNTS_OVERRIDE
+        .with(|hook| *hook.borrow_mut() = mounts);
+}
+
+/// `point` as an archive mount serving `backing`, whose own filesystem is
+/// `backing_fs` (`ext4`: a local archive), looked at once when `answers`.
+fn archive_mount(point: &Path, backing: &Path, backing_fs: &str, answers: bool) -> ArchiveMounts {
+    let parent = backing.parent().unwrap();
+    let info = format!(
+        "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n\
+         40 36 0:60 / {} rw - {backing_fs} backing rw\n\
+         41 36 0:61 / {} rw,nosuid,nodev - fuse FuseMount rw,user_id=1000\n",
+        parent.display(),
+        point.display(),
+    );
+    let processes = vec![vec![
+        "/usr/bin/python3".to_string(),
+        "/usr/local/bin/ratarmount".to_string(),
+        "-o".to_string(),
+        "allow_other".to_string(),
+        backing.display().to_string(),
+        point.display().to_string(),
+    ]];
+    let mut mounts = ArchiveMounts::parse_with(&info, &processes);
+    if answers {
+        mounts.probe(std::time::Duration::from_secs(3));
+    }
+    mounts
+}
 
 fn pretend_remote(remote: &Path) {
     let remote = remote.to_path_buf();
@@ -60,6 +94,10 @@ impl World {
             remote,
             mounted: false,
         };
+        // These tests are about storage EmuWiz may not read by itself: no
+        // mount here counts as a local archive collection unless a test says
+        // so (`as_local_archive`).
+        set_archive_mounts(Some(ArchiveMounts::default()));
         if fuse {
             w.mount()?;
         } else {
@@ -116,6 +154,26 @@ impl World {
     }
     fn path(&self, n: usize) -> PathBuf {
         self.remote.join(format!("g{n:04}.tap"))
+    }
+    /// The remote folder is an answering archive mount of a local archive.
+    fn as_local_archive(&self) {
+        set_archive_mounts(Some(archive_mount(
+            &self.remote,
+            &self.f.dir.path().join("games.zip"),
+            "ext4",
+            true,
+        )));
+    }
+    fn preview_scoped(&self, include_remote: bool, local_archives: bool) -> VerificationPreview {
+        preview_library_verification_scoped(
+            self.f.resolved(),
+            self.f.db.clone(),
+            "ZX Spectrum".into(),
+            None,
+            include_remote,
+            local_archives,
+        )
+        .unwrap()
     }
     /// How many remote games this process has read. A full read of a file
     /// on weak storage is always recorded, where mounts can be told apart.
@@ -653,4 +711,104 @@ fn several_results_of_a_remote_game_are_one_game() {
     assert_eq!(plan.remote_skipped(), counted(1, 10));
     let tally = plan.tally();
     assert_eq!((tally.skipped, tally.skipped_remote), (2, 2));
+}
+
+/// A local archive collection (an archive mount backed by a local archive,
+/// answering) is local work: a check of many games reads it unless the
+/// person switched that off, and then says exactly why it was skipped.
+#[test]
+fn local_archive_collections_are_read_unless_switched_off() {
+    let w = World::new(false).unwrap();
+    w.as_local_archive();
+    let preview = w.f.preview();
+    assert_eq!((preview.selected_games, preview.eligible_games), (3, 3));
+    assert_eq!(preview.local_archive_included, counted(2, BYTES));
+    assert_eq!(preview.local_archive_skipped, RemoteCount::default());
+    assert_eq!(preview.remote_included, RemoteCount::default());
+    assert_eq!(preview.remote_skipped, RemoteCount::default());
+    assert!(preview.exclusions.is_empty(), "{:?}", preview.exclusions);
+    let totals = w.execute(preview);
+    assert_eq!((totals.verified, totals.saved), (3, 3));
+    assert_eq!(
+        (totals.remote_skipped, totals.local_archive_skipped),
+        (0, 0)
+    );
+    assert_eq!(w.read(), expected_reads(2));
+
+    // Switched off: skipped with the switch named, not failed, not unmatched,
+    // and the saved results stay exactly as they were.
+    w.forget();
+    let before = w.f.dat_rows();
+    let preview = w.preview_scoped(false, false);
+    assert_eq!(preview.eligible_games, 1);
+    assert_eq!(preview.local_archive_skipped, counted(2, BYTES));
+    assert_eq!(preview.remote_skipped, counted(2, BYTES));
+    assert_eq!(preview.local_archive_included, RemoteCount::default());
+    assert!(
+        preview
+            .exclusions
+            .iter()
+            .all(|e| e.reason == LOCAL_ARCHIVE_NOT_READ)
+    );
+    assert!(LOCAL_ARCHIVE_NOT_READ.contains("Include games in local archive collections"));
+    let totals = w.execute(preview);
+    assert_eq!(
+        (
+            totals.verified,
+            totals.remote_skipped,
+            totals.local_archive_skipped
+        ),
+        (1, 2, 2)
+    );
+    assert_eq!((totals.no_match, totals.errors), (0, 0));
+    assert_eq!(w.f.dat_rows(), before);
+    assert_eq!(w.read(), 0);
+
+    // Confirming all remote storage includes them too.
+    let preview = w.preview_scoped(true, false);
+    assert_eq!(preview.eligible_games, 3);
+    assert_eq!(preview.local_archive_included, counted(2, BYTES));
+}
+
+/// Only an archive mount proven local and answering is local work. One whose
+/// archives sit on other FUSE or network storage, or that has not answered,
+/// stays remote: skipped by a check of many games, as before.
+#[test]
+fn an_archive_mount_not_proven_local_stays_remote() {
+    let w = World::new(false).unwrap();
+    let backing = w.f.dir.path().join("games.zip");
+    for (fs, answers) in [("fuse.rclone", true), ("nfs4", true), ("ext4", false)] {
+        set_archive_mounts(Some(archive_mount(&w.remote, &backing, fs, answers)));
+        let preview = w.f.preview();
+        assert_eq!(preview.eligible_games, 1, "{fs} answers={answers}");
+        assert_eq!(preview.remote_skipped, counted(2, BYTES));
+        assert_eq!(preview.local_archive_skipped, RemoteCount::default());
+        assert_eq!(preview.local_archive_included, RemoteCount::default());
+        assert!(
+            preview
+                .exclusions
+                .iter()
+                .all(|e| e.reason == REMOTE_NOT_READ)
+        );
+    }
+    assert_eq!(w.read(), 0);
+}
+
+/// On a real Ratarmount mount of a local archive (where FUSE is available),
+/// the system's own mounts are used: the games are read and verified by a
+/// check of many games, and the archive is never written.
+#[test]
+fn a_real_ratarmount_collection_of_a_local_archive_is_checked() {
+    let Some(w) = World::new(true) else {
+        return;
+    };
+    set_archive_mounts(None);
+    let archive = w.f.dir.path().join("games.zip");
+    let before = std::fs::read(&archive).unwrap();
+    let preview = w.f.preview();
+    assert_eq!(preview.eligible_games, 3, "{:?}", preview.exclusions);
+    assert_eq!(preview.local_archive_included.games, 2);
+    let totals = w.execute(preview);
+    assert_eq!(totals.verified, 3);
+    assert_eq!(std::fs::read(&archive).unwrap(), before);
 }
