@@ -210,6 +210,30 @@ pub(super) fn apply_steps(
     // The person pressed Apply on the preview shown: the
     // approval is for exactly those previews.
     let previews = rule_previews(rows, keep_title);
+    // Games that trade names with others are renamed first, all together; the
+    // rest is the request.
+    let (swaps, previews): (Vec<_>, Vec<_>) = previews
+        .into_iter()
+        .partition(|preview| preview.swap.is_some());
+    if previews.is_empty() {
+        let _running = match archivefs_core::dat::rename_apply::mark_transaction_live(
+            journal,
+            &new_request_id(),
+        ) {
+            Ok(guard) => guard,
+            Err(why) => {
+                return swaps
+                    .iter()
+                    .map(|preview| (preview.source.clone(), Err(format!("{PART_STOPPED}{why}"))))
+                    .collect();
+            }
+        };
+        let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control);
+        if let Some(line) = earlier.lines.first() {
+            let _ = followed.set(line.clone());
+        }
+        return earlier.done;
+    }
     let request = BulkRequest::new(new_request_id(), &previews);
     let refused = |why: String| {
         previews
@@ -229,12 +253,75 @@ pub(super) fn apply_steps(
             Ok(guard) => guard,
             Err(why) => return refused(why),
         };
+    let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control);
     let run = Run {
         id: request.id,
         parts_before: 0,
         games: previews.len(),
     };
-    apply_parts(db, previews, &run, chunk, journal, saves, control, followed)
+    apply_parts(
+        db, previews, &run, chunk, journal, saves, control, followed, earlier,
+    )
+}
+
+/// What an earlier part of a run already did: the games' results and what
+/// following them beside the games said.
+#[derive(Default)]
+pub(super) struct Earlier {
+    done: Vec<(std::path::PathBuf, Result<String, String>)>,
+    lines: Vec<String>,
+}
+
+/// The games that trade names, renamed together (see
+/// [`archivefs_core::dat::rom_organisation::swap_groups`]); their artwork
+/// follows after each batch, the lists beside them once at the end by where
+/// each game ended up.
+fn apply_swaps(
+    db: &archivefs_core::Database,
+    swaps: &[archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview],
+    chunk: usize,
+    journal: &std::path::Path,
+    saves: &archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations,
+    control: &PreviewControl,
+) -> Earlier {
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    if swaps.is_empty() {
+        return Earlier::default();
+    }
+    let refs: Vec<_> = swaps.iter().collect();
+    let mut lines = Vec::new();
+    control.steps.store(1, std::sync::atomic::Ordering::Relaxed);
+    let applied = archivefs_core::dat::rom_organisation::swap_groups::apply_rings(
+        &refs,
+        db,
+        journal,
+        saves,
+        chunk,
+        &control.cancel,
+        &mut |id| {
+            if let Some(line) = follow_renamed(journal, &[id], follow::FollowStage::Artwork) {
+                lines.push(line);
+            }
+        },
+    );
+    if !applied.net_moves.is_empty() {
+        let ids: Vec<&str> = applied.ids.iter().map(String::as_str).collect();
+        let home = (!cfg!(test)).then(follow::home_folder).flatten();
+        if let Some(line) = follow::follow_in_home_stage(
+            follow::FollowStage::Lists,
+            home.as_deref(),
+            journal,
+            &ids,
+            follow::FollowKind::Follow,
+            &applied.net_moves,
+        ) {
+            lines.push(line);
+        }
+    }
+    Earlier {
+        done: applied.results,
+        lines,
+    }
 }
 
 /// Which request the parts of a run belong to.
@@ -257,13 +344,15 @@ fn apply_parts(
     saves: &archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations,
     control: &PreviewControl,
     followed: &std::sync::OnceLock<String>,
+    earlier: Earlier,
 ) -> Vec<(std::path::PathBuf, Result<String, String>)> {
     use archivefs_core::dat::rom_organisation::game_rename::{ApprovalSurface, approve_preview};
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 
-    let mut done = Vec::with_capacity(previews.len());
+    let mut done = earlier.done;
+    done.reserve(previews.len());
     let mut applied = 0;
-    let mut lines = Vec::new();
+    let mut lines = earlier.lines;
     let mut followed_ids: Vec<String> = Vec::new();
     let steps = previews.len().div_ceil(chunk);
     control

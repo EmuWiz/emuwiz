@@ -240,7 +240,9 @@ pub(crate) fn is_shorter_than_it_says(row: &Path) -> bool {
     };
     if extension.eq_ignore_ascii_case("zip") {
         // Only reads the ZIP end-of-central-directory tail (no decompression or hashing).
-        return std::fs::File::open(row).is_ok_and(|file| zip::ZipArchive::new(file).is_err());
+        // One part of a ZIP in several cannot be opened alone and says nothing.
+        return !is_part_of_a_split_zip(row)
+            && std::fs::File::open(row).is_ok_and(|file| zip::ZipArchive::new(file).is_err());
     }
     if extension.eq_ignore_ascii_case("7z") {
         return is_truncated_7z(row, length);
@@ -261,6 +263,34 @@ pub(crate) fn is_shorter_than_it_says(row: &Path) -> bool {
         && first_block(row)
             .and_then(|block| stated_size(&block))
             .is_some_and(|stated| length < stated)
+}
+
+/// Whether `row` is the last part of a ZIP in several files (`.z01`, `.z02`,
+/// … `.zip`): another part is beside it, or its end says it is not the first.
+fn is_part_of_a_split_zip(row: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if ["z01", "Z01"]
+        .iter()
+        .any(|part| row.with_extension(part).exists())
+    {
+        return true;
+    }
+    // The end record is the last 22 bytes and a comment of at most 64 KiB.
+    let mut end = Vec::new();
+    let read = std::fs::File::open(row).and_then(|mut file| {
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(22 + 0xFFFF)))?;
+        file.take(22 + 0xFFFF).read_to_end(&mut end)
+    });
+    read.is_ok()
+        && end
+            .windows(22)
+            .rev()
+            .find(|record| record.starts_with(b"PK\x05\x06"))
+            .is_some_and(|record| {
+                let disk = u16::from_le_bytes([record[4], record[5]]);
+                disk != 0 && disk != u16::MAX
+            })
 }
 
 fn is_truncated_7z(row: &Path, length: u64) -> bool {
@@ -455,6 +485,31 @@ mod tests {
             std::fs::write(&path, whole).unwrap();
             assert!(!is_shorter_than_it_says(&path), "{name}");
         }
+    }
+
+    #[test]
+    fn a_zip_in_several_parts_is_not_judged_by_one_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("game.bin", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, &[7; 500]).unwrap();
+        let whole = zip.finish().unwrap().into_inner();
+        // The last part: its end record says it is the second disk.
+        let mut last = whole[whole.len() / 2..].to_vec();
+        let end = last.len() - 22;
+        last[end + 4] = 1;
+        let path = dir.path().join("Made Up.zip");
+        std::fs::write(&path, &last).unwrap();
+        assert!(!is_shorter_than_it_says(&path), "the first part is away");
+        std::fs::write(dir.path().join("Made Up.z01"), &whole[..50]).unwrap();
+        assert!(!is_shorter_than_it_says(&path));
+        // One that broke off is still not whole.
+        let broken = dir.path().join("Broken.zip");
+        std::fs::write(&broken, &whole[..whole.len() / 2]).unwrap();
+        assert!(is_shorter_than_it_says(&broken));
+        std::fs::write(&broken, &whole).unwrap();
+        assert!(!is_shorter_than_it_says(&broken));
     }
 
     #[test]

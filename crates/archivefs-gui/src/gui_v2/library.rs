@@ -346,6 +346,9 @@ pub(super) struct Game {
     /// The audited hashes behind that exact match, from the same current
     /// evidence. Only set alongside `dat_exact`.
     pub dat_exact_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
+    /// How many records are the same file as this one (itself included), set only on the one card
+    /// that stands for them. 0 when the file is in one place only.
+    pub copies: u32,
     /// The catalogue entries and the game's own checksum behind that exact
     /// match, also for a game inside an archive. Display and matching only.
     pub verified_content: Option<Box<VerifiedContent>>,
@@ -575,6 +578,7 @@ impl Game {
             dat_exact: None,
             verified_system: None,
             dat_exact_hashes: None,
+            copies: 0,
             verified_content: None,
             saved_hashes: None,
             dat_state: None,
@@ -910,6 +914,11 @@ pub(super) struct Library {
     /// each affects.
     pub(super) storage_findings: Vec<(FolderFinding, usize)>,
     pub(super) title_twins: std::collections::HashSet<i64>,
+    /// The card that stands for records proven to be the same file, and all of those records
+    /// (itself first). Nothing is merged in the database; every record keeps its own detail view.
+    pub(super) copy_group: HashMap<i64, Vec<i64>>,
+    /// Each other record of such a group, and the card that stands for it.
+    pub(super) copy_of: HashMap<i64, i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
     pub attention: usize,
@@ -1090,6 +1099,8 @@ impl Library {
         self.by_id = by_id;
         self.by_platform = by_platform;
         self.title_twins = title_twins;
+        self.copy_group.clear();
+        self.copy_of.clear();
         self.platforms = platforms;
         self.platform_sources = platform_sources;
         self.attention = attention;
@@ -1380,6 +1391,37 @@ impl Library {
             .cloned()
             .collect()
     }
+    /// Groups records of one system that are provably the same file (exact catalogue match: same
+    /// SHA-1 and size), so the list shows one card for them. A record that is missing, another
+    /// release, a pack of other contents or a record without an exact match is never grouped.
+    pub(super) fn group_identical_copies(&mut self) {
+        let groups = identical_copy_groups(&self.games);
+        self.copy_group.clear();
+        self.copy_of.clear();
+        for game in &mut self.games {
+            game.copies = 0;
+        }
+        for members in groups {
+            let lead = members[0];
+            for &other in &members[1..] {
+                self.copy_of.insert(other, lead);
+            }
+            if let Some(&index) = self.by_id.get(&lead) {
+                self.games[index].copies = members.len() as u32;
+            }
+            self.copy_group.insert(lead, members);
+        }
+    }
+    /// Where each copy of a game is, in words: "in the folder" or "in the collection".
+    pub(super) fn copy_places(&self, lead: i64) -> Vec<(i64, &'static str)> {
+        self.copy_group
+            .get(&lead)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.by_id.get(id).map(|&index| (*id, &self.games[index])))
+            .map(|(id, game)| (id, copy_place(game)))
+            .collect()
+    }
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
     }
@@ -1537,6 +1579,7 @@ impl Library {
         let words: Vec<&str> = needle.split_whitespace().collect();
         let matches = |game: &Game| {
             filter.admits_before_check(game)
+                && !self.copy_of.contains_key(&game.archive.id)
                 && (!filter.installed_only || game.is_installed_game())
                 && (filter.shows_missing() || !game.may_be_missing())
                 && (!filter.unverified_only || !game.identified)
@@ -2017,11 +2060,47 @@ impl Library {
     }
 }
 
+/// Records of one system that are the same file, each group sorted with the lead first (the lowest
+/// id, so the loose file that was catalogued first stands for the rest).
+pub(super) fn identical_copy_groups(games: &[Game]) -> Vec<Vec<i64>> {
+    let mut by_file: HashMap<(String, String, u64), Vec<i64>> = HashMap::new();
+    for game in games.iter().filter(|game| !game.may_be_missing()) {
+        if let Some((sha1, size)) =
+            super::media_sources::exact_file_key(game.dat_exact_hashes.as_ref())
+        {
+            by_file
+                .entry((game.platform.clone(), sha1, size))
+                .or_default()
+                .push(game.archive.id);
+        }
+    }
+    let mut groups: Vec<Vec<i64>> = by_file
+        .into_values()
+        .filter(|ids| ids.len() > 1)
+        .map(|mut ids| {
+            ids.sort_unstable();
+            ids
+        })
+        .collect();
+    groups.sort_unstable();
+    groups
+}
+
+/// "in the collection" for a file inside a mounted collection, otherwise "in the folder".
+fn copy_place(game: &Game) -> &'static str {
+    let path = game.archive.absolute_path.to_string_lossy().to_lowercase();
+    if path.contains("/ratarmount/") || game.archive.archive_kind.contains("mount") {
+        "in the collection"
+    } else {
+        "in the folder"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Game, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION, VerificationCounts,
-        canonical_platform_name,
+        Filter, Game, Library, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION,
+        VerificationCounts, canonical_platform_name, identical_copy_groups,
     };
     use archivefs_core::PersistedArchive;
 
@@ -2147,6 +2226,103 @@ mod tests {
             last_verified_missing_at: None,
             identity_report: None,
         }
+    }
+
+    /// The record shapes of "007 - NightFire (NA)" on GBA, as fixture data: the loose file and the
+    /// same ROM inside a mounted collection (one exact match), a record of a removed folder marked
+    /// missing, a different release, and the same title on another system.
+    #[test]
+    fn the_loose_file_and_the_same_rom_in_a_collection_are_one_card_with_two_copies() {
+        use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+        let exact = |sha1: &str| LibraryItemHashes {
+            size_bytes: Some(8_388_608),
+            sha1: Some(sha1.into()),
+            ..Default::default()
+        };
+        let game = |id, path: &str, platform: &str, sha1: Option<&str>, missing: bool| {
+            let mut archive = fixture_archive();
+            archive.id = id;
+            archive.absolute_path = path.into();
+            archive.platform = Some(platform.into());
+            archive.last_verified_missing_at = missing.then(|| "2026-08-29T22:12:51Z".into());
+            let mut game = Game::from_archive(archive);
+            game.dat_exact_hashes = sha1.map(exact);
+            game
+        };
+        let nightfire = "f4363923181b71448ddd6e28ac72d30b3ecfc019";
+        let japan = "0123456789abcdef0123456789abcdef01234567";
+        let games = vec![
+            game(
+                1,
+                "/g/gba/007 - NightFire (NA).gba",
+                "Game Boy Advance",
+                Some(nightfire),
+                false,
+            ),
+            game(
+                2,
+                "/g/gba/ratarmount/Collection/007 - NightFire (NA).gba",
+                "Game Boy Advance",
+                Some(nightfire),
+                false,
+            ),
+            game(
+                3,
+                "/g/old/007 - NightFire (NA).gba",
+                "Game Boy Advance",
+                Some(nightfire),
+                true,
+            ),
+            game(
+                4,
+                "/g/gba/007 - NightFire (Japan).gba",
+                "Game Boy Advance",
+                Some(japan),
+                false,
+            ),
+            game(
+                5,
+                "/g/ngc/007 - Nightfire (USA).rvz",
+                "GameCube",
+                Some(nightfire),
+                false,
+            ),
+            game(
+                6,
+                "/g/gba/James Bond 007 - Nightfire # GBA.zip",
+                "Game Boy Advance",
+                None,
+                false,
+            ),
+        ];
+        assert_eq!(identical_copy_groups(&games), vec![vec![1, 2]]);
+        let mut library = Library {
+            by_id: games
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (g.archive.id, i))
+                .collect(),
+            games,
+            ..Library::default()
+        };
+        library.group_identical_copies();
+        assert_eq!(library.copy_of.get(&2), Some(&1));
+        assert_eq!(library.games[0].copies, 2);
+        assert_eq!(
+            library.copy_places(1),
+            vec![(1, "in the folder"), (2, "in the collection")]
+        );
+        let listed = library.filter(&Filter::default());
+        let ids: Vec<i64> = listed
+            .iter()
+            .map(|&i| library.games[i].archive.id)
+            .collect();
+        assert!(ids.contains(&1) && !ids.contains(&2), "{ids:?}");
+        assert!(ids.contains(&4) && ids.contains(&5) && ids.contains(&6));
+        assert!(
+            library.by_id.contains_key(&2),
+            "the second copy keeps its own page"
+        );
     }
 
     #[test]

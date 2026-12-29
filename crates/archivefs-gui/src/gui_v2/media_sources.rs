@@ -16,7 +16,7 @@ use sparse::{base_metadata, provider_status};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -488,17 +488,23 @@ impl MediaIndex {
         }
     }
     pub fn discover(library: &Library) -> Self {
-        Self::discover_impl(library, false)
+        Self::discover_until(library, &AtomicBool::new(false))
+    }
+
+    /// [`Self::discover`] that ends early, incomplete, once `stop` is set:
+    /// the library was read again and this answer is no longer wanted.
+    pub(super) fn discover_until(library: &Library, stop: &AtomicBool) -> Self {
+        Self::discover_impl(library, false, stop)
     }
 
     /// Same result as [`Self::discover`], plus the provider-side near-miss
     /// statistics used by the developer report (extra work, never on the GUI's
     /// normal indexing path).
     pub fn discover_with_stats(library: &Library) -> Self {
-        Self::discover_impl(library, true)
+        Self::discover_impl(library, true, &AtomicBool::new(false))
     }
 
-    fn discover_impl(library: &Library, collect_stats: bool) -> Self {
+    fn discover_impl(library: &Library, collect_stats: bool, stop: &AtomicBool) -> Self {
         let start = Instant::now();
         let mut index = Self::default();
         log::debug!(
@@ -732,11 +738,13 @@ impl MediaIndex {
         // Preparing artwork goes through every game of the library: while a
         // person is at the window it works at a quarter of its pace, in the
         // gaps between small steps, and at full pace by itself otherwise.
-        let never = std::sync::atomic::AtomicBool::new(false);
         let mut since = Instant::now();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
-                archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, &never);
+                archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return index;
+                }
             }
             let id = game.archive.id;
             let path = &game.archive.absolute_path;

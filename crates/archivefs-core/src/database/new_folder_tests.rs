@@ -502,3 +502,58 @@ fn completed_downloads_arriving_while_closed_are_detected_on_startup() {
     );
     assert_eq!(f.rows().len(), 3);
 }
+
+#[test]
+fn a_later_start_lists_only_what_changed_since() {
+    use crate::folder_watch::{FolderWatch, WatchMemory};
+    use std::time::{Duration, Instant};
+
+    let f = Fixture::new(&[("games", true)]);
+    f.finished("games/snes/Old");
+    f.finished("games/gba/Old");
+    f.scan("games");
+    let start = || {
+        let games = f.root.join("games");
+        let memory = WatchMemory::beside(&f.database);
+        let watch =
+            FolderWatch::start_remembering(move || vec![games], Some(memory), || {}).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !watch.report().started && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        watch
+    };
+    // The first start finishes a look; whatever it had to list, it has.
+    let watch = start();
+    if let Some((paths, busy)) = watch.take_ready() {
+        let unchanged = watch.unchanged_at_start().unwrap();
+        let found =
+            list_arrivals_at_start(&f.config, &f.database, &paths, &busy, &unchanged).unwrap();
+        assert!(found.added.is_empty(), "{found:?}");
+        watch.listed(&found);
+    }
+    let record = f.root.join("watched-folders-v1.json");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !record.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(watch);
+
+    let new = f.finished("games/snes/New");
+    let watch = start();
+    let (paths, busy) = watch.take_ready().expect("a game arrived");
+    assert_eq!(
+        paths,
+        [f.root.join("games/snes"), f.root.join("games/snes/New")]
+    );
+    let unchanged = watch.unchanged_at_start().unwrap();
+    assert_eq!(unchanged, [f.root.join("games/snes/Old")]);
+    let found = list_arrivals_at_start(&f.config, &f.database, &paths, &busy, &unchanged).unwrap();
+    assert_eq!(found.added, [new]);
+    assert!(found.updated.is_empty() && found.gone == 0, "{found:?}");
+    assert_eq!(
+        counts(&f),
+        (3, 0),
+        "the games not looked at stay as they are"
+    );
+}
