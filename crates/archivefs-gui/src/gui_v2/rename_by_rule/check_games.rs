@@ -719,6 +719,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy:
 /// The systems whose games a finished check could not name because no
 /// installed catalogue covers them, in the words a person uses.
 pub(super) fn systems_without_catalogue(state: &RuleState) -> Vec<String> {
+    let name = format!(
+        "systems-without-catalogue:{}:{}:{}",
+        state.no_catalogue_for.len(),
+        state.needed_lists.len(),
+        state.platforms.len()
+    );
+    state.memoised(name, || systems_without_catalogue_now(state))
+}
+
+fn systems_without_catalogue_now(state: &RuleState) -> Vec<String> {
     let from_check = state.shown_summary().into_iter().flat_map(|summary| {
         summary
             .per_game
@@ -808,7 +818,17 @@ pub(super) const TIDY_SENTENCE: &str = "Without a catalogue EmuWiz cannot give t
 /// A check already found that these games' system has no catalogue: checking
 /// again would say the same, so the page offers the way to get one instead.
 pub(super) fn needs_a_catalogue(state: &RuleState) -> bool {
-    state_has_needs_catalogue(state) || known_without_catalogue(state)
+    // Asked several times a frame, and each time looked through every game.
+    let name = format!(
+        "needs-a-catalogue:{}:{}:{}:{}",
+        state.no_catalogue_for.len(),
+        state.needed_lists.len(),
+        state.unusable_lists.len(),
+        state.platforms.len()
+    );
+    state.memoised(name, || {
+        state_has_needs_catalogue(state) || known_without_catalogue(state)
+    })
 }
 
 /// A catalogue has already named this game: a saved check offers its name

@@ -494,24 +494,34 @@ pub(super) const OWN_TITLE_HOVER: &str =
 
 /// The toolbar button, the typing box and the confirmation.
 pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
-    let count = pending(
-        &state.rows,
-        &state.excluded,
+    // Two passes over every game, each frame: kept while nothing they read changed.
+    let state_name = format!(
+        "{:?}:{}",
         state.effective_kind(),
-        &state.titles,
-    )
-    .len();
-    let suggested: Vec<PathBuf> = state
-        .rows
-        .iter()
-        .filter(|row| {
-            inside_collection_archive(&row.source)
-                && !state.titles.accepted.contains(&row.source)
-                && new_title(row, state.effective_kind(), &state.titles).is_none()
-                && suggestion(row).is_some()
-        })
-        .map(|row| row.source.clone())
-        .collect();
+        state.titles.accepted.len()
+    );
+    let count = state.memoised(format!("titles-pending:{state_name}"), || {
+        pending(
+            &state.rows,
+            &state.excluded,
+            state.effective_kind(),
+            &state.titles,
+        )
+        .len()
+    });
+    let suggested: Vec<PathBuf> = state.memoised(format!("titles-suggested:{state_name}"), || {
+        state
+            .rows
+            .iter()
+            .filter(|row| {
+                inside_collection_archive(&row.source)
+                    && !state.titles.accepted.contains(&row.source)
+                    && new_title(row, state.effective_kind(), &state.titles).is_none()
+                    && suggestion(row).is_some()
+            })
+            .map(|row| row.source.clone())
+            .collect()
+    });
     if !suggested.is_empty()
         && ui
             .add_enabled(
