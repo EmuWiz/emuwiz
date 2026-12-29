@@ -40,9 +40,16 @@ pub(super) const HEADING: &str = "New in dev.10.8";
 /// builds' lines do.
 pub(super) fn dev108_lines() -> &'static [&'static str] {
     &[
-        "The window title, About and the command-line version now name the exact revision and its commit, for example dev.10.8-r10, instead of only the package version. This is built and tested, but was not yet seen in a window.",
-        "Identify my games on Organise Library now appears in Activity as Identifying your games while it runs, and Identify Games no longer counts every game again on each redraw. This is built and tested, but was not yet seen in a window.",
-        "Sources & Providers has its own entry in the sidebar. This is built and tested, but was not yet seen in a window.",
+        "Renaming a large list, such as ZX Spectrum, previews, renames and undoes without the window stalling, and the check before a rename takes about a second instead of over a minute.",
+        "Provider keys can be saved and are kept after a restart, also when your home folder holds a leftover Git folder.",
+        "Sources & Providers has its own entry in the sidebar.",
+        "New games placed in a watched folder are listed by themselves when List new games by themselves is on. It is off by default.",
+        "CD32 games are counted under CD32 from the first look.",
+        "A busy drive now reads not answering, never not connected.",
+        "A package that is not installed has no Play button, and PSP packages are listed as PSP.",
+        "Amiga IPF disks start with the plugin installed from the window. The A500+ model set is needed.",
+        "The window title, About and the command-line version now name the exact revision and its commit, for example dev.10.8-r10. This is built and tested, but was not yet seen in a window.",
+        "Identify my games on Organise Library now appears in Activity while it runs. This is built and tested, but was not yet seen in a window.",
     ]
 }
 
