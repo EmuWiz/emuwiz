@@ -129,12 +129,11 @@ impl DatSaveResult {
                  state is kept (earlier steps may have completed). Try again in a moment."
             )
         } else {
-            // The real cause on the result line itself, not only in the
-            // technical details.
-            let shown: String = self.display_detail(&cause).chars().take(300).collect();
+            // The real cause is in the technical details (it can name private
+            // locations, so it is not repeated on the result line).
             format!(
-                "DAT results could not be fully saved ({stage}): {shown} Earlier save steps may \
-                 have completed; the last saved catalogue state is kept. Check the catalogue \
+                "DAT results could not be fully saved ({stage}). Earlier save steps may have \
+                 completed; the last saved catalogue state is kept. Check the catalogue \
                  database is available and writable, then run this operation again."
             )
         };
