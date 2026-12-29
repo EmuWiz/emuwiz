@@ -264,20 +264,19 @@ impl App {
             .filter(|record| bulk.receipts.contains(&record.transaction.transaction_id))
             .filter(|record| record.transaction.entries.iter().any(needs_restore))
             .count();
-        if aside > 0 {
-            if ui
+        if aside > 0
+            && ui
                 .add_enabled(
                     self.undo_job.is_none() && self.repair_job.is_none(),
                     egui::Button::new(format!("Put the last selection back ({aside} groups)")),
                 )
                 .on_hover_text("Undoes each of those moves, one after another")
                 .clicked()
-            {
-                let bulk = &mut self.duplicate_review.bulk;
-                bulk.trying = None;
-                bulk.putting_back = bulk.receipts.iter().cloned().collect();
-                self.put_back_next();
-            }
+        {
+            let bulk = &mut self.duplicate_review.bulk;
+            bulk.trying = None;
+            bulk.putting_back = bulk.receipts.iter().cloned().collect();
+            self.put_back_next();
         }
     }
 
