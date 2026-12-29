@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::archive_mounts::ArchiveMounts;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, KEEPS_ITS_NAME_ROW, NAME_OPEN,
-    NO_VERIFIED_NAME, RuleRow,
+    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NAME_OPEN, NO_VERIFIED_NAME, RuleRow,
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
@@ -99,12 +98,8 @@ pub(super) fn title_only_reason(path: &Path) -> &'static str {
         why
     } else if inside_collection_archive(path) {
         IN_COLLECTION_ARCHIVE
-    } else if archivefs_core::dat::rename_policy::keeps_its_name_by_name(path)
-        == Some(archivefs_core::dat::rename_policy::FIXED_NAME_WHY)
-    {
-        names_folder_row()
     } else {
-        KEEPS_ITS_NAME_ROW
+        archivefs_core::dat::rom_organisation::name_sources::kept_name_row(path)
     }
 }
 

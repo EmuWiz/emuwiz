@@ -388,6 +388,21 @@ pub const SCUMMVM_FILES_ROW: &str =
 /// folder): emulators find it by its layout, and only files are renamed.
 pub const FOLDER_GAME_ROW: &str = "A game kept as a folder: emulators find it by the folder's layout, so EmuWiz changes the title it is shown with, not the folder or its files";
 
+/// One part of a package that comes in several files: none is renamed alone.
+pub const SPLIT_PACKAGE_ROW: &str = "One part of a package that comes in several files: they are only found together by their names, so EmuWiz changes the title it is shown with, not the files";
+
+/// Why the file at `path` keeps its name, as a row says it, for a name the
+/// naming policy holds.
+#[must_use]
+pub fn kept_name_row(path: &std::path::Path) -> &'static str {
+    use crate::dat::rename_policy as policy;
+    match policy::keeps_its_name_by_name(path) {
+        Some(why) if why == policy::FIXED_NAME_WHY => FOLDER_GAME_ROW,
+        Some(why) if why == policy::SPLIT_PACKAGE_WHY => SPLIT_PACKAGE_ROW,
+        _ => KEEPS_ITS_NAME_ROW,
+    }
+}
+
 /// Whether a row's reason says that the file simply keeps its name: nothing is
 /// wrong with it, nothing is waited for, and no check would change that.
 pub fn keeps_its_file_name(why: &str) -> bool {
@@ -399,6 +414,7 @@ pub fn keeps_its_file_name(why: &str) -> bool {
         SCUMMVM_NAME_MATCH_ROW,
         SCUMMVM_FILES_ROW,
         FOLDER_GAME_ROW,
+        SPLIT_PACKAGE_ROW,
         crate::database::SOFTWARE_LIST_NAMES_NO_FILE,
     ]
     .contains(&why)
@@ -937,12 +953,8 @@ fn preview_by_rule_streaming_inner(
                     if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..]))
                     {
                         ARCADE_KEEPS_ITS_NAME_ROW
-                    } else if crate::dat::rename_policy::keeps_its_name_by_name(&game.path)
-                        == Some(crate::dat::rename_policy::FIXED_NAME_WHY)
-                    {
-                        FOLDER_GAME_ROW
                     } else {
-                        KEEPS_ITS_NAME_ROW
+                        kept_name_row(&game.path)
                     };
                 (Some(candidate), Err(why.into()))
             }

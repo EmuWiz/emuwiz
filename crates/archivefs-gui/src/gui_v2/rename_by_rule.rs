@@ -3634,6 +3634,11 @@ mod tests {
         row.source = "/library/xbox/Made Up Game/default.xbe".into();
         titles::hold_back_file_rename(&mut row);
         assert_eq!(row.preview.unwrap_err(), names::FOLDER_GAME_ROW);
+        // So does one part of a package that comes in several files.
+        let mut row = synthetic_row(1, Vec::new());
+        row.source = "/library/ps4/UP0000-CUSA00000_00-MADEUPGAME000000-A0100-V0100_1.pkg".into();
+        titles::hold_back_file_rename(&mut row);
+        assert_eq!(row.preview.unwrap_err(), names::SPLIT_PACKAGE_ROW);
     }
 
     /// Verified games whose catalogue names no files keep their names: that is
