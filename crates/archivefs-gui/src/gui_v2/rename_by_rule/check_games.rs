@@ -22,6 +22,8 @@ use crate::ui::page_kit;
 pub(super) struct Summary {
     pub asked: usize,
     pub verified: usize,
+    /// Of the verified games, those whose saved check was current: not read.
+    pub already_current: usize,
     /// Of those, the discs whose content matches exactly and only the cue
     /// sheet differs.
     pub cue_sheet_differs: usize,
@@ -101,8 +103,30 @@ impl Summary {
     /// One plain sentence for the page.
     pub fn line(&self) -> String {
         let mut parts = Vec::new();
+        // Everything asked was checked before: nothing was read, and the line
+        // says so instead of inviting another press.
+        if self.asked > 0 && self.already_current == self.asked && self.verified == self.asked {
+            let head = if self.stopped { "Stopped. " } else { "" };
+            return if self.asked == 1 {
+                format!("{head}This game is already checked; nothing to read.")
+            } else {
+                format!(
+                    "{head}All {} are already checked; nothing to read.",
+                    self.asked
+                )
+            };
+        }
         if self.verified > 0 {
-            parts.push(format!("{} checked and named", games(self.verified)));
+            let new = self.verified.saturating_sub(self.already_current);
+            if new > 0 {
+                parts.push(format!("{} checked and named", games(new)));
+            }
+            if self.already_current > 0 {
+                parts.push(format!(
+                    "{} already checked and not read again",
+                    games(self.already_current)
+                ));
+            }
         }
         if self.cue_sheet_differs > 0 {
             parts.push(format!(
@@ -171,6 +195,12 @@ pub(super) struct CheckGames {
     /// What every check on this page found for each game that is still not
     /// named, so a later check of other games does not lose it.
     outcomes: std::collections::HashMap<PathBuf, GameOutcome>,
+    /// The start's count has not yet carried the saved checks over to the
+    /// installed lists: games may look unchecked only because their results
+    /// still wait under an older list id. Nothing is offered meanwhile.
+    carrying_over: bool,
+    /// Results just moved to other list ids and the rows have not followed yet.
+    settling: bool,
 }
 
 /// The selection a check was made for: the games on the page, as a set.
@@ -291,6 +321,23 @@ impl CheckGames {
         self.outcomes.get(path)
     }
 
+    /// The window says whether the start still carries earlier checks over.
+    pub fn set_carrying_over(&mut self, carrying: bool) -> bool {
+        std::mem::replace(&mut self.carrying_over, carrying) != carrying
+    }
+
+    pub fn set_settling(&mut self, settling: bool) {
+        self.settling = settling;
+    }
+
+    pub fn settling(&self) -> bool {
+        self.settling
+    }
+
+    pub fn carrying_over(&self) -> bool {
+        self.carrying_over || self.settling
+    }
+
     /// The last check read this game and found a firm answer (no entry
     /// matches, or several do). Checking it again would say the same until a
     /// catalogue changes, so it is not offered again; games that could not be
@@ -400,6 +447,21 @@ pub(super) fn unchecked_paths(
     excluded: &std::collections::HashSet<PathBuf>,
     checks: &CheckGames,
 ) -> Vec<PathBuf> {
+    // Not before the start has carried the earlier checks over: a check now
+    // could only repeat work that is saved.
+    if checks.carrying_over || checks.settling {
+        return Vec::new();
+    }
+    unchecked_paths_whenever(rows, excluded, checks)
+}
+
+/// [`unchecked_paths`] whether or not the earlier checks are still being
+/// carried over: what would be offered afterwards.
+pub(super) fn unchecked_paths_whenever(
+    rows: &[RuleRow],
+    excluded: &std::collections::HashSet<PathBuf>,
+    checks: &CheckGames,
+) -> Vec<PathBuf> {
     rows.iter()
         .filter(|row| {
             !excluded.contains(&row.source)
@@ -505,6 +567,7 @@ fn check_now(
         &progress,
     )?;
     summary.stopped = result.stopped;
+    summary.already_current = result.already_current;
     summary.cue_sheet_differs = ids
         .iter()
         .filter_map(|(_, id)| *id)
@@ -561,6 +624,9 @@ pub(super) fn advance_done(
         _ => {}
     }
 }
+
+/// What Mr Wizzy says while the start carries the earlier checks over.
+pub(super) const CARRYING_OVER: &str = "Carrying your earlier checks over\u{2026} the games will show their catalogue names in a moment; there is nothing to check yet.";
 
 /// What Mr Wizzy says when games wait for a check, in plain words.
 pub(super) fn wizzy_line(unchecked: usize, platform: Option<&str>) -> String {
@@ -985,6 +1051,64 @@ mod tests {
         assert_eq!(
             left,
             vec![PathBuf::from("/g/b.gbc"), PathBuf::from("/g/c.gbc")]
+        );
+    }
+
+    /// While the start carries the earlier checks over, the games only look
+    /// unchecked (their results wait under an older list id): none is offered,
+    /// and Mr Wizzy says what is happening instead of advising a check.
+    #[test]
+    fn nothing_is_offered_while_the_earlier_checks_are_carried_over() {
+        let row = |name: &str| RuleRow {
+            source: PathBuf::from(name),
+            title: name.into(),
+            current: name.into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err(NO_VERIFIED_NAME.into()),
+        };
+        let rows = vec![row("/g/a.tap"), row("/g/b.tap")];
+        let none = std::collections::HashSet::new();
+        let mut checks = CheckGames::default();
+        checks.set_carrying_over(true);
+        assert!(unchecked_paths(&rows, &none, &checks).is_empty());
+        assert_eq!(unchecked_paths_whenever(&rows, &none, &checks).len(), 2);
+        assert!(CARRYING_OVER.starts_with("Carrying your earlier checks over"));
+        // Once the start has reported, the same games are offered as before,
+        // but not while the rows have yet to follow results that moved.
+        assert!(checks.set_carrying_over(false), "a change is reported");
+        assert!(
+            !checks.set_carrying_over(false),
+            "no change, nothing to say"
+        );
+        checks.set_settling(true);
+        assert!(unchecked_paths(&rows, &none, &checks).is_empty());
+        assert!(checks.carrying_over());
+        checks.set_settling(false);
+        assert_eq!(unchecked_paths(&rows, &none, &checks).len(), 2);
+    }
+
+    /// Games a check finds already checked are not read, and the line says so
+    /// instead of a count that invites another press.
+    #[test]
+    fn a_check_that_finds_everything_already_checked_says_nothing_was_read() {
+        let all = Summary {
+            asked: 5,
+            verified: 5,
+            already_current: 5,
+            ..Default::default()
+        };
+        assert_eq!(all.line(), "All 5 are already checked; nothing to read.");
+        let some = Summary {
+            asked: 5,
+            verified: 5,
+            already_current: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            some.line(),
+            "2 games checked and named; 3 games already checked and not read again."
         );
     }
 

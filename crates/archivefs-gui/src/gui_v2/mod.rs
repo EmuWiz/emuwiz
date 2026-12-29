@@ -5068,6 +5068,18 @@ impl eframe::App for App {
         if self.auto_identify.take_set_saved() || reload_library {
             self.rename_rule.saved_checks_changed();
         }
+        // Results moved to the installed lists: the rows are made again from
+        // them, and no check is offered until that has happened.
+        if self.auto_identify.take_results_moved() {
+            self.rename_rule.hold_checks_until_rows_follow();
+        }
+        // Until the start has carried the earlier checks over, a check would
+        // only repeat saved work: none is offered.
+        let carrying = self.auto_identify.carrying_over();
+        if self.rename_rule.set_carrying_over(carrying) {
+            // The line that says so goes away at once, not at the next input.
+            ui.ctx().request_repaint();
+        }
 
         if self.library_reload_due(reload_library) {
             self.load(false);

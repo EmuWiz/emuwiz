@@ -1275,14 +1275,12 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
             max_bytes,
         )
     });
-    if let Some(key) = key
-        && let Some((cached, digest)) = HASH_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-        && *cached == key
-    {
-        return Ok(digest.clone());
+    if let Some(key) = key {
+        let cache = HASH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        match cache.get(path) {
+            Some((cached, digest)) if *cached == key => return Ok(digest.clone()),
+            other => note_list_read(path, key, other.map(|(cached, _)| *cached)),
+        }
     }
     #[cfg(test)]
     READS
@@ -1334,6 +1332,66 @@ pub(crate) fn bounded_sha256(path: &Path, max_bytes: u64) -> Result<String, Cata
 }
 
 type HashKey = (u64, u64, u64, i64, i64, i64, i64, u64);
+
+/// Lists that had to be read to be hashed since the last [`take_list_reads`]:
+/// how many, how many bytes, why, and the first few file names. A list is only
+/// read when its saved digest is missing or no longer fits the file, and the
+/// log says which, so a slow start can be told from a slow disk.
+#[derive(Default)]
+pub(crate) struct ListReads {
+    pub count: u64,
+    pub bytes: u64,
+    /// Counts by reason: not saved, device, inode, size, modified, changed, limit.
+    pub why: [u64; 7],
+    pub first: Vec<String>,
+}
+
+static LIST_READS: std::sync::LazyLock<std::sync::Mutex<ListReads>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Why a list had to be read: an index into [`ListReads::why`].
+fn why_read(now: HashKey, saved: Option<HashKey>) -> usize {
+    match saved {
+        None => 0,
+        Some(then) if then.0 != now.0 => 1,
+        Some(then) if then.1 != now.1 => 2,
+        Some(then) if then.2 != now.2 => 3,
+        Some(then) if (then.3, then.4) != (now.3, now.4) => 4,
+        Some(then) if (then.5, then.6) != (now.5, now.6) => 5,
+        Some(_) => 6,
+    }
+}
+
+fn note_list_read(path: &Path, now: HashKey, saved: Option<HashKey>) {
+    let why = why_read(now, saved);
+    let mut reads = LIST_READS.lock().unwrap_or_else(|e| e.into_inner());
+    reads.count += 1;
+    reads.bytes += now.2;
+    reads.why[why] += 1;
+    if reads.first.len() < 3 {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        reads.first.push(name.unwrap_or_default());
+    }
+}
+
+/// What was read to be hashed since the last call, as one plain log line;
+/// `None` when every list's digest was already known.
+pub(crate) fn take_list_reads() -> Option<String> {
+    let reads = std::mem::take(&mut *LIST_READS.lock().unwrap_or_else(|e| e.into_inner()));
+    (reads.count > 0).then(|| {
+        let [unsaved, device, inode, size, modified, changed, limit] = reads.why;
+        format!(
+            "{} lists read to be hashed ({} MB): not saved {unsaved}, other device {device}, \
+             other inode {inode}, other size {size}, other modified time {modified}, other \
+             change time {changed}, other size limit {limit}; first: {}",
+            reads.count,
+            reads.bytes >> 20,
+            reads.first.join(", ")
+        )
+    })
+}
 
 /// Far more than any installed set (one published pack alone holds over 3,000):
 /// a set that did not fit would be hashed again for every list of it. A few
@@ -1825,5 +1883,22 @@ mod hash_cache_tests {
         )
         .unwrap();
         assert!(load_digests_from(&file).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod why_a_list_was_read_tests {
+    use super::*;
+
+    #[test]
+    fn the_reason_is_the_first_part_of_the_key_that_differs() {
+        let key: HashKey = (1, 2, 3, 4, 5, 6, 7, 8);
+        assert_eq!(why_read(key, None), 0);
+        assert_eq!(why_read(key, Some((9, 2, 3, 4, 5, 6, 7, 8))), 1);
+        assert_eq!(why_read(key, Some((1, 9, 3, 4, 5, 6, 7, 8))), 2);
+        assert_eq!(why_read(key, Some((1, 2, 9, 4, 5, 6, 7, 8))), 3);
+        assert_eq!(why_read(key, Some((1, 2, 3, 9, 5, 6, 7, 8))), 4);
+        assert_eq!(why_read(key, Some((1, 2, 3, 4, 5, 9, 7, 8))), 5);
+        assert_eq!(why_read(key, Some((1, 2, 3, 4, 5, 6, 7, 9))), 6);
     }
 }

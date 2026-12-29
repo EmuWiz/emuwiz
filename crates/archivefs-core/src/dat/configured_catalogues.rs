@@ -180,6 +180,9 @@ pub fn configured_catalogues_among(
         });
     }
     crate::phase_log::mark("  lists: managed catalogues looked at and hashed");
+    if let Some(line) = super::catalogue_selection::take_list_reads() {
+        log::info!("    lists: {line}");
+    }
     super::catalogue_selection::save_digests();
     rows
 }
