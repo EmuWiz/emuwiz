@@ -921,6 +921,18 @@ impl RuleState {
         self.rows_held() || self.check_games.busy()
     }
 
+    /// [`Self::busy_with_other_work`] for work that saves: a preview that only
+    /// reads the library is not that.
+    pub(super) fn busy_saving(&self) -> bool {
+        self.applying.is_some()
+            || self.resume.busy()
+            || self.undoing.is_some()
+            || self.rechecking.is_some()
+            || self.permissions.busy()
+            || self.titles.busy()
+            || self.check_games.busy()
+    }
+
     /// Work during which no row may change. A check of the games is not: the
     /// names it has found appear in the list while it goes on.
     fn rows_held(&self) -> bool {
@@ -5428,6 +5440,25 @@ mod second_copy_tests {
             short.listed();
         }
         assert_eq!(short.worked_out(), 0);
+    }
+
+    /// A preview only reads the library: it is work of the person, but it is
+    /// not work that saves, so a count under way is not given up for it.
+    #[test]
+    fn a_preview_is_not_work_that_saves() {
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let state = RuleState {
+            previewing: Some(receiver),
+            ..Default::default()
+        };
+        assert!(state.busy_with_other_work(), "the page is busy");
+        assert!(!state.busy_saving(), "but nothing is being saved");
+        let (_sender, undo) = std::sync::mpsc::channel();
+        let state = RuleState {
+            undoing: Some(undo),
+            ..Default::default()
+        };
+        assert!(state.busy_saving());
     }
 
     #[test]
