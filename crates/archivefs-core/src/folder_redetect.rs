@@ -383,7 +383,7 @@ pub fn look_again_stoppable(
 ) -> crate::Result<Option<Looked>> {
     // An archive mounted again since: the folder confirmed in it is in use
     // again without asking, once its files prove it is the same.
-    match folders::renew_proven(database, store) {
+    match folders::renew_proven(store) {
         Ok(renewed) if !renewed.is_empty() => {
             folders::apply(database, store)?;
         }

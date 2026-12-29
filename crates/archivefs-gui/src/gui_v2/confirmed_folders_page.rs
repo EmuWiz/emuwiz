@@ -596,7 +596,7 @@ pub(super) fn not_in_use_text(state: RuleState, platform: &str, by_name: bool) -
             "The drive is the same, but another folder is at this place now: the first one was moved, or made again under the same name."
         }
         RuleState::Renumbered => {
-            "This folder is inside a mounted archive, or on a drive that gets a new number each time it is connected, so after a restart it no longer looks the same. EmuWiz compares a few of its files by itself; they did not prove yet that it is the same folder. It does not mean that anything is wrong."
+            "This folder is inside a mounted archive, or on a drive that gets a new number each time it is connected, so after a restart it no longer looks the same. It does not mean that anything is wrong, but EmuWiz cannot prove that it is the same folder. For a mounted archive, a confirmation made now also remembers the archive, so that EmuWiz can know it again by itself."
         }
     };
     let undo = if by_name { "Remove" } else { "Undo" };

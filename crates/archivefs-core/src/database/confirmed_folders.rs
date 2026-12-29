@@ -59,12 +59,11 @@ impl Database {
     }
 
     /// Up to `limit` present files of `folder`, spread over all of them, with
-    /// the size and date the library has. With `known_before` only files the
-    /// library knew before then, and whose own date is before it too.
+    /// the size and date the library has. A scan
+    /// refreshes both, so they say what is there, never what was.
     pub(crate) fn files_known_in_folder(
         &self,
         folder: &Path,
-        known_before: Option<u64>,
         limit: usize,
     ) -> Result<Vec<crate::confirmed_folders::KnownFile>> {
         let mut prefix = folder.as_os_str().as_bytes().to_vec();
@@ -72,7 +71,6 @@ impl Database {
             prefix.push(b'/');
         }
         let length = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
-        let before = known_before.map_or(i64::MAX, |at| i64::try_from(at).unwrap_or(i64::MAX));
         let mut statement = self
             .connection
             .prepare(
@@ -80,12 +78,12 @@ impl Database {
                  modified_time_unix_seconds FROM archives \
                  WHERE last_verified_missing_at IS NULL \
                  AND substr(CAST(absolute_path_cached AS BLOB), 1, ?1) = ?2 \
-                 AND size_bytes IS NOT NULL AND modified_time_unix_seconds <= ?3 \
-                 AND CAST(strftime('%s', first_seen_at) AS INTEGER) <= ?3 ORDER BY id",
+                 AND size_bytes IS NOT NULL \
+                 AND modified_time_unix_seconds IS NOT NULL ORDER BY id",
             )
             .map_err(|error| db_error("failed to prepare the files of a folder", error))?;
         let rows = statement
-            .query_map(params![length, prefix, before], |row| {
+            .query_map(params![length, prefix], |row| {
                 Ok((
                     row.get::<_, Vec<u8>>(0)?,
                     row.get::<_, i64>(1)?,

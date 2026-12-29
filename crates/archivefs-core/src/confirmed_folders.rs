@@ -98,22 +98,20 @@ impl MountedArchive {
     }
 }
 
-/// Whether the archives mounted now can be the ones `rule` was confirmed for.
-/// Those kept with it must be readable and the same. For a confirmation from
-/// before they were kept, one that can be read must be older than it.
+/// Whether the archives mounted now are the ones `rule` was confirmed for:
+/// those kept with it, all readable and the same. A confirmation that kept
+/// none (made by an earlier version) is never answered for: what the library
+/// knows of the files is refreshed by every scan, so it proves nothing.
 fn archives_agree(rule: &Rule, now: Option<&[MountedArchive]>) -> bool {
-    match (rule.archives.as_slice(), now) {
-        ([], None) => true,
-        ([], Some(now)) => now.iter().all(|archive| {
-            archive.modified_unix.is_none_or(|at| {
-                i64::try_from(rule.confirmed_at_unix).is_ok_and(|confirmed| at <= confirmed)
-            })
-        }),
-        (_, None) => false,
-        (then, Some(now)) => {
-            then.len() == now.len() && then.iter().zip(now).all(|(then, now)| then.same(now))
-        }
-    }
+    now.is_some_and(|now| {
+        !now.is_empty()
+            && rule.archives.len() == now.len()
+            && rule
+                .archives
+                .iter()
+                .zip(now)
+                .all(|(then, now)| then.same(now))
+    })
 }
 
 /// One file of a confirmed folder: where it is in it, its size and its date.
@@ -273,35 +271,28 @@ fn holds(folder: &Path, known: &[KnownFile]) -> bool {
     known.len() >= PROOF_MIN && known.iter().all(|file| is_there(folder, file))
 }
 
-/// The files that show what `rule` was confirmed for: those kept with it, or,
-/// for one confirmed before they were kept, games the library already knew
-/// then and whose file is older than the confirmation.
-fn proof(database: &Database, rule: &Rule) -> crate::Result<Vec<KnownFile>> {
-    if !rule.contents.is_empty() {
-        return Ok(rule.contents.clone());
-    }
-    database.files_known_in_folder(&rule.folder, Some(rule.confirmed_at_unix), PROOF_FILES)
-}
-
 /// Confirmed folders inside an archive that was mounted again: each whose
 /// files and the mounted archive itself prove it is the same one is bound to the new numbers, so the person
 /// need not confirm it again. Another drive, another folder at the place, or
 /// an archive with other files is never taken for it. Returns the folders.
 /// Reads no game: only the size and date of a few files.
-pub fn renew_proven(database: &Database, store: &Path) -> crate::Result<Vec<PathBuf>> {
+pub fn renew_proven(store: &Path) -> crate::Result<Vec<PathBuf>> {
     let mut mounts = None;
-    renew_where(database, store, |folder| {
-        let mounts = mounts.get_or_insert_with(|| {
-            let mut mounts = crate::dat::archive_mounts::ArchiveMounts::load();
-            mounts.probe(std::time::Duration::from_secs(2));
-            mounts
-        });
-        mounts.answering_sources(folder)
+    renew_where(store, |folder| {
+        mounts
+            .get_or_insert_with(answering_mounts)
+            .answering_sources(folder)
     })
 }
 
+/// The archive mounts of this system, each given a moment to answer.
+fn answering_mounts() -> crate::dat::archive_mounts::ArchiveMounts {
+    let mut mounts = crate::dat::archive_mounts::ArchiveMounts::load();
+    mounts.probe(std::time::Duration::from_secs(2));
+    mounts
+}
+
 fn renew_where(
-    database: &Database,
     store: &Path,
     mut mounted_from: impl FnMut(&Path) -> Option<Vec<PathBuf>>,
 ) -> crate::Result<Vec<PathBuf>> {
@@ -321,13 +312,11 @@ fn renew_where(
         let Some(now) = SourceRootBinding::inspect(&rule.folder) else {
             continue;
         };
-        let known = proof(database, rule)?;
         // The same mount before and after the look.
-        if holds(&rule.folder, &known)
+        if holds(&rule.folder, &rule.contents)
             && SourceRootBinding::inspect(&rule.folder).as_ref() == Some(&now)
         {
             rule.binding = Some(now);
-            rule.contents = known;
             rule.archives = archives.unwrap_or_default();
             renewed.push(rule.folder.clone());
         }
@@ -501,6 +490,7 @@ fn save_rules_for(
 ) -> crate::Result<Rules> {
     let mut rules = load(store)?;
     let now = crate::dat::sources::now_unix();
+    let mut mounts = None;
     for (folder, platform) in folders {
         let binding = SourceRootBinding::inspect(folder).ok_or_else(|| {
             crate::ArchiveFsError::Database(format!(
@@ -514,25 +504,25 @@ fn save_rules_for(
                 folder.display()
             )));
         }
-        // Where the storage has no identity of its own, some files as they are
-        // on it now, to know it again by.
+        // Where the storage has no identity of its own: the archive mounted
+        // there and some files as they are now, to know it again by. Both, or
+        // neither.
+        let mut contents = Vec::new();
         let mut archives = Vec::new();
-        let contents =
-            if crate::catalogue_health::own_filesystem_id(binding.device, &binding.filesystem_id) {
-                Vec::new()
+        if !crate::catalogue_health::own_filesystem_id(binding.device, &binding.filesystem_id)
+            && let Some(mounted) = mounts
+                .get_or_insert_with(answering_mounts)
+                .answering_sources(folder)
+                .and_then(|sources| MountedArchive::look_at_all(&sources))
+        {
+            contents = database.files_known_in_folder(folder, PROOF_FILES)?;
+            contents.retain(|file| is_there(folder, file));
+            if contents.len() >= PROOF_MIN {
+                archives = mounted;
             } else {
-                let mut known = database.files_known_in_folder(folder, None, PROOF_FILES)?;
-                known.retain(|file| is_there(folder, file));
-                if !known.is_empty() {
-                    let mut mounts = crate::dat::archive_mounts::ArchiveMounts::load();
-                    mounts.probe(std::time::Duration::from_secs(2));
-                    archives = mounts
-                        .answering_sources(folder)
-                        .and_then(|sources| MountedArchive::look_at_all(&sources))
-                        .unwrap_or_default();
-                }
-                known
-            };
+                contents.clear();
+            }
+        }
         rules.rules.retain(|rule| &rule.folder != folder);
         rules.rules.push(Rule {
             contents,
@@ -582,7 +572,7 @@ pub fn undo(database: &mut Database, store: &Path, folders: &[PathBuf]) -> crate
 /// games found since get the confirmed system. Rules whose folder is away
 /// or on other storage are not applied, and what they set is taken back.
 pub fn apply(database: &mut Database, store: &Path) -> crate::Result<Applied> {
-    if let Err(error) = renew_proven(database, store) {
+    if let Err(error) = renew_proven(store) {
         log::warn!("confirmed folders were not looked at again: {error}");
     }
     let rules = load(store)?;
