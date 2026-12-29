@@ -140,6 +140,21 @@ pub fn applied_renames_recorded(dir: &Path) -> RecordedRenames {
     RecordedRenames(applied_renames_from_journals(dir))
 }
 
+/// The applied moves to show the Library by: checked as
+/// [`applied_renames_from_journals`] checks them, except that a drive that did
+/// not answer in time changes nothing. A busy or sleeping drive is no reason
+/// to list every renamed game a second time as missing; a folder that is
+/// known to be redirected still holds its records back.
+pub fn applied_renames_shown(dir: &Path) -> RecordedRenames {
+    let read = crate::dat::rename_apply::journal::display_read::DisplayRead::silent_as_recorded();
+    let renames = applied_renames_from_journals(dir);
+    log::debug!(
+        "library: renames checked, {} folders looked at",
+        read.folders_looked_at()
+    );
+    RecordedRenames(renames)
+}
+
 fn is_missing(archive: &PersistedArchive) -> bool {
     archive.last_verified_missing_at.is_some()
 }
