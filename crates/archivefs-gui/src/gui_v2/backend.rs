@@ -3353,6 +3353,14 @@ fn load_detail(game: &Game) -> Result<Detail, String> {
         let region = check.canonical.region.clone()?;
         Some((region, check.source.source_name.clone()))
     });
+    let disk_format = (metadata.is_some() && game.platform.starts_with("Amiga"))
+        .then(|| archivefs_core::amiga_disk_format::in_zip(&game.archive.absolute_path))
+        .flatten();
+    // Looks for the emulators on disk, so it is done here and not while drawing.
+    let format_about = disk_format.as_ref().and_then(|found| {
+        use archivefs_core::format_info::{by_id, explain, installed_here};
+        Some(explain(&by_id(found.info_id())?, &installed_here()))
+    });
     Ok(Detail {
         game: game.archive.id,
         file_present: metadata.is_some(),
@@ -3360,9 +3368,8 @@ fn load_detail(game: &Game) -> Result<Detail, String> {
         saved_checks: checks.len(),
         installed,
         dat_region,
-        disk_format: (metadata.is_some() && game.platform.starts_with("Amiga"))
-            .then(|| archivefs_core::amiga_disk_format::in_zip(&game.archive.absolute_path))
-            .flatten(),
+        disk_format,
+        format_about,
         technical: format!(
             "Saved health: {}\nSaved checks: {}\n{}",
             game.archive.last_known_health,

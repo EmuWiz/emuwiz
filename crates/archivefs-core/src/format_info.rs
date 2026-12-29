@@ -124,7 +124,7 @@ pub fn explain(info: &FormatInfo, installed: &[InstalledEmulator]) -> String {
             let seen = installed.iter().find(|i| i.emulator == fact.emulator);
             let here = match seen {
                 None => "not checked on this computer",
-                Some(i) if !i.installed => "not installed",
+                Some(i) if !i.installed => "not found on this computer",
                 Some(i)
                     if fact.reads == "yes" && !fact.needs.is_empty() && !i.dependency_present =>
                 {
@@ -168,6 +168,70 @@ pub fn explain(info: &FormatInfo, installed: &[InstalledEmulator]) -> String {
         ));
     }
     out
+}
+
+/// What is installed here, for [`explain`]. READS the disk (the emulator
+/// folders on `PATH`, RetroArch's and FS-UAE's settings and plugin folders):
+/// call it on a worker, never while drawing. Read only; runs nothing.
+///
+/// Scope, stated so no page over-claims: installed programs are the ones the
+/// read-only inventory finds on `PATH`; a program kept elsewhere (an AppImage
+/// in a home folder) shows as "not found on this computer" here until the inventory learns
+/// it. Amiberry counts as having its decoder only when its version is known
+/// to be 8 or later (the 8.x AppImage carries the library inside; measured).
+pub fn installed_here() -> Vec<InstalledEmulator> {
+    use crate::emulator_inventory::{InventoryEmulator, discover_installed_emulators_read_only};
+    use crate::launch::amiga_caps_plugin as caps;
+    let inventory = discover_installed_emulators_read_only();
+    let find = |wanted: InventoryEmulator| {
+        inventory
+            .installations
+            .iter()
+            .find(|i| i.emulator == wanted)
+    };
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut out = Vec::new();
+
+    let fsuae = find(InventoryEmulator::FsUae);
+    let fsuae_plugin = fsuae.is_some()
+        && home.as_ref().is_some_and(|home| {
+            let config = home.join(".config/fs-uae/fs-uae.conf");
+            caps::require_fsuae_caps_plugin(&caps::fsuae_plugins_dir(&config, home)).is_ok()
+        });
+    out.push(InstalledEmulator {
+        emulator: "FS-UAE".into(),
+        installed: fsuae.is_some(),
+        dependency_present: fsuae_plugin,
+    });
+
+    let amiberry = find(InventoryEmulator::Amiberry);
+    out.push(InstalledEmulator {
+        emulator: "Amiberry".into(),
+        installed: amiberry.is_some(),
+        dependency_present: amiberry
+            .and_then(|a| a.version.as_deref())
+            .is_some_and(carries_its_own_decoder),
+    });
+
+    let folders = caps::retroarch_system_folders();
+    out.push(InstalledEmulator {
+        emulator: "RetroArch (PUAE core)".into(),
+        installed: !folders.is_empty(),
+        dependency_present: folders
+            .iter()
+            .any(|folder| caps::require_caps_plugin(Some(folder)).is_ok()),
+    });
+    out
+}
+
+/// Amiberry 8 and later carry the IPF decoder inside (measured on 8.x).
+fn carries_its_own_decoder(version: &str) -> bool {
+    version
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 8)
 }
 
 #[cfg(test)]
@@ -244,7 +308,10 @@ mod tests {
         let fine = explain(&ipf, &[seen("FS-UAE", true, true)]);
         assert!(!fine.contains("Missing:"), "{fine}");
         let none = explain(&ipf, &[seen("FS-UAE", false, false)]);
-        assert!(none.contains("FS-UAE: reads it (not installed"), "{none}");
+        assert!(
+            none.contains("FS-UAE: reads it (not found on this computer"),
+            "{none}"
+        );
     }
 
     #[test]
@@ -262,6 +329,24 @@ mod tests {
         );
         let chd = by_id("chd").unwrap();
         assert_eq!(chd.conversions[0].kind, ConversionKind::LosslessReversible);
+    }
+
+    #[test]
+    fn amiberry_counts_as_carrying_its_decoder_only_from_version_8_and_only_when_known() {
+        assert!(carries_its_own_decoder("8.5.0"));
+        assert!(carries_its_own_decoder("v8.6.0"));
+        assert!(carries_its_own_decoder("10.1"));
+        assert!(!carries_its_own_decoder("7.3.1"));
+        assert!(!carries_its_own_decoder("unknown"));
+        assert!(!carries_its_own_decoder(""));
+    }
+
+    #[test]
+    fn the_installed_list_names_the_three_amiga_emulators_the_data_file_uses() {
+        let names: Vec<String> = installed_here().into_iter().map(|i| i.emulator).collect();
+        for fact in by_id("ipf").unwrap().emulators {
+            assert!(names.contains(&fact.emulator), "{}", fact.emulator);
+        }
     }
 
     #[test]
