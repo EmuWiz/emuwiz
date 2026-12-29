@@ -246,7 +246,7 @@ fn crash_after(names: &[&str], step: usize) {
         note_path_exists(&lib),
         "step {step}: a ring left part-way is on record"
     );
-    let settled = settle_unfinished(&lib.journal());
+    let settled = settle(&lib.journal(), false);
     assert_eq!(settled.len(), 1, "step {step}");
     if step == names.len() + 1 {
         assert!(matches!(settled[0], Settled::Finished(_)), "{settled:?}");
@@ -259,7 +259,7 @@ fn crash_after(names: &[&str], step: usize) {
         assert_eq!(lib.listing(), before, "step {step}: every name is back");
     }
     assert!(!note_path_exists(&lib), "step {step}: settled once");
-    assert!(settle_unfinished(&lib.journal()).is_empty());
+    assert!(settle(&lib.journal(), false).is_empty());
 }
 
 fn note_path_exists(lib: &Ring) -> bool {
@@ -393,7 +393,7 @@ fn a_crash_in_the_middle_of_two_rings_puts_every_name_back() {
         CRASH_AFTER.with(|crash| crash.set(None));
         assert!(stopped.is_err());
         assert_eq!(lib.listing().len(), 5, "step {step}: every file once");
-        let settled = settle_unfinished(&lib.journal());
+        let settled = settle(&lib.journal(), false);
         assert!(matches!(settled[..], [Settled::PutBack(_)]), "{settled:?}");
         assert_eq!(lib.listing(), before, "step {step}");
     }
@@ -427,4 +427,39 @@ fn a_ring_that_changed_is_left_out_and_the_other_ring_is_renamed() {
     assert_eq!(after["W [a2].nes"], "content of W [a].nes");
     assert_eq!(after["X [a].nes"], "content of X [a].nes", "left as it was");
     assert_eq!(applied.net_moves.len(), 2);
+}
+
+/// The window test (kill by process id after the first step, then a start):
+/// the program that was renaming is gone, so the start settles it; one that
+/// is still running is left alone.
+#[test]
+fn a_swap_of_a_program_that_is_gone_is_settled_at_start_and_one_running_is_not() {
+    let names = ["S [a].nes", "S [a2].nes", "S [a3].nes"];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let previews = lib.previews(&names);
+    CRASH_AFTER.with(|crash| crash.set(Some(1)));
+    assert!(lib.apply(&previews).is_err());
+    CRASH_AFTER.with(|crash| crash.set(None));
+    assert_ne!(lib.listing(), before, "left part-way");
+    let note = std::fs::read_dir(note_folder(&lib.journal()))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // This program is running: its own swap is not settled from under it.
+    assert!(settle_unfinished(&lib.journal()).is_empty());
+    assert_ne!(lib.listing(), before);
+    // The program that wrote it is gone.
+    let text = std::fs::read_to_string(&note).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["owner"] = "4194999:1".into();
+    std::fs::write(&note, value.to_string()).unwrap();
+    let settled = settle_unfinished(&lib.journal());
+    assert!(
+        matches!(settled.as_slice(), [Settled::PutBack(_)]),
+        "{settled:?}"
+    );
+    assert_eq!(lib.listing(), before, "every name is back");
 }

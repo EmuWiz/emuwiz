@@ -609,6 +609,12 @@ pub enum Settled {
 /// group's Undo. A step caught in the middle is the ordinary recovery's to
 /// settle first, so the ring waits for it.
 pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
+    settle(journal_dir, true)
+}
+
+/// [`settle_unfinished`]; `respect_owner` leaves alone a swap whose program
+/// is still running (tests settle their own, which is.)
+fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(note_folder(journal_dir)) else {
         return out;
@@ -626,8 +632,8 @@ pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
             continue;
         };
         // Its program is still running: the swap is under way, not left.
-        #[cfg(not(test))]
-        if let Some((pid, _)) = note.owner.split_once(':')
+        if respect_owner
+            && let Some((pid, _)) = note.owner.split_once(':')
             && pid.parse().ok().and_then(process_stamp).as_deref() == Some(note.owner.as_str())
         {
             continue;
