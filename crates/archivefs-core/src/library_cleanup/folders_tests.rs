@@ -303,6 +303,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
     assert!(lib.games.join("kept").join("left empty").is_dir());
     let runs = folder_cleanups(lib.db.path());
     assert_eq!(runs.len(), 1, "one History entry: {runs:?}");
+    assert!(runs[0].everything, "History says what it was: {runs:?}");
 
     // The possible moves are still there to look at, and are never "certain".
     let left = look(&lib.db, &lib.places);

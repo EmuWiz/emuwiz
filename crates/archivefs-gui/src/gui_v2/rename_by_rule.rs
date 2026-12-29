@@ -3629,6 +3629,11 @@ mod tests {
         assert_eq!(shown(&open), open);
         assert_eq!(shown(names::NO_VERIFIED_NAME), names::NO_VERIFIED_NAME);
         assert_eq!(shown("anything else"), names::KEEPS_ITS_NAME_ROW);
+        // An extracted game's program file keeps its name for its own reason.
+        let mut row = synthetic_row(1, Vec::new());
+        row.source = "/library/xbox/Made Up Game/default.xbe".into();
+        titles::hold_back_file_rename(&mut row);
+        assert_eq!(row.preview.unwrap_err(), names::FOLDER_GAME_ROW);
     }
 
     /// Verified games whose catalogue names no files keep their names: that is

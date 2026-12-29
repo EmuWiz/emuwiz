@@ -1607,6 +1607,57 @@ fn last_count_path() -> Option<std::path::PathBuf> {
     archivefs_core::app_dirs::data_path("last_game_count.json").ok()
 }
 
+/// Where the state of the library is kept that the saved count belongs to.
+fn last_count_stamp_path() -> Option<std::path::PathBuf> {
+    archivefs_core::app_dirs::data_path("last_game_count.state").ok()
+}
+
+/// Written when a count ends: the figure is true for exactly this state of the
+/// library.
+fn save_last_count(counts: &CollectionCounts) {
+    if let (Some(path), Some(stamp)) = (last_count_path(), last_count_stamp_path()) {
+        save_last_count_at(counts, &path, &stamp, library_state_now());
+    }
+}
+
+fn save_last_count_at(
+    counts: &CollectionCounts,
+    path: &std::path::Path,
+    stamp: &std::path::Path,
+    state: Option<u64>,
+) {
+    // The old figure's stamp first goes: a count that cannot be stamped is not
+    // kept for the next start.
+    let _ = std::fs::remove_file(stamp);
+    if LastCount::from_collection(counts).save(path).is_ok()
+        && let Some(state) = state
+    {
+        let _ = std::fs::write(stamp, state.to_string());
+    }
+}
+
+/// The saved figure, only when the library is exactly as it was when that
+/// count ended. After anything wrote to the library since (a relink of the
+/// results, a pass, a scan) it is not shown: the page says it is counting
+/// rather than a figure that may be false.
+fn load_last_count() -> Option<LastCount> {
+    load_last_count_at(
+        &last_count_path()?,
+        &last_count_stamp_path()?,
+        library_state_now(),
+    )
+}
+
+fn load_last_count_at(
+    path: &std::path::Path,
+    stamp: &std::path::Path,
+    state: Option<u64>,
+) -> Option<LastCount> {
+    let saved = std::fs::read_to_string(stamp).ok()?;
+    (saved.trim() == state?.to_string()).then_some(())?;
+    LastCount::load(path)
+}
+
 fn production_pass(
     cancel: &AtomicBool,
     others: &AtomicBool,
@@ -1708,6 +1759,7 @@ impl super::App {
             || self.repair_job.is_some()
             || self.undo_job.is_some()
             || self.canonical_organisation_job.is_some()
+            || super::library_cleanup_ui::working()
     }
 
     /// Called every frame from the application's poll, whatever page shows.
@@ -1826,8 +1878,7 @@ impl super::App {
         self.sync_activity();
         self.auto_identify.poll_counts();
         if self.auto_identify.last_count.is_none() && !cfg!(test) {
-            self.auto_identify
-                .read_last_count(|| LastCount::load(&last_count_path()?));
+            self.auto_identify.read_last_count(load_last_count);
         }
         if let Some(hand_over) = self.auto_identify.count_due(now, frame)
             && !cfg!(test)
@@ -1873,9 +1924,7 @@ impl super::App {
                     plans.offer(planned, generation);
                 }
                 // Only for the next start; without it that one counts first.
-                if let Some(path) = last_count_path() {
-                    let _ = LastCount::from_collection(&counts).save(&path);
-                }
+                save_last_count(&counts);
                 Ok(counts)
             });
         }

@@ -372,6 +372,50 @@ pub(super) fn look_at_folder_names(database_path: &Path) -> Option<String> {
     look_again_note(database_path, &folders::store_path(database_path))
 }
 
+/// What is said of system folders that were not confirmed by themselves: why,
+/// and that nothing is asked of the person.
+fn left_out_words(left_out: &[std::path::PathBuf]) -> String {
+    let (links, unstorable): (Vec<_>, Vec<_>) = left_out.iter().partition(|folder| {
+        std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_symlink())
+    });
+    let names = |folders: &[&std::path::PathBuf]| {
+        folders
+            .iter()
+            .map(|folder| folder_name(folder))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut words = Vec::new();
+    if !links.is_empty() {
+        words.push(format!(
+            "{} system folder{} {} to a folder in another place: {}. A saved folder rule belongs \
+             to a real folder, so none is saved for a link.",
+            links.len(),
+            plural(links.len()),
+            if links.len() == 1 {
+                "is a link"
+            } else {
+                "are links"
+            },
+            names(&links),
+        ));
+    }
+    if !unstorable.is_empty() {
+        words.push(format!(
+            "{} folder{} with a name EmuWiz cannot store: {}. No folder rule is saved for {}.",
+            unstorable.len(),
+            plural(unstorable.len()),
+            names(&unstorable),
+            if unstorable.len() == 1 { "it" } else { "them" },
+        ));
+    }
+    words.push(
+        "You need to do nothing: their games keep the system their folder's name gives them."
+            .into(),
+    );
+    words.join(" ")
+}
+
 fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     use archivefs_core::folder_redetect as redetect;
     // Never creates a library: a missing one keeps the error the page shows.
@@ -407,22 +451,7 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
                 changed += 1;
             }
             if !done.left_out.is_empty() {
-                left_out_note = Some(format!(
-                    "{} folder{} left out because EmuWiz cannot keep a rule for {}: {}. Their games keep \
-                     the system their folder's name gives them.",
-                    done.left_out.len(),
-                    plural(done.left_out.len()),
-                    if done.left_out.len() == 1 {
-                        "it (a name it cannot store, or a link to a folder in another place)"
-                    } else {
-                        "them (a name it cannot store, or a link to a folder in another place)"
-                    },
-                    done.left_out
-                        .iter()
-                        .map(|folder| folder_name(folder))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+                left_out_note = Some(left_out_words(&done.left_out));
             }
         }
         Ok(None) => {}
@@ -1687,6 +1716,18 @@ fn system_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linked_system_folder_is_explained_and_asks_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("elsewhere")).unwrap();
+        let link = root.path().join("ps3");
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), &link).unwrap();
+        let words = left_out_words(&[link]);
+        assert!(words.starts_with("1 system folder is a link to a folder in another place: ps3."));
+        assert!(words.contains("You need to do nothing"), "{words}");
+        assert!(!words.contains("cannot store"), "{words}");
+    }
 
     #[test]
     fn reading_systems_before_any_scan_is_empty_not_an_error() {

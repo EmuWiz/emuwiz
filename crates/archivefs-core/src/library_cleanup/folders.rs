@@ -732,6 +732,9 @@ struct Receipt {
     /// Run by EmuWiz after a scan (proven moves only), not by the person.
     #[serde(default)]
     automatic: bool,
+    /// Clean Up Everything, not folders the person ticked.
+    #[serde(default)]
+    everything: bool,
     undone: bool,
 }
 
@@ -903,6 +906,7 @@ fn clean_up_rows(
         retire_plan,
         empty,
         false,
+        certain_only,
         progress,
         cancel,
     )
@@ -920,6 +924,7 @@ fn run_parts(
     retire_plan: Option<crate::catalogue_health::ForgetMissingPlan>,
     empty: Vec<EmptyFolder>,
     automatic: bool,
+    everything: bool,
     progress: &mut dyn FnMut(super::CleanupProgress),
     cancel: &AtomicBool,
 ) -> Result<FolderCleanup> {
@@ -962,6 +967,7 @@ fn run_parts(
         backup: backup.clone(),
         folders,
         automatic,
+        everything,
         combine: (!combine.is_empty()).then_some((PartState::Planned, None, 0)),
         retire: retire_plan
             .as_ref()
@@ -1193,6 +1199,7 @@ pub fn reconcile_proven_moves_after_scan(
         None,
         Vec::new(),
         true,
+        false,
         &mut |_| {},
         cancel,
     )
@@ -1211,6 +1218,8 @@ pub struct FolderCleanupRun {
     pub stopped: Option<String>,
     /// Run by EmuWiz after a scan (proven moves only).
     pub automatic: bool,
+    /// Clean Up Everything, not folders the person ticked.
+    pub everything: bool,
     pub undone: bool,
 }
 
@@ -1268,6 +1277,7 @@ pub fn folder_cleanups(database: &Path) -> Vec<FolderCleanupRun> {
                 empty_folders: receipt.empty.as_ref().map_or(0, |part| part.2),
                 stopped,
                 automatic: receipt.automatic,
+                everything: receipt.everything,
                 undone: receipt.undone,
                 receipt: path,
             })
