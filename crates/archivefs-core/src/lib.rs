@@ -287,6 +287,7 @@ pub use database::{
     archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
     restore_archived, verify_backup,
 };
+pub use database::{Arrived, list_arrivals_at};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
@@ -630,6 +631,7 @@ pub mod psp_pbp_evidence;
 
 /// Pure, read-only PS3 boot/layout evidence (`PS3_GAME/` + `PARAM.SFO` +
 /// SELF magic).
+pub mod folder_watch;
 pub mod package_kind;
 pub mod ps3_boot_evidence;
 

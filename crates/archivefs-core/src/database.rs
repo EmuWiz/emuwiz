@@ -84,6 +84,7 @@ mod discovery_import;
 mod installed_games;
 mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
+mod arrivals;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
@@ -116,6 +117,7 @@ mod checks_follow_drive;
 #[path = "database/checks_follow_drive_tests.rs"]
 mod checks_follow_drive_tests;
 mod nested_scan;
+pub use arrivals::{Arrived, STILL_FRESH, list_arrivals_at};
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,

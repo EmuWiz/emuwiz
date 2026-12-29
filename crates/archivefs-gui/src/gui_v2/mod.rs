@@ -157,6 +157,7 @@ mod museum_card;
 mod native_workflows;
 mod needs_attention_page;
 mod netplay_preview;
+mod new_arrivals;
 mod next_disc_guidance;
 mod nkit;
 mod onboarding;
@@ -754,6 +755,7 @@ pub(super) struct App {
     library_reload_wanted: bool,
     /// Storage the library holds as away, asked again now and then.
     storage_return: storage_return::StorageReturn,
+    new_arrivals: new_arrivals::State,
     /// The game the person last worked on. Tools that are not about one game
     /// (saves, cards, cheats extras, options) open already knowing it, so the
     /// game never has to be picked again.
@@ -1019,6 +1021,7 @@ impl App {
             moved_game: None,
             library_reload_wanted: false,
             storage_return: Default::default(),
+            new_arrivals: Default::default(),
             active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
@@ -2702,6 +2705,7 @@ impl App {
             amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
             auto_identify_remote: self.auto_identify.include_remote,
+            list_new_games: self.new_arrivals.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
             document_reading: self.document_preferences.reading.clone(),
@@ -2721,6 +2725,7 @@ impl App {
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
         self.auto_identify.include_remote = preferences.auto_identify_remote;
+        self.new_arrivals.enabled = preferences.list_new_games;
         self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
@@ -4383,13 +4388,17 @@ impl App {
                                     }
                                 },
                                 Payload::LibraryFolders(found) => {
-                                    let note = found.report.as_ref().map_or_else(
-                                        || {
-                                            "Read your game folders. Nothing was changed."
-                                                .to_string()
-                                        },
-                                        |(_, report)| report.headline(),
-                                    );
+                                    let arrived = found.arrived.as_ref();
+                                    let note = arrived.map(|a| new_arrivals::said(a).join(" "));
+                                    let note = note.unwrap_or_else(|| {
+                                        found.report.as_ref().map_or_else(
+                                            || {
+                                                "Read your game folders. Nothing was changed."
+                                                    .to_string()
+                                            },
+                                            |(_, report)| report.headline(),
+                                        )
+                                    });
                                     self.activity.settle(id, note, activity::Settled::Done);
                                     self.finish_library_folders(Ok(found));
                                 }
@@ -5072,7 +5081,12 @@ impl eframe::App for App {
             reviewing,
         ) {
             self.quiet_reload = true;
+            self.new_arrivals.folders_changed();
             reasons.push("storage came back");
+        }
+        if self.poll_new_arrivals(ui.ctx(), reviewing) {
+            self.quiet_reload = true;
+            reasons.push("new games were listed");
         }
         if optical_patch_apply::take_reload_request(ui.ctx()) {
             reasons.push("disc patch applied");
