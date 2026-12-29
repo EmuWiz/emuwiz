@@ -3283,7 +3283,8 @@ impl ReadinessSources<'_> {
                         profile_id,
                         ..
                     } => {
-                        ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str()))
+                        crate::emulator_setup::unverified_media::rechecks_key_at_play(candidate)
+                            || ipf_zip_routes.contains(&(*adapter_id, profile_id.as_str()))
                             || amiberry_trial_routes.iter().any(|(adapter, profile)| {
                                 adapter == adapter_id && profile == profile_id
                             })
