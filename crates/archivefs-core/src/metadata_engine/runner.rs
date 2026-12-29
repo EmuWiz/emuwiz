@@ -17,7 +17,7 @@ use std::path::Path;
 
 use super::assets::{AssetCache, AssetDownloader, DownloadQueue};
 use super::engine::Scraper;
-use super::http::UreqEngineTransport;
+use super::http::{EngineTransport, UreqEngineTransport};
 use super::keys::{ProviderKey, load_provider_key_files};
 use super::limiter::{
     LimitedEngineTransport, LimitedHasheousTransport, Priority, RequestLimiter,
@@ -36,7 +36,7 @@ use super::providers::thegamesdb::TheGamesDb;
 use super::store::MetadataStore;
 use super::{EngineLock, default_engine_root};
 use crate::identity_source::cache::{IdentityCacheLocation, load_cache};
-use crate::identity_source::hasheous::client::UreqTransport as HasheousUreq;
+use crate::identity_source::hasheous::client::{HasheousTransport, UreqTransport as HasheousUreq};
 use crate::identity_source::model::IdentityProvider;
 use crate::identity_source::screenscraper::{
     ScreenScraperClient, ScreenScraperConfig, ScreenScraperCredentials,
@@ -92,6 +92,50 @@ pub fn with_engine<R>(
     note: &mut dyn FnMut(&str),
     run: impl FnOnce(&Scraper<'_>, &MetadataStore, &ProviderPolicy) -> R,
 ) -> Result<R, String> {
+    build_and_run(
+        settings,
+        note,
+        &UreqEngineTransport::new,
+        HasheousUreq::default(),
+        true,
+        run,
+    )
+}
+
+/// The same run over transports the caller supplies, so a test can press a
+/// button and see an answer without any request leaving the machine. Compiled
+/// only with the `test-support` feature; the shipped program has no such way
+/// in. ScreenScraper is not available here (it has its own transport): a run
+/// that supplies its sign-in is refused.
+#[cfg(feature = "test-support")]
+pub fn with_engine_over<R, T: EngineTransport, H: HasheousTransport>(
+    settings: RunSettings<'_>,
+    note: &mut dyn FnMut(&str),
+    make_transport: &dyn Fn() -> T,
+    hasheous_transport: H,
+    run: impl FnOnce(&Scraper<'_>, &MetadataStore, &ProviderPolicy) -> R,
+) -> Result<R, String> {
+    if settings.screenscraper.is_some() {
+        return Err("ScreenScraper cannot be used with supplied transports".to_string());
+    }
+    build_and_run(
+        settings,
+        note,
+        make_transport,
+        hasheous_transport,
+        false,
+        run,
+    )
+}
+
+fn build_and_run<R, T: EngineTransport, H: HasheousTransport>(
+    settings: RunSettings<'_>,
+    note: &mut dyn FnMut(&str),
+    make_transport: &dyn Fn() -> T,
+    hasheous_base: H,
+    screenscraper_allowed: bool,
+    run: impl FnOnce(&Scraper<'_>, &MetadataStore, &ProviderPolicy) -> R,
+) -> Result<R, String> {
     let root = settings.engine_root;
     let _job = EngineLock::try_job(root)?;
     let policy = load_policy(root)?;
@@ -102,7 +146,7 @@ pub fn with_engine<R>(
     super::providers::igdb::register_limits(&limiter);
     let limited = |provider: Provider| {
         LimitedEngineTransport::new(
-            UreqEngineTransport::new(),
+            make_transport(),
             limiter.clone(),
             provider,
             settings.priority,
@@ -110,7 +154,7 @@ pub fn with_engine<R>(
     };
 
     let hasheous_transport =
-        LimitedHasheousTransport::new(HasheousUreq::default(), limiter.clone(), settings.priority);
+        LimitedHasheousTransport::new(hasheous_base, limiter.clone(), settings.priority);
     let hasheous_key = match load_credential(root, Provider::Hasheous) {
         Ok(key) => Some(key),
         Err(_) => optional_hasheous_key(key_files.hasheous_key_file.as_deref(), note),
@@ -131,16 +175,19 @@ pub fn with_engine<R>(
         &steamgriddb_transport,
         load_credential(root, Provider::SteamGridDb),
     );
-    let screenscraper_client = settings.screenscraper.map(|credentials| {
-        ScreenScraperClient::new(
-            ScreenScraperConfig {
-                enabled: true,
-                ..ScreenScraperConfig::default()
-            },
-            Some(credentials.clone()),
-            limited_screenscraper_transport(settings.priority),
-        )
-    });
+    let screenscraper_client = settings
+        .screenscraper
+        .filter(|_| screenscraper_allowed)
+        .map(|credentials| {
+            ScreenScraperClient::new(
+                ScreenScraperConfig {
+                    enabled: true,
+                    ..ScreenScraperConfig::default()
+                },
+                Some(credentials.clone()),
+                limited_screenscraper_transport(settings.priority),
+            )
+        });
     let screenscraper = screenscraper_client
         .as_ref()
         .map(ScreenScraperProvider::new);
@@ -165,11 +212,8 @@ pub fn with_engine<R>(
     if let Some(screenscraper) = &screenscraper {
         providers.push(screenscraper);
     }
-    let download_transport = RoutedEngineTransport::new(
-        UreqEngineTransport::new(),
-        limiter.clone(),
-        settings.priority,
-    );
+    let download_transport =
+        RoutedEngineTransport::new(make_transport(), limiter.clone(), settings.priority);
     let downloader = AssetDownloader::new(&assets, &download_transport);
     let queue = DownloadQueue::new(root);
     // A provider's rate-limit pause holds across batches and runs.
@@ -235,5 +279,37 @@ mod tests {
         })
         .unwrap();
         assert!(inner, "the second run must be refused");
+    }
+
+    /// The supplied-transport route builds the same engine and sends nothing
+    /// while nobody has agreed; a supplied route never takes ScreenScraper's sign-in.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_run_over_supplied_transports_asks_nobody_while_nobody_has_agreed() {
+        struct Never;
+        impl EngineTransport for Never {
+            fn get(
+                &self,
+                _request: &crate::metadata_engine::http::HttpRequest<'_>,
+            ) -> Result<crate::metadata_engine::http::HttpReply, String> {
+                panic!("nothing was agreed, so nothing may be asked");
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let settings = RunSettings {
+            engine_root: root.path(),
+            priority: Priority::Foreground,
+            queue_artwork: true,
+            screenscraper: None,
+        };
+        let asked = with_engine_over(
+            settings,
+            &mut |_| {},
+            &|| Never,
+            HasheousUreq::default(),
+            |_, _, policy| policy.askable_order(),
+        )
+        .unwrap();
+        assert!(!asked.contains(&Provider::Hasheous));
     }
 }
