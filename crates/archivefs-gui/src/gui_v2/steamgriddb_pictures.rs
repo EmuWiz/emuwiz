@@ -16,6 +16,7 @@ use archivefs_core::metadata_engine::{
     keys::load_provider_key_files,
     limiter::{LimitedEngineTransport, Priority, RequestLimiter},
     now_unix,
+    policy::load_policy,
     provider::{AssetReference, ScrapeOutcome},
     providers::steamgriddb::{CREDIT, Choice, SteamGridDb},
     store::MetadataStore,
@@ -116,6 +117,17 @@ fn record_key(store: &MetadataStore, target: &Target) -> Result<GameKey, String>
 }
 
 fn answer(places: &Places, ask: Ask) -> Answer {
+    // Searching sends the game's name: not when the person has said no.
+    if matches!(ask, Ask::Games(_) | Ask::Pictures(..) | Ask::Keep(..))
+        && !load_policy(&places.engine)
+            .is_ok_and(|policy| policy.has_consent(Provider::SteamGridDb))
+    {
+        return Answer::Failed(
+            "SteamGridDB is not allowed to be sent game names. Allow it on Sources & \
+             Providers, under Which providers are asked."
+                .to_string(),
+        );
+    }
     let key = load_provider_key_files(&places.engine).and_then(|files| {
         let path = files.steamgriddb_key_file;
         super::steamgriddb_panel::read_key(Some(&places.config), path.as_deref())
@@ -192,6 +204,8 @@ pub(super) struct State {
     pictures: Vec<(Choice, Option<egui::TextureHandle>)>,
     note: Option<String>,
     working: Option<(i64, mpsc::Receiver<Answer>)>,
+    /// "Get artwork for this game", from every provider in the set order.
+    fetch: super::get_artwork::State,
     /// The page's background and logo, by file.
     banner: [Banner; 2],
 }
@@ -274,6 +288,7 @@ impl State {
             pictures: Vec::new(),
             note: None,
             working: None,
+            fetch: Default::default(),
             banner: Default::default(),
         }
     }
@@ -415,14 +430,24 @@ impl State {
 
     /// "Choose artwork" for this game. `true` when a choice was stored or
     /// removed, so the page's pictures must be read again.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, game: &Game) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        game: &Game,
+        index: Option<&super::media_sources::MediaIndex>,
+        screenscraper: Option<
+            archivefs_core::identity_source::screenscraper::ScreenScraperCredentials,
+        >,
+    ) -> bool {
         self.turn_to(game.archive.id, &game.title);
-        let changed = self.receive(ui.ctx());
+        let mut changed = self.receive(ui.ctx());
         let idle = self.working.is_none();
         let mut ask = None;
-        egui::CollapsingHeader::new("Choose artwork")
+        egui::CollapsingHeader::new("Get or choose artwork")
             .id_salt(("steamgriddb-choose", game.archive.id))
             .show(ui, |ui| {
+                changed |= self.fetch.show(ui, game, index, screenscraper);
+                ui.separator();
                 ui.label(
                     "Searches SteamGridDB for this game. Only the words in the box are sent. \
                      Set up your key on Sources & Providers first.",
@@ -552,6 +577,16 @@ mod tests {
         let record = store.find(None, &target.path).unwrap().unwrap();
         let file = record.manual_assets[&kind].path.clone();
         assert_eq!(std::fs::read(&file).unwrap(), PNG);
+        // What the game's page is drawn from picks that file.
+        let mut shown = Default::default();
+        archivefs_core::metadata_engine::store::add_candidates(
+            &record,
+            &AssetCache::new(&engine),
+            &load_policy(&engine).unwrap(),
+            &mut shown,
+        );
+        let shown = archivefs_core::metadata_aggregation::resolve(shown);
+        assert_eq!(shown.artwork[&kind].path, file);
         let cleared = answer(&places, Ask::Automatic(target.clone(), kind));
         assert!(matches!(cleared, Answer::Stored(_)));
         let record = store.find(None, &target.path).unwrap().unwrap();

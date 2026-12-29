@@ -133,6 +133,30 @@ fn approved_picture(url: &str) -> bool {
     approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok() && is_still_picture(url)
 }
 
+/// The host of the pictures, when there are pictures and every one of them is
+/// somewhere EmuWiz does not allow. A host name only, never a whole address.
+fn refused_host(pictures: &[Picture]) -> Option<String> {
+    let mut urls = pictures
+        .iter()
+        .filter_map(|picture| picture.url.as_deref())
+        .filter(|url| is_still_picture(url))
+        .peekable();
+    urls.peek()?;
+    let allowed = approved_hosts(Provider::SteamGridDb);
+    let mut refused = None;
+    for url in urls {
+        if approved_https_url(url, allowed).is_ok() {
+            return None;
+        }
+        refused = refused.or_else(|| {
+            url::Url::parse(url)
+                .ok()
+                .and_then(|url| url.host_str().map(|host| host.chars().take(80).collect()))
+        });
+    }
+    refused.or_else(|| Some("an unreadable address".to_string()))
+}
+
 pub struct SteamGridDb<'a> {
     transport: &'a dyn EngineTransport,
     key: Result<ProviderKey, String>,
@@ -250,6 +274,14 @@ impl<'a> SteamGridDb<'a> {
             .get(self.loaded_key()?, &[endpoint, "game", game_id], &FILTERS)?
             .unwrap_or_default();
         pictures.sort_by_key(|picture| picture.rank(kind));
+        if let Some(host) = refused_host(&pictures) {
+            return Err(ScrapeOutcome::Unavailable {
+                detail: format!(
+                    "SteamGridDB: the key and the game were accepted, but its pictures are at \
+                     an address EmuWiz does not allow ({host}), so none was downloaded"
+                ),
+            });
+        }
         Ok(pictures
             .into_iter()
             .filter_map(|picture| {
@@ -666,5 +698,24 @@ mod tests {
         let base = format!("{}/api/v2", server.origin);
         let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
         assert_eq!(ask(&provider, &BTreeMap::new()), ScrapeOutcome::NotFound);
+    }
+    #[test]
+    fn pictures_at_an_address_that_is_not_allowed_are_reported_with_its_host() {
+        let picture = |url: &str| Picture {
+            url: Some(url.to_string()),
+            ..Picture::default()
+        };
+        assert_eq!(
+            refused_host(&[picture("https://pictures.example/grid/a.png")]),
+            Some("pictures.example".to_string())
+        );
+        assert_eq!(
+            refused_host(&[
+                picture("https://pictures.example/grid/a.png"),
+                picture("https://cdn2.steamgriddb.com/grid/b.png"),
+            ]),
+            None
+        );
+        assert_eq!(refused_host(&[]), None);
     }
 }
