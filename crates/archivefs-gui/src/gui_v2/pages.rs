@@ -3292,6 +3292,8 @@ impl App {
                             // Here rather than beside Play: its pages need the width.
                             super::pico_book::show(ui, game);
                             self.detail_body(ui, game, &key);
+                            // This layout returns early, so it draws it too.
+                            self.detail_online_artwork(ui, game);
                         },
                     )
                     .response
@@ -3426,23 +3428,26 @@ impl App {
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
             self.detail_cheats_link(ui, game);
-            let screenscraper = self.native_workflows.as_mut().and_then(|workflows| {
-                workflows.app.screenscraper_page.poll();
-                workflows.app.screenscraper_page.credentials()
-            });
-            if self.steamgriddb_pictures.show(
-                ui,
-                game,
-                self.artwork.index.as_deref(),
-                screenscraper,
-            ) {
-                self.refresh_artwork_index();
-            }
+            self.detail_online_artwork(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
             });
         });
+    }
+
+    /// "Get or choose artwork", for both layouts of the game page.
+    fn detail_online_artwork(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let screenscraper = self.native_workflows.as_mut().and_then(|workflows| {
+            workflows.app.screenscraper_page.poll();
+            workflows.app.screenscraper_page.credentials()
+        });
+        if self
+            .steamgriddb_pictures
+            .show(ui, game, self.artwork.index.as_deref(), screenscraper)
+        {
+            self.refresh_artwork_index();
+        }
     }
 
     /// Title, platform and (only when another game shares the title) a hint

@@ -14744,3 +14744,39 @@ fn gui_v2_catalogue_for_a_system_opens_that_system_with_the_way_back() {
     assert_eq!(app.review.dat_context, Some((7, "NES".to_string())));
     assert!(app.review.dat_back.is_none());
 }
+
+#[test]
+fn gui_v2_game_page_offers_artwork_wide_and_narrow() {
+    // 1900 wide draws two columns; 1024 wide draws one.
+    for width in [1900.0, 1024.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(vec![archive(
+            1,
+            "Example Game",
+            Some("Saturn"),
+        )]));
+        app.router.current = Route::Game(1);
+        panel_pending(&mut app, 1);
+        let size = [width, 4000.0];
+        frame(&context, &mut app, size);
+        let shown = text(&frame(&context, &mut app, size));
+        assert!(
+            shown.iter().any(|line| line == "Get or choose artwork"),
+            "{width}: {shown:?}"
+        );
+        let run = app.steamgriddb_pictures.fetch.hold_a_run(1);
+        let _ = click_label(&context, &mut app, size, "Get or choose artwork");
+        let _ = click_label(&context, &mut app, size, "Get artwork for this game");
+        let shown = text(&frame(&context, &mut app, size));
+        assert!(
+            shown.iter().any(|line| line == "Getting artwork…"),
+            "{width}"
+        );
+        // A second run would have replaced the first and dropped its receiver.
+        assert!(
+            run.send(Err("still waiting".to_string())).is_ok(),
+            "{width}"
+        );
+    }
+}

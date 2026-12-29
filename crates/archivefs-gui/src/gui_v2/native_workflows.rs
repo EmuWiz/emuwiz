@@ -5388,7 +5388,8 @@ impl NativeWorkflows {
             egui::CollapsingHeader::new(
                 "ScreenScraper: enter your credentials, test them and see the status",
             )
-            .default_open(!self.app.screenscraper_page.is_configured())
+            // Closed: open, its long form hid the providers below it.
+            .default_open(false)
             .show(ui, |ui| {
                 crate::screenscraper_page::show_screen_scraper_settings(
                     ui,

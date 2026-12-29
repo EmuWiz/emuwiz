@@ -205,7 +205,7 @@ pub(super) struct State {
     note: Option<String>,
     working: Option<(i64, mpsc::Receiver<Answer>)>,
     /// "Get artwork for this game", from every provider in the set order.
-    fetch: super::get_artwork::State,
+    pub(super) fetch: super::get_artwork::State,
     /// The page's background and logo, by file.
     banner: [Banner; 2],
 }
