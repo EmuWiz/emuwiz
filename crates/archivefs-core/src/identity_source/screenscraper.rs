@@ -768,6 +768,22 @@ fn check_header(header: Option<&serde_json::Value>) -> Result<(), ScreenScraperE
     )
 }
 
+/// Whether a small answer is the service saying the account's allowance is
+/// used up (`header.success` false with quota words). Used by the request
+/// limiter, which sees only the transport's answer.
+pub(crate) fn body_says_allowance_used_up(body: &[u8]) -> bool {
+    if body.len() > 8 * 1024 {
+        return false;
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    matches!(
+        check_header(root.get("header")),
+        Err(ScreenScraperError::QuotaExhausted { .. })
+    )
+}
+
 fn enrichment_from_wire(game: WireGame, retrieved: u64) -> Option<ScreenScraperEnrichment> {
     let provider_game_id = game.id?.to_string();
     let provider_record_id = provider_game_id.clone();

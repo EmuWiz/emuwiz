@@ -494,6 +494,151 @@ impl RequestLimiter {
     }
 }
 
+impl ProviderLimits {
+    /// The allowance a ScreenScraper account answer reports. Anything the
+    /// answer does not say keeps the safe default.
+    pub fn from_screenscraper(
+        quota: &crate::identity_source::screenscraper::QuotaSnapshot,
+    ) -> Self {
+        let narrow =
+            |value: Option<u64>| value.map(|figure| figure.min(u64::from(u32::MAX)) as u32);
+        let default = Self::default();
+        Self {
+            max_concurrent: narrow(quota.max_threads)
+                .filter(|threads| *threads > 0)
+                .unwrap_or(default.max_concurrent),
+            per_minute: narrow(quota.max_requests_per_minute).or(default.per_minute),
+            per_day: narrow(quota.max_requests_per_day),
+            unsuccessful_per_day: narrow(quota.max_negative_requests_per_day),
+        }
+    }
+}
+
+impl RequestLimiter {
+    /// Takes the provider's own count of today's requests when it is higher
+    /// than ours (use from another program, or before EmuWiz kept a count).
+    /// Never lowers a count.
+    pub fn note_provider_counts(
+        &self,
+        provider: Provider,
+        used_today: Option<u64>,
+        unsuccessful_today: Option<u64>,
+    ) {
+        let mut inner = self.shared.lock();
+        let now = inner.clock.now();
+        let entry = inner.entries.entry(provider).or_default();
+        entry.saved.roll(now);
+        let narrow = |value: u64| value.min(u64::from(u32::MAX)) as u32;
+        if let Some(used) = used_today {
+            entry.saved.used_today = entry.saved.used_today.max(narrow(used));
+        }
+        if let Some(unsuccessful) = unsuccessful_today {
+            entry.saved.unsuccessful_today =
+                entry.saved.unsuccessful_today.max(narrow(unsuccessful));
+        }
+        inner.save();
+    }
+
+    /// Applies a ScreenScraper account answer: its limits (including how
+    /// many requests may run at once) and its own count of today's use.
+    pub fn apply_screenscraper_quota(
+        &self,
+        quota: &crate::identity_source::screenscraper::QuotaSnapshot,
+    ) {
+        self.set_limits(
+            Provider::ScreenScraper,
+            ProviderLimits::from_screenscraper(quota),
+        );
+        self.note_provider_counts(
+            Provider::ScreenScraper,
+            quota.requests_today,
+            quota.negative_requests_today,
+        );
+    }
+}
+
+/// A [`ScreenScraperTransport`] that asks the limiter before every request.
+/// A held request is answered as `429` with the wait, which the client turns
+/// into its "allowance" answer; no request is made. The service's 429, 430
+/// and 431 and an answer that says the allowance is used up pause the
+/// provider (430 and 431 until the next UTC midnight).
+pub struct LimitedScreenScraperTransport<T> {
+    inner: T,
+    limiter: RequestLimiter,
+    priority: Priority,
+}
+
+impl<T> LimitedScreenScraperTransport<T> {
+    pub fn new(inner: T, limiter: RequestLimiter, priority: Priority) -> Self {
+        Self {
+            inner,
+            limiter,
+            priority,
+        }
+    }
+}
+
+impl<T: crate::identity_source::screenscraper::ScreenScraperTransport>
+    crate::identity_source::screenscraper::ScreenScraperTransport
+    for LimitedScreenScraperTransport<T>
+{
+    fn get(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<
+        crate::identity_source::screenscraper::ProviderResponse,
+        crate::identity_source::screenscraper::ScreenScraperError,
+    > {
+        use crate::identity_source::screenscraper::{
+            ProviderResponse, body_says_allowance_used_up,
+        };
+        let provider = Provider::ScreenScraper;
+        let permit = match self.limiter.acquire(provider, self.priority, None) {
+            Ok(permit) => permit,
+            Err(held) => {
+                let wait = held
+                    .resume_at()
+                    .map(|at| at.saturating_sub(self.limiter.now()).max(1))
+                    .unwrap_or(DEFAULT_PAUSE_SECONDS);
+                return Ok(ProviderResponse {
+                    status: 429,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                    retry_after: Some(Duration::from_secs(wait)),
+                });
+            }
+        };
+        match self.inner.get(url, max_bytes, timeout) {
+            Err(error) => {
+                permit.finish(RequestOutcome::Failed);
+                Err(error)
+            }
+            Ok(response) => {
+                let now = self.limiter.now();
+                let outcome = match response.status {
+                    430 | 431 => RequestOutcome::RateLimited {
+                        retry_after: Some(Duration::from_secs(seconds_until_day_end(now))),
+                    },
+                    200..=299 if body_says_allowance_used_up(&response.body) => {
+                        RequestOutcome::RateLimited {
+                            retry_after: response
+                                .retry_after
+                                .or(Some(Duration::from_secs(DEFAULT_PAUSE_SECONDS))),
+                        }
+                    }
+                    status => {
+                        outcome_for_status(status, response.retry_after.map(|wait| wait.as_secs()))
+                    }
+                };
+                permit.finish(outcome);
+                Ok(response)
+            }
+        }
+    }
+}
+
 /// Seconds from `now` to the next UTC midnight.
 pub fn seconds_until_day_end(now: u64) -> u64 {
     (now / DAY_SECONDS + 1) * DAY_SECONDS - now
@@ -1089,6 +1234,145 @@ mod tests {
         assert_eq!(limiter.status(P).in_flight, 1);
         drop(reply);
         assert_eq!(limiter.status(P).in_flight, 0);
+    }
+
+    struct SsFake {
+        calls: Arc<AtomicU32>,
+        status: u16,
+        body: &'static [u8],
+    }
+
+    impl crate::identity_source::screenscraper::ScreenScraperTransport for SsFake {
+        fn get(
+            &self,
+            _url: &str,
+            _max_bytes: usize,
+            _timeout: Duration,
+        ) -> Result<
+            crate::identity_source::screenscraper::ProviderResponse,
+            crate::identity_source::screenscraper::ScreenScraperError,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::identity_source::screenscraper::ProviderResponse {
+                status: self.status,
+                headers: BTreeMap::new(),
+                body: self.body.to_vec(),
+                retry_after: None,
+            })
+        }
+    }
+
+    fn ss_get(
+        transport: &LimitedScreenScraperTransport<SsFake>,
+    ) -> crate::identity_source::screenscraper::ProviderResponse {
+        use crate::identity_source::screenscraper::ScreenScraperTransport;
+        transport
+            .get("https://example.invalid/x", 1024, Duration::from_secs(1))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_account_answer_sets_threads_minute_day_and_unsuccessful_limits() {
+        use crate::identity_source::screenscraper::QuotaSnapshot;
+        let (limiter, _) = limiter(ProviderLimits::default());
+        limiter.apply_screenscraper_quota(&QuotaSnapshot {
+            requests_today: Some(7),
+            negative_requests_today: Some(2),
+            max_requests_per_minute: Some(30),
+            max_requests_per_day: Some(20_000),
+            max_negative_requests_per_day: Some(2_000),
+            max_threads: Some(2),
+        });
+        let status = limiter.status(Provider::ScreenScraper);
+        assert_eq!(
+            status.limits,
+            ProviderLimits {
+                max_concurrent: 2,
+                per_minute: Some(30),
+                per_day: Some(20_000),
+                unsuccessful_per_day: Some(2_000),
+            }
+        );
+        assert_eq!(status.used_today, 7, "the service's own count is taken");
+        assert_eq!(status.unsuccessful_today, 2);
+        // A lower count from the service never lowers ours.
+        limiter.note_provider_counts(Provider::ScreenScraper, Some(3), Some(0));
+        assert_eq!(limiter.status(Provider::ScreenScraper).used_today, 7);
+    }
+
+    #[test]
+    fn screenscraper_requests_are_held_at_each_limit_and_never_sent() {
+        let (limiter, _) = limiter(limits(4));
+        limiter.set_limits(
+            Provider::ScreenScraper,
+            ProviderLimits {
+                per_day: Some(2),
+                ..limits(4)
+            },
+        );
+        let calls = Arc::new(AtomicU32::new(0));
+        let transport = LimitedScreenScraperTransport::new(
+            SsFake {
+                calls: calls.clone(),
+                status: 200,
+                body: b"{}",
+            },
+            limiter.clone(),
+            Priority::Foreground,
+        );
+        assert_eq!(ss_get(&transport).status, 200);
+        assert_eq!(ss_get(&transport).status, 200);
+        let held = ss_get(&transport);
+        assert_eq!(held.status, 429);
+        assert!(held.retry_after.is_some_and(|wait| wait.as_secs() > 0));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_daily_quota_answer_pauses_screenscraper_until_the_next_utc_midnight() {
+        let (limiter, clock) = limiter(limits(4));
+        limiter.set_limits(Provider::ScreenScraper, limits(4));
+        let midnight = (clock.now() / DAY_SECONDS + 1) * DAY_SECONDS;
+        let transport = LimitedScreenScraperTransport::new(
+            SsFake {
+                calls: Arc::new(AtomicU32::new(0)),
+                status: 430,
+                body: b"",
+            },
+            limiter.clone(),
+            Priority::Foreground,
+        );
+        assert_eq!(ss_get(&transport).status, 430);
+        assert_eq!(
+            limiter
+                .try_acquire(Provider::ScreenScraper, Priority::Foreground)
+                .err(),
+            Some(Held::Paused {
+                resume_at: midnight
+            })
+        );
+    }
+
+    #[test]
+    fn an_answer_that_says_the_allowance_is_used_up_pauses_screenscraper() {
+        let (limiter, _) = limiter(limits(4));
+        limiter.set_limits(Provider::ScreenScraper, limits(4));
+        let transport = LimitedScreenScraperTransport::new(
+            SsFake {
+                calls: Arc::new(AtomicU32::new(0)),
+                status: 200,
+                body: br#"{"header":{"success":"false","error":"Quota de requetes depasse"}}"#,
+            },
+            limiter.clone(),
+            Priority::Foreground,
+        );
+        assert_eq!(ss_get(&transport).status, 200);
+        assert!(matches!(
+            limiter
+                .try_acquire(Provider::ScreenScraper, Priority::Foreground)
+                .err(),
+            Some(Held::Paused { .. })
+        ));
     }
 
     #[test]
