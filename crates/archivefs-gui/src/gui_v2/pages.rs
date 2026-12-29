@@ -465,9 +465,11 @@ impl App {
                 }
             });
         });
+        super::frame_watch::checkpoint("shell: status bar and what precedes");
         // Just above the status bar, on every page except the finder's own:
         // a running (or closing) Cheat Finder session is never hidden.
         self.cheat_finder_banner(context);
+        super::frame_watch::checkpoint("shell: cheat finder banner");
         // Classic: the header spans the window. Simple: the sidebar runs the
         // full height and the header starts beside it, so it is added first.
         if !self.simple.simple_navigation() {
@@ -596,6 +598,7 @@ impl App {
                     );
                 });
         }
+        super::frame_watch::checkpoint("shell: header and sidebar");
         egui::CentralPanel::default().show(context, |ui| {
             // Organisation's views share the page scroller; each starts at its top.
             let view_changed = self.organisation.view != self.scrolled_organisation_view;
@@ -917,6 +920,7 @@ impl App {
                 },
             );
         });
+        super::frame_watch::checkpoint("shell: central panel (page and header)");
         if self.confirm_scan {
             egui::Window::new("Scan your game folders?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(context, |ui| {
                 ui.set_max_width(440.0);

@@ -34,6 +34,28 @@ pub(super) fn timed<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
     answer
 }
 
+thread_local! {
+    static LAST_CHECKPOINT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Adds the time since the last checkpoint (or the start of the frame) to the
+/// section `name`: for the long straight-line stretches of the shell, where a
+/// closure around each part would be heavy. Call it AFTER the part it names.
+pub(super) fn checkpoint(name: &'static str) {
+    let now = Instant::now();
+    let before = LAST_CHECKPOINT.with(|last| last.replace(Some(now)));
+    if let Some(before) = before {
+        let took = now.duration_since(before);
+        SECTIONS.with(|sections| {
+            let mut sections = sections.borrow_mut();
+            match sections.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, total)) => *total += took,
+                None => sections.push((name, took)),
+            }
+        });
+    }
+}
+
 /// The slowest sections of the frame just drawn, as words, and the list made
 /// empty for the next frame.
 fn take_slowest_sections() -> String {
@@ -241,6 +263,7 @@ impl FrameWatch {
         frame.page = page;
         frame.reported = false;
         SECTIONS.with(|sections| sections.borrow_mut().clear());
+        LAST_CHECKPOINT.with(|last| last.set(Some(Instant::now())));
     }
 
     pub(super) fn end(&self) -> Duration {
