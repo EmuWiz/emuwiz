@@ -45,6 +45,37 @@ pub fn list_arrivals_at(
     paths: &[PathBuf],
     busy: &[PathBuf],
 ) -> Result<Arrived> {
+    list_arrivals_except(config_path, database_path, paths, busy, &[])
+}
+
+/// [`list_arrivals_at`] for what arrived while EmuWiz was closed, at the
+/// lowest priority: `unchanged` are folders in the same systems that need no
+/// look (see [`crate::folder_watch::FolderWatch::unchanged_at_start`]).
+pub fn list_arrivals_at_start(
+    config_path: &Path,
+    database_path: &Path,
+    paths: &[PathBuf],
+    busy: &[PathBuf],
+    unchanged: &[PathBuf],
+) -> Result<Arrived> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                crate::dat::auto_identify::lower_this_thread_priority();
+                list_arrivals_except(config_path, database_path, paths, busy, unchanged)
+            })
+            .join()
+            .unwrap_or_else(|_| Err(refuse("the look for new games stopped unexpectedly")))
+    })
+}
+
+fn list_arrivals_except(
+    config_path: &Path,
+    database_path: &Path,
+    paths: &[PathBuf],
+    busy: &[PathBuf],
+    unchanged: &[PathBuf],
+) -> Result<Arrived> {
     let mount_root = crate::configured_mount_root_at(config_path)?;
     let sources = crate::load_source_folder_configs_from(config_path)?;
     let mut database = Database::open_or_create(database_path)?;
@@ -67,7 +98,14 @@ pub fn list_arrivals_at(
     for (index, paths) in by_source {
         let source = &registered[index];
         let mut found = Arrived::default();
-        match list_in(&mut database, source, &paths, busy, &mount_root, &mut found) {
+        let mut left_out = crate::mount_root_scan_exclusions(&source.path, &mount_root);
+        left_out.extend(
+            unchanged
+                .iter()
+                .filter(|folder| folder.starts_with(&source.path))
+                .cloned(),
+        );
+        match list_in(&mut database, source, &paths, busy, left_out, &mut found) {
             Ok(()) => {
                 arrived.added.append(&mut found.added);
                 arrived.updated.append(&mut found.updated);
@@ -104,7 +142,7 @@ fn list_in(
     source: &RegisteredSourceFolder,
     paths: &[&PathBuf],
     busy: &[PathBuf],
-    mount_root: &Path,
+    left_out: Vec<PathBuf>,
     arrived: &mut Arrived,
 ) -> Result<()> {
     // The first folder below the game folder: one system.
@@ -128,7 +166,7 @@ fn list_in(
         .collect();
     let away = database.missing_in(source.id)?;
     let mut excluded = source.excluded_source_roots.clone();
-    excluded.extend(crate::mount_root_scan_exclusions(&source.path, mount_root));
+    excluded.extend(left_out);
     let entries = std::fs::read_dir(&source.path)
         .map_err(|error| crate::ArchiveFsError::io(source.path.clone(), error))?;
     for entry in entries.flatten() {
@@ -229,6 +267,37 @@ fn list_in(
 }
 
 impl Database {
+    /// When the last search of the game folder at `path` began (Unix
+    /// seconds), if that search was complete.
+    pub(crate) fn last_complete_search(&self, path: &Path) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        let failed = |error| db_error("read when a game folder was searched", error);
+        let source: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT id FROM source_folders \
+                 WHERE CAST(path AS BLOB) = ?1 AND removed_from_config_at IS NULL",
+                [path.as_os_str().as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(failed)?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        match latest_actual_attempt(&self.connection, source)? {
+            Some((run, crate::catalogue_health::ScanCoverageState::Complete, _)) => self
+                .connection
+                .query_row(
+                    "SELECT CAST(strftime('%s', started_at) AS INTEGER) FROM scan_runs WHERE id = ?1",
+                    [run],
+                    |row| row.get(0),
+                )
+                .map_err(failed),
+            _ => Ok(None),
+        }
+    }
+
     /// The files of `source` that are marked missing: one that is back is
     /// listed again though it did not change.
     fn missing_in(&self, source: i64) -> Result<BTreeSet<PathBuf>> {

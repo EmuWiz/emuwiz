@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use archivefs_core::Arrived;
-use archivefs_core::folder_watch::{FolderWatch, WatchReport};
+use archivefs_core::folder_watch::{FolderWatch, WatchMemory, WatchReport};
 use eframe::egui;
 
 use super::App;
@@ -50,7 +50,12 @@ impl State {
             return;
         }
         let waking = context.clone();
-        let started = FolderWatch::start(enabled_folders, move || waking.request_repaint());
+        let memory = archivefs_core::default_database_path()
+            .ok()
+            .map(|database| WatchMemory::beside(&database));
+        let started = FolderWatch::start_remembering(enabled_folders, memory, move || {
+            waking.request_repaint();
+        });
         match started {
             Ok(watch) => self.watch = Some(watch),
             Err(error) => self.not_started = Some(error.to_string()),
@@ -62,7 +67,7 @@ impl State {
     pub(super) fn not_listed(&mut self) {
         let asked = std::mem::take(&mut self.asked);
         if let Some(watch) = &self.watch {
-            watch.look_again(&asked);
+            watch.not_listed(&asked);
         }
     }
 
@@ -70,6 +75,7 @@ impl State {
     pub(super) fn finished(&mut self, arrived: Arrived) {
         self.asked.clear();
         if let Some(watch) = &self.watch {
+            watch.listed(&arrived);
             watch.look_again(&arrived.fresh);
         }
         self.listed |= !arrived.added.is_empty() || !arrived.updated.is_empty() || arrived.gone > 0;
@@ -177,7 +183,13 @@ impl App {
                 .and_then(FolderWatch::take_ready);
             if let Some((paths, busy)) = ready {
                 self.new_arrivals.asked = paths.clone();
-                self.start_library_folders(FolderAction::Arrivals { paths, busy });
+                let watch = self.new_arrivals.watch.as_ref();
+                let unchanged = watch.and_then(FolderWatch::unchanged_at_start);
+                self.start_library_folders(FolderAction::Arrivals {
+                    paths,
+                    busy,
+                    unchanged,
+                });
             }
         }
         // Read again only when no open review would lose its results.
