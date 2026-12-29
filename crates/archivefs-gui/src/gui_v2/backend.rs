@@ -3156,11 +3156,16 @@ pub(super) fn library_add_the_rest(
 ) -> Result<(), String> {
     let LibraryRest {
         database,
-        gate,
+        mut gate,
         start,
         recorded,
         configured,
     } = rest;
+    // A disk that is only busy (or asleep) is waited for: the rows are on
+    // screen and say "Checking storage…" and "checking" meanwhile. One slow
+    // look otherwise had the whole library said to be not answering, and
+    // every saved match on it unproven.
+    use archivefs_core::bounded_paths::{LOCAL_PATIENCE, PathGate};
     // The checked renames (each folder looked at once, bounded). A journal
     // held back (its folder is redirected) no longer hides its rows: the
     // split is made again from the checked answer. A drive that did not
@@ -3186,9 +3191,10 @@ pub(super) fn library_add_the_rest(
     }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();
-    library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, &gate),
-    );
+    let findings = gate.asked_again(LOCAL_PATIENCE, PathGate::new, |gate| {
+        archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, gate)
+    });
+    library.set_storage(&findings);
     log::debug!(
         "gui_v2 library: storage looked at after the first rows, {} ms",
         looked.elapsed().as_millis()
@@ -3226,8 +3232,10 @@ pub(super) fn library_add_the_rest(
     library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
     library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
     library.confirmed_orders_problem = confirmed_orders_problem;
-    let dat_evidence = database
-        .current_library_dat_evidence_within(sources, &gate)
+    let dat_evidence = gate
+        .asked_again(LOCAL_PATIENCE, PathGate::new, |gate| {
+            database.current_library_dat_evidence_within(sources, gate)
+        })
         .map_err(|error| error.to_string())?;
     // Descriptions and pictures only: a table that cannot be read leaves
     // them out and never holds back verification.

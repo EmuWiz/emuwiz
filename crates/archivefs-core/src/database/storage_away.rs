@@ -552,12 +552,15 @@ impl Database {
         losses: &mut [SuddenLoss],
         mut gate: impl FnMut() -> PathGate,
     ) -> Result<()> {
-        self.look_once_at_loss_places(losses.iter_mut().collect(), &gate())?;
+        let first = gate();
+        self.look_once_at_loss_places(losses.iter_mut().collect(), &first)?;
         let again: Vec<&mut SuddenLoss> = losses
             .iter_mut()
             .filter(|loss| loss.place == LossPlace::NotAnswered)
             .collect();
         if !again.is_empty() {
+            // While the first look is still out, a second one is refused.
+            first.local_disks_are_back(crate::bounded_paths::LOCAL_PATIENCE);
             self.look_once_at_loss_places(again, &gate())?;
         }
         Ok(())
