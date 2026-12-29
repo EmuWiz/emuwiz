@@ -546,6 +546,12 @@ fn only_picked_probable_matches_are_combined_and_other_systems_are_only_shown() 
     assert_eq!(summary.relocated.probable, 7);
     let shown = probable_matches(&db, &gate).unwrap();
     assert_eq!(shown.len(), 8);
+    assert!(shown.iter().all(|m| m.old_folder.ends_with("old-name")));
+    assert!(shown.iter().all(|m| m.new_folder.ends_with("new-name")));
+    let deep = system_folder(Some(&"/g".into()), std::path::Path::new("/g/snes/A/A.zip"));
+    assert_eq!(deep, PathBuf::from("/g/snes"));
+    let top = system_folder(Some(&"/g".into()), std::path::Path::new("/g/A.zip"));
+    assert_eq!(top, PathBuf::from("/g"));
     let differs: Vec<_> = shown
         .iter()
         .filter(|m| m.old_system != m.new_system)

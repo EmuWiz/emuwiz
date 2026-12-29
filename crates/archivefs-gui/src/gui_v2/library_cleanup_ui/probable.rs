@@ -57,13 +57,17 @@ pub(super) fn combine(state: &mut State, ctx: &egui::Context, picked: Picked) {
     });
 }
 
-/// The games that went from one folder to one other folder.
+/// The folders and the recorded systems, before and now.
+type GroupKey = (PathBuf, PathBuf, Option<String>, Option<String>);
+
+/// The games of one system folder that may be in one other now, all with the
+/// same recorded systems: one choice for the person.
 struct Group {
     from: PathBuf,
     to: PathBuf,
     games: Vec<usize>,
-    /// Games whose recorded systems differ.
-    differ: usize,
+    /// Set when the recorded systems differ.
+    systems: Option<String>,
 }
 
 pub(super) struct Review {
@@ -87,6 +91,17 @@ fn system(name: Option<&String>) -> &str {
     name.map_or("no system", String::as_str)
 }
 
+/// Both systems, when they differ.
+fn systems_words(found: &ProbableMatch) -> Option<String> {
+    systems_differ(found).then(|| {
+        format!(
+            "Listed as {} before and as {} now",
+            system(found.old_system.as_ref()),
+            system(found.new_system.as_ref())
+        )
+    })
+}
+
 /// What is known of one game, in words.
 fn row_words(found: &ProbableMatch) -> String {
     let from = match &found.removed_folder {
@@ -101,35 +116,28 @@ fn row_words(found: &ProbableMatch) -> String {
     } else {
         "same name and size"
     };
-    let systems = if systems_differ(found) {
-        format!(
-            ". Listed as {} before and as {} now",
-            system(found.old_system.as_ref()),
-            system(found.new_system.as_ref())
-        )
-    } else {
-        String::new()
-    };
+    let systems = systems_words(found).map_or_else(String::new, |words| format!(". {words}"));
     format!("{from}{date}, contents never compared{systems}")
 }
 
 impl Review {
     pub(super) fn new(matches: Vec<ProbableMatch>) -> Self {
-        let mut by_folder: BTreeMap<(PathBuf, PathBuf), Vec<usize>> = BTreeMap::new();
+        let mut by_folder: BTreeMap<GroupKey, Vec<usize>> = BTreeMap::new();
         for (index, found) in matches.iter().enumerate() {
-            let folder = |path: &PathBuf| path.parent().map(PathBuf::from).unwrap_or_default();
             by_folder
-                .entry((folder(&found.old_path), folder(&found.new_path)))
+                .entry((
+                    found.old_folder.clone(),
+                    found.new_folder.clone(),
+                    found.old_system.clone(),
+                    found.new_system.clone(),
+                ))
                 .or_default()
                 .push(index);
         }
         let mut groups: Vec<Group> = by_folder
             .into_iter()
-            .map(|((from, to), games)| Group {
-                differ: games
-                    .iter()
-                    .filter(|i| systems_differ(&matches[**i]))
-                    .count(),
+            .map(|((from, to, _, _), games)| Group {
+                systems: systems_words(&matches[games[0]]),
                 from,
                 to,
                 games,
@@ -171,8 +179,9 @@ impl Review {
             self.matches.len()
         ));
         ui.label(
-            "The file name and size are the same. The contents were never compared, so this is \
-             not proof. Tick only what you recognise; the rest stays as it is.",
+            "The file name and size are the same. The contents were never compared, and EmuWiz \
+             has no stored checksum that could prove it. You need not go through them: they do \
+             no harm and stay as they are. Tick a group only if you know that you moved it.",
         );
         ui.label(
             "Artwork was not checked. EmuWiz does not know whether these old records have \
@@ -267,14 +276,8 @@ impl Review {
         }
         ui.label(format!("Before: {}", group.from.display()));
         ui.label(format!("Now: {}", group.to.display()));
-        if group.differ > 0 {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!(
-                    "{} of them were listed under another system before",
-                    group.differ
-                ),
-            );
+        if let Some(systems) = &group.systems {
+            ui.colored_label(ui.visuals().warn_fg_color, systems);
         }
         egui::CollapsingHeader::new("Show the games")
             .id_salt(("probable-games", index))
@@ -372,6 +375,8 @@ mod tests {
             old,
             old_path: format!("{from}/Game {old}.zip").into(),
             new_path: format!("/games/nes/Game {old}.zip").into(),
+            old_folder: from.into(),
+            new_folder: "/games/nes".into(),
             size_bytes: 10,
             same_date: false,
             old_system: Some(was.into()),
@@ -407,7 +412,8 @@ mod tests {
             "3 old records may be",
             "contents were never compared",
             "Artwork was not checked",
-            "1 of them were listed under another system",
+            "Listed as SNES before and as NES now",
+            "You need not go through them",
         ] {
             assert!(shapes.contains(words), "{words}");
         }

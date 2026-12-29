@@ -644,7 +644,7 @@ fn summary_actions(ui: &mut egui::Ui, summary: &CleanupSummary, next: &mut Optio
     if summary.relocated.clear > 0
         && ui
             .button(format!(
-                "Combine {} content-checked matches",
+                "Keep the history of {} games proven to have moved",
                 summary.relocated.clear
             ))
             .clicked()

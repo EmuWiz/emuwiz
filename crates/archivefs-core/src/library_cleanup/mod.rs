@@ -684,6 +684,10 @@ pub struct ProbableMatch {
     pub old: i64,
     pub old_path: PathBuf,
     pub new_path: PathBuf,
+    /// The folder of the game's system, directly in its game folder, before
+    /// and now: what a person decides about, not each game's own subfolder.
+    pub old_folder: PathBuf,
+    pub new_folder: PathBuf,
     pub size_bytes: u64,
     /// Both records carry the same file date.
     pub same_date: bool,
@@ -695,6 +699,16 @@ pub struct ProbableMatch {
     /// EmuWiz never recorded which drive `removed_folder` was on: the file
     /// may be gone, or its drive may not be connected. Only the person knows.
     pub storage_unknown: bool,
+}
+
+/// `root/snes` for `root/snes/Game/Game.zip`, `root` for `root/Game.zip`.
+fn system_folder(root: Option<&PathBuf>, path: &std::path::Path) -> PathBuf {
+    let parent = path.parent().unwrap_or(path);
+    let first = root.and_then(|root| {
+        let below = parent.strip_prefix(root).ok()?.components().next();
+        Some(below.map_or_else(|| root.clone(), |name| root.join(name)))
+    });
+    first.unwrap_or_else(|| parent.to_path_buf())
 }
 
 /// Every match a person may look through, by old path. Reads only.
@@ -722,6 +736,8 @@ fn review_list(
                 old: old.id,
                 old_path: old.path.clone(),
                 new_path: twin.path.clone(),
+                old_folder: system_folder(found.roots.get(&old.source_id), &old.path),
+                new_folder: system_folder(found.roots.get(&twin.source_id), &twin.path),
                 size_bytes: twin.size.unwrap_or(0),
                 same_date: old.modified.is_some() && old.modified == twin.modified,
                 old_system: old.platform.clone(),
