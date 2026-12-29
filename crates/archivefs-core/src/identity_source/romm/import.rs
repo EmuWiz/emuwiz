@@ -679,6 +679,11 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
     // affects nothing but the progress fraction.
     let mut server_total: Option<u64> = None;
 
+    // While a person is at the window the walk works at a quarter of its pace
+    // between pages, so a refresh never makes the window feel slow.
+    let mut last_page_done = Instant::now();
+    let never_cancelled = AtomicBool::new(false);
+
     loop {
         if cancelled(cancel) {
             return Err(ImportFailure::Cancelled);
@@ -985,6 +990,10 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
                 records: &records,
             });
         }
+        crate::dat::auto_identify::pace_for_a_person(
+            &mut last_page_done,
+            cancel.unwrap_or(&never_cancelled),
+        );
     }
 
     // A final guard for the case where the walk ended on a short page before the
