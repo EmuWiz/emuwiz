@@ -108,6 +108,7 @@ mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
 mod setup_target;
+mod thegamesdb_panel;
 mod untested_leads_view;
 mod waiting_settings;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).

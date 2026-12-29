@@ -14780,3 +14780,28 @@ fn gui_v2_game_page_offers_artwork_wide_and_narrow() {
         );
     }
 }
+
+#[test]
+fn gui_v2_provider_cards_are_drawn_wide_and_narrow_and_none_without_code() {
+    for width in [1900.0, 1024.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::Section(Section::SourcesProviders);
+        let size = [width, 8000.0];
+        frame(&context, &mut app, size);
+        let shown = text(&frame(&context, &mut app, size));
+        for start in ["SteamGridDB:", "IGDB:", "TheGamesDB:"] {
+            assert!(
+                shown.iter().any(|line| line.starts_with(start)),
+                "{width} {start}: {shown:?}"
+            );
+        }
+        for absent in ["MobyGames", "OpenRetro"] {
+            assert!(
+                !shown.iter().any(|line| line.contains(absent)),
+                "{width} {absent}"
+            );
+        }
+    }
+}

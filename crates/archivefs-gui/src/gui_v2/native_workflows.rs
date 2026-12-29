@@ -101,6 +101,7 @@ pub(super) struct NativeWorkflows {
     native_romm: native_romm::State,
     steamgriddb_panel: super::steamgriddb_panel::State,
     igdb_panel: super::igdb_panel::State,
+    thegamesdb_panel: super::thegamesdb_panel::State,
     provider_order: super::provider_order::State,
     interrupted_installs: interrupted_installs::State,
     selected: Option<PathBuf>,
@@ -897,6 +898,7 @@ impl NativeWorkflows {
             native_romm: native_romm::State::default(),
             steamgriddb_panel: Default::default(),
             igdb_panel: Default::default(),
+            thegamesdb_panel: Default::default(),
             provider_order: Default::default(),
             selected: None,
             catalogue_identity_report: None,
@@ -5401,6 +5403,7 @@ impl NativeWorkflows {
         ui.add_space(8.0);
         self.steamgriddb_panel.show(ui);
         self.igdb_panel.show(ui);
+        self.thegamesdb_panel.show(ui);
         self.provider_order.show(ui);
         if self.native_romm.is_open() && self.app.romm_ui.config_draft.is_some() {
             if let Some(request) = self.app.show_romm_configuration_window(ui.ctx()) {
