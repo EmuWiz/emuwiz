@@ -9020,6 +9020,133 @@ mod tests {
         iso
     }
 
+    /// What a scan of `library` lists: name below it, system, how it is known.
+    fn scanned(
+        library: &Path,
+        known: &[(i64, crate::ScanFingerprint)],
+    ) -> Vec<(String, Option<String>, Option<crate::PlatformProvenance>)> {
+        let config = crate::Config {
+            configured_source_roots: None,
+            source_folders: vec![library.to_path_buf()],
+            mount_root: library.join("mnt"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        let mut rows: Vec<_> = crate::ArchiveScanner::new(&config)
+            .scan_archives_with_cache(known)
+            .unwrap()
+            .archives
+            .into_iter()
+            .map(|row| {
+                let name = row.path.strip_prefix(library).unwrap();
+                (
+                    name.to_string_lossy().into_owned(),
+                    row.identity.platform,
+                    row.identity.platform_provenance,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// A PSP disc that a PS3 downloader put below a `ps3` folder is a PSP
+    /// game, by its own content; anything else there stays a PS3 one. Also
+    /// when `ps3` is a link to another drive.
+    #[test]
+    #[cfg(unix)]
+    fn a_psp_disc_in_a_ps3_folder_is_listed_as_psp() {
+        let drive = FixtureDir::new("psp-below-ps3-drive");
+        let library = FixtureDir::new("psp-below-ps3-library");
+        let discs = drive.0.join("ps3/pspemu/ISO");
+        fs::create_dir_all(&discs).unwrap();
+        fs::write(discs.join("Made Up.iso"), psp_iso(b"ULUS10000", true)).unwrap();
+        fs::write(discs.join("No Marker.iso"), psp_iso(b"ULUS10001", false)).unwrap();
+        let expected = |at: &str| {
+            use crate::PlatformProvenance::{FolderAlias, HeaderIdentity};
+            vec![
+                (
+                    format!("{at}/Made Up.iso"),
+                    Some("PSP".to_string()),
+                    Some(HeaderIdentity),
+                ),
+                (
+                    format!("{at}/No Marker.iso"),
+                    Some("PS3".to_string()),
+                    Some(FolderAlias),
+                ),
+            ]
+        };
+        assert_eq!(scanned(&drive.0, &[]), expected("ps3/pspemu/ISO"));
+        std::os::unix::fs::symlink(drive.0.join("ps3"), library.0.join("ps3")).unwrap();
+        assert_eq!(scanned(&library.0, &[]), expected("ps3/pspemu/ISO"));
+    }
+
+    /// A row listed as PS3 before this check existed is looked at again,
+    /// though its file did not change.
+    #[test]
+    fn a_psp_disc_already_listed_as_ps3_is_corrected_by_the_next_scan() {
+        let library = FixtureDir::new("psp-listed-as-ps3");
+        fs::create_dir_all(library.0.join("ps3")).unwrap();
+        let disc = library.0.join("ps3/Made Up.iso");
+        fs::write(&disc, psp_iso(b"ULUS10000", true)).unwrap();
+        let metadata = fs::metadata(&disc).unwrap();
+        let known = crate::ScanFingerprint {
+            relative_path: "ps3/Made Up.iso".into(),
+            size_bytes: metadata.len(),
+            modified_time_ns: metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i128,
+            archive_kind: crate::ArchiveKind::DirectGameImage,
+            normalized_name: "made up".into(),
+            display_name: "Made Up".into(),
+            platform: Some("PS3".into()),
+            platform_provenance: Some(crate::PlatformProvenance::FolderAlias),
+            scanner_version: crate::SCANNER_VERSION.into(),
+            parser_version: crate::ARCHIVE_PARSER_VERSION.into(),
+            cache_version: crate::SCAN_CACHE_VERSION,
+            ingestion: None,
+            non_archive_kind: None,
+        };
+        let rows = scanned(&library.0, &[(1, known)]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.as_deref(), Some("PSP"));
+    }
+
+    /// An unpacked Vita game (`app/<title ID>`) is one Vita game, wherever it
+    /// lies; a folder of Vita saves has the same layout and is no game.
+    #[test]
+    fn an_unpacked_vita_game_in_a_ps3_folder_is_listed_as_one_vita_game() {
+        let library = FixtureDir::new("vita-below-ps3");
+        let folder = |place: &str, id: &str, category: &str| {
+            let root = library.0.join("ps3").join(place).join(id);
+            fs::create_dir_all(&root).unwrap();
+            ps4_folder(
+                &root,
+                &ps4_sfo(&[
+                    ("CATEGORY", category),
+                    ("TITLE", "Made Up"),
+                    ("TITLE_ID", id),
+                ]),
+            );
+            fs::write(root.join("eboot.bin"), b"made up").unwrap();
+        };
+        folder("app", "PCSE00001", "gd");
+        folder("savedata", "PCSE00002", "sd");
+        let rows = scanned(&library.0, &[]);
+        assert_eq!(
+            rows,
+            vec![(
+                "ps3/app/PCSE00001".to_string(),
+                Some("PlayStation Vita".to_string()),
+                Some(crate::PlatformProvenance::HeaderIdentity),
+            )]
+        );
+    }
+
     fn psp_standalone_sfo(disc_id: &[u8]) -> Vec<u8> {
         let entries = [
             ("DISC_ID", disc_id.to_vec(), 0x0204_u16),
