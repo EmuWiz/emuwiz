@@ -70,8 +70,7 @@ fn known_unreadable(path: &Path) -> bool {
     UNREADABLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .any(|seen| *seen == now)
+        .contains(&now)
 }
 
 fn note_unreadable(fingerprint: &FileFingerprint) {

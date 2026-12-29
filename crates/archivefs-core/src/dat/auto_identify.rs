@@ -680,6 +680,29 @@ fn give_way(
     *since = std::time::Instant::now();
 }
 
+/// Lowers the calling thread's CPU priority (nice 19) and disk priority
+/// (idle class) for the rest of its life. Only for a thread made for
+/// background work: an unprivileged thread cannot raise them again. Best
+/// effort; returns whether both were lowered.
+pub fn lower_this_thread_priority() -> bool {
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    const IOPRIO_CLASS_IDLE: libc::c_long = 3;
+    const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
+    // SAFETY: plain integer syscalls naming the calling thread (its tid, or
+    // 0 for ioprio); no memory is passed.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        let nice = libc::setpriority(libc::PRIO_PROCESS, tid, 19) == 0;
+        let io = libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            0,
+            IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+        ) == 0;
+        nice && io
+    }
+}
+
 #[cfg(test)]
 mod give_way_tests {
     use super::*;
@@ -720,28 +743,5 @@ mod give_way_tests {
         let began = Instant::now();
         give_way(&mut since, &|| true, &stop, &cancel);
         assert!(began.elapsed() < Duration::from_millis(200));
-    }
-}
-
-/// Lowers the calling thread's CPU priority (nice 19) and disk priority
-/// (idle class) for the rest of its life. Only for a thread made for
-/// background work: an unprivileged thread cannot raise them again. Best
-/// effort; returns whether both were lowered.
-pub fn lower_this_thread_priority() -> bool {
-    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
-    const IOPRIO_CLASS_IDLE: libc::c_long = 3;
-    const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
-    // SAFETY: plain integer syscalls naming the calling thread (its tid, or
-    // 0 for ioprio); no memory is passed.
-    unsafe {
-        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        let nice = libc::setpriority(libc::PRIO_PROCESS, tid, 19) == 0;
-        let io = libc::syscall(
-            libc::SYS_ioprio_set,
-            IOPRIO_WHO_PROCESS,
-            0,
-            IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
-        ) == 0;
-        nice && io
     }
 }

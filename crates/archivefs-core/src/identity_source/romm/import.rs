@@ -967,7 +967,9 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
             .ok_or(ImportFailure::InvalidPagination {
                 detail: "the next offset would overflow".to_string(),
             })?;
-        if progress.pages_fetched % CHECKPOINT_EVERY_PAGES == 0
+        if progress
+            .pages_fetched
+            .is_multiple_of(CHECKPOINT_EVERY_PAGES)
             && matches!(scope, ImportScope::Full)
             && offset as usize == records.len()
             && let Some(save) = plan.on_checkpoint.as_deref_mut()
