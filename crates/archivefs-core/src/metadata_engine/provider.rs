@@ -15,6 +15,25 @@ pub struct AssetReference {
     /// carries a credential: a provider whose media needs one does not
     /// publish a reference here.
     pub url: String,
+    /// Lower-case regional tag the provider gave the picture (`wor`, `eu`,
+    /// `us`, `jp`, `ss`, ...), or `None` when it is not regional.
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+impl AssetReference {
+    pub fn new(kind: AssetKind, url: String) -> Self {
+        Self {
+            kind,
+            url,
+            region: None,
+        }
+    }
+
+    pub fn with_region(mut self, region: &str) -> Self {
+        self.region = Some(region.trim().to_ascii_lowercase()).filter(|tag| !tag.is_empty());
+        self
+    }
 }
 
 /// What a provider can supply, so the engine never asks one for something it

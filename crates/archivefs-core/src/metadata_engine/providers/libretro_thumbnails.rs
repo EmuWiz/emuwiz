@@ -160,7 +160,11 @@ impl ScrapeProvider for LibretroThumbnails {
         let assets = KINDS
             .iter()
             .filter_map(|(kind, folder)| {
-                address(system, folder, &name).map(|url| AssetReference { kind: *kind, url })
+                address(system, folder, &name).map(|url| AssetReference {
+                    kind: *kind,
+                    url,
+                    region: None,
+                })
             })
             .collect();
         ScrapeOutcome::Found(vec![ProviderCandidate {

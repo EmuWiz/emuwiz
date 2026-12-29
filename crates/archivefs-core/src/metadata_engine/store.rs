@@ -1086,6 +1086,7 @@ mod tests {
             record.assets = vec![AssetReference {
                 kind: AssetKind::CoverFront,
                 url: format!("https://cdn.thegamesdb.net/images/original/{id}.jpg"),
+                region: None,
             }];
             record
         };
@@ -1355,6 +1356,7 @@ mod tests {
         let reference = AssetReference {
             kind: AssetKind::CoverFront,
             url: "https://cdn.thegamesdb.net/images/original/boxart/front/1-1.jpg".to_string(),
+            region: None,
         };
         let mut with_asset = provider_record(RecordState::Accepted, "1", &[]);
         with_asset.assets.push(reference.clone());

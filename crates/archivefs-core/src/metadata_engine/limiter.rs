@@ -1,0 +1,1099 @@
+//! One request limiter for every provider.
+//!
+//! Every network request any provider makes (a lookup, a picture download, a
+//! background job, a test of the connection) asks this limiter first. It
+//! enforces, before the request is made:
+//!
+//! - how many requests may be running at once,
+//! - how many may start in any minute,
+//! - how many may start in a day (UTC),
+//! - how many unsuccessful requests (not found and similar) a day allows,
+//! - a pause after a provider asked EmuWiz to slow down,
+//! - and that background work gives way while the person is present.
+//!
+//! The counters and pauses are saved in `limiter.json` in the engine folder
+//! and read back before every decision, so a restart does not reset a daily
+//! allowance and a second EmuWiz process sees the first one's use. An
+//! unreadable state file holds every provider (fail closed) instead of
+//! starting a fresh allowance.
+//!
+//! The limiter makes no request itself and holds no credential.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::http::{EngineTransport, HttpPostRequest, HttpReply, HttpRequest};
+use crate::metadata_aggregation::Provider;
+
+pub const STATE_FILE_NAME: &str = "limiter.json";
+const MAX_STATE_BYTES: u64 = 256 * 1024;
+const DAY_SECONDS: u64 = 24 * 60 * 60;
+const MINUTE_SECONDS: u64 = 60;
+const DEFAULT_PAUSE_SECONDS: u64 = 60;
+const UNREADABLE_STATE_HOLD_SECONDS: u64 = 60;
+/// The longest `acquire` waits for a slot or the minute window to free up.
+pub const MAX_WAIT_SECONDS: u64 = 30;
+const POLL: Duration = Duration::from_millis(50);
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> u64;
+    fn sleep(&self, duration: Duration);
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> u64 {
+        super::now_unix()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// What a provider allows. `None` means "no such limit known".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLimits {
+    pub max_concurrent: u32,
+    pub per_minute: Option<u32>,
+    pub per_day: Option<u32>,
+    pub unsuccessful_per_day: Option<u32>,
+}
+
+impl Default for ProviderLimits {
+    /// The safe floor used until a provider's real allowance is known.
+    fn default() -> Self {
+        Self {
+            max_concurrent: 1,
+            per_minute: Some(20),
+            per_day: None,
+            unsuccessful_per_day: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// The person asked for it and is waiting.
+    Foreground,
+    /// Background work: never takes the last slot and stops while the person
+    /// is present.
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    Success,
+    /// The provider answered and did not have it (counts toward the
+    /// unsuccessful-request limit).
+    Unsuccessful,
+    /// The provider asked EmuWiz to slow down.
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
+    /// A network or server failure.
+    Failed,
+}
+
+/// Why a request was not allowed to start, and when it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Concurrency,
+    PerMinute { resume_at: u64 },
+    PerDay { resume_at: u64 },
+    Unsuccessful { resume_at: u64 },
+    Paused { resume_at: u64 },
+    PersonPresent,
+    Cancelled,
+}
+
+impl Held {
+    pub fn resume_at(self) -> Option<u64> {
+        match self {
+            Self::PerMinute { resume_at }
+            | Self::PerDay { resume_at }
+            | Self::Unsuccessful { resume_at }
+            | Self::Paused { resume_at } => Some(resume_at),
+            Self::Concurrency | Self::PersonPresent | Self::Cancelled => None,
+        }
+    }
+
+    /// Plain-English reason, never containing an address or a credential.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Concurrency => "the provider's limit on requests at the same time is reached",
+            Self::PerMinute { .. } => "the provider's limit per minute is reached",
+            Self::PerDay { .. } => "the provider's limit for today is reached",
+            Self::Unsuccessful { .. } => {
+                "the provider's limit on unsuccessful requests for today is reached"
+            }
+            Self::Paused { .. } => "the provider asked EmuWiz to wait",
+            Self::PersonPresent => "background work waits while you are using EmuWiz",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimiterStatus {
+    pub limits: ProviderLimits,
+    pub in_flight: u32,
+    pub used_minute: u32,
+    pub used_today: u32,
+    pub unsuccessful_today: u32,
+    /// Why a foreground request would be held right now, if it would.
+    pub held: Option<Held>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Saved {
+    /// Days since the Unix epoch (UTC) the counters belong to.
+    day: u64,
+    used_today: u32,
+    unsuccessful_today: u32,
+    paused_until: u64,
+    /// Start times of requests in the last minute, ascending.
+    recent: Vec<u64>,
+}
+
+impl Saved {
+    fn merge(&mut self, other: Saved) {
+        if other.day > self.day {
+            *self = other;
+        } else if other.day == self.day {
+            self.used_today = self.used_today.max(other.used_today);
+            self.unsuccessful_today = self.unsuccessful_today.max(other.unsuccessful_today);
+            self.paused_until = self.paused_until.max(other.paused_until);
+            self.recent.extend(other.recent);
+            self.recent.sort_unstable();
+            self.recent.dedup();
+        }
+    }
+
+    fn roll(&mut self, now: u64) {
+        let today = now / DAY_SECONDS;
+        if self.day != today {
+            self.day = today;
+            self.used_today = 0;
+            self.unsuccessful_today = 0;
+        }
+        self.recent.retain(|started| now < started + MINUTE_SECONDS);
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedFile {
+    #[serde(default)]
+    providers: BTreeMap<Provider, Saved>,
+}
+
+#[derive(Debug, Default)]
+struct Entry {
+    saved: Saved,
+    limits: ProviderLimits,
+    in_flight: u32,
+}
+
+impl Entry {
+    fn check(&self, priority: Priority, person_present: bool, now: u64) -> Result<(), Held> {
+        let limits = self.limits;
+        if self.saved.paused_until > now {
+            return Err(Held::Paused {
+                resume_at: self.saved.paused_until,
+            });
+        }
+        if priority == Priority::Background && person_present {
+            return Err(Held::PersonPresent);
+        }
+        let day_end = (self.saved.day + 1) * DAY_SECONDS;
+        if let Some(per_day) = limits.per_day
+            && self.saved.used_today >= per_day
+        {
+            return Err(Held::PerDay { resume_at: day_end });
+        }
+        if let Some(allowed) = limits.unsuccessful_per_day {
+            if self.saved.unsuccessful_today >= allowed {
+                return Err(Held::Unsuccessful { resume_at: day_end });
+            }
+            // Requests still running might all turn out unsuccessful: do not
+            // start more than the remaining unsuccessful allowance.
+            if self.saved.unsuccessful_today + self.in_flight >= allowed {
+                return Err(Held::Concurrency);
+            }
+        }
+        let slots = limits.max_concurrent.max(1);
+        let slots = match priority {
+            Priority::Foreground => slots,
+            Priority::Background => slots.saturating_sub(1).max(1),
+        };
+        if self.in_flight >= slots {
+            return Err(Held::Concurrency);
+        }
+        if let Some(per_minute) = limits.per_minute {
+            let per_minute = per_minute.max(1) as usize;
+            if self.saved.recent.len() >= per_minute {
+                let oldest_counted = self.saved.recent[self.saved.recent.len() - per_minute];
+                return Err(Held::PerMinute {
+                    resume_at: oldest_counted + MINUTE_SECONDS,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Inner {
+    clock: Arc<dyn Clock>,
+    path: Option<PathBuf>,
+    person_present: bool,
+    state_unreadable: bool,
+    entries: BTreeMap<Provider, Entry>,
+}
+
+impl Inner {
+    fn merge_from_disk(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        match super::read_json::<SavedFile>(&path, MAX_STATE_BYTES) {
+            Ok(Some(file)) => {
+                self.state_unreadable = false;
+                for (provider, saved) in file.providers {
+                    self.entries.entry(provider).or_default().saved.merge(saved);
+                }
+            }
+            Ok(None) => self.state_unreadable = false,
+            Err(_) => self.state_unreadable = true,
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let file = SavedFile {
+            providers: self
+                .entries
+                .iter()
+                .map(|(provider, entry)| (*provider, entry.saved.clone()))
+                .collect(),
+        };
+        // A write that fails is not fatal: the in-memory counters still hold
+        // for this run, and the next write tries again.
+        let _ = super::write_json(path, &file);
+    }
+
+    fn evaluate(&mut self, provider: Provider, priority: Priority) -> Result<u64, Held> {
+        let now = self.clock.now();
+        self.merge_from_disk();
+        if self.state_unreadable {
+            return Err(Held::Paused {
+                resume_at: now + UNREADABLE_STATE_HOLD_SECONDS,
+            });
+        }
+        let person_present = self.person_present;
+        let entry = self.entries.entry(provider).or_default();
+        entry.saved.roll(now);
+        entry.check(priority, person_present, now).map(|()| now)
+    }
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn settle(&self, provider: Provider, outcome: RequestOutcome) {
+        let mut inner = self.lock();
+        let now = inner.clock.now();
+        let entry = inner.entries.entry(provider).or_default();
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        match outcome {
+            RequestOutcome::Success | RequestOutcome::Failed => {}
+            RequestOutcome::Unsuccessful => {
+                entry.saved.unsuccessful_today = entry.saved.unsuccessful_today.saturating_add(1);
+            }
+            RequestOutcome::RateLimited { retry_after } => {
+                let seconds = retry_after
+                    .map(|wait| wait.as_secs().max(1))
+                    .unwrap_or(DEFAULT_PAUSE_SECONDS)
+                    .min(DAY_SECONDS);
+                entry.saved.paused_until = entry.saved.paused_until.max(now + seconds);
+            }
+        }
+        inner.save();
+    }
+}
+
+/// One running request's slot. Give it back with [`Permit::finish`]; a permit
+/// dropped without finishing counts as a failed request.
+pub struct Permit {
+    shared: Arc<Shared>,
+    provider: Provider,
+    done: bool,
+}
+
+impl Permit {
+    pub fn finish(mut self, outcome: RequestOutcome) {
+        self.done = true;
+        self.shared.settle(self.provider, outcome);
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if !self.done {
+            self.shared.settle(self.provider, RequestOutcome::Failed);
+        }
+    }
+}
+
+/// A cheap handle: clones share one set of counters.
+#[derive(Clone)]
+pub struct RequestLimiter {
+    shared: Arc<Shared>,
+}
+
+static SHARED: OnceLock<RequestLimiter> = OnceLock::new();
+
+impl RequestLimiter {
+    /// The process-wide limiter, with its state in `engine_root`. The first
+    /// call decides the folder; every operation in the process, background
+    /// jobs included, uses this one.
+    pub fn shared(engine_root: &Path) -> RequestLimiter {
+        SHARED
+            .get_or_init(|| {
+                Self::with_clock(
+                    Arc::new(SystemClock),
+                    Some(engine_root.join(STATE_FILE_NAME)),
+                )
+            })
+            .clone()
+    }
+
+    pub fn with_clock(clock: Arc<dyn Clock>, state_file: Option<PathBuf>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Inner {
+                    clock,
+                    path: state_file,
+                    person_present: false,
+                    state_unreadable: false,
+                    entries: BTreeMap::new(),
+                }),
+            }),
+        }
+    }
+
+    /// Sets what the provider allows (from its own account answer or from
+    /// settings). Counters already kept are not reset.
+    pub fn set_limits(&self, provider: Provider, mut limits: ProviderLimits) {
+        limits.max_concurrent = limits.max_concurrent.max(1);
+        self.shared
+            .lock()
+            .entries
+            .entry(provider)
+            .or_default()
+            .limits = limits;
+    }
+
+    /// The person-present rule (CALIBURN's) calls this: while set, background
+    /// requests are held and foreground ones are not.
+    pub fn set_person_present(&self, present: bool) {
+        self.shared.lock().person_present = present;
+    }
+
+    /// Takes a slot if every limit allows it right now. Never waits.
+    pub fn try_acquire(&self, provider: Provider, priority: Priority) -> Result<Permit, Held> {
+        let mut inner = self.shared.lock();
+        let now = inner.evaluate(provider, priority)?;
+        let entry = inner.entries.entry(provider).or_default();
+        entry.in_flight += 1;
+        entry.saved.used_today = entry.saved.used_today.saturating_add(1);
+        entry.saved.recent.push(now);
+        inner.save();
+        drop(inner);
+        Ok(Permit {
+            shared: Arc::clone(&self.shared),
+            provider,
+            done: false,
+        })
+    }
+
+    /// Like [`try_acquire`], but waits up to [`MAX_WAIT_SECONDS`] for a free
+    /// slot or the end of the minute window. A hold that lasts longer (the
+    /// day's allowance, a pause, the person being present) comes back at once
+    /// so the caller can queue the work for later.
+    pub fn acquire(
+        &self,
+        provider: Provider,
+        priority: Priority,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Permit, Held> {
+        let clock = Arc::clone(&self.shared.lock().clock);
+        let deadline = clock.now() + MAX_WAIT_SECONDS;
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(Held::Cancelled);
+            }
+            let held = match self.try_acquire(provider, priority) {
+                Ok(permit) => return Ok(permit),
+                Err(held) => held,
+            };
+            let now = clock.now();
+            let waitable = match held {
+                Held::Concurrency => true,
+                Held::PerMinute { resume_at } => resume_at <= deadline,
+                _ => false,
+            };
+            if !waitable || now >= deadline {
+                return Err(held);
+            }
+            let wait = match held {
+                Held::PerMinute { resume_at } => {
+                    Duration::from_secs(resume_at.saturating_sub(now).max(1))
+                }
+                _ => POLL,
+            };
+            clock.sleep(wait);
+        }
+    }
+
+    pub fn status(&self, provider: Provider) -> LimiterStatus {
+        let mut inner = self.shared.lock();
+        let held = inner.evaluate(provider, Priority::Foreground).err();
+        let now = inner.clock.now();
+        let entry = inner.entries.entry(provider).or_default();
+        entry.saved.roll(now);
+        LimiterStatus {
+            limits: entry.limits,
+            in_flight: entry.in_flight,
+            used_minute: entry.saved.recent.len() as u32,
+            used_today: entry.saved.used_today,
+            unsuccessful_today: entry.saved.unsuccessful_today,
+            held,
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.shared.lock().clock.now()
+    }
+}
+
+/// Seconds from `now` to the next UTC midnight.
+pub fn seconds_until_day_end(now: u64) -> u64 {
+    (now / DAY_SECONDS + 1) * DAY_SECONDS - now
+}
+
+fn outcome_for_status(status: u16, retry_after_seconds: Option<u64>) -> RequestOutcome {
+    match status {
+        200..=299 => RequestOutcome::Success,
+        429 => RequestOutcome::RateLimited {
+            retry_after: retry_after_seconds.map(Duration::from_secs),
+        },
+        500..=599 => RequestOutcome::Failed,
+        _ => RequestOutcome::Unsuccessful,
+    }
+}
+
+/// Finishes the permit when the body has been read (or dropped), so a
+/// download counts as running until its last byte.
+struct PermitBody {
+    inner: Box<dyn Read + Send>,
+    permit: Option<Permit>,
+}
+
+impl Read for PermitBody {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buffer)
+    }
+}
+
+impl Drop for PermitBody {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            permit.finish(RequestOutcome::Success);
+        }
+    }
+}
+
+/// An [`EngineTransport`] that asks the limiter before every request. A
+/// request the limiter holds is answered as `429` with the wait, so every
+/// provider's existing rate-limit handling (pause, queue for later) applies
+/// unchanged. **Every provider is built over this, never over the HTTP
+/// client directly.**
+pub struct LimitedEngineTransport<T> {
+    inner: T,
+    limiter: RequestLimiter,
+    provider: Provider,
+    priority: Priority,
+}
+
+impl<T> LimitedEngineTransport<T> {
+    pub fn new(inner: T, limiter: RequestLimiter, provider: Provider, priority: Priority) -> Self {
+        Self {
+            inner,
+            limiter,
+            provider,
+            priority,
+        }
+    }
+}
+
+impl<T> LimitedEngineTransport<T> {
+    /// Asks the limiter; a held request is answered as `429` with the wait.
+    fn permit_or_held_reply(&self) -> Result<Permit, HttpReply> {
+        self.limiter
+            .acquire(self.provider, self.priority, None)
+            .map_err(|held| {
+                let wait = held
+                    .resume_at()
+                    .map(|at| at.saturating_sub(self.limiter.now()).max(1))
+                    .unwrap_or(DEFAULT_PAUSE_SECONDS);
+                HttpReply {
+                    status: 429,
+                    retry_after_seconds: Some(wait),
+                    validator: None,
+                    content_range_start: None,
+                    body: Box::new(std::io::empty()),
+                }
+            })
+    }
+}
+
+/// Settles the permit from the finished call: the body keeps a successful
+/// reply counted as running until it is read or dropped.
+fn settle_reply(permit: Permit, result: Result<HttpReply, String>) -> Result<HttpReply, String> {
+    match result {
+        Err(error) => {
+            permit.finish(RequestOutcome::Failed);
+            Err(error)
+        }
+        Ok(mut reply) => {
+            let outcome = outcome_for_status(reply.status, reply.retry_after_seconds);
+            if outcome == RequestOutcome::Success {
+                let body = std::mem::replace(&mut reply.body, Box::new(std::io::empty()));
+                reply.body = Box::new(PermitBody {
+                    inner: body,
+                    permit: Some(permit),
+                });
+            } else {
+                permit.finish(outcome);
+            }
+            Ok(reply)
+        }
+    }
+}
+
+impl<T: EngineTransport> EngineTransport for LimitedEngineTransport<T> {
+    fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String> {
+        match self.permit_or_held_reply() {
+            Ok(permit) => settle_reply(permit, self.inner.get(request)),
+            Err(held) => Ok(held),
+        }
+    }
+
+    /// A POST (IGDB queries, a token sign-in) takes a permit and counts
+    /// against the same limits as a GET.
+    fn post(&self, request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
+        match self.permit_or_held_reply() {
+            Ok(permit) => settle_reply(permit, self.inner.post(request)),
+            Err(held) => Ok(held),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+
+    /// A clock the test moves by hand. Starts 6400 s before a UTC midnight.
+    struct FakeClock(AtomicU64);
+
+    impl FakeClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new((20_000 * DAY_SECONDS + 80_000) * 1000)))
+        }
+
+        fn advance(&self, seconds: u64) {
+            self.0.fetch_add(seconds * 1000, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> u64 {
+            self.0.load(Ordering::SeqCst) / 1000
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.0
+                .fetch_add(duration.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+
+    const P: Provider = Provider::ScreenScraper;
+
+    fn limiter(limits: ProviderLimits) -> (RequestLimiter, Arc<FakeClock>) {
+        let clock = FakeClock::new();
+        let limiter = RequestLimiter::with_clock(clock.clone(), None);
+        limiter.set_limits(P, limits);
+        (limiter, clock)
+    }
+
+    fn limits(max_concurrent: u32) -> ProviderLimits {
+        ProviderLimits {
+            max_concurrent,
+            per_minute: None,
+            per_day: None,
+            unsuccessful_per_day: None,
+        }
+    }
+
+    #[test]
+    fn more_requests_at_once_than_allowed_are_held_back() {
+        let (limiter, _) = limiter(limits(2));
+        let first = limiter.try_acquire(P, Priority::Foreground).unwrap();
+        let second = limiter.try_acquire(P, Priority::Foreground).unwrap();
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::Concurrency)
+        );
+        assert_eq!(limiter.status(P).in_flight, 2);
+        first.finish(RequestOutcome::Success);
+        let third = limiter.try_acquire(P, Priority::Foreground).unwrap();
+        drop(second);
+        drop(third);
+        assert_eq!(
+            limiter.status(P).in_flight,
+            0,
+            "dropped permits are given back"
+        );
+    }
+
+    #[test]
+    fn many_threads_never_run_more_requests_at_once_than_allowed() {
+        let limiter = RequestLimiter::with_clock(Arc::new(SystemClock), None);
+        limiter.set_limits(P, limits(2));
+        let running = Arc::new(AtomicU32::new(0));
+        let highest = Arc::new(AtomicU32::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (limiter, running, highest) =
+                    (limiter.clone(), running.clone(), highest.clone());
+                std::thread::spawn(move || {
+                    let permit = limiter.acquire(P, Priority::Foreground, None).unwrap();
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    highest.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    permit.finish(RequestOutcome::Success);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(highest.load(Ordering::SeqCst) <= 2);
+        assert_eq!(limiter.status(P).used_today, 8, "all eight were served");
+    }
+
+    #[test]
+    fn requests_over_the_minute_limit_are_held_until_the_window_moves() {
+        let (limiter, clock) = limiter(ProviderLimits {
+            per_minute: Some(3),
+            ..limits(4)
+        });
+        let start = clock.now();
+        for _ in 0..3 {
+            limiter
+                .try_acquire(P, Priority::Foreground)
+                .unwrap()
+                .finish(RequestOutcome::Success);
+        }
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::PerMinute {
+                resume_at: start + 60
+            })
+        );
+        clock.advance(61);
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
+    }
+
+    #[test]
+    fn acquire_waits_for_the_minute_window_but_not_for_the_next_day() {
+        let (limiter, clock) = limiter(ProviderLimits {
+            per_minute: Some(1),
+            per_day: Some(2),
+            ..limits(4)
+        });
+        limiter
+            .acquire(P, Priority::Foreground, None)
+            .unwrap()
+            .finish(RequestOutcome::Success);
+        let first_started = clock.now();
+        clock.advance(40);
+        limiter
+            .acquire(P, Priority::Foreground, None)
+            .unwrap()
+            .finish(RequestOutcome::Success);
+        assert!(
+            clock.now() >= first_started + 60,
+            "it waited for the minute"
+        );
+        clock.advance(61);
+        let held = limiter.acquire(P, Priority::Foreground, None).err();
+        assert!(matches!(held, Some(Held::PerDay { .. })), "{held:?}");
+    }
+
+    #[test]
+    fn requests_over_the_daily_limit_are_held_until_midnight_utc() {
+        let (limiter, clock) = limiter(ProviderLimits {
+            per_day: Some(5),
+            ..limits(1)
+        });
+        let midnight = (clock.now() / DAY_SECONDS + 1) * DAY_SECONDS;
+        for _ in 0..5 {
+            limiter
+                .try_acquire(P, Priority::Foreground)
+                .unwrap()
+                .finish(RequestOutcome::Success);
+        }
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::PerDay {
+                resume_at: midnight
+            })
+        );
+        assert_eq!(limiter.status(P).used_today, 5);
+        clock.advance(midnight - clock.now() + 1);
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
+        assert_eq!(limiter.status(P).used_today, 1, "a new day starts again");
+    }
+
+    #[test]
+    fn unsuccessful_requests_over_the_limit_are_held_and_running_ones_are_counted() {
+        let (limiter, _) = limiter(ProviderLimits {
+            unsuccessful_per_day: Some(2),
+            ..limits(4)
+        });
+        limiter
+            .try_acquire(P, Priority::Foreground)
+            .unwrap()
+            .finish(RequestOutcome::Unsuccessful);
+        let running = limiter.try_acquire(P, Priority::Foreground).unwrap();
+        // One unsuccessful so far plus one still running: no third may start.
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::Concurrency)
+        );
+        running.finish(RequestOutcome::Unsuccessful);
+        assert!(matches!(
+            limiter.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::Unsuccessful { .. })
+        ));
+        assert_eq!(limiter.status(P).unsuccessful_today, 2);
+    }
+
+    #[test]
+    fn a_provider_asking_for_a_wait_pauses_every_request_until_then() {
+        let (limiter, clock) = limiter(limits(2));
+        let now = clock.now();
+        limiter
+            .try_acquire(P, Priority::Foreground)
+            .unwrap()
+            .finish(RequestOutcome::RateLimited {
+                retry_after: Some(Duration::from_secs(120)),
+            });
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::Paused {
+                resume_at: now + 120
+            })
+        );
+        clock.advance(121);
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
+        // No wait given: the default pause.
+        limiter
+            .try_acquire(P, Priority::Foreground)
+            .unwrap()
+            .finish(RequestOutcome::RateLimited { retry_after: None });
+        clock.advance(59);
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_err());
+        clock.advance(2);
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
+    }
+
+    #[test]
+    fn a_restart_does_not_reset_the_daily_allowance_or_a_pause() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(STATE_FILE_NAME);
+        let clock = FakeClock::new();
+        let settings = ProviderLimits {
+            per_day: Some(5),
+            ..limits(1)
+        };
+        {
+            let first = RequestLimiter::with_clock(clock.clone(), Some(path.clone()));
+            first.set_limits(P, settings);
+            for _ in 0..4 {
+                first
+                    .try_acquire(P, Priority::Foreground)
+                    .unwrap()
+                    .finish(RequestOutcome::Success);
+            }
+        }
+        // "Restart": a new limiter over the same file.
+        let second = RequestLimiter::with_clock(clock.clone(), Some(path.clone()));
+        second.set_limits(P, settings);
+        assert_eq!(second.status(P).used_today, 4);
+        second
+            .try_acquire(P, Priority::Foreground)
+            .unwrap()
+            .finish(RequestOutcome::RateLimited {
+                retry_after: Some(Duration::from_secs(600)),
+            });
+        let third = RequestLimiter::with_clock(clock.clone(), Some(path));
+        third.set_limits(P, settings);
+        assert_eq!(third.status(P).used_today, 5);
+        assert!(matches!(
+            third.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::Paused { .. })
+        ));
+        clock.advance(601);
+        assert!(
+            matches!(
+                third.try_acquire(P, Priority::Foreground).err(),
+                Some(Held::PerDay { .. })
+            ),
+            "the sixth request of the day is still refused after the pause"
+        );
+    }
+
+    #[test]
+    fn two_limiters_on_one_file_share_the_allowance() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(STATE_FILE_NAME);
+        let clock = FakeClock::new();
+        let settings = ProviderLimits {
+            per_day: Some(3),
+            ..limits(2)
+        };
+        let one = RequestLimiter::with_clock(clock.clone(), Some(path.clone()));
+        let two = RequestLimiter::with_clock(clock.clone(), Some(path));
+        one.set_limits(P, settings);
+        two.set_limits(P, settings);
+        one.try_acquire(P, Priority::Foreground)
+            .unwrap()
+            .finish(RequestOutcome::Success);
+        two.try_acquire(P, Priority::Foreground)
+            .unwrap()
+            .finish(RequestOutcome::Success);
+        one.try_acquire(P, Priority::Foreground)
+            .unwrap()
+            .finish(RequestOutcome::Success);
+        assert!(matches!(
+            two.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::PerDay { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_state_file_holds_requests_instead_of_resetting_the_allowance() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(STATE_FILE_NAME);
+        std::fs::write(&path, b"{ not json").unwrap();
+        let limiter = RequestLimiter::with_clock(FakeClock::new(), Some(path));
+        limiter.set_limits(P, limits(2));
+        assert!(matches!(
+            limiter.try_acquire(P, Priority::Foreground).err(),
+            Some(Held::Paused { .. })
+        ));
+    }
+
+    #[test]
+    fn background_work_stops_while_the_person_is_present_and_leaves_a_slot_free() {
+        let (limiter, _) = limiter(limits(2));
+        let background = limiter.try_acquire(P, Priority::Background).unwrap();
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Background).err(),
+            Some(Held::Concurrency),
+            "background never takes the last slot"
+        );
+        let foreground = limiter.try_acquire(P, Priority::Foreground).unwrap();
+        drop((background, foreground));
+        limiter.set_person_present(true);
+        assert_eq!(
+            limiter.try_acquire(P, Priority::Background).err(),
+            Some(Held::PersonPresent)
+        );
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
+    }
+
+    #[test]
+    fn a_cancelled_wait_returns_at_once() {
+        let (limiter, _) = limiter(limits(1));
+        let _held = limiter.try_acquire(P, Priority::Foreground).unwrap();
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            limiter
+                .acquire(P, Priority::Foreground, Some(&cancel))
+                .err(),
+            Some(Held::Cancelled)
+        );
+    }
+
+    struct CountingTransport(Arc<AtomicU32>);
+
+    impl EngineTransport for CountingTransport {
+        fn get(&self, _request: &HttpRequest<'_>) -> Result<HttpReply, String> {
+            self.reply()
+        }
+
+        fn post(&self, _request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
+            self.reply()
+        }
+    }
+
+    #[test]
+    fn the_limited_transport_makes_no_request_the_limiter_holds_and_answers_429() {
+        let (limiter, _) = limiter(ProviderLimits {
+            per_day: Some(2),
+            ..limits(4)
+        });
+        let calls = Arc::new(AtomicU32::new(0));
+        let transport = LimitedEngineTransport::new(
+            CountingTransport(calls.clone()),
+            limiter.clone(),
+            P,
+            Priority::Foreground,
+        );
+        for _ in 0..2 {
+            let reply = transport
+                .get(&HttpRequest::get("https://example.invalid/a"))
+                .unwrap();
+            assert_eq!(reply.status, 200);
+            let mut text = String::new();
+            let mut body = reply.body;
+            body.read_to_string(&mut text).unwrap();
+        }
+        let held = transport
+            .get(&HttpRequest::get("https://example.invalid/a"))
+            .unwrap();
+        assert_eq!(held.status, 429);
+        assert!(held.retry_after_seconds.is_some_and(|wait| wait > 0));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the third never left");
+        assert_eq!(limiter.status(P).in_flight, 0);
+    }
+
+    impl CountingTransport {
+        fn reply(&self) -> Result<HttpReply, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpReply {
+                status: 200,
+                retry_after_seconds: None,
+                validator: None,
+                content_range_start: None,
+                body: Box::new(std::io::Cursor::new(b"ok".to_vec())),
+            })
+        }
+    }
+
+    #[test]
+    fn a_post_is_held_back_at_the_limit_exactly_like_a_get() {
+        let (limiter, _) = limiter(ProviderLimits {
+            per_day: Some(2),
+            ..limits(4)
+        });
+        let calls = Arc::new(AtomicU32::new(0));
+        let transport = LimitedEngineTransport::new(
+            CountingTransport(calls.clone()),
+            limiter.clone(),
+            P,
+            Priority::Foreground,
+        );
+        let post = HttpPostRequest {
+            url: "https://example.invalid/query",
+            bearer: None,
+            headers: &[],
+            content_type: "text/plain",
+            body: b"fields name;",
+        };
+        // One GET and one POST use the day's two requests together.
+        drop(
+            transport
+                .get(&HttpRequest::get("https://example.invalid/a"))
+                .unwrap(),
+        );
+        drop(transport.post(&post).unwrap());
+        let held = transport.post(&post).unwrap();
+        assert_eq!(held.status, 429);
+        assert!(held.retry_after_seconds.is_some_and(|wait| wait > 0));
+        let held_get = transport
+            .get(&HttpRequest::get("https://example.invalid/a"))
+            .unwrap();
+        assert_eq!(held_get.status, 429);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "neither held request left");
+        assert_eq!(limiter.status(P).in_flight, 0);
+    }
+
+    #[test]
+    fn a_transport_that_cannot_post_still_refuses_through_the_wrapper() {
+        struct GetOnly;
+        impl EngineTransport for GetOnly {
+            fn get(&self, _request: &HttpRequest<'_>) -> Result<HttpReply, String> {
+                Err("not used".to_string())
+            }
+        }
+        let (limiter, _) = limiter(limits(1));
+        let transport =
+            LimitedEngineTransport::new(GetOnly, limiter.clone(), P, Priority::Foreground);
+        let post = HttpPostRequest {
+            url: "https://example.invalid/query",
+            bearer: None,
+            headers: &[],
+            content_type: "text/plain",
+            body: b"",
+        };
+        assert!(transport.post(&post).is_err());
+        assert_eq!(limiter.status(P).in_flight, 0, "the slot was given back");
+    }
+
+    #[test]
+    fn a_download_counts_as_running_until_its_body_is_finished() {
+        let (limiter, _) = limiter(limits(1));
+        let transport = LimitedEngineTransport::new(
+            CountingTransport(Arc::new(AtomicU32::new(0))),
+            limiter.clone(),
+            P,
+            Priority::Foreground,
+        );
+        let reply = transport
+            .get(&HttpRequest::get("https://example.invalid/a"))
+            .unwrap();
+        assert_eq!(limiter.status(P).in_flight, 1);
+        drop(reply);
+        assert_eq!(limiter.status(P).in_flight, 0);
+    }
+
+    #[test]
+    fn seconds_until_day_end_counts_to_utc_midnight() {
+        assert_eq!(seconds_until_day_end(DAY_SECONDS * 3), DAY_SECONDS);
+        assert_eq!(seconds_until_day_end(DAY_SECONDS * 3 + 86_399), 1);
+    }
+}

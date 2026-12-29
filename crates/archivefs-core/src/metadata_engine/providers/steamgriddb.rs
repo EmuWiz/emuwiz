@@ -1,4 +1,4 @@
-//! SteamGridDB artwork (cover, background, logo), with the user's own key.
+//! SteamGridDB artwork (cover, background, logo, icon), with the user's own key.
 //!
 //! SteamGridDB knows games by name only and cannot tell platforms apart, so
 //! a name search is never more than a suggestion. The one proven route is a
@@ -22,10 +22,15 @@ use crate::metadata_aggregation::{AssetKind, Provider};
 
 pub const API_BASE: &str = "https://www.steamgriddb.com/api/v2";
 
+/// Shown wherever providers are credited.
+pub const CREDIT: &str = "Artwork from SteamGridDB (steamgriddb.com), made by its community. \
+                          Shown inside EmuWiz only; not exported to other programs.";
+
 const ASSETS: &[AssetKind] = &[
     AssetKind::CoverFront,
     AssetKind::HeroBackground,
     AssetKind::Logo,
+    AssetKind::Icon,
 ];
 
 #[derive(Debug, Default, Deserialize)]
@@ -47,6 +52,54 @@ struct Game {
 struct Picture {
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    /// One word or a list of words: the public client library says a list,
+    /// which is not verified against a real answer, so either is read.
+    #[serde(default)]
+    style: serde_json::Value,
+}
+
+impl Picture {
+    fn is_styled(&self, style: &str) -> bool {
+        match &self.style {
+            serde_json::Value::String(one) => one == style,
+            serde_json::Value::Array(many) => many.iter().any(|one| one == style),
+            _ => false,
+        }
+    }
+
+    /// How far down this picture goes as `kind`; lower is better. Pictures
+    /// of equal rank keep the provider's own order, best scored first.
+    fn rank(&self, kind: AssetKind) -> (u8, u8) {
+        match kind {
+            // A box stands upright; a wide banner does only if nothing else.
+            AssetKind::CoverFront => {
+                let shape = match (self.width, self.height) {
+                    (Some(width), Some(height)) if height > width => 0,
+                    (Some(width), Some(height)) if height == width => 1,
+                    (Some(_), Some(_)) => 2,
+                    _ => 1,
+                };
+                (shape, u8::from(self.is_styled("blurred")))
+            }
+            // The publisher's own logo or icon before a fan's.
+            AssetKind::Logo | AssetKind::Icon => (u8::from(!self.is_styled("official")), 0),
+            _ => (0, 0),
+        }
+    }
+}
+
+/// Icons also come as Windows `.ico` files, which the artwork cache does not
+/// take: only addresses naming a picture it does are offered.
+fn is_still_picture(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp"]
+        .iter()
+        .any(|end| lower.ends_with(end))
 }
 
 pub struct SteamGridDb<'a> {
@@ -118,6 +171,22 @@ impl<'a> SteamGridDb<'a> {
         Ok(envelope.success.then_some(envelope.data).flatten())
     }
 
+    /// One small search, to learn whether the provider accepts the key.
+    pub fn check_key(&self) -> Result<(), ScrapeOutcome> {
+        let key = self
+            .key
+            .as_ref()
+            .map_err(|detail| ScrapeOutcome::NotConfigured {
+                detail: detail.clone(),
+            })?;
+        match self.get::<Vec<Game>>(key, &["search", "autocomplete", "tetris"], &[])? {
+            Some(_) => Ok(()),
+            None => Err(ScrapeOutcome::Unavailable {
+                detail: "SteamGridDB: the answer was not in the expected form".to_string(),
+            }),
+        }
+    }
+
     fn pictures(
         &self,
         key: &ProviderKey,
@@ -125,30 +194,37 @@ impl<'a> SteamGridDb<'a> {
         wanted: &[AssetKind],
     ) -> Result<Vec<AssetReference>, ScrapeOutcome> {
         let mut assets = Vec::new();
-        for (kind, endpoint, extra) in [
-            (
-                AssetKind::CoverFront,
-                "grids",
-                Some(("dimensions", "600x900")),
-            ),
-            (AssetKind::HeroBackground, "heroes", None),
-            (AssetKind::Logo, "logos", None),
+        // One request a kind: shapes and styles are chosen from the answer.
+        for (kind, endpoint) in [
+            (AssetKind::CoverFront, "grids"),
+            (AssetKind::HeroBackground, "heroes"),
+            (AssetKind::Logo, "logos"),
+            (AssetKind::Icon, "icons"),
         ] {
             if !wanted.contains(&kind) {
                 continue;
             }
-            let mut parameters = vec![("types", "static"), ("nsfw", "false"), ("humor", "false")];
-            parameters.extend(extra);
+            let parameters = [("types", "static"), ("nsfw", "false"), ("humor", "false")];
             let pictures: Vec<Picture> = self
                 .get(key, &[endpoint, "game", game_id], &parameters)?
                 .unwrap_or_default();
             // The provider lists its best-scored picture first.
             if let Some(url) = pictures
                 .into_iter()
-                .filter_map(|picture| picture.url)
-                .find(|url| approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok())
+                .filter(|picture| {
+                    picture.url.as_deref().is_some_and(|url| {
+                        approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok()
+                            && is_still_picture(url)
+                    })
+                })
+                .min_by_key(|picture| picture.rank(kind))
+                .and_then(|picture| picture.url)
             {
-                assets.push(AssetReference { kind, url });
+                assets.push(AssetReference {
+                    kind,
+                    url,
+                    region: None,
+                });
             }
         }
         Ok(assets)
@@ -307,17 +383,99 @@ mod tests {
                 AssetReference {
                     kind: AssetKind::CoverFront,
                     url: "https://cdn2.steamgriddb.com/grid/abc.png".to_string(),
+                    region: None,
                 },
                 AssetReference {
                     kind: AssetKind::Logo,
                     url: "https://cdn2.steamgriddb.com/logo/x.png".to_string(),
+                    region: None,
                 },
             ]
         );
         let paths = server.paths();
-        assert_eq!(paths.len(), 3, "no search when the id is known: {paths:?}");
-        assert!(paths[0].contains("types=static&nsfw=false&humor=false&dimensions=600x900"));
+        assert_eq!(paths.len(), 4, "no search when the id is known: {paths:?}");
+        assert!(paths[0].ends_with("types=static&nsfw=false&humor=false"));
         assert!(paths.iter().all(|path| !path.contains(TEST_KEY)));
+    }
+
+    #[test]
+    fn an_upright_cover_and_an_official_logo_are_preferred() {
+        let server = TestServer::start(|request| {
+            let body = if request.path.contains("/grids/") {
+                r#"{"success":true,"data":[
+                    {"url":"https://cdn2.steamgriddb.com/grid/wide.png","width":920,"height":430},
+                    {"url":"https://cdn2.steamgriddb.com/grid/soft.png","width":600,"height":900,"style":"blurred"},
+                    {"url":"https://cdn2.steamgriddb.com/grid/tall.png","width":600,"height":900,"style":["alternate"]},
+                    {"url":"https://cdn2.steamgriddb.com/grid/later.png","width":600,"height":900}]}"#
+            } else {
+                r#"{"success":true,"data":[
+                    {"url":"https://cdn2.steamgriddb.com/logo/fan.png","style":"white"},
+                    {"url":"https://cdn2.steamgriddb.com/logo/own.png","style":["official"]}]}"#
+            };
+            Response::ok(body)
+        });
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let ids = BTreeMap::from([(Provider::SteamGridDb, "7".to_string())]);
+        let outcome = provider.lookup(
+            &ScrapeQuery {
+                evidence: &evidence(),
+                provider_ids: &ids,
+                want_fields: &[],
+                want_assets: &[AssetKind::CoverFront, AssetKind::Logo],
+            },
+            0,
+        );
+        let ScrapeOutcome::Found(candidates) = outcome else {
+            panic!("expected artwork");
+        };
+        let urls: Vec<&str> = candidates[0]
+            .assets
+            .iter()
+            .map(|asset| asset.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://cdn2.steamgriddb.com/grid/tall.png",
+                "https://cdn2.steamgriddb.com/logo/own.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_icon_the_cache_cannot_keep_is_passed_over() {
+        let server = TestServer::start(|request| {
+            assert!(request.path.starts_with("/api/v2/icons/game/7"));
+            Response::ok(
+                r#"{"success":true,"data":[
+                    {"url":"https://cdn2.steamgriddb.com/icon/a.ico","style":"official"},
+                    {"url":"https://cdn2.steamgriddb.com/icon/b.PNG","style":"custom"}]}"#,
+            )
+        });
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let ids = BTreeMap::from([(Provider::SteamGridDb, "7".to_string())]);
+        let outcome = provider.lookup(
+            &ScrapeQuery {
+                evidence: &evidence(),
+                provider_ids: &ids,
+                want_fields: &[],
+                want_assets: &[AssetKind::Icon],
+            },
+            0,
+        );
+        let ScrapeOutcome::Found(candidates) = outcome else {
+            panic!("expected an icon");
+        };
+        assert_eq!(candidates[0].assets.len(), 1);
+        assert_eq!(candidates[0].assets[0].kind, AssetKind::Icon);
+        assert_eq!(
+            candidates[0].assets[0].url,
+            "https://cdn2.steamgriddb.com/icon/b.PNG"
+        );
     }
 
     #[test]
@@ -380,6 +538,23 @@ mod tests {
         assert!(matches!(
             ask(&provider, &BTreeMap::new()),
             ScrapeOutcome::RateLimited { .. }
+        ));
+    }
+
+    #[test]
+    fn checking_a_key_takes_one_small_request() {
+        let server = server();
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        // The fixture answers any search.
+        assert_eq!(provider.check_key(), Ok(()));
+        assert_eq!(server.paths().len(), 1);
+        let wrong =
+            SteamGridDb::new(&transport, ProviderKey::parse("another-test-word")).with_base(&base);
+        assert!(matches!(
+            wrong.check_key(),
+            Err(ScrapeOutcome::NotConfigured { .. })
         ));
     }
 

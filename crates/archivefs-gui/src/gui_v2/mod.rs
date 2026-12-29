@@ -260,6 +260,7 @@ mod simple_shell;
 mod single_file_restore;
 mod source_impact;
 mod sources_providers;
+mod steamgriddb_panel;
 #[cfg(test)]
 mod stale_inspection_tests;
 mod start_page;
