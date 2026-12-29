@@ -47,7 +47,7 @@ impl Database {
     /// Strong hashes the catalogue already holds per row: `archive_hash`, and
     /// the SHA-1/SHA-256 an earlier DAT audit compared. Nothing is hashed.
     pub(crate) fn reconciliation_row_hashes(&self) -> Result<HashMap<i64, Vec<StrongHash>>> {
-        self.row_hashes_where("", &[])
+        row_hashes_where(&self.connection, "", &[])
     }
 
     /// [`Self::reconciliation_row_hashes`] for these records only.
@@ -57,80 +57,82 @@ impl Database {
     ) -> Result<HashMap<i64, Vec<StrongHash>>> {
         let mut out = HashMap::new();
         for id in ids {
-            out.extend(self.row_hashes_where("= ?1", &[*id])?);
+            out.extend(row_hashes_where(&self.connection, "= ?1", &[*id])?);
         }
         Ok(out)
     }
+}
 
-    /// `only`: empty for every record, or a condition on the record id with
-    /// its one parameter in `args`.
-    fn row_hashes_where(&self, only: &str, args: &[i64]) -> Result<HashMap<i64, Vec<StrongHash>>> {
-        let params = rusqlite::params_from_iter(args.iter());
-        let mut hashes: HashMap<i64, Vec<StrongHash>> = HashMap::new();
-        let mut add = |id: i64, algorithm, value: Option<&str>| {
-            if let Some(hash) = value.and_then(|v| StrongHash::new(algorithm, v)) {
-                let list = hashes.entry(id).or_default();
-                if !list.contains(&hash) {
-                    list.push(hash);
-                }
-            }
-        };
-        let mut stmt = self
-            .connection
-            .prepare(&format!(
-                "SELECT id, archive_hash FROM archives WHERE archive_hash IS NOT NULL{}",
-                if only.is_empty() {
-                    String::new()
-                } else {
-                    format!(" AND id {only}")
-                }
-            ))
-            .map_err(|e| db_error("prepare row hash evidence", e))?;
-        let rows = stmt
-            .query_map(params, |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| db_error("read row hash evidence", e))?;
-        for row in rows {
-            let (id, hash) = row.map_err(|e| db_error("decode row hash evidence", e))?;
-            add(id, StrongHashAlgorithm::Sha256, Some(&hash));
-        }
-        drop(stmt);
-        let mut stmt = self
-            .connection
-            .prepare(&format!(
-                "SELECT archive_id, facts_json FROM library_dat_identities{}",
-                if only.is_empty() {
-                    String::new()
-                } else {
-                    format!(" WHERE archive_id {only}")
-                }
-            ))
-            .map_err(|e| db_error("prepare audited hash evidence", e))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|e| db_error("read audited hash evidence", e))?;
-        for row in rows {
-            let (id, bytes) = row.map_err(|e| db_error("decode audited hash evidence", e))?;
-            // An unreadable record contributes no evidence rather than failing.
-            if let Ok(identity) = serde_json::from_slice::<
-                crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
-            >(&bytes)
-            {
-                add(
-                    id,
-                    StrongHashAlgorithm::Sha1,
-                    identity.audited_hashes.sha1.as_deref(),
-                );
-                add(
-                    id,
-                    StrongHashAlgorithm::Sha256,
-                    identity.audited_hashes.sha256.as_deref(),
-                );
+/// `only`: empty for every record, or a condition on the record id with
+/// its one parameter in `args`.
+pub(super) fn row_hashes_where(
+    connection: &rusqlite::Connection,
+    only: &str,
+    args: &[i64],
+) -> Result<HashMap<i64, Vec<StrongHash>>> {
+    let params = rusqlite::params_from_iter(args.iter());
+    let mut hashes: HashMap<i64, Vec<StrongHash>> = HashMap::new();
+    let mut add = |id: i64, algorithm, value: Option<&str>| {
+        if let Some(hash) = value.and_then(|v| StrongHash::new(algorithm, v)) {
+            let list = hashes.entry(id).or_default();
+            if !list.contains(&hash) {
+                list.push(hash);
             }
         }
-        Ok(hashes)
+    };
+    let mut stmt = connection
+        .prepare(&format!(
+            "SELECT id, archive_hash FROM archives WHERE archive_hash IS NOT NULL{}",
+            if only.is_empty() {
+                String::new()
+            } else {
+                format!(" AND id {only}")
+            }
+        ))
+        .map_err(|e| db_error("prepare row hash evidence", e))?;
+    let rows = stmt
+        .query_map(params, |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| db_error("read row hash evidence", e))?;
+    for row in rows {
+        let (id, hash) = row.map_err(|e| db_error("decode row hash evidence", e))?;
+        add(id, StrongHashAlgorithm::Sha256, Some(&hash));
     }
+    drop(stmt);
+    let mut stmt = connection
+        .prepare(&format!(
+            "SELECT archive_id, facts_json FROM library_dat_identities{}",
+            if only.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE archive_id {only}")
+            }
+        ))
+        .map_err(|e| db_error("prepare audited hash evidence", e))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(|e| db_error("read audited hash evidence", e))?;
+    for row in rows {
+        let (id, bytes) = row.map_err(|e| db_error("decode audited hash evidence", e))?;
+        // An unreadable record contributes no evidence rather than failing.
+        if let Ok(identity) = serde_json::from_slice::<
+            crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+        >(&bytes)
+        {
+            add(
+                id,
+                StrongHashAlgorithm::Sha1,
+                identity.audited_hashes.sha1.as_deref(),
+            );
+            add(
+                id,
+                StrongHashAlgorithm::Sha256,
+                identity.audited_hashes.sha256.as_deref(),
+            );
+        }
+    }
+    Ok(hashes)
 }

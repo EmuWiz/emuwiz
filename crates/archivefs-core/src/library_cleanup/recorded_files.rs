@@ -114,12 +114,7 @@ pub(crate) fn add_proven(
             });
         }
     }
-    let added: HashSet<i64> = matches.iter().map(|m| m.old).collect();
-    found.clear.retain(|m| !added.contains(&m.old));
-    found.clear.append(&mut matches);
-    found.ambiguous.retain(|(old, _)| !added.contains(old));
-    found.name_size_only.retain(|(old, _)| !added.contains(old));
-    found.no_twin.retain(|old| !added.contains(old));
+    found.replace_with(matches);
     Ok(())
 }
 
