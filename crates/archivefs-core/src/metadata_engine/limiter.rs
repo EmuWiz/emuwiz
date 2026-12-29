@@ -1075,7 +1075,8 @@ pub fn seconds_until_day_end(now: u64) -> u64 {
     (now / DAY_SECONDS + 1) * DAY_SECONDS - now
 }
 
-fn outcome_for_status(status: u16, retry_after_seconds: Option<u64>) -> RequestOutcome {
+/// What an HTTP status means for the allowance.
+pub fn outcome_for_status(status: u16, retry_after_seconds: Option<u64>) -> RequestOutcome {
     match status {
         200..=299 => RequestOutcome::Success,
         429 => RequestOutcome::RateLimited {

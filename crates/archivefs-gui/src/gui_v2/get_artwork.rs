@@ -220,7 +220,7 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
     };
     write_pending(&pending_file, &state)?;
     let limiter = RequestLimiter::shared(&root);
-    let paused_before: Vec<Provider> = ASKED.into_iter().filter(|p| paused(&limiter, *p)).collect();
+    let refusals = Refusals::watch(&limiter, started);
     let mut stopped = false;
     let mut worked = 0;
     // A few at a time: "Get artwork" is not locked out until all are done.
@@ -234,31 +234,23 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
             },
             &mut |_| {},
             |scraper, _, _| {
-                for (path, evidence, known) in group {
-                    // The first refusal or slow-down ends the whole run.
-                    stopped = stopped
-                        || ASKED.into_iter().any(|p| {
-                            limiter
-                                .status(p)
-                                .last_refused
-                                .is_some_and(|at| at >= started)
-                                || (paused(&limiter, p) && !paused_before.contains(&p))
-                        });
-                    if stopped {
-                        break;
-                    }
-                    let report = scraper.scrape_game(
-                        evidence,
-                        known,
-                        &ScrapeRequest::default(),
-                        now_unix(),
-                        None,
-                    );
-                    if report.is_ok_and(|report| finished(&report)) {
-                        state.games.remove(path);
-                    }
-                    worked += 1;
-                }
+                stopped = each_until(
+                    group,
+                    || refusals.any(),
+                    |(path, evidence, known)| {
+                        let report = scraper.scrape_game(
+                            evidence,
+                            known,
+                            &ScrapeRequest::default(),
+                            now_unix(),
+                            None,
+                        );
+                        if report.is_ok_and(|report| finished(&report)) {
+                            state.games.remove(path);
+                        }
+                        worked += 1;
+                    },
+                );
             },
         )?;
         write_pending(&pending_file, &state)?;
@@ -306,6 +298,46 @@ const ASKED: [Provider; 5] = [
 
 fn paused(limiter: &RequestLimiter, provider: Provider) -> bool {
     matches!(limiter.status(provider).held, Some(Held::Paused { .. }))
+}
+
+/// Watches for a refusal (401, 403) or a slow-down (429) that happens from
+/// now on. A pause that was already running is not a new one.
+struct Refusals<'a> {
+    limiter: &'a RequestLimiter,
+    started: u64,
+    paused_before: Vec<Provider>,
+}
+
+impl<'a> Refusals<'a> {
+    fn watch(limiter: &'a RequestLimiter, started: u64) -> Self {
+        Self {
+            limiter,
+            started,
+            paused_before: ASKED.into_iter().filter(|p| paused(limiter, *p)).collect(),
+        }
+    }
+
+    fn any(&self) -> bool {
+        ASKED.into_iter().any(|provider| {
+            self.limiter
+                .status(provider)
+                .last_refused
+                .is_some_and(|at| at >= self.started)
+                || (paused(self.limiter, provider) && !self.paused_before.contains(&provider))
+        })
+    }
+}
+
+/// Works through `items` until `stop` says so, asked before each one. True if
+/// it stopped early.
+fn each_until<T>(items: &[T], stop: impl Fn() -> bool, mut work: impl FnMut(&T)) -> bool {
+    for item in items {
+        if stop() {
+            return true;
+        }
+        work(item);
+    }
+    false
 }
 
 fn read_pending(file: &Path) -> Pending {
@@ -498,6 +530,8 @@ impl State {
 mod tests {
     use super::*;
     use archivefs_core::metadata_engine::evidence::GameKey;
+    use archivefs_core::metadata_engine::limiter::{SystemClock, outcome_for_status};
+    use std::sync::Arc;
 
     #[test]
     fn nobody_reachable_nobody_asked_and_nothing_new_read_differently() {
@@ -576,5 +610,44 @@ mod tests {
         assert_eq!(back_off_seconds(1), 3600);
         assert_eq!(back_off_seconds(2), 7200);
         assert_eq!(back_off_seconds(40), 86_400);
+    }
+
+    /// The games worked on when the first one is answered with `status`.
+    fn worked_when_the_first_answer_is(status: u16) -> Vec<u8> {
+        let limiter = RequestLimiter::with_clock(Arc::new(SystemClock), None);
+        let refusals = Refusals::watch(&limiter, now_unix());
+        let mut worked = Vec::new();
+        each_until(
+            &[1, 2, 3],
+            || refusals.any(),
+            |game| {
+                worked.push(*game);
+                limiter
+                    .try_acquire(Provider::Hasheous, Priority::Background)
+                    .unwrap()
+                    .finish(outcome_for_status(status, None));
+            },
+        );
+        worked
+    }
+
+    #[test]
+    fn a_catch_up_stops_at_the_first_401() {
+        assert_eq!(worked_when_the_first_answer_is(401), [1]);
+    }
+
+    #[test]
+    fn a_catch_up_stops_at_the_first_403() {
+        assert_eq!(worked_when_the_first_answer_is(403), [1]);
+    }
+
+    #[test]
+    fn a_catch_up_stops_at_the_first_429() {
+        assert_eq!(worked_when_the_first_answer_is(429), [1]);
+    }
+
+    #[test]
+    fn a_catch_up_goes_on_after_an_ordinary_answer() {
+        assert_eq!(worked_when_the_first_answer_is(200), [1, 2, 3]);
     }
 }
