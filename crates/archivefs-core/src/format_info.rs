@@ -124,7 +124,7 @@ pub fn explain(info: &FormatInfo, installed: &[InstalledEmulator]) -> String {
             let seen = installed.iter().find(|i| i.emulator == fact.emulator);
             let here = match seen {
                 None => "not checked on this computer",
-                Some(i) if !i.installed => "not installed",
+                Some(i) if !i.installed => "not found on this computer",
                 Some(i)
                     if fact.reads == "yes" && !fact.needs.is_empty() && !i.dependency_present =>
                 {
@@ -176,7 +176,7 @@ pub fn explain(info: &FormatInfo, installed: &[InstalledEmulator]) -> String {
 ///
 /// Scope, stated so no page over-claims: installed programs are the ones the
 /// read-only inventory finds on `PATH`; a program kept elsewhere (an AppImage
-/// in a home folder) shows as "not installed" here until the inventory learns
+/// in a home folder) shows as "not found on this computer" here until the inventory learns
 /// it. Amiberry counts as having its decoder only when its version is known
 /// to be 8 or later (the 8.x AppImage carries the library inside; measured).
 pub fn installed_here() -> Vec<InstalledEmulator> {
@@ -308,7 +308,7 @@ mod tests {
         let fine = explain(&ipf, &[seen("FS-UAE", true, true)]);
         assert!(!fine.contains("Missing:"), "{fine}");
         let none = explain(&ipf, &[seen("FS-UAE", false, false)]);
-        assert!(none.contains("FS-UAE: reads it (not installed"), "{none}");
+        assert!(none.contains("FS-UAE: reads it (not found on this computer"), "{none}");
     }
 
     #[test]
