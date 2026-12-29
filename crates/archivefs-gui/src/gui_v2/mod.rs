@@ -66,6 +66,7 @@ mod game_documents;
 mod game_recovery;
 mod game_rename;
 mod game_verification_guidance;
+mod get_artwork;
 #[cfg(test)]
 mod glyph_coverage_tests;
 mod graphics_page;
@@ -260,13 +261,12 @@ mod simple_shell;
 mod single_file_restore;
 mod source_impact;
 mod sources_providers;
-mod get_artwork;
-mod steamgriddb_panel;
-mod steamgriddb_pictures;
 #[cfg(test)]
 mod stale_inspection_tests;
 mod start_page;
 mod status_words;
+mod steamgriddb_panel;
+mod steamgriddb_pictures;
 mod storage_recompress;
 mod storage_return;
 mod storage_review;

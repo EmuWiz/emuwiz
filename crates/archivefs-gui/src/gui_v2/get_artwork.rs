@@ -12,13 +12,13 @@ use archivefs_core::identity_source::model::IdentityProvider;
 use archivefs_core::metadata_aggregation::Provider;
 use archivefs_core::metadata_engine::{
     EngineLock,
-    assets::{AssetCache, AssetDownloader, DownloadQueue, approved_hosts},
+    assets::{AssetCache, AssetDownloader, DownloadQueue},
     default_engine_root,
     engine::{KnownFacts, ScrapeReport, ScrapeRequest, Scraper},
     evidence::{GameEvidence, evidence_from_view},
-    http::{EngineTransport, HttpReply, HttpRequest, UreqEngineTransport, approved_https_url},
+    http::UreqEngineTransport,
     keys::{ProviderKey, load_provider_key_files},
-    limiter::{LimitedEngineTransport, Priority, RequestLimiter},
+    limiter::{LimitedEngineTransport, Priority, RequestLimiter, RoutedEngineTransport},
     now_unix,
     policy::load_policy,
     provider::ScrapeProvider,
@@ -33,13 +33,6 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc;
 
-/// The providers whose files are downloaded, each with its own limits.
-const FILE_PROVIDERS: [Provider; 3] = [
-    Provider::LibretroThumbnails,
-    Provider::TheGamesDb,
-    Provider::SteamGridDb,
-];
-
 type Limited = LimitedEngineTransport<UreqEngineTransport>;
 
 fn limited(engine: &Path, provider: Provider) -> Limited {
@@ -49,28 +42,6 @@ fn limited(engine: &Path, provider: Provider) -> Limited {
         provider,
         Priority::Foreground,
     )
-}
-
-/// The engine downloads every provider's files through one transport: each
-/// request is counted against the provider whose picture host it names.
-struct ByHost(Vec<(Provider, Limited)>);
-
-fn file_provider(url: &str) -> Option<Provider> {
-    FILE_PROVIDERS
-        .into_iter()
-        .find(|provider| approved_https_url(url, approved_hosts(*provider)).is_ok())
-}
-
-impl EngineTransport for ByHost {
-    fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String> {
-        let wanted = file_provider(request.url).ok_or("the picture host is not approved")?;
-        self.0
-            .iter()
-            .find(|(provider, _)| *provider == wanted)
-            .ok_or("the picture host is not approved")?
-            .1
-            .get(request)
-    }
 }
 
 fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
@@ -136,11 +107,11 @@ fn fetch(archive: &PersistedArchive, by_file_name: bool) -> Result<ScrapeReport,
     let romm = RommCacheProvider::new(romm_cache.as_ref());
     let providers: Vec<&dyn ScrapeProvider> =
         vec![&hasheous, &thumbnails, &thegamesdb, &steamgriddb, &romm];
-    let by_host = ByHost(
-        FILE_PROVIDERS
-            .into_iter()
-            .map(|provider| (provider, limited(&root, provider)))
-            .collect(),
+    // Each file is counted against the provider whose picture host it names.
+    let by_host = RoutedEngineTransport::new(
+        UreqEngineTransport::new(),
+        RequestLimiter::shared(&root),
+        Priority::Foreground,
     );
     let downloader = AssetDownloader::new(&assets, &by_host);
     let queue = DownloadQueue::new(&root);
@@ -250,20 +221,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_download_is_counted_against_the_provider_whose_host_it_names() {
-        assert_eq!(
-            file_provider("https://cdn2.steamgriddb.com/grid/a.png"),
-            Some(Provider::SteamGridDb)
-        );
-        assert_eq!(
-            file_provider("https://cdn.thegamesdb.net/images/a.jpg"),
-            Some(Provider::TheGamesDb)
-        );
-        assert_eq!(file_provider("https://example.org/a.png"), None);
-        assert_eq!(file_provider("http://cdn2.steamgriddb.com/a.png"), None);
-    }
 
     #[test]
     fn the_person_is_told_what_happened_in_plain_words() {
