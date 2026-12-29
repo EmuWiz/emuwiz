@@ -21,14 +21,14 @@ use archivefs_core::metadata_engine::{
     engine::{KnownFacts, ScrapeReport, ScrapeRequest, Scraper},
     evidence::{GameEvidence, evidence_from_view},
     http::UreqEngineTransport,
-    keys::{ProviderKey, load_provider_key_files},
     limiter::{
-        LimitedEngineTransport, Priority, RequestLimiter, RoutedEngineTransport,
-        limited_screenscraper_transport,
+        LimitedEngineTransport, LimitedHasheousTransport, Priority, RequestLimiter,
+        RoutedEngineTransport, limited_screenscraper_transport,
     },
     now_unix,
     policy::load_policy,
     provider::ScrapeProvider,
+    provider_registry::load_credential,
     providers::{
         hasheous::HasheousBridge,
         igdb::{self, Igdb},
@@ -94,7 +94,7 @@ fn kind_name(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::CoverFront => "Cover",
         AssetKind::Screenshot => "Screenshot",
-        AssetKind::Hero => "Background",
+        AssetKind::HeroBackground => "Background",
         AssetKind::Logo => "Logo",
         AssetKind::Icon => "Icon",
         _ => "Other picture",
@@ -108,7 +108,7 @@ fn suppliers(record: &GameRecord, order: &[Provider]) -> Vec<String> {
     for kind in [
         AssetKind::CoverFront,
         AssetKind::Screenshot,
-        AssetKind::Hero,
+        AssetKind::HeroBackground,
         AssetKind::Logo,
         AssetKind::Icon,
     ] {
@@ -161,26 +161,25 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
     let _job = EngineLock::try_job(&root)?;
     let policy = load_policy(&root)?;
     let store = MetadataStore::new(&root);
-    let keys = load_provider_key_files(&root)?;
     let assets = AssetCache::new(&root);
-    let hasheous_transport = HasheousTransport::default();
-    let hasheous_key = keys
-        .hasheous_key_file
-        .as_deref()
-        .and_then(|path| ProviderKey::load("Hasheous", Some(path)).ok());
+    let hasheous_transport = LimitedHasheousTransport::new(
+        HasheousTransport::default(),
+        RequestLimiter::shared(&root),
+        Priority::Foreground,
+    );
+    let hasheous_key = load_credential(&root, Provider::Hasheous).ok();
     let hasheous = HasheousBridge::new(&hasheous_transport).with_client_key(hasheous_key);
     let thumbnails = LibretroThumbnails;
     let tgdb_transport = limited(&root, Provider::TheGamesDb);
     let thegamesdb = TheGamesDb::new(
         &tgdb_transport,
-        ProviderKey::load("TheGamesDB", keys.thegamesdb_key_file.as_deref()),
+        load_credential(&root, Provider::TheGamesDb),
         &root,
     );
     let sgdb_transport = limited(&root, Provider::SteamGridDb);
-    let config = archivefs_core::app_dirs::config_dir().ok();
     let steamgriddb = SteamGridDb::new(
         &sgdb_transport,
-        super::steamgriddb_panel::read_key(config.as_deref(), keys.steamgriddb_key_file.as_deref()),
+        load_credential(&root, Provider::SteamGridDb),
     );
     let screenscraper_client = screenscraper.map(|credentials| {
         ScreenScraperClient::new(
@@ -197,13 +196,7 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
         .map(ScreenScraperProvider::new);
     igdb::register_limits(&RequestLimiter::shared(&root));
     let igdb_transport = limited(&root, Provider::Igdb);
-    let igdb = Igdb::new(
-        &igdb_transport,
-        match config.as_deref() {
-            Some(config) => ProviderKey::load_private_in(config, Provider::Igdb),
-            None => Err("EmuWiz has no settings folder".to_string()),
-        },
-    );
+    let igdb = Igdb::new(&igdb_transport, load_credential(&root, Provider::Igdb));
     let romm_cache = archivefs_core::identity_source::settings::default_identity_root()
         .ok()
         .and_then(|root| {

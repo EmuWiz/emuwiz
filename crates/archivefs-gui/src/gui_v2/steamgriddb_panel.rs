@@ -2,7 +2,7 @@
 //! and the provider's credit. Nothing is asked of the service until a button
 //! is pressed.
 
-use super::provider_status::{status_words, success_for_key};
+use super::provider_status::status_words;
 use archivefs_core::app_dirs::config_dir;
 use archivefs_core::metadata_aggregation::Provider;
 use archivefs_core::metadata_engine::{
@@ -38,10 +38,17 @@ enum Tested {
     Failed(String),
 }
 
-/// The key in `path`, with the private folder's own checks when it is there.
+/// Whether the private folder holds a SteamGridDB key. Only existence is
+/// looked at here; the key is not read.
+fn has_private_key(config: &Path) -> bool {
+    std::fs::symlink_metadata(private_key_path_in(config, Provider::SteamGridDb)).is_ok()
+}
+
+/// The private folder's key, with its own checks, or else the key file named
+/// in the provider settings.
 pub(super) fn read_key(config: Option<&Path>, path: Option<&Path>) -> Result<ProviderKey, String> {
     match config {
-        Some(config) if path == Some(&private_key_path_in(config, Provider::SteamGridDb)) => {
+        Some(config) if has_private_key(config) => {
             ProviderKey::load_private_in(config, Provider::SteamGridDb)
         }
         _ => ProviderKey::load("SteamGridDB", path),
@@ -87,25 +94,21 @@ impl State {
     }
 
     fn status(&self) -> String {
-        let last = self
-            .root
+        let key_file = self
+            .config
             .as_deref()
-            .and_then(|root| {
-                RequestLimiter::shared(root).last_success_cached(Provider::SteamGridDb)
-            })
-            .and_then(|at| match &self.config {
-                Some(config) => success_for_key(
-                    Some(at),
-                    &private_key_path_in(config, Provider::SteamGridDb),
-                ),
-                None => Some(at),
-            });
-        let verified = match self.tested {
-            Tested::Not => None,
-            Tested::Worked => Some(true),
-            Tested::Failed(_) => Some(false),
-        };
-        status_words(self.configured == Some(true), verified, last)
+            .map(|config| private_key_path_in(config, Provider::SteamGridDb));
+        status_words(
+            self.root.as_deref(),
+            Provider::SteamGridDb,
+            self.configured == Some(true),
+            key_file.as_deref(),
+            match self.tested {
+                Tested::Not => None,
+                Tested::Worked => Some(true),
+                Tested::Failed(_) => Some(false),
+            },
+        )
     }
 
     fn read_configured(&mut self) {
@@ -116,6 +119,10 @@ impl State {
             self.configured = Some(false);
             return;
         };
+        if self.config.as_deref().is_some_and(has_private_key) {
+            self.configured = Some(true);
+            return;
+        }
         match load_provider_key_files(root) {
             Ok(files) => self.configured = Some(files.steamgriddb_key_file.is_some()),
             Err(why) => {
@@ -184,10 +191,7 @@ impl State {
             });
             let transport = transport(&root);
             let tested = match SteamGridDb::new(transport.as_ref(), key).check_key() {
-                Ok(()) => {
-                    RequestLimiter::shared(&root).note_success(Provider::SteamGridDb);
-                    Tested::Worked
-                }
+                Ok(()) => Tested::Worked,
                 Err(
                     ScrapeOutcome::NotConfigured { detail }
                     | ScrapeOutcome::RateLimited { detail, .. }
@@ -315,6 +319,22 @@ mod tests {
         let tested = state.testing.take().unwrap().recv().unwrap();
         state.tested = tested.clone();
         tested
+    }
+
+    #[test]
+    fn a_key_already_in_the_private_folder_is_recognised() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        store_private_key_in(&config, Provider::SteamGridDb, "not-a-real-key").unwrap();
+        let engine = root.path().join("engine");
+        let mut state = State::at(Some(engine), Some(config.clone()), |_| {
+            Box::new(Answers(200))
+        });
+        state.read_configured();
+        assert_eq!(state.status(), "Configured — connection not verified");
+        assert!(read_key(Some(&config), None).is_ok());
+        assert_eq!(tested(&mut state), Tested::Worked);
     }
 
     #[test]

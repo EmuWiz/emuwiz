@@ -1,21 +1,14 @@
-//! Which provider is asked first: the engine's saved order, moved with a button.
+//! Which providers are asked and in what order, and what each may be sent.
+//! Everything here is the engine's own saved policy; nothing is switched on by
+//! itself.
 
-use archivefs_core::metadata_aggregation::Provider;
 use archivefs_core::metadata_engine::{
     default_engine_root,
-    policy::{ProviderPolicy, load_policy, save_policy},
+    policy::{ProviderPolicy, load_policy},
+    provider_registry::{descriptor, move_priority, set_consent},
 };
 use eframe::egui;
 use std::path::PathBuf;
-
-/// Moves the provider one place earlier.
-fn earlier(policy: &mut ProviderPolicy, provider: Provider) {
-    if let Some(at) = policy.order.iter().position(|one| *one == provider)
-        && at > 0
-    {
-        policy.order.swap(at, at - 1);
-    }
-}
 
 pub(super) struct State {
     root: Option<PathBuf>,
@@ -36,61 +29,59 @@ impl Default for State {
 impl State {
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
         crate::ui::components::card(ui, |ui| {
-            egui::CollapsingHeader::new("Which provider is asked first")
+            egui::CollapsingHeader::new("Which providers are asked, and in what order")
                 .default_open(false)
-                .show(ui, |ui| {
-                    let Some(root) = &self.root else {
-                        ui.label("EmuWiz has no data folder.");
-                        return;
-                    };
-                    if self.policy.is_none() {
-                        match load_policy(root) {
-                            Ok(policy) => self.policy = Some(policy),
-                            Err(why) => self.note = Some(why),
-                        }
-                    }
-                    ui.label(
-                        "Pictures already on this computer are used first. Only what is still \
-                         missing is asked for, in this order.",
-                    );
-                    let Some(policy) = &mut self.policy else {
-                        if let Some(note) = &self.note {
-                            ui.add(egui::Label::new(note).wrap());
-                        }
-                        return;
-                    };
-                    let mut moved = None;
-                    for (place, provider) in policy.order.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{}. {}", place + 1, provider.label()));
-                            if place > 0 && ui.small_button("Ask earlier").clicked() {
-                                moved = Some(*provider);
-                            }
-                        });
-                    }
-                    if let Some(provider) = moved {
-                        earlier(policy, provider);
-                        self.note = save_policy(root, policy).err();
-                    }
-                    if let Some(note) = &self.note {
-                        ui.add(egui::Label::new(note).wrap());
-                    }
-                });
+                .show(ui, |ui| self.contents(ui));
         });
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_provider_moves_one_place_and_the_first_stays() {
-        let mut policy = ProviderPolicy::default();
-        let (first, second) = (policy.order[0], policy.order[1]);
-        earlier(&mut policy, second);
-        assert_eq!(&policy.order[..2], &[second, first]);
-        earlier(&mut policy, second);
-        assert_eq!(policy.order[0], second);
+    fn contents(&mut self, ui: &mut egui::Ui) {
+        let Some(root) = self.root.clone() else {
+            ui.label("EmuWiz has no data folder.");
+            return;
+        };
+        if self.policy.is_none() {
+            match load_policy(&root) {
+                Ok(policy) => self.policy = Some(policy),
+                Err(why) => self.note = Some(why),
+            }
+        }
+        ui.label(
+            "Pictures already on this computer are used first. A provider that is sent \
+             anything about your games is asked only when its box is ticked.",
+        );
+        let mut moved = None;
+        let mut allowed = None;
+        if let Some(policy) = &self.policy {
+            for (place, provider) in policy.order.iter().copied().enumerate() {
+                let Some(known) = descriptor(provider) else {
+                    continue;
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{}. {}", place + 1, provider.label()));
+                    if place > 0 && ui.small_button("Ask earlier").clicked() {
+                        moved = Some(provider);
+                    }
+                    let mut ticked = policy.has_consent(provider);
+                    if ui
+                        .checkbox(&mut ticked, format!("Allow. {}", known.sends.describe()))
+                        .changed()
+                    {
+                        allowed = Some((provider, ticked));
+                    }
+                });
+            }
+        }
+        if let Some(provider) = moved {
+            self.note = move_priority(&root, provider, true).err();
+            self.policy = None;
+        }
+        if let Some((provider, yes)) = allowed {
+            self.note = set_consent(&root, provider, yes).err();
+            self.policy = None;
+        }
+        if let Some(note) = &self.note {
+            ui.add(egui::Label::new(note).wrap());
+        }
     }
 }

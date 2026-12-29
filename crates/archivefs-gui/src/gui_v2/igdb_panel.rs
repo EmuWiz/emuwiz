@@ -2,7 +2,7 @@
 //! test of it and the provider's credit. Nothing is asked of the service until a button
 //! is pressed.
 
-use super::provider_status::{status_words, success_for_key};
+use super::provider_status::status_words;
 use archivefs_core::app_dirs::config_dir;
 use archivefs_core::metadata_aggregation::Provider;
 use archivefs_core::metadata_engine::{
@@ -84,22 +84,21 @@ impl State {
     }
 
     fn status(&self) -> String {
-        let last = self
-            .root
+        let key_file = self
+            .config
             .as_deref()
-            .and_then(|root| RequestLimiter::shared(root).last_success_cached(Provider::Igdb))
-            .and_then(|at| match &self.config {
-                Some(config) => {
-                    success_for_key(Some(at), &private_key_path_in(config, Provider::Igdb))
-                }
-                None => Some(at),
-            });
-        let verified = match self.tested {
-            Tested::Not => None,
-            Tested::Worked => Some(true),
-            Tested::Failed(_) => Some(false),
-        };
-        status_words(self.configured == Some(true), verified, last)
+            .map(|config| private_key_path_in(config, Provider::Igdb));
+        status_words(
+            self.root.as_deref(),
+            Provider::Igdb,
+            self.configured == Some(true),
+            key_file.as_deref(),
+            match self.tested {
+                Tested::Not => None,
+                Tested::Worked => Some(true),
+                Tested::Failed(_) => Some(false),
+            },
+        )
     }
 
     fn read_configured(&mut self) {
@@ -170,10 +169,7 @@ impl State {
             let transport = transport(&root);
             register_limits(&RequestLimiter::shared(&root));
             let tested = match Igdb::new(transport.as_ref(), key).check_key(now_unix()) {
-                Ok(()) => {
-                    RequestLimiter::shared(&root).note_success(Provider::Igdb);
-                    Tested::Worked
-                }
+                Ok(()) => Tested::Worked,
                 Err(
                     ScrapeOutcome::NotConfigured { detail }
                     | ScrapeOutcome::RateLimited { detail, .. }
