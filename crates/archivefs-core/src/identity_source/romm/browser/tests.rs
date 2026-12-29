@@ -1115,3 +1115,57 @@ fn configured_real_romm_read_only_smoke() {
         detail.as_ref().map(|d| d.files.len())
     );
 }
+
+#[test]
+fn a_browser_that_already_knows_the_server_asks_for_one_game_with_one_request() {
+    let server = MockServer::new(healthy);
+    let source = server.source();
+    let transport = UreqTransport::new();
+    let mut first = RommBrowser::new(&source, &transport, 42);
+    let info = first.discover(None);
+    assert_eq!(info.status, RommServerStatus::Supported);
+    let before = server.targets().len();
+    let known = RommBrowser::with_info(&source, &transport, 43, info);
+    let detail = known.game_detail(1, None).unwrap();
+    assert_eq!(detail.game.id, 1);
+    let after = server.targets();
+    assert_eq!(
+        after.len(),
+        before + 1,
+        "a game click must not repeat the handshake: {after:?}"
+    );
+    assert_eq!(after.last().map(String::as_str), Some("/api/roms/1"));
+}
+
+#[test]
+fn a_game_detail_waits_only_as_long_as_it_was_told_to() {
+    let server = MockServer::new(|request| {
+        let mut reply = healthy(request);
+        if request.target == "/api/roms/1" {
+            reply.delay = Duration::from_millis(1500);
+        }
+        reply
+    });
+    let source = server.source();
+    let transport = UreqTransport::new();
+    let mut browser = RommBrowser::new(&source, &transport, 42);
+    assert_eq!(browser.discover(None).status, RommServerStatus::Supported);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        browser.game_detail_within(1, Duration::from_millis(300), None),
+        Err(RommBrowseError::Timeout)
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1400),
+        "the bounded wait must end before the slow server answers"
+    );
+}
+
+#[test]
+fn the_quick_wait_is_short_and_the_patient_wait_is_the_clients_detail_ceiling() {
+    assert!(DETAIL_QUICK_TIMEOUT <= Duration::from_secs(30));
+    assert_eq!(
+        DETAIL_PATIENT_TIMEOUT,
+        super::super::client::DETAIL_REQUEST_TIMEOUT
+    );
+}

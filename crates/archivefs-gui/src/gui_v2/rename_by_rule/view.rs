@@ -750,8 +750,11 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
         );
         let (label, may_rename) = permissions::show_check(ui, state, &files);
         let may_rename = may_rename && !state.library_loading;
-        let refresh =
-            permissions::show_romm_age(ui, state.permissions.romm_read_on.as_deref());
+        let refresh = permissions::show_romm_age(
+            ui,
+            state.permissions.romm_read_on.as_deref(),
+            state.permissions.romm_refresh_asked,
+        );
         if state.library_loading {
             ui.label(crate::gui_v2::library::APPLY_AFTER_LOADING);
         }
@@ -768,17 +771,16 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
             if again {
                 state.start_permission_check();
             }
-            (yes, ui.button("Cancel").clicked() || refresh, refresh)
+            (yes, ui.button("Cancel").clicked(), refresh)
         })
         .inner
     });
     let (yes, no, refresh) = modal.inner;
     if refresh {
+        // The question stays open: the rows do not change under it and renaming
+        // does not wait for the list.
         actions.refresh_romm = true;
-        state.message = Some(
-            "EmuWiz is reading RomM's list again; Activity shows when it is done. Nothing was renamed: press Rename again then."
-                .into(),
-        );
+        state.permissions.romm_refresh_asked = true;
     }
     if yes {
         actions.apply = true;

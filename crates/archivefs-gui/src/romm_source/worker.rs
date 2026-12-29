@@ -592,8 +592,23 @@ fn run_romm_operation_at(
                 platform_enrichment: None,
             })))
         }
-        RommOperation::FullImport | RommOperation::Refresh => {
-            let summary = api.refresh(
+        RommOperation::FullImport | RommOperation::Refresh | RommOperation::RefreshNames => {
+            // The read can run for a long time and its second half is local work,
+            // so both halves say what they are doing. Matching the downloaded
+            // games to local files is counted, not silent.
+            let names_only = matches!(operation, RommOperation::RefreshNames);
+            let mut matched = 0usize;
+            let counting_facts =
+                |record: &archivefs_core::identity_source::model::ExternalIdentityRecord| {
+                    matched += 1;
+                    if matched % 1000 == 0 {
+                        report(RommProgressEvent::Note(format!(
+                            "Matching RomM's games to your local files: {matched} checked."
+                        )));
+                    }
+                    facts_for(record)
+                };
+            let summary = api.refresh_with_notes(
                 RefreshRequest {
                     source: &source,
                     transport: &transport,
@@ -604,8 +619,10 @@ fn run_romm_operation_at(
                     cancel: Some(cancellation),
                     import_timeout: settings.effective_import_timeout(),
                 },
-                facts_for,
+                names_only,
+                counting_facts,
                 on_progress,
+                &mut |note: &str| report(RommProgressEvent::Note(note.to_string())),
             );
             match summary {
                 Ok(summary) => {

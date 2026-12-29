@@ -536,7 +536,7 @@ pub(crate) fn run_romm_operation(
                 },
             )))
         }
-        RommOperation::FullImport | RommOperation::Refresh => {
+        RommOperation::FullImport | RommOperation::Refresh | RommOperation::RefreshNames => {
             let summary = api.refresh(
                 RefreshRequest {
                     source: &source,

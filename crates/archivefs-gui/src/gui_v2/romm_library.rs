@@ -52,6 +52,8 @@ pub(crate) struct RommBrowserState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RommLibraryOperation {
     Refresh,
+    /// The optional re-read offered while a rename is being confirmed.
+    RefreshNames,
     PreviewImport,
 }
 
