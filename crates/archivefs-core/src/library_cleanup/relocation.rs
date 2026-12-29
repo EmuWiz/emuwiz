@@ -57,6 +57,10 @@ pub enum Basis {
     /// EmuWiz's own rename history moved this file to the twin's path, and
     /// the sizes agree. Proof of a move, not of the content.
     RenamedByEmuWiz,
+    /// An earlier RomM import read, at the old path, a file of the same size
+    /// and SHA-1 as the twin's, whose date is the old record's. Proof of the
+    /// content.
+    SameContentsByRomm,
     /// EmuWiz's rename history describes this very file (its number on the
     /// drive, size and date), and it is the twin's file now. Proof of a
     /// move, not of the content.
@@ -68,7 +72,10 @@ impl Basis {
     pub const fn is_proof(self) -> bool {
         matches!(
             self,
-            Self::SameChecksum | Self::RenamedByEmuWiz | Self::SameRecordedFile
+            Self::SameChecksum
+                | Self::RenamedByEmuWiz
+                | Self::SameRecordedFile
+                | Self::SameContentsByRomm
         )
     }
 
@@ -82,6 +89,9 @@ impl Basis {
                 "probable: same file name, size and system (dates differ), not content-checked"
             }
             Self::RenamedByEmuWiz => "moved: EmuWiz's own rename history records the move",
+            Self::SameContentsByRomm => {
+                "same contents: the checksum RomM read at the old place is this file's"
+            }
             Self::SameRecordedFile => {
                 "moved: the same file on the drive, by the number EmuWiz recorded when it renamed it"
             }
@@ -108,6 +118,18 @@ pub struct Relocation {
     pub no_twin: Vec<i64>,
     /// Pairs a stored checksum shows to be different files.
     pub contradicted: usize,
+}
+
+impl Relocation {
+    /// Puts `matches` in place of whatever was found for their old records.
+    pub(crate) fn replace_with(&mut self, mut matches: Vec<Match>) {
+        let added: HashSet<i64> = matches.iter().map(|m| m.old).collect();
+        self.clear.retain(|m| !added.contains(&m.old));
+        self.clear.append(&mut matches);
+        self.ambiguous.retain(|(old, _)| !added.contains(old));
+        self.name_size_only.retain(|(old, _)| !added.contains(old));
+        self.no_twin.retain(|old| !added.contains(old));
+    }
 }
 
 pub(crate) fn same_hash(a: &[StrongHash], b: &[StrongHash]) -> Option<bool> {

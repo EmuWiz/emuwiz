@@ -1,0 +1,134 @@
+//! Old records whose contents RomM read while the file was still there.
+//!
+//! An earlier RomM import holds the SHA-1 RomM took of the file at a path.
+//! When a record's file has gone from that very path, and one present record
+//! has the same size, the same date and the same SHA-1, the contents were
+//! compared: it is the same game, wherever it is now and whatever moved it.
+//! No game file is read here.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use super::relocation::{Basis, Match, Relocation, Row, same_hash};
+use crate::catalogue_reconciliation::{StrongHash, StrongHashAlgorithm};
+use crate::identity_source::earlier_checksums::{Checksums, EarlierChecksums};
+use crate::{Database, Result};
+
+/// The checksums RomM read, of earlier imports and of the current one.
+#[derive(Debug, Default)]
+pub(crate) struct RommChecksums {
+    earlier: Checksums,
+    now: Checksums,
+}
+
+impl RommChecksums {
+    /// Reads those beside the library at `database`; `wanted` says whether
+    /// any of the earlier ones matters, as the current import can be large.
+    pub(crate) fn load(database: &Path, wanted: impl Fn(&Checksums) -> bool) -> Self {
+        let Some(kept) = EarlierChecksums::beside(database) else {
+            return Self::default();
+        };
+        let earlier = kept.load();
+        if earlier.is_empty() || !wanted(&earlier) {
+            return Self::default();
+        }
+        let now = kept.current_import();
+        Self { earlier, now }
+    }
+
+    /// Whether RomM read, at `old`, the contents `twin` has now. The caller
+    /// has compared the two sizes (`size`) and dates.
+    pub(crate) fn same_contents(
+        &self,
+        old: &Path,
+        twin: &Path,
+        size: u64,
+        twin_hashes: &[StrongHash],
+    ) -> bool {
+        let Some(was) = self.earlier.sha1(old, size) else {
+            return false;
+        };
+        twin_hashes
+            .iter()
+            .any(|hash| hash.algorithm == StrongHashAlgorithm::Sha1 && hash.hex == was)
+            || self
+                .now
+                .sha1(twin, size)
+                .or_else(|| self.earlier.sha1(twin, size))
+                == Some(was)
+    }
+}
+
+/// Adds to `found.clear` every old record whose contents are those of exactly
+/// one present record, and takes it out of the uncertain groups. Among several
+/// files of the same contents only one of the old file's own name counts.
+/// Records once listed side by side are a file and its copy, not a move.
+pub(crate) fn add_proven(
+    db: &Database,
+    rows: &[Row],
+    active: &HashSet<i64>,
+    found: &mut Relocation,
+) -> Result<()> {
+    let proven: HashSet<i64> = found
+        .clear
+        .iter()
+        .filter(|m| m.basis.is_proof())
+        .map(|m| m.old)
+        .collect();
+    let olds: Vec<&Row> = rows
+        .iter()
+        .filter(|row| row.missing && !row.installed && !proven.contains(&row.id))
+        .collect();
+    let read = RommChecksums::load(db.path(), |earlier| {
+        olds.iter().any(|old| {
+            old.size
+                .is_some_and(|size| earlier.sha1(&old.path, size).is_some())
+        })
+    });
+    let mut present: HashMap<(u64, i64), Vec<&Row>> = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| !row.missing && !row.installed && active.contains(&row.source_id))
+    {
+        if let (Some(size), Some(modified)) = (row.size, row.modified) {
+            present.entry((size, modified)).or_default().push(row);
+        }
+    }
+    let mut matches = Vec::new();
+    for old in olds {
+        let (Some(size), Some(modified)) = (old.size, old.modified) else {
+            continue;
+        };
+        let same: Vec<&Row> = present
+            .get(&(size, modified))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|twin| {
+                same_hash(&old.hashes, &twin.hashes) != Some(false)
+                    && read.same_contents(&old.path, &twin.path, size, &twin.hashes)
+            })
+            .collect();
+        let named: Vec<&Row> = same
+            .iter()
+            .copied()
+            .filter(|twin| twin.path.file_name() == old.path.file_name())
+            .collect();
+        let (([twin], _) | (_, [twin])) = (same.as_slice(), named.as_slice()) else {
+            continue;
+        };
+        if !super::folders::separate_copy(db, old.id, twin.id)? {
+            matches.push(Match {
+                old: old.id,
+                twin: twin.id,
+                basis: Basis::SameContentsByRomm,
+            });
+        }
+    }
+    found.replace_with(matches);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "romm_checksums_tests.rs"]
+mod tests;

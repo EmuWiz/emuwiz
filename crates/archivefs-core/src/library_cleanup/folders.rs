@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::empty_records::{Candidate, EmptyRecords};
 use super::kept_reasons::KeptReasons;
 use crate::bounded_paths::PathGate;
 use crate::catalogue_health::{MissingClassification, RelatedRows};
@@ -186,6 +187,8 @@ pub struct FolderList {
     pub rows: Vec<FolderRow>,
     /// Why the old records Clean Up Everything leaves are kept.
     pub kept: KeptReasons,
+    /// Of those, the records that hold nothing: retired only when asked for.
+    pub empty_records: EmptyRecords,
     /// Library folders that are not there now (their drive may be away).
     pub not_there: Vec<PathBuf>,
     /// Empty folders where a drive is mounted when it is connected (the
@@ -373,7 +376,11 @@ fn folder_list_with(
     progress: &dyn Fn(usize),
 ) -> Result<FolderList> {
     let started = std::time::Instant::now();
-    let (mut rows, kept) = record_rows(db, gate, places)?;
+    let Records {
+        mut rows,
+        kept,
+        empty_records,
+    } = record_rows(db, gate, places)?;
     let records_took = started.elapsed();
     let candidates = if everywhere {
         Vec::new()
@@ -458,6 +465,7 @@ fn folder_list_with(
         checked_at: crate::database::now_utc_string(),
         rows,
         kept,
+        empty_records,
         not_there,
         drive_places,
         stopped: found.stopped,
@@ -507,11 +515,7 @@ fn proven_pairs(db: &Database, looked: &super::Classified) -> Result<Vec<Pair>> 
 
 /// The record rows: Forget's classification of every record, with the
 /// chosen-retirement rule, grouped by folder.
-fn record_rows(
-    db: &Database,
-    gate: &PathGate,
-    places: &Places,
-) -> Result<(Vec<FolderRow>, KeptReasons)> {
+fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Records> {
     let looked = super::classified(db, gate, None)?;
     let combine = proven_pairs(db, &looked)?;
     let combined: HashMap<i64, Pair> = combine.iter().map(|pair| (pair.old, *pair)).collect();
@@ -737,7 +741,45 @@ fn record_rows(
         .flat_map(|row| row.combine.iter().map(|pair| pair.old).chain(row.certain()))
         .collect();
     let kept = super::kept_reasons::count(db, &looked.rows, &looked.active, &settled)?;
-    Ok((rows, kept))
+    // What only a person can say is gone: offered when it holds nothing.
+    let review: HashSet<i64> = rows
+        .iter()
+        .filter(|row| row.eligible())
+        .flat_map(|row| row.review.iter().copied())
+        .collect();
+    let candidates = plan
+        .entries
+        .iter()
+        .filter(|entry| review.contains(&entry.archive_id))
+        .map(|entry| {
+            let place = sources.get(&entry.source_folder_id);
+            Candidate {
+                id: entry.archive_id,
+                source: entry.source_folder_id,
+                root: place.map_or_else(|| entry.source_path.clone(), |(root, _)| root.clone()),
+                removed: place.is_none_or(|(_, removed)| *removed),
+                scan_title: crate::database::forget_missing::title_from_scan(
+                    &entry.display_name,
+                    &entry.absolute_path,
+                ),
+                path: entry.absolute_path.clone(),
+            }
+        })
+        .collect();
+    let empty_records =
+        super::empty_records::sort(db, gate, &looked.rows, &looked.active, candidates)?;
+    Ok(Records {
+        rows,
+        kept,
+        empty_records,
+    })
+}
+
+/// What [`record_rows`] finds.
+struct Records {
+    rows: Vec<FolderRow>,
+    kept: KeptReasons,
+    empty_records: EmptyRecords,
 }
 
 /// The one folder most of a folder's records seem to have moved to: named
@@ -885,6 +927,74 @@ pub fn clean_up_everything(
     clean_up_rows(db, gate, places, &picked, true, progress, cancel)
 }
 
+/// Retires the empty old records of the folders in `chosen` (see
+/// [`EmptyRecords`]), exactly those `list` showed: one verified backup, one
+/// transaction, one receipt, and [`undo_folder_cleanup`] puts every record
+/// back as it was, with when it was first seen and each scan that saw it.
+/// Everything is looked at again first; any difference changes nothing. No
+/// game file is touched.
+pub fn retire_empty_records(
+    db: &mut Database,
+    gate: &PathGate,
+    places: &Places,
+    list: &FolderList,
+    chosen: &BTreeSet<PathBuf>,
+    progress: &mut dyn FnMut(super::CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<FolderCleanup> {
+    let changed = || {
+        ArchiveFsError::Config(
+            "The library changed since you looked, or a drive did not answer. Nothing was changed; look again."
+                .into(),
+        )
+    };
+    progress(super::CleanupProgress {
+        done: 0,
+        total: 0,
+        step: "Looking again that the files are gone and the drives are there",
+    });
+    let picked = |records: &EmptyRecords| -> Vec<super::empty_records::EmptyGroup> {
+        records
+            .groups
+            .iter()
+            .filter(|group| chosen.contains(&group.folder))
+            .cloned()
+            .collect()
+    };
+    let shown = picked(&list.empty_records);
+    if shown.is_empty() {
+        return Err(ArchiveFsError::Config(
+            "No old records were chosen. Nothing was changed.".into(),
+        ));
+    }
+    if picked(&record_rows(db, gate, places)?.empty_records) != shown {
+        return Err(changed());
+    }
+    let ids: Vec<i64> = shown.iter().flat_map(|group| group.ids.clone()).collect();
+    let plan = db.preview_retire_chosen_records(&places.library_roots, &ids)?;
+    let removable: BTreeSet<i64> = plan.removable().map(|e| e.archive_id).collect();
+    if removable != ids.iter().copied().collect() {
+        return Err(changed());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ArchiveFsError::Config(
+            "Stopped. Nothing was changed.".into(),
+        ));
+    }
+    run_parts(
+        db,
+        places,
+        shown.into_iter().map(|group| group.folder).collect(),
+        Vec::new(),
+        Some(plan),
+        Vec::new(),
+        false,
+        false,
+        progress,
+        cancel,
+    )
+}
+
 /// Cleans up `picked`; `certain_only` leaves the records a person must look
 /// at first.
 fn clean_up_rows(
@@ -904,7 +1014,7 @@ fn clean_up_rows(
     let wants_records = picked.iter().any(|row| row.empty.is_none());
     let fresh: HashMap<String, FolderRow> = if wants_records {
         record_rows(db, gate, places)?
-            .0
+            .rows
             .into_iter()
             .map(|row| (row.key.clone(), row))
             .collect()

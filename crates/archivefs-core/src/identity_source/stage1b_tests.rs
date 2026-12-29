@@ -995,7 +995,7 @@ fn duplicate_ids_and_duplicate_paths_are_preserved_for_inspection() {
 // --- Cache: publication, validation, failure preservation ------------------
 
 /// A minimal valid cache, for the publication tests.
-fn cache_with(records: Vec<ExternalIdentityRecord>, server: &str) -> IdentityCache {
+pub(super) fn cache_with(records: Vec<ExternalIdentityRecord>, server: &str) -> IdentityCache {
     IdentityCache {
         format_version: CACHE_FORMAT_VERSION,
         provider: IdentityProvider::Romm,
@@ -1011,7 +1011,7 @@ fn cache_with(records: Vec<ExternalIdentityRecord>, server: &str) -> IdentityCac
     }
 }
 
-fn record_for(server: &str, id: &str, path: Option<PathBuf>) -> ExternalIdentityRecord {
+pub(super) fn record_for(server: &str, id: &str, path: Option<PathBuf>) -> ExternalIdentityRecord {
     ExternalIdentityRecord {
         provider: IdentityProvider::Romm,
         server_id: server.to_string(),

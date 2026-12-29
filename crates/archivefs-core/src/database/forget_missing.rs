@@ -1130,6 +1130,25 @@ impl Database {
 
     /// What `id` carries beyond automatic scan state, by plain name. A proven
     /// duplicate carrying any of it is kept for review, never forgotten.
+    /// The records with something of their own beside what [`Self::kept_state`]
+    /// names: a checksum, an identity report, a check result, an installation.
+    pub(crate) fn records_with_marks(&self) -> Result<HashSet<i64>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id FROM archives WHERE coalesce(content_hash,'')<>'' \
+                 OR coalesce(archive_hash,'')<>'' OR identity_report_json IS NOT NULL \
+                 OR archive_kind='installed_game' \
+                 UNION SELECT archive_id FROM dat_set_audit_results WHERE archive_id IS NOT NULL \
+                 UNION SELECT archive_id FROM installed_games WHERE archive_id IS NOT NULL",
+            )
+            .map_err(|e| db_error("read what records hold", e))?;
+        statement
+            .query_map([], |r| r.get(0))
+            .and_then(Iterator::collect)
+            .map_err(|e| db_error("read what records hold", e))
+    }
+
     fn kept_state(&self, id: i64) -> Result<Vec<&'static str>> {
         let mut kept = Vec::new();
         for (what, sql) in KEPT_STATE {
@@ -1808,7 +1827,7 @@ pub(super) fn set_receipt_state(path: &Path, state: ReceiptState) -> Result<()> 
 
 /// Whether `title` is what a scan names the game at `path`: its file name, or
 /// the file name without its extension. A title the person set is kept.
-fn title_from_scan(title: &str, path: &Path) -> bool {
+pub(crate) fn title_from_scan(title: &str, path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy());
     let stem = path.file_stem().map(|n| n.to_string_lossy());
     name.as_deref() == Some(title) || stem.as_deref() == Some(title)

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dat::rename_apply::applied_moves::RecordedFile;
 use crate::library_cleanup::relocation::Basis;
+use crate::library_cleanup::romm_checksums::RommChecksums;
 
 use super::forget_missing::{ReceiptState, TableSnapshot, decode_blob, dump, to_sql};
 use super::{ArchiveFsError, Database, Result, db_error, now_utc_string};
@@ -272,6 +273,7 @@ fn still_a_pair(
     pair: CombinePair,
     moves: &crate::catalogue_supersession::RenameMoves<'_>,
     files: &HashMap<PathBuf, RecordedFile>,
+    read: &RommChecksums,
 ) -> Result<()> {
     // A stored checksum that differs shows two different files: never combine.
     let hashes = |id: i64| -> Result<(String, String)> {
@@ -363,6 +365,18 @@ fn still_a_pair(
                 return Err(stale(
                     "EmuWiz's rename history no longer describes that file",
                 ));
+            }
+        }
+        Basis::SameContentsByRomm => {
+            let size = old.1.and_then(|size| u64::try_from(size).ok());
+            let audited = super::reconciliation::row_hashes_where(tx, "= ?1", &[pair.twin])?
+                .remove(&pair.twin)
+                .unwrap_or_default();
+            let (was, now) = (path(pair.old)?, path(pair.twin)?);
+            if !same_date()?
+                || !size.is_some_and(|size| read.same_contents(&was, &now, size, &audited))
+            {
+                return Err(stale("RomM's checksums no longer show the same contents"));
             }
         }
         // The matching checksums were compared above, whatever the dates.
@@ -589,6 +603,10 @@ impl Database {
         let renames = crate::catalogue_supersession::rename_history(&self.path);
         let moves = crate::catalogue_supersession::RenameMoves::new(&renames);
         let files = crate::catalogue_supersession::recorded_files(&self.path);
+        let by_romm = pairs
+            .iter()
+            .any(|pair| pair.basis == Basis::SameContentsByRomm);
+        let read = RommChecksums::load(&self.path, |_| by_romm);
         let (mut combined, mut carried, mut cancelled) = (0, 0, false);
         for chunk in pairs.chunks(chunk_size) {
             if cancel.load(Ordering::Relaxed) {
@@ -641,7 +659,7 @@ impl Database {
                     has.insert(table, ids);
                 }
                 for pair in chunk {
-                    still_a_pair(&tx, *pair, &moves, &files)?;
+                    still_a_pair(&tx, *pair, &moves, &files, &read)?;
                     for table in COPIED_WHEN_TWIN_LACKS {
                         for rowid in copy_rows(&tx, table, *pair, false, &mut has)? {
                             copied.push((table.to_string(), rowid));

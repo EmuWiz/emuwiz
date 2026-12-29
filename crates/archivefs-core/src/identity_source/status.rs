@@ -39,6 +39,7 @@ struct CheckpointHeader {
 /// A resume point older than this is not used: the list has probably moved on.
 const CHECKPOINT_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
 
+use super::earlier_checksums::EarlierChecksums;
 use super::hashing::LocalHashCache;
 use super::matching::{IdentityGroup, LocalFileFacts, PathClaims, build_groups, match_record};
 use super::model::{ExternalIdentityRecord, IdentityImportCounts, IdentityProvider};
@@ -321,6 +322,16 @@ impl IdentitySourceApi {
         cache.sort_deterministically();
 
         let publishing = std::time::Instant::now();
+        // What RomM read at places this import no longer lists goes on its own
+        // file first: it is the only proof of what was there.
+        if let Ok(previous) = load_cache(&self.location, None)
+            && let Err(error) =
+                EarlierChecksums::of(&self.location).keep_before_replacing(&previous, &cache)
+        {
+            on_note(&format!(
+                "The checksums of files that have moved could not be kept: {error}"
+            ));
+        }
         let path = publish_cache(&self.location, &cache).map_err(ImportFailure::Publish)?;
         let timing = RefreshTiming {
             requests: timing.requests,

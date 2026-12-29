@@ -21,10 +21,12 @@
 //!   thread.
 
 pub mod duplicates;
+pub mod empty_records;
 pub mod folders;
 pub mod kept_reasons;
 mod recorded_files;
 pub mod relocation;
+pub(crate) mod romm_checksums;
 
 pub(crate) use recorded_files::describes as describes_recorded_file;
 
@@ -279,6 +281,7 @@ pub fn summarize_library_cleanup(
     );
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
+    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     mark("old places", &mut since);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
@@ -594,6 +597,7 @@ fn classified(db: &Database, gate: &PathGate, only: Option<&[i64]>) -> Result<Cl
         &crate::catalogue_supersession::recorded_files(db.path()),
     );
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
+    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
