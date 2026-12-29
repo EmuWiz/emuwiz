@@ -192,6 +192,8 @@ pub(super) struct State {
     pictures: Vec<(Choice, Option<egui::TextureHandle>)>,
     note: Option<String>,
     working: Option<(i64, mpsc::Receiver<Answer>)>,
+    /// "Get artwork for this game", from every provider in the set order.
+    fetch: super::get_artwork::State,
     /// The page's background and logo, by file.
     banner: [Banner; 2],
 }
@@ -274,6 +276,7 @@ impl State {
             pictures: Vec::new(),
             note: None,
             working: None,
+            fetch: Default::default(),
             banner: Default::default(),
         }
     }
@@ -417,7 +420,8 @@ impl State {
     /// removed, so the page's pictures must be read again.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, game: &Game) -> bool {
         self.turn_to(game.archive.id, &game.title);
-        let changed = self.receive(ui.ctx());
+        let mut changed = self.receive(ui.ctx());
+        changed |= self.fetch.show(ui, game);
         let idle = self.working.is_none();
         let mut ask = None;
         egui::CollapsingHeader::new("Choose artwork")

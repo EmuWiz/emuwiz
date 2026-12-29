@@ -260,6 +260,7 @@ mod simple_shell;
 mod single_file_restore;
 mod source_impact;
 mod sources_providers;
+mod get_artwork;
 mod steamgriddb_panel;
 mod steamgriddb_pictures;
 #[cfg(test)]
