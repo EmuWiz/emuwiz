@@ -208,9 +208,9 @@ pub fn installed_here() -> Vec<InstalledEmulator> {
     out.push(InstalledEmulator {
         emulator: "Amiberry".into(),
         installed: amiberry.is_some(),
-        dependency_present: amiberry
-            .and_then(|a| a.version.as_deref())
-            .is_some_and(carries_its_own_decoder),
+        dependency_present: crate::launch::amiberry_command::amiberry_has_builtin_ipf_decoder(
+            amiberry.and_then(|a| a.version.as_deref()),
+        ),
     });
 
     let folders = caps::retroarch_system_folders();
@@ -222,16 +222,6 @@ pub fn installed_here() -> Vec<InstalledEmulator> {
             .any(|folder| caps::require_caps_plugin(Some(folder)).is_ok()),
     });
     out
-}
-
-/// Amiberry 8 and later carry the IPF decoder inside (measured on 8.x).
-fn carries_its_own_decoder(version: &str) -> bool {
-    version
-        .trim_start_matches('v')
-        .split('.')
-        .next()
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 8)
 }
 
 #[cfg(test)]
@@ -329,16 +319,6 @@ mod tests {
         );
         let chd = by_id("chd").unwrap();
         assert_eq!(chd.conversions[0].kind, ConversionKind::LosslessReversible);
-    }
-
-    #[test]
-    fn amiberry_counts_as_carrying_its_decoder_only_from_version_8_and_only_when_known() {
-        assert!(carries_its_own_decoder("8.5.0"));
-        assert!(carries_its_own_decoder("v8.6.0"));
-        assert!(carries_its_own_decoder("10.1"));
-        assert!(!carries_its_own_decoder("7.3.1"));
-        assert!(!carries_its_own_decoder("unknown"));
-        assert!(!carries_its_own_decoder(""));
     }
 
     #[test]
