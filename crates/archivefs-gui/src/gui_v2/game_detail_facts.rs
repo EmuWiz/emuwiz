@@ -18,6 +18,7 @@ use crate::{
     multidisc_launch_view::{DiscGuidance, MultiDiscLaunchContext},
     ui::theme,
 };
+use archivefs_core::identity_source::whdload::names::{NAMED_FROM_WHDLOAD_DATA, WhdloadName};
 use archivefs_core::{
     ArchiveKind, MANUAL_PLATFORM_SOURCE,
     media_set::{MediaRecord, index_media, resolve_index},
@@ -55,6 +56,9 @@ pub(super) struct Sources<'a> {
     pub dat_region: Option<(&'a str, &'a str)>,
     /// That match still holds against the current catalogue.
     pub dat_current: bool,
+    /// What the WHDLoad name list says this install is called, when it has an
+    /// entry for exactly this name. A name from a list, never verification.
+    pub whdload: Option<&'a WhdloadName>,
     pub discs: Option<&'a str>,
     /// The copy the launch check names, when known exactly (else the row
     /// names the copy and says nothing about who chose it).
@@ -237,6 +241,16 @@ pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
     }
     if let Some(discs) = sources.discs {
         rows.push(plain("Discs", discs.to_string(), None));
+    }
+    if let Some(named) = sources.whdload {
+        rows.push(plain(
+            "Named as",
+            named.line(),
+            Some(format!(
+                "{NAMED_FROM_WHDLOAD_DATA}. EmuWiz did not compare the file's contents, and \
+                 this does not change the game's system or file name."
+            )),
+        ));
     }
     rows
 }

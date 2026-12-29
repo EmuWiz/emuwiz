@@ -3513,6 +3513,11 @@ impl App {
         }
         let index = self.artwork.index.as_deref();
         let region = super::game_detail_blue::region(game, index);
+        let whdload = super::whdload_name_lookup::name_for(&game.archive.absolute_path);
+        if super::whdload_name_lookup::reading() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
         let rows = super::game_detail_facts::facts(
             game,
             super::game_detail_facts::Sources {
@@ -3533,6 +3538,7 @@ impl App {
                     game,
                     self.review.verification_guidance.result_for(id),
                 ),
+                whdload: whdload.as_ref(),
                 discs: self
                     .game_detail_facts
                     .discs_for(id, &self.library)

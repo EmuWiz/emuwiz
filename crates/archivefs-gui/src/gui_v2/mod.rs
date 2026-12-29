@@ -310,6 +310,7 @@ mod view_history_page;
 mod visual_pages;
 mod vmu_window;
 mod whats_new;
+mod whdload_name_lookup;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod wizzy_line;
