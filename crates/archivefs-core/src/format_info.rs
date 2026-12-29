@@ -308,7 +308,10 @@ mod tests {
         let fine = explain(&ipf, &[seen("FS-UAE", true, true)]);
         assert!(!fine.contains("Missing:"), "{fine}");
         let none = explain(&ipf, &[seen("FS-UAE", false, false)]);
-        assert!(none.contains("FS-UAE: reads it (not found on this computer"), "{none}");
+        assert!(
+            none.contains("FS-UAE: reads it (not found on this computer"),
+            "{none}"
+        );
     }
 
     #[test]
