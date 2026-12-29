@@ -382,6 +382,9 @@ pub fn apply_rings(
         return out;
     }
     let group_id = new_group_id();
+    let _held = std::fs::create_dir_all(note_folder(journal_dir))
+        .ok()
+        .and_then(|()| take(journal_dir, &group_id));
     if let Err(why) = write_note(journal_dir, &group_id, batches.len()) {
         for number in &ready {
             for (from, _) in &rings[*number] {
@@ -571,7 +574,30 @@ fn write_note(journal_dir: &Path, group: &str, steps: usize) -> Result<(), Strin
         })
 }
 
+/// The lock a swap holds while it runs, and a settling takes to be sure no
+/// program is still renaming (a lock on a file belongs to whoever holds it
+/// open, so it is the same for a jail or another process namespace, and it is
+/// let go by the system when the program stops, however it stops).
+fn lock_path(journal_dir: &Path, group: &str) -> PathBuf {
+    note_folder(journal_dir).join(format!("{group}.lock"))
+}
+
+/// Takes the lock of `group`; `None` when someone holds it, or it cannot be
+/// taken (then nothing is concluded).
+fn take(journal_dir: &Path, group: &str) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path(journal_dir, group))
+        .ok()?;
+    // SAFETY: the descriptor is open and owned by `file` for the call.
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
+}
+
 fn remove_note(journal_dir: &Path, group: &str) {
+    let _ = std::fs::remove_file(lock_path(journal_dir, group));
     let path = note_path(journal_dir, group);
     if let Err(error) = std::fs::remove_file(&path)
         && error.kind() != std::io::ErrorKind::NotFound
@@ -597,6 +623,12 @@ pub enum Settled {
 /// group's Undo. A step caught in the middle is the ordinary recovery's to
 /// settle first, so the ring waits for it.
 pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
+    settle(journal_dir, true)
+}
+
+/// [`settle_unfinished`]; `respect_owner` leaves alone a swap whose program
+/// is still running (it holds the lock of its group).
+fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(note_folder(journal_dir)) else {
         return out;
@@ -613,7 +645,24 @@ pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
         else {
             continue;
         };
-        let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+        // Its program is still running: the swap is under way, not left.
+        let _mine = if respect_owner {
+            match take(journal_dir, &note.group) {
+                Some(held) => Some(held),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let (journals, unreadable) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+        if !unreadable.is_empty() {
+            // What the group did cannot be told: nothing is concluded.
+            out.push(Settled::Waiting(
+                note.group,
+                "a rename record could not be read".into(),
+            ));
+            continue;
+        }
         let parts: Vec<_> = journals
             .iter()
             .filter(|journal| rename_group_of(journal).is_some_and(|group| group.id == note.group))
