@@ -395,6 +395,31 @@ pub fn match_all(
     Ok(())
 }
 
+/// [`match_all`] for the records from `first` on only. The claims on local
+/// paths are still read from every record, so a changed record that claims a
+/// file an earlier one already holds is seen as the clash it is; the earlier
+/// records keep the verdict they already have.
+pub fn match_from(
+    records: &mut [ExternalIdentityRecord],
+    first: usize,
+    hashes: &LocalHashCache,
+    mut facts_for: impl FnMut(&ExternalIdentityRecord) -> LocalFileFacts,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MatchCancelled> {
+    let claims = PathClaims::of(records);
+    for record in records.iter_mut().skip(first) {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(MatchCancelled);
+        }
+        let facts = facts_for(record);
+        let outcome = match_record(record, &facts, &claims, hashes);
+        record.verification = outcome.verification;
+        record.conflicts = outcome.conflicts;
+        record.evidence.extend(outcome.evidence);
+    }
+    Ok(())
+}
+
 /// Matching was cancelled part-way. The records touched so far are already
 /// updated, which is why a caller discards the whole attempt rather than
 /// publishing it.
