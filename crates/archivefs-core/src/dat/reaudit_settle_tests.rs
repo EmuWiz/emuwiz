@@ -172,3 +172,32 @@ fn describe(settled: &Settled) -> String {
         Settled::Unsettled(why) => format!("unsettled: {why}"),
     }
 }
+
+/// Two lists of one provider, one with its release number in front, beside a
+/// list of the year-and-publisher convention that has the number at the end:
+/// one exact file, so the plain name counts, in whatever order they come.
+#[test]
+fn a_release_number_in_one_list_of_a_provider_never_leaves_a_game_unconfirmed() {
+    let plain = v(DatEcosystem::NoIntro, "Star Miner (Europe)");
+    let numbered = v(DatEcosystem::NoIntro, "0123 - Star Miner (Europe)");
+    let tosec = v(DatEcosystem::Tosec, "Star Miner (1988)(Acme)[0123]");
+    for (seen, named) in [
+        ([plain.clone(), numbered.clone(), tosec.clone()], 0),
+        ([tosec.clone(), numbered.clone(), plain.clone()], 2),
+        ([numbered.clone(), plain.clone(), tosec.clone()], 1),
+    ] {
+        match settle_of(&seen) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![named]),
+            other => panic!("expected a match, got {:?}", describe(&other)),
+        }
+    }
+    // Two numbers, or another edition: still two names.
+    for other in ["0124 - Star Miner (Europe)", "Star Miner (Europe) (Rev 1)"] {
+        let seen = [
+            numbered.clone(),
+            v(DatEcosystem::NoIntro, other),
+            tosec.clone(),
+        ];
+        assert!(matches!(settle_of(&seen), Settled::Ambiguous(_)), "{other}");
+    }
+}

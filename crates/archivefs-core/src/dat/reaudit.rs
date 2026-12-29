@@ -1941,8 +1941,9 @@ impl Seen {
 const LISTED_MORE_THAN_ONCE: &str = " lists it more than once, or only in part";
 /// A new wording on purpose: a disagreement saved before catalogues that name
 /// one exact file differently were settled by hash is not a definitive answer
-/// now, so those games are read once more.
-const CATALOGUES_DISAGREE: &str = "The catalogues name it differently: ";
+/// now, so those games are read once more. The same again for lists of one
+/// provider that differ by a release number.
+const CATALOGUES_DISAGREE: &str = "Catalogues of the system name it differently: ";
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
@@ -2384,10 +2385,11 @@ pub(crate) fn no_catalogue_lists_kind(
 /// the same read, the file is one exact dump whatever each list calls it: the
 /// names differ by naming convention, not identity. Then the catalogue of the
 /// best rank names it. Two equally ranked catalogues that name it differently
-/// stay a disagreement.
+/// stay a disagreement, unless a release number in front is all that differs
+/// (`0123 - Game (Europe)` beside `Game (Europe)`): then the plain name.
 fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
-    let mut best: Option<(u8, usize, &str)> = None;
-    let mut tied = false;
+    let mut best: Vec<(usize, &str)> = Vec::new();
+    let mut best_rank = u8::MAX;
     for (index, answer) in seen.iter().enumerate() {
         match answer {
             Seen::Verified(identity) => {
@@ -2401,20 +2403,21 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                     return None;
                 }
                 let rank = *ranks.get(index)?;
-                match best {
-                    Some((r, _, other)) if r == rank => tied |= other != name,
-                    Some((r, ..)) if r < rank => {}
-                    _ => {
-                        best = Some((rank, index, name));
-                        tied = false;
-                    }
+                if rank < best_rank {
+                    best.clear();
+                    best_rank = rank;
+                }
+                if rank == best_rank {
+                    best.push((index, name));
                 }
             }
             Seen::Probable(_) => return None,
             _ => {}
         }
     }
-    best.filter(|_| !tied).map(|(_, index, _)| index)
+    let names: Vec<&str> = best.iter().map(|(_, name)| *name).collect();
+    let plain = super::release_names::plain_name(&names)?;
+    best.get(plain).map(|(index, _)| *index)
 }
 
 /// A MAME software list only supports. When a catalogue that is no software
