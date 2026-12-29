@@ -1471,7 +1471,7 @@ fn decide_among_naming_lists(rows: &[SavedDatNameRow]) -> DatNameDecision {
         .position(|(row, _, _, stem)| {
             (!proved || row.status == S::Current)
                 && row.exact
-                && row.file_stem.as_deref() == Some(stem)
+                && row.file_stem.as_deref() == Some(stem.as_str())
                 && crate::dat::release_names::only_a_number_apart(stem, &named[chosen].3)
         })
         .unwrap_or(chosen);
