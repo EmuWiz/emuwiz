@@ -448,18 +448,20 @@ fn a_swap_of_a_program_that_is_gone_is_settled_at_start_and_one_running_is_not()
         .unwrap()
         .unwrap()
         .path();
-    // This program is running: its own swap is not settled from under it.
+    // A program is still running it (it holds the lock): left alone.
+    let running = take(&lib.journal(), &group_of(&note)).unwrap();
     assert!(settle_unfinished(&lib.journal()).is_empty());
     assert_ne!(lib.listing(), before);
-    // The program that wrote it is gone.
-    let text = std::fs::read_to_string(&note).unwrap();
-    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    value["owner"] = "4194999:1".into();
-    std::fs::write(&note, value.to_string()).unwrap();
+    drop(running);
+    // The program that wrote it is gone: nobody holds the lock.
     let settled = settle_unfinished(&lib.journal());
     assert!(
         matches!(settled.as_slice(), [Settled::PutBack(_)]),
         "{settled:?}"
     );
     assert_eq!(lib.listing(), before, "every name is back");
+}
+
+fn group_of(note: &Path) -> String {
+    note.file_stem().unwrap().to_string_lossy().into_owned()
 }
