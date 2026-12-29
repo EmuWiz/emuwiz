@@ -4589,7 +4589,8 @@ pub struct ScanPersistSummary {
     /// untouched by this run (see [`scan_and_persist`]).
     pub folder_errors: Vec<(PathBuf, String)>,
     /// Games listed by this scan that were gone when their folder was saved
-    /// (renamed or moved meanwhile): left as they were, everything else of
+    /// (renamed or moved meanwhile), or still being written (a download that
+    /// is not finished): left as they were, everything else of
     /// their folder saved, and nothing of that folder marked missing this
     /// time. A further scan picks them up. Never persisted.
     pub changed_during_scan: Vec<PathBuf>,
@@ -14151,8 +14152,8 @@ fn evict_scummvm_discovery_entry(
     }
 }
 
-/// How many listed games of a folder may disappear during its scan and be
-/// set aside (renamed or moved meanwhile) before the folder is refused whole:
+/// How many listed games of a folder may disappear or still be written during
+/// its scan and be set aside (renamed, moved, downloading) before the folder is refused whole:
 /// 1% of its games, at least 3 and at most 25. A source or drive going away
 /// shows as many more, or fails the root check before.
 pub(crate) fn changed_during_scan_allowed(listed: usize) -> usize {
@@ -14248,7 +14249,7 @@ fn persist_one_folder(
                 .into(),
             ));
         }
-        crate::revalidate_archive_within(
+        let recheck = crate::recheck_archive_within(
             archive,
             owner.map(|owner| {
                 (
@@ -14259,6 +14260,17 @@ fn persist_one_folder(
                 )
             }),
         )?;
+        if recheck == crate::ArchiveRecheck::StillWritten {
+            // A download or copy still running must not cost the folder: that
+            // one file waits for a later scan, like a game renamed meanwhile.
+            if changed_during_scan.len() < changed_during_scan_allowed(archives.len()) {
+                changed_during_scan.push(archive.path.clone());
+                continue;
+            }
+            return Err(ArchiveFsError::Database(
+                "more games were still being written while this folder was scanned than a few downloads explain. Nothing of this folder was saved: scan it again when the copying or downloading is finished".into(),
+            ));
+        }
         let outcome = database.upsert_archive(folder.id, &folder.path, archive)?;
         let incomplete = !archive.identity.inspection_problems.is_empty();
         database.set_inspection_retry_mark(outcome.archive_id, incomplete)?;
@@ -19286,6 +19298,69 @@ mod tests {
                 .is_some()
         );
         assert!(rows.iter().any(|row| row.absolute_path == new));
+    }
+
+    /// A download that is still running when the folder is scanned: that file
+    /// waits, every other game of the folder is saved, nothing is marked
+    /// missing, and the scan after the download lists the finished file.
+    #[test]
+    fn a_file_still_being_downloaded_does_not_cost_the_folder() {
+        let (source, config, mut database) = library_of("scan-download-midway", 10);
+        let fresh = write_archive_file(&source, "games/arriving.zip", b"first part");
+        let known = source.join("games/game 5.zip");
+        let growing = [fresh.clone(), known.clone()];
+        let summary = rescan_with(&mut database, &config, move || {
+            for path in &growing {
+                use std::io::Write as _;
+                let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+                file.write_all(b", second part").unwrap();
+            }
+        });
+        assert!(
+            summary.folder_errors.is_empty(),
+            "{:?}",
+            summary.folder_errors
+        );
+        let mut waiting = summary.changed_during_scan.clone();
+        waiting.sort();
+        assert_eq!(waiting, vec![fresh.clone(), known]);
+        assert_eq!(summary.counts.archives_missing, 0);
+        let rows = database.load_archives().unwrap();
+        assert!(rows.iter().all(|row| row.absolute_path != fresh));
+        assert_eq!(
+            find_archive(&rows, "games/game 5.zip").size_bytes,
+            Some(8),
+            "left as it was"
+        );
+        assert_eq!(
+            find_archive(&rows, "games/game 0.zip").size_bytes,
+            Some(16),
+            "the finished games were saved"
+        );
+        let next = scan_and_persist(&mut database, &config, "next-scan").unwrap();
+        assert!(next.changed_during_scan.is_empty());
+        let rows = database.load_archives().unwrap();
+        assert_eq!(
+            find_archive(&rows, "games/arriving.zip").size_bytes,
+            Some(23)
+        );
+    }
+
+    /// Another file put in a game's place is not a download still running:
+    /// the folder is refused whole, as before.
+    #[test]
+    fn a_file_replaced_while_its_folder_is_scanned_is_not_taken_for_a_download() {
+        let (source, config, mut database) = library_of("scan-file-replaced", 10);
+        let game = source.join("games/game 5.zip");
+        let before = database.load_archives().unwrap();
+        let summary = rescan_with(&mut database, &config, move || {
+            let other = game.with_extension("new");
+            fs::write(&other, b"another file altogether").unwrap();
+            fs::rename(&other, &game).unwrap();
+        });
+        assert_eq!(summary.folder_errors.len(), 1);
+        assert!(summary.changed_during_scan.is_empty());
+        assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
     }
 
     /// Storage going away is not a few renames: more games gone than the
@@ -26201,6 +26276,66 @@ echo "$out"
         let summary = scan_and_persist(&mut database, &config, "initial").unwrap();
 
         assert_eq!(summary.ingestion_stats.amiga_images, 1);
+    }
+
+    /// A CD32 game installed on a hard-disk image counts as a CD32 game only
+    /// when its folder and its own name both say so; a row an earlier version
+    /// listed as Amiga is put right by the next ordinary scan.
+    #[test]
+    fn a_cd32_install_on_a_hard_disk_image_is_listed_as_cd32() {
+        let root = temp_dir("ingestion-cd32-hdf");
+        let source = root.join("games");
+        let image = minimal_amiga_hdf();
+        write_archive_file(&source, "amiga-cd32/Example_v1.0_CD32.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Example_v1.1_CD32_NoVoice.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Workbench.hdf", &image);
+        write_archive_file(&source, "amiga/Other_v1.0_CD32.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Damaged_v1.0_CD32.hdf", b"no disk");
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let listed = |database: &Database| -> std::collections::BTreeMap<String, Option<String>> {
+            database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let name = row.absolute_path.strip_prefix(&source).unwrap();
+                    (name.to_string_lossy().into_owned(), row.platform)
+                })
+                .collect()
+        };
+        let expected: std::collections::BTreeMap<String, Option<String>> = [
+            ("amiga-cd32/Example_v1.0_CD32.hdf", "AmigaCD32"),
+            ("amiga-cd32/Example_v1.1_CD32_NoVoice.hdf", "AmigaCD32"),
+            ("amiga-cd32/Workbench.hdf", "Amiga"),
+            ("amiga/Other_v1.0_CD32.hdf", "Amiga"),
+        ]
+        .into_iter()
+        .map(|(name, system)| (name.to_string(), Some(system.to_string())))
+        .collect();
+        assert_eq!(listed(&database), expected);
+
+        // As an earlier version left it: the file has not changed since.
+        let id = database
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.absolute_path.ends_with("Example_v1.0_CD32.hdf"))
+            .unwrap()
+            .id;
+        database
+            .assign_platform(id, Some("Amiga"), "header_identity")
+            .unwrap();
+        assert_ne!(listed(&database), expected);
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(listed(&database), expected);
+        database.set_manual_platform(id, "Amiga").unwrap();
+        scan_and_persist(&mut database, &config, "chosen").unwrap();
+        assert_eq!(
+            listed(&database)["amiga-cd32/Example_v1.0_CD32.hdf"].as_deref(),
+            Some("Amiga")
+        );
     }
 
     /// A scan records the one machine an IPF disk names, over a folder that

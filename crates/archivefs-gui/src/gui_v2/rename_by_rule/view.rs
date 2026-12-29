@@ -343,7 +343,14 @@ fn progress_and_result(
 }
 
 /// How many rows a filter lists, whatever the system filter says.
+#[cfg(test)]
+pub(super) fn count_for_tests(state: &RuleState, filter: RowFilter) -> usize {
+    count(state, filter)
+}
+
 fn count(state: &RuleState, filter: RowFilter) -> usize {
+    let unchanged_rows =
+        (filter == RowFilter::SecondCopy).then(|| super::unchanged_by_place(&state.rows));
     state
         .rows
         .iter()
@@ -362,7 +369,9 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Unchanged => unchanged(row),
                 RowFilter::KeepsName => keeps_name(row),
                 RowFilter::NoMatch | RowFilter::NotChecked => super::check_pill(state, row, filter),
-                RowFilter::SecondCopy => super::second_copy(state, row),
+                RowFilter::SecondCopy => unchanged_rows
+                    .as_ref()
+                    .is_some_and(|index| super::second_copy_in(index, row)),
             }
         })
         .count()

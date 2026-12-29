@@ -246,6 +246,10 @@ pub(super) struct State {
     /// reason to plan the whole library again (measured: a plan that selects
     /// nothing still reads about 1.5 GB). `None` whenever unsure.
     idle_key: Option<u64>,
+    /// The state of the library files, the catalogue lists and the network
+    /// opt-in when the last count finished: a reload that finds the same state
+    /// has changed nothing the count or the plans read.
+    counted_key: Option<u64>,
     /// Reads the library's current state; replaced by tests.
     library_state: fn() -> Option<u64>,
     /// Tests of the window set a count without making one.
@@ -287,6 +291,7 @@ impl Default for State {
             count_plans: false,
             pass_began: false,
             idle_key: None,
+            counted_key: None,
             library_state: library_state_now,
             gaming: None,
             beside: None,
@@ -372,6 +377,12 @@ impl State {
         !self.relink_reported.load(Ordering::Relaxed) && self.born.elapsed() < CARRY_OVER_WAIT
     }
 
+    /// A start whose carry-over has not reported yet (tests start as reported).
+    #[cfg(test)]
+    pub(super) fn carry_over_running(&self) {
+        self.relink_reported.store(false, Ordering::Relaxed);
+    }
+
     /// The flag a count sets when it moved saved results (test seam too).
     #[cfg(test)]
     pub(super) fn results_moved_flag(&self) -> Arc<AtomicBool> {
@@ -440,9 +451,17 @@ impl State {
         } else if self.was_loading && !frame.loading && self.seen_first_load {
             // A scan, a catalogue change or another page reloaded the library.
             if !std::mem::take(&mut self.own_reload) {
-                if self.idle_key.is_some() && self.idle_key == self.idle_key_now() {
+                let now_key = self.idle_key_now();
+                if (self.idle_key.is_some() && self.idle_key == now_key)
+                    || (!self.counts_stale
+                        && self.counts_receiver.is_none()
+                        && self.counted_key.is_some()
+                        && self.counted_key == now_key)
+                {
                     // Reloaded, but nothing a pass or a count reads has
-                    // changed since a pass found nothing left to do.
+                    // changed since a pass found nothing left to do, or since
+                    // the last count: it is not counted again, and the plans
+                    // made from it stay.
                     self.was_loading = frame.loading;
                     return;
                 }
@@ -839,6 +858,7 @@ impl State {
                 // A library that can be counted has been scanned.
                 self.nothing_scanned = false;
                 self.counts = Some(counts);
+                self.counted_key = self.idle_key_now();
                 self.counts_made += 1;
                 self.counts_error = None;
                 self.counts_receiver = None;

@@ -119,6 +119,20 @@ impl KickstartPlaces {
     }
 
     fn from_choice(picked: Result<Option<PathBuf>, String>) -> Self {
+        let places = Self::from_picked(picked);
+        // Kickstarts EmuWiz made from the person's own ZIPs: looked in last.
+        #[cfg(all(unix, not(any(test, feature = "test-support"))))]
+        let places = {
+            let mut places = places;
+            if let Some(folder) = crate::amiga_system_rom::managed_folder() {
+                places.fallback.push(folder);
+            }
+            places
+        };
+        places
+    }
+
+    fn from_picked(picked: Result<Option<PathBuf>, String>) -> Self {
         match picked {
             Ok(Some(folder)) => Self {
                 remembered: Some(folder),
