@@ -72,43 +72,6 @@ pub fn save_provider_key_files(engine_root: &Path, files: &ProviderKeyFiles) -> 
     super::write_json(&provider_settings_path(engine_root), files)
 }
 
-/// The folder, inside the engine folder, of keys typed into EmuWiz.
-pub const KEYS_DIRECTORY_NAME: &str = "keys";
-
-/// Puts a key the user typed into its own owner-only file and returns the
-/// file, to be named in [`ProviderKeyFiles`]. The value is checked first and
-/// appears in no error.
-pub fn store_typed_key(engine_root: &Path, name: &str, value: &str) -> Result<PathBuf, String> {
-    use std::io::Write;
-    let value = value.trim();
-    ProviderKey::parse(value)?;
-    let folder = engine_root.join(KEYS_DIRECTORY_NAME);
-    let failed = |error: std::io::Error| format!("the key could not be saved ({})", error.kind());
-    std::fs::create_dir_all(&folder).map_err(failed)?;
-    let path = folder.join(name);
-    let partial = folder.join(format!("{name}.new"));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
-            .map_err(failed)?;
-        options.mode(0o600);
-    }
-    // Left by a save that was cut short.
-    match std::fs::remove_file(&partial) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
-        _ => {}
-    }
-    let mut file = options.open(&partial).map_err(failed)?;
-    file.write_all(value.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(failed)?;
-    std::fs::rename(&partial, &path).map_err(failed)?;
-    Ok(path)
-}
-
 /// A provider key held in memory for the length of a scrape.
 #[derive(Clone)]
 pub struct ProviderKey(RommToken);
@@ -369,26 +332,6 @@ mod tests {
         assert_eq!(key.with_value(str::len), "abc123-not-a-real-key".len());
         let missing = ProviderKey::load("TheGamesDB", None).unwrap_err();
         assert!(missing.contains("no TheGamesDB key file is set"));
-    }
-
-    #[test]
-    fn a_typed_key_is_kept_owner_only_and_can_be_replaced() {
-        let root = tempfile::tempdir().unwrap();
-        let first = store_typed_key(root.path(), "a-key", " not-a-real-key \n").unwrap();
-        let second = store_typed_key(root.path(), "a-key", "another-test-word").unwrap();
-        assert_eq!(first, second);
-        let key = ProviderKey::load("SteamGridDB", Some(&second)).unwrap();
-        assert_eq!(key.with_value(str::len), "another-test-word".len());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&second).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        let refused = store_typed_key(root.path(), "a-key", "two words").unwrap_err();
-        assert!(!refused.contains("two words"), "{refused}");
-        assert!(store_typed_key(root.path(), "a-key", "  ").is_err());
-        assert_eq!(std::fs::read(&second).unwrap(), b"another-test-word");
     }
 
     #[test]
