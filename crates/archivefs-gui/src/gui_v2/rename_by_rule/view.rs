@@ -681,6 +681,7 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         names::FOLDER_GAME_ROW => {
             "Games kept as folders (such as PS3 and PS4 game folders) are found by their layout, so only the title EmuWiz shows can change: type one behind \u{201c}\u{2026}\u{201d} or use a rule."
         }
+        names::COMPRESSED_SWITCH_ROW => "Title only for now: EmuWiz does not rename NSZ and XCZ files yet. Their library title can change.",
         names::SPLIT_PACKAGE_ROW => {
             "A package that comes in several files is only found by the names of its parts, so none is renamed; the title EmuWiz shows can change."
         }
@@ -1614,9 +1615,11 @@ fn more_button(ui: &mut egui::Ui, facts: &[String]) -> bool {
         .clicked()
 }
 
-/// The size, and for a Switch file whether it is a base game, update or DLC.
+/// The size, and for a Switch file or a PlayStation package whether it is a
+/// base game, update or DLC.
 fn under_name(path: &std::path::Path, size: Option<u64>, platform: &str) -> Option<String> {
-    let kind = archivefs_core::dat::rom_organisation::switch_kind::kind_words(path, platform);
+    let kind = archivefs_core::dat::rom_organisation::switch_kind::kind_words(path, platform)
+        .or_else(|| super::titles::package_kind_words(path));
     let words: Vec<String> = size
         .map(size_words)
         .into_iter()
@@ -1973,6 +1976,27 @@ mod offer_layout_tests {
             Some("Kind not known from the name")
         );
         assert_eq!(under("Made Up Game.nsp", "PS4"), None);
+    }
+
+    #[test]
+    fn a_package_says_what_it_is_under_its_name_once_the_worker_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("Made Up.pkg");
+        std::fs::write(&path, b"not a package").unwrap();
+        assert_eq!(under_name(&path, None, "PS4"), None, "never read here");
+        let mut row = row_with(CandidateName {
+            stem: "Made Up".into(),
+            label: "catalogue Made Up".into(),
+            status: CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        });
+        row.source = path.clone();
+        super::super::titles::read_package_kinds(&[row]);
+        assert_eq!(
+            under_name(&path, None, "PS4").as_deref(),
+            Some("Kind not known")
+        );
     }
 
     /// A filter that does not fit goes to the next row whole: its words are

@@ -31,6 +31,11 @@ pub struct EsDeMediaRefs {
     pub marquee: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub video: Option<PathBuf>,
+    /// Found only by ES-DE's `downloaded_media` naming convention: the
+    /// gamelist has no tags for these.
+    pub title_screen: Option<PathBuf>,
+    pub back_cover: Option<PathBuf>,
+    pub fanart: Option<PathBuf>,
     /// Raw XML values are retained so a downloaded-media projection never
     /// loses the provider's original provenance.
     pub raw_cover: Option<String>,
@@ -586,6 +591,31 @@ fn apply_downloaded_media_convention(
             entry.media.screenshot = Some(path);
             applied.push("screenshot");
         }
+        // The other picture kinds ES-DE keeps, each under its own folder.
+        if entry.media.marquee.is_none()
+            && let Some(path) = find(&["marquees"])
+        {
+            entry.media.marquee = Some(path);
+            applied.push("marquee");
+        }
+        if entry.media.title_screen.is_none()
+            && let Some(path) = find(&["titlescreens"])
+        {
+            entry.media.title_screen = Some(path);
+            applied.push("title screen");
+        }
+        if entry.media.back_cover.is_none()
+            && let Some(path) = find(&["backcovers"])
+        {
+            entry.media.back_cover = Some(path);
+            applied.push("back cover");
+        }
+        if entry.media.fanart.is_none()
+            && let Some(path) = find(&["fanart"])
+        {
+            entry.media.fanart = Some(path);
+            applied.push("fanart");
+        }
         if !applied.is_empty() {
             entry.provenance.push_str(&format!(
                 "; {} from ES-DE downloaded_media naming convention",
@@ -706,6 +736,9 @@ fn parse_gamelist_with_media_root(
                 game.video.as_deref(),
                 MediaKind::Video,
             ),
+            title_screen: None,
+            back_cover: None,
+            fanart: None,
             raw_cover: game.image,
             raw_thumbnail: game.thumbnail,
             raw_marquee: game.marquee,
@@ -1331,6 +1364,70 @@ mod tests {
                 .lookup_path("Apple II", Path::new("/roms/apple2/Adventure (Europe).dsk"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn marquees_title_screens_back_covers_and_fanart_on_disk_are_found_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let media = directory.path().join("downloaded_media");
+        for (folder, extension) in [
+            ("marquees", "png"),
+            ("titlescreens", "png"),
+            ("backcovers", "jpg"),
+            ("fanart", "jpg"),
+        ] {
+            fs::create_dir_all(media.join("apple2").join(folder)).unwrap();
+            fs::write(
+                media
+                    .join("apple2")
+                    .join(folder)
+                    .join(format!("Adventure (USA).{extension}")),
+                b"x",
+            )
+            .unwrap();
+        }
+        // A link in the media folder is not a picture of this game.
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("x.png"), b"x").unwrap();
+        fs::create_dir_all(media.join("apple2/marquees")).unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("x.png"),
+            media.join("apple2/marquees/Other (USA).png"),
+        )
+        .unwrap();
+        let xml = b"<gameList><game><path>./Adventure (USA).dsk</path></game><game><path>./Other (USA).dsk</path></game></gameList>";
+        let index = parse_and_index_gamelist_with_roots(
+            Path::new("/es/gamelists/apple2/gamelist.xml"),
+            xml,
+            "apple2",
+            1,
+            &media,
+            Some(Path::new("/roms")),
+        );
+        let found = index
+            .lookup_path("Apple II", Path::new("/roms/apple2/Adventure (USA).dsk"))
+            .unwrap();
+        let refs = &found.entry.media;
+        assert_eq!(
+            refs.marquee,
+            Some(media.join("apple2/marquees/Adventure (USA).png"))
+        );
+        assert_eq!(
+            refs.title_screen,
+            Some(media.join("apple2/titlescreens/Adventure (USA).png"))
+        );
+        assert_eq!(
+            refs.back_cover,
+            Some(media.join("apple2/backcovers/Adventure (USA).jpg"))
+        );
+        assert_eq!(
+            refs.fanart,
+            Some(media.join("apple2/fanart/Adventure (USA).jpg"))
+        );
+        let other = index
+            .lookup_path("Apple II", Path::new("/roms/apple2/Other (USA).dsk"))
+            .unwrap();
+        assert_eq!(other.entry.media.marquee, None);
     }
 
     #[test]

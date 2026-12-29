@@ -897,7 +897,9 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
 /// History: every folder clean-up, newest first, with its one Undo.
 pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
     for run in runs {
-        ui.horizontal(|ui| {
+        // Undo first and the words wrapped after it: however long they are,
+        // Undo is never pushed out of the window.
+        ui.horizontal_top(|ui| {
             let mut text = if run.automatic {
                 format!(
                     "{}: after a scan, EmuWiz combined {} (proven by its rename history or the same checksum)",
@@ -928,7 +930,6 @@ pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
             if run.undone {
                 text.push_str(" (undone)");
             }
-            ui.label(text);
             if !run.undone && ui.button("Undo").clicked() {
                 let ctx = ui.ctx().clone();
                 let receipt = run.receipt.clone();
@@ -938,6 +939,7 @@ pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
                     }
                 });
             }
+            ui.add(egui::Label::new(text).wrap());
         });
     }
 }
@@ -959,6 +961,69 @@ mod everything_tests {
         ));
         assert!(matches!(after_look(true, &nothing), Stage::List));
         assert!(matches!(after_look(false, &something), Stage::List));
+    }
+
+    /// The longest lines at the narrowest usual windows: Undo and the words
+    /// stay inside the page, beside the sidebar.
+    #[test]
+    fn undo_of_a_clean_up_is_inside_the_page_however_long_its_line_is() {
+        let run = |everything, automatic| FolderCleanupRun {
+            receipt: "/made/up/receipt.json".into(),
+            created_at: "2026-01-01T00:00:00.000000Z".into(),
+            folders: 123_456,
+            combined: 123_456,
+            retired: 123_456,
+            empty_folders: 123_456,
+            stopped: Some("stopped".into()),
+            automatic,
+            everything,
+            undone: false,
+        };
+        let runs = [run(true, false), run(false, true), run(false, false)];
+        const SIDEBAR: f32 = 280.0;
+        for width in [1280.0_f32, 1024.0] {
+            let ctx = egui::Context::default();
+            let mut page = egui::Rect::NOTHING;
+            let mut output = egui::FullOutput::default();
+            for _ in 0..3 {
+                output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 720.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::SidePanel::left("sidebar")
+                            .exact_width(SIDEBAR)
+                            .show(ctx, |_| {});
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            page = ui.max_rect();
+                            history_rows(ui, &runs);
+                        });
+                    },
+                );
+            }
+            assert!(page.max.x <= width && page.width() > 600.0, "{page:?}");
+            let (mut undos, mut lines) = (0, 0);
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(
+                        page.expand(0.5).contains_rect(rect),
+                        "{:?} is outside the page at {width}: {rect:?}",
+                        text.galley.text()
+                    );
+                    if text.galley.text() == "Undo" {
+                        undos += 1;
+                    } else {
+                        lines += 1;
+                    }
+                }
+            }
+            assert_eq!((undos, lines), (runs.len(), runs.len()), "at {width}");
+        }
     }
 
     #[test]

@@ -8842,3 +8842,191 @@ fn a_game_no_longer_in_the_library_is_not_renamed() {
     assert!(apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).is_err());
     assert!(lib.game.exists());
 }
+
+/// The hashes an audit saves for `bytes`, as far as these tests need them.
+fn saved_hashes(bytes: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "size_bytes": bytes.len(),
+        "crc32": null,
+        "md5": null,
+        "sha1": null,
+        "sha256": crate::dat::rename_apply::sheet_text::digest(bytes),
+    })
+}
+
+/// A saved check of a whole disc: its sheet and that sheet's track.
+fn saved_disc_check(lib: &Lib, cue: &Path) -> i64 {
+    use crate::identity_source::hashing::FileFingerprint;
+    let files = [cue.to_path_buf(), cue.with_extension("bin")];
+    let observed: Vec<_> = files
+        .iter()
+        .map(|path| FileFingerprint::observe(path).unwrap())
+        .collect();
+    let hashes: Vec<_> = files
+        .iter()
+        .map(|path| saved_hashes(&std::fs::read(path).unwrap()))
+        .collect();
+    let facts = serde_json::json!({
+        "audit_file": observed[0],
+        "audited_hashes": hashes[0],
+        "disc_members": observed,
+        "disc_member_hashes": hashes,
+        "untouched": "every other fact stays as it was",
+    });
+    let c = rusqlite::Connection::open(lib.db.path()).unwrap();
+    c.execute(
+        "INSERT INTO library_dat_identities(archive_id,dat_source_id,verification_state,completeness,audited_at,facts_json,created_at,updated_at) \
+         VALUES(?1,'fixture','verified_single_match','exhaustive','t',?2,'t','t')",
+        rusqlite::params![lib.id_at(cue).unwrap(), serde_json::to_vec(&facts).unwrap()],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+fn saved_facts(lib: &Lib, row: i64) -> serde_json::Value {
+    let c = rusqlite::Connection::open(lib.db.path()).unwrap();
+    let facts: Vec<u8> = c
+        .query_row(
+            "SELECT facts_json FROM library_dat_identities WHERE id=?1",
+            [row],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_slice(&facts).unwrap()
+}
+
+/// The saved check vouches for the disc of `cue` as it is on the disk now.
+fn assert_disc_checked(lib: &Lib, row: i64, cue: &Path) {
+    use crate::dat::library_identity_summary::DiscFileState;
+    use crate::identity_source::hashing::FileFingerprint;
+    let facts = saved_facts(lib, row);
+    let files = [cue.to_path_buf(), cue.with_extension("bin")];
+    let recorded: Vec<FileFingerprint> =
+        serde_json::from_value(facts["disc_members"].clone()).unwrap();
+    assert_eq!(recorded.len(), files.len());
+    for ((recorded, file), hashes) in recorded
+        .iter()
+        .zip(&files)
+        .zip(facts["disc_member_hashes"].as_array().unwrap())
+    {
+        assert_eq!(&recorded.path, file);
+        assert_eq!(DiscFileState::of(recorded), DiscFileState::Unchanged);
+        assert_eq!(hashes, &saved_hashes(&std::fs::read(file).unwrap()));
+    }
+    assert_eq!(facts["audit_file"], facts["disc_members"][0]);
+    assert_eq!(facts["audited_hashes"], facts["disc_member_hashes"][0]);
+    assert_eq!(facts["untouched"], "every other fact stays as it was");
+}
+
+fn undo_set(lib: &Lib, outcome: crate::dat::rename_apply::ApplyOutcome) -> RollbackResult {
+    let mut transaction = outcome.transaction;
+    rollback_organisation_transaction(&mut transaction, &lib.journal(), &no_cancel(), &lib.root)
+        .unwrap()
+        .rollback
+        .result
+}
+
+/// Renaming a disc writes its new names into its sheets. The discs are the
+/// ones that were checked, so their saved checks follow, for each disc of a
+/// playlist, and go back with Undo: nothing has to be checked again.
+#[test]
+fn saved_disc_checks_follow_the_sheets_a_rename_rewrites_and_undo() {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let dir = lib.root.join("nes");
+    let cues = [1, 2].map(|disc| dir.join(format!("Final (Disc {disc}).cue")));
+    let checks = [&cues[0], &cues[1]].map(|cue| saved_disc_check(&lib, cue));
+    let before = checks.map(|row| saved_facts(&lib, row)["disc_member_hashes"].clone());
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Fantasy", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    for (row, disc) in checks.iter().zip(1..) {
+        let cue = dir.join(format!("Fantasy (Disc {disc}).cue"));
+        let text = std::fs::read_to_string(&cue).unwrap();
+        assert!(text.contains("Fantasy (Disc"), "{text}");
+        assert_disc_checked(&lib, *row, &cue);
+    }
+    assert_eq!(undo_set(&lib, outcome), RollbackResult::FullyRolledBack);
+    for ((row, cue), hashes) in checks.iter().zip(&cues).zip(before) {
+        assert_disc_checked(&lib, *row, cue);
+        assert_eq!(saved_facts(&lib, *row)["disc_member_hashes"], hashes);
+    }
+}
+
+/// Where the audited file is a track, the audited hashes are that track's: a
+/// rewritten sheet changes only its own entry among the disc's files.
+#[test]
+fn a_rewritten_sheet_leaves_another_audited_files_hashes_alone() {
+    use crate::identity_source::hashing::FileFingerprint;
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let dir = lib.root.join("nes");
+    let cue = dir.join("Final (Disc 1).cue");
+    let row = saved_disc_check(&lib, &cue);
+    let track = cue.with_extension("bin");
+    let mut facts = saved_facts(&lib, row);
+    facts["audit_file"] = serde_json::to_value(FileFingerprint::observe(&track).unwrap()).unwrap();
+    facts["audited_hashes"] = saved_hashes(&std::fs::read(&track).unwrap());
+    rusqlite::Connection::open(lib.db.path())
+        .unwrap()
+        .execute(
+            "UPDATE library_dat_identities SET facts_json=?1 WHERE id=?2",
+            rusqlite::params![serde_json::to_vec(&facts).unwrap(), row],
+        )
+        .unwrap();
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Fantasy", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let renamed = std::fs::read(dir.join("Fantasy (Disc 1).cue")).unwrap();
+    let after = saved_facts(&lib, row);
+    assert_eq!(after["audited_hashes"], facts["audited_hashes"]);
+    assert_eq!(after["disc_member_hashes"][0], saved_hashes(&renamed));
+    assert_eq!(undo_set(&lib, outcome), RollbackResult::FullyRolledBack);
+    let undone = saved_facts(&lib, row);
+    assert_eq!(undone["audited_hashes"], facts["audited_hashes"]);
+    assert_eq!(undone["disc_member_hashes"], facts["disc_member_hashes"]);
+}
+
+/// A check that was out of date before the rename is not made good by it.
+#[test]
+fn a_stale_disc_check_is_not_made_current_by_a_rename() {
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let dir = lib.root.join("nes");
+    let cue = dir.join("Final (Disc 1).cue");
+    let row = saved_disc_check(&lib, &cue);
+    rewrite_unseen(&dir.join("Final (Disc 1).bin"), b"TRACK DATA 1");
+    let before = saved_facts(&lib, row);
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Fantasy", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    assert_eq!(saved_facts(&lib, row), before);
+    assert_eq!(undo_set(&lib, outcome), RollbackResult::FullyRolledBack);
+    assert_eq!(saved_facts(&lib, row), before);
+}
+
+/// A sheet or track someone changed after the rename keeps the check out of
+/// date: only the rename's own rewrite is known to leave the disc as it was.
+#[test]
+fn a_disc_changed_after_the_rename_is_not_called_checked() {
+    use crate::dat::library_identity_summary::DiscFileState;
+    use crate::identity_source::hashing::FileFingerprint;
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let m3u = multi_disc_set(&mut lib);
+    let dir = lib.root.join("nes");
+    let row = saved_disc_check(&lib, &dir.join("Final (Disc 1).cue"));
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Fantasy", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let cue = dir.join("Fantasy (Disc 1).cue");
+    let mut text = std::fs::read(&cue).unwrap();
+    text.extend_from_slice(b"REM edited\n");
+    std::fs::write(&cue, text).unwrap();
+    // Asked again, the rename's own step does not vouch for the edit either.
+    let followed =
+        crate::database::organisation_paths::follow_rewritten_sheets(&outcome.transaction);
+    assert_eq!(followed, 0);
+    let recorded: Vec<FileFingerprint> =
+        serde_json::from_value(saved_facts(&lib, row)["disc_members"].clone()).unwrap();
+    assert_ne!(DiscFileState::of(&recorded[0]), DiscFileState::Unchanged);
+}

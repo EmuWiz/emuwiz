@@ -87,6 +87,8 @@ pub(super) struct ProviderStats {
     pub romm_unmatched_total: usize,
     pub romm_unmatched_near_miss: usize,
     pub launchbox_matched_games: usize,
+    /// Games given pictures from RetroArch's own thumbnail folders.
+    pub retroarch_thumbnail_games: usize,
     /// Catalogue rows associated with a RomM record only through the
     /// game-folder wrapper rule (no exact path record).
     pub romm_wrapper_matches: usize,
@@ -634,8 +636,17 @@ impl MediaIndex {
                 }
             })
             .collect();
+        // Thumbnails the libretro front end already keeps, used in place by
+        // the verified catalogue name only.
+        let local_thumbnails = local_thumbnail_index();
+        if local_thumbnails.truncated {
+            index.warnings.push(
+                "RetroArch's thumbnail folder holds more pictures than were read; some may not be shown."
+                    .into(),
+            );
+        }
         index.fallback_sources = format!(
-            "ES-DE: {}. LaunchBox: {}.",
+            "ES-DE: {}. LaunchBox: {}. RetroArch thumbnails: {}.",
             if esde_present {
                 "local index checked"
             } else {
@@ -643,6 +654,11 @@ impl MediaIndex {
             },
             if !launchbox.is_empty() {
                 "local index checked"
+            } else {
+                "not available at the configured/default location"
+            },
+            if !local_thumbnails.is_empty() {
+                "local folder checked"
             } else {
                 "not available at the configured/default location"
             }
@@ -728,6 +744,14 @@ impl MediaIndex {
                 wrapper_matches.get(path)
             };
             let matched_record = matched_record_path.and_then(|key| records.get(key));
+            // Only an exact catalogue match has a verified name; a title or a
+            // file name is never looked up in the thumbnail folders.
+            let thumbnails_found = match game.verified_content.as_deref() {
+                Some(content) if game.dat_exact.is_some() && !content.names.is_empty() => {
+                    local_thumbnails.find(&game.platform, &content.names)
+                }
+                _ => Vec::new(),
+            };
             // No provider can contribute to this row. Its neutral local-only
             // projection and generic diagnostic are generated for selection,
             // rather than retaining identical scaffolding for every game.
@@ -735,6 +759,7 @@ impl MediaIndex {
                 && !ambiguous.contains(path)
                 && !esde_by_platform.contains_key(game.platform.as_str())
                 && launchbox.is_empty()
+                && thumbnails_found.is_empty()
                 && game.screenscraper.is_none()
                 && engine_input.is_none()
             {
@@ -931,6 +956,12 @@ impl MediaIndex {
                         ));
                     }
                 }
+            }
+            if !thumbnails_found.is_empty() {
+                external_match = true;
+                sources.push_str(" RetroArch's thumbnail folder has pictures for this game.");
+                index.stats.retroarch_thumbnail_games += 1;
+                artwork_candidates.extend(local_thumbnail_candidates(thumbnails_found));
             }
             if let Some(record) = matched_record {
                 index.stats.romm_matched_games += 1;
@@ -1369,23 +1400,84 @@ pub(super) fn wrapper_record_matches(
 /// path. A gamelist reference to a file that is not on disk (or unreadable) is
 /// not a candidate at all: an unusable higher-priority reference must never win
 /// a tie against a usable lower-priority one.
+/// The thumbnail folders of every RetroArch installation the existing
+/// environment discovery finds, indexed by file name. Read-only; a failed
+/// discovery simply means no such pictures.
+fn local_thumbnail_index() -> archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails {
+    archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover()
+}
+
+/// Pictures from RetroArch's thumbnail folders, shown where they are.
+pub(super) fn local_thumbnail_candidates(
+    found: Vec<archivefs_core::metadata_engine::local_thumbnails::LocalThumbnail>,
+) -> Vec<(ArtworkCandidate, Source)> {
+    found
+        .into_iter()
+        .map(|thumbnail| {
+            (
+                ArtworkCandidate {
+                    kind: thumbnail.kind,
+                    path: thumbnail.path.clone(),
+                    cached: true,
+                    provenance: Provenance {
+                        provider: Provider::Local,
+                        source_class: SourceClass::LocalEvidence,
+                        retrieved_at_unix_seconds: 0,
+                        detail: thumbnail.detail,
+                        cache_path: Some(thumbnail.path.clone()),
+                    },
+                },
+                Source::Local(thumbnail.path),
+            )
+        })
+        .collect()
+}
+
 pub(super) fn esde_artwork_candidates(
     entry: &archivefs_core::emulator_environment::es_de_metadata::EsDeResolvedEntry,
 ) -> Vec<(ArtworkCandidate, Source)> {
     let usable = |availability: Option<
         archivefs_core::emulator_environment::es_de_metadata::EsDeMediaAvailability,
     >| availability.is_some_and(|media| media.exists && media.readable);
+    // Found by ES-DE's own naming convention, which only takes real files;
+    // checked again here because the index may be older than the disk.
+    let still_a_file = |path: &Option<PathBuf>| {
+        path.as_deref().is_some_and(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        })
+    };
+    let media = &entry.entry.media;
     let mut out = Vec::new();
     for (kind, reference, available) in [
         (
             AssetKind::CoverFront,
-            &entry.entry.media.cover,
+            &media.cover,
             usable(entry.media.cover),
         ),
         (
             AssetKind::Screenshot,
-            &entry.entry.media.screenshot,
+            &media.screenshot,
             usable(entry.media.screenshot),
+        ),
+        (
+            AssetKind::Logo,
+            &media.marquee,
+            still_a_file(&media.marquee),
+        ),
+        (
+            AssetKind::TitleScreen,
+            &media.title_screen,
+            still_a_file(&media.title_screen),
+        ),
+        (
+            AssetKind::CoverBack,
+            &media.back_cover,
+            still_a_file(&media.back_cover),
+        ),
+        (
+            AssetKind::HeroBackground,
+            &media.fanart,
+            still_a_file(&media.fanart),
         ),
     ] {
         if let (true, Some(path)) = (available, reference) {
