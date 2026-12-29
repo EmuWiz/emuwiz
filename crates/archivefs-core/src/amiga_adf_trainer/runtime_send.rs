@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::runtime::{RuntimeStep, StartScript};
@@ -43,11 +44,56 @@ fn first_number(answer: &str) -> Option<u32> {
         })
 }
 
-/// Sends the script. Returns the outcome per trainer index.
-pub fn send_start_script(
-    socket: &Path,
-    script: &StartScript,
-) -> Result<BTreeMap<usize, SentOutcome>, String> {
+/// What the first pass did, and what must then be kept in place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SentReport {
+    pub outcomes: BTreeMap<usize, SentOutcome>,
+    /// The writes to repeat while the game runs, for trainers that applied.
+    pub holds: Vec<RuntimeStep>,
+}
+
+/// How often a held value is written again. The value that the jailed run
+/// showed holding a counter at five.
+pub const HOLD_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Keeps the held values in place until `stop` is set or the emulator goes
+/// away. Opens its own connection, so the caller's thread is free.
+pub fn hold_values(socket: &Path, holds: &[RuntimeStep], stop: &AtomicBool) -> Result<(), String> {
+    if holds.is_empty() {
+        return Ok(());
+    }
+    let stream = UnixStream::connect(socket)
+        .map_err(|_| "Amiberry's control socket could not be reached".to_string())?;
+    stream
+        .set_read_timeout(Some(ANSWER_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(ANSWER_TIMEOUT)))
+        .map_err(|_| "the control socket could not be set up".to_string())?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|_| "the control socket could not be set up".to_string())?;
+    let mut reader = BufReader::new(std::io::Read::take(stream, MAX_ANSWER_BYTES));
+    while !stop.load(Ordering::Relaxed) {
+        for hold in holds {
+            writer
+                .write_all(format!("{}\n", hold.amiberry_line()).as_bytes())
+                .map_err(|_| "the emulator stopped answering".to_string())?;
+            let mut answer = String::new();
+            reader.get_mut().set_limit(MAX_ANSWER_BYTES);
+            reader
+                .read_line(&mut answer)
+                .map_err(|_| "the emulator stopped answering".to_string())?;
+            if answer.trim().is_empty() {
+                return Err("the emulator stopped answering".to_string());
+            }
+        }
+        std::thread::sleep(HOLD_INTERVAL);
+    }
+    Ok(())
+}
+
+/// Sends the script once. Returns the outcome per trainer index, and the
+/// writes to keep repeating.
+pub fn send_start_script(socket: &Path, script: &StartScript) -> Result<SentReport, String> {
     let stream = UnixStream::connect(socket)
         .map_err(|_| "Amiberry's control socket could not be reached".to_string())?;
     stream
@@ -70,6 +116,7 @@ pub fn send_start_script(
         Ok(answer)
     };
     let mut outcomes: BTreeMap<usize, SentOutcome> = BTreeMap::new();
+    let mut holds: Vec<(usize, RuntimeStep)> = Vec::new();
     for (trainer, step) in &script.steps {
         let outcome = outcomes.entry(*trainer).or_insert(SentOutcome::Applied);
         if *outcome != SentOutcome::Applied {
@@ -85,14 +132,21 @@ pub fn send_start_script(
                     *outcome = SentOutcome::GuardNotHeld;
                 }
             }
-            RuntimeStep::Write { .. } | RuntimeStep::Freeze { .. } => {
+            RuntimeStep::Write { .. } | RuntimeStep::Hold { .. } => {
                 if answer.to_ascii_lowercase().contains("error") {
                     *outcome = SentOutcome::Failed;
+                } else if matches!(step, RuntimeStep::Hold { .. }) {
+                    holds.push((*trainer, step.clone()));
                 }
             }
         }
     }
-    Ok(outcomes)
+    let holds = holds
+        .into_iter()
+        .filter(|(trainer, _)| outcomes.get(trainer) == Some(&SentOutcome::Applied))
+        .map(|(_, step)| step)
+        .collect();
+    Ok(SentReport { outcomes, holds })
 }
 
 #[cfg(test)]
@@ -158,23 +212,23 @@ mod tests {
     fn a_held_guard_lets_the_write_through_and_a_failed_one_never_does() {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("amiberry.sock");
-        let (handle, seen) = fake_amiberry(&socket, "0x03");
-        let outcomes = send_start_script(&socket, &script()).unwrap();
+        let (handle, seen) = fake_amiberry(&socket, "OK\t3");
+        let outcomes = send_start_script(&socket, &script()).unwrap().outcomes;
         handle.join().unwrap();
         assert_eq!(outcomes[&0], SentOutcome::Applied);
         assert_eq!(
             *seen.lock().unwrap(),
-            ["READ_MEM 0x0001a2b4 1", "WRITE_MEM 0x0001a2b4 1 0x9"]
+            ["READ_MEM\t107188\t1", "WRITE_MEM\t107188\t1\t9"]
         );
 
         let socket = folder.path().join("second.sock");
-        let (handle, seen) = fake_amiberry(&socket, "0x07");
-        let outcomes = send_start_script(&socket, &script()).unwrap();
+        let (handle, seen) = fake_amiberry(&socket, "OK\t7");
+        let outcomes = send_start_script(&socket, &script()).unwrap().outcomes;
         handle.join().unwrap();
         assert_eq!(outcomes[&0], SentOutcome::GuardNotHeld);
         assert_eq!(
             *seen.lock().unwrap(),
-            ["READ_MEM 0x0001a2b4 1"],
+            ["READ_MEM\t107188\t1"],
             "the write is never made when the guard does not hold"
         );
     }
@@ -184,10 +238,63 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("amiberry.sock");
         let (handle, seen) = fake_amiberry(&socket, "no idea");
-        let outcomes = send_start_script(&socket, &script()).unwrap();
+        let outcomes = send_start_script(&socket, &script()).unwrap().outcomes;
         handle.join().unwrap();
         assert_eq!(outcomes[&0], SentOutcome::GuardNotHeld);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_held_value_is_written_again_and_again_until_told_to_stop() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("amiberry.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    log.lock().unwrap().push(line);
+                    if writer.write_all(b"OK\n").is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let hold = RuntimeStep::Hold {
+            address: 0x1e0d4,
+            width: AmigaMemoryWidth::Byte,
+            value: 5,
+        };
+        let script = StartScript {
+            steps: vec![(0, hold)],
+            included: vec![0],
+        };
+        let report = send_start_script(&socket, &script).unwrap();
+        assert_eq!(report.outcomes[&0], SentOutcome::Applied);
+        assert_eq!(report.holds.len(), 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let holds = report.holds.clone();
+        let path = socket.clone();
+        let holder = std::thread::spawn(move || hold_values(&path, &holds, &flag));
+        std::thread::sleep(Duration::from_millis(250));
+        stop.store(true, Ordering::Relaxed);
+        holder.join().unwrap().unwrap();
+        server.join().unwrap();
+        let writes = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.as_str() == "WRITE_MEM\t123092\t1\t5")
+            .count();
+        assert!(
+            writes >= 5,
+            "the value is written again and again, saw {writes}"
+        );
     }
 
     #[test]

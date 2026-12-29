@@ -84,6 +84,7 @@ use archivefs_core::{
 };
 use serde::Serialize;
 
+mod amiga_trainer_run;
 mod bsfree;
 mod cheat_finder;
 mod cheat_reconcile;
@@ -225,6 +226,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "saves"
             | "memory-cards"
             | "metadata"
+            | "amiga-trainer-run"
             | "cheat-finder"
             | "recovery"
             | "continuity"
@@ -626,6 +628,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             platform_artwork::run(args.collect())?;
         }
         "metadata" => metadata::run(args.collect())?,
+        "amiga-trainer-run" => amiga_trainer_run::run(args.collect())?,
         "cheat-source" => {
             let input_args = args.collect::<Vec<_>>();
             cheat_source::run(input_args)?;
