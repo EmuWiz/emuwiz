@@ -146,18 +146,26 @@ pub(in crate::gui_v2) fn show_rule_card(
                         .id_salt("rename-side")
                         .min_scrolled_height(height.max(LIST_MIN_HEIGHT))
                         .max_height(height)
-                        .show(ui, |ui| side_panel(ui, state));
+                        .show(ui, |ui| {
+                            crate::gui_v2::frame_watch::timed("rename side pills", || {
+                                side_panel(ui, state)
+                            })
+                        });
                 },
             );
             ui.vertical(|ui| {
-                page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, &mut actions));
+                page_kit::card_frame(ui, |ui| {
+                    crate::gui_v2::frame_watch::timed("rename table", || {
+                        table(ui, state, busy, cover, &mut actions)
+                    })
+                });
             });
         });
     } else {
         page_kit::card_frame(ui, |ui| table(ui, state, busy, cover, &mut actions));
     }
     ui.add_space(8.0);
-    advice(ui, state, busy, &mut actions);
+    crate::gui_v2::frame_watch::timed("rename advice", || advice(ui, state, busy, &mut actions));
     actions
 }
 
@@ -1003,21 +1011,23 @@ fn table(
     cover: &mut CoverPainter<'_>,
     actions: &mut CardActions,
 ) {
-    header_line(ui, state, busy, actions);
+    crate::gui_v2::frame_watch::timed("rename header", || header_line(ui, state, busy, actions));
     if std::mem::take(&mut actions.confirm) {
         state.confirming = true;
         state.start_permission_check();
     }
     confirm_rename(ui, state, busy, actions);
-    let listed = state.listed();
-    let ready = state.ready_count();
-    let shown_ready = listed
-        .iter()
-        .filter(|index| {
-            let row = &state.rows[**index];
-            row.preview.is_ok() && !state.excluded.contains(&row.source)
-        })
-        .count();
+    let listed = crate::gui_v2::frame_watch::timed("rename list", || state.listed());
+    let ready = crate::gui_v2::frame_watch::timed("rename ready count", || state.ready_count());
+    let shown_ready = crate::gui_v2::frame_watch::timed("rename shown ready", || {
+        listed
+            .iter()
+            .filter(|index| {
+                let row = &state.rows[**index];
+                row.preview.is_ok() && !state.excluded.contains(&row.source)
+            })
+            .count()
+    });
     if shown_ready < ready {
         ui.label(
             egui::RichText::new(format!(
@@ -1046,7 +1056,7 @@ fn table(
     let (line, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
     page_kit::paint_accent_rule(ui.painter(), line);
-    column_headings(ui, state, &listed);
+    crate::gui_v2::frame_watch::timed("rename headings", || column_headings(ui, state, &listed));
     ui.add_space(4.0);
     let mut asks = RowAsks::default();
     let mut rows = |ui: &mut egui::Ui, state: &mut RuleState, asks: &mut RowAsks| {

@@ -317,6 +317,17 @@ impl CheckGames {
     }
 
     /// What the last check found for this game, if it was checked.
+    /// What the page's whole-list answers read of the checks, as a number
+    /// that changes when it does.
+    pub fn memo_key(&self) -> (usize, bool, bool, bool) {
+        (
+            self.outcomes.len(),
+            self.carrying_over,
+            self.settling,
+            self.running.is_some(),
+        )
+    }
+
     pub fn outcome_of(&self, path: &Path) -> Option<&GameOutcome> {
         self.outcomes.get(path)
     }

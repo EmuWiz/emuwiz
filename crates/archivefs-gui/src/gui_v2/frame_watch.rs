@@ -7,10 +7,50 @@
 //! line says how long the frame took once it ends. It never touches the
 //! drawing thread: no signals, no locks held across work.
 
-use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+thread_local! {
+    /// Time spent in each named section of the frame being drawn.
+    static SECTIONS: std::cell::RefCell<Vec<(&'static str, Duration)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `work` and adds its time to the section `name` of this frame. A slow
+/// frame's line names the slowest sections (owner r7 report: the drawing
+/// thread at full CPU with no way to see where).
+pub(super) fn timed<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let answer = work();
+    let took = started.elapsed();
+    SECTIONS.with(|sections| {
+        let mut sections = sections.borrow_mut();
+        match sections.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, total)) => *total += took,
+            None => sections.push((name, took)),
+        }
+    });
+    answer
+}
+
+/// The slowest sections of the frame just drawn, as words, and the list made
+/// empty for the next frame.
+fn take_slowest_sections() -> String {
+    let mut all = SECTIONS.with(|sections| std::mem::take(&mut *sections.borrow_mut()));
+    all.sort_by_key(|(_, took)| std::cmp::Reverse(*took));
+    let words: Vec<String> = all
+        .iter()
+        .take(5)
+        .filter(|(_, took)| *took >= Duration::from_millis(50))
+        .map(|(name, took)| format!("{name} {:.1} s", took.as_secs_f32()))
+        .collect();
+    if words.is_empty() {
+        String::new()
+    } else {
+        format!(" Slowest parts: {}.", words.join(", "))
+    }
+}
 
 /// What the window thread waits for just now, when it has to wait for a lock
 /// another thread holds: the name and since when. Read by the frame watch so
@@ -200,6 +240,7 @@ impl FrameWatch {
         }
         frame.page = page;
         frame.reported = false;
+        SECTIONS.with(|sections| sections.borrow_mut().clear());
     }
 
     pub(super) fn end(&self) -> Duration {
@@ -210,35 +251,14 @@ impl FrameWatch {
         let length = started.elapsed();
         if length >= self.stall {
             (self.sink)(format!(
-                "that frame took {:.1} s in all (page {}).",
+                "that frame took {:.1} s in all (page {}).{}",
                 started.elapsed().as_secs_f32(),
-                frame.page
+                frame.page,
+                take_slowest_sections()
             ));
         }
         length
     }
-}
-
-/// A frame this long means what the person pressed while it ran was aimed at a
-/// picture that is no longer there.
-pub(super) const STALE_INPUT_AFTER: Duration = Duration::from_secs(2);
-
-/// Input that waited behind a stalled frame is not replayed onto whatever the
-/// next frame draws: presses, releases and keys are dropped (movement, scrolling
-/// and closing the window stay), so one press can never land on a changed page
-/// or arrive several at once. Returns how many events were dropped.
-pub(super) fn drop_stale_input(raw: &mut egui::RawInput, last_frame: Duration) -> usize {
-    if last_frame < STALE_INPUT_AFTER {
-        return 0;
-    }
-    let before = raw.events.len();
-    raw.events.retain(|event| {
-        !matches!(
-            event,
-            egui::Event::PointerButton { .. } | egui::Event::Key { .. } | egui::Event::Text(_)
-        )
-    });
-    before - raw.events.len()
 }
 
 impl Drop for FrameWatch {
@@ -252,35 +272,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presses_that_waited_behind_a_stalled_frame_are_not_replayed() {
-        let press = |pressed| egui::Event::PointerButton {
-            pos: egui::pos2(5.0, 5.0),
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        };
-        let events = vec![
-            egui::Event::PointerMoved(egui::pos2(5.0, 5.0)),
-            press(true),
-            press(false),
-            press(true),
-            press(false),
-        ];
-        let mut after_a_stall = egui::RawInput {
-            events: events.clone(),
-            ..Default::default()
-        };
-        assert_eq!(
-            drop_stale_input(&mut after_a_stall, Duration::from_secs(30)),
-            4
-        );
-        assert_eq!(after_a_stall.events.len(), 1, "movement stays");
-        let mut normal = egui::RawInput {
-            events,
-            ..Default::default()
-        };
-        assert_eq!(drop_stale_input(&mut normal, Duration::from_millis(900)), 0);
-        assert_eq!(normal.events.len(), 5, "an ordinary frame loses nothing");
+    fn a_slow_frame_names_its_slowest_parts() {
+        let (watch, lines) = watched();
+        watch.begin(|| "Games".into(), None);
+        timed("fast", || ());
+        timed("slow part", || {
+            std::thread::sleep(Duration::from_millis(150))
+        });
+        timed("slow part", || {
+            std::thread::sleep(Duration::from_millis(60))
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        watch.end();
+        let said = lock(&lines).join("\n");
+        assert!(said.contains("Slowest parts: slow part 0.2 s"), "{said}");
+        assert!(!said.contains("fast"), "{said}");
+        // The next frame starts with none.
+        watch.begin(|| "Games".into(), None);
+        assert_eq!(take_slowest_sections(), "");
     }
 
     fn watched() -> (FrameWatch, Arc<Mutex<Vec<String>>>) {

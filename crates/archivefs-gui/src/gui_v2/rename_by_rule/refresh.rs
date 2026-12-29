@@ -423,6 +423,7 @@ impl RuleState {
             if let Some(index) = at.get(&row.source) {
                 super::titles::hold_back_file_rename(&mut row);
                 self.rows[*index] = row;
+                self.rows_changed_in_place();
                 self.refresh.answers_due = true;
             }
         }

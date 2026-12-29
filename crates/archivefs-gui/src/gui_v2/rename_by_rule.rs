@@ -5430,6 +5430,15 @@ mod second_copy_tests {
             2,
             "one look for the list, one for the pill"
         );
+        // A pass slower than any time limit is still kept: nothing changed.
+        let before = state.worked_out();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        state.listed();
+        assert_eq!(state.worked_out(), before, "kept while nothing changed");
+        // A row replaced in place is seen at once.
+        state.rows_changed_in_place();
+        state.listed();
+        assert_eq!(state.worked_out(), before + 1);
         // A short list is always answered fresh.
         let short = RuleState {
             rows: vec![row("A.zip", NAME_UNCHANGED, None)],
