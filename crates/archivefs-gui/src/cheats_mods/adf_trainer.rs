@@ -47,6 +47,16 @@ impl PreviewEmulator {
     }
 }
 
+/// A loose IPF, which is only taken when the library already places it under
+/// Amiga (an IPF header does not say which machine the disk is for).
+pub(crate) fn is_ipf_candidate(path: &Path, library_says_amiga: bool) -> bool {
+    library_says_amiga
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("ipf"))
+}
+
 pub(crate) fn is_candidate(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -62,14 +72,25 @@ pub(crate) struct Loaded {
 
 /// Read only the selected disk and explicitly chosen trainer source. The image
 /// must validate structurally; .adf is merely a navigation hint, never identity.
-pub(crate) fn load(game: &Path, catalogue_name: &str, source: &Path) -> Result<Loaded, String> {
-    if !is_candidate(game) {
+pub(crate) fn load(
+    game: &Path,
+    catalogue_name: &str,
+    source: &Path,
+    library_says_amiga: bool,
+) -> Result<Loaded, String> {
+    let ipf = is_ipf_candidate(game, library_says_amiga);
+    if !is_candidate(game) && !ipf {
         return Err(
             "Choose a loose ADF image; WHDLoad, IPF, DMS and archives use different mechanisms."
                 .into(),
         );
     }
-    let media = inspect_adf_media(game, Some(catalogue_name)).map_err(|e| e.to_string())?;
+    let media = if ipf {
+        inspect_ipf_media(game, Some(catalogue_name), true)
+    } else {
+        inspect_adf_media(game, Some(catalogue_name))
+    }
+    .map_err(|e| e.to_string())?;
     let import = import_amiga_trainers_from_file(source).map_err(|e| e.to_string())?;
     let plan = plan_amiga_adf_trainers(
         &import,
@@ -104,7 +125,12 @@ pub(crate) fn preview(
     if selected.is_empty() {
         return Err("Select at least one compatible trainer for preview.".into());
     }
-    let mut fresh = load(&loaded.media.path, catalogue_name, source)?;
+    let mut fresh = load(
+        &loaded.media.path,
+        catalogue_name,
+        source,
+        loaded.media.platform_amiga,
+    )?;
     if fresh.media != loaded.media || fresh.import != loaded.import {
         return Err(
             "The disk or trainer source changed. Read both files again and review a new selection."
@@ -152,6 +178,8 @@ pub(crate) struct AdfTrainerState {
     error: Option<String>,
     /// The person's per-disk switches, kept in EmuWiz's own folder.
     switches: Option<TrainerChoices>,
+    /// Whether the library places the selected image under Amiga.
+    library_amiga: bool,
     worker: Option<Receiver<Result<WorkResult, String>>>,
 }
 impl AdfTrainerState {
@@ -192,10 +220,12 @@ impl AdfTrainerState {
         }
         self.clear_source();
         let source = PathBuf::from(&self.source);
+        let amiga = self.library_amiga;
         let (sender, receiver) = mpsc::channel();
         self.worker = Some(receiver);
         std::thread::spawn(move || {
-            let _ = sender.send(load(&game, &catalogue_name, &source).map(WorkResult::Loaded));
+            let _ =
+                sender.send(load(&game, &catalogue_name, &source, amiga).map(WorkResult::Loaded));
             ctx.request_repaint();
         });
     }
@@ -287,8 +317,10 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     game: &Path,
     catalogue_name: &str,
+    library_says_amiga: bool,
     state: &mut AdfTrainerState,
 ) {
+    state.library_amiga = library_says_amiga;
     state.poll();
     ui.heading("Amiga ADF trainers");
     ui.label("Import and review trainers for this exact floppy image. WHDLoad CUSTOM switches are separate and do not apply here.");

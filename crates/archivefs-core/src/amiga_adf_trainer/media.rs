@@ -113,9 +113,23 @@ pub fn classify_alternate_media(catalogue_name: &str) -> AlternateMedia {
     found
 }
 
+/// Which kind of disk image this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskImageKind {
+    /// A loose AmigaDOS floppy, validated structurally.
+    Adf,
+    /// An IPF preservation image: whole-file checksum plus the IPF header. It
+    /// is not AmigaDOS bytes, so the trainer's own guard decides each write.
+    Ipf,
+}
+
 /// A validated, hashed, read-only ADF image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdfMedia {
+    pub kind: DiskImageKind,
+    /// Whether the platform is established as Amiga: structurally for an ADF,
+    /// by the library for an IPF (the caller says so).
+    pub platform_amiga: bool,
     pub path: PathBuf,
     pub len: u64,
     /// Lower-case hex SHA-256 of the complete image.
@@ -137,24 +151,31 @@ impl AdfMedia {
             member_index: None,
             method: method.to_string(),
         };
-        vec![
-            IdentityEvidence {
-                kind: IdentityKind::LooseRomSha256,
-                status: IdentityStatus::Verified,
-                value: Some(self.sha256.clone()),
-                confidence: IdentityConfidence::ExactBytes,
-                provenance: provenance("whole-image SHA-256 of a validated AmigaDOS floppy"),
-                diagnostic: String::new(),
-            },
-            IdentityEvidence {
+        let mut facts = vec![IdentityEvidence {
+            kind: IdentityKind::LooseRomSha256,
+            status: IdentityStatus::Verified,
+            value: Some(self.sha256.clone()),
+            confidence: IdentityConfidence::ExactBytes,
+            provenance: provenance(match self.kind {
+                DiskImageKind::Adf => "whole-image SHA-256 of a validated AmigaDOS floppy",
+                DiskImageKind::Ipf => "whole-file SHA-256 of an image with an IPF header",
+            }),
+            diagnostic: String::new(),
+        }];
+        if self.platform_amiga {
+            facts.push(IdentityEvidence {
                 kind: IdentityKind::Platform,
                 status: IdentityStatus::Verified,
                 value: Some("Amiga".to_string()),
                 confidence: IdentityConfidence::StructuredMetadata,
-                provenance: provenance("AmigaDOS boot and root block validated"),
+                provenance: provenance(match self.kind {
+                    DiskImageKind::Adf => "AmigaDOS boot and root block validated",
+                    DiskImageKind::Ipf => "the library places this image under Amiga",
+                }),
                 diagnostic: String::new(),
-            },
-        ]
+            });
+        }
+        facts
     }
 }
 
@@ -205,6 +226,8 @@ pub fn inspect_adf_media(
         .map(|b| format!("{b:02x}"))
         .collect();
     Ok(AdfMedia {
+        kind: DiskImageKind::Adf,
+        platform_amiga: true,
         path: path.to_path_buf(),
         len: bytes.len() as u64,
         sha256,
@@ -217,6 +240,67 @@ pub fn inspect_adf_media(
             .clone()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty()),
+        alternate: catalogue_name.map_or(AlternateMedia::NoFlag, classify_alternate_media),
+    })
+}
+
+/// Largest IPF accepted. Real Amiga IPFs are well under a megabyte or two.
+pub const IPF_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Inspect an IPF read-only for the run-time trainer route. The image is
+/// identified by its whole-file SHA-256 and the IPF header; it is never written.
+/// `library_platform_is_amiga` is what the library already knows from where the
+/// image sits and what it was identified as: an IPF header alone does not say
+/// which machine the disk is for.
+pub fn inspect_ipf_media(
+    path: &Path,
+    catalogue_name: Option<&str>,
+    library_platform_is_amiga: bool,
+) -> Result<AdfMedia, AdfMediaError> {
+    let link = fs::symlink_metadata(path).map_err(|e| AdfMediaError::Io(e.to_string()))?;
+    if link.file_type().is_symlink() || !link.is_file() {
+        return Err(AdfMediaError::NotARegularFile);
+    }
+    if link.len() > IPF_MAX_BYTES {
+        return Err(AdfMediaError::TooLarge {
+            len: link.len(),
+            max: IPF_MAX_BYTES,
+        });
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(IPF_MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| AdfMediaError::Io(e.to_string()))?;
+    if bytes.len() as u64 > IPF_MAX_BYTES {
+        return Err(AdfMediaError::TooLarge {
+            len: bytes.len() as u64,
+            max: IPF_MAX_BYTES,
+        });
+    }
+    if bytes.len() < 12 || &bytes[..4] != b"CAPS" {
+        return Err(AdfMediaError::NotAnAmigaFloppy(
+            "the file does not start with an IPF header".to_string(),
+        ));
+    }
+    let after = fs::symlink_metadata(path).map_err(|e| AdfMediaError::Io(e.to_string()))?;
+    if bytes.len() as u64 != link.len()
+        || after.len() != link.len()
+        || after.modified().ok() != link.modified().ok()
+    {
+        return Err(AdfMediaError::ChangedWhileReading);
+    }
+    let sha256: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(AdfMedia {
+        kind: DiskImageKind::Ipf,
+        platform_amiga: library_platform_is_amiga,
+        path: path.to_path_buf(),
+        len: bytes.len() as u64,
+        sha256,
+        dos_family: "IPF",
+        volume_label: None,
         alternate: catalogue_name.map_or(AlternateMedia::NoFlag, classify_alternate_media),
     })
 }
