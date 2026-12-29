@@ -197,7 +197,13 @@ impl Review {
                     folder.display()
                 ),
             );
-            let words = "I know that drive is connected and the files are gone from it";
+            let of_it = |found: &&ProbableMatch| found.removed_folder.as_ref() == Some(folder);
+            let words = format!(
+                "I know that the drive of {} is connected and that the files of these {} records \
+                 are gone from it",
+                folder.display(),
+                self.matches.iter().filter(of_it).count()
+            );
             if ui.checkbox(said_gone, words).changed() && !*said_gone {
                 let matches = &self.matches;
                 self.ticked
@@ -433,7 +439,9 @@ mod tests {
         let mut review = Review::new(vec![unknown, found(2, "/games/old", "NES")]);
         let shapes = drawn(&mut review);
         assert!(shapes.contains("never recorded which drive /gone was on"));
-        assert!(shapes.contains("I know that drive is connected"));
+        assert!(shapes.contains(
+            "I know that the drive of /gone is connected and that the files of these 1 records"
+        ));
         let waits = |review: &Review| {
             let answers = review.groups.iter().map(|group| review.answered(group));
             answers.filter(|answered| !answered).count()

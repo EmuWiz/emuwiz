@@ -694,6 +694,12 @@ fn a_removed_folders_unmarked_records_are_reviewed_only_when_the_files_are_seen_
     assert!(combine_chosen(&mut db, &unknown, &[], &mut |_| {}, &cancel).is_err());
     let receipt = combine_chosen(&mut db, &unknown, folder, &mut |_| {}, &cancel).unwrap();
     assert_eq!(receipt.merged, 1);
+    let run = combine_runs(db.path()).into_iter().find(|run| !run.undone);
+    let answer = run.unwrap().answer.expect("the person's answer is kept");
+    assert_eq!(
+        (answer.said_gone, answer.other_system),
+        (vec![before.clone()], 0)
+    );
     undo_cleanup(&mut db, &receipt, &cancel).unwrap();
     record(&db, &recorded);
     let receipt = combine_chosen(&mut db, &shown, &[], &mut |_| {}, &cancel).unwrap();

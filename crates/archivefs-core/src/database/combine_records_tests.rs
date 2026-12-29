@@ -217,8 +217,10 @@ fn a_failure_after_earlier_chunks_returns_the_receipt_so_undo_stays_possible() {
     let result = db
         .combine_records_in_chunks(
             &pairs,
-            Some(Path::new("b")),
-            None,
+            Basis {
+                backup: Some(Path::new("b")),
+                ..Basis::default()
+            },
             &mut |_, _| {},
             &cancel,
             1,

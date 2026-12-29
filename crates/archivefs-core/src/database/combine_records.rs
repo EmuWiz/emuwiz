@@ -91,6 +91,24 @@ pub struct CombineResult {
     pub receipt_path: PathBuf,
 }
 
+/// What a person said when they picked matches that are not proven.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonsAnswer {
+    /// Removed folders whose drive was never recorded, of which the person
+    /// said that the drive is connected and the files are gone.
+    pub said_gone: Vec<PathBuf>,
+    /// Picked records whose recorded system differs from the game's now.
+    pub other_system: usize,
+}
+
+/// What a run is based on, for its receipt.
+#[derive(Clone, Copy, Default)]
+struct Basis<'a> {
+    backup: Option<&'a Path>,
+    part_of: Option<&'a str>,
+    answer: Option<&'a PersonsAnswer>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CombineReceipt {
     version: u32,
@@ -104,6 +122,9 @@ struct CombineReceipt {
     /// The folder clean-up this combine is part of, when it is.
     #[serde(default)]
     part_of: Option<String>,
+    /// What the person answered when they picked unproven matches.
+    #[serde(default)]
+    answer: Option<PersonsAnswer>,
     pairs: Vec<(i64, i64)>,
     tables: Vec<TableSnapshot>,
     /// `(table, rowid)` of every row copied to a twin.
@@ -511,7 +532,29 @@ impl Database {
         progress: &mut dyn FnMut(usize, usize),
         cancel: &AtomicBool,
     ) -> Result<CombineResult> {
-        self.combine_records_in_chunks(pairs, Some(backup), None, progress, cancel, CHUNK)
+        let basis = Basis {
+            backup: Some(backup),
+            ..Basis::default()
+        };
+        self.combine_records_in_chunks(pairs, basis, progress, cancel, CHUNK)
+    }
+
+    /// [`Self::combine_records`] for matches a person picked, with what they
+    /// answered in the receipt.
+    pub fn combine_records_answered(
+        &mut self,
+        pairs: &[CombinePair],
+        backup: &Path,
+        answer: Option<&PersonsAnswer>,
+        progress: &mut dyn FnMut(usize, usize),
+        cancel: &AtomicBool,
+    ) -> Result<CombineResult> {
+        let basis = Basis {
+            backup: Some(backup),
+            answer,
+            part_of: None,
+        };
+        self.combine_records_in_chunks(pairs, basis, progress, cancel, CHUNK)
     }
 
     /// [`Self::combine_records`] without a full backup, for EmuWiz's own
@@ -525,14 +568,17 @@ impl Database {
         progress: &mut dyn FnMut(usize, usize),
         cancel: &AtomicBool,
     ) -> Result<CombineResult> {
-        self.combine_records_in_chunks(pairs, None, Some(part_of), progress, cancel, CHUNK)
+        let basis = Basis {
+            part_of: Some(part_of),
+            ..Basis::default()
+        };
+        self.combine_records_in_chunks(pairs, basis, progress, cancel, CHUNK)
     }
 
     fn combine_records_in_chunks(
         &mut self,
         pairs: &[CombinePair],
-        backup: Option<&Path>,
-        part_of: Option<&str>,
+        basis: Basis<'_>,
         progress: &mut dyn FnMut(usize, usize),
         cancel: &AtomicBool,
         chunk_size: usize,
@@ -556,8 +602,9 @@ impl Database {
             state: ReceiptState::Pending,
             database_path: self.path.clone(),
             created_at: now_utc_string(),
-            backup_path: backup.map(Path::to_path_buf),
-            part_of: part_of.map(str::to_string),
+            backup_path: basis.backup.map(Path::to_path_buf),
+            part_of: basis.part_of.map(str::to_string),
+            answer: basis.answer.cloned(),
             pairs: Vec::new(),
             tables: Vec::new(),
             copied: Vec::new(),
@@ -909,6 +956,8 @@ pub struct CombineRun {
     pub created_at: String,
     pub records: usize,
     pub undone: bool,
+    /// What the person answered when they picked unproven matches.
+    pub answer: Option<PersonsAnswer>,
 }
 
 /// Every Combine Records run for the library at `database`, newest first, so
@@ -934,6 +983,7 @@ pub fn combine_runs(database: &Path) -> Vec<CombineRun> {
                 undone: receipt.state == ReceiptState::Undone,
                 backup: receipt.backup_path,
                 part_of: receipt.part_of,
+                answer: receipt.answer,
                 created_at: receipt.created_at,
             })
         })

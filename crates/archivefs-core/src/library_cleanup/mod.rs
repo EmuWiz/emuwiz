@@ -24,7 +24,7 @@ pub mod duplicates;
 pub mod folders;
 pub mod relocation;
 
-pub use crate::database::combine_records::{CombineRun, combine_runs};
+pub use crate::database::combine_records::{CombineRun, PersonsAnswer, combine_runs};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -793,7 +793,24 @@ pub fn combine_chosen(
         return Err(library_changed());
     }
     pairs.sort_by_key(|pair| (pair.old, pair.twin));
-    apply_pairs(db, &pairs, progress, cancel)
+    // Only the folders these records are of: an answer given for nothing
+    // that was picked is no part of what was done.
+    let answer = PersonsAnswer {
+        said_gone: said_gone
+            .iter()
+            .filter(|folder| {
+                chosen.iter().any(|shown| {
+                    shown.storage_unknown && shown.removed_folder.as_ref() == Some(folder)
+                })
+            })
+            .cloned()
+            .collect(),
+        other_system: chosen
+            .iter()
+            .filter(|shown| shown.old_system != shown.new_system)
+            .count(),
+    };
+    apply_pairs(db, &pairs, Some(&answer), progress, cancel)
 }
 
 fn library_changed() -> ArchiveFsError {
@@ -912,13 +929,14 @@ pub fn apply_cleanup(
     if token_of(&pairs) != plan.token {
         return Err(library_changed());
     }
-    apply_pairs(db, &pairs, progress, cancel)
+    apply_pairs(db, &pairs, None, progress, cancel)
 }
 
 /// One verified backup, then the pairs in batches.
 fn apply_pairs(
     db: &mut Database,
     pairs: &[crate::database::combine_records::CombinePair],
+    answer: Option<&PersonsAnswer>,
     progress: &mut dyn FnMut(CleanupProgress),
     cancel: &AtomicBool,
 ) -> Result<CleanupReceipt> {
@@ -933,9 +951,10 @@ fn apply_pairs(
         step: "Making a safe copy of your library database",
     });
     let backup = crate::database::create_verified_library_backup(db.path(), "clean-up")?;
-    let result = db.combine_records(
+    let result = db.combine_records_answered(
         pairs,
         &backup.backup_path,
+        answer,
         &mut |done, total| {
             progress(CleanupProgress {
                 done,
