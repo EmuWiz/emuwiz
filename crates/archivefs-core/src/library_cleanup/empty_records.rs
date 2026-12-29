@@ -25,9 +25,9 @@ const EXAMPLES: usize = 5;
 
 /// A file's size and date, as far as the record has them.
 type SizeAndDate = (Option<u64>, Option<i64>);
-/// The names in a folder; `Err(false)` when it is not there, `Err(true)` when
+/// The names in a folder, as [`alike`] gives them; `Err(false)` when it is not there, `Err(true)` when
 /// nothing can be said.
-type Names = std::result::Result<HashSet<OsString>, bool>;
+type Names = std::result::Result<HashSet<String>, bool>;
 
 /// One record a clean-up could retire once a person says so.
 #[derive(Debug, Clone)]
@@ -256,7 +256,11 @@ fn gone_from(root: &Path, paths: &[PathBuf], tick: &mut dyn FnMut()) -> Vec<usiz
             }
             match &known[folder] {
                 Err(false) => child = folder,
-                Ok(names) if child.file_name().is_some_and(|name| !names.contains(name)) => {
+                Ok(names)
+                    if child
+                        .file_name()
+                        .is_some_and(|name| !names.contains(&alike(name))) =>
+                {
                     out.push(at);
                     break;
                 }
@@ -272,20 +276,53 @@ fn gone_from(_: &Path, _: &[PathBuf], _: &mut dyn FnMut()) -> Vec<usize> {
     Vec::new()
 }
 
+/// A name as drives compare it that take upper and lower case, or two ways of
+/// writing an accent, for the same.
+fn alike(name: &OsStr) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.to_string_lossy()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// All the names in `folder`, or `None` when it was not read to the end.
-fn names_in(folder: &Path, tick: &mut dyn FnMut()) -> Option<HashSet<OsString>> {
+fn names_in(folder: &Path, tick: &mut dyn FnMut()) -> Option<HashSet<String>> {
     fs::read_dir(folder)
         .ok()?
         .map(|entry| {
             tick();
-            Some(entry.ok()?.file_name())
+            Some(alike(&entry.ok()?.file_name()))
         })
         .collect()
 }
 
-/// The paths EmuWiz's own save, cheat and title history beside the library
-/// names, or `None` when one of its files cannot be read: then any record
-/// could be named there.
+/// Folders beside the library that name files without keeping anything for
+/// them: what was downloaded or worked out again, programs, and the journals
+/// of moves, whose Undo needs no library record. `metadata-engine` names its
+/// games by a digest and is asked itself.
+const NOTHING_KEPT_IN: [&str; 16] = [
+    "audit-cache",
+    "cache",
+    "cheat-sources",
+    "dat-folders",
+    "dolphin-cheat-catalogue",
+    "emulators",
+    "flatpak",
+    "gui-v2-thumbnails-v1",
+    "homebrew",
+    "identity",
+    "known-discoveries",
+    "managed-dats",
+    "metadata-engine",
+    "no_intro_pack",
+    "platform-artwork",
+    "release-feed-cache",
+];
+
+/// The paths any of EmuWiz's own files beside the library names, or `None`
+/// when one cannot be read: then any record could be named there. All but
+/// [`NOTHING_KEPT_IN`] are read, so a history added later counts by itself.
 fn named_in_history(database: &Path, paths: &HashSet<&Path>) -> Option<HashSet<PathBuf>> {
     fn look(value: &serde_json::Value, paths: &HashSet<&Path>, out: &mut HashSet<PathBuf>) {
         match value {
@@ -304,29 +341,36 @@ fn named_in_history(database: &Path, paths: &HashSet<&Path>) -> Option<HashSet<P
     }
     let mut out = HashSet::new();
     let data = database.parent()?;
-    let mut folders: Vec<PathBuf> = [
-        "snapshots",
-        "save-continuity",
-        "shared-cheat-history",
-        "title-changes",
-        "state-origins",
-    ]
-    .iter()
-    .map(|name| data.join(name))
-    .collect();
+    let library = database.file_name()?.to_str()?;
+    let mut folders = vec![data.to_path_buf()];
     while let Some(folder) = folders.pop() {
-        let entries = match fs::read_dir(&folder) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            entries => entries.ok()?,
-        };
-        for entry in entries {
+        let top = folder == data;
+        for entry in fs::read_dir(&folder).ok()? {
             let entry = entry.ok()?;
             let (path, kind) = (entry.path(), entry.file_type().ok()?);
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             if kind.is_dir() {
-                folders.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|e| e == "json") {
+                let nothing_kept = NOTHING_KEPT_IN.contains(&name.as_ref())
+                    || name.starts_with("rename-transactions");
+                if !(top && nothing_kept) {
+                    folders.push(path);
+                }
+                continue;
+            }
+            // The library's own receipts, and the index a search writes anew.
+            if !kind.is_file() || (top && (name.starts_with(library) || name == "index.json")) {
+                continue;
+            }
+            if name.ends_with(".json") {
                 let value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
                 look(&value, paths, &mut out);
+            } else if name.ends_with(".jsonl") {
+                for line in fs::read_to_string(&path).ok()?.lines() {
+                    if !line.trim().is_empty() {
+                        look(&serde_json::from_str(line).ok()?, paths, &mut out);
+                    }
+                }
             }
         }
     }

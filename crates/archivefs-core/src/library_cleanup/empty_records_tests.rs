@@ -232,6 +232,17 @@ fn a_record_a_history_names_stays_and_an_unreadable_history_keeps_all() {
     .unwrap();
     let offer = lib.look().empty_records;
     assert_eq!((offer.holds_something, offer.groups[1].count()), (1, 3));
+    // A place nobody listed here counts too; a journal of moves does not.
+    let line = |number: u8| {
+        let game = lib.root.join(format!("games/old/game {number}.zip"));
+        format!("{}\n", serde_json::json!({ "game": game }))
+    };
+    fs::write(lib.root.join("something-new.jsonl"), line(1)).unwrap();
+    let moves = lib.root.join("rename-transactions");
+    fs::create_dir(&moves).unwrap();
+    fs::write(moves.join("1-0.json"), line(2)).unwrap();
+    let offer = lib.look().empty_records;
+    assert_eq!((offer.holds_something, offer.groups[1].count()), (2, 2));
     fs::write(history.join("b.json"), "{").unwrap();
     let offer = lib.look().empty_records;
     assert!(offer.groups.is_empty());
@@ -246,7 +257,7 @@ fn a_record_with_a_picture_someone_chose_stays() {
     let store = MetadataStore::new(&lib.root.join(ENGINE_DIRECTORY_NAME));
     let game = lib.root.join("games/old/game 2.zip");
     let mut record = crate::metadata_engine::store::GameRecord::new(GameKey::from_path(&game));
-    record.set_manual_asset(AssetKind::Cover, &lib.root.join("mine.png"), 1);
+    record.set_manual_asset(AssetKind::CoverFront, &lib.root.join("mine.png"), 1);
     store.save(&record).unwrap();
     let offer = lib.look().empty_records;
     assert_eq!((offer.holds_something, offer.groups[1].count()), (1, 3));
@@ -278,4 +289,8 @@ fn only_a_listing_that_was_read_shows_that_a_file_is_gone() {
         .collect();
     assert_eq!(gone_from(&root, &paths, &mut || {}), [1, 2]);
     assert!(gone_from(&root.join("absent"), &paths, &mut || {}).is_empty());
+    // One drive's `Pokémon.ZIP` is another's `pokémon.zip`, accents apart.
+    fs::write(root.join("Poke\u{301}mon.ZIP"), "a").unwrap();
+    let paths = [root.join("pok\u{e9}mon.zip"), root.join("pokemon.zip")];
+    assert_eq!(gone_from(&root, &paths, &mut || {}), [1]);
 }
