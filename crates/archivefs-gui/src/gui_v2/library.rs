@@ -2099,8 +2099,8 @@ fn copy_place(game: &Game) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        Game, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION, VerificationCounts,
-        canonical_platform_name,
+        Filter, Game, Library, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION,
+        VerificationCounts, canonical_platform_name,
     };
     use archivefs_core::PersistedArchive;
 
