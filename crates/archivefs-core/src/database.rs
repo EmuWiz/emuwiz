@@ -4587,7 +4587,8 @@ pub struct ScanPersistSummary {
     /// untouched by this run (see [`scan_and_persist`]).
     pub folder_errors: Vec<(PathBuf, String)>,
     /// Games listed by this scan that were gone when their folder was saved
-    /// (renamed or moved meanwhile): left as they were, everything else of
+    /// (renamed or moved meanwhile), or still being written (a download that
+    /// is not finished): left as they were, everything else of
     /// their folder saved, and nothing of that folder marked missing this
     /// time. A further scan picks them up. Never persisted.
     pub changed_during_scan: Vec<PathBuf>,
@@ -14149,8 +14150,8 @@ fn evict_scummvm_discovery_entry(
     }
 }
 
-/// How many listed games of a folder may disappear during its scan and be
-/// set aside (renamed or moved meanwhile) before the folder is refused whole:
+/// How many listed games of a folder may disappear or still be written during
+/// its scan and be set aside (renamed, moved, downloading) before the folder is refused whole:
 /// 1% of its games, at least 3 and at most 25. A source or drive going away
 /// shows as many more, or fails the root check before.
 pub(crate) fn changed_during_scan_allowed(listed: usize) -> usize {
@@ -14246,7 +14247,7 @@ fn persist_one_folder(
                 .into(),
             ));
         }
-        crate::revalidate_archive_within(
+        let recheck = crate::recheck_archive_within(
             archive,
             owner.map(|owner| {
                 (
@@ -14257,6 +14258,17 @@ fn persist_one_folder(
                 )
             }),
         )?;
+        if recheck == crate::ArchiveRecheck::StillWritten {
+            // A download or copy still running must not cost the folder: that
+            // one file waits for a later scan, like a game renamed meanwhile.
+            if changed_during_scan.len() < changed_during_scan_allowed(archives.len()) {
+                changed_during_scan.push(archive.path.clone());
+                continue;
+            }
+            return Err(ArchiveFsError::Database(
+                "more games were still being written while this folder was scanned than a few downloads explain. Nothing of this folder was saved: scan it again when the copying or downloading is finished".into(),
+            ));
+        }
         let outcome = database.upsert_archive(folder.id, &folder.path, archive)?;
         let incomplete = !archive.identity.inspection_problems.is_empty();
         database.set_inspection_retry_mark(outcome.archive_id, incomplete)?;
@@ -19284,6 +19296,69 @@ mod tests {
                 .is_some()
         );
         assert!(rows.iter().any(|row| row.absolute_path == new));
+    }
+
+    /// A download that is still running when the folder is scanned: that file
+    /// waits, every other game of the folder is saved, nothing is marked
+    /// missing, and the scan after the download lists the finished file.
+    #[test]
+    fn a_file_still_being_downloaded_does_not_cost_the_folder() {
+        let (source, config, mut database) = library_of("scan-download-midway", 10);
+        let fresh = write_archive_file(&source, "games/arriving.zip", b"first part");
+        let known = source.join("games/game 5.zip");
+        let growing = [fresh.clone(), known.clone()];
+        let summary = rescan_with(&mut database, &config, move || {
+            for path in &growing {
+                use std::io::Write as _;
+                let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+                file.write_all(b", second part").unwrap();
+            }
+        });
+        assert!(
+            summary.folder_errors.is_empty(),
+            "{:?}",
+            summary.folder_errors
+        );
+        let mut waiting = summary.changed_during_scan.clone();
+        waiting.sort();
+        assert_eq!(waiting, vec![fresh.clone(), known]);
+        assert_eq!(summary.counts.archives_missing, 0);
+        let rows = database.load_archives().unwrap();
+        assert!(rows.iter().all(|row| row.absolute_path != fresh));
+        assert_eq!(
+            find_archive(&rows, "games/game 5.zip").size_bytes,
+            Some(8),
+            "left as it was"
+        );
+        assert_eq!(
+            find_archive(&rows, "games/game 0.zip").size_bytes,
+            Some(16),
+            "the finished games were saved"
+        );
+        let next = scan_and_persist(&mut database, &config, "next-scan").unwrap();
+        assert!(next.changed_during_scan.is_empty());
+        let rows = database.load_archives().unwrap();
+        assert_eq!(
+            find_archive(&rows, "games/arriving.zip").size_bytes,
+            Some(23)
+        );
+    }
+
+    /// Another file put in a game's place is not a download still running:
+    /// the folder is refused whole, as before.
+    #[test]
+    fn a_file_replaced_while_its_folder_is_scanned_is_not_taken_for_a_download() {
+        let (source, config, mut database) = library_of("scan-file-replaced", 10);
+        let game = source.join("games/game 5.zip");
+        let before = database.load_archives().unwrap();
+        let summary = rescan_with(&mut database, &config, move || {
+            let other = game.with_extension("new");
+            fs::write(&other, b"another file altogether").unwrap();
+            fs::rename(&other, &game).unwrap();
+        });
+        assert_eq!(summary.folder_errors.len(), 1);
+        assert!(summary.changed_during_scan.is_empty());
+        assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
     }
 
     /// Storage going away is not a few renames: more games gone than the

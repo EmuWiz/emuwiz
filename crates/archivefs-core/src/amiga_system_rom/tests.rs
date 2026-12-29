@@ -136,3 +136,21 @@ fn a_scan_counts_a_kickstart_neither_as_a_game_nor_as_skipped() {
     std::fs::remove_file(source.join("kick.zip")).unwrap();
     assert!(database.amiga_system_roms().unwrap().is_empty());
 }
+
+#[test]
+fn a_rom_is_written_whole_into_the_given_folder_and_the_zip_is_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let rom = with_crc(256 * 1024, 0xa6ce_1636, 3);
+    let path = temp.path().join("kick.zip");
+    zip(&path, &[("kick.rom", &rom)]);
+    let before = std::fs::read(&path).unwrap();
+    let found = recognise(&path).unwrap();
+    let folder = temp.path().join("out");
+    let written = found.write_into(&folder).unwrap();
+    assert_eq!(written, folder.join("a6ce1636.rom"));
+    assert_eq!(std::fs::read(&written).unwrap(), rom);
+    // Again: the same file, nothing else left behind.
+    assert_eq!(found.write_into(&folder).unwrap(), written);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

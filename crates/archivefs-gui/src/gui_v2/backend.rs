@@ -2663,7 +2663,7 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
     let changed = &summary.changed_during_scan;
     if let Some(first) = changed.first() {
         parts.push(format!(
-            "{} game{} changed while the scan ran (renamed or moved meanwhile) and {} left as {} {}; everything else was saved and nothing was marked missing in {} folder. Scan again to include {}. {}{}",
+            "{} game{} changed while the scan ran (renamed, moved, or still being downloaded or copied) and {} left as {} {}; everything else was saved and nothing was marked missing in {} folder. Scan again to include {}. {}{}",
             changed.len(),
             if changed.len() == 1 { "" } else { "s" },
             if changed.len() == 1 { "was" } else { "were" },

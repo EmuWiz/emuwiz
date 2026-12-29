@@ -4370,12 +4370,20 @@ impl NativeWorkflows {
         };
         // Loose ADF trainers are exact-image previews, never WHDLoad CUSTOM
         // options or a generic RetroArch install. Keep the current launch choice.
-        if crate::cheats_mods::adf_trainer::is_candidate(&game.archive.absolute_path) {
+        let library_says_amiga =
+            archivefs_core::canonical_platform_for_alias(game.system_name()) == Some("Amiga");
+        if crate::cheats_mods::adf_trainer::is_candidate(&game.archive.absolute_path)
+            || crate::cheats_mods::adf_trainer::is_ipf_candidate(
+                &game.archive.absolute_path,
+                library_says_amiga,
+            )
+        {
             if let Some(workflow) = self.app.cheat_workflow.as_mut() {
                 crate::cheats_mods::adf_trainer::show(
                     ui,
                     &game.archive.absolute_path,
                     &workflow.display_name,
+                    library_says_amiga,
                     &mut workflow.adf_trainer,
                 );
             }

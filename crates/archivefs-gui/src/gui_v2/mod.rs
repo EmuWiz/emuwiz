@@ -4441,6 +4441,12 @@ impl App {
                             );
                         }
                         Err(error) => {
+                            // The start is carrying the earlier checks over, and that
+                            // writer holds the library for a moment: reading it was
+                            // only early. Not an error: the library is read again.
+                            let wait_out_busy = was_load_job
+                                && crate::library_busy::is_busy(&error)
+                                && self.auto_identify.carrying_over();
                             // A check that failed must not leave "Checking…".
                             if let Some(txn) = self.undo_checks.remove(&id) {
                                 self.history_view.check_failed(&txn);
@@ -4481,7 +4487,9 @@ impl App {
                                 }
                                 self.first_rows_of = None;
                                 self.scan_pause.scan_failed();
-                                self.library_load_failed(&error);
+                                if !wait_out_busy {
+                                    self.library_load_failed(&error);
+                                }
                             }
                             if self
                                 .playing_library_job
@@ -4616,6 +4624,13 @@ impl App {
                                     "Stopped at your request. Nothing was changed.".into(),
                                     activity::Settled::Stopped,
                                 );
+                            } else if wait_out_busy {
+                                self.activity.settle(
+                                    id,
+                                    "Your earlier checks are being carried over; the library is read again in a moment.".into(),
+                                    activity::Settled::Done,
+                                );
+                                self.library_reload_wanted = true;
                             } else if let Some(notice) =
                                 notice_for_background_error(title.as_deref(), &error)
                             {
