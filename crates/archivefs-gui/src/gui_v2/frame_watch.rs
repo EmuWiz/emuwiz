@@ -7,6 +7,7 @@
 //! line says how long the frame took once it ends. It never touches the
 //! drawing thread: no signals, no locks held across work.
 
+use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
