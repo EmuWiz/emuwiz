@@ -16,10 +16,11 @@ use archivefs_core::metadata_engine::{
     now_unix,
     providers::igdb,
     runner::{RunSettings, engine_root, with_engine},
-    store::{GameRecord, MetadataStore},
+    store::{GameRecord, MetadataStore, RecordState},
 };
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
@@ -158,40 +159,104 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
 pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usize, String> {
     let root = engine_root()?;
     let store = MetadataStore::new(&root);
+    let pending_file = root.join(CATCH_UP_PENDING);
+    let mut pending = read_pending(&pending_file);
     let mut due = Vec::new();
     for (archive, known) in games {
         let Ok(Some(record)) = store.find(None, &archive.absolute_path) else {
             continue;
         };
-        let evidence = evidence_of(&archive)?;
-        if record.has_provider_answers() && needs_another_look(&record, &evidence) {
-            due.push((evidence, known));
+        let unfinished = pending.contains(&archive.absolute_path);
+        // Looked at before anything else is read: only a record that holds a
+        // match, or remembers finding nothing, can have something to gain.
+        if !unfinished && !has_something_held(&record) {
+            continue;
+        }
+        let Ok(evidence) = evidence_of(&archive) else {
+            continue;
+        };
+        if unfinished || needs_another_look(&record, &evidence) {
+            due.push((archive.absolute_path, evidence, known));
         }
     }
     if due.is_empty() {
         return Ok(0);
     }
-    with_engine(
-        RunSettings {
-            engine_root: &root,
-            priority: Priority::Background,
-            queue_artwork: false,
-            screenscraper: None,
-        },
-        &mut |_| {},
-        |scraper, _, _| {
-            for (evidence, known) in &due {
-                scraper.scrape_game(
-                    evidence,
-                    known,
-                    &ScrapeRequest::default(),
-                    now_unix(),
-                    None,
-                )?;
-            }
-            Ok::<_, String>(due.len())
-        },
-    )?
+    // Written down before the first request, so that a quit, a pause or a
+    // failure leaves the game to be finished at the next start.
+    pending.extend(due.iter().map(|(path, ..)| path.clone()));
+    write_pending(&pending_file, &pending)?;
+    let mut worked = 0;
+    // A few at a time: "Get artwork" is not locked out until all are done.
+    for group in due.chunks(5) {
+        with_engine(
+            RunSettings {
+                engine_root: &root,
+                priority: Priority::Background,
+                queue_artwork: false,
+                screenscraper: None,
+            },
+            &mut |_| {},
+            |scraper, _, _| {
+                for (path, evidence, known) in group {
+                    let report = scraper.scrape_game(
+                        evidence,
+                        known,
+                        &ScrapeRequest::default(),
+                        now_unix(),
+                        None,
+                    );
+                    if report.is_ok_and(|report| finished(&report)) {
+                        pending.remove(path);
+                    }
+                    worked += 1;
+                }
+            },
+        )?;
+        write_pending(&pending_file, &pending)?;
+    }
+    Ok(worked)
+}
+
+/// The games a catch-up has started on and not finished, by file.
+const CATCH_UP_PENDING: &str = "catch-up-pending.json";
+
+fn read_pending(file: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_pending(file: &Path, pending: &BTreeSet<PathBuf>) -> Result<(), String> {
+    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
+    let next = file.with_extension("json.new");
+    std::fs::write(&next, bytes)
+        .and_then(|()| std::fs::rename(&next, file))
+        .map_err(|error| error.to_string())
+}
+
+fn has_something_held(record: &GameRecord) -> bool {
+    !record.not_found.is_empty()
+        || record
+            .providers
+            .values()
+            .any(|held| matches!(held.state, RecordState::Suggested { .. }))
+}
+
+/// Nothing was put off: no pause, no provider out of reach, no picture left
+/// for later.
+fn finished(report: &ScrapeReport) -> bool {
+    !report.cancelled
+        && report.deferred == 0
+        && !report.steps.iter().any(|(_, step)| {
+            matches!(
+                step,
+                ProviderStep::Paused
+                    | ProviderStep::RateLimited { .. }
+                    | ProviderStep::Unavailable { .. }
+            )
+        })
 }
 
 /// What the person is told afterwards. "Nobody could be reached" and
@@ -350,6 +415,7 @@ mod tests {
     #[test]
     fn nobody_reachable_nobody_asked_and_nothing_new_read_differently() {
         let report = |steps: Vec<(Provider, ProviderStep)>| ScrapeReport {
+            deferred: 0,
             key: GameKey::from_path(std::path::Path::new("/games/example.sfc")),
             steps,
             missing_fields: Vec::new(),
@@ -399,5 +465,18 @@ mod tests {
         assert!(state.receive());
         assert_eq!(state.note, Some((1, "no data folder".to_string())));
         assert!(!state.receive());
+    }
+
+    #[test]
+    fn an_unfinished_catch_up_is_remembered_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("emuwiz-catch-up-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CATCH_UP_PENDING);
+        assert!(read_pending(&file).is_empty());
+        let pending = BTreeSet::from([PathBuf::from("/games/one.md")]);
+        write_pending(&file, &pending).unwrap();
+        assert_eq!(read_pending(&file), pending);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

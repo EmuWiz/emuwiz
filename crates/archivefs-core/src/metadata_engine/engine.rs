@@ -130,6 +130,8 @@ pub struct ScrapeReport {
     pub lookups: usize,
     pub downloaded: usize,
     pub queued: usize,
+    /// Pictures not fetched only because of a pause or a passing failure.
+    pub deferred: usize,
     pub suggestions: usize,
     pub cancelled: bool,
 }
@@ -331,6 +333,7 @@ impl<'a> Scraper<'a> {
             lookups: 0,
             downloaded: 0,
             queued: 0,
+            deferred: 0,
             suggestions: 0,
             cancelled: false,
         };
@@ -463,6 +466,7 @@ impl<'a> Scraper<'a> {
             }
             // The provider's record is used: fetch the artwork still missing.
             let (downloaded, queued, cancelled) = self.fetch_assets(
+                &mut report.deferred,
                 &record,
                 provider,
                 &missing_assets,
@@ -678,8 +682,10 @@ impl<'a> Scraper<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_assets(
         &self,
+        deferred: &mut usize,
         record: &GameRecord,
         provider: Provider,
         missing_assets: &[AssetKind],
@@ -716,6 +722,7 @@ impl<'a> Scraper<'a> {
                 // The provider asked for a pause (here or in a lookup):
                 // nothing more is requested from it until then.
                 if let Some(until) = self.paused_until(provider, now_unix_seconds) {
+                    *deferred += 1;
                     if self.queue.is_some()
                         && queue_state.enqueue_not_before(&record.key, provider, reference, until)
                     {
@@ -755,6 +762,7 @@ impl<'a> Scraper<'a> {
                         let until =
                             now_unix_seconds + retry_after_seconds.unwrap_or(DEFAULT_PAUSE_SECONDS);
                         self.paused_until.borrow_mut().insert(provider, until);
+                        *deferred += 1;
                         if self.queue.is_some()
                             && queue_state.enqueue_not_before(
                                 &record.key,
@@ -770,6 +778,7 @@ impl<'a> Scraper<'a> {
                     Err(_) => {
                         // Temporary: keep it for a later run, and do not
                         // fetch the same kind from another provider meanwhile.
+                        *deferred += 1;
                         if self.queue.is_some()
                             && queue_state.enqueue(&record.key, provider, reference)
                         {
