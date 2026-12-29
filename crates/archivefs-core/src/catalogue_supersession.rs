@@ -115,7 +115,37 @@ pub struct Supersession {
 /// by the History pages), and nothing is modified. Only a journal that changed
 /// since the last call is read again.
 pub fn applied_renames_from_journals(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
-    crate::dat::rename_apply::applied_moves::applied_moves(dir)
+    journal_folders(dir)
+        .iter()
+        .flat_map(|dir| crate::dat::rename_apply::applied_moves::applied_moves(dir))
+        .collect()
+}
+
+/// `dir` and, beside the sealed journal folder, the one used before seals
+/// existed: what EmuWiz moved then is still where the files went. Its
+/// journals are only ever read.
+fn journal_folders(dir: &Path) -> Vec<PathBuf> {
+    use crate::dat::rename_apply::{
+        LEGACY_RENAME_TRANSACTIONS_DIRECTORY, RENAME_TRANSACTIONS_DIRECTORY,
+    };
+    let older = (dir.file_name() == Some(OsStr::new(RENAME_TRANSACTIONS_DIRECTORY)))
+        .then(|| dir.with_file_name(LEGACY_RENAME_TRANSACTIONS_DIRECTORY));
+    std::iter::once(dir.to_path_buf()).chain(older).collect()
+}
+
+/// The files the rename journals beside the library at `database_path`
+/// describe, by the paths they had.
+pub(crate) fn recorded_files(
+    database_path: &Path,
+) -> HashMap<PathBuf, crate::dat::rename_apply::applied_moves::RecordedFile> {
+    database_path
+        .parent()
+        .map(|dir| {
+            crate::dat::rename_apply::applied_moves::recorded_files(&journal_folders(
+                &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            ))
+        })
+        .unwrap_or_default()
 }
 
 /// The applied moves the rename journals RECORD, read without looking at any

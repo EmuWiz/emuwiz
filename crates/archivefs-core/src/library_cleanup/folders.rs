@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::kept_reasons::KeptReasons;
 use crate::bounded_paths::PathGate;
 use crate::catalogue_health::{MissingClassification, RelatedRows};
 use crate::database::combine_records::CombinePair as Pair;
@@ -183,6 +184,8 @@ impl FolderRow {
 pub struct FolderList {
     pub checked_at: String,
     pub rows: Vec<FolderRow>,
+    /// Why the old records Clean Up Everything leaves are kept.
+    pub kept: KeptReasons,
     /// Library folders that are not there now (their drive may be away).
     pub not_there: Vec<PathBuf>,
     /// Empty folders where a drive is mounted when it is connected (the
@@ -258,6 +261,8 @@ pub struct EverythingTotals {
     pub not_connected: usize,
     /// Left alone: records on a drive that did not answer in time.
     pub drive_busy: usize,
+    /// Every old record it leaves, by the reason.
+    pub kept: KeptReasons,
 }
 
 impl EverythingTotals {
@@ -272,7 +277,10 @@ impl EverythingTotals {
 impl FolderList {
     /// What cleaning up everything that is certain does.
     pub fn everything(&self, empty_folders: bool) -> EverythingTotals {
-        let mut totals = EverythingTotals::default();
+        let mut totals = EverythingTotals {
+            kept: self.kept,
+            ..EverythingTotals::default()
+        };
         for row in &self.rows {
             if matches!(row.kind, FolderKind::NotConnected(_)) {
                 totals.not_connected += row.records;
@@ -365,7 +373,7 @@ fn folder_list_with(
     progress: &dyn Fn(usize),
 ) -> Result<FolderList> {
     let started = std::time::Instant::now();
-    let mut rows = record_rows(db, gate, places)?;
+    let (mut rows, kept) = record_rows(db, gate, places)?;
     let records_took = started.elapsed();
     let candidates = if everywhere {
         Vec::new()
@@ -449,6 +457,7 @@ fn folder_list_with(
     Ok(FolderList {
         checked_at: crate::database::now_utc_string(),
         rows,
+        kept,
         not_there,
         drive_places,
         stopped: found.stopped,
@@ -475,31 +484,36 @@ fn hex(bytes: &[u8]) -> String {
 /// A copy that existed beside the old file is a separate copy whose twin was
 /// deleted, not a move: seen present in one scan with it, or first seen
 /// before the old one was last seen. Unknown dates count as a copy.
-fn separate_copy(db: &Database, pair: &Pair) -> Result<bool> {
+pub(super) fn separate_copy(db: &Database, old: i64, twin: i64) -> Result<bool> {
     let (Some((_, _, old_last)), Some((_, new_first, _))) = (
-        db.record_place_and_seen(pair.old)?,
-        db.record_place_and_seen(pair.twin)?,
+        db.record_place_and_seen(old)?,
+        db.record_place_and_seen(twin)?,
     ) else {
         return Ok(true);
     };
-    Ok(new_first < old_last || db.seen_present_in_one_scan(pair.old, pair.twin)?)
+    Ok(new_first < old_last || db.seen_present_in_one_scan(old, twin)?)
 }
 
-fn proven_pairs(db: &Database, gate: &PathGate) -> Result<Vec<Pair>> {
-    let (pairs, _) = super::pairs_for(db, gate, super::CleanupGroup::RelocatedClear)?;
+fn proven_pairs(db: &Database, looked: &super::Classified) -> Result<Vec<Pair>> {
     let mut kept = Vec::new();
-    for pair in pairs {
-        if !separate_copy(db, &pair)? {
-            kept.push(pair);
+    for found in looked.clear.iter().filter(|found| found.basis.is_proof()) {
+        if !separate_copy(db, found.old, found.twin)? {
+            kept.push(super::pair_of(found));
         }
     }
+    kept.sort_by_key(|pair| (pair.old, pair.twin));
     Ok(kept)
 }
 
 /// The record rows: Forget's classification of every record, with the
 /// chosen-retirement rule, grouped by folder.
-fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<FolderRow>> {
-    let combine = proven_pairs(db, gate)?;
+fn record_rows(
+    db: &Database,
+    gate: &PathGate,
+    places: &Places,
+) -> Result<(Vec<FolderRow>, KeptReasons)> {
+    let looked = super::classified(db, gate, None)?;
+    let combine = proven_pairs(db, &looked)?;
     let combined: HashMap<i64, Pair> = combine.iter().map(|pair| (pair.old, *pair)).collect();
     let all = db.all_record_ids()?;
     let plan = db.preview_retire_chosen_records(&places.library_roots, &all)?;
@@ -717,7 +731,13 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
             empty: None,
         });
     }
-    Ok(rows)
+    let settled: HashSet<i64> = rows
+        .iter()
+        .filter(|row| row.eligible())
+        .flat_map(|row| row.combine.iter().map(|pair| pair.old).chain(row.certain()))
+        .collect();
+    let kept = super::kept_reasons::count(db, &looked.rows, &looked.active, &settled)?;
+    Ok((rows, kept))
 }
 
 /// The one folder most of a folder's records seem to have moved to: named
@@ -884,6 +904,7 @@ fn clean_up_rows(
     let wants_records = picked.iter().any(|row| row.empty.is_none());
     let fresh: HashMap<String, FolderRow> = if wants_records {
         record_rows(db, gate, places)?
+            .0
             .into_iter()
             .map(|row| (row.key.clone(), row))
             .collect()
@@ -1204,7 +1225,7 @@ pub fn reconcile_proven_moves_after_scan(
         if !added.contains(&pair.twin) {
             continue;
         }
-        if separate_copy(db, &pair)? {
+        if separate_copy(db, pair.old, pair.twin)? {
             continue;
         }
         kept.push(pair);
