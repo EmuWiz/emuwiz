@@ -141,6 +141,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub mod lock_note;
 pub(crate) mod only_owner_writes;
 pub mod phase_log;
 pub mod release_feed;

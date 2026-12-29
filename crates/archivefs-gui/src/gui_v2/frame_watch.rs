@@ -98,12 +98,13 @@ pub(super) fn lock_named<'a, T>(
 }
 
 fn waiting_for_now() -> String {
-    lock(&WAITING_FOR).map_or(String::new(), |(name, since)| {
+    let named = lock(&WAITING_FOR).map_or(String::new(), |(name, since)| {
         format!(
             " Waiting for the lock of {name} for {} s.",
             since.elapsed().as_secs()
         )
-    })
+    });
+    format!("{named}{}", archivefs_core::lock_note::waiting_now())
 }
 
 /// A frame slower than this is reported.
@@ -123,7 +124,9 @@ struct Frame {
     started: Option<Instant>,
     page: String,
     action: Option<(Instant, String)>,
-    reported: bool,
+    /// How many times the stall has been said (once per stall time, so a
+    /// long one says again which wait it is in).
+    reports: u32,
 }
 
 #[derive(Default)]
@@ -218,10 +221,14 @@ impl FrameWatch {
                     }
                     let (now, waiting) = probe();
                     let mut frame = lock(&seen.frame);
-                    if frame.number != number || frame.reported || frame.started.is_none() {
+                    if frame.number != number
+                        || frame.started.is_none()
+                        || frame.reports >= 20
+                        || started.elapsed() < stall * (frame.reports + 1)
+                    {
                         continue;
                     }
-                    frame.reported = true;
+                    frame.reports += 1;
                     let action = frame.action.as_ref().map_or_else(
                         || "none".to_string(),
                         |(at, what)| format!("{what}, {} s ago", at.elapsed().as_secs()),
@@ -261,7 +268,7 @@ impl FrameWatch {
             frame.action = Some((Instant::now(), format!("{action} on {page}")));
         }
         frame.page = page;
-        frame.reported = false;
+        frame.reports = 0;
         SECTIONS.with(|sections| sections.borrow_mut().clear());
         LAST_CHECKPOINT.with(|last| last.set(Some(Instant::now())));
     }
@@ -359,17 +366,17 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_frame_is_reported_once_with_page_and_action() {
+    fn a_stalled_frame_is_reported_with_page_and_action_and_again_while_it_lasts() {
         let (watch, lines) = watched();
         watch.begin(|| "Games".into(), Some("click"));
         std::thread::sleep(Duration::from_millis(400));
         watch.end();
         let lines = lock(&lines);
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.len() >= 2, "{lines:?}");
         assert!(lines[0].contains("Page: Games"), "{lines:?}");
         assert!(lines[0].contains("click on Games"), "{lines:?}");
         assert!(lines[0].contains("folio_wait"), "{lines:?}");
-        assert!(lines[1].contains("in all"), "{lines:?}");
+        assert!(lines.last().unwrap().contains("in all"), "{lines:?}");
     }
 
     #[test]
