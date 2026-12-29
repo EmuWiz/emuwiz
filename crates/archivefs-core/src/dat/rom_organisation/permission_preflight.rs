@@ -349,23 +349,37 @@ pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> Preflig
         // SAFETY: geteuid has no preconditions and cannot fail.
         euid: unsafe { libc::geteuid() },
     };
+    let began = std::time::Instant::now();
+    let step = |what: &str, since: &mut std::time::Instant| {
+        log::info!(
+            "rename permission check: {what} in {:.1} s",
+            since.elapsed().as_secs_f32()
+        );
+        *since = std::time::Instant::now();
+    };
+    let mut since = began;
     for (old, new) in moves {
         let system = old.parent().map(system_of).unwrap_or_default();
         for dir in [old.parent(), new.parent()].into_iter().flatten() {
             c.folder(Part::Games, dir, &system);
         }
     }
+    step("the games' folders", &mut since);
     // Artwork and manuals beside the games.
-    for (from, to) in super::playlist_follow::media_beside(moves) {
+    let media = super::playlist_follow::media_beside(moves);
+    step("artwork and manuals found beside the games", &mut since);
+    for (from, to) in media {
         let system = system_for(&from, moves);
         for dir in [from.parent(), to.parent()].into_iter().flatten() {
             c.folder(Part::Artwork, dir, &system);
         }
     }
+    step("artwork folders", &mut since);
     for list in super::playlist_follow::lists_beside(moves) {
         let system = system_for(&list, moves);
         c.file(Part::GameList, &list, &system);
     }
+    step("game lists", &mut since);
     // ES-DE's folders are asked through the storage gate first: on a drive
     // that does not answer they are not checked now (the follow leaves its
     // lists and artwork marked for later), instead of the check waiting on
@@ -392,6 +406,7 @@ pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> Preflig
             }
         }
     }
+    step("ES-DE artwork", &mut since);
     c.report.problems.sort();
     c.report
 }
