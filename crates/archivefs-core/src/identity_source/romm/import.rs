@@ -621,10 +621,40 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
     scope: ImportScope,
     capability: &RommCapabilityReport,
     configured_page_size: u32,
+    plan: ImportPlan<'_>,
+    on_progress: impl FnMut(ImportProgress),
+    cancel: Option<&AtomicBool>,
+    deadline: Duration,
+) -> Result<ImportOutcome, ImportFailure> {
+    import_identity_walk(
+        source,
+        transport,
+        scope,
+        capability,
+        configured_page_size,
+        plan,
+        on_progress,
+        cancel,
+        deadline,
+        None,
+    )
+}
+
+/// [`import_identity_planned`], optionally only the games RomM changed after
+/// `updated_after`. The walk, its paging, limits and normalisation are the same;
+/// the outcome then holds only what changed, for the caller to merge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_identity_walk<T: RommTransport>(
+    source: &ValidatedRommSource,
+    transport: &T,
+    scope: ImportScope,
+    capability: &RommCapabilityReport,
+    configured_page_size: u32,
     mut plan: ImportPlan<'_>,
     mut on_progress: impl FnMut(ImportProgress),
     cancel: Option<&AtomicBool>,
     deadline: Duration,
+    updated_after: Option<&str>,
 ) -> Result<ImportOutcome, ImportFailure> {
     if let Some(reason) = capability.api.blocking_reason() {
         return Err(ImportFailure::NotCapable { detail: reason });
@@ -758,7 +788,8 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
             }
             timing.requests += 1;
             let asked_at = Instant::now();
-            let answer = client.roms_page_detail(page_size, offset, with_files, cancel);
+            let answer =
+                client.roms_page_query(page_size, offset, with_files, updated_after, cancel);
             timing.seconds_fetching += asked_at.elapsed().as_secs_f64();
             match answer {
                 Ok(page) => break page,

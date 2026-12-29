@@ -142,7 +142,9 @@ fn run_romm_operation_at(
     use archivefs_core::identity_source::romm::client::UreqTransport;
     use archivefs_core::identity_source::romm::import::ImportScope;
     use archivefs_core::identity_source::settings::{SettingsLocation, load_token_file};
-    use archivefs_core::identity_source::status::{IdentitySourceApi, RefreshRequest};
+    use archivefs_core::identity_source::status::{
+        IdentitySourceApi, IncrementalRefresh, RefreshRequest,
+    };
     use archivefs_core::identity_source::verification::VerificationStore;
 
     let location = SettingsLocation::new(identity_root, IdentityProvider::Romm);
@@ -598,7 +600,7 @@ fn run_romm_operation_at(
             // games to local files is counted, not silent.
             let names_only = matches!(operation, RommOperation::RefreshNames);
             let mut matched = 0usize;
-            let counting_facts =
+            let mut counting_facts =
                 |record: &archivefs_core::identity_source::model::ExternalIdentityRecord| {
                     matched += 1;
                     if matched.is_multiple_of(1000) {
@@ -608,22 +610,50 @@ fn run_romm_operation_at(
                     }
                     facts_for(record)
                 };
-            let summary = api.refresh_with_notes(
-                RefreshRequest {
-                    source: &source,
-                    transport: &transport,
-                    scope: ImportScope::Full,
-                    capability: &capability,
-                    hashes: &hashes,
-                    page_size: settings.effective_page_size(),
-                    cancel: Some(cancellation),
-                    import_timeout: settings.effective_import_timeout(),
-                },
-                names_only,
-                counting_facts,
-                on_progress,
-                &mut |note: &str| report(RommProgressEvent::Note(note.to_string())),
-            );
+            let make_request = || RefreshRequest {
+                source: &source,
+                transport: &transport,
+                scope: ImportScope::Full,
+                capability: &capability,
+                hashes: &hashes,
+                page_size: settings.effective_page_size(),
+                cancel: Some(cancellation),
+                import_timeout: settings.effective_import_timeout(),
+            };
+            let mut on_progress = on_progress;
+            let mut say = |note: &str| report(RommProgressEvent::Note(note.to_string()));
+            // A refresh asks RomM only for what changed since the list held here
+            // was read, and reads the whole list only when that is not possible
+            // or when a full import is asked for by name.
+            let mut by_changes = None;
+            if matches!(
+                operation,
+                RommOperation::Refresh | RommOperation::RefreshNames
+            ) {
+                match api.refresh_changes_with_notes(
+                    make_request(),
+                    names_only,
+                    &mut counting_facts,
+                    &mut on_progress,
+                    &mut say,
+                ) {
+                    Ok(IncrementalRefresh::Done(summary)) => by_changes = Some(*summary),
+                    Ok(IncrementalRefresh::NotPossible(why)) => {
+                        say(&format!("Reading RomM's whole list: {why}."));
+                    }
+                    Err(failure) => return Err(failure.detail()),
+                }
+            }
+            let summary = match by_changes {
+                Some(summary) => Ok(summary),
+                None => api.refresh_with_notes(
+                    make_request(),
+                    names_only,
+                    &mut counting_facts,
+                    &mut on_progress,
+                    &mut say,
+                ),
+            };
             match summary {
                 Ok(summary) => {
                     if cancellation.load(Ordering::Acquire) {
@@ -638,7 +668,19 @@ fn run_romm_operation_at(
                         let enrichment = api
                             .open_cache(None)
                             .map_err(|error| error.detail())
-                            .and_then(|cache| {
+                            .and_then(|mut cache| {
+                                // After a read of only the changes, only the
+                                // games read again have anything new to say.
+                                if summary.incremental {
+                                    let changed: std::collections::HashSet<&str> = summary
+                                        .changed_game_ids
+                                        .iter()
+                                        .map(String::as_str)
+                                        .collect();
+                                    cache.records.retain(|record| {
+                                        changed.contains(record.provider_game_id.as_str())
+                                    });
+                                }
                                 let mut database = Database::open_or_create(database_path)
                                     .map_err(|error| error.to_string())?;
                                 database
