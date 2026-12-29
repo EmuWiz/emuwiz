@@ -1078,6 +1078,7 @@ mod tests {
             Duration::from_millis(100),
             NO_TOTAL,
         )
+        .with_local_wait(Duration::from_millis(100))
         .bounding_local_except(Some(Path::new("/home/me/.local/share/emuwiz")));
         let here = std::thread::current().id();
         assert_eq!(

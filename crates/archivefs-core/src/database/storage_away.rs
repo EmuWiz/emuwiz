@@ -621,7 +621,14 @@ impl Database {
     /// The person's word that the storage is connected and these games are
     /// gone. Changes no game entry: it only lets a cleanup be offered for
     /// them. A later loss in the same folder asks again.
+    /// Refused while the drive gave no answer: nobody can know it then.
     pub fn confirm_games_gone(&self, loss: &SuddenLoss) -> Result<()> {
+        if loss.place == LossPlace::NotAnswered {
+            return Err(ArchiveFsError::Config(format!(
+                "{}. Nothing was changed; look again in a moment",
+                loss.describe()
+            )));
+        }
         let mut remembered = Remembered::load(&self.path);
         let gone = ConfirmedGone {
             folder: loss.folder.clone(),
@@ -1023,6 +1030,7 @@ mod tests {
             .unwrap();
         assert_eq!(losses[0].place, LossPlace::NotAnswered);
         assert!(losses[0].maybe_not_connected(), "nothing is concluded");
+        assert!(library.db.confirm_games_gone(&losses[0]).is_err());
         let said = losses[0].describe_held();
         assert!(
             said.contains("busy") && !said.contains("not connected"),

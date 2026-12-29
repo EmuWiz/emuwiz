@@ -532,6 +532,7 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
         .filter(|loss| !loss.maybe_not_connected())
         .map(|loss| loss.folder.as_path())
         .collect();
+    // A library folder whose drive gave no answer covers every folder in it.
     let busy: Vec<&Path> = plan
         .unconfirmed_losses
         .iter()
