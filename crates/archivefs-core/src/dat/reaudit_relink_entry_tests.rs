@@ -149,7 +149,7 @@ fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
         db: db_path,
         ids,
         report,
-        ..
+        _root: _kept,
     } = run(dat(BETA_NOW));
     assert_eq!(report.relinked, 1, "{report:?}");
     assert_eq!(
@@ -177,7 +177,10 @@ fn a_result_is_not_carried_when_the_newer_list_gives_its_dump_to_another_game_to
         "  <game name=\"Alpha (Rev 1)\"><description>Alpha</description><rom name=\"Alpha (Rev 1).tap\" size=\"24\" crc=\"0000000c\" sha1=\"{ALPHA}\"/></game>\n"
     );
     let Run {
-        db, ids, report, ..
+        db,
+        ids,
+        report,
+        _root: _kept,
     } = run(dat_with(BETA_NOW, &twin));
     assert_eq!(report.relinked, 0, "{report:?}");
     assert_eq!(source_of(&db, ids[0]), "tosec-pack-old");
