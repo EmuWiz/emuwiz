@@ -1877,12 +1877,24 @@ impl super::App {
     /// point and carry on by themselves when it ends. A reload of the library
     /// is not a person's action and is not part of it.
     fn person_is_working(&self) -> bool {
+        self.person_is_working_with(self.rename_rule.busy_with_other_work())
+    }
+
+    /// Work of a person that SAVES to the library, which a count under way
+    /// must not hold up. A rename preview only reads: it does not make the
+    /// count start over (owner r7 live report: a count given up and made again
+    /// at every preview).
+    fn person_is_saving(&self) -> bool {
+        self.person_is_working_with(self.rename_rule.busy_saving())
+    }
+
+    fn person_is_working_with(&self, rename_rule_busy: bool) -> bool {
         self.scan_job.is_some()
             || self.saved_recheck.busy()
             || self.game_dat_check.busy()
             || self.folder_check.busy()
             || self.folder_check.organise.busy()
-            || self.rename_rule.busy_with_other_work()
+            || rename_rule_busy
             || self.repair_job.is_some()
             || self.undo_job.is_some()
             || self.canonical_organisation_job.is_some()
@@ -2007,7 +2019,7 @@ impl super::App {
         // A person's own check of games is not made to wait for a count of the
         // whole library: the count is given up (it starts again afterwards) so
         // it no longer holds the library while the check saves.
-        if self.person_is_working() {
+        if self.person_is_saving() {
             self.auto_identify.give_up_the_count_for_a_check();
         }
         self.sync_activity();
