@@ -16,11 +16,12 @@ pub const DEFAULT_NOT_FOUND_DAYS: u32 = 30;
 
 /// Providers the engine can fetch from or read a cache of, in the default
 /// order: sources keyed by proven evidence first, name searches last.
-pub const SCRAPE_PROVIDERS: [Provider; 6] = [
+pub const SCRAPE_PROVIDERS: [Provider; 7] = [
     Provider::Hasheous,
     Provider::LibretroThumbnails,
     Provider::ScreenScraper,
     Provider::TheGamesDb,
+    Provider::Igdb,
     Provider::Romm,
     Provider::SteamGridDb,
 ];
