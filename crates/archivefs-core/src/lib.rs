@@ -473,6 +473,7 @@ pub mod recovery;
 pub mod recovery_state_migration;
 
 pub mod disk_format;
+pub mod disk_system_names;
 /// Bounded Sharp X68000 Human68k boot/filesystem evidence.
 pub mod x68000_human68k;
 
@@ -15665,7 +15666,7 @@ mod tests {
         assert_eq!(detect_platform(format!("{root}/cart.bin"), root), None);
         assert_eq!(
             detect_platform(format!("{root}/msx-turbo/Game.zip"), root),
-            None
+            Some("MSX turboR".to_string())
         );
         assert_eq!(
             detect_platform(format!("{root}/cart.mx2"), root),

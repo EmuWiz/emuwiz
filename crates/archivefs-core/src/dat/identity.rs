@@ -568,9 +568,15 @@ pub fn catalogue_systems(
         .configured_platform
         .as_deref()
         .and_then(crate::canonical_platform_for_alias);
+    // A turboR list the person gave to the MSX or MSX2 before EmuWiz had the
+    // turboR stays theirs, with every result saved from it.
+    let given_before =
+        |assigned: &str, header: &str| header == "MSX turboR" && matches!(assigned, "MSX" | "MSX2");
     match (assigned, header) {
         (Some(assigned), DatPlatformIdentity::Resolved { platform, .. }) => {
-            if same(assigned, &platform) {
+            if given_before(assigned, &platform) {
+                CatalogueSystems::One(assigned.to_owned())
+            } else if same(assigned, &platform) {
                 CatalogueSystems::One(platform)
             } else {
                 CatalogueSystems::Disagreeing

@@ -1501,6 +1501,13 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
             )
             .on_hover_text(folder.folder.display().to_string());
             ui.label(unsystemed_summary(folder));
+            let named: &[&'static str] = match &folder.disks_say {
+                Some(says) => {
+                    ui.label(disks_say_text(says));
+                    &says.systems
+                }
+                None => &[],
+            };
             if folder
                 .reach
                 .is_some_and(|reach| reach != folders::Reach::Reachable)
@@ -1514,7 +1521,7 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
                     let label = kind_label(kind.extension.as_deref(), kind.games);
                     ui.horizontal_wrapped(|ui| {
                     ui.label(&label);
-                    system_list(ui, &key, &kind.systems, None, picked);
+                    system_list(ui, &key, &kind.systems, None, named, picked);
                     let chosen = picked.get(&key).cloned();
                     if ui
                         .add_enabled(
@@ -1537,6 +1544,7 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
                         &key,
                         &folder.together,
                         folder.suggested.as_deref(),
+                        named,
                         picked,
                     );
                 });
@@ -1644,6 +1652,33 @@ const UNSYSTEMED_INTRO: &str = "EmuWiz could not tell which system these games a
 const MIXED_TEXT: &str = "This folder holds several kinds of games that no single system shares, so choose for each kind.";
 
 /// What is in the folder, in a sentence.
+/// What the disks themselves name, and why EmuWiz still asks.
+fn disks_say_text(says: &archivefs_core::disk_system_names::FolderSays) -> String {
+    let names: Vec<&str> = says
+        .systems
+        .iter()
+        .map(|id| archivefs_core::platform::display_name_for(id))
+        .collect();
+    let of = if says.said == says.read {
+        String::new()
+    } else {
+        format!(" of the {} looked at", says.read)
+    };
+    let say = if says.said == 1 {
+        format!("1 disk{of} says it is for")
+    } else {
+        format!("{} disks{of} say they are for", says.said)
+    };
+    match names.as_slice() {
+        [one] => format!("{say} {one}. Choose it below if that is right."),
+        [first @ .., last] => format!(
+            "{say} {} or {last}. A disk cannot say which of these is right, so EmuWiz asks you.",
+            first.join(", ")
+        ),
+        [] => String::new(),
+    }
+}
+
 fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
     let kinds: Vec<String> = folder
         .kinds
@@ -1686,6 +1721,7 @@ fn system_list(
     key: &(PathBuf, Option<String>),
     systems: &[&'static str],
     suggested: Option<&str>,
+    named: &[&'static str],
     picked: &mut std::collections::HashMap<(PathBuf, Option<String>), String>,
 ) {
     let current = picked.get(key).cloned();
@@ -1696,7 +1732,9 @@ fn system_list(
     egui::ComboBox::from_id_salt(("unsystemed", &key.0, &key.1))
         .selected_text(shown)
         .show_ui(ui, |ui| {
+            // What the disks themselves name comes before the rest.
             let mut ordered: Vec<&str> = systems.to_vec();
+            ordered.sort_by_key(|id| !named.contains(id));
             if let Some(first) = suggested.filter(|first| ordered.contains(first)) {
                 ordered.retain(|id| *id != first);
                 ordered.insert(0, first);
@@ -1828,6 +1866,25 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_disks_for_two_systems_says_which_and_why_it_asks() {
+        let says = |systems: &[&'static str], read, said| {
+            disks_say_text(&archivefs_core::disk_system_names::FolderSays {
+                systems: systems.to_vec(),
+                read,
+                said,
+            })
+        };
+        assert_eq!(
+            says(&["Amiga", "AtariST"], 5, 5),
+            "5 disks say they are for Commodore Amiga or Atari ST. A disk cannot say which of these is right, so EmuWiz asks you."
+        );
+        assert_eq!(
+            says(&["MSX", "MSX2", "MSX turboR"], 2, 1),
+            "1 disk of the 2 looked at says it is for MSX, MSX2 or MSX turbo R. A disk cannot say which of these is right, so EmuWiz asks you."
+        );
+    }
+
+    #[test]
     fn the_first_number_is_only_the_games_without_any_system() {
         let folder = |games, guessed| UnsystemedFolder {
             folder: "/home/user/games/Disks".into(),
@@ -1841,6 +1898,7 @@ mod tests {
             }],
             together: Vec::new(),
             suggested: None,
+            disks_say: None,
             reach: None,
         };
         let says = |games, guessed| unsystemed_summary(&folder(games, guessed));

@@ -152,6 +152,7 @@ fn older_computers_project_to_their_reviewed_tosec_systems() {
         ("DOS", "IBM PC Compatibles"),
         ("Macintosh", "Apple Macintosh"),
         ("MSX", "Microsoft MSX"),
+        ("MSX turboR", "MSX TurboR"),
         ("Oric", "Tangerine Oric"),
         ("Dragon / Tandy CoCo", "Dragon Data Dragon"),
     ] {
