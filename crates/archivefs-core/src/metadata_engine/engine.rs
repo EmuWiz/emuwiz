@@ -75,6 +75,7 @@ impl Default for ScrapeRequest {
                 AssetKind::TitleScreen,
                 AssetKind::Logo,
                 AssetKind::HeroBackground,
+                AssetKind::Icon,
             ],
         }
     }

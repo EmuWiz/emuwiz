@@ -1,4 +1,4 @@
-//! SteamGridDB artwork (cover, background, logo), with the user's own key.
+//! SteamGridDB artwork (cover, background, logo, icon), with the user's own key.
 //!
 //! SteamGridDB knows games by name only and cannot tell platforms apart, so
 //! a name search is never more than a suggestion. The one proven route is a
@@ -26,6 +26,7 @@ const ASSETS: &[AssetKind] = &[
     AssetKind::CoverFront,
     AssetKind::HeroBackground,
     AssetKind::Logo,
+    AssetKind::Icon,
 ];
 
 #[derive(Debug, Default, Deserialize)]
@@ -80,11 +81,21 @@ impl Picture {
                 };
                 (shape, u8::from(self.is_styled("blurred")))
             }
-            // The publisher's own logo before a fan's.
-            AssetKind::Logo => (u8::from(!self.is_styled("official")), 0),
+            // The publisher's own logo or icon before a fan's.
+            AssetKind::Logo | AssetKind::Icon => (u8::from(!self.is_styled("official")), 0),
             _ => (0, 0),
         }
     }
+}
+
+/// Icons also come as Windows `.ico` files, which the artwork cache does not
+/// take: only addresses naming a picture it does are offered.
+fn is_still_picture(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp"]
+        .iter()
+        .any(|end| lower.ends_with(end))
 }
 
 pub struct SteamGridDb<'a> {
@@ -168,6 +179,7 @@ impl<'a> SteamGridDb<'a> {
             (AssetKind::CoverFront, "grids"),
             (AssetKind::HeroBackground, "heroes"),
             (AssetKind::Logo, "logos"),
+            (AssetKind::Icon, "icons"),
         ] {
             if !wanted.contains(&kind) {
                 continue;
@@ -182,6 +194,7 @@ impl<'a> SteamGridDb<'a> {
                 .filter(|picture| {
                     picture.url.as_deref().is_some_and(|url| {
                         approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok()
+                            && is_still_picture(url)
                     })
                 })
                 .min_by_key(|picture| picture.rank(kind))
@@ -360,7 +373,7 @@ mod tests {
             ]
         );
         let paths = server.paths();
-        assert_eq!(paths.len(), 3, "no search when the id is known: {paths:?}");
+        assert_eq!(paths.len(), 4, "no search when the id is known: {paths:?}");
         assert!(paths[0].ends_with("types=static&nsfw=false&humor=false"));
         assert!(paths.iter().all(|path| !path.contains(TEST_KEY)));
     }
@@ -408,6 +421,40 @@ mod tests {
                 "https://cdn2.steamgriddb.com/grid/tall.png",
                 "https://cdn2.steamgriddb.com/logo/own.png",
             ]
+        );
+    }
+
+    #[test]
+    fn an_icon_the_cache_cannot_keep_is_passed_over() {
+        let server = TestServer::start(|request| {
+            assert!(request.path.starts_with("/api/v2/icons/game/7"));
+            Response::ok(
+                r#"{"success":true,"data":[
+                    {"url":"https://cdn2.steamgriddb.com/icon/a.ico","style":"official"},
+                    {"url":"https://cdn2.steamgriddb.com/icon/b.PNG","style":"custom"}]}"#,
+            )
+        });
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let ids = BTreeMap::from([(Provider::SteamGridDb, "7".to_string())]);
+        let outcome = provider.lookup(
+            &ScrapeQuery {
+                evidence: &evidence(),
+                provider_ids: &ids,
+                want_fields: &[],
+                want_assets: &[AssetKind::Icon],
+            },
+            0,
+        );
+        let ScrapeOutcome::Found(candidates) = outcome else {
+            panic!("expected an icon");
+        };
+        assert_eq!(candidates[0].assets.len(), 1);
+        assert_eq!(candidates[0].assets[0].kind, AssetKind::Icon);
+        assert_eq!(
+            candidates[0].assets[0].url,
+            "https://cdn2.steamgriddb.com/icon/b.PNG"
         );
     }
 
