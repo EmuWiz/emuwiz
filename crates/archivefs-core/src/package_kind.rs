@@ -28,25 +28,26 @@ pub enum PackageKind {
     Game,
     Update,
     Dlc,
-    /// A base game, update or DLC of the PlayStation 4.
-    Ps4Game,
-    Ps4Update,
-    Ps4Dlc,
+    /// What the header says fits this kind, but no real package of this
+    /// system and kind was seen yet.
+    ProbablyUpdate,
+    ProbablyDlc,
     NotKnown,
 }
 
 impl PackageKind {
-    /// The words shown for it. Only a PS3, PSP or Vita base game was
-    /// confirmed on real packages; the others say that they were not.
+    /// The words shown for it. A kind that was not confirmed on a real
+    /// package says so.
     #[must_use]
     pub fn words(self) -> &'static str {
         match self {
             Self::Game => "Base game (from the package itself)",
-            Self::Ps4Game => "Probably a base game (package rule not yet tested on a real one)",
-            Self::Update | Self::Ps4Update => {
+            Self::Update => "Update (from the package itself)",
+            Self::Dlc => "DLC (from the package itself)",
+            Self::ProbablyUpdate => {
                 "Probably an update (package rule not yet tested on a real one)"
             }
-            Self::Dlc | Self::Ps4Dlc => "Probably DLC (package rule not yet tested on a real one)",
+            Self::ProbablyDlc => "Probably DLC (package rule not yet tested on a real one)",
             Self::NotKnown => "Kind not known",
         }
     }
@@ -79,14 +80,16 @@ pub fn kind_in_first_block(block: &[u8]) -> PackageKind {
     };
     let patch = flags & PATCH != 0;
     match content {
-        // Game data of a PS3 game: an update when it is marked as a patch.
-        0x04 if patch => PackageKind::Update,
+        // A PS3 update has the type of its game and is marked as a patch.
+        0x05 if patch => PackageKind::Update,
+        // Game data of a PS3 game: DLC, unless it is marked as a patch.
+        0x04 if patch => PackageKind::ProbablyUpdate,
         0x04 => PackageKind::Dlc,
         // A PS3 game, a classic, a PSP, PC Engine, minis or NEOGEO title,
         // and a Vita game.
         0x05 | 0x06 | 0x07 | 0x0E | 0x0F | 0x10 | 0x12 | 0x14 | 0x15 if !patch => PackageKind::Game,
-        0x15 => PackageKind::Update,
-        0x16 => PackageKind::Dlc,
+        0x15 => PackageKind::ProbablyUpdate,
+        0x16 => PackageKind::ProbablyDlc,
         _ => PackageKind::NotKnown,
     }
 }
@@ -94,9 +97,9 @@ pub fn kind_in_first_block(block: &[u8]) -> PackageKind {
 fn ps4_kind(block: &[u8]) -> Option<PackageKind> {
     let (content, flags) = (u32_at(block, 0x74)?, u32_at(block, 0x78)?);
     Some(match content {
-        0x1A if flags & PS4_PATCH == 0 => PackageKind::Ps4Game,
-        0x1A | 0x1E => PackageKind::Ps4Update,
-        0x1B => PackageKind::Ps4Dlc,
+        0x1A if flags & PS4_PATCH == 0 => PackageKind::Game,
+        0x1A | 0x1E => PackageKind::ProbablyUpdate,
+        0x1B => PackageKind::ProbablyDlc,
         _ => PackageKind::NotKnown,
     })
 }
@@ -164,16 +167,17 @@ mod tests {
     fn a_package_header_tells_game_update_and_dlc_apart() {
         for (bytes, kind) in [
             (pkg(0x05, Some(0x4E)), PackageKind::Game),
-            (pkg(0x04, Some(0x1E)), PackageKind::Update),
+            (pkg(0x05, Some(0x5E)), PackageKind::Update),
+            (pkg(0x04, Some(0x1E)), PackageKind::ProbablyUpdate),
             (pkg(0x04, Some(0x0E)), PackageKind::Dlc),
             (pkg(0x15, Some(0x200E)), PackageKind::Game),
-            (pkg(0x15, Some(0x1E)), PackageKind::Update),
-            (pkg(0x16, Some(0x0E)), PackageKind::Dlc),
-            (ps4(0x1A, 0x0200_0000), PackageKind::Ps4Game),
-            (ps4(0x1A, 0x0010_0000), PackageKind::Ps4Update),
-            (ps4(0x1A, 0x6000_0000), PackageKind::Ps4Update),
-            (ps4(0x1E, 0x4100_0000), PackageKind::Ps4Update),
-            (ps4(0x1B, 0), PackageKind::Ps4Dlc),
+            (pkg(0x15, Some(0x1E)), PackageKind::ProbablyUpdate),
+            (pkg(0x16, Some(0x0E)), PackageKind::ProbablyDlc),
+            (ps4(0x1A, 0x0A00_0000), PackageKind::Game),
+            (ps4(0x1A, 0x0010_0000), PackageKind::ProbablyUpdate),
+            (ps4(0x1A, 0x6000_0000), PackageKind::ProbablyUpdate),
+            (ps4(0x1E, 0x4100_0000), PackageKind::ProbablyUpdate),
+            (ps4(0x1B, 0), PackageKind::ProbablyDlc),
         ] {
             assert_eq!(kind_in_first_block(&bytes), kind);
         }
@@ -188,7 +192,7 @@ mod tests {
         for bytes in [
             pkg(0x99, Some(0)),
             pkg(0x05, None),
-            pkg(0x05, Some(0x10)),
+            pkg(0x06, Some(0x10)),
             pkg(0x09, Some(0)),
             ps4(0x99, 0),
             ps4(0x1C, 0),
@@ -205,16 +209,12 @@ mod tests {
 
     #[test]
     fn a_kind_not_seen_in_a_real_package_says_so() {
-        for kind in [
-            PackageKind::Update,
-            PackageKind::Dlc,
-            PackageKind::Ps4Game,
-            PackageKind::Ps4Update,
-            PackageKind::Ps4Dlc,
-        ] {
+        for kind in [PackageKind::ProbablyUpdate, PackageKind::ProbablyDlc] {
             assert!(kind.words().contains("not yet tested"), "{kind:?}");
         }
-        assert!(!PackageKind::Game.words().contains("not yet"));
+        for kind in [PackageKind::Game, PackageKind::Update, PackageKind::Dlc] {
+            assert!(!kind.words().contains("not yet"), "{kind:?}");
+        }
     }
 
     #[test]
