@@ -11,7 +11,7 @@ use std::thread;
 
 use archivefs_core::identity_source::screenscraper::{
     LookupKind, LookupOutcome, ScreenScraperClient, ScreenScraperConfig, ScreenScraperCredentials,
-    ScreenScraperEnrichment, ScreenScraperError, ScreenScraperLookup, UreqTransport,
+    ScreenScraperEnrichment, ScreenScraperError, ScreenScraperLookup,
 };
 use archivefs_core::screenscraper_enrichment::{
     AcceptedScreenScraperMetadata, EnrichmentField, ScreenScraperEnrichmentReceipt,
@@ -268,9 +268,12 @@ impl ScreenScraperEnrichmentState {
                     ..ScreenScraperConfig::default()
                 },
                 Some(credentials),
-                UreqTransport::default(),
+                archivefs_core::metadata_engine::limiter::limited_screenscraper_transport(
+                    archivefs_core::metadata_engine::limiter::Priority::Foreground,
+                ),
             );
             let result = client.lookup(lookup_kind, &lookup);
+            archivefs_core::metadata_engine::limiter::note_screenscraper_answer(&result);
             let _ = sender.send(result);
         });
     }
