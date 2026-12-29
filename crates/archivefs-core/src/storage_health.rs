@@ -72,6 +72,10 @@ pub enum StorageOpportunityKind {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum StorageRoundTripClass {
     ByteIdenticalExpected,
+    /// The conversion restores the original from the result and compares it
+    /// with the source (size and SHA-256) before anything is replaced; where
+    /// they differ nothing is replaced.
+    ByteIdenticalProvenByRestore,
     ContentEquivalent,
     PlayableNotOriginalReconstructable,
     LossyOrUnsafe,
@@ -82,6 +86,9 @@ impl fmt::Display for StorageRoundTripClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ByteIdenticalExpected => "byte-identical expected",
+            Self::ByteIdenticalProvenByRestore => {
+                "byte-identical, proven by restoring it before the original is replaced"
+            }
             Self::ContentEquivalent => "content-equivalent",
             Self::PlayableNotOriginalReconstructable => "playable, original not reconstructable",
             Self::LossyOrUnsafe => "lossy or unsafe",
@@ -410,7 +417,7 @@ fn opportunity_for(
         }
         StorageFormatClass::Iso => {
             let (target, round_trip, explanation) = if platform_is(platform, &["gamecube", "wii"]) {
-                (Some(StorageFormatClass::Rvz), StorageRoundTripClass::PlayableNotOriginalReconstructable, "RVZ is a storage candidate, but original reconstruction is not assumed byte-identical.")
+                (Some(StorageFormatClass::Rvz), StorageRoundTripClass::ByteIdenticalProvenByRestore, "RVZ is a storage candidate: the converted file is restored and compared with the original (size and SHA-256) before the original is replaced, and nothing is replaced when they differ.")
             } else if platform_is(platform, &["psp"]) {
                 (Some(StorageFormatClass::Cso), StorageRoundTripClass::PlayableNotOriginalReconstructable, "CSO is a PSP compatibility candidate; exact savings and compatibility require verification.")
             } else if platform_is(platform, &["playstation", "ps2", "saturn", "dreamcast", "sega cd", "pc engine cd", "neogeo cd", "3do"]) {
