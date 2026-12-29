@@ -21,9 +21,11 @@ const WAIT: Duration = Duration::from_secs(3);
 const NO_TOTAL: Duration = Duration::MAX;
 /// A look this slow is logged.
 const SLOW: Duration = Duration::from_millis(500);
-/// The first look at a local disk in a gate: a disk that has gone to sleep
-/// takes 5 to 10 s to spin up, and is not called silent for that.
-const SPIN_UP: Duration = Duration::from_secs(15);
+/// Any look at a local disk: one that has gone to sleep takes 5 to 10 s to
+/// spin up, and one that other work keeps busy can hold a single look back
+/// for longer than [`WAIT`] at any time. Neither is called silent for that:
+/// a whole library was then said to be on a drive that is not connected.
+const LOCAL_WAIT: Duration = Duration::from_secs(15);
 
 /// The first two folders of `path` (a mount or drive name, never a file).
 fn top_folders(path: &Path) -> String {
@@ -54,9 +56,6 @@ struct State {
     /// By folder: where it really is (links followed on directly asked
     /// drives only).
     folders: HashMap<PathBuf, PathBuf>,
-    /// Mounts that answered a look in this gate (a sleeping disk's first
-    /// look gets [`SPIN_UP`]).
-    answered: HashSet<PathBuf>,
     /// When a mount was set aside: it is looked at again after
     /// [`LOOK_AGAIN_AFTER`], with its time spent forgotten.
     set_aside_at: HashMap<PathBuf, Instant>,
@@ -413,6 +412,8 @@ pub struct PathGate {
     points: HashSet<PathBuf>,
     storage: StorageMap,
     wait: Duration,
+    /// The same for a local disk, when that is longer.
+    local_wait: Duration,
     budget: Duration,
     /// How long a mount that did not answer is left alone before it is asked again.
     look_again_after: Duration,
@@ -451,6 +452,7 @@ impl PathGate {
             points: storage.mount_points().map(Path::to_path_buf).collect(),
             storage,
             wait,
+            local_wait: LOCAL_WAIT,
             budget,
             look_again_after: LOOK_AGAIN_AFTER,
             bound_local: None,
@@ -466,6 +468,14 @@ impl PathGate {
     #[cfg(test)]
     pub(crate) fn with_look_again_after(mut self, after: Duration) -> Self {
         self.look_again_after = after;
+        self
+    }
+
+    /// Gives up a local disk after this long instead of [`LOCAL_WAIT`]: for a
+    /// test's own clock only.
+    #[cfg(test)]
+    fn with_local_wait(mut self, wait: Duration) -> Self {
+        self.local_wait = wait;
         self
     }
 
@@ -667,7 +677,7 @@ impl PathGate {
 
     /// One look (or, `job`, one bounded job) on the thread of `mount`,
     /// given up after the wait (`fixed_wait`, or the gate's own: longer for
-    /// a local disk's first look). See [`Self::ask`].
+    /// a local disk). See [`Self::ask`].
     fn run_on<T: Send + 'static>(
         &self,
         mount: PathBuf,
@@ -708,10 +718,8 @@ impl PathGate {
                     worker
                 }
             };
-            // A local disk that sleeps takes seconds to spin up: its first
-            // look in this gate gets that long, the rest the usual time.
-            let wait = fixed_wait.unwrap_or(if local && !state.answered.contains(&mount) {
-                self.wait.max(SPIN_UP)
+            let wait = fixed_wait.unwrap_or(if local {
+                self.wait.max(self.local_wait)
             } else {
                 self.wait
             });
@@ -769,11 +777,15 @@ impl PathGate {
         let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
         let spent = state.spent.entry(mount.clone()).or_default();
         *spent = spent.saturating_add(took);
-        if found.is_some() {
-            state.answered.insert(mount.clone());
-        }
         if gave_up || took >= SLOW {
-            log::debug!(
+            // A connected disk that takes this long explains what a page says.
+            let level = if local && (gave_up || took >= WAIT) {
+                log::Level::Info
+            } else {
+                log::Level::Debug
+            };
+            log::log!(
+                level,
                 "path gate: a look on {} took {} ms ({} ms queued){}",
                 mount.display(),
                 took.as_millis(),
@@ -1066,6 +1078,7 @@ mod tests {
             Duration::from_millis(100),
             NO_TOTAL,
         )
+        .with_local_wait(Duration::from_millis(100))
         .bounding_local_except(Some(Path::new("/home/me/.local/share/emuwiz")));
         let here = std::thread::current().id();
         assert_eq!(
@@ -1276,10 +1289,11 @@ mod tests {
         assert_eq!(gate.ask(file, || 4), Some(4));
     }
 
-    /// Review R3: a local disk that is asleep gets time to spin up on its
-    /// first look; after that the usual time.
+    /// Review R3, and a library called disconnected because one later look at
+    /// its busy disk took 3 s: a local disk gets the longer time for every
+    /// look. One that does not answer in that time either is given up.
     #[test]
-    fn a_sleeping_local_disk_gets_time_to_spin_up_once() {
+    fn a_sleeping_or_busy_local_disk_is_not_called_silent() {
         let table =
             "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:33 / /disk-sleepy rw - ext4 /dev/c rw\n";
         let gate = PathGate::with(
@@ -1287,18 +1301,23 @@ mod tests {
             Duration::from_millis(100),
             NO_TOTAL,
         )
+        .with_local_wait(Duration::from_millis(1500))
         .bounding_local_except(None);
         let file = Path::new("/disk-sleepy/saves");
+        for look in ["asleep", "busy later"] {
+            assert_eq!(
+                gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
+                Some(()),
+                "{look}"
+            );
+        }
+        let (release, held) = std::sync::mpsc::channel::<()>();
         assert_eq!(
-            gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
-            Some(()),
-            "first look: spin-up time"
-        );
-        assert_eq!(
-            gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
+            gate.ask(file, move || held.recv().is_ok()),
             None,
-            "then the usual time"
+            "a disk that never answers is given up"
         );
+        drop(release);
     }
 
     /// Review R4: the mount is chosen by where a path really is. A folder on

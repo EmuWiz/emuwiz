@@ -835,10 +835,7 @@ impl Database {
                 {
                     (
                         MissingClassification::SourceUnavailable,
-                        format!(
-                            "{}. Connect it and scan again, or confirm that these games are gone",
-                            loss.describe()
-                        ),
+                        loss.describe_held(),
                         None,
                     )
                 }

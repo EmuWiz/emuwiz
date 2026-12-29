@@ -308,7 +308,7 @@ fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> b
 
 /// The plain-words lines of the entries (counts always shown, also zero).
 pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String> {
-    vec![
+    let mut lines = vec![
         format!(
             "Repair moved games: {} (moved by EmuWiz or the same checksum; their identity, details and collections go with them)",
             totals.combine
@@ -329,7 +329,14 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
             "Not connected: {} records on storage that is away are left alone",
             totals.not_connected
         ),
-    ]
+    ];
+    if totals.drive_busy > 0 {
+        lines.push(format!(
+            "Drive busy: {} records not checked yet; nothing is offered for them. Press Look again in a moment",
+            totals.drive_busy
+        ));
+    }
+    lines
 }
 
 fn undo(state: &mut State, ctx: &egui::Context, receipt: PathBuf) {
@@ -1048,6 +1055,7 @@ mod everything_tests {
             empty_folders: 0,
             left_for_review: 12_675,
             not_connected: 9,
+            drive_busy: 0,
         };
         let lines = everything_lines(&totals);
         assert!(lines[0].starts_with("Repair moved games: 3 "), "{lines:?}");
@@ -1057,6 +1065,16 @@ mod everything_tests {
         assert_eq!(totals.records(), 683, "only what is certain");
         assert!(lines[3].contains("never part of Clean Up Everything"));
         assert!(lines[4].starts_with("Not connected: 9 records"));
+        assert_eq!(
+            lines.len(),
+            5,
+            "a busy drive is only mentioned when there is one"
+        );
+        let busy = everything_lines(&backend::EverythingTotals {
+            drive_busy: 12,
+            ..Default::default()
+        });
+        assert!(busy[5].starts_with("Drive busy: 12 records not checked yet"));
         let zero = everything_lines(&backend::EverythingTotals::default());
         assert!(
             zero[0].starts_with("Repair moved games: 0 "),

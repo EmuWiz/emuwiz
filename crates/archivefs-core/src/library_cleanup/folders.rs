@@ -94,6 +94,8 @@ pub enum FolderKind {
     GamesMissing,
     /// Its storage is not connected or not confirmed: why.
     NotConnected(String),
+    /// Its drive did not answer in time: nothing is known yet.
+    DriveBusy,
     ScanIncomplete,
     EmptyOnDisk,
 }
@@ -105,6 +107,7 @@ impl FolderKind {
             Self::Gone => "no longer on its drive".into(),
             Self::GamesMissing => "some games are no longer in it".into(),
             Self::NotConnected(why) => format!("storage not connected: {why}"),
+            Self::DriveBusy => "its drive is busy: not checked yet".into(),
             Self::ScanIncomplete => "not fully scanned yet".into(),
             Self::EmptyOnDisk => "empty folder on disk".into(),
         }
@@ -253,6 +256,8 @@ pub struct EverythingTotals {
     pub left_for_review: usize,
     /// Left alone: records on storage that is not connected or not confirmed.
     pub not_connected: usize,
+    /// Left alone: records on a drive that did not answer in time.
+    pub drive_busy: usize,
 }
 
 impl EverythingTotals {
@@ -271,6 +276,9 @@ impl FolderList {
         for row in &self.rows {
             if matches!(row.kind, FolderKind::NotConnected(_)) {
                 totals.not_connected += row.records;
+            }
+            if row.kind == FolderKind::DriveBusy {
+                totals.drive_busy += row.records;
             }
             if !row.eligible() {
                 continue;
@@ -524,6 +532,13 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
         .filter(|loss| !loss.maybe_not_connected())
         .map(|loss| loss.folder.as_path())
         .collect();
+    // A library folder whose drive gave no answer covers every folder in it.
+    let busy: Vec<&Path> = plan
+        .unconfirmed_losses
+        .iter()
+        .filter(|loss| loss.place == crate::database::LossPlace::NotAnswered)
+        .map(|loss| loss.folder.as_path())
+        .collect();
     let mut twin_paths: HashMap<i64, PathBuf> = HashMap::new();
     for pair in &combine {
         if let Some((path, _, _)) = db.record_place_and_seen(pair.twin)? {
@@ -646,7 +661,11 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
                 continue;
             }
         }
-        let kind = if let Some(why) = &group.unavailable {
+        let kind = if group.unavailable.is_some()
+            && busy.iter().any(|folder| group.folder.starts_with(folder))
+        {
+            FolderKind::DriveBusy
+        } else if let Some(why) = &group.unavailable {
             FolderKind::NotConnected(why.clone())
         } else if group.incomplete {
             FolderKind::ScanIncomplete
@@ -664,6 +683,9 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
             FolderKind::NotConnected(_) => Some(
                 "its storage is not connected or not confirmed: connect it and scan again".into(),
             ),
+            FolderKind::DriveBusy => {
+                Some("its drive did not answer in time: look again in a moment".into())
+            }
             FolderKind::ScanIncomplete => {
                 Some("it has not been fully scanned: scan it again first".into())
             }

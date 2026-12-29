@@ -239,6 +239,9 @@ pub enum LossPlace {
     /// The drive is away, does not answer, or is not shown to be the one
     /// scanned.
     MaybeNotConnected,
+    /// The drive did not answer in time, twice: busy or away. Nothing is
+    /// known about the folder, so nothing is said or offered about its games.
+    NotAnswered,
     /// The library folder's drive is connected and readable; this folder is
     /// not on it any more.
     FolderGone,
@@ -262,6 +265,11 @@ impl SuddenLoss {
             LossPlace::MaybeNotConnected => {
                 format!("{head} That is what storage that is not connected looks like")
             }
+            LossPlace::NotAnswered => {
+                format!(
+                    "{head} The drive is busy and did not answer in time, so this is not known yet"
+                )
+            }
             LossPlace::FolderGone => format!(
                 "{head} The drive is connected and readable, but this folder is not on it any more: it was renamed, moved or removed"
             ),
@@ -278,8 +286,18 @@ impl SuddenLoss {
     pub fn maybe_not_connected(&self) -> bool {
         matches!(
             self.place,
-            LossPlace::MaybeNotConnected | LossPlace::FolderEmpty
+            LossPlace::MaybeNotConnected | LossPlace::NotAnswered | LossPlace::FolderEmpty
         )
+    }
+
+    /// [`Self::describe`] with what the person can do, for a loss that keeps
+    /// its games from being cleaned up.
+    pub fn describe_held(&self) -> String {
+        let next = match self.place {
+            LossPlace::NotAnswered => "Nothing is offered for removal; look again in a moment",
+            _ => "Connect it and scan again, or confirm that these games are gone",
+        };
+        format!("{}. {next}", self.describe())
     }
 }
 
@@ -304,6 +322,7 @@ fn loss_place(
     let device = match (&looked.state, looked.device) {
         (None, Some(device)) => device,
         (Some(FolderState::FolderEmpty), _) if folder == root => return LossPlace::FolderEmpty,
+        (Some(state), _) if silent(*state) => return LossPlace::NotAnswered,
         _ => return LossPlace::MaybeNotConnected,
     };
     // Most of a whole library folder gone: a drive mounted somewhere inside
@@ -327,6 +346,7 @@ fn loss_place(
                 expected = expected.max((mount.components().count(), *device))
             }
             Ok(_) => {}
+            Err(state) if silent(*state) => return LossPlace::NotAnswered,
             Err(_) => return LossPlace::MaybeNotConnected,
         }
     }
@@ -370,7 +390,15 @@ fn loss_place(
         }
         None
     });
-    found.flatten().unwrap_or(LossPlace::MaybeNotConnected)
+    match found {
+        None => LossPlace::NotAnswered,
+        Some(place) => place.unwrap_or(LossPlace::MaybeNotConnected),
+    }
+}
+
+/// The storage gave no answer in time: it may be there and only busy.
+fn silent(state: FolderState) -> bool {
+    matches!(state, FolderState::NotResponding | FolderState::Busy)
 }
 
 /// A library folder looked at for its losses: what is wrong with it (`None`
@@ -514,12 +542,37 @@ impl Database {
 
     /// Sets each loss's [`LossPlace`] from what is at its folder now.
     pub(super) fn look_at_loss_places(&self, losses: &mut [SuddenLoss]) -> Result<()> {
+        self.look_at_loss_places_through(losses, PathGate::new)
+    }
+
+    /// A drive that did not answer is asked once more, afresh: a busy one
+    /// mostly answers then.
+    fn look_at_loss_places_through(
+        &self,
+        losses: &mut [SuddenLoss],
+        mut gate: impl FnMut() -> PathGate,
+    ) -> Result<()> {
+        self.look_once_at_loss_places(losses.iter_mut().collect(), &gate())?;
+        let again: Vec<&mut SuddenLoss> = losses
+            .iter_mut()
+            .filter(|loss| loss.place == LossPlace::NotAnswered)
+            .collect();
+        if !again.is_empty() {
+            self.look_once_at_loss_places(again, &gate())?;
+        }
+        Ok(())
+    }
+
+    fn look_once_at_loss_places(
+        &self,
+        losses: Vec<&mut SuddenLoss>,
+        gate: &PathGate,
+    ) -> Result<()> {
         if losses.is_empty() {
             return Ok(());
         }
         // Each library folder with the drive recorded at its scan, looked at
         // now, bounded (a drive that hangs answers "not responding").
-        let gate = PathGate::new();
         let mut roots: Vec<LookedAtRoot> = Vec::new();
         for source in self.initial_scan_coverage(&[])? {
             if source.state == crate::catalogue_health::ScanCoverageState::Removed {
@@ -542,7 +595,7 @@ impl Database {
                         self,
                         source.source_id,
                         bound_root,
-                        &gate,
+                        gate,
                     )?,
                 ),
                 _ => (None, Vec::new()),
@@ -560,7 +613,7 @@ impl Database {
             crate::repair::empty_folders::drive_places_not_connected()
         };
         for loss in losses {
-            loss.place = loss_place(&gate, &roots, &drive_places, &loss.folder);
+            loss.place = loss_place(gate, &roots, &drive_places, &loss.folder);
         }
         Ok(())
     }
@@ -568,7 +621,14 @@ impl Database {
     /// The person's word that the storage is connected and these games are
     /// gone. Changes no game entry: it only lets a cleanup be offered for
     /// them. A later loss in the same folder asks again.
+    /// Refused while the drive gave no answer: nobody can know it then.
     pub fn confirm_games_gone(&self, loss: &SuddenLoss) -> Result<()> {
+        if loss.place == LossPlace::NotAnswered {
+            return Err(ArchiveFsError::Config(format!(
+                "{}. Nothing was changed; look again in a moment",
+                loss.describe()
+            )));
+        }
         let mut remembered = Remembered::load(&self.path);
         let gone = ConfirmedGone {
             folder: loss.folder.clone(),
@@ -927,6 +987,77 @@ mod tests {
             .unwrap();
         assert_eq!(loss.place, LossPlace::FolderEmpty);
         assert!(loss.maybe_not_connected());
+    }
+
+    /// A renamed folder on a drive that is connected but busy: one look that
+    /// took too long is made again, and if there is still no answer the drive
+    /// is called busy, never "not connected", with nothing offered.
+    #[test]
+    fn a_busy_drive_is_asked_again_and_never_called_not_connected() {
+        let mut library = Library::new();
+        let gameboy = library.games().join("Game Boy");
+        library.fill(&gameboy, 20);
+        library.fill(&library.games().join("nes"), 60);
+        library.scan();
+        fs::rename(&gameboy, library.games().join("gb")).unwrap();
+        library.scan();
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {} rw - nfs4 server:/x rw\n",
+            library.games().display()
+        );
+        let gate = || {
+            PathGate::with(
+                crate::repair::duplicate_storage::StorageMap::from_mountinfo(&table),
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(60),
+            )
+        };
+        let hold = || {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let asked = library.games().join("a");
+            assert_eq!(gate().ask(&asked, move || held.recv().is_ok()), None);
+            release
+        };
+        let mut losses = library.db.sudden_losses_without_places().unwrap();
+        losses.retain(|loss| loss.folder == gameboy);
+        assert_eq!(losses.len(), 1);
+
+        // Silent both times.
+        let busy = hold();
+        library
+            .db
+            .look_at_loss_places_through(&mut losses, gate)
+            .unwrap();
+        assert_eq!(losses[0].place, LossPlace::NotAnswered);
+        assert!(losses[0].maybe_not_connected(), "nothing is concluded");
+        assert!(library.db.confirm_games_gone(&losses[0]).is_err());
+        let said = losses[0].describe_held();
+        assert!(
+            said.contains("busy") && !said.contains("not connected"),
+            "{said}"
+        );
+        assert!(said.contains("Nothing is offered for removal"), "{said}");
+
+        // Silent the first time only: the second look answers.
+        let mut busy = Some(busy);
+        let mut looks = 0;
+        library
+            .db
+            .look_at_loss_places_through(&mut losses, || {
+                looks += 1;
+                if looks == 2 {
+                    drop(busy.take());
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while gate().ask(&library.games().join("a"), || ()).is_none() {
+                        assert!(std::time::Instant::now() < until, "answers again");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                gate()
+            })
+            .unwrap();
+        assert_eq!(looks, 2);
+        assert_eq!(losses[0].place, LossPlace::FolderGone);
     }
 
     /// A drive mounted inside the library folder decides, by its recorded
