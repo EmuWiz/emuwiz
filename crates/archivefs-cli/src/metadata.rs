@@ -453,6 +453,7 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
         engine_root: &context.root,
         priority: Priority::Foreground,
         queue_artwork: options.queue_artwork,
+        screenscraper: None,
     };
     with_engine(
         settings,

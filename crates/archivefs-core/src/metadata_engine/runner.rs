@@ -21,14 +21,16 @@ use super::http::UreqEngineTransport;
 use super::keys::{ProviderKey, load_provider_key_files};
 use super::limiter::{
     LimitedEngineTransport, LimitedHasheousTransport, Priority, RequestLimiter,
-    RoutedEngineTransport,
+    RoutedEngineTransport, limited_screenscraper_transport,
 };
 use super::policy::{ProviderPolicy, load_policy};
 use super::provider::ScrapeProvider;
+use super::provider_registry::load_credential;
 use super::providers::hasheous::HasheousBridge;
 use super::providers::igdb::Igdb;
 use super::providers::libretro_thumbnails::LibretroThumbnails;
 use super::providers::romm::RommCacheProvider;
+use super::providers::screenscraper::ScreenScraperProvider;
 use super::providers::steamgriddb::SteamGridDb;
 use super::providers::thegamesdb::TheGamesDb;
 use super::store::MetadataStore;
@@ -36,10 +38,13 @@ use super::{EngineLock, default_engine_root};
 use crate::identity_source::cache::{IdentityCacheLocation, load_cache};
 use crate::identity_source::hasheous::client::UreqTransport as HasheousUreq;
 use crate::identity_source::model::IdentityProvider;
+use crate::identity_source::screenscraper::{
+    ScreenScraperClient, ScreenScraperConfig, ScreenScraperCredentials,
+};
 use crate::metadata_aggregation::Provider;
 
 /// How one run is set up.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RunSettings<'a> {
     /// The engine folder (store, artwork cache, policy, limiter state).
     pub engine_root: &'a Path,
@@ -48,6 +53,9 @@ pub struct RunSettings<'a> {
     pub priority: Priority,
     /// Queue pictures for later instead of downloading them now.
     pub queue_artwork: bool,
+    /// The person's ScreenScraper sign-in, when the window has it. Without it
+    /// ScreenScraper is not asked.
+    pub screenscraper: Option<&'a ScreenScraperCredentials>,
 }
 
 /// The user's Hasheous application key, when one is set and usable.
@@ -103,23 +111,39 @@ pub fn with_engine<R>(
 
     let hasheous_transport =
         LimitedHasheousTransport::new(HasheousUreq::default(), limiter.clone(), settings.priority);
-    let hasheous_key = optional_hasheous_key(key_files.hasheous_key_file.as_deref(), note);
+    let hasheous_key = match load_credential(root, Provider::Hasheous) {
+        Ok(key) => Some(key),
+        Err(_) => optional_hasheous_key(key_files.hasheous_key_file.as_deref(), note),
+    };
     let hasheous = HasheousBridge::new(&hasheous_transport).with_client_key(hasheous_key);
     let thumbnails = LibretroThumbnails;
     let thegamesdb_transport = limited(Provider::TheGamesDb);
     let thegamesdb = TheGamesDb::new(
         &thegamesdb_transport,
-        ProviderKey::load("TheGamesDB", key_files.thegamesdb_key_file.as_deref()),
+        load_credential(root, Provider::TheGamesDb),
         root,
     );
     // IGDB is POST-only; its credentials come from the private secrets folder.
     let igdb_transport = limited(Provider::Igdb);
-    let igdb = Igdb::new(&igdb_transport, ProviderKey::load_private(Provider::Igdb));
+    let igdb = Igdb::new(&igdb_transport, load_credential(root, Provider::Igdb));
     let steamgriddb_transport = limited(Provider::SteamGridDb);
     let steamgriddb = SteamGridDb::new(
         &steamgriddb_transport,
-        ProviderKey::load("SteamGridDB", key_files.steamgriddb_key_file.as_deref()),
+        load_credential(root, Provider::SteamGridDb),
     );
+    let screenscraper_client = settings.screenscraper.map(|credentials| {
+        ScreenScraperClient::new(
+            ScreenScraperConfig {
+                enabled: true,
+                ..ScreenScraperConfig::default()
+            },
+            Some(credentials.clone()),
+            limited_screenscraper_transport(settings.priority),
+        )
+    });
+    let screenscraper = screenscraper_client
+        .as_ref()
+        .map(ScreenScraperProvider::new);
     let romm_cache = crate::identity_source::settings::default_identity_root()
         .ok()
         .and_then(|identity_root| {
@@ -130,7 +154,7 @@ pub fn with_engine<R>(
             .ok()
         });
     let romm = RommCacheProvider::new(romm_cache.as_ref());
-    let providers: Vec<&dyn ScrapeProvider> = vec![
+    let mut providers: Vec<&dyn ScrapeProvider> = vec![
         &hasheous,
         &thumbnails,
         &thegamesdb,
@@ -138,6 +162,9 @@ pub fn with_engine<R>(
         &steamgriddb,
         &romm,
     ];
+    if let Some(screenscraper) = &screenscraper {
+        providers.push(screenscraper);
+    }
     let download_transport = RoutedEngineTransport::new(
         UreqEngineTransport::new(),
         limiter.clone(),
@@ -179,6 +206,7 @@ mod tests {
                 engine_root: root.path(),
                 priority: Priority::Foreground,
                 queue_artwork: true,
+                screenscraper: None,
             },
             &mut |note| notes.push(note.to_string()),
             |_scraper, _store, policy| policy.askable_order(),
@@ -200,6 +228,7 @@ mod tests {
             engine_root: root.path(),
             priority: Priority::Foreground,
             queue_artwork: true,
+            screenscraper: None,
         };
         let inner = with_engine(settings, &mut |_| {}, |_, _, _| {
             with_engine(settings, &mut |_| {}, |_, _, _| ()).is_err()
