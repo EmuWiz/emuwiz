@@ -58,15 +58,27 @@ fn is_version(tag: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The one title ID `name` states. `None` without one, or with two that differ.
+#[must_use]
+pub fn title_id_in_name(name: &str) -> Option<u64> {
+    let mut ids = tags(name).filter_map(title_id);
+    let id = ids.next()?;
+    ids.all(|other| other == id).then_some(id)
+}
+
+/// The title ID a file's name states, for a file of the Switch.
+#[must_use]
+pub fn title_id_of(path: &Path, platform: Option<&str>) -> Option<u64> {
+    if !platform.is_some_and(is_switch) {
+        return None;
+    }
+    title_id_in_name(&path.file_name()?.to_string_lossy())
+}
+
 /// The kind `name` states. `None` without a title ID, or with two that differ.
 #[must_use]
 pub fn kind_in_name(name: &str) -> Option<SwitchKind> {
-    let mut ids = tags(name).filter_map(title_id);
-    let id = ids.next()?;
-    if ids.any(|other| other != id) {
-        return None;
-    }
-    Some(match id & 0x1FFF {
+    Some(match title_id_in_name(name)? & 0x1FFF {
         0 => SwitchKind::Base,
         0x800 => SwitchKind::Update,
         _ => SwitchKind::Dlc,
