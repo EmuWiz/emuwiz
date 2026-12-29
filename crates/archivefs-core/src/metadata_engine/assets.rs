@@ -791,6 +791,7 @@ mod tests {
         AssetReference {
             kind,
             url: format!("{origin}{path}"),
+            region: None,
         }
     }
 
@@ -1142,6 +1143,7 @@ mod tests {
             let asset = AssetReference {
                 kind: AssetKind::CoverFront,
                 url: url.to_string(),
+                region: None,
             };
             assert!(
                 matches!(

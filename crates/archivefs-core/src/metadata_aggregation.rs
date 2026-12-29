@@ -28,10 +28,14 @@ pub enum Provider {
     LibretroThumbnails,
     TheGamesDb,
     SteamGridDb,
+    /// IGDB (needs the owner's own key; added by the r7 registry commit).
+    Igdb,
+    MobyGames,
+    OpenRetro,
 }
 
 impl Provider {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::Local,
         Self::EsDe,
         Self::Romm,
@@ -42,6 +46,9 @@ impl Provider {
         Self::LibretroThumbnails,
         Self::TheGamesDb,
         Self::SteamGridDb,
+        Self::Igdb,
+        Self::MobyGames,
+        Self::OpenRetro,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -56,6 +63,9 @@ impl Provider {
             Self::LibretroThumbnails => "libretro thumbnails",
             Self::TheGamesDb => "TheGamesDB",
             Self::SteamGridDb => "SteamGridDB",
+            Self::Igdb => "IGDB",
+            Self::MobyGames => "MobyGames",
+            Self::OpenRetro => "OpenRetro",
         }
     }
 
@@ -72,6 +82,9 @@ impl Provider {
             Self::LibretroThumbnails => "libretro-thumbnails",
             Self::TheGamesDb => "thegamesdb",
             Self::SteamGridDb => "steamgriddb",
+            Self::Igdb => "igdb",
+            Self::MobyGames => "mobygames",
+            Self::OpenRetro => "openretro",
         }
     }
 
@@ -93,10 +106,12 @@ pub enum AssetKind {
     TitleScreen,
     Video,
     Manual,
+    /// A small square icon (SteamGridDB icons).
+    Icon,
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::CoverFront,
         Self::CoverBack,
         Self::Screenshot,
@@ -105,6 +120,7 @@ impl AssetKind {
         Self::TitleScreen,
         Self::Video,
         Self::Manual,
+        Self::Icon,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -117,6 +133,7 @@ impl AssetKind {
             Self::TitleScreen => "Title screen",
             Self::Video => "Video",
             Self::Manual => "Manual",
+            Self::Icon => "Icon",
         }
     }
 
@@ -130,6 +147,7 @@ impl AssetKind {
             Self::TitleScreen => "title-screen",
             Self::Video => "video",
             Self::Manual => "manual",
+            Self::Icon => "icon",
         }
     }
 
