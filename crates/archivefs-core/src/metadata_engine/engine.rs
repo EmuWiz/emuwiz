@@ -270,6 +270,13 @@ impl<'a> Scraper<'a> {
                         .manual_assets
                         .get(kind)
                         .is_some_and(|manual| manual.path.is_file())
+                    // A picture the cache already holds from a local source
+                    // (the front-end's own artwork, a RomM copy, one the person
+                    // picked) is used before any provider is asked for that kind.
+                    && !self
+                        .assets
+                        .get(&record.key, *kind, &[], &[])
+                        .is_some_and(|held| held.origin == super::cache_index::AssetSource::LocalReference)
                     && !used().any(|(provider, provider_record)| {
                         provider_record
                             .assets
