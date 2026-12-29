@@ -631,6 +631,21 @@ pub fn set_person_present(present: bool) {
     PERSON_PRESENT.store(present, Ordering::Relaxed);
 }
 
+/// Whether a person is at the window now (see [`set_person_present`]).
+pub fn person_present() -> bool {
+    PERSON_PRESENT.load(Ordering::Relaxed)
+}
+
+/// For any other background job, between its steps (a page, a file): while a
+/// person is present, waits three times as long as the step since `since`
+/// took (at most 10 s), leaving at once when the person goes or `cancel` is
+/// set; then resets `since`. A job that calls it after every step works at a
+/// quarter of its pace while someone is at the window and at full pace by
+/// itself otherwise. Put `since = Instant::now()` before the first step.
+pub fn pace_for_a_person(since: &mut std::time::Instant, cancel: &AtomicBool) {
+    give_way_to_a_person(since, &AtomicBool::new(false), cancel);
+}
+
 /// While a person is present: waits three times as long as the step just
 /// taken needed (at most 10 s), in slices, leaving at once when the person
 /// goes, the pass is cancelled or it is stopped. `since` is when the last
