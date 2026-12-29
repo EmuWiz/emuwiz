@@ -118,6 +118,8 @@ impl Database {
             }
             // Not looked into: what was found before stays.
             None => Ok(filed_before),
+            // Deleted, not only retired: clearing the person's own choice
+            // restores the newest automatic row, retired or not.
             Some(_) => {
                 self.connection
                     .execute(

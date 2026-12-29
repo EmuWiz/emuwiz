@@ -14677,7 +14677,8 @@ fn assign_platform_for_scanned_archive(
         None => None,
     };
     // An Xbox folder can hold Xbox 360 discs: the image in the ZIP says so.
-    if complete && archive.kind == ArchiveKind::Zip {
+    // What the game's own header says is never set aside for it.
+    if complete && !header_identity && archive.kind == ArchiveKind::Zip {
         let from_folder = archive.identity.platform.as_deref() == Some(crate::XBOX_PLATFORM);
         if database.file_by_disc_layout(archive_id, &archive.path, from_folder)? {
             return Ok(());
@@ -26382,6 +26383,44 @@ echo "$out"
         file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
             .unwrap();
         scan_and_persist(&mut database, &config, "replaced").unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox");
+
+        // What the game's own header says is never set aside for the layout.
+        zip64_with_one_disc(&x360, 8_738_846_720);
+        let folders = database
+            .register_source_folders(std::slice::from_ref(&source))
+            .unwrap();
+        let mut archive = crate::ArchiveScanner::new(&config)
+            .scan_archives_with_summary()
+            .unwrap()
+            .archives
+            .into_iter()
+            .find(|archive| archive.path == x360)
+            .unwrap();
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
+        let from_folder = archive.identity.platform_provenance;
+        archive.identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        let (_, platform, from) = system(&database, "Made Up 360 Game.zip");
+        assert_eq!(
+            (platform.as_str(), from.as_str()),
+            ("Xbox", "header_identity")
+        );
+
+        // A withdrawn answer leaves no row behind: clearing the person's own
+        // choice restores the newest automatic row, and must not find it.
+        archive.identity.platform_provenance = from_folder;
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
+        database.set_manual_platform(id, "Xbox").unwrap();
+        zip64_with_one_disc(&x360, 7_825_162_240);
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        database.clear_manual_platform(id).unwrap();
         assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox");
         std::fs::remove_dir_all(root).unwrap();
     }
