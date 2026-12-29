@@ -872,7 +872,7 @@ pub(super) fn library_name(system: &str) -> String {
 fn not_confirmed_row(longest: usize, width: f32) -> f32 {
     // A letter of the page's text is under 9 points wide on average.
     let letters = ((width / 9.0) as usize).max(20);
-    26.0 + 22.0 * longest.div_ceil(letters).clamp(1, 6) as f32
+    24.0 + 24.0 * longest.div_ceil(letters).clamp(1, 6) as f32
 }
 
 #[cfg(test)]
@@ -881,7 +881,7 @@ mod not_confirmed_row_tests {
     fn a_long_reason_has_room_for_all_its_lines() {
         let row = super::not_confirmed_row;
         assert_eq!(row(60, 900.0), 48.0);
-        assert!(row(160, 700.0) >= 92.0);
+        assert!(row(160, 700.0) >= 96.0);
         assert!(row(160, 500.0) > row(160, 900.0));
         assert_eq!(row(0, 0.0), 48.0);
     }
