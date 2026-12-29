@@ -19,7 +19,7 @@ use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, Metadata
 use archivefs_core::metadata_engine::assets::{AssetCache, AssetDownloader, DownloadQueue};
 use archivefs_core::metadata_engine::engine::batches::{DEFAULT_BATCH_SIZE, LibraryRun};
 use archivefs_core::metadata_engine::engine::{
-    BulkItem, KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, Scraper,
+    BulkItem, ProviderStep, ScrapeReport, ScrapeRequest, Scraper,
 };
 use archivefs_core::metadata_engine::evidence::{GameEvidence, GameKey, evidence_from_view};
 use archivefs_core::metadata_engine::http::UreqEngineTransport;
@@ -534,12 +534,16 @@ fn scrape_with(
     store: &MetadataStore,
     request: &ScrapeRequest,
 ) -> CliResult {
+    // Pictures RetroArch already keeps for a verified game are used where
+    // they are and never downloaded a second time.
+    let local_thumbnails =
+        archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover();
     if let Some(file) = &options.file {
         let mut evidence = evidence_for_file(context, file)?;
         // A file name leaves this machine only when asked for.
         evidence.send_unverified_name = options.search_by_file_name;
-        let report =
-            scraper.scrape_game(&evidence, &KnownFacts::default(), request, now_unix(), None)?;
+        let known = local_thumbnails.known_for(&evidence);
+        let report = scraper.scrape_game(&evidence, &known, request, now_unix(), None)?;
         print_report(&file.display().to_string(), &report);
         return Ok(());
     }
@@ -576,10 +580,8 @@ fn scrape_with(
     let mut item = |archive: &archivefs_core::PersistedArchive| {
         let mut evidence = evidence_of(&database, archive);
         evidence.send_unverified_name = options.search_by_file_name;
-        BulkItem {
-            evidence,
-            known: KnownFacts::default(),
-        }
+        let known = local_thumbnails.known_for(&evidence);
+        BulkItem { evidence, known }
     };
     let report = scraper.run_library(
         LibraryRun {
