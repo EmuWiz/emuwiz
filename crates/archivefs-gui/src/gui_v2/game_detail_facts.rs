@@ -305,12 +305,9 @@ fn region(game: &Game, sources: Sources<'_>) -> Fact {
     }
     // The disc's own header carries a region letter (Wii and GameCube): read
     // from the file itself, so better than a file-name hint.
-    if let Some(code) = game
-        .archive
-        .identity_report
-        .as_ref()
-        .and_then(|report| report.verified_value(archivefs_core::IdentityKind::DolphinRegion))
-    {
+    if let Some(code) = game.archive.identity_report.as_ref().and_then(|report| {
+        report.verified_value(archivefs_core::game_identity::IdentityKind::DolphinRegion)
+    }) {
         return plain(
             "Region",
             format!("{code} (region letter in the disc's header)"),
