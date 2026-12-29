@@ -2,7 +2,8 @@
 //!
 //! Loose cartridge files are accepted: canonical MSX `.mx1` / MSX2 `.mx2`, and
 //! plain `.rom` (what the dumps of an MSX collection usually are; the cartridge
-//! mapper is left to openMSX's own database). The machine profile is explicit
+//! mapper is left to openMSX's own database), and a `.zip` holding one (openMSX
+//! reads the ZIP itself, so nothing is unpacked and the ZIP is never changed). The machine profile is explicit
 //! and deterministic; disk and cassette inputs are refused.
 
 use std::ffi::OsString;
@@ -28,11 +29,14 @@ pub struct OpenMsxCommandPlan {
 }
 
 /// Whether `path` is a cartridge file for the platform whose canonical
-/// extension is `canonical`: that extension, or a plain `.rom`.
+/// extension is `canonical`: that extension, a plain `.rom`, or a `.zip` (which
+/// openMSX reads itself; the single-ROM check is made at launch).
 pub(crate) fn cartridge_extension(path: &Path, canonical: &str) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case(canonical) || e.eq_ignore_ascii_case("rom"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case(canonical)
+            || e.eq_ignore_ascii_case("rom")
+            || e.eq_ignore_ascii_case("zip")
+    })
 }
 
 pub fn build_openmsx_command_plan(
@@ -120,7 +124,7 @@ pub fn build_openmsx_command_plan(
     {
         blockers.push(LaunchBlocker::new(
             LaunchBlockerKind::OpenMsxContentFormatUnsupported,
-            format!("only .{expected_ext} or .rom is accepted for {platform}"),
+            format!("only .{expected_ext}, .rom or .zip is accepted for {platform}"),
         ));
     }
     let Some(profile_path) = profile_path.clone() else {
@@ -233,6 +237,21 @@ mod tests {
             .unwrap();
             assert_eq!(c.machine, machine);
         }
+    }
+    #[test]
+    fn a_zip_is_handed_to_openmsx_whole() {
+        let c = build_openmsx_command_plan(
+            &id("MSX"),
+            &candidate("/rom/Game (Japan).zip", "/usr/bin/openmsx"),
+        )
+        .command
+        .unwrap();
+        let expected: Vec<OsString> =
+            ["-machine", "C-BIOS_MSX1", "-carta", "/rom/Game (Japan).zip"]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+        assert_eq!(c.arguments, expected);
     }
     #[test]
     fn mismatched_and_non_cartridge_extensions_refuse() {
