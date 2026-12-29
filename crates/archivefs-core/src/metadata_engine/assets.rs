@@ -46,9 +46,17 @@ pub fn approved_hosts(provider: Provider) -> &'static [&'static str] {
     match provider {
         Provider::LibretroThumbnails => &["thumbnails.libretro.com"],
         Provider::TheGamesDb => &["cdn.thegamesdb.net"],
+        Provider::Igdb => &["images.igdb.com"],
         Provider::SteamGridDb => &["cdn2.steamgriddb.com"],
         _ => &[],
     }
+}
+
+/// Whether this provider's pictures and data may be handed on to other
+/// programs (a front end's media folders). IGDB's may be kept here but are
+/// not passed on until its terms are clarified (owner 2026-12-29).
+pub const fn may_export(provider: Provider) -> bool {
+    !matches!(provider, Provider::Igdb)
 }
 
 pub const fn max_bytes(kind: AssetKind) -> u64 {

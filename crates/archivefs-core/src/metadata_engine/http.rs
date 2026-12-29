@@ -41,6 +41,20 @@ impl<'a> HttpRequest<'a> {
     }
 }
 
+/// A POST with a small body: the few providers whose API is only reachable
+/// that way (IGDB's queries, a token request). Same rules as a GET: HTTPS to
+/// an approved host, no redirects, error text never carries the address, and
+/// neither the body nor a header value is ever logged or echoed.
+pub struct HttpPostRequest<'a> {
+    pub url: &'a str,
+    /// Sent as `Authorization: Bearer ...`.
+    pub bearer: Option<&'a str>,
+    /// Further request headers (name, value), e.g. a client id.
+    pub headers: &'a [(&'a str, &'a str)],
+    pub content_type: &'a str,
+    pub body: &'a [u8],
+}
+
 pub struct HttpReply {
     pub status: u16,
     pub retry_after_seconds: Option<u64>,
@@ -97,6 +111,12 @@ impl HttpReply {
 /// in-memory fake and never the real provider.
 pub trait EngineTransport {
     fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String>;
+
+    /// A POST. A transport that does not do POST says so, so a provider that
+    /// needs it is unavailable there and never silently skips a limit.
+    fn post(&self, _request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
+        Err("this transport does not send POST requests".to_string())
+    }
 }
 
 /// The production transport.
@@ -129,7 +149,46 @@ impl Default for UreqEngineTransport {
     }
 }
 
+/// What a failed request is called, without the address.
+fn transport_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Timeout(_) => "the request timed out".to_string(),
+        ureq::Error::ConnectionFailed => "the connection failed".to_string(),
+        ureq::Error::HostNotFound => "the host could not be found".to_string(),
+        ureq::Error::Io(io) => format!("an I/O error occurred ({})", io.kind()),
+        ureq::Error::Tls(_) => "the TLS handshake failed".to_string(),
+        _ => "an unexpected transport error occurred".to_string(),
+    }
+}
+
 impl EngineTransport for UreqEngineTransport {
+    fn post(&self, request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
+        let mut builder = self
+            .agent
+            .post(request.url)
+            .header("Content-Type", request.content_type);
+        if let Some(bearer) = request.bearer {
+            builder = builder.header("Authorization", format!("Bearer {bearer}"));
+        }
+        for (name, value) in request.headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = builder.send(request.body).map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let retry_after_seconds = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        Ok(HttpReply {
+            status,
+            retry_after_seconds,
+            validator: None,
+            content_range_start: None,
+            body: Box::new(response.into_body().into_reader()),
+        })
+    }
+
     fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String> {
         let mut builder = self.agent.get(request.url);
         if let Some(bearer) = request.bearer {

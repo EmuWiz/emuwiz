@@ -31,6 +31,7 @@ use archivefs_core::metadata_engine::policy::{
 };
 use archivefs_core::metadata_engine::provider::ScrapeProvider;
 use archivefs_core::metadata_engine::providers::hasheous::HasheousBridge;
+use archivefs_core::metadata_engine::providers::igdb::Igdb;
 use archivefs_core::metadata_engine::providers::libretro_thumbnails::LibretroThumbnails;
 use archivefs_core::metadata_engine::providers::romm::RommCacheProvider;
 use archivefs_core::metadata_engine::providers::steamgriddb::SteamGridDb;
@@ -154,6 +155,7 @@ fn status(context: &Context, args: Vec<String>) -> CliResult {
     for (index, provider) in policy.order.iter().enumerate() {
         let setup = match provider {
             Provider::TheGamesDb => key_state(keys.thegamesdb_key_file.as_deref()),
+            Provider::Igdb => key_state(keys.igdb_key_file.as_deref()),
             Provider::SteamGridDb => key_state(keys.steamgriddb_key_file.as_deref()),
             Provider::Hasheous => match keys.hasheous_key_file.as_deref() {
                 None => {
@@ -296,6 +298,7 @@ fn key_file(context: &Context, mut args: Vec<String>) -> CliResult {
     };
     match provider {
         Provider::TheGamesDb => files.thegamesdb_key_file = path,
+        Provider::Igdb => files.igdb_key_file = path,
         Provider::SteamGridDb => files.steamgriddb_key_file = path,
         Provider::Hasheous => files.hasheous_key_file = path,
         other => return Err(format!("{} does not use a key file", other.label()).into()),
@@ -487,6 +490,10 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
         ProviderKey::load("TheGamesDB", key_files.thegamesdb_key_file.as_deref()),
         &context.root,
     );
+    let igdb = Igdb::new(
+        &transport,
+        ProviderKey::load("IGDB", key_files.igdb_key_file.as_deref()),
+    );
     let steamgriddb = SteamGridDb::new(
         &transport,
         ProviderKey::load("SteamGridDB", key_files.steamgriddb_key_file.as_deref()),
@@ -501,8 +508,14 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
             .ok()
         });
     let romm = RommCacheProvider::new(romm_cache.as_ref());
-    let providers: Vec<&dyn ScrapeProvider> =
-        vec![&hasheous, &thumbnails, &thegamesdb, &steamgriddb, &romm];
+    let providers: Vec<&dyn ScrapeProvider> = vec![
+        &hasheous,
+        &thumbnails,
+        &thegamesdb,
+        &igdb,
+        &steamgriddb,
+        &romm,
+    ];
     let downloader = AssetDownloader::new(&assets, &transport);
     let queue = DownloadQueue::new(&context.root);
     // A provider's rate-limit pause holds across batches and runs.
