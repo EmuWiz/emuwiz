@@ -225,6 +225,8 @@ fn when_the_rest_fails_the_shown_rows_stop_waiting_unverified_and_the_banner_say
     let mut app = fixture(&context);
     // A start: no library on screen yet (the fixture has one).
     app.loaded = false;
+    // It was read again by itself a few times already: now it is shown.
+    app.busy_rereads = 3;
     let (sender, receiver) = std::sync::mpsc::channel();
     app.backend.rx = receiver;
     let id = app.activity.queue_with(
