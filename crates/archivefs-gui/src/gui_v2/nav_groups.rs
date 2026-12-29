@@ -1247,6 +1247,7 @@ mod tests {
         for (id, name) in [
             ("duplicates", "Duplicates"),
             ("dat-catalogues", "DAT Catalogues"),
+            ("sources-providers", "Sources & Providers"),
             ("storage", "Storage"),
             ("import-export", "Import & Export"),
             ("repair", "Repair & Recovery"),
