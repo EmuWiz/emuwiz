@@ -745,7 +745,12 @@ pub fn preview_with(
     // One read of the library. Each candidate folder used to scan every row
     // again (a path prefix cannot use an index), once per folder.
     let started = std::time::Instant::now();
-    let all_games = database.all_folder_games()?;
+    let mut all_games = database.all_folder_games()?;
+    // Records left by a game folder the person removed are not games to
+    // confirm: their folders were listed as "cannot be reached now".
+    let every: Vec<&FolderGame> = all_games.iter().collect();
+    let old = crate::unsystemed_folders::old_records(database, store, &every)?;
+    all_games.retain(|game| !old.contains(&game.archive_id));
     log::info!(
         "confirmed folders: read {} games in {:?}",
         all_games.len(),

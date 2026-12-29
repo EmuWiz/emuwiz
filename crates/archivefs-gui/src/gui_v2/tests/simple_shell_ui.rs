@@ -2630,9 +2630,12 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
                 |context| app.show(context),
             );
             let layout = frame(&context, &mut app, size);
-            end_seen |= text_bounds(&layout, "680 game files that are really gone")
-                .iter()
-                .any(|rect| window.contains_rect(*rect));
+            end_seen |= text_bounds(
+                &layout,
+                "\u{2022} 13405 records of game folders you removed from EmuWiz",
+            )
+            .iter()
+            .any(|rect| window.contains_rect(*rect));
         }
         assert!(end_seen, "{size:?}: the end is not reached with the wheel");
         // A click outside reaches nothing and closes nothing.
