@@ -1442,7 +1442,7 @@ fn row(
                     });
                     let size = cover(ui, &row.source, &row.title, &platform);
                     if let Some(c) = &layout {
-                        cell(ui, c.current, |ui| current_name(ui, row, size));
+                        cell(ui, c.current, |ui| current_name(ui, row, size, &platform));
                         middle(ui, 28.0, neon::arrow);
                         if !collection && one_line(row, keep_title) {
                             middle(ui, c.new, |ui| new_name(ui, asks));
@@ -1463,7 +1463,7 @@ fn row(
                             middle(ui, MORE, |ui| more_button(ui, &row_facts(row, keep_title)));
                     } else {
                         ui.vertical(|ui| {
-                            current_name(ui, row, size);
+                            current_name(ui, row, size, &platform);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
                                 let (word, tone) = chip_of(
@@ -1614,7 +1614,18 @@ fn more_button(ui: &mut egui::Ui, facts: &[String]) -> bool {
         .clicked()
 }
 
-fn current_name(ui: &mut egui::Ui, row: &RuleRow, size: Option<u64>) {
+/// The size, and for a Switch file whether it is a base game, update or DLC.
+fn under_name(path: &std::path::Path, size: Option<u64>, platform: &str) -> Option<String> {
+    let kind = archivefs_core::dat::rom_organisation::switch_kind::kind_words(path, platform);
+    let words: Vec<String> = size
+        .map(size_words)
+        .into_iter()
+        .chain(kind.map(str::to_owned))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" \u{b7} "))
+}
+
+fn current_name(ui: &mut egui::Ui, row: &RuleRow, size: Option<u64>, platform: &str) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(&row.current)
@@ -1623,11 +1634,14 @@ fn current_name(ui: &mut egui::Ui, row: &RuleRow, size: Option<u64>) {
         )
         .wrap(),
     );
-    if let Some(size) = size {
-        ui.label(
-            egui::RichText::new(size_words(size))
-                .size(page_kit::SMALL)
-                .color(blue::DIM_TEXT),
+    if let Some(words) = under_name(&row.source, size, platform) {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(words)
+                    .size(page_kit::SMALL)
+                    .color(blue::DIM_TEXT),
+            )
+            .wrap(),
         );
     }
 }
@@ -1942,6 +1956,23 @@ mod offer_layout_tests {
             candidates: vec![candidate],
             preview: Err("Needs a choice.".into()),
         }
+    }
+
+    #[test]
+    fn a_switch_file_says_what_it_is_under_its_name() {
+        let under = |name: &str, platform: &str| {
+            under_name(&std::path::Path::new("/library").join(name), None, platform)
+        };
+        assert!(
+            under("Made Up Game [0100AAAAAAAA8800][v65536].nsp", "Switch")
+                .unwrap()
+                .starts_with("Update")
+        );
+        assert_eq!(
+            under("Made Up Game.nsp", "Switch").as_deref(),
+            Some("Kind not known from the name")
+        );
+        assert_eq!(under("Made Up Game.nsp", "PS4"), None);
     }
 
     /// A filter that does not fit goes to the next row whole: its words are

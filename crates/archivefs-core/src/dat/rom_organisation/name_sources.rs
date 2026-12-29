@@ -125,6 +125,14 @@ impl NameSource {
             }
         };
         let new = new.trim().to_owned();
+        // A rule over many games keeps a Switch update or DLC recognisable; a
+        // name typed for one game is used as it was typed.
+        let new =
+            if !matches!(self, Self::Typed(_)) && super::switch_kind::is_switch(input.platform) {
+                super::switch_kind::keep_kind(&stem, new)
+            } else {
+                new
+            };
         if new == stem {
             return Ok(None);
         }
@@ -1143,6 +1151,31 @@ mod tests {
             .propose(&input(Path::new(file), position))
             .unwrap()
             .map(|c| c.stem)
+    }
+
+    #[test]
+    fn a_rule_keeps_a_switch_update_apart_from_its_base_game() {
+        let named = |source: &NameSource, file: &str, platform: &str| {
+            source
+                .propose(&NameInput {
+                    platform,
+                    ..input(Path::new(file), 1)
+                })
+                .unwrap()
+                .map(|candidate| candidate.stem)
+        };
+        let title = NameSource::Template("{title}".into());
+        let base = "My Title x [0100AAAAAAAA8000][v0].nsp";
+        let update = "My Title x [0100AAAAAAAA8800][v65536].nsp";
+        assert_eq!(named(&title, base, "Switch").as_deref(), Some("My Title"));
+        assert_eq!(
+            named(&title, update, "Switch").as_deref(),
+            Some("My Title [0100AAAAAAAA8800] [v65536]")
+        );
+        // Another system, and a name typed for this one game, are left alone.
+        assert_eq!(named(&title, update, "SNES").as_deref(), Some("My Title"));
+        let typed = NameSource::Typed("Typed".into());
+        assert_eq!(named(&typed, update, "Switch").as_deref(), Some("Typed"));
     }
 
     /// A game whose file already carries its exact catalogue name has nothing
