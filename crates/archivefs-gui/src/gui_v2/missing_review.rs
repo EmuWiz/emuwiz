@@ -383,7 +383,7 @@ impl App {
         }
         let known: Vec<SuddenLoss> = losses
             .iter()
-            .filter(|loss| loss.place != archivefs_core::LossPlace::NotAnswered)
+            .filter(|loss| loss.place != archivefs_core::catalogue_health::LossPlace::NotAnswered)
             .cloned()
             .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
