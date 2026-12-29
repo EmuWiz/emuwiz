@@ -172,6 +172,8 @@ impl App {
     }
 
     pub(super) fn retry_library_load(&mut self) {
+        // A person's try starts the count of automatic re-reads again.
+        self.busy_rereads = 0;
         // `load` already refuses to queue a second job while one is running.
         self.load(false);
     }

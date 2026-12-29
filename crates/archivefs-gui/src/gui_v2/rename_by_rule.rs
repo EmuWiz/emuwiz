@@ -525,7 +525,7 @@ pub(super) enum RuleKind {
 
 /// Which rows of the preview are listed. Drawing only: Apply always covers
 /// every ready game that was not taken out, whatever is listed.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub(super) enum RowFilter {
     #[default]
     All,
@@ -560,28 +560,59 @@ pub(super) enum RowFilter {
 /// The catalogue name this row would take is already the file name of
 /// another game on the page, which itself already has that name (needs no
 /// change): a second copy of the same game, not a game to review.
+#[cfg(test)]
 pub(super) fn second_copy(state: &RuleState, row: &RuleRow) -> bool {
-    let Err(why) = &row.preview else {
+    let Some((dest, file)) = second_copy_destination(row) else {
         return false;
+    };
+    state
+        .rows
+        .iter()
+        .any(|other| other.source == dest && other.current == file && unchanged(other))
+}
+
+/// The games that need no change, by place: what a second copy's destination
+/// is looked up in. Made once for a count or a list, never once per row: a
+/// system with tens of thousands of named games would otherwise look through
+/// every row for every row, on each frame.
+pub(super) fn unchanged_by_place(
+    rows: &[RuleRow],
+) -> std::collections::HashMap<&std::path::Path, &str> {
+    rows.iter()
+        .filter(|row| unchanged(row))
+        .map(|row| (row.source.as_path(), row.current.as_str()))
+        .collect()
+}
+
+/// [`second_copy`] against [`unchanged_by_place`].
+pub(super) fn second_copy_in(
+    unchanged_rows: &std::collections::HashMap<&std::path::Path, &str>,
+    row: &RuleRow,
+) -> bool {
+    second_copy_destination(row).is_some_and(|(dest, file)| {
+        unchanged_rows
+            .get(dest.as_path())
+            .is_some_and(|current| *current == file)
+    })
+}
+
+/// Where this row's catalogue name would go, when its rename is only refused
+/// because that place is taken: the place and the file name. `None` for any
+/// other row. Reads only this row.
+fn second_copy_destination(row: &RuleRow) -> Option<(std::path::PathBuf, String)> {
+    let Err(why) = &row.preview else {
+        return None;
     };
     if !why.contains("the destination already exists") || !from_catalogue(row) {
-        return false;
+        return None;
     }
-    let Some(name) = row.proposed.as_ref() else {
-        return false;
-    };
+    let name = row.proposed.as_ref()?;
     let file = match row.source.extension().and_then(|e| e.to_str()) {
         Some(ext) => format!("{}.{ext}", name.stem),
         None => name.stem.clone(),
     };
-    let Some(dest) = row.source.parent().map(|dir| dir.join(&file)) else {
-        return false;
-    };
-    dest != row.source
-        && state
-            .rows
-            .iter()
-            .any(|other| other.source == dest && other.current == file && unchanged(other))
+    let dest = row.source.parent().map(|dir| dir.join(&file))?;
+    (dest != row.source).then_some((dest, file))
 }
 
 /// The games shown (system and filter) that a check can still help: not
@@ -626,6 +657,8 @@ pub(super) type CoverPainter<'a> =
 
 #[derive(Default)]
 pub(super) struct RuleState {
+    /// Whole-list answers drawn every frame, kept for a moment on a long list.
+    memo: std::cell::RefCell<frame_memo::FrameMemo>,
     /// Names suggested for games no catalogue verified, and the ones turned
     /// down. Never identity, never saved.
     suggestions: suggestions::Suggestions,
@@ -757,6 +790,9 @@ pub(super) struct RuleState {
     >,
     /// The games of the preview on show, to rebuild it when it has expired.
     last_games: Vec<RuleGame>,
+    /// When the running preview began, and when it was last said to be quiet.
+    preview_began: Option<std::time::Instant>,
+    preview_quiet_said: Option<std::time::Instant>,
     /// Set while an expired preview is rebuilt for Apply: what it looked like.
     revalidating: Option<u64>,
     applying: Option<Receiver<Vec<AppliedRow>>>,
@@ -944,6 +980,9 @@ impl RuleState {
         self.confirming = false;
         let (sender, receiver) = std::sync::mpsc::channel();
         self.last_games = games.clone();
+        self.preview_began = Some(std::time::Instant::now());
+        self.preview_quiet_said = None;
+        log::info!("rename preview: started: {} games", games.len());
         self.platforms = games
             .iter()
             .map(|game| (game.path.clone(), game.platform.clone()))
@@ -1114,7 +1153,51 @@ impl RuleState {
                     Err(TryRecvError::Empty) => break,
                 }
             }
+            if !finished
+                && let Some(began) = self.preview_began
+                && began.elapsed() >= std::time::Duration::from_secs(30)
+                && self
+                    .preview_quiet_said
+                    .is_none_or(|said| said.elapsed() >= std::time::Duration::from_secs(30))
+            {
+                // Said every half minute while it runs: how far it is, and the
+                // last game it answered for, so a long preview is never silent.
+                self.preview_quiet_said = Some(std::time::Instant::now());
+                log::info!(
+                    "rename preview: running for {:.0} s: {} of {} games answered; last: {}",
+                    began.elapsed().as_secs_f32(),
+                    self.rows.len(),
+                    self.total,
+                    self.rows.last().map_or(String::from("none yet"), |row| row
+                        .source
+                        .display()
+                        .to_string())
+                );
+            }
             if finished {
+                if let Some(began) = self.preview_began.take() {
+                    // The exact games that got no answer, when some did not.
+                    let answered: std::collections::HashSet<&std::path::Path> =
+                        self.rows.iter().map(|row| row.source.as_path()).collect();
+                    let lacking: Vec<String> = self
+                        .last_games
+                        .iter()
+                        .filter(|game| !answered.contains(game.path.as_path()))
+                        .take(3)
+                        .map(|game| game.path.display().to_string())
+                        .collect();
+                    log::info!(
+                        "rename preview: finished in {:.1} s: {} of {} games answered{}",
+                        began.elapsed().as_secs_f32(),
+                        self.rows.len(),
+                        self.total,
+                        if lacking.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; no answer for: {}", lacking.join(" | "))
+                        }
+                    );
+                }
                 let cancelled = self
                     .control
                     .as_ref()
@@ -1593,6 +1676,13 @@ impl RuleState {
 
     /// The rows the two filters leave on show.
     fn listed(&self) -> Vec<usize> {
+        let name = format!("listed:{:?}:{}", self.filter, self.system);
+        self.memoised(name, || self.listed_now())
+    }
+
+    fn listed_now(&self) -> Vec<usize> {
+        let unchanged_rows =
+            (self.filter == RowFilter::SecondCopy).then(|| unchanged_by_place(&self.rows));
         self.rows
             .iter()
             .enumerate()
@@ -1614,7 +1704,9 @@ impl RuleState {
                         RowFilter::NoMatch | RowFilter::NotChecked => {
                             check_pill(self, row, self.filter)
                         }
-                        RowFilter::SecondCopy => second_copy(self, row),
+                        RowFilter::SecondCopy => unchanged_rows
+                            .as_ref()
+                            .is_some_and(|index| second_copy_in(index, row)),
                     }
             })
             .map(|(index, _)| index)
@@ -1630,6 +1722,9 @@ impl RuleState {
     }
 
     pub fn ready_count(&self) -> usize {
+        if self.excluded.is_empty() {
+            return self.rows.iter().filter(|row| row.preview.is_ok()).count();
+        }
         self.rows
             .iter()
             .filter(|row| row.preview.is_ok() && !self.excluded.contains(&row.source))
@@ -2429,6 +2524,7 @@ impl super::App {
 
 mod catalogue_route;
 mod check_games;
+mod frame_memo;
 pub(in crate::gui_v2) mod other_system;
 mod permissions;
 mod refresh;
@@ -5260,6 +5356,109 @@ mod second_copy_tests {
             .map(|row| row.current.clone())
             .collect();
         assert_eq!(copies, ["3D Tanx (Europe).zip"]);
+    }
+
+    /// A system of tens of thousands of games, many of them second copies,
+    /// is counted and listed on every frame: looking through every row for
+    /// every row took minutes there. Same answers, in a moment.
+    #[test]
+    fn counting_and_listing_second_copies_does_not_look_through_every_row_for_each() {
+        let games = 20_000;
+        let mut rows = Vec::new();
+        for n in 0..games {
+            rows.push(row(
+                &format!("Game {n} (1984)(Acme).zip"),
+                NAME_UNCHANGED,
+                None,
+            ));
+            rows.push(row(
+                &format!("Game {n} (Europe).zip"),
+                TAKEN,
+                Some(&format!("Game {n} (1984)(Acme)")),
+            ));
+        }
+        let state = RuleState {
+            rows,
+            filter: RowFilter::SecondCopy,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let counted = view::count_for_tests(&state, RowFilter::SecondCopy);
+        let listed = state.listed().len();
+        assert_eq!((counted, listed), (games, games));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The page asks for every pill, the list and the advice on every frame. On
+    /// a long list those are worked out about once a second, not once per ask:
+    /// thirty asks in a frame look through the rows once.
+    #[test]
+    fn a_long_list_is_looked_through_once_for_many_asks_in_a_frame() {
+        let rows = (0..frame_memo::LONG_LIST + 100)
+            .map(|n| row(&format!("Game {n}.zip"), NAME_UNCHANGED, None))
+            .collect();
+        let state = RuleState {
+            rows,
+            filter: RowFilter::Unchanged,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            assert_eq!(state.listed().len(), frame_memo::LONG_LIST + 100);
+            assert_eq!(
+                view::count_for_tests(&state, RowFilter::Unchanged),
+                frame_memo::LONG_LIST + 100
+            );
+        }
+        assert_eq!(
+            state.worked_out(),
+            2,
+            "one look for the list, one for the pill"
+        );
+        // A short list is always answered fresh.
+        let short = RuleState {
+            rows: vec![row("A.zip", NAME_UNCHANGED, None)],
+            filter: RowFilter::Unchanged,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            short.listed();
+        }
+        assert_eq!(short.worked_out(), 0);
+    }
+
+    #[test]
+    fn the_indexed_answer_for_a_second_copy_is_the_single_row_answer() {
+        let rows = vec![
+            row("A (1984)(X).zip", NAME_UNCHANGED, None),
+            row("A (Europe).zip", TAKEN, Some("A (1984)(X)")),
+            row("B (Europe).zip", TAKEN, Some("B (1985)(Y)")),
+            row("C (Europe).zip", NAME_UNCHANGED, None),
+        ];
+        let state = RuleState {
+            rows,
+            ..Default::default()
+        };
+        let index = unchanged_by_place(&state.rows);
+        for row in &state.rows {
+            assert_eq!(
+                second_copy(&state, row),
+                second_copy_in(&index, row),
+                "{}",
+                row.current
+            );
+        }
+        assert_eq!(
+            state
+                .rows
+                .iter()
+                .filter(|row| second_copy_in(&index, row))
+                .count(),
+            1
+        );
     }
 }
 

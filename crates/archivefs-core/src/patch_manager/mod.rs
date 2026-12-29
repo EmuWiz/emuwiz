@@ -884,10 +884,11 @@ pub use n64_gameshark::{
     N64NormalizedOperation, N64ProjectionTarget, N64RomByteOrder, N64RomIdentity,
     decode_n64_gameshark, inspect_n64_rom_header, project_n64_cheat,
 };
+pub use openmsx_local::FLATPAK_APP_ID as OPENMSX_FLATPAK_APP_ID;
 pub use openmsx_local::{
     OpenMsxExecutable, OpenMsxInstallationType, OpenMsxProfile, OpenMsxProfileDiscovery,
     OpenMsxProfileDiscoveryRoots, OpenMsxReadinessEvidence, assess_openmsx_readiness,
-    discover_openmsx_profiles,
+    discover_openmsx_profiles, flatpak_launchers, is_flatpak_launcher,
 };
 pub use pcengine_cd_firmware::{
     KNOWN_SYSTEM_CARDS, KnownSystemCard, MAX_SYSTEM_CARD_BYTES, MAX_SYSTEM_CARD_CANDIDATES,

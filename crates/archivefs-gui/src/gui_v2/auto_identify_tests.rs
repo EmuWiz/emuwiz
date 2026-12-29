@@ -1683,3 +1683,50 @@ fn the_start_is_carrying_checks_over_until_its_count_has_reported() {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(!state.carrying_over());
 }
+
+/// Another page reloads the library again and again while a person works. A
+/// reload that finds the library files, the lists and the network opt-in as
+/// the last count saw them changes nothing the count or the plans read: it must
+/// not discard the count (a whole recount reads gigabytes) or the plans. A
+/// reload after something was written does.
+#[test]
+fn a_reload_that_finds_what_the_last_count_read_does_not_count_again() {
+    fn files() -> Option<u64> {
+        Some(COUNTED_FILES.load(Ordering::SeqCst))
+    }
+    static COUNTED_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5);
+    let mut state = State {
+        library_state: files,
+        ..State::default()
+    };
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never ended");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.counts_stale, "a finished count holds");
+    let loading = Frame {
+        loading: true,
+        ..ready()
+    };
+    let loaded = state.library_loaded;
+    // Two reloads in a row, nothing written in between: the count holds.
+    for step in 1..=2u32 {
+        let t = t0 + FIRST_DELAY * (50 * step);
+        state.tick(t, loading);
+        state.tick(t, ready());
+        assert!(!state.counts_stale, "reload {step} found the same files");
+        assert_eq!(state.library_loaded, loaded, "reload {step}");
+    }
+    // Something wrote to the library: now it is counted again.
+    COUNTED_FILES.store(6, Ordering::SeqCst);
+    let t = t0 + FIRST_DELAY * 200;
+    state.tick(t, loading);
+    state.tick(t, ready());
+    assert!(state.counts_stale);
+    assert_eq!(state.library_loaded, loaded + 1);
+}
