@@ -183,6 +183,9 @@ struct Saved {
     used_today: u32,
     unsuccessful_today: u32,
     paused_until: u64,
+    /// When an answer last came back readable and usable (Unix seconds).
+    #[serde(default)]
+    last_success: u64,
     /// Start times of requests in the last minute, ascending.
     recent: Vec<u64>,
 }
@@ -195,6 +198,7 @@ impl Saved {
             self.used_today = self.used_today.max(other.used_today);
             self.unsuccessful_today = self.unsuccessful_today.max(other.unsuccessful_today);
             self.paused_until = self.paused_until.max(other.paused_until);
+            self.last_success = self.last_success.max(other.last_success);
             self.recent.extend(other.recent);
             self.recent.sort_unstable();
             self.recent.dedup();
@@ -489,6 +493,26 @@ impl RequestLimiter {
 
     /// The person-present rule (CALIBURN's) calls this: while set, background
     /// requests are held and foreground ones are not.
+    /// An answer from `provider` was read and used (not just a 2xx): the
+    /// last-success time every status display shares.
+    pub fn note_success(&self, provider: Provider) {
+        let mut inner = self.shared.lock();
+        let now = inner.clock.now();
+        let entry = inner.entries.entry(provider).or_default();
+        entry.saved.last_success = entry.saved.last_success.max(now);
+        inner.save();
+    }
+
+    /// The last success this process knows of (in memory only; reads no file).
+    pub fn last_success_cached(&self, provider: Provider) -> Option<u64> {
+        self.shared
+            .lock()
+            .entries
+            .get(&provider)
+            .map(|entry| entry.saved.last_success)
+            .filter(|at| *at > 0)
+    }
+
     pub fn set_person_present(&self, present: bool) {
         self.shared.lock().person_present = present;
     }
@@ -757,6 +781,9 @@ pub fn note_screenscraper_answer(
     ) = result
     {
         RequestLimiter::shared_default().apply_screenscraper_quota(quota);
+    }
+    if result.is_ok() {
+        RequestLimiter::shared_default().note_success(Provider::ScreenScraper);
     }
 }
 

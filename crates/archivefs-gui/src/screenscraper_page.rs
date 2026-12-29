@@ -214,9 +214,8 @@ impl ScreenScraperPageState {
                     self.mark_unverified();
                     if self.edit_generation == 0 && !self.has_entered_credentials() {
                         let _ = self.set_loaded(record);
-                        self.storage_message = Some(
-                            "Credentials loaded from the selected storage. Connection not yet verified.",
-                        );
+                        self.storage_message =
+                            Some("Credentials loaded from the selected storage.");
                     } else {
                         self.unsaved_edits = true;
                         self.storage_message = Some(
@@ -360,7 +359,7 @@ impl ScreenScraperPageState {
                 self.storage_message = Some(if self.unsaved_edits {
                     "Credentials saved, but newer edits remain in this session only."
                 } else {
-                    "Credentials saved in the selected storage. Connection not yet verified."
+                    "Credentials saved in the selected storage."
                 });
             }
             Err(StoreError::PublishedUnverified) => {
@@ -516,6 +515,13 @@ impl ScreenScraperPageState {
     }
 
     pub(crate) fn poll(&mut self) {
+        // A search or quota fetch that succeeded elsewhere counts too. Not in
+        // unit tests: they must not touch the real settings folder.
+        #[cfg(not(test))]
+        self.adopt_success(
+            archivefs_core::metadata_engine::limiter::RequestLimiter::shared_default()
+                .last_success_cached(archivefs_core::metadata_aggregation::Provider::ScreenScraper),
+        );
         self.poll_storage();
         let Some(request) = self.request.take() else {
             return;
@@ -527,6 +533,26 @@ impl ScreenScraperPageState {
                 self.status = ScreenScraperUiStatus::TemporarilyUnavailable;
                 self.last_error = Some("The connection test ended unexpectedly.".into());
             }
+        }
+    }
+
+    /// An ordinary request (a search, a quota fetch) succeeded somewhere
+    /// else in the app: that proves the connection as much as the test
+    /// button does, so every place reads the same state.
+    pub(crate) fn adopt_success(&mut self, unix_seconds: Option<u64>) {
+        let Some(when) = unix_seconds else {
+            return;
+        };
+        if matches!(
+            self.status,
+            ScreenScraperUiStatus::ConfiguredNotVerified | ScreenScraperUiStatus::NotConfigured
+        ) && self
+            .last_success_unix_seconds
+            .is_none_or(|known| known < when)
+        {
+            self.status = ScreenScraperUiStatus::Ready;
+            self.last_success_unix_seconds = Some(when);
+            self.last_error = None;
         }
     }
 
@@ -1526,6 +1552,68 @@ mod tests {
         );
         saved.after_save();
         assert_eq!(saved.status(), ScreenScraperUiStatus::ConfiguredNotVerified);
+    }
+
+    #[test]
+    fn a_successful_request_after_credentials_were_loaded_or_saved_leaves_no_not_verified_text() {
+        // The order the owner met on the installed build: credentials come
+        // back from storage (or are saved), then an ordinary request succeeds.
+        // The storage notices used to say "Connection not yet verified" and
+        // were never cleared, so "Ready" sat beside them.
+        let stored = || StoredCredentials {
+            developer_id: "synthetic-id".into(),
+            developer_password: "synthetic-password".into(),
+            user_id: String::new(),
+            user_password: String::new(),
+        };
+        let mut loaded = ScreenScraperPageState::default();
+        loaded.finish_load(Ok(Some(stored())));
+        assert_eq!(
+            loaded.status(),
+            ScreenScraperUiStatus::ConfiguredNotVerified
+        );
+        let mut saved = ScreenScraperPageState::default();
+        saved.finish_save(Ok(()), 0);
+        for mut state in [loaded, saved] {
+            state.finish_request(Ok(LookupOutcome::NoResult { quota: None }));
+            assert_eq!(state.status(), ScreenScraperUiStatus::Ready);
+            let output = render(&mut state);
+            assert!(rendered_text_contains(&output, "Ready"));
+            for wording in ["not verified", "not yet verified", "has not been verified"] {
+                assert!(
+                    !rendered_text_contains(&output, wording),
+                    "the panel still says {wording:?}"
+                );
+            }
+            assert!(!state.status_text().contains("not verified"));
+        }
+    }
+
+    #[test]
+    fn an_ordinary_request_that_succeeded_elsewhere_updates_every_place_at_once() {
+        let mut state = ScreenScraperPageState::default();
+        state.finish_load(Ok(Some(StoredCredentials {
+            developer_id: "synthetic-id".into(),
+            developer_password: "synthetic-password".into(),
+            user_id: String::new(),
+            user_password: String::new(),
+        })));
+        assert_eq!(state.status(), ScreenScraperUiStatus::ConfiguredNotVerified);
+        // The single-game search succeeded; the settings page was not asked.
+        state.adopt_success(Some(1_798_420_680));
+        assert_eq!(state.status(), ScreenScraperUiStatus::Ready);
+        assert!(state.status_text().starts_with("Ready"));
+        assert!(state.last_success_text().is_some());
+        // An older success never replaces a newer one, and nothing is
+        // adopted over a problem being shown.
+        state.adopt_success(Some(1_000));
+        assert_eq!(state.last_success_unix_seconds(), Some(1_798_420_680));
+        let mut failing = ScreenScraperPageState {
+            status: ScreenScraperUiStatus::AuthenticationError,
+            ..Default::default()
+        };
+        failing.adopt_success(Some(1_798_420_680));
+        assert_eq!(failing.status(), ScreenScraperUiStatus::AuthenticationError);
     }
 
     #[test]

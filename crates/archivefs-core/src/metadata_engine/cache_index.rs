@@ -94,6 +94,11 @@ pub struct CacheEntry {
     pub sha256: String,
     pub bytes: u64,
     pub origin: AssetSource,
+    /// A later line that takes the entry out of the index (the file itself
+    /// is only ever removed by [`AssetCache::remove`], and only when the
+    /// cache downloaded it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// A local picture to record by reference.
@@ -122,6 +127,9 @@ impl IndexMemo {
             .entry((entry.key.clone(), entry.kind))
             .or_default();
         slot.retain(|old| !(old.region == entry.region && old.provider == entry.provider));
+        if entry.removed {
+            return;
+        }
         if entry.origin == AssetSource::Downloaded {
             self.by_hash
                 .insert(entry.sha256.clone(), entry.path.clone());
@@ -345,12 +353,17 @@ impl AssetCache {
             sha256,
             bytes,
             origin: AssetSource::LocalReference,
+            removed: false,
         })
     }
 
     /// Records a finished download. If the same bytes are already stored
     /// elsewhere in the cache, `path` becomes a hard link to that file, so
-    /// the picture is kept once.
+    /// the picture is kept once. Links are made only between files the cache
+    /// itself downloaded, inside the cache folder; a picture adopted by
+    /// reference is never linked to or from. A link needs one filesystem: if
+    /// the two files are on different ones (or the link cannot be made), the
+    /// new file simply stays as its own copy.
     pub fn record_download(
         &self,
         key: &GameKey,
@@ -362,10 +375,15 @@ impl AssetCache {
         if !is_regular_file(path) {
             return Err("the downloaded picture is not a regular file".to_string());
         }
+        if !path.starts_with(self.root()) {
+            // Links are only ever made between the cache's own files.
+            return Err("the picture is not inside the artwork cache".to_string());
+        }
         let (sha256, bytes) = hash_file(path)?;
         let stored = self.with_memo(|memo| memo.by_hash.get(&sha256).cloned())?;
         if let Some(stored) = stored
             && stored != path
+            && stored.starts_with(self.root())
             && is_regular_file(&stored)
             && hash_file(&stored).is_ok_and(|(other, _)| other == sha256)
         {
@@ -388,9 +406,26 @@ impl AssetCache {
             sha256,
             bytes,
             origin: AssetSource::Downloaded,
+            removed: false,
         };
         self.append(vec![entry.clone()])?;
         Ok(entry)
+    }
+
+    /// Removes an entry from the cache. A file the cache downloaded (inside
+    /// the cache folder) is deleted; a picture adopted by reference is only
+    /// forgotten, and its file is never touched.
+    pub fn remove(&self, entry: &CacheEntry) -> Result<(), String> {
+        if entry.origin == AssetSource::Downloaded
+            && entry.path.starts_with(self.root())
+            && is_regular_file(&entry.path)
+        {
+            std::fs::remove_file(&entry.path)
+                .map_err(|_| "the picture could not be removed".to_string())?;
+        }
+        let mut tombstone = entry.clone();
+        tombstone.removed = true;
+        self.append(vec![tombstone])
     }
 
     /// The best stored picture for a game and kind that is still on disk:
@@ -738,6 +773,128 @@ mod tests {
                 .unwrap()
                 .path,
             picture
+        );
+    }
+
+    #[test]
+    fn links_are_only_made_between_the_caches_own_files_and_an_adopted_original_is_never_touched() {
+        use std::os::unix::fs::MetadataExt;
+        let engine = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cache = AssetCache::new(engine.path());
+        // A front-end picture adopted by reference.
+        let original = outside.path().join("media/covers/Game.png");
+        write(&original, &png(7));
+        cache
+            .adopt_local(local(
+                "a",
+                AssetKind::CoverFront,
+                Provider::EsDe,
+                original.clone(),
+            ))
+            .unwrap();
+        // The same bytes downloaded into the cache: its own file, no link.
+        let downloaded = cache.root().join("steamgriddb/aa/one.png");
+        write(&downloaded, &png(7));
+        cache
+            .record_download(
+                &key("b"),
+                AssetKind::CoverFront,
+                None,
+                Provider::SteamGridDb,
+                &downloaded,
+            )
+            .unwrap();
+        assert_ne!(
+            std::fs::metadata(&original).unwrap().ino(),
+            std::fs::metadata(&downloaded).unwrap().ino()
+        );
+        assert_eq!(std::fs::metadata(&original).unwrap().nlink(), 1);
+        // A picture outside the cache is refused, never linked.
+        let stray = outside.path().join("stray.png");
+        write(&stray, &png(7));
+        assert!(
+            cache
+                .record_download(
+                    &key("c"),
+                    AssetKind::CoverFront,
+                    None,
+                    Provider::SteamGridDb,
+                    &stray
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::metadata(&stray).unwrap().nlink(), 1);
+    }
+
+    #[test]
+    fn removing_entries_deletes_only_what_the_cache_downloaded() {
+        let engine = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cache = AssetCache::new(engine.path());
+        let original = outside.path().join("Game.png");
+        write(&original, &png(1));
+        let adopted = cache
+            .adopt_local(local(
+                "a",
+                AssetKind::Logo,
+                Provider::Local,
+                original.clone(),
+            ))
+            .unwrap();
+        cache.remove(&adopted).unwrap();
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            png(1),
+            "the original is untouched"
+        );
+        assert!(
+            cache
+                .get(&key("a"), AssetKind::Logo, &[], &[Provider::Local])
+                .is_none()
+        );
+        // A download is deleted; an identical linked copy stays readable.
+        let first = cache.root().join("p/aa/one.png");
+        let second = cache.root().join("q/bb/two.png");
+        write(&first, &png(2));
+        write(&second, &png(2));
+        let one = cache
+            .record_download(
+                &key("b"),
+                AssetKind::CoverFront,
+                None,
+                Provider::SteamGridDb,
+                &first,
+            )
+            .unwrap();
+        cache
+            .record_download(
+                &key("c"),
+                AssetKind::CoverFront,
+                None,
+                Provider::TheGamesDb,
+                &second,
+            )
+            .unwrap();
+        cache.remove(&one).unwrap();
+        assert!(!first.exists());
+        assert_eq!(std::fs::read(&second).unwrap(), png(2));
+        assert!(
+            cache
+                .get(&key("b"), AssetKind::CoverFront, &[], &[])
+                .is_none()
+        );
+        // The removal survives a restart.
+        let restarted = AssetCache::new(engine.path());
+        assert!(
+            restarted
+                .get(&key("b"), AssetKind::CoverFront, &[], &[])
+                .is_none()
+        );
+        assert!(
+            restarted
+                .get(&key("c"), AssetKind::CoverFront, &[], &[])
+                .is_some()
         );
     }
 
