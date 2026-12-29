@@ -707,6 +707,9 @@ pub fn hash_file_allowing(
         });
     }
 
+    // A big file read to its end has nothing more to give the page cache: its
+    // pages go, so reading discs does not push the window's own memory out.
+    drop_cached_pages(&reader, total);
     // If the file changed underneath us the digests describe neither version, so
     // nothing is reported.
     let after = FileFingerprint::observe(path).ok_or(HashRefusal::ChangedWhileReading)?;
@@ -753,6 +756,42 @@ thread_local! {
     /// replace the path inside that window.
     static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Files at least this big are dropped from the page cache once read.
+const DROP_PAGES_FROM: u64 = 64 * 1024 * 1024;
+
+/// Tells the kernel the pages of `file`, read completely, are not wanted
+/// again (only clean pages go; nothing is written). `read` is how much was
+/// read: small files stay cached. Best effort: a refusal changes nothing.
+pub fn drop_cached_pages(file: &std::fs::File, read: u64) {
+    if read < DROP_PAGES_FROM {
+        return;
+    }
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain advice call on a descriptor this function borrows.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(test)]
+mod drop_pages_tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    #[test]
+    fn dropping_pages_after_a_read_leaves_the_file_and_its_hash_as_they_were() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[9_u8; 4096]).unwrap();
+        file.flush().unwrap();
+        drop_cached_pages(&file, 1);
+        drop_cached_pages(&file, DROP_PAGES_FROM);
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut back = Vec::new();
+        file.read_to_end(&mut back).unwrap();
+        assert_eq!(back, vec![9_u8; 4096]);
+    }
 }
 
 /// Returns a cached result, or computes and caches one.

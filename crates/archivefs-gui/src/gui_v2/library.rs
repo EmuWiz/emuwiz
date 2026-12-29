@@ -609,7 +609,7 @@ impl Game {
     pub fn storage_silent(&self) -> bool {
         matches!(
             self.storage,
-            Some(FolderState::NotResponding | FolderState::Uncertain)
+            Some(FolderState::NotResponding | FolderState::Busy | FolderState::Uncertain)
         )
     }
     /// Not there now, but no scan has confirmed it gone: its storage is away,
@@ -638,6 +638,7 @@ impl Game {
         match self.storage {
             Some(FolderState::Away) => Some("Storage not connected"),
             Some(FolderState::NotResponding) => Some("Storage not responding"),
+            Some(FolderState::Busy) => Some("Storage busy"),
             Some(FolderState::NotConfirmed) if self.unavailable() => Some("Storage not confirmed"),
             Some(FolderState::Uncertain) => Some("Storage cannot be checked"),
             Some(FolderState::NoPermission) => Some("No permission to read this folder"),

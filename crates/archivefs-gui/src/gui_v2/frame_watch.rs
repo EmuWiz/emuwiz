@@ -11,6 +11,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// What the window thread waits for just now, when it has to wait for a lock
+/// another thread holds: the name and since when. Read by the frame watch so
+/// a slow frame says which one.
+static WAITING_FOR: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
+
+/// Locks `mutex` on the window thread; if another thread holds it, the wait is
+/// named for the frame watch until the lock is taken.
+pub(super) fn lock_named<'a, T>(
+    mutex: &'a Mutex<T>,
+    name: &'static str,
+) -> std::sync::LockResult<std::sync::MutexGuard<'a, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Err(poisoned),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            *lock(&WAITING_FOR) = Some((name, Instant::now()));
+            let guard = mutex.lock();
+            *lock(&WAITING_FOR) = None;
+            guard
+        }
+    }
+}
+
+fn waiting_for_now() -> String {
+    lock(&WAITING_FOR).map_or(String::new(), |(name, since)| {
+        format!(
+            " Waiting for the lock of {name} for {} s.",
+            since.elapsed().as_secs()
+        )
+    })
+}
+
 /// A frame slower than this is reported.
 const STALL: Duration = Duration::from_secs(3);
 const SAMPLE: Duration = Duration::from_millis(500);
@@ -134,7 +166,7 @@ impl FrameWatch {
                     out(format!(
                         "the window has not drawn for {} s. Page: {}. Last action: {action}. \
                          Drawing thread since {} s ago: read {} MB, used {} CPU ticks, \
-                         waiting in {}.",
+                         waiting in {}.{}",
                         started.elapsed().as_secs(),
                         frame.page,
                         before.1.elapsed().as_secs(),
@@ -145,6 +177,7 @@ impl FrameWatch {
                         } else {
                             &waiting
                         },
+                        waiting_for_now(),
                     ));
                 }
             });
@@ -212,6 +245,27 @@ mod tests {
             Arc::new(move |line| lock(&kept).push(line)),
         );
         (watch, lines)
+    }
+
+    #[test]
+    fn a_wait_for_a_lock_another_thread_holds_is_named_while_it_lasts_and_not_after() {
+        let mutex = Arc::new(Mutex::new(0_u8));
+        assert_eq!(waiting_for_now(), "", "nothing awaited");
+        let held = mutex.lock().unwrap();
+        let waiter = {
+            let mutex = mutex.clone();
+            std::thread::spawn(move || {
+                let _held = lock_named(&mutex, "the test lock");
+            })
+        };
+        let began = Instant::now();
+        while !waiting_for_now().contains("the test lock") {
+            assert!(began.elapsed() < Duration::from_secs(5), "never named");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held);
+        waiter.join().unwrap();
+        assert_eq!(waiting_for_now(), "", "named no longer once it is taken");
     }
 
     #[test]

@@ -453,7 +453,8 @@ impl State {
         Some(self.count_plans.then(|| {
             self.planning_counts += 1;
             let plans = self.plans();
-            let generation = plans.lock().map_or(0, |plans| plans.generation);
+            let generation = super::frame_watch::lock_named(&plans, "the kept plans")
+                .map_or(0, |plans| plans.generation);
             (plans, generation)
         }))
     }
@@ -491,7 +492,7 @@ impl State {
 
     /// The next pass plans afresh.
     pub(super) fn forget_plans(&self) {
-        if let Ok(mut kept) = self.plans.lock() {
+        if let Ok(mut kept) = super::frame_watch::lock_named(&self.plans, "the kept plans") {
             kept.plans = None;
             kept.counted = None;
             kept.generation = kept.generation.wrapping_add(1);
@@ -947,7 +948,7 @@ impl State {
 
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
         self.enabled = enabled;
-        if let Ok(mut kept) = self.plans.lock() {
+        if let Ok(mut kept) = super::frame_watch::lock_named(&self.plans, "the kept plans") {
             kept.counted_unwanted = !enabled;
             if !enabled {
                 kept.counted = None;
@@ -1862,6 +1863,14 @@ impl super::App {
             self.auto_identify
                 .look_for_game(now, archivefs_core::dat::gaming_guard::gaming_activity);
         }
+        // One signal for the whole pass: someone is at the window (input in
+        // the last 20 s, a page or system loading, work they started).
+        archivefs_core::dat::auto_identify::set_person_present(
+            !cfg!(test)
+                && (super::free_later::input_within(std::time::Duration::from_secs(20))
+                    || self.load_job.is_some()
+                    || self.person_is_working()),
+        );
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
