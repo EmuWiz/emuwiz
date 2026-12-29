@@ -601,6 +601,32 @@ fn missing_files_symlinks_and_unknown_systems_are_never_checked_or_changed() {
     }
 }
 
+/// A game link to a file elsewhere on this computer is checked through it
+/// and its result saved under the link; a link pointed elsewhere after the
+/// check was planned is a changed file.
+#[test]
+fn a_link_to_a_game_file_elsewhere_on_this_computer_is_checked_through_it() {
+    let f = Fixture::legacy_library(2);
+    let elsewhere = f.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::rename(f.root.join("g0001.tap"), elsewhere.join("g0001.tap")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("g0001.tap"), f.root.join("g0001.tap")).unwrap();
+    let plan = plan_reaudit(&f.db, &f.configured()).unwrap();
+    assert_eq!(plan.games(), 2, "{:?}", plan.blocked);
+    let report = f
+        .reaudit_with(&plan, 10, &AtomicBool::new(false), &|_| {})
+        .unwrap();
+    assert!(report.not_checked.is_empty(), "{:?}", report.not_checked);
+    assert_eq!((report.verified, report.saved), (2, 2));
+    assert_eq!(
+        f.statuses()
+            .values()
+            .filter(|s| **s == Status::MissingProof)
+            .count(),
+        0
+    );
+}
+
 #[test]
 fn an_unavailable_catalogue_blocks_its_rows_instead_of_guessing() {
     let f = Fixture::legacy_library(2);

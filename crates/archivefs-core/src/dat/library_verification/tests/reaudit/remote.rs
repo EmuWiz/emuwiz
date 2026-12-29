@@ -820,3 +820,27 @@ fn a_real_ratarmount_collection_of_a_local_archive_is_checked() {
     assert_eq!(totals.verified, 3);
     assert_eq!(std::fs::read(&archive).unwrap(), before);
 }
+
+/// A game link into remote storage is never followed there by a check of
+/// many games, even with remote storage included, and names its target.
+#[test]
+fn a_link_into_remote_storage_is_not_read_and_names_its_target() {
+    let w = World::new(false).unwrap();
+    let target = w.remote.join("other.tap");
+    std::fs::write(&target, body(7)).unwrap();
+    let link = w.f.root.join("link.tap");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    w.f.add(4, "link.tap", None, Some("ZX Spectrum"));
+    let preview = w.preview_scoped(true, true);
+    let excluded = preview
+        .exclusions
+        .iter()
+        .find(|e| e.path == link)
+        .expect("the link is listed");
+    assert!(
+        excluded.reason.contains(&target.display().to_string()),
+        "{}",
+        excluded.reason
+    );
+    assert!(!preview.eligible_paths().any(|p| p == link));
+}
