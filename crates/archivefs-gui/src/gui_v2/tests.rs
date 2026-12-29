@@ -3116,6 +3116,12 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     let mut app = fixture(&context);
     app.library = Arc::new(Library::new(vec![archive(1, "Pac-Man", Some("Arcade"))]));
     app.router.current = Route::Section(Section::Check);
+    // The registry is read in a worker, never in the frame; the answer a worker would bring for a
+    // fixture with no MAME catalogue is given directly so the frame is the same every time.
+    app.identify_games.arcade = Some((
+        std::time::Instant::now(),
+        crate::dat_sources_page::simple::ArcadeSetupState::NoCatalogue,
+    ));
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
     assert!(strings.iter().any(|value| value.contains("Identify Games")));
     // No MAME catalogue is registered in this fixture, so the page must not

@@ -50,7 +50,7 @@ pub(super) struct State {
     first_counts: Option<FirstCounts>,
     /// The arcade card's state, read in a worker and kept ten seconds: it is built from
     /// the whole DAT registry page, which the card used to rebuild in the frame.
-    arcade: Option<(std::time::Instant, ArcadeSetupState)>,
+    pub(super) arcade: Option<(std::time::Instant, ArcadeSetupState)>,
     /// The worker reading it now.
     arcade_job: Option<std::sync::mpsc::Receiver<ArcadeSetupState>>,
     rows: Option<(Made, String, Rows)>,
