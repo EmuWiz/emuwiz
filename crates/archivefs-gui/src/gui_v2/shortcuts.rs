@@ -303,6 +303,7 @@ impl App {
         self.confirm_scan
             || self.setup_actions.confirm.is_some()
             || self.repair_confirm
+            || self.duplicate_review.bulk.confirming()
             || self.undo_confirm.is_some()
             || self.history_view.confirm_undo.is_some()
             || self.missing.confirm
@@ -318,6 +319,7 @@ impl App {
             context.data_mut(|data| data.remove::<bool>(opened));
         }
         self.repair_confirm = false;
+        self.duplicate_review.bulk.cancel(context);
         self.undo_confirm = None;
         if let Some(id) = self.history_view.confirm_undo.take() {
             let opened = egui::Id::new(("v2_history_undo_opened", id));
