@@ -4049,12 +4049,8 @@ impl App {
             Some(super::hasheous_check::Request::Cancel) => self.hasheous_check.cancel(game),
             None => {}
         }
-        // RetroAchievements: only an explicit click contacts the service.
-        ui.add_space(theme::SPACE_MD);
-        ui.label(theme::section_title("Achievements"));
-        self.retroachievements.show(ui, game);
-        // Everything below is reference material, closed by default and
-        // always last so it never pushes the useful parts down.
+        // Reference material, closed by default, after the useful parts so it
+        // never pushes them down.
         if super::dreamcast_ipbin::applies(game)
             || super::wiiu_disc::applies(game)
             || super::saturn_manifest::applies(game)
@@ -4072,6 +4068,11 @@ impl App {
                 });
             self.open_patched_copy(ui.ctx());
         }
+        // RetroAchievements: only an explicit click contacts the service.
+        // After the page's own evidence, whose last lines it would push down.
+        ui.add_space(theme::SPACE_MD);
+        ui.label(theme::section_title("Achievements"));
+        self.retroachievements.show(ui, game);
         // Closed by default and last, so it never moves anything above it.
         self.show_game_doctor(ui, game);
     }
