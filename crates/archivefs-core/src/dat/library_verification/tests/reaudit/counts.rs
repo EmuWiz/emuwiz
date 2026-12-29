@@ -544,3 +544,49 @@ fn a_current_not_listed_answer_reads_as_checked_and_never_as_waiting_for_a_check
     assert!(!reason.contains("not been checked"), "{reason}");
     assert_ne!(reason, NO_VERIFIED_NAME);
 }
+
+/// A Switch update and a DLC are in the list but not in the total or any part:
+/// the parts still add up to the games, and the left-out ones are counted.
+#[test]
+fn switch_updates_and_dlc_are_left_out_of_the_total_and_counted_apart() {
+    let f = library();
+    f.add(
+        6,
+        "Super Game [0100ABCD01234000][v0].nsp",
+        Some(b"base"),
+        Some("Nintendo Switch"),
+    );
+    f.add(
+        7,
+        "Super Game [0100ABCD01234800][v65536].nsp",
+        Some(b"update"),
+        Some("Nintendo Switch"),
+    );
+    f.add(
+        8,
+        "Super Game [0100ABCD01235001][v0].nsp",
+        Some(b"dlc"),
+        Some("Nintendo Switch"),
+    );
+    f.add(
+        9,
+        "Other Game.nsp",
+        Some(b"no id, kind not known"),
+        Some("Nintendo Switch"),
+    );
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.updates_and_dlc, 2);
+    assert_eq!(
+        c.all.current_games,
+        5 + 2,
+        "the base game and the unknown one count"
+    );
+    let said = crate::dat::workflow_status::GameCounts::from_collection(&c);
+    assert_eq!(said.updates_and_dlc, 2);
+    assert_eq!(said.games, 7);
+    assert!(
+        c.states.contains_key(&7) && c.states.contains_key(&8),
+        "rows keep their state"
+    );
+}

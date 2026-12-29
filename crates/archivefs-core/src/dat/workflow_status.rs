@@ -207,6 +207,8 @@ pub struct GameCounts {
     /// Of `games`: installed by an emulator itself, which no catalogue lists.
     /// The other games are each in one of the parts that follow.
     pub installed: usize,
+    /// Switch updates and DLC: listed, but in none of the numbers here.
+    pub updates_and_dlc: usize,
     /// A catalogue lists exactly this file, and it is unchanged since.
     pub verified: usize,
     /// The same, on storage that cannot show whether the file changed since.
@@ -303,6 +305,7 @@ impl GameCounts {
             // in none of the parts shown beside it.
             games: all.current_games.saturating_sub(all.file_moved) + counts.installed_games,
             installed: counts.installed_games,
+            updates_and_dlc: counts.updates_and_dlc,
             verified: all.verified.saturating_sub(all.verified_unconfirmed),
             matched_before: all.verified_unconfirmed,
             arcade_sets: all.arcade_sets_checked,
