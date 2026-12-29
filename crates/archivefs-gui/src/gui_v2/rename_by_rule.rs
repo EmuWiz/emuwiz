@@ -563,19 +563,41 @@ pub(super) enum RowFilter {
 /// The reasons the rows that cannot be renamed give, counted, for the log:
 /// one line per reason (its first words, numbers and names left out), most
 /// common first. Only counts and words of the program itself, never a path.
+/// A reason as the log counts it: the words of the program, with every path
+/// and number masked and a game's own name left out, so equal reasons count as
+/// one. The planner's reason after "cannot be done:" is kept.
+fn reason_key(why: &str) -> String {
+    let cut = why
+        .split(" Nothing was changed")
+        .next()
+        .unwrap_or(why)
+        .split(" named ")
+        .next()
+        .unwrap_or(why)
+        .split('(')
+        .next()
+        .unwrap_or(why);
+    let words: Vec<String> = cut
+        .split_whitespace()
+        .map(|word| {
+            if word.contains('/') {
+                "<path>".to_string()
+            } else {
+                word.chars()
+                    .map(|c| if c.is_ascii_digit() { '#' } else { c })
+                    .collect()
+            }
+        })
+        .collect();
+    words.join(" ").chars().take(140).collect()
+}
+
 fn reasons_line(rows: &[RuleRow]) -> Vec<String> {
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for row in rows {
         if let Err(why) = &row.preview {
-            let key: String = why
-                .split(['(', ':'])
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .map(|c| if c.is_ascii_digit() { '#' } else { c })
-                .take(90)
-                .collect();
-            *counts.entry(key.trim().to_string()).or_default() += 1;
+            let key = reason_key(why);
+            *counts.entry(key).or_default() += 1;
         }
     }
     let mut counted: Vec<(String, usize)> = counts.into_iter().collect();
@@ -585,6 +607,31 @@ fn reasons_line(rows: &[RuleRow]) -> Vec<String> {
         .take(25)
         .map(|(why, n)| format!("{n} games cannot be renamed: {why}"))
         .collect()
+}
+
+#[cfg(test)]
+mod reason_key_tests {
+    use super::reason_key;
+
+    #[test]
+    fn the_planners_reason_is_kept_and_paths_and_names_are_not() {
+        assert_eq!(
+            reason_key(
+                "This rename cannot be done: /home/u/games/zx/A.tap already exists. Nothing was changed."
+            ),
+            "This rename cannot be done: <path> already exists."
+        );
+        assert_eq!(
+            reason_key(
+                "Another game in this list would also be named Foo (1985).tap. Nothing was changed."
+            ),
+            "Another game in this list would also be"
+        );
+        assert_eq!(
+            reason_key("Checked 12 games (2026-01-01)."),
+            "Checked ## games"
+        );
+    }
 }
 
 #[cfg(test)]
