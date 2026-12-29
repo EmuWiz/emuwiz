@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// A file changed more recently than this may still be growing.
-pub const STILL_FRESH: Duration = Duration::from_secs(15);
+const STILL_FRESH: Duration = Duration::from_secs(15);
 
 /// What came of the paths that were looked at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

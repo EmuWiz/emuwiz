@@ -117,7 +117,7 @@ mod checks_follow_drive;
 #[path = "database/checks_follow_drive_tests.rs"]
 mod checks_follow_drive_tests;
 mod nested_scan;
-pub use arrivals::{Arrived, STILL_FRESH, list_arrivals_at};
+pub use arrivals::{Arrived, list_arrivals_at};
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
