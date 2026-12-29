@@ -26,6 +26,9 @@ const SLOW: Duration = Duration::from_millis(500);
 /// for longer than [`WAIT`] at any time. Neither is called silent for that:
 /// a whole library was then said to be on a drive that is not connected.
 const LOCAL_WAIT: Duration = Duration::from_secs(15);
+/// How long a list that is still being worked out waits for a local disk that
+/// gave no answer, before it says so ([`PathGate::asked_again`]).
+pub const LOCAL_PATIENCE: Duration = Duration::from_secs(60);
 
 /// The first two folders of `path` (a mount or drive name, never a file).
 fn top_folders(path: &Path) -> String {
@@ -59,6 +62,9 @@ struct State {
     /// When a mount was set aside: it is looked at again after
     /// [`LOOK_AGAIN_AFTER`], with its time spent forgotten.
     set_aside_at: HashMap<PathBuf, Instant>,
+    /// Local disks a look got no answer from, one refused at once because an
+    /// earlier look at that disk is still out included.
+    silent_local: HashSet<PathBuf>,
 }
 
 /// How long a mount that did not answer is left alone before it is asked again.
@@ -629,6 +635,49 @@ impl PathGate {
         })
     }
 
+    /// Waits at most `within` for the local disks this gate got no answer
+    /// from: until the look each still owes has come back. True when a fresh
+    /// gate may ask them again; false when every disk answered (nothing to
+    /// wait for) or one is still out.
+    ///
+    /// Without this wait a second look is no second chance: while the first
+    /// is out, every gate refuses that disk at once.
+    pub fn local_disks_are_back(&self, within: Duration) -> bool {
+        let silent = {
+            let state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+            state.silent_local.clone()
+        };
+        let until = Instant::now() + within;
+        while stuck(|mounts| silent.iter().any(|mount| mounts.contains(mount))) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !silent.is_empty()
+    }
+
+    /// What `look` says once the local disks it needs have answered: while
+    /// one gives no answer, it is waited for and everything is asked again
+    /// through a gate from `fresh` (which takes this gate's place). No wait
+    /// begins or lasts beyond `until`; a look under way then is let finish. A
+    /// network drive is not waited for.
+    pub fn asked_again<T>(
+        &mut self,
+        until: Instant,
+        mut fresh: impl FnMut() -> Self,
+        mut look: impl FnMut(&Self) -> T,
+    ) -> T {
+        loop {
+            let said = look(self);
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.local_disks_are_back(left) {
+                return said;
+            }
+            *self = fresh();
+        }
+    }
+
     /// The save places noted as not answering during this gate's check
     /// ([`note_not_answering`]), in the order found.
     pub fn not_answering(&self) -> Vec<(PathBuf, Storage)> {
@@ -671,7 +720,12 @@ impl PathGate {
                 }
                 return Some(answer);
             };
-            self.run_on(mount, local, None, progress, false, look)
+            let answer = self.run_on(mount.clone(), local, None, progress, false, look);
+            if local && answer.is_none() {
+                let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+                state.silent_local.insert(mount);
+            }
+            answer
         }
     }
 
@@ -1097,6 +1151,69 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// A disk busy for longer than one look may take is waited for and asked
+    /// again; one that stays silent is given up when the time is over.
+    #[test]
+    fn a_local_disk_that_is_only_slow_is_waited_for_and_asked_again() {
+        let table = |disk: &str| {
+            format!("1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:17 / {disk} rw - ext4 /dev/b rw\n")
+        };
+        let gate = |disk: &str| {
+            PathGate::with(
+                StorageMap::from_mountinfo(&table(disk)),
+                Duration::from_millis(100),
+                NO_TOTAL,
+            )
+            .with_local_wait(Duration::from_millis(100))
+            .bounding_local_except(Some(Path::new("/home/me")))
+        };
+        let looks = Arc::new(AtomicU64::new(0));
+        let slow = |gate: &PathGate| {
+            let looks = Arc::clone(&looks);
+            gate.ask(Path::new("/disk-slow-once/games"), move || {
+                if looks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+                "there"
+            })
+        };
+        let first = gate("/disk-slow-once");
+        assert_eq!(slow(&first), None);
+        assert_eq!(
+            slow(&gate("/disk-slow-once")),
+            None,
+            "asked again at once, it is refused: the first look is still out"
+        );
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+        assert!(first.local_disks_are_back(Duration::from_secs(10)));
+
+        looks.store(0, Ordering::SeqCst);
+        let mut kept = gate("/disk-slow-once");
+        let until = Instant::now() + Duration::from_secs(10);
+        let said = kept.asked_again(until, || gate("/disk-slow-once"), slow);
+        assert_eq!(said, Some("there"));
+        assert_eq!(slow(&kept), Some("there"), "the gate kept is the fresh one");
+        assert!(!kept.local_disks_are_back(Duration::ZERO), "all answered");
+
+        let (release, held) = channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let mut stays = gate("/disk-stays-silent");
+        let started = Instant::now();
+        let said = stays.asked_again(
+            started + Duration::from_millis(400),
+            || gate("/disk-stays-silent"),
+            |gate| {
+                let held = Arc::clone(&held);
+                gate.ask(Path::new("/disk-stays-silent/games"), move || {
+                    let _ = held.lock().unwrap().recv();
+                })
+            },
+        );
+        assert_eq!(said, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(release);
     }
 
     /// The scope: looks go through the check's gate inside it, directly
