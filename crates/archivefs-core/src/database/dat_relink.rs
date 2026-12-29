@@ -200,4 +200,191 @@ impl Database {
             .map_err(|error| db_error("failed to save a relink of saved results", error))?;
         Ok(report)
     }
+
+    /// Verified results whose list id is not among `known`: the entry each
+    /// matched, as its facts recorded it. Nothing is read from a game.
+    pub fn verified_results_of_gone_lists(&self, known: &HashSet<&str>) -> Result<Vec<GoneResult>> {
+        let in_use: Vec<String> = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT dat_source_id FROM library_dat_identities \
+                 WHERE verification_state = 'verified_single_match'",
+            )
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .map_err(|error| db_error("failed to read the lists saved results name", error))?;
+        let mut out = Vec::new();
+        for old_id in in_use.iter().filter(|id| !known.contains(id.as_str())) {
+            let mut statement = self
+                .connection
+                .prepare(
+                    "SELECT id, archive_id, \
+                       json_extract(f, '$.source.ecosystem'), \
+                       json_extract(f, '$.source.catalogue_names[0]'), \
+                       json_extract(f, '$.matched_entries[0].game_name'), \
+                       json_extract(f, '$.matched_entries[0].rom_name'), \
+                       json_extract(f, '$.audited_hashes.size_bytes'), \
+                       json_extract(f, '$.hash_evidence.matched_algorithm'), \
+                       json_extract(f, '$.hash_evidence.matched_value'), \
+                       json_array_length(f, '$.matched_entries') \
+                     FROM (SELECT id, archive_id, CAST(facts_json AS TEXT) AS f \
+                           FROM library_dat_identities \
+                           WHERE dat_source_id = ?1 \
+                             AND verification_state = 'verified_single_match')",
+                )
+                .map_err(|error| {
+                    db_error(
+                        "failed to read results of a list no longer installed",
+                        error,
+                    )
+                })?;
+            let rows = statement
+                .query_map([old_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                    ))
+                })
+                .map_err(|error| {
+                    db_error(
+                        "failed to read results of a list no longer installed",
+                        error,
+                    )
+                })?;
+            for row in rows {
+                let (id, archive_id, ecosystem, list, game, rom, size, algorithm, value, entries) =
+                    row.map_err(|error| db_error("failed to read a result", error))?;
+                // Exactly one matched entry, with everything that names it.
+                let (
+                    Some(ecosystem),
+                    Some(list),
+                    Some(game),
+                    Some(rom),
+                    Some(size),
+                    Some(algorithm),
+                    Some(value),
+                    Some(1),
+                ) = (ecosystem, list, game, rom, size, algorithm, value, entries)
+                else {
+                    continue;
+                };
+                out.push(GoneResult {
+                    id,
+                    archive_id,
+                    old_id: old_id.clone(),
+                    ecosystem,
+                    list,
+                    entry: ListedEntry {
+                        game,
+                        rom,
+                        size: u64::try_from(size).unwrap_or(u64::MAX),
+                        algorithm: algorithm.to_ascii_lowercase(),
+                        value: value.to_ascii_lowercase(),
+                    },
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Moves each result in `moves` to its list, in one transaction, keeping
+    /// the replaced row in the history (`replaced_by_state =
+    /// 'relinked_by_entry'`). The result's facts then name the new list and
+    /// its digest: the entry it matched is in that list unchanged. A game
+    /// that already has a result from the new list keeps that one.
+    pub fn relink_results_by_entry(
+        &mut self,
+        moves: &[(i64, i64, &InstalledList)],
+    ) -> Result<RelinkReport> {
+        let mut report = RelinkReport::default();
+        if moves.is_empty() {
+            return Ok(report);
+        }
+        let now = now_utc_string();
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|error| db_error("failed to start a relink of saved results", error))?;
+        for (id, archive_id, list) in moves {
+            let taken: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
+                     WHERE archive_id = ?1 AND dat_source_id = ?2)",
+                    params![archive_id, list.source_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| db_error("failed to check a result before a relink", error))?;
+            if taken {
+                report.already_there += 1;
+                continue;
+            }
+            transaction
+                .execute(
+                    "INSERT INTO library_dat_identity_history \
+                     (archive_id, archive_path, dat_source_id, verification_state, completeness, \
+                      audited_at, revision_marked_stale, facts_json, row_created_at, \
+                      row_updated_at, replaced_at, replaced_by_state) \
+                     SELECT d.archive_id, (SELECT absolute_path_cached FROM archives \
+                            WHERE id = d.archive_id), \
+                            d.dat_source_id, d.verification_state, d.completeness, d.audited_at, \
+                            d.revision_marked_stale, d.facts_json, d.created_at, d.updated_at, \
+                            ?2, 'relinked_by_entry' \
+                     FROM library_dat_identities d WHERE d.id = ?1",
+                    params![id, now],
+                )
+                .map_err(|error| db_error("failed to keep a result before a relink", error))?;
+            transaction
+                .execute(
+                    "UPDATE library_dat_identities SET dat_source_id = ?2, updated_at = ?3, \
+                     facts_json = CAST(json_set(CAST(facts_json AS TEXT), \
+                         '$.source.source_id', ?2, '$.source.dat_path', ?4, \
+                         '$.source.catalogue_sha256', ?5, \
+                         '$.matched_entries[0].source_id', ?2) AS BLOB) \
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        list.source_id,
+                        now,
+                        list.path.to_string_lossy(),
+                        list.sha256
+                    ],
+                )
+                .map_err(|error| db_error("failed to move a result to its list", error))?;
+            report.relinked += 1;
+        }
+        transaction
+            .commit()
+            .map_err(|error| db_error("failed to save a relink of saved results", error))?;
+        Ok(report)
+    }
+}
+
+/// A catalogue entry as a verified result recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ListedEntry {
+    pub game: String,
+    pub rom: String,
+    pub size: u64,
+    /// `sha-1`, `crc32`, … lower case, as the result recorded it.
+    pub algorithm: String,
+    pub value: String,
+}
+
+/// A verified result whose list is no longer installed under its id.
+#[derive(Debug, Clone)]
+pub struct GoneResult {
+    pub id: i64,
+    pub archive_id: i64,
+    pub old_id: String,
+    pub ecosystem: String,
+    /// The list's own name (its header), e.g. "Nintendo - Game Boy Advance".
+    pub list: String,
+    pub entry: ListedEntry,
 }

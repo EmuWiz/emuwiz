@@ -1,0 +1,145 @@
+//! A newer release of a list (other content, new id): a verified result is
+//! kept when the very entry it matched is in the new list unchanged, from
+//! the saved facts alone; one whose entry changed, and every result without
+//! a match, is left for a new check.
+use super::*;
+use crate::dat::catalogue_selection::CatalogueRef;
+use std::fs;
+
+const NAME: &str = "Sinclair ZX Spectrum - Games - [TAP]";
+const ALPHA: &str = "1111111111111111111111111111111111111111";
+const BETA_THEN: &str = "2222222222222222222222222222222222222222";
+const BETA_NOW: &str = "3333333333333333333333333333333333333333";
+
+fn dat(beta: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<datafile>
+  <header><name>{NAME}</name><description>{NAME}</description><version>2026-12-29</version></header>
+  <game name="Alpha"><description>Alpha</description><rom name="Alpha.tap" size="24" crc="0000000a" sha1="{ALPHA}"/></game>
+  <game name="Beta"><description>Beta</description><rom name="Beta.tap" size="24" crc="0000000b" sha1="{beta}"/></game>
+</datafile>
+"#
+    )
+}
+
+fn save(db: &Database, archive: i64, ecosystem: &str, state: &str, game: &str, sha1: &str) {
+    let facts = format!(
+        r#"{{"source":{{"source_id":"tosec-pack-old","catalogue_sha256":"{}","ecosystem":"{ecosystem}","catalogue_names":["{NAME}"],"dat_path":"/gone/list.dat"}},"matched_entries":[{{"source_id":"tosec-pack-old","game_name":"{game}","rom_name":"{game}.tap"}}],"audited_hashes":{{"size_bytes":24}},"hash_evidence":{{"matched_algorithm":"SHA-1","matched_value":"{sha1}"}}}}"#,
+        "9".repeat(64)
+    );
+    db.connection_for_tests()
+        .execute(
+            "INSERT INTO library_dat_identities \
+             (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+              facts_json, created_at, updated_at) \
+             VALUES (?1, 'tosec-pack-old', ?2, 'exhaustive', 'then', CAST(?3 AS BLOB), 'then', 'then')",
+            rusqlite::params![archive, state, facts],
+        )
+        .unwrap();
+}
+
+fn source_of(path: &Path, archive: i64) -> String {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT dat_source_id FROM library_dat_identities WHERE archive_id = ?1",
+            [archive],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let games = root.path().join("games").join("zx");
+    fs::create_dir_all(&games).unwrap();
+    for name in ["Alpha.tap", "Beta.tap", "Gamma.tap"] {
+        fs::write(games.join(name), name.as_bytes()).unwrap();
+    }
+    let config = crate::Config {
+        configured_source_roots: Some(vec![root.path().join("games")]),
+        source_folders: vec![root.path().join("games")],
+        mount_root: root.path().join("mount"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    let db_path = root.path().join("library.sqlite3");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    crate::scan_and_persist(&mut db, &config, "test").unwrap();
+    let ids: Vec<i64> = db
+        .load_archives()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let list_path = root.path().join(format!("{NAME} (TOSEC-v2026-12-29).dat"));
+    fs::write(&list_path, dat(BETA_NOW)).unwrap();
+    let ecosystem = serde_json::to_value(
+        crate::dat::parsers::parse_dat_file(&list_path, crate::dat::limits::DatLimits::default())
+            .unwrap()
+            .dat
+            .source
+            .ecosystem,
+    )
+    .unwrap()
+    .as_str()
+    .unwrap()
+    .to_string();
+    save(
+        &db,
+        ids[0],
+        &ecosystem,
+        "verified_single_match",
+        "Alpha",
+        ALPHA,
+    );
+    save(
+        &db,
+        ids[1],
+        &ecosystem,
+        "verified_single_match",
+        "Beta",
+        BETA_THEN,
+    );
+    save(&db, ids[2], &ecosystem, "no_match", "Gamma", ALPHA);
+    drop(db);
+    let digest = {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(fs::read(&list_path).unwrap()))
+    };
+    let configured: HashMap<String, ConfiguredCatalogue> = [(
+        "tosec-pack-new".to_string(),
+        ConfiguredCatalogue {
+            reference: CatalogueRef::local("tosec-pack-new"),
+            source_id: "tosec-pack-new".into(),
+            display_name: NAME.into(),
+            path: list_path.clone(),
+            kind: DatSourceKind::File,
+            sha256: Some(digest),
+            revision: None,
+            needs_system: false,
+            naming: Default::default(),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let report = relink_saved_results(&db_path, &configured).unwrap();
+    assert_eq!(report.relinked, 1, "{report:?}");
+    assert_eq!(
+        source_of(&db_path, ids[0]),
+        "tosec-pack-new",
+        "Alpha's entry is unchanged"
+    );
+    assert_eq!(
+        source_of(&db_path, ids[1]),
+        "tosec-pack-old",
+        "Beta's entry changed"
+    );
+    assert_eq!(
+        source_of(&db_path, ids[2]),
+        "tosec-pack-old",
+        "no match is never carried"
+    );
+}

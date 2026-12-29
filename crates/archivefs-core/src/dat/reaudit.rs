@@ -1369,9 +1369,140 @@ pub fn relink_saved_results(
         })
         .collect();
     let mut database = Database::open_or_create(database_path).map_err(|e| e.to_string())?;
-    database
+    let mut report = database
         .relink_results_to_unchanged_lists(&installed)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // A list with new content (a newer release of the same list): a
+    // verified result is kept when the entry it matched is in the new list
+    // unchanged. Results without a match are not carried: the new list may
+    // list the game now.
+    match relink_by_matched_entry(&mut database, configured, &installed) {
+        Ok(by_entry) => {
+            report.relinked += by_entry.relinked;
+            report.already_there += by_entry.already_there;
+            report.no_equal_list = report.no_equal_list.saturating_sub(by_entry.relinked);
+        }
+        Err(error) => log::warn!("results were not carried over by their entries: {error}"),
+    }
+    Ok(report)
+}
+
+/// `SHA-1` and `sha1` alike.
+fn algorithm_key(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// See [`relink_saved_results`]. Reads only the installed lists that are a
+/// newer form of a list a result names, each once; no game.
+fn relink_by_matched_entry(
+    database: &mut Database,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    installed: &[crate::database::InstalledList],
+) -> Result<crate::database::RelinkReport, String> {
+    use crate::database::ListedEntry;
+    let known: std::collections::HashSet<&str> = installed
+        .iter()
+        .map(|list| list.source_id.as_str())
+        .collect();
+    let gone = database
+        .verified_results_of_gone_lists(&known)
+        .map_err(|e| e.to_string())?;
+    if gone.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut by_list: BTreeMap<(String, String), Vec<&crate::database::GoneResult>> =
+        BTreeMap::new();
+    for result in &gone {
+        by_list
+            .entry((result.ecosystem.clone(), result.list.clone()))
+            .or_default()
+            .push(result);
+    }
+    let mut moves: Vec<(i64, i64, &crate::database::InstalledList)> = Vec::new();
+    for ((ecosystem, name), results) in by_list {
+        let lower = name.to_ascii_lowercase();
+        // Only lists whose name or file says they are this list are read.
+        let mut same: Vec<(
+            &crate::database::InstalledList,
+            std::collections::HashSet<ListedEntry>,
+        )> = Vec::new();
+        for list in installed {
+            let Some(row) = configured.get(&list.source_id) else {
+                continue;
+            };
+            let file = list
+                .path
+                .file_name()
+                .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !row.display_name.to_ascii_lowercase().contains(&lower) && !file.contains(&lower) {
+                continue;
+            }
+            let Ok(parsed) =
+                super::parsers::parse_dat_file(&list.path, super::limits::DatLimits::default())
+            else {
+                continue;
+            };
+            let parsed = parsed.dat;
+            let its_ecosystem = serde_json::to_value(parsed.source.ecosystem)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            if parsed.source.name.as_deref() != Some(name.as_str())
+                || its_ecosystem.as_deref() != Some(ecosystem.as_str())
+            {
+                continue;
+            }
+            let mut entries = std::collections::HashSet::new();
+            for game in &parsed.games {
+                for rom in &game.roms {
+                    let Some(size) = rom.size_bytes else { continue };
+                    for (algorithm, value) in [
+                        ("sha1", &rom.sha1),
+                        ("md5", &rom.md5),
+                        ("crc32", &rom.crc32),
+                        ("sha256", &rom.sha256),
+                    ] {
+                        if let Some(value) = value {
+                            entries.insert(ListedEntry {
+                                game: game.name.clone(),
+                                rom: rom.name.clone(),
+                                size,
+                                algorithm: algorithm.into(),
+                                value: value.to_ascii_lowercase(),
+                            });
+                        }
+                    }
+                }
+            }
+            same.push((list, entries));
+        }
+        // Exactly one newer form of the list, or none is chosen.
+        let [(list, entries)] = same.as_slice() else {
+            continue;
+        };
+        for result in results {
+            let wanted = ListedEntry {
+                algorithm: algorithm_key(&result.entry.algorithm),
+                ..result.entry.clone()
+            };
+            if entries.contains(&wanted) {
+                moves.push((result.id, result.archive_id, list));
+            }
+        }
+    }
+    let report = database
+        .relink_results_by_entry(&moves)
+        .map_err(|e| e.to_string())?;
+    log::info!(
+        "saved results kept by their unchanged entries in a newer list: {} of {} ({} already had a result from it)",
+        report.relinked,
+        gone.len(),
+        report.already_there
+    );
+    Ok(report)
 }
 
 /// The configured catalogue stores, loaded once for a plan and its run.
@@ -3782,6 +3913,9 @@ pub fn recheck_game(
     Ok(GameRecheck { plan, report })
 }
 
+#[cfg(test)]
+#[path = "reaudit_relink_entry_tests.rs"]
+mod relink_entry_tests;
 #[cfg(test)]
 #[path = "reaudit_settle_tests.rs"]
 mod settle_tests;

@@ -141,7 +141,7 @@ mod chd_redump_tests;
 mod cue_bin_tests;
 mod dat_current;
 mod dat_relink;
-pub use dat_relink::{InstalledList, RelinkReport};
+pub use dat_relink::{GoneResult, InstalledList, ListedEntry, RelinkReport};
 #[cfg(test)]
 #[path = "database/dat_relink_tests.rs"]
 mod dat_relink_tests;
