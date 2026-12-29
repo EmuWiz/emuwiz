@@ -118,10 +118,18 @@ fn licence_need_of(drm_type: u32) -> LicenceNeed {
     }
 }
 
-/// Reads `(licence type, content type)` from a metadata table: entries of a
-/// 4-byte id, a 4-byte size and that many bytes, all big-endian.
-fn parse_metadata(table: &[u8], count: u32) -> (Option<u32>, Option<u32>) {
-    let (mut drm, mut content) = (None, None);
+/// What a package's metadata table states of the fields EmuWiz uses.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatedMetadata {
+    pub(crate) drm: Option<u32>,
+    pub(crate) content: Option<u32>,
+    pub(crate) flags: Option<u32>,
+}
+
+/// Reads a metadata table: entries of a 4-byte id, a 4-byte size and that
+/// many bytes, all big-endian.
+pub(crate) fn parse_metadata(table: &[u8], count: u32) -> StatedMetadata {
+    let mut stated = StatedMetadata::default();
     let mut at = 0_usize;
     for _ in 0..count.min(MAX_METADATA_ENTRIES) {
         let Some(head) = table.get(at..at + 8) else {
@@ -138,14 +146,15 @@ fn parse_metadata(table: &[u8], count: u32) -> (Option<u32>, Option<u32>) {
         if size == 4 {
             let value = u32::from_be_bytes(data.try_into().unwrap());
             match id {
-                0x1 => drm = drm.or(Some(value)),
-                0x2 => content = content.or(Some(value)),
+                0x1 => stated.drm = stated.drm.or(Some(value)),
+                0x2 => stated.content = stated.content.or(Some(value)),
+                0x3 => stated.flags = stated.flags.or(Some(value)),
                 _ => {}
             }
         }
         at += 8 + size;
     }
-    (drm, content)
+    stated
 }
 
 /// The licence file for `content_id`: `<content_id>.rap` beside the package
@@ -203,8 +212,8 @@ pub fn observe_package(
     if data_end.is_none_or(|end| end > size) {
         return Err("the package's content range is outside the file".into());
     }
-    let (drm, content) = if fact.metadata_count == 0 {
-        (None, None)
+    let StatedMetadata { drm, content, .. } = if fact.metadata_count == 0 {
+        StatedMetadata::default()
     } else {
         let available = size.saturating_sub(u64::from(fact.metadata_offset));
         let wanted = usize::try_from(available)
@@ -212,7 +221,7 @@ pub fn observe_package(
             .min(MAX_METADATA_BYTES);
         match file.read_exact_at(u64::from(fact.metadata_offset), wanted, MAX_METADATA_BYTES) {
             Some(table) => parse_metadata(&table, fact.metadata_count),
-            None => (None, None),
+            None => StatedMetadata::default(),
         }
     };
     let licence = find_licence(path, &fact.content_id, licence_folders);

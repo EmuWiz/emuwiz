@@ -75,6 +75,40 @@ pub(super) fn scummvm_reason(path: &Path) -> Option<&'static str> {
         .and_then(|games| games.get(path).copied())
 }
 
+/// What each package on the page says it is, read by the worker that made its
+/// row: the page itself never opens a file.
+static PACKAGES: std::sync::RwLock<
+    std::collections::BTreeMap<PathBuf, archivefs_core::package_kind::PackageKind>,
+> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Reads the kind of every package among `rows`. On the worker only.
+pub(super) fn read_package_kinds(rows: &[RuleRow]) {
+    let mut storage = None;
+    for row in rows {
+        if !row
+            .source
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"))
+        {
+            continue;
+        }
+        let storage =
+            storage.get_or_insert_with(|| archivefs_core::scan_links::LinkResolver::live(None));
+        if let Some(kind) = archivefs_core::package_kind::kind_of_row(&row.source, storage) {
+            PACKAGES
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(row.source.clone(), kind);
+        }
+    }
+}
+
+/// The words for a package already read, `None` for any other file.
+pub(super) fn package_kind_words(path: &Path) -> Option<&'static str> {
+    let packages = PACKAGES.read().unwrap_or_else(|e| e.into_inner());
+    packages.get(path).map(|kind| kind.words())
+}
+
 /// What the rename plan says of a folder: only files are renamed.
 const FOLDER_REFUSAL: &str = "the source is not a supported file object";
 

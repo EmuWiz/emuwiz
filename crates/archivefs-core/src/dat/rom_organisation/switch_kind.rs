@@ -85,6 +85,15 @@ pub fn kind_in_name(name: &str) -> Option<SwitchKind> {
     })
 }
 
+/// Whether a listed file counts as a game of its own. False only for a Switch
+/// file whose name carries one clear title ID that marks an update or DLC; a
+/// file whose kind is not known counts. From the names alone: no file and no
+/// database is read.
+#[must_use]
+pub fn counts_as_a_game(path: &Path, platform: Option<&str>) -> bool {
+    title_id_of(path, platform).is_none_or(|id| id & 0x1FFF == 0)
+}
+
 /// The kind words for a game's row, `None` for a game of another system.
 #[must_use]
 pub fn kind_words(path: &Path, platform: &str) -> Option<&'static str> {
@@ -151,6 +160,18 @@ mod tests {
         let path = Path::new("/games/switch/Made Up Game.nsp");
         assert_eq!(kind_words(path, "Switch"), Some(KIND_NOT_KNOWN));
         assert_eq!(kind_words(path, "PS4"), None);
+    }
+
+    #[test]
+    fn only_a_marked_update_or_dlc_is_not_a_game_of_its_own() {
+        let counts = |name: &str, platform| {
+            counts_as_a_game(&Path::new("/games").join(format!("{name}.nsp")), platform)
+        };
+        assert!(counts(BASE, Some("Switch")));
+        assert!(!counts(UPDATE, Some("Switch")));
+        assert!(!counts(DLC, Some("Switch")));
+        assert!(counts("Made Up Game", Some("Switch")), "kind not known");
+        assert!(counts(UPDATE, Some("PS4")) && counts(UPDATE, None));
     }
 
     #[test]
