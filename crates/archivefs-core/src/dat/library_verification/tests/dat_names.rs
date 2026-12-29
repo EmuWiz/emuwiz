@@ -1397,6 +1397,82 @@ fn a_naming_choice_picks_the_list_and_says_when_it_cannot() {
     }
 }
 
+/// A rename that stopped goes on with the names the person approved, also when
+/// they chose other names for the system since.
+#[test]
+fn a_resumed_rename_keeps_the_approved_names_after_the_naming_choice_changed() {
+    use crate::dat::configured_catalogues::named_as_chosen;
+    use crate::dat::library_identity_summary::CatalogueListing;
+    use crate::dat::naming_preference::{KEEPS_YOUR_NAMES, NamesBy, NamingPreference};
+    use crate::dat::rom_organisation::bulk_request::{BulkRequest, TakeUp, settle_and_check};
+    use crate::dat::rom_organisation::name_sources::{NameSource, RuleGame, preview_by_rule};
+    let f = verified_fixture();
+    f.sized();
+    let mut db = Database::open_or_create(&f.db).unwrap();
+    let saved = db.library_dat_identities_for_item(1).unwrap().remove(0);
+    let row = crate::database::OtherCatalogueNames {
+        archive_id: 1,
+        source_id: saved.source.source_id.clone(),
+        name: saved.canonical.canonical_dat_name.clone(),
+        hashes: saved.audited_hashes.clone(),
+        listed: vec![CatalogueListing {
+            catalogue: "Another list".into(),
+            provider: Some(crate::dat::model::DatEcosystem::Redump),
+            name: "Theirs (Europe)".into(),
+            file: Some("Theirs (Europe).tap".into()),
+        }],
+    };
+    assert_eq!(db.record_other_catalogue_names(&[row]).unwrap(), 1);
+    let game = [RuleGame {
+        path: f.root.join("a.tap"),
+        title: "a".into(),
+        platform: "ZX Spectrum".into(),
+    }];
+    let previewed = |by: NamesBy| {
+        let mut choice = NamingPreference::default();
+        choice.set_system("ZX Spectrum", Some(by));
+        preview_by_rule(
+            &db,
+            &game,
+            &NameSource::Catalogue,
+            &Default::default(),
+            &named_as_chosen(f.configured(), choice),
+            0,
+            &Default::default(),
+            false,
+        )
+        .remove(0)
+        .preview
+    };
+    let approved = previewed(NamesBy::Redump).unwrap();
+    assert_eq!(approved.destination, f.root.join("Theirs (Europe).tap"));
+    // Stopped before its first game; then the choice changes, twice.
+    let scratch = tempfile::tempdir().unwrap();
+    let journal = scratch.path().join("journal");
+    std::fs::create_dir(&journal).unwrap();
+    let request = BulkRequest::new("bulk-1".into(), std::slice::from_ref(&approved));
+    request.save(&journal).unwrap();
+    assert_eq!(
+        previewed(NamesBy::KeepMine).unwrap_err(),
+        KEEPS_YOUR_NAMES,
+        "a new preview follows the new choice"
+    );
+    let automatic = previewed(NamesBy::Automatic).unwrap();
+    assert_eq!(automatic.destination, f.root.join("Synthetic.tap"));
+    let ready = settle_and_check(
+        &db,
+        &journal,
+        "bulk-1",
+        &Default::default(),
+        None,
+        TakeUp::Waiting,
+    )
+    .unwrap();
+    assert!(ready.problems.is_empty(), "{:?}", ready.problems);
+    let goes_on: Vec<_> = ready.previews.iter().map(|one| &one.destination).collect();
+    assert_eq!(goes_on, [&approved.destination]);
+}
+
 /// The single rename and the rename by rule both follow the choice made for
 /// the game's own system, and nothing saved changes with it.
 #[test]
