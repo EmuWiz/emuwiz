@@ -1247,7 +1247,8 @@ pub fn finish_follows(
     // re-pointed once for all of them (see [`FollowStage`]).
     let staged = ids.len() > 1;
     // (history id, moves) of the batches whose lists are still to follow.
-    let mut later: [Vec<(&str, BTreeMap<PathBuf, PathBuf>)>; 2] = [Vec::new(), Vec::new()];
+    let mut later: [Vec<(&str, (String, usize), BTreeMap<PathBuf, PathBuf>)>; 2] =
+        [Vec::new(), Vec::new()];
     let mut games_away = unreadable
         .iter()
         .any(|problem| crate::dat::rename_apply::journal::drive_did_not_answer(problem));
@@ -1305,7 +1306,7 @@ pub fn finish_follows(
                     kind,
                     &moves,
                 ));
-                later[slot].push((id.as_str(), moves));
+                later[slot].push((id.as_str(), group_step(transaction), moves));
             } else {
                 lines.extend(follow_in_home_locked(
                     FollowStage::All,
@@ -1326,9 +1327,16 @@ pub fn finish_follows(
         if batches.is_empty() {
             continue;
         }
-        let history_ids: Vec<&str> = batches.iter().map(|(id, _)| *id).collect();
-        let moves: BTreeMap<PathBuf, PathBuf> =
-            batches.into_iter().flat_map(|(_, moves)| moves).collect();
+        let mut batches = batches;
+        // Steps of one group apply in step order (Undo: last first): the
+        // moves are composed in that order, so a game that went through a
+        // temporary name is re-pointed to where it ended up.
+        batches.sort_by(|a, b| a.1.0.cmp(&b.1.0).then(a.1.1.cmp(&b.1.1)));
+        if kind == FollowKind::Undo {
+            batches.sort_by(|a, b| a.1.0.cmp(&b.1.0).then(b.1.1.cmp(&a.1.1)));
+        }
+        let history_ids: Vec<&str> = batches.iter().map(|(id, _, _)| *id).collect();
+        let moves = compose_moves(batches.into_iter().map(|(_, _, moves)| moves));
         lines.extend(follow_in_home_locked(
             FollowStage::Lists,
             home,
@@ -1362,6 +1370,40 @@ pub fn finish_follows(
         };
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// The group a rename belongs to and its step (`("", 0)` for a rename alone).
+fn group_step(transaction: &RenameTransaction) -> (String, usize) {
+    super::game_rename::rename_group_of(transaction)
+        .map_or((String::new(), 0), |group| (group.id, group.step))
+}
+
+/// The moves of several renames applied one after the other, as one map:
+/// x->a then a->b is x->b; a move nothing leads to is added; a game back
+/// where it began is dropped. Each rename's moves happen at once, so they
+/// are looked up against what came before them only.
+pub(crate) fn compose_moves(
+    steps: impl IntoIterator<Item = BTreeMap<PathBuf, PathBuf>>,
+) -> BTreeMap<PathBuf, PathBuf> {
+    let mut all: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for step in steps {
+        let ends: BTreeMap<PathBuf, PathBuf> = all
+            .iter()
+            .map(|(from, to)| (to.clone(), from.clone()))
+            .collect();
+        for (from, to) in step {
+            if from == to {
+                continue;
+            }
+            let began = ends.get(&from).cloned().unwrap_or(from);
+            if began == to {
+                all.remove(&began);
+            } else {
+                all.insert(began, to);
+            }
+        }
+    }
+    all
 }
 
 /// Said by [`finish_follows`] when some renamed games' drive is away.
@@ -2107,6 +2149,34 @@ pub fn summary_line(report: &RelinkReport) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn step(moves: &[(&str, &str)]) -> BTreeMap<PathBuf, PathBuf> {
+        moves
+            .iter()
+            .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
+            .collect()
+    }
+
+    #[test]
+    fn a_ring_through_a_temporary_name_follows_to_where_each_game_ended() {
+        let two = compose_moves([
+            step(&[("A", "A.tmp")]),
+            step(&[("B", "A")]),
+            step(&[("A.tmp", "B")]),
+        ]);
+        assert_eq!(two, step(&[("A", "B"), ("B", "A")]));
+        let three = compose_moves([
+            step(&[("A", "T")]),
+            step(&[("C", "A")]),
+            step(&[("B", "C")]),
+            step(&[("T", "B")]),
+        ]);
+        assert_eq!(three, step(&[("A", "B"), ("B", "C"), ("C", "A")]));
+        assert!(three.values().all(|to| to != Path::new("T")));
+        let undone = compose_moves([step(&[("B", "A.tmp")]), step(&[("A", "B")])]);
+        assert_eq!(undone, step(&[("B", "A.tmp"), ("A", "B")]));
+    }
+
     use crate::dat::rename_apply::model::{
         ObjectIdentity, ObjectKind, TransactionEntry, TransactionOperation, TransactionState,
     };
