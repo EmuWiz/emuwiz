@@ -44,6 +44,7 @@ mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod duplicates_bulk;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
@@ -4206,8 +4207,12 @@ impl App {
                                 Payload::DuplicateApplied(record) => {
                                     self.duplicate_applied(id, *record);
                                 }
+                                Payload::DuplicateGroupsApplied(outcome) => {
+                                    self.duplicate_groups_applied(id, *outcome);
+                                }
                                 Payload::DuplicateUndone(result) => {
                                     self.duplicate_undo_done(id, *result);
+                                    self.put_back_next();
                                     continue;
                                 }
                                 Payload::RepairHistoryFailed(error) => {

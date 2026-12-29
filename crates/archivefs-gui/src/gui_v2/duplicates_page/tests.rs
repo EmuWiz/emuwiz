@@ -1121,3 +1121,119 @@ fn a_group_whose_link_moved_leaves_the_report() {
     assert!(rest.exact_groups.iter().all(|group| group.size_bytes == 4));
     assert_eq!(rest.exact_groups.len(), 1);
 }
+
+// --- several groups at once ---
+
+/// One list, one confirmation: every approved group moves with its own
+/// receipt, a group that changed since the check is left alone and named, and
+/// the whole selection goes back in one press.
+#[test]
+fn several_ready_groups_move_together_and_go_back_together() {
+    use super::super::duplicates_bulk;
+    let mut bench = Bench::new();
+    for (name, body) in [
+        ("Alpha", b"first body".as_slice()),
+        ("Beta", b"second body..".as_slice()),
+        ("Gamma", b"third body.....".as_slice()),
+    ] {
+        bench.pair(name, body);
+    }
+    let report = bench.report();
+    let (context, mut app) = app_with(report, bench.temp.path().join("ignored.json"));
+    let report = app.duplicate_report.clone().unwrap();
+    app.duplicate_review.refresh(&report);
+    let ready = app.duplicate_review.tickable_shown(&report);
+    let groups: Vec<_> = report
+        .exact_groups
+        .iter()
+        .map(|group| {
+            // Whatever the page suggests, the person may have chosen.
+            apply_user_choice(group, &group.members[0].path).unwrap()
+        })
+        .collect();
+    for group in &groups {
+        app.duplicate_review
+            .keepers
+            .insert(group.sha256.clone(), group.members[0].path.clone());
+    }
+    app.duplicate_review.view = None;
+    app.duplicate_review.refresh(&report);
+    assert!(ready.len() <= 3);
+    let ready = app.duplicate_review.tickable_shown(&report);
+    assert_eq!(ready.len(), 3);
+    app.duplicate_review.bulk.tick_all(ready);
+    let groups = app.duplicate_review.ticked_groups(&report);
+    assert_eq!(groups.len(), 3);
+    app.duplicate_review
+        .bulk
+        .open(groups.clone(), report.matched.clone());
+    assert!(app.blue_confirmation_open());
+    app.duplicate_review.bulk.cancel(&context);
+    assert!(!app.blue_confirmation_open());
+
+    // The second one's extra copy is no longer that copy.
+    let changed = groups[1].redundant_paths[0].clone();
+    std::fs::write(&changed, b"changed since the check").unwrap();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let journal_dir = bench.temp.path().join("journals");
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        journal_dir: &journal_dir,
+        published: &none,
+    };
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let outcome = duplicates_bulk::apply(
+        1,
+        groups.clone(),
+        &ground,
+        &AtomicBool::new(false),
+        &answers,
+    )
+    .unwrap();
+    assert_eq!(outcome.records.len(), 2, "{outcome:?}");
+    assert_eq!(outcome.refused.len(), 1);
+    assert_eq!(outcome.failed, None);
+    assert!(changed.exists());
+    for group in [&groups[0], &groups[2]] {
+        assert!(group.recommendation.retained_path().unwrap().exists());
+        assert!(!group.redundant_paths[0].exists());
+    }
+
+    // Stopped before it started: nothing is touched, everything is counted.
+    let stopped = duplicates_bulk::apply(
+        2,
+        vec![groups[1].clone()],
+        &ground,
+        &AtomicBool::new(true),
+        &answers,
+    )
+    .unwrap();
+    assert!(stopped.stopped && stopped.records.is_empty());
+    assert_eq!(stopped.not_reached, 1);
+
+    let id = app
+        .activity
+        .queue("Moving", Route::Section(Section::Duplicates), true);
+    app.activity.start(id);
+    app.repair_job = Some(id);
+    app.duplicate_groups_applied(id, outcome);
+    let said = app.repair_result.clone().unwrap();
+    assert!(said.contains("2 file(s) of 2 group(s)"), "{said}");
+    assert!(said.contains("1 group(s) no longer passed"), "{said}");
+    assert!(app.repair_job.is_none() && app.duplicate_report.is_none());
+    assert_eq!(app.repair_history.len(), 2);
+    let shown = crate::gui_v2::tests::text(&crate::gui_v2::tests::frame(
+        &context,
+        &mut app,
+        [1280.0, 1600.0],
+    ));
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.contains("Put the last selection back (2 groups)")),
+        "{shown:?}"
+    );
+}

@@ -439,6 +439,8 @@ pub(super) struct State {
     page: usize,
     pub(super) view: Option<View>,
     reveal_preview: bool,
+    /// Several groups at once.
+    pub(super) bulk: super::duplicates_bulk::State,
     /// Tests: where ignored groups are saved instead of the settings folder.
     pub(super) ignore_path: Option<PathBuf>,
 }
@@ -450,9 +452,45 @@ enum Action {
     Restore(String),
     Preview(usize),
     CheckAgain,
+    Tick(String, bool),
+    TickShown,
+    ClearTicks,
+    PreviewTicked,
 }
 
 impl State {
+    /// A ready group of single files that is not ignored: the only kind that
+    /// can go with others. A disc set keeps its own review.
+    fn tickable(&self, group: &ExactDuplicateGroup) -> bool {
+        group.multi_file == archivefs_core::repair::MultiFileProtection::NotMultiFile
+            && !self.is_ignored(group)
+            && self.effective(group).readiness == GroupQuarantineReadiness::Safe
+    }
+
+    /// Every ready group in the list as it is filtered now, on all its pages.
+    fn tickable_shown(&self, report: &DuplicateReport) -> Vec<String> {
+        let shown = self.view.iter().flat_map(|view| &view.shown);
+        shown
+            .filter_map(|index| {
+                report
+                    .exact_groups
+                    .get(report.groups.get(*index)?.exact_index)
+            })
+            .filter(|group| self.tickable(group))
+            .map(|group| group.sha256.clone())
+            .collect()
+    }
+
+    /// The ticked groups that may still go, with the copy to keep as chosen.
+    fn ticked_groups(&self, report: &DuplicateReport) -> Vec<ExactDuplicateGroup> {
+        report
+            .exact_groups
+            .iter()
+            .filter(|group| self.bulk.has(&group.sha256) && self.tickable(group))
+            .map(|group| self.effective(group))
+            .collect()
+    }
+
     /// `group` with the person's own choice of copy applied, when there is one
     /// and it still fits.
     pub(super) fn effective(&self, group: &ExactDuplicateGroup) -> ExactDuplicateGroup {
@@ -655,6 +693,7 @@ impl App {
             ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
         });
         self.duplicate_repair_status(ui);
+        self.duplicates_bulk_parts(ui);
         let Some(report) = self.duplicate_report.take() else {
             self.duplicates_not_checked(ui);
             return;
@@ -686,6 +725,26 @@ impl App {
                 None
             }
             Action::Preview(index) => Some(index),
+            Action::Tick(sha, on) => {
+                self.duplicate_review.bulk.tick(sha, on);
+                None
+            }
+            Action::TickShown => {
+                let ready = self.duplicate_review.tickable_shown(&report);
+                self.duplicate_review.bulk.tick_all(ready);
+                None
+            }
+            Action::ClearTicks => {
+                self.duplicate_review.bulk.clear();
+                None
+            }
+            Action::PreviewTicked => {
+                let groups = self.duplicate_review.ticked_groups(&report);
+                self.duplicate_review
+                    .bulk
+                    .open(groups, report.matched.clone());
+                None
+            }
             Action::CheckAgain => {
                 again = true;
                 None
@@ -870,6 +929,11 @@ impl App {
                 count(view.matched_tabs[Show::Ignored as usize] as u64),
             ));
         }
+        if focus.is_none()
+            && let Some(chosen) = bulk_bar(ui, state, report, busy)
+        {
+            action = Some(chosen);
+        }
         let page = state.page;
         let picked = pager(ui, page, total, "groups");
         for index in shown {
@@ -1020,6 +1084,45 @@ pub(super) fn pager(ui: &mut egui::Ui, page: usize, total: usize, what: &str) ->
     go
 }
 
+/// Ticking several ready groups and reviewing them together.
+fn bulk_bar(
+    ui: &mut egui::Ui,
+    state: &State,
+    report: &DuplicateReport,
+    busy: bool,
+) -> Option<Action> {
+    let ticked = state.ticked_groups(report);
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Select all ready in this list"))
+            .on_hover_text("Every group in the list below that is ready, on all its pages")
+            .clicked()
+        {
+            action = Some(Action::TickShown);
+        }
+        if ticked.is_empty() {
+            ui.label("Tick ready groups to move their extra copies together.");
+            return;
+        }
+        if ui.button("Clear the selection").clicked() {
+            action = Some(Action::ClearTicks);
+        }
+        let files: usize = ticked.iter().map(|group| group.redundant_paths.len()).sum();
+        let label = format!(
+            "Review {} group{} ({} file{})",
+            count(ticked.len() as u64),
+            if ticked.len() == 1 { "" } else { "s" },
+            count(files as u64),
+            if files == 1 { "" } else { "s" },
+        );
+        if ui.add_enabled_ui(!busy, |ui| primary(ui, &label)).inner {
+            action = Some(Action::PreviewTicked);
+        }
+    });
+    action
+}
+
 fn group_card(
     ui: &mut egui::Ui,
     state: &State,
@@ -1037,6 +1140,15 @@ fn group_card(
         .or(group.members.first())
         .map_or("", |m| m.title.as_str());
     let system = group.members.first().map_or("", |m| m.platform.as_str());
+    if state.tickable(exact) {
+        let mut on = state.bulk.has(&group.sha256);
+        if ui
+            .add_enabled(!busy, egui::Checkbox::new(&mut on, "Move with the others"))
+            .changed()
+        {
+            action = Some(Action::Tick(group.sha256.clone(), on));
+        }
+    }
     ui.heading(format!("{title} · {} copies", group.members.len()));
     ui.label(format!(
         "{system} · {} each · {} redundant",
