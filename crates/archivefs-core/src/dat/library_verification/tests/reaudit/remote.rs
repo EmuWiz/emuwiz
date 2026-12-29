@@ -738,7 +738,15 @@ fn local_archive_collections_are_read_unless_switched_off() {
     // Switched off: skipped with the switch named, not failed, not unmatched,
     // and the saved results stay exactly as they were.
     w.forget();
-    let before = w.f.dat_rows();
+    // Game 1 is local and is checked again; games 2 and 3 are skipped.
+    let skipped = |w: &World| {
+        w.f.dat_rows()
+            .into_iter()
+            .filter(|(archive, _)| *archive != 1)
+            .collect::<Vec<_>>()
+    };
+    let before = skipped(&w);
+    assert_eq!(before.len(), 2);
     let preview = w.preview_scoped(false, false);
     assert_eq!(preview.eligible_games, 1);
     assert_eq!(preview.local_archive_skipped, counted(2, BYTES));
@@ -761,7 +769,7 @@ fn local_archive_collections_are_read_unless_switched_off() {
         (1, 2, 2)
     );
     assert_eq!((totals.no_match, totals.errors), (0, 0));
-    assert_eq!(w.f.dat_rows(), before);
+    assert_eq!(skipped(&w), before);
     assert_eq!(w.read(), 0);
 
     // Confirming all remote storage includes them too.
