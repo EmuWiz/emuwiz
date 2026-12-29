@@ -118,6 +118,7 @@ pub mod enhancements;
 /// readiness evidence. This derived layer never mutates the catalogue.
 pub mod evidence_resolution;
 pub mod external_tools;
+pub mod format_info;
 pub mod game_enhancements;
 /// Adapter evidence for per-game firmware guidance; never changes Launch.
 pub mod game_firmware_adapters;
