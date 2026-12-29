@@ -105,10 +105,7 @@ fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
     );
     save(&db, ids[2], &ecosystem, "no_match", "Gamma", ALPHA);
     drop(db);
-    let digest = {
-        use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(fs::read(&list_path).unwrap()))
-    };
+    let digest = crate::save_continuity::sha256_hex(&fs::read(&list_path).unwrap());
     let configured: HashMap<String, ConfiguredCatalogue> = [(
         "tosec-pack-new".to_string(),
         ConfiguredCatalogue {
