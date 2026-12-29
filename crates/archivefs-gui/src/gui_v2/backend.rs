@@ -3299,6 +3299,24 @@ pub(super) fn library_add_the_rest(
     Ok(())
 }
 
+/// A picture taken from a game's own file, made small. Bounded: a file that
+/// claims a huge picture is not decoded.
+fn small_picture(bytes: &[u8]) -> Option<eframe::egui::ColorImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?.thumbnail(256, 256).into_rgba8();
+    Some(eframe::egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    ))
+}
+
 fn load_detail(game: &Game) -> Result<Detail, String> {
     // A mount that does not answer is given up after a few seconds (the file
     // then counts as changed: no saved region), never holding the lane.
@@ -3353,6 +3371,22 @@ fn load_detail(game: &Game) -> Result<Detail, String> {
         let region = check.canonical.region.clone()?;
         Some((region, check.source.source_name.clone()))
     });
+    let (mut package, mut missing_files) = (None, Vec::new());
+    if let Some(metadata) = metadata.as_ref().filter(|_| game.platform == "PS4") {
+        use archivefs_core::ps4_package::{missing_game_files, read_facts};
+        let path = &game.archive.absolute_path;
+        if metadata.is_dir() {
+            missing_files = missing_game_files(path).unwrap_or_default();
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"))
+        {
+            package = read_facts(path).ok();
+        }
+    }
+    let package_picture = package
+        .as_mut()
+        .and_then(|facts| small_picture(&facts.artwork.take()?));
     let disk_format = (metadata.is_some() && game.platform.starts_with("Amiga"))
         .then(|| archivefs_core::amiga_disk_format::in_zip(&game.archive.absolute_path))
         .flatten();
@@ -3368,6 +3402,9 @@ fn load_detail(game: &Game) -> Result<Detail, String> {
         saved_checks: checks.len(),
         installed,
         dat_region,
+        package,
+        package_picture,
+        missing_files,
         disk_format,
         format_about,
         technical: format!(

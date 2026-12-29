@@ -2441,6 +2441,11 @@ pub(super) struct Detail {
     pub dat_region: Option<(String, String)>,
     /// Which kind of Amiga disk image a ZIP holds, read from the ZIP.
     pub disk_format: Option<archivefs_core::amiga_disk_format::DiskFormat>,
+    /// What a PlayStation 4 package says about itself; its picture is below.
+    pub package: Option<archivefs_core::ps4_package::Ps4PackageFacts>,
+    pub package_picture: Option<eframe::egui::ColorImage>,
+    /// What an extracted PlayStation 4 game lacks to be played.
+    pub missing_files: Vec<String>,
     /// The shared explanation of that format, for the emulators found here.
     pub format_about: Option<String>,
 }

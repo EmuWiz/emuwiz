@@ -102,6 +102,7 @@ mod known_discoveries_view;
 mod old_location_looks;
 #[cfg(test)]
 mod one_number_tests;
+mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
 mod setup_target;
@@ -766,6 +767,7 @@ pub(super) struct App {
     dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
+    ps4_package_check: ps4_package_check::State,
     retroachievements: retroachievements_panel::State,
     notice: Option<Notice>,
     /// Non-alarming confirmation that a separate window was opened; cleared on
@@ -1026,6 +1028,7 @@ impl App {
             dat_auto_update: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
+            ps4_package_check: Default::default(),
             retroachievements: Default::default(),
             notice: None,
             handoff_status: None,
