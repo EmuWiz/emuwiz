@@ -18043,6 +18043,26 @@ impl ArchiveFsApp {
             })
     }
 
+    /// Where arcade verification stands, worked out from the saved registry in a state of its own.
+    /// For a worker: the page it serves must never wait for the registry's lists to be looked at.
+    /// It starts nothing in the background and writes nothing.
+    pub(crate) fn arcade_setup_state_apart() -> simple::ArcadeSetupState {
+        let Ok(path) = archivefs_core::dat::sources::default_dat_sources_config_path() else {
+            return simple::ArcadeSetupState::NoCatalogue;
+        };
+        let config = Config::load_default().ok();
+        let library_folders = config
+            .as_ref()
+            .map(|config| config.source_folders.clone())
+            .unwrap_or_default();
+        let trusted = config
+            .as_ref()
+            .map(archivefs_core::safe_read::TrustedRoots::from_config)
+            .unwrap_or_else(archivefs_core::safe_read::TrustedRoots::none);
+        let state = dat_sources_page::DatSourcesPageState::load(path, library_folders, trusted);
+        simple::arcade_setup_state(&state.view())
+    }
+
     pub(crate) fn show_dat_sources_page_mode(
         &mut self,
         ui: &mut egui::Ui,

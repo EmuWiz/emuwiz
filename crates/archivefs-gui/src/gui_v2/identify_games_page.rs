@@ -48,9 +48,11 @@ pub(super) struct State {
     /// check has numbers), worked out off the drawing thread: it reads every
     /// game of the library, 148,000 in the largest one.
     first_counts: Option<FirstCounts>,
-    /// The arcade card's state, read at most once a second: it is built from
-    /// the whole DAT registry page, which the card used to rebuild every frame.
+    /// The arcade card's state, read in a worker and kept ten seconds: it is built from
+    /// the whole DAT registry page, which the card used to rebuild in the frame.
     arcade: Option<(std::time::Instant, ArcadeSetupState)>,
+    /// The worker reading it now.
+    arcade_job: Option<std::sync::mpsc::Receiver<ArcadeSetupState>>,
     rows: Option<(Made, String, Rows)>,
     not_confirmed: Option<(Made, NotConfirmedRows)>,
 }
@@ -295,6 +297,42 @@ impl App {
         cards
     }
 
+    /// What the Arcade card says about its catalogue. The registry is read by a worker and the last
+    /// answer is kept; until the first one arrives the card says it is checking.
+    fn arcade_state_for(&mut self, context: &egui::Context) -> ArcadeSetupState {
+        if let Some(receiver) = &self.identify_games.arcade_job {
+            match receiver.try_recv() {
+                Ok(state) => {
+                    self.identify_games.arcade = Some((std::time::Instant::now(), state));
+                    self.identify_games.arcade_job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    context.request_repaint_after(std::time::Duration::from_millis(300));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.identify_games.arcade_job = None;
+                }
+            }
+        }
+        let due = self
+            .identify_games
+            .arcade
+            .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(10));
+        if due && self.identify_games.arcade_job.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let wake = context.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(crate::app::ArchiveFsApp::arcade_setup_state_apart());
+                wake.request_repaint();
+            });
+            self.identify_games.arcade_job = Some(receiver);
+            context.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        self.identify_games
+            .arcade
+            .map_or(ArcadeSetupState::Running, |(_, state)| state)
+    }
+
     /// Every system's first numbers, or `None` while a worker still reads the
     /// games (the page draws at once and is repainted when it finishes).
     fn first_counts_for(
@@ -399,25 +437,9 @@ impl App {
         let has_arcade = cards
             .iter()
             .any(|card| card.platform.eq_ignore_ascii_case("Arcade"));
-        let fresh = self
-            .identify_games
-            .arcade
-            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(1))
-            .map(|(_, state)| state);
-        let arcade_state = has_arcade.then(|| {
-            if let Some(state) = fresh {
-                return state;
-            }
-            let workflows = self.native_workflows.get_or_insert_with(|| {
-                Box::new(super::native_workflows::NativeWorkflows::new(
-                    ui.ctx().clone(),
-                ))
-            });
-            let _ = workflows.app.ensure_dat_sources_page_loaded();
-            let state = workflows.app.arcade_setup_state();
-            self.identify_games.arcade = Some((std::time::Instant::now(), state));
-            state
-        });
+        // The registry is read in a worker, never in the frame: the first answer, and one again
+        // every ten seconds the page is open, arrive on their own.
+        let arcade_state = has_arcade.then(|| self.arcade_state_for(ui.ctx()));
         let mut pressed = None;
         let settled = self.identify_settled();
         let count = |n: usize| super::job_card::count(n as u64);
