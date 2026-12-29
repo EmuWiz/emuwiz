@@ -50,7 +50,7 @@ impl Fixture {
         .unwrap();
     }
     fn load(&self) -> Loaded {
-        load(&self.game, "Synthetic game", &self.source).unwrap()
+        load(&self.game, "Synthetic game", &self.source, true).unwrap()
     }
     fn preview(
         &self,
@@ -191,7 +191,7 @@ fn malformed_records_are_visible_and_commands_or_overflow_do_not_import() {
     assert!(f.preview(&loaded, &[0], PreviewEmulator::FsUae).is_err());
     assert!(f.preview(&loaded, &[2], PreviewEmulator::FsUae).is_ok());
     fs::write(&f.source, b"not JSON").unwrap();
-    assert!(load(&f.game, "Synthetic game", &f.source).is_err());
+    assert!(load(&f.game, "Synthetic game", &f.source, true).is_err());
 }
 
 #[test]
@@ -214,16 +214,16 @@ fn whdload_and_opaque_media_are_distinct_and_fake_adfs_are_rejected() {
         let path = f.root.path().join(format!("game.{extension}"));
         fs::write(&path, adf_bytes()).unwrap();
         assert!(!is_candidate(&path));
-        assert!(load(&path, "Synthetic game", &f.source).is_err());
+        assert!(load(&path, "Synthetic game", &f.source, true).is_err());
     }
     fs::write(&f.game, b"Acorn image, not an AmigaDOS floppy").unwrap();
-    assert!(load(&f.game, "Synthetic game", &f.source).is_err());
+    assert!(load(&f.game, "Synthetic game", &f.source, true).is_err());
 }
 
 #[test]
 fn alternate_media_and_whole_title_claims_are_not_promoted_by_the_gui() {
     let f = Fixture::new();
-    let alternate = load(&f.game, "Synthetic [t +2]", &f.source).unwrap();
+    let alternate = load(&f.game, "Synthetic [t +2]", &f.source, true).unwrap();
     assert!(alternate.plan.selected.is_empty());
     let mut whole = f.entry(9);
     whole["target"]["scope"] = json!("whole_title");
@@ -293,8 +293,9 @@ fn real_panel_shows_provenance_runtime_blocker_and_disabled_enable() {
         ..Default::default()
     };
     let output = ctx.run(input, |ctx| {
-        egui::CentralPanel::default()
-            .show(ctx, |ui| show(ui, &f.game, "Synthetic game", &mut state));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            show(ui, &f.game, "Synthetic game", true, &mut state)
+        });
     });
     let text = texts(&output.shapes);
     for expected in [
