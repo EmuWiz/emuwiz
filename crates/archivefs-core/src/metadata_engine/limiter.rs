@@ -936,24 +936,29 @@ impl<T> LimitedEngineTransport<T> {
     }
 }
 
-impl<T> LimitedEngineTransport<T> {
-    /// Asks the limiter; a held request is answered as `429` with the wait.
-    fn permit_or_held_reply(&self) -> Result<Permit, HttpReply> {
-        self.limiter
-            .acquire(self.provider, self.priority, None)
-            .map_err(|held| {
-                let wait = held
-                    .resume_at()
-                    .map(|at| at.saturating_sub(self.limiter.now()).max(1))
-                    .unwrap_or(HELD_RETRY_SECONDS);
-                HttpReply {
-                    status: 429,
-                    retry_after_seconds: Some(wait),
-                    validator: None,
-                    content_range_start: None,
-                    body: Box::new(std::io::empty()),
-                }
+/// Runs one request under the limiter: asks first, answers `429` with the
+/// wait when held, settles the permit from the finished call.
+fn limited_call(
+    limiter: &RequestLimiter,
+    provider: Provider,
+    priority: Priority,
+    call: impl FnOnce() -> Result<HttpReply, String>,
+) -> Result<HttpReply, String> {
+    match limiter.acquire(provider, priority, None) {
+        Ok(permit) => settle_reply(permit, call()),
+        Err(held) => {
+            let wait = held
+                .resume_at()
+                .map(|at| at.saturating_sub(limiter.now()).max(1))
+                .unwrap_or(HELD_RETRY_SECONDS);
+            Ok(HttpReply {
+                status: 429,
+                retry_after_seconds: Some(wait),
+                validator: None,
+                content_range_start: None,
+                body: Box::new(std::io::empty()),
             })
+        }
     }
 }
 
@@ -983,19 +988,63 @@ fn settle_reply(permit: Permit, result: Result<HttpReply, String>) -> Result<Htt
 
 impl<T: EngineTransport> EngineTransport for LimitedEngineTransport<T> {
     fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String> {
-        match self.permit_or_held_reply() {
-            Ok(permit) => settle_reply(permit, self.inner.get(request)),
-            Err(held) => Ok(held),
-        }
+        limited_call(&self.limiter, self.provider, self.priority, || {
+            self.inner.get(request)
+        })
     }
 
     /// A POST (IGDB queries, a token sign-in) takes a permit and counts
     /// against the same limits as a GET.
     fn post(&self, request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
-        match self.permit_or_held_reply() {
-            Ok(permit) => settle_reply(permit, self.inner.post(request)),
-            Err(held) => Ok(held),
+        limited_call(&self.limiter, self.provider, self.priority, || {
+            self.inner.post(request)
+        })
+    }
+}
+
+/// The provider whose approved host `url` is on, if any.
+pub fn provider_for_url(url: &str) -> Option<Provider> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    Provider::ALL
+        .into_iter()
+        .find(|provider| super::assets::approved_hosts(*provider).contains(&host))
+}
+
+/// One transport for a downloader that fetches files from several
+/// providers: each request is limited by the provider its host belongs to
+/// (`assets::approved_hosts`). An address on no provider's host is refused.
+pub struct RoutedEngineTransport<T> {
+    inner: T,
+    limiter: RequestLimiter,
+    priority: Priority,
+}
+
+impl<T> RoutedEngineTransport<T> {
+    pub fn new(inner: T, limiter: RequestLimiter, priority: Priority) -> Self {
+        Self {
+            inner,
+            limiter,
+            priority,
         }
+    }
+}
+
+impl<T: EngineTransport> EngineTransport for RoutedEngineTransport<T> {
+    fn get(&self, request: &HttpRequest<'_>) -> Result<HttpReply, String> {
+        let provider = provider_for_url(request.url)
+            .ok_or_else(|| "the address is not on a provider's approved host".to_string())?;
+        limited_call(&self.limiter, provider, self.priority, || {
+            self.inner.get(request)
+        })
+    }
+
+    fn post(&self, request: &HttpPostRequest<'_>) -> Result<HttpReply, String> {
+        let provider = provider_for_url(request.url)
+            .ok_or_else(|| "the address is not on a provider's approved host".to_string())?;
+        limited_call(&self.limiter, provider, self.priority, || {
+            self.inner.post(request)
+        })
     }
 }
 
@@ -1761,6 +1810,51 @@ mod tests {
         assert_eq!(held.held_reason, Some("the provider asked EmuWiz to wait"));
         limiter.note_success(P);
         assert!(limiter.quota_view(P).last_success.is_some());
+    }
+
+    #[test]
+    fn a_routed_transport_limits_each_request_by_the_provider_its_host_belongs_to() {
+        let (limiter, _) = limiter(limits(4));
+        limiter.set_limits(
+            Provider::SteamGridDb,
+            ProviderLimits {
+                per_day: Some(1),
+                ..limits(4)
+            },
+        );
+        limiter.set_limits(Provider::TheGamesDb, limits(4));
+        let calls = Arc::new(AtomicU32::new(0));
+        let transport = RoutedEngineTransport::new(
+            CountingTransport(calls.clone()),
+            limiter.clone(),
+            Priority::Background,
+        );
+        let ask = |url: &str| transport.get(&HttpRequest::get(url));
+        assert_eq!(
+            ask("https://cdn2.steamgriddb.com/grid/a.png")
+                .unwrap()
+                .status,
+            200
+        );
+        assert_eq!(
+            ask("https://cdn2.steamgriddb.com/grid/b.png")
+                .unwrap()
+                .status,
+            429,
+            "SteamGridDB's own limit holds"
+        );
+        assert_eq!(
+            ask("https://cdn.thegamesdb.net/images/a.jpg")
+                .unwrap()
+                .status,
+            200,
+            "another provider is not held by it"
+        );
+        assert!(
+            ask("https://example.invalid/a.png").is_err(),
+            "an unknown host is refused"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
