@@ -752,6 +752,9 @@ pub(super) struct App {
     moved_game: Option<i64>,
     /// A library reload that was asked for and has not started yet.
     library_reload_wanted: bool,
+    /// Reads of the library that met a busy library and were tried again by
+    /// themselves since one last went well: a lock that does not clear is shown.
+    busy_rereads: u8,
     /// Storage the library holds as away, asked again now and then.
     storage_return: storage_return::StorageReturn,
     /// The game the person last worked on. Tools that are not about one game
@@ -1018,6 +1021,7 @@ impl App {
             library_repair,
             moved_game: None,
             library_reload_wanted: false,
+            busy_rereads: 0,
             storage_return: Default::default(),
             active_game: None,
             review: Default::default(),
@@ -1454,6 +1458,7 @@ impl App {
     /// shown. Same games, same order: the place in the list, the selection and
     /// open Details stay, and the library number does not rise again.
     fn first_rows_completed(&mut self, library: SharedLibrary) {
+        self.busy_rereads = 0;
         self.browse_play_remember_place();
         self.browse_play.keep_list_until_answer = true;
         free_later::free_shared_large(std::mem::replace(&mut self.library, library));
@@ -1537,6 +1542,7 @@ impl App {
 
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
         self.reading_succeeded(LOADING_LIBRARY);
+        self.busy_rereads = 0;
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
         // A scan stopped with Cancel says so, and what it had already saved.
@@ -4442,7 +4448,10 @@ impl App {
                             // only early. Not an error: the library is read again.
                             let wait_out_busy = was_load_job
                                 && crate::library_busy::is_busy(&error)
-                                && self.auto_identify.carrying_over();
+                                && (self.auto_identify.carrying_over() || self.busy_rereads < 3);
+                            if wait_out_busy {
+                                self.busy_rereads = self.busy_rereads.saturating_add(1);
+                            }
                             // A check that failed must not leave "Checking…".
                             if let Some(txn) = self.undo_checks.remove(&id) {
                                 self.history_view.check_failed(&txn);
