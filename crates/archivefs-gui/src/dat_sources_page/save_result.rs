@@ -119,10 +119,24 @@ impl DatSaveResult {
 
     pub(super) fn failed(&mut self, stage: &str, error: archivefs_core::ArchiveFsError) {
         self.outcome = DatSaveOutcome::PersistenceFailure;
-        self.explanation = format!(
-            "DAT results could not be fully saved ({stage}). Earlier save steps may have completed. \
-             Check the catalogue database is available and writable, then run this operation again."
-        );
+        let cause = error.to_string();
+        self.explanation = if archivefs_core::says_library_is_busy(&cause) {
+            // The library was kept by other work (for example identifying
+            // games) for the whole wait. Nothing was changed.
+            format!(
+                "Not saved ({stage}): the library was busy with other work, such as identifying \
+                 games, for the whole wait, so this step was not saved. The last saved catalogue \
+                 state is kept (earlier steps may have completed). Try again in a moment."
+            )
+        } else {
+            // The real cause is in the technical details (it can name private
+            // locations, so it is not repeated on the result line).
+            format!(
+                "DAT results could not be fully saved ({stage}). Earlier save steps may have \
+                 completed; the last saved catalogue state is kept. Check the catalogue \
+                 database is available and writable, then run this operation again."
+            )
+        };
         self.technical_details.push(format!("{stage}: {error}"));
     }
 

@@ -995,7 +995,7 @@ fn duplicate_ids_and_duplicate_paths_are_preserved_for_inspection() {
 // --- Cache: publication, validation, failure preservation ------------------
 
 /// A minimal valid cache, for the publication tests.
-fn cache_with(records: Vec<ExternalIdentityRecord>, server: &str) -> IdentityCache {
+pub(super) fn cache_with(records: Vec<ExternalIdentityRecord>, server: &str) -> IdentityCache {
     IdentityCache {
         format_version: CACHE_FORMAT_VERSION,
         provider: IdentityProvider::Romm,
@@ -1011,7 +1011,7 @@ fn cache_with(records: Vec<ExternalIdentityRecord>, server: &str) -> IdentityCac
     }
 }
 
-fn record_for(server: &str, id: &str, path: Option<PathBuf>) -> ExternalIdentityRecord {
+pub(super) fn record_for(server: &str, id: &str, path: Option<PathBuf>) -> ExternalIdentityRecord {
     ExternalIdentityRecord {
         provider: IdentityProvider::Romm,
         server_id: server.to_string(),
@@ -3940,5 +3940,474 @@ fn a_changed_total_restarts_the_read_instead_of_joining_two_lists() {
             .iter()
             .all(|record| record.imported_at_unix_seconds != 1),
         "none of the saved records were kept"
+    );
+}
+
+fn checkpoint_view<'a>(
+    records: &'a [ExternalIdentityRecord],
+    imported_at: i64,
+) -> CheckpointView<'a> {
+    CheckpointView {
+        server_id: "https://romm.example",
+        source_fingerprint: "fixture",
+        names_only: false,
+        imported_at,
+        next_offset: records.len() as u32,
+        page_size: 100,
+        server_total: Some(3000),
+        records,
+    }
+}
+
+/// Saving a resume point after every 100 records writes each record once, not
+/// once per save: 30 saves of a growing list of 3,000 write 3,000 records, where
+/// rewriting the whole list each time wrote 46,500.
+#[test]
+fn saving_resume_points_writes_each_record_once() {
+    let tree = Tree::new("checkpoint-linear");
+    let api = tree.api();
+    let now = now_unix_seconds();
+    let records: Vec<ExternalIdentityRecord> = (0..3000)
+        .map(|id| record_for("https://romm.example", &id.to_string(), None))
+        .collect();
+    let mut written = 0;
+    for step in 1..=30 {
+        written += api.save_checkpoint(&checkpoint_view(&records[..step * 100], now));
+    }
+    assert_eq!(written, 3000, "each record was written exactly once");
+    let loaded = api.load_checkpoint().expect("the resume point loads");
+    assert_eq!(loaded.records.len(), 3000);
+    assert_eq!(loaded.next_offset, 3000);
+    assert_eq!(loaded.records[0].provider_game_id, "0");
+    assert_eq!(loaded.records[2999].provider_game_id, "2999");
+}
+
+/// A different read starts its own file; an unfinished write is cut off; a
+/// resume point saved in the earlier single-file form is still read.
+#[test]
+fn a_resume_point_survives_a_new_read_a_torn_write_and_the_old_form() {
+    let tree = Tree::new("checkpoint-forms");
+    let api = tree.api();
+    let now = now_unix_seconds();
+    let records: Vec<ExternalIdentityRecord> = (0..300)
+        .map(|id| record_for("https://romm.example", &id.to_string(), None))
+        .collect();
+    assert_eq!(
+        api.save_checkpoint(&checkpoint_view(&records[..100], now)),
+        100
+    );
+    // A different read of the same server begins again from nothing.
+    assert_eq!(
+        api.save_checkpoint(&checkpoint_view(&records[..100], now - 5)),
+        100
+    );
+    assert_eq!(api.load_checkpoint().expect("loads").records.len(), 100);
+    // A write that stopped half-way leaves a line the header does not count.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(api.checkpoint_records_path())
+            .expect("records file");
+        file.write_all(b"{\"torn\":").expect("write");
+    }
+    assert_eq!(
+        api.save_checkpoint(&checkpoint_view(&records[..200], now - 5)),
+        100
+    );
+    let loaded = api.load_checkpoint().expect("loads after a torn write");
+    assert_eq!(loaded.records.len(), 200);
+    assert_eq!(loaded.records[199].provider_game_id, "199");
+    // The single-file form from before the split.
+    let old = serde_json::json!({
+        "server_id": "https://romm.example",
+        "source_fingerprint": "fixture",
+        "names_only": false,
+        "imported_at": now,
+        "next_offset": 50,
+        "page_size": 100,
+        "server_total": 300,
+        "records": &records[..50],
+    });
+    std::fs::write(
+        api.checkpoint_path(),
+        serde_json::to_vec(&old).expect("json"),
+    )
+    .expect("write old form");
+    let loaded = api.load_checkpoint().expect("the old form loads");
+    assert_eq!(loaded.records.len(), 50);
+}
+
+/// The line a refresh logs says what it cost, in the order a person reads it.
+#[test]
+fn a_refresh_logs_one_line_of_what_it_cost() {
+    let line = RefreshTiming {
+        requests: 1431,
+        records_fetched: 142_804,
+        records_written: 150_000,
+        milliseconds_fetching: 612_040,
+        milliseconds_waiting: 31_000,
+        milliseconds_writing: 9_560,
+    }
+    .log_line();
+    assert_eq!(
+        line,
+        "romm refresh requests=1431 records_fetched=142804 records_written=150000 \
+         seconds_fetching=612.0 seconds_waiting=31.0 seconds_writing=9.6"
+    );
+}
+
+// ---- refreshing by what changed -------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum FilterMode {
+    /// Answers only the games updated after `updated_after`.
+    Honour,
+    /// Does not know the parameter and answers with everything.
+    Ignore,
+    /// Refuses a request that carries it.
+    Reject,
+}
+
+/// A fake RomM holding a catalogue of (id, name, updated_at), answering the
+/// list the way the real one pages it, and recording every address asked for.
+struct Catalogue {
+    items: Vec<(u32, String, String)>,
+    filter: FilterMode,
+    urls: Mutex<Vec<String>>,
+}
+
+fn hour(hours: i64) -> String {
+    use crate::identity_source::romm::updated::{format_utc, parse_unix_seconds};
+    format_utc(parse_unix_seconds("2026-07-01T00:00:00Z").expect("time") + hours * 3600)
+}
+
+impl Catalogue {
+    /// `count` games, game n updated n hours after the first of July.
+    fn of(count: u32, filter: FilterMode) -> Self {
+        Self {
+            items: (0..count)
+                .map(|id| (id, format!("Game {id}"), hour(i64::from(id))))
+                .collect(),
+            filter,
+            urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn rom_calls(&self) -> usize {
+        self.urls
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|url| url.contains("/api/roms"))
+            .count()
+    }
+
+    fn asked_after(&self) -> usize {
+        self.urls
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|url| url.contains("updated_after="))
+            .count()
+    }
+}
+
+fn query_of(url: &str, name: &str) -> Option<String> {
+    url.split_once('?')?
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+        .map(|value| value.replace("%3A", ":"))
+}
+
+impl RommTransport for Catalogue {
+    fn get(
+        &self,
+        url: &str,
+        _authorization: Option<&str>,
+        _max_bytes: usize,
+        _timeout: Duration,
+    ) -> Result<RommHttpResponse, RommRequestError> {
+        self.urls.lock().expect("lock").push(url.to_string());
+        let body = if url.contains("/api/platforms") {
+            r#"[{"id":3,"slug":"nes","name":"Nintendo Entertainment System"}]"#.to_string()
+        } else {
+            let after = query_of(url, "updated_after");
+            if after.is_some() && self.filter == FilterMode::Reject {
+                return Ok(RommHttpResponse {
+                    status: 422,
+                    body: b"{}".to_vec(),
+                    location: None,
+                });
+            }
+            let limit: usize = query_of(url, "limit")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50);
+            let offset: usize = query_of(url, "offset")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let selected: Vec<&(u32, String, String)> = self
+                .items
+                .iter()
+                .filter(|item| match (&after, self.filter) {
+                    (Some(after), FilterMode::Honour) => item.2.as_str() > after.as_str(),
+                    _ => true,
+                })
+                .collect();
+            let page: Vec<String> = selected
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(id, name, updated)| {
+                    rom_json(*id, name, &format!("g{id}.zip"), 10, None)
+                        .replace("2026-07-01T00:00:00Z", updated)
+                })
+                .collect();
+            page_json(&page, selected.len() as u64, limit as u32, offset as u32)
+        };
+        Ok(RommHttpResponse {
+            status: 200,
+            body: body.into_bytes(),
+            location: None,
+        })
+    }
+}
+
+fn changes_request<'a, T: RommTransport>(
+    source: &'a ValidatedRommSource,
+    transport: &'a T,
+    capability: &'a RommCapabilityReport,
+    hashes: &'a LocalHashCache,
+) -> RefreshRequest<'a, T> {
+    RefreshRequest {
+        source,
+        transport,
+        scope: ImportScope::Full,
+        capability,
+        page_size: 100,
+        hashes,
+        cancel: None,
+        import_timeout: Duration::from_secs(600),
+    }
+}
+
+/// A list of 250 games is read in full once; then two are changed in RomM and one
+/// is added. Refreshing again reads only the changes, merges them, and leaves
+/// every other record as it was.
+#[test]
+fn a_refresh_reads_only_what_changed_and_merges_it() {
+    let tree = Tree::new("changes-merge");
+    let api = tree.api();
+    let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
+    let first = Catalogue::of(250, FilterMode::Honour);
+    api.refresh(
+        changes_request(&source, &first, &capability, &hashes),
+        observe_facts,
+        no_progress,
+    )
+    .expect("the first, full read");
+    let before = api.open_cache(None).expect("cache");
+    assert_eq!(before.records.len(), 250);
+
+    let mut later = Catalogue::of(250, FilterMode::Honour);
+    later.items[5] = (5, "Renamed 5".to_string(), hour(300));
+    later.items[6] = (6, "Renamed 6".to_string(), hour(301));
+    later.items.push((250, "Game 250".to_string(), hour(302)));
+    let mut notes = Vec::new();
+    let outcome = api
+        .refresh_changes_with_notes(
+            changes_request(&source, &later, &capability, &hashes),
+            false,
+            observe_facts,
+            no_progress,
+            &mut |note: &str| notes.push(note.to_string()),
+        )
+        .expect("the changes are read");
+    let IncrementalRefresh::Done(summary) = outcome else {
+        panic!("expected a merge, got {outcome:?}");
+    };
+    assert!(summary.incremental);
+    assert_eq!(summary.records, 251);
+    let mut changed = summary.changed_game_ids.clone();
+    changed.sort();
+    // 249 is the overlap: the newest game already held is read once more.
+    assert_eq!(changed, ["249", "250", "5", "6"]);
+    // Two questions about the total, the platform list, one page of changes.
+    assert_eq!(summary.timing.requests, 4);
+    assert_eq!(later.rom_calls(), 3, "never the whole list");
+    assert_eq!(later.asked_after(), 2);
+
+    let after = api.open_cache(None).expect("cache");
+    let title = |cache: &IdentityCache, id: &str| {
+        cache
+            .records
+            .iter()
+            .find(|record| record.provider_game_id == id)
+            .and_then(|record| record.title.clone())
+    };
+    assert_eq!(title(&after, "5").as_deref(), Some("Renamed 5"));
+    assert_eq!(title(&after, "250").as_deref(), Some("Game 250"));
+    let held = |cache: &IdentityCache, id: &str| {
+        cache
+            .records
+            .iter()
+            .find(|record| record.provider_game_id == id)
+            .cloned()
+            .expect("record")
+    };
+    assert_eq!(
+        held(&after, "7"),
+        held(&before, "7"),
+        "an unchanged game is untouched"
+    );
+}
+
+/// A library nobody changed costs two questions, the platform list and the one
+/// record the overlap asks for again.
+#[test]
+fn an_unchanged_library_is_four_requests() {
+    let tree = Tree::new("changes-none");
+    let api = tree.api();
+    let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
+    let server = Catalogue::of(250, FilterMode::Honour);
+    api.refresh(
+        changes_request(&source, &server, &capability, &hashes),
+        observe_facts,
+        no_progress,
+    )
+    .expect("full read");
+    let again = Catalogue::of(250, FilterMode::Honour);
+    let IncrementalRefresh::Done(summary) = api
+        .refresh_changes_with_notes(
+            changes_request(&source, &again, &capability, &hashes),
+            false,
+            observe_facts,
+            no_progress,
+            &mut |_: &str| {},
+        )
+        .expect("changes")
+    else {
+        panic!("expected a merge");
+    };
+    assert_eq!(summary.changed_game_ids, ["249"]);
+    assert_eq!(summary.records, 250);
+    assert_eq!(summary.timing.requests, 4);
+}
+
+/// A RomM that does not know the filter answers with everything; the refresh
+/// notices, changes nothing and says the whole list is to be read.
+#[test]
+fn a_server_that_ignores_updated_after_is_not_read_as_changes() {
+    let tree = Tree::new("changes-ignored");
+    let api = tree.api();
+    let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
+    let server = Catalogue::of(250, FilterMode::Ignore);
+    api.refresh(
+        changes_request(&source, &server, &capability, &hashes),
+        observe_facts,
+        no_progress,
+    )
+    .expect("full read");
+    let before = std::fs::read(api.location().cache_path()).expect("cache bytes");
+    let again = Catalogue::of(250, FilterMode::Ignore);
+    let outcome = api
+        .refresh_changes_with_notes(
+            changes_request(&source, &again, &capability, &hashes),
+            false,
+            observe_facts,
+            no_progress,
+            &mut |_: &str| {},
+        )
+        .expect("not an error");
+    let IncrementalRefresh::NotPossible(why) = outcome else {
+        panic!("expected a refusal to use the filter");
+    };
+    assert!(why.contains("did not narrow"), "{why}");
+    assert_eq!(again.rom_calls(), 2, "only the two one-record questions");
+    assert_eq!(
+        std::fs::read(api.location().cache_path()).expect("cache bytes"),
+        before,
+        "nothing was published"
+    );
+}
+
+/// An older RomM that refuses the parameter, and a first refresh with nothing
+/// held, both leave the whole-list read to the caller.
+#[test]
+fn a_refused_filter_or_no_earlier_list_is_left_to_the_full_read() {
+    let tree = Tree::new("changes-refused");
+    let api = tree.api();
+    let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
+    let server = Catalogue::of(20, FilterMode::Reject);
+    let nothing_held = api
+        .refresh_changes_with_notes(
+            changes_request(&source, &server, &capability, &hashes),
+            false,
+            observe_facts,
+            no_progress,
+            &mut |_: &str| {},
+        )
+        .expect("not an error");
+    assert!(
+        matches!(&nothing_held, IncrementalRefresh::NotPossible(why) if why.contains("no earlier list")),
+        "{nothing_held:?}"
+    );
+    assert_eq!(server.rom_calls(), 0, "nothing was asked of the server");
+    api.refresh(
+        changes_request(&source, &server, &capability, &hashes),
+        observe_facts,
+        no_progress,
+    )
+    .expect("full read");
+    let refused = api
+        .refresh_changes_with_notes(
+            changes_request(&source, &server, &capability, &hashes),
+            false,
+            observe_facts,
+            no_progress,
+            &mut |_: &str| {},
+        )
+        .expect("not an error");
+    assert!(
+        matches!(&refused, IncrementalRefresh::NotPossible(why) if why.contains("did not accept")),
+        "{refused:?}"
+    );
+}
+
+/// A game removed from RomM is invisible to a change filter: it is said, and the
+/// held game is not dropped.
+#[test]
+fn a_game_removed_from_romm_is_reported_and_not_dropped() {
+    let tree = Tree::new("changes-removed");
+    let api = tree.api();
+    let (source, capability, hashes) = (tree.source(), capability(), LocalHashCache::new());
+    let server = Catalogue::of(250, FilterMode::Honour);
+    api.refresh(
+        changes_request(&source, &server, &capability, &hashes),
+        observe_facts,
+        no_progress,
+    )
+    .expect("full read");
+    let mut later = Catalogue::of(250, FilterMode::Honour);
+    later.items.remove(100);
+    later.items.remove(100);
+    let mut notes = Vec::new();
+    let IncrementalRefresh::Done(summary) = api
+        .refresh_changes_with_notes(
+            changes_request(&source, &later, &capability, &hashes),
+            false,
+            observe_facts,
+            no_progress,
+            &mut |note: &str| notes.push(note.to_string()),
+        )
+        .expect("changes")
+    else {
+        panic!("expected a merge");
+    };
+    assert_eq!(summary.records, 250, "nothing was dropped");
+    assert!(
+        notes.iter().any(|note| note.contains("removed from RomM")),
+        "{notes:?}"
     );
 }

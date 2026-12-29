@@ -794,7 +794,7 @@ pub(crate) fn old_location_rows(
         .into_iter()
         .map(|source| source.id)
         .collect();
-    let links = supersession::derive_supersessions(archives, &renames, Some(&configured));
+    let links = supersession::hiding_supersessions(archives, &renames, Some(&configured));
     let retired =
         supersession::retire_absent_old_location_rows(archives, &links, &configured, |path| {
             std::fs::symlink_metadata(path)
@@ -858,6 +858,10 @@ pub fn plan_first_matching_in(
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
     scope: FirstMatchScope<'_>,
 ) -> Result<FirstMatchPlan, String> {
+    // Where planning spends its time, logged once at the end (owner r9: the
+    // count's planning took 90-150 s with nothing read from disk).
+    let mut spent = PlanTimes::default();
+    let began = std::time::Instant::now();
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
     let unlisted = db.saved_dat_unlisted_sources().map_err(|e| e.to_string())?;
@@ -873,10 +877,15 @@ pub fn plan_first_matching_in(
         .collect();
     let now_unix = crate::retroachievements::now_unix_seconds();
     let not_listed = db.catalogue_set_no_matches().map_err(|e| e.to_string())?;
+    spent.saved_rows = began.elapsed();
+    let at = std::time::Instant::now();
     let mut archives = db.load_archives().map_err(|e| e.to_string())?;
     archives.sort_by_key(|archive| archive.id);
+    spent.games_loaded = at.elapsed();
     let mut first = FirstMatchPlan::default();
+    let at = std::time::Instant::now();
     let old_locations = old_location_rows(&db, database_path, &archives)?;
+    spent.old_locations = at.elapsed();
     archives.retain(|archive| {
         let old = old_locations.contains(&archive.id);
         if old
@@ -894,6 +903,8 @@ pub fn plan_first_matching_in(
         mounts
     });
     let zip_kinds = super::zip_kinds::SaveAtEnd(super::zip_kinds::ZipKinds::beside(database_path));
+    // The archives behind each local archive collection, looked at once.
+    let mut backings: HashMap<Vec<PathBuf>, Option<u64>> = HashMap::new();
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
@@ -925,6 +936,8 @@ pub fn plan_first_matching_in(
             wait((None, FirstMatchWait::SystemUnknown));
             continue;
         };
+        let at = std::time::Instant::now();
+        let fresh = !choice.contains_key(platform);
         let catalogue = choice.entry(platform).or_insert_with(|| {
             catalogues_for(
                 platform,
@@ -935,6 +948,9 @@ pub fn plan_first_matching_in(
                 scope.stop,
             )
         });
+        if fresh {
+            spent.catalogues += at.elapsed();
+        }
         // Borrowed: most games are skipped below, and a system can have many
         // catalogues.
         let Choice {
@@ -972,7 +988,10 @@ pub fn plan_first_matching_in(
         // location, not a game that needs a catalogue.
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
+        let at = std::time::Instant::now();
         let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
+        spent.looks += at.elapsed();
+        spent.looked += 1;
         if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
             wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
             continue;
@@ -981,8 +1000,20 @@ pub fn plan_first_matching_in(
         // match this kind of file (a hard-disk image or an Amiga archive when
         // the lists hold floppy images only): it waits as 'no catalogue
         // available', with the import action, instead of costing a read.
-        let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen));
-        if no_catalogue_lists_kind(&archive.absolute_path, kinds, notes) {
+        let backing = archive_mounts.as_ref().and_then(|mounts| {
+            if !mounts.readable(&archive.absolute_path) {
+                return None;
+            }
+            let sources = mounts.answering_sources(&archive.absolute_path)?;
+            *backings
+                .entry(sources.clone())
+                .or_insert_with(|| super::zip_kinds::backing_digest(&sources))
+        });
+        let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen, backing));
+        let at = std::time::Instant::now();
+        let kind_not_listed = no_catalogue_lists_kind(&archive.absolute_path, kinds, notes);
+        spent.kinds += at.elapsed();
+        if kind_not_listed {
             wait((Some(platform.to_string()), FirstMatchWait::KindNotListed));
             continue;
         }
@@ -1011,7 +1042,9 @@ pub fn plan_first_matching_in(
             || archive_mounts
                 .as_ref()
                 .is_some_and(|mounts| mounts.readable(&archive.absolute_path));
+        let at = std::time::Instant::now();
         let cost = remote_cost(&archive.absolute_path, include_remote);
+        spent.storage += at.elapsed();
         let remote = cost.is_some();
         let size_bytes = cost.or(archive.size_bytes).or(on_disk.map(|m| m.len()));
         if remote && !include_remote {
@@ -1082,7 +1115,52 @@ pub fn plan_first_matching_in(
     // A stop while the last system's catalogues were read left a reason that
     // is not true of them: no such plan is ever returned.
     unless_stopped(scope.stop)?;
+    spent.all = began.elapsed();
+    log::info!("first-match plan: {}", spent.words());
     Ok(first)
+}
+
+/// Where [`plan_first_matching_in`] spent its time (a log line only).
+#[derive(Default)]
+struct PlanTimes {
+    all: std::time::Duration,
+    saved_rows: std::time::Duration,
+    games_loaded: std::time::Duration,
+    old_locations: std::time::Duration,
+    catalogues: std::time::Duration,
+    looks: std::time::Duration,
+    looked: usize,
+    kinds: std::time::Duration,
+    storage: std::time::Duration,
+}
+
+impl PlanTimes {
+    fn words(&self) -> String {
+        let s = |d: std::time::Duration| format!("{:.1} s", d.as_secs_f64());
+        let rest = self.all.saturating_sub(
+            self.saved_rows
+                + self.games_loaded
+                + self.old_locations
+                + self.catalogues
+                + self.looks
+                + self.kinds
+                + self.storage,
+        );
+        format!(
+            "{} in all: saved results and notes {}, games loaded {}, old locations {}, catalogues chosen {}, \
+             files looked at {} ({} games), file kinds {}, storage kind {}, the rest {}",
+            s(self.all),
+            s(self.saved_rows),
+            s(self.games_loaded),
+            s(self.old_locations),
+            s(self.catalogues),
+            s(self.looks),
+            self.looked,
+            s(self.kinds),
+            s(self.storage),
+            s(rest)
+        )
+    }
 }
 
 /// The catalogue(s) first-time matching uses for one system.
@@ -1302,9 +1380,143 @@ pub fn relink_saved_results(
         })
         .collect();
     let mut database = Database::open_or_create(database_path).map_err(|e| e.to_string())?;
-    database
+    let mut report = database
         .relink_results_to_unchanged_lists(&installed)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // A list with new content (a newer release of the same list): a
+    // verified result is kept when the entry it matched is in the new list
+    // unchanged. Results without a match are not carried: the new list may
+    // list the game now.
+    match relink_by_matched_entry(&mut database, configured, &installed) {
+        Ok(by_entry) => {
+            report.relinked += by_entry.relinked;
+            report.already_there += by_entry.already_there;
+            report.no_equal_list = report.no_equal_list.saturating_sub(by_entry.relinked);
+        }
+        Err(error) => log::warn!("results were not carried over by their entries: {error}"),
+    }
+    Ok(report)
+}
+
+/// `SHA-1` and `sha1` alike.
+fn algorithm_key(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// See [`relink_saved_results`]. Reads only the installed lists that are a
+/// newer form of a list a result names, each once; no game.
+fn relink_by_matched_entry(
+    database: &mut Database,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    installed: &[crate::database::InstalledList],
+) -> Result<crate::database::RelinkReport, String> {
+    let known: std::collections::HashSet<&str> = installed
+        .iter()
+        .map(|list| list.source_id.as_str())
+        .collect();
+    let gone = database
+        .verified_results_of_gone_lists(&known)
+        .map_err(|e| e.to_string())?;
+    if gone.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut by_list: BTreeMap<(String, String), Vec<&crate::database::GoneResult>> =
+        BTreeMap::new();
+    for result in &gone {
+        by_list
+            .entry((result.ecosystem.clone(), result.list.clone()))
+            .or_default()
+            .push(result);
+    }
+    let mut moves: Vec<(i64, i64, &crate::database::InstalledList)> = Vec::new();
+    for ((ecosystem, name), results) in by_list {
+        let lower = name.to_ascii_lowercase();
+        // Only lists whose name or file says they are this list are read.
+        // Per (size, algorithm, value): every (game, file) the list gives it.
+        type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
+        let mut same: Vec<(&crate::database::InstalledList, Dumps)> = Vec::new();
+        for list in installed {
+            let Some(row) = configured.get(&list.source_id) else {
+                continue;
+            };
+            let file = list
+                .path
+                .file_name()
+                .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !row.display_name.to_ascii_lowercase().contains(&lower) && !file.contains(&lower) {
+                continue;
+            }
+            let Ok(parsed) =
+                super::parsers::parse_dat_file(&list.path, super::limits::DatLimits::default())
+            else {
+                continue;
+            };
+            let parsed = parsed.dat;
+            let its_ecosystem = serde_json::to_value(parsed.source.ecosystem)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            if parsed.source.name.as_deref() != Some(name.as_str())
+                || its_ecosystem.as_deref() != Some(ecosystem.as_str())
+            {
+                continue;
+            }
+            let mut entries: Dumps = HashMap::new();
+            for game in &parsed.games {
+                for rom in &game.roms {
+                    let Some(size) = rom.size_bytes else { continue };
+                    for (algorithm, value) in [
+                        ("sha1", &rom.sha1),
+                        ("md5", &rom.md5),
+                        ("crc32", &rom.crc32),
+                        ("sha256", &rom.sha256),
+                    ] {
+                        if let Some(value) = value {
+                            entries
+                                .entry((size, algorithm.into(), value.to_ascii_lowercase()))
+                                .or_default()
+                                .insert((game.name.clone(), rom.name.clone()));
+                        }
+                    }
+                }
+            }
+            same.push((list, entries));
+        }
+        // Exactly one newer form of the list, or none is chosen.
+        let [(list, entries)] = same.as_slice() else {
+            continue;
+        };
+        for result in results {
+            let entry = &result.entry;
+            let key = (
+                entry.size,
+                algorithm_key(&entry.algorithm),
+                entry.value.clone(),
+            );
+            // The newer list must still give this dump exactly the entry the
+            // result matched, and no other: a second game with the same dump
+            // would make a new check say "several matches", never one.
+            let only = entries.get(&key).is_some_and(|named| {
+                named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
+            });
+            if only {
+                moves.push((result.id, result.archive_id, list));
+            }
+        }
+    }
+    let report = database
+        .relink_results_by_entry(&moves)
+        .map_err(|e| e.to_string())?;
+    log::info!(
+        "saved results kept by their unchanged entries in a newer list: {} of {} ({} already had a result from it)",
+        report.relinked,
+        gone.len(),
+        report.already_there
+    );
+    Ok(report)
 }
 
 /// The configured catalogue stores, loaded once for a plan and its run.
@@ -2368,7 +2580,7 @@ pub(crate) const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
 pub(crate) fn no_catalogue_lists_kind(
     path: &Path,
     kinds: &BTreeSet<String>,
-    notes: Option<(&super::zip_kinds::ZipKinds, &std::fs::Metadata)>,
+    notes: Option<(&super::zip_kinds::ZipKinds, &std::fs::Metadata, Option<u64>)>,
 ) -> bool {
     if kinds.is_empty() {
         return false;
@@ -2381,7 +2593,7 @@ pub(crate) fn no_catalogue_lists_kind(
     };
     if ext == "zip" {
         return match notes {
-            Some((notes, seen)) => notes.unlisted(path, seen, kinds),
+            Some((notes, seen, backing)) => notes.unlisted_backed(path, seen, kinds, backing),
             None => super::zip_kinds::zip_unlisted(path, kinds),
         };
     }
@@ -3715,6 +3927,9 @@ pub fn recheck_game(
     Ok(GameRecheck { plan, report })
 }
 
+#[cfg(test)]
+#[path = "reaudit_relink_entry_tests.rs"]
+mod relink_entry_tests;
 #[cfg(test)]
 #[path = "reaudit_settle_tests.rs"]
 mod settle_tests;

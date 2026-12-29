@@ -461,7 +461,7 @@ use ui::platform_artwork::{
 };
 use ui::{components as widgets, layout as ui_layout, theme};
 fn gui_version_line() -> String {
-    format!("emuwiz {}", env!("CARGO_PKG_VERSION"))
+    build_identity::version_line()
 }
 
 struct StderrLogger;

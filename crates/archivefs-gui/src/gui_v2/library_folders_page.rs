@@ -66,6 +66,9 @@ pub(super) enum FolderAction {
     Arrivals {
         paths: Vec<PathBuf>,
         busy: Vec<PathBuf>,
+        /// For what arrived while EmuWiz was closed: folders that did not
+        /// change since.
+        unchanged: Option<Vec<PathBuf>>,
     },
     /// Save what the folder is for. No file and no game record is touched.
     SetRole(PathBuf, SourceRole),
@@ -98,14 +101,23 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
     let mut report = None;
     let mut arrived = None;
     match action {
-        FolderAction::Arrivals { paths, busy } => {
+        FolderAction::Arrivals {
+            paths,
+            busy,
+            unchanged,
+        } => {
             let config =
                 archivefs_core::default_config_path().map_err(|error| error.to_string())?;
             let database =
                 archivefs_core::default_database_path().map_err(|error| error.to_string())?;
             arrived = Some(
-                archivefs_core::list_arrivals_at(&config, &database, paths, busy)
-                    .map_err(|error| error.to_string())?,
+                match unchanged {
+                    Some(unchanged) => archivefs_core::list_arrivals_at_start(
+                        &config, &database, paths, busy, unchanged,
+                    ),
+                    None => archivefs_core::list_arrivals_at(&config, &database, paths, busy),
+                }
+                .map_err(|error| error.to_string())?,
             );
         }
         FolderAction::Load => {}

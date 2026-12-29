@@ -115,7 +115,37 @@ pub struct Supersession {
 /// by the History pages), and nothing is modified. Only a journal that changed
 /// since the last call is read again.
 pub fn applied_renames_from_journals(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
-    crate::dat::rename_apply::applied_moves::applied_moves(dir)
+    journal_folders(dir)
+        .iter()
+        .flat_map(|dir| crate::dat::rename_apply::applied_moves::applied_moves(dir))
+        .collect()
+}
+
+/// `dir` and, beside the sealed journal folder, the one used before seals
+/// existed: what EmuWiz moved then is still where the files went. Its
+/// journals are only ever read.
+fn journal_folders(dir: &Path) -> Vec<PathBuf> {
+    use crate::dat::rename_apply::{
+        LEGACY_RENAME_TRANSACTIONS_DIRECTORY, RENAME_TRANSACTIONS_DIRECTORY,
+    };
+    let older = (dir.file_name() == Some(OsStr::new(RENAME_TRANSACTIONS_DIRECTORY)))
+        .then(|| dir.with_file_name(LEGACY_RENAME_TRANSACTIONS_DIRECTORY));
+    std::iter::once(dir.to_path_buf()).chain(older).collect()
+}
+
+/// The files the rename journals beside the library at `database_path`
+/// describe, by the paths they had.
+pub(crate) fn recorded_files(
+    database_path: &Path,
+) -> HashMap<PathBuf, crate::dat::rename_apply::applied_moves::RecordedFile> {
+    database_path
+        .parent()
+        .map(|dir| {
+            crate::dat::rename_apply::applied_moves::recorded_files(&journal_folders(
+                &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
+            ))
+        })
+        .unwrap_or_default()
 }
 
 /// The applied moves the rename journals RECORD, read without looking at any
@@ -403,6 +433,41 @@ pub fn derive_supersessions(
     let renamed = through_renamed_folders(archives, &result, &is_old, &configured, &journal_target);
     result.extend(renamed);
     result
+}
+
+/// The links of [`derive_supersessions`] by which an old row may be left out
+/// of a list of games. A path can hold another game later: a recorded rename
+/// of that path hides a row only when nothing the two rows say of their file
+/// (size, date) differs. The others stay listed as what they are, while
+/// everything that could remove a record goes on holding them back.
+pub fn hiding_supersessions(
+    archives: &[PersistedArchive],
+    renames: &[(PathBuf, PathBuf)],
+    configured_sources: Option<&HashSet<i64>>,
+) -> BTreeMap<i64, Supersession> {
+    let mut links = derive_supersessions(archives, renames, configured_sources);
+    let by_id: HashMap<i64, &PersistedArchive> = archives.iter().map(|a| (a.id, a)).collect();
+    fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if a != b)
+    }
+    links.retain(|_, link| {
+        if !matches!(
+            link.evidence,
+            SupersessionEvidence::JournalRename | SupersessionEvidence::FolderThenJournalRename
+        ) {
+            return true;
+        }
+        let (Some(old), Some(current)) = (by_id.get(&link.old_id), by_id.get(&link.current_id))
+        else {
+            return false;
+        };
+        !differ(old.size_bytes, current.size_bytes)
+            && !differ(
+                old.modified_time_unix_seconds,
+                current.modified_time_unix_seconds,
+            )
+    });
+    links
 }
 
 /// How many files must be in a folder's new place, under their old names and
@@ -1017,6 +1082,23 @@ mod tests {
             last_verified_missing_at: missing.then(|| "2026-01-01T00:00:00Z".into()),
             identity_report: None,
         }
+    }
+
+    #[test]
+    fn another_game_later_at_a_renamed_path_is_held_back_but_never_hidden() {
+        let renames = [(PathBuf::from("/games/a.adf"), PathBuf::from("/games/b.adf"))];
+        let mut rows = vec![
+            row(1, "a.adf", 901_120, true, None),
+            row(2, "b.adf", 901_120, false, None),
+        ];
+        assert_eq!(hiding_supersessions(&rows, &renames, None).len(), 1);
+        rows[0].modified_time_unix_seconds = Some(2);
+        assert!(hiding_supersessions(&rows, &renames, None).is_empty());
+        assert_eq!(derive_supersessions(&rows, &renames, None).len(), 1);
+        rows[0].modified_time_unix_seconds = None;
+        assert_eq!(hiding_supersessions(&rows, &renames, None).len(), 1);
+        rows[0].size_bytes = Some(5);
+        assert!(hiding_supersessions(&rows, &renames, None).is_empty());
     }
 
     fn derive(rows: &[PersistedArchive]) -> BTreeMap<i64, Supersession> {

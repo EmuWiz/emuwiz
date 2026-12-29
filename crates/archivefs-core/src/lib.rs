@@ -81,6 +81,7 @@ pub mod bios_folder;
 pub mod bios_last_check;
 pub mod bios_projection;
 pub mod bounded_paths;
+pub mod build_identity;
 pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
@@ -289,7 +290,7 @@ pub use database::{
     archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
     restore_archived, verify_backup,
 };
-pub use database::{Arrived, list_arrivals_at};
+pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
@@ -359,6 +360,7 @@ pub mod game_identity;
 pub mod ipf_info;
 pub mod scan_links;
 pub mod scummvm_detection;
+pub mod storage_class;
 pub mod text_damage;
 pub mod zip_cartridge_stage;
 pub mod zip_disc_set;

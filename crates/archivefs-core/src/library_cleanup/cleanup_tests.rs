@@ -456,6 +456,7 @@ fn a_game_emuwiz_renamed_is_offered_as_a_proven_move_and_checked_again_when_comb
     use crate::dat::rename_apply::journal::write_journal;
     use crate::{Config, scan_and_persist};
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let games = root.join("games");
@@ -493,7 +494,7 @@ fn a_game_emuwiz_renamed_is_offered_as_a_proven_move_and_checked_again_when_comb
             "entries": [{
                 "source_path": from, "destination_path": to,
                 "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
-                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "identity": {"size_bytes": 6, "modified_unix": fs::metadata(&to).unwrap().mtime(), "kind": "regular_file"},
                 "state": "applied"
             }]
         }))

@@ -845,7 +845,9 @@ fn show_state(
                 (Some(source), _) => {
                     format!("Evidence: trusted hash match · Reference source: {source}")
                 }
-                (None, true) => "Evidence: the file's own contents".to_string(),
+                (None, true) => {
+                    "Evidence: the file's own header (not checked against a catalogue)".to_string()
+                }
                 (None, false) => "Evidence: trusted identification data".to_string(),
             });
             let saved = knowledge.and_then(|known| known.saved.as_deref());

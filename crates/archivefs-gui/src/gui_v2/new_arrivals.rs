@@ -10,13 +10,16 @@
 use std::path::PathBuf;
 
 use archivefs_core::Arrived;
-use archivefs_core::folder_watch::{FolderWatch, WatchReport};
+use archivefs_core::folder_watch::{FolderWatch, WatchMemory, WatchReport};
 use eframe::egui;
 
 use super::App;
 use super::library_folders_page::FolderAction;
 
 pub(super) const TOGGLE: &str = "List new games by themselves";
+/// What no look at the file can tell.
+const HALF_IMAGES: &str = "Some disc images do not say how long they should be. If the copying \
+     of one stopped part way, it can be listed although it is not whole.";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -50,7 +53,12 @@ impl State {
             return;
         }
         let waking = context.clone();
-        let started = FolderWatch::start(enabled_folders, move || waking.request_repaint());
+        let memory = archivefs_core::default_database_path()
+            .ok()
+            .map(|database| WatchMemory::beside(&database));
+        let started = FolderWatch::start_remembering(enabled_folders, memory, move || {
+            waking.request_repaint();
+        });
         match started {
             Ok(watch) => self.watch = Some(watch),
             Err(error) => self.not_started = Some(error.to_string()),
@@ -62,7 +70,7 @@ impl State {
     pub(super) fn not_listed(&mut self) {
         let asked = std::mem::take(&mut self.asked);
         if let Some(watch) = &self.watch {
-            watch.look_again(&asked);
+            watch.not_listed(&asked);
         }
     }
 
@@ -70,6 +78,7 @@ impl State {
     pub(super) fn finished(&mut self, arrived: Arrived) {
         self.asked.clear();
         if let Some(watch) = &self.watch {
+            watch.listed(&arrived);
             watch.look_again(&arrived.fresh);
         }
         self.listed |= !arrived.added.is_empty() || !arrived.updated.is_empty() || arrived.gone > 0;
@@ -177,7 +186,13 @@ impl App {
                 .and_then(FolderWatch::take_ready);
             if let Some((paths, busy)) = ready {
                 self.new_arrivals.asked = paths.clone();
-                self.start_library_folders(FolderAction::Arrivals { paths, busy });
+                let watch = self.new_arrivals.watch.as_ref();
+                let unchanged = watch.and_then(FolderWatch::unchanged_at_start);
+                self.start_library_folders(FolderAction::Arrivals {
+                    paths,
+                    busy,
+                    unchanged,
+                });
             }
         }
         // Read again only when no open review would lose its results.
@@ -192,9 +207,11 @@ impl App {
                 self.new_arrivals.switch(on);
             }
             ui.label(
-                "While EmuWiz is open, a game that finishes downloading or copying into your \
-                 game folders is added to the library. Files are not moved, renamed or installed.",
+                "A game that finishes downloading or copying into your game folders is added to \
+                 the library, including completed downloads found when EmuWiz starts. Files are \
+                 not moved, renamed or installed.",
             );
+            ui.label(HALF_IMAGES);
             let state = &self.new_arrivals;
             if let Some(error) = &state.not_started {
                 ui.label(format!("Your game folders cannot be watched: {error}"));
@@ -274,5 +291,38 @@ mod tests {
         assert!(watching(&report)[0].starts_with("Getting ready"));
         (report.started, report.game_folders) = (true, 1);
         assert_eq!(watching(&report), ["Watching 1 game folder."]);
+    }
+
+    #[test]
+    fn startup_catch_up_dispatches_on_background_worker_without_blocking_gui() {
+        let temp = tempfile::tempdir().unwrap();
+        let games = temp.path().canonicalize().unwrap().join("games");
+        std::fs::create_dir_all(games.join("ps3")).unwrap();
+
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        (app.loaded, app.load_job) = (true, None);
+        app.new_arrivals.enabled = true;
+        let waking = context.clone();
+        let watch = FolderWatch::start(
+            {
+                let games = games.clone();
+                move || vec![games]
+            },
+            move || waking.request_repaint(),
+        )
+        .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !watch.report().started && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        app.new_arrivals.watch = Some(watch);
+
+        // Poll returns quickly on the UI thread and queues a background job.
+        let started = std::time::Instant::now();
+        assert!(!app.poll_new_arrivals(&context, false));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(app.library_folders.job.is_some());
+        assert_eq!(app.new_arrivals.asked, vec![games.join("ps3")]);
     }
 }

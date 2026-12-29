@@ -281,3 +281,80 @@ fn a_relinked_result_changes_the_mark_a_page_made_its_row_with() {
         "a result that did not move is not news"
     );
 }
+
+fn save_matched(database: &Database, archive: i64, source: &str, state: &str, game: &str) {
+    let facts = format!(
+        r#"{{"source":{{"source_id":"{source}","catalogue_sha256":"{SAME}","ecosystem":"tosec","catalogue_names":["Sinclair ZX Spectrum - Games - [TAP]"],"dat_path":"/gone/list.dat"}},"matched_entries":[{{"source_id":"{source}","game_name":"{game}","rom_name":"{game}.tap"}}],"audited_hashes":{{"size_bytes":24}},"hash_evidence":{{"matched_algorithm":"SHA-1","matched_value":"ABCDEF"}}}}"#
+    );
+    database
+        .connection
+        .execute(
+            "INSERT INTO library_dat_identities \
+             (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+              facts_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'exhaustive', 'then', CAST(?4 AS BLOB), 'then', 'then')",
+            params![archive, source, state, facts],
+        )
+        .unwrap();
+}
+
+/// A newer release of a list (other content): a verified result is read with
+/// the entry it matched, and moved only by the caller's decision; a result
+/// without a match is never offered (the new list may list the game now).
+#[test]
+fn verified_results_of_a_replaced_list_carry_their_entry_and_move_with_history() {
+    let (mut database, ids) = library();
+    save_matched(&database, ids[0], OLD, "verified_single_match", "Alpha");
+    save_matched(&database, ids[1], OLD, "no_match", "Beta");
+    let known: HashSet<&str> = [NEW].into_iter().collect();
+    let gone = database.verified_results_of_gone_lists(&known).unwrap();
+    assert_eq!(gone.len(), 1, "only the verified result is offered");
+    let result = &gone[0];
+    assert_eq!(result.archive_id, ids[0]);
+    assert_eq!(result.list, "Sinclair ZX Spectrum - Games - [TAP]");
+    assert_eq!(result.ecosystem, "tosec");
+    assert_eq!(
+        result.entry,
+        ListedEntry {
+            game: "Alpha".into(),
+            rom: "Alpha.tap".into(),
+            size: 24,
+            algorithm: "sha-1".into(),
+            value: "abcdef".into(),
+        }
+    );
+    let list = installed(NEW, OTHER);
+    let report = database
+        .relink_results_by_entry(&[(result.id, result.archive_id, &list)])
+        .unwrap();
+    assert_eq!(report.relinked, 1);
+    assert_eq!(
+        source_of(&database, ids[0]),
+        (NEW.to_string(), Some(NEW.to_string()))
+    );
+    let digest: String = database
+        .connection
+        .query_row(
+            "SELECT json_extract(CAST(facts_json AS TEXT), '$.source.catalogue_sha256') \
+             FROM library_dat_identities WHERE archive_id = ?1",
+            params![ids[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        digest, OTHER,
+        "the result now names the list it is valid in"
+    );
+    let kept: i64 = database
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM library_dat_identity_history \
+             WHERE dat_source_id = ?1 AND replaced_by_state = 'relinked_by_entry'",
+            params![OLD],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+    // The no-match result stays with the list it came from.
+    assert_eq!(source_of(&database, ids[1]).0, OLD.to_string());
+}

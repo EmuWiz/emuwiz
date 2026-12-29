@@ -653,6 +653,38 @@ impl MetadataStore {
         names
     }
 
+    /// Which of `paths` something is stored for: a correction, a chosen
+    /// picture, a provider's answer. An error when any of the store cannot be
+    /// read, as then nothing can be said of the others either.
+    pub(crate) fn paths_stored<'p>(
+        &self,
+        paths: impl IntoIterator<Item = &'p Path>,
+    ) -> std::io::Result<std::collections::HashSet<&'p Path>> {
+        let mut names = std::collections::HashSet::new();
+        let shards = match std::fs::read_dir(&self.root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(std::collections::HashSet::new());
+            }
+            shards => shards?,
+        };
+        for shard in shards {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(shard.path())? {
+                let name = entry?.file_name();
+                if let Some((name, _)) = name.to_str().and_then(|name| name.split_once('.')) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        Ok(paths
+            .into_iter()
+            .filter(|path| names.contains(GameKey::from_path(path).as_str()))
+            .collect())
+    }
+
     /// Brings the record a game had under its path into its record under
     /// `key`, once the game is known by its content hash. Corrections, chosen
     /// pictures and reviews from both are kept; where both chose differently

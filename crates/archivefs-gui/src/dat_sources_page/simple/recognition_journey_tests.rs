@@ -1185,7 +1185,6 @@ fn a_wrong_system_can_be_replaced_by_the_one_the_catalogue_names() {
 fn the_checks_of_an_import_never_save_an_edit_made_meanwhile() {
     let dir = tempfile::tempdir().unwrap();
     let config = setup(dir.path(), CATALOGUES);
-    let before = std::fs::read(&config).unwrap();
     let mut state = page(dir.path());
     state.apply(DatSourcesPageAction::ValidateAll);
     state.pack_checks_autosave = true;
@@ -1195,5 +1194,17 @@ fn the_checks_of_an_import_never_save_an_edit_made_meanwhile() {
     });
     finish(&mut state);
     assert!(state.is_dirty(), "left for the person to save");
-    assert_eq!(std::fs::read(&config).unwrap(), before);
+    // The checks' own results are recorded at once; the edit is not: the
+    // catalogue the person switched off is still on in the saved file.
+    let enabled = |config: &Path| {
+        saved_platforms(config)
+            .into_iter()
+            .find(|(id, _, _)| id == "src-901")
+            .map(|(_, _, enabled)| enabled)
+    };
+    assert_eq!(
+        enabled(&config),
+        Some(true),
+        "the unsaved edit must not reach the file"
+    );
 }

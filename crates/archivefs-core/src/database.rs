@@ -119,7 +119,7 @@ mod checks_follow_drive;
 #[path = "database/checks_follow_drive_tests.rs"]
 mod checks_follow_drive_tests;
 mod nested_scan;
-pub use arrivals::{Arrived, list_arrivals_at};
+pub use arrivals::{Arrived, list_arrivals_at, list_arrivals_at_start};
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
@@ -141,13 +141,18 @@ mod chd_redump_tests;
 mod cue_bin_tests;
 mod dat_current;
 mod dat_relink;
-pub use dat_relink::{InstalledList, RelinkReport};
+#[cfg(test)]
+pub(crate) use dat_relink::ListedEntry;
+pub use dat_relink::{GoneResult, InstalledList, RelinkReport};
 #[cfg(test)]
 #[path = "database/dat_relink_tests.rs"]
 mod dat_relink_tests;
 mod member_key;
 pub use member_key::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 mod dat_inventory;
+#[cfg(test)]
+#[path = "database/dat_inventory_busy_tests.rs"]
+mod dat_inventory_busy_tests;
 #[cfg(test)]
 #[path = "database/disc_sheet_tests.rs"]
 pub(crate) mod disc_sheet_tests;
@@ -455,6 +460,9 @@ pub(crate) fn migration_versions_for_tests() -> Vec<i64> {
         .map(|migration| migration.version)
         .collect()
 }
+
+/// Records enriched from RomM between two commits.
+const ROMM_ENRICHMENT_BATCH: usize = 1000;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -7331,10 +7339,44 @@ impl Database {
         cache: &crate::identity_source::cache::IdentityCache,
         generation: u64,
     ) -> Result<PlatformIdentityEnrichmentSummary> {
+        // Writes go in batches of ROMM_ENRICHMENT_BATCH records, each batch one
+        // commit, instead of one commit per changed record. A batch is small
+        // enough that the window's own writes are never kept waiting for long,
+        // and every record's change stands alone, so a stop between batches
+        // leaves nothing half done.
+        self.connection
+            .execute_batch("SAVEPOINT archivefs_romm_enrichment")
+            .map_err(|error| db_error("failed to start the RomM enrichment batch", error))?;
+        let result = self.enrich_platforms_from_romm_records(cache, generation);
+        let end = if result.is_ok() {
+            "RELEASE SAVEPOINT archivefs_romm_enrichment"
+        } else {
+            "ROLLBACK TO SAVEPOINT archivefs_romm_enrichment; \
+             RELEASE SAVEPOINT archivefs_romm_enrichment"
+        };
+        self.connection
+            .execute_batch(end)
+            .map_err(|error| db_error("failed to finish the RomM enrichment batch", error))?;
+        result
+    }
+
+    fn enrich_platforms_from_romm_records(
+        &mut self,
+        cache: &crate::identity_source::cache::IdentityCache,
+        generation: u64,
+    ) -> Result<PlatformIdentityEnrichmentSummary> {
         let mut summary = PlatformIdentityEnrichmentSummary::default();
         // Enrichment never adds or moves archives, so one read serves the run.
         let archives = self.archive_path_lookup()?;
-        for record in &cache.records {
+        for (index, record) in cache.records.iter().enumerate() {
+            if index > 0 && index % ROMM_ENRICHMENT_BATCH == 0 {
+                self.connection
+                    .execute_batch(
+                        "RELEASE SAVEPOINT archivefs_romm_enrichment; \
+                         SAVEPOINT archivefs_romm_enrichment",
+                    )
+                    .map_err(|error| db_error("failed to commit a RomM enrichment batch", error))?;
+            }
             let Some(provider) =
                 crate::platform::identity::PlatformIdentityEvidence::from_romm(record, generation)
             else {
@@ -24624,6 +24666,30 @@ echo "$out"
             }
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    /// More records than one batch commits: every one is still counted, and the
+    /// archive ends up with exactly one platform row.
+    #[test]
+    fn romm_enrichment_across_several_batches_counts_every_record_once() {
+        let (root, mut database, archive_id) = unknown_archive_database("romm-batches");
+        let archive = load_archive(&database, archive_id);
+        let mut cache = romm_cache_for(&archive, "PSP");
+        let record = cache.records[0].clone();
+        cache.records = (0..(2 * ROMM_ENRICHMENT_BATCH + 50))
+            .map(|_| record.clone())
+            .collect();
+        let summary = database
+            .enrich_platforms_from_romm_cache(&cache, 10)
+            .unwrap();
+        assert_eq!(summary.evidence_considered, cache.records.len());
+        assert_eq!(summary.applied + summary.unchanged, cache.records.len());
+        assert_eq!(platform_rows(&database, archive_id), 1);
+        assert_eq!(
+            load_archive(&database, archive_id).platform.as_deref(),
+            Some("PSP")
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

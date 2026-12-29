@@ -4,6 +4,7 @@ use super::*;
 use crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY;
 use crate::dat::rename_apply::journal::write_journal;
 use crate::{Config, scan_and_persist};
+use std::os::unix::fs::MetadataExt;
 
 struct Library {
     _dir: tempfile::TempDir,
@@ -76,7 +77,7 @@ fn reorganised_library() -> Library {
             "entries": [{
                 "source_path": from, "destination_path": to,
                 "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
-                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "identity": {"size_bytes": 6, "modified_unix": fs::metadata(&to).unwrap().mtime(), "kind": "regular_file"},
                 "state": "applied"
             }]
         }))
@@ -272,6 +273,10 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             left_for_review: 3,
             not_connected: 0,
             drive_busy: 0,
+            kept: KeptReasons {
+                same_name_size_date: 3,
+                ..KeptReasons::default()
+            },
         }
     );
     assert!(totals.empty_folders >= 1);
@@ -764,7 +769,7 @@ fn a_separate_copy_is_never_combined_as_a_move() {
             "entries": [{
                 "source_path": old, "destination_path": copy,
                 "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
-                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "identity": {"size_bytes": 6, "modified_unix": fs::metadata(&copy).unwrap().mtime(), "kind": "regular_file"},
                 "state": "applied"
             }]
         }))

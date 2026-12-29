@@ -217,6 +217,19 @@ pub fn catalogue_audit_targets_with(
     scan_root: &Path,
     remote: RemoteFiles,
 ) -> CatalogueAuditTargets {
+    catalogue_audit_targets_following(row_paths, scan_root, remote, &BTreeSet::new())
+}
+
+/// [`catalogue_audit_targets_with`], also taking the game links in `links`:
+/// rows that are links a check has already followed to a game file it may
+/// read (see `crate::storage_class::Links`). Any other link is still not a
+/// target.
+pub fn catalogue_audit_targets_following(
+    row_paths: impl IntoIterator<Item = PathBuf>,
+    scan_root: &Path,
+    remote: RemoteFiles,
+    links: &BTreeSet<PathBuf>,
+) -> CatalogueAuditTargets {
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut rows = 0usize;
     let mut unavailable = 0usize;
@@ -227,7 +240,13 @@ pub fn catalogue_audit_targets_with(
         if !path.starts_with(scan_root) {
             continue;
         }
-        match std::fs::symlink_metadata(&path) {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(own) if own.file_type().is_symlink() && links.contains(&path) => {
+                std::fs::metadata(&path)
+            }
+            own => own,
+        };
+        match metadata {
             Ok(metadata) if metadata.is_file() => {
                 rows += 1;
                 // A remote descriptor is not opened either: that is a read.

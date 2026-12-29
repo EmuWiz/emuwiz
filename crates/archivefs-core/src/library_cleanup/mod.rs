@@ -21,8 +21,14 @@
 //!   thread.
 
 pub mod duplicates;
+pub mod empty_records;
 pub mod folders;
+pub mod kept_reasons;
+mod recorded_files;
 pub mod relocation;
+pub(crate) mod romm_checksums;
+
+pub(crate) use recorded_files::describes as describes_recorded_file;
 
 pub use crate::database::combine_records::{CombineRun, combine_runs};
 use std::path::PathBuf;
@@ -118,12 +124,7 @@ fn removed_folders(
     let proven: HashSet<i64> = found
         .clear
         .iter()
-        .filter(|m| {
-            matches!(
-                m.basis,
-                relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz
-            )
-        })
+        .filter(|m| m.basis.is_proof())
         .map(|m| m.old)
         .collect();
     let mut listed: HashMap<&std::ffi::OsStr, Vec<Option<u64>>> = HashMap::new();
@@ -272,8 +273,15 @@ pub fn summarize_library_cleanup(
     let (rows, active, roots) = relocation::load_rows(db)?;
     mark("records", &mut since);
     let renames = crate::catalogue_supersession::rename_history(db.path());
-    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
+    let mut found = relocation::classify_with_renames(
+        &rows,
+        &active,
+        &renames,
+        &crate::catalogue_supersession::recorded_files(db.path()),
+    );
     mark("matches", &mut since);
+    recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
+    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     mark("old places", &mut since);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
@@ -304,11 +312,10 @@ pub fn summarize_library_cleanup(
         if db.combine_conflicts(pair_of(&found_match))? {
             conflicting += 1;
         } else {
-            match found_match.basis {
-                relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz => {
-                    verified += 1
-                }
-                _ => probable += 1,
+            if found_match.basis.is_proof() {
+                verified += 1;
+            } else {
+                probable += 1;
             }
             kept.push(found_match);
         }
@@ -478,7 +485,7 @@ fn drop_unproven_removed(
     for (root, olds) in asked {
         let folder = root.clone();
         let answer = gate.ask_while_progressing(&root, move |progress| {
-            if !std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some()) {
+            if crate::bounded_paths::holds_nothing(&folder).unwrap_or(true) {
                 return Vec::new();
             }
             olds.into_iter()
@@ -504,8 +511,7 @@ fn pair_of(found: &relocation::Match) -> crate::database::combine_records::Combi
     crate::database::combine_records::CombinePair {
         old: found.old,
         twin: found.twin,
-        date_may_differ: found.basis == relocation::Basis::NameSizeSystem,
-        renamed: found.basis == relocation::Basis::RenamedByEmuWiz,
+        basis: found.basis,
     }
 }
 
@@ -541,12 +547,57 @@ fn pairs_among(
                 .into(),
         ));
     }
+    let looked = classified(db, gate, only)?;
+    let by_id: std::collections::HashMap<i64, &relocation::Row> =
+        looked.rows.iter().map(|row| (row.id, row)).collect();
+    let wanted_checked = group == CleanupGroup::RelocatedClear;
+    let clear: Vec<&relocation::Match> = looked
+        .clear
+        .iter()
+        .filter(|found| found.basis.is_proof() == wanted_checked)
+        .collect();
+    let mut pairs: Vec<Pair> = clear.iter().map(|found| pair_of(found)).collect();
+    pairs.sort_by_key(|p| (p.old, p.twin));
+    let sample = clear
+        .iter()
+        .take(SAMPLE_PAIRS)
+        .filter_map(|pair| {
+            let (old, twin) = (by_id.get(&pair.old)?, by_id.get(&pair.twin)?);
+            Some(CombinePair {
+                old_path: old.path.clone(),
+                new_path: twin.path.clone(),
+                size_bytes: twin.size.unwrap_or(0),
+                modified_unix: twin.modified.unwrap_or(0),
+                reason: pair.basis.label().to_string(),
+            })
+        })
+        .collect();
+    Ok((pairs, sample))
+}
+
+/// The library's records and the matches that may be combined.
+struct Classified {
+    rows: Vec<relocation::Row>,
+    active: std::collections::HashSet<i64>,
+    /// Neither side on storage that is away, and the records do not disagree.
+    clear: Vec<relocation::Match>,
+}
+
+/// Every match among the records (or the given ones), proven or probable.
+fn classified(db: &Database, gate: &PathGate, only: Option<&[i64]>) -> Result<Classified> {
     let (rows, active, roots) = match only {
         None => relocation::load_rows(db)?,
         Some(ids) => relocation::load_rows_by_id(db, ids)?,
     };
     let renames = crate::catalogue_supersession::rename_history(db.path());
-    let mut found = relocation::classify_with_renames(&rows, &active, &renames);
+    let mut found = relocation::classify_with_renames(
+        &rows,
+        &active,
+        &renames,
+        &crate::catalogue_supersession::recorded_files(db.path()),
+    );
+    recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
+    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
@@ -563,36 +614,18 @@ fn pairs_among(
                 .is_some_and(|row| !away.iter().any(|folder| row.path.starts_with(folder)))
         })
     });
-    let wanted_checked = group == CleanupGroup::RelocatedClear;
-    let mut kept = Vec::new();
+    let mut clear = Vec::new();
     for found_match in std::mem::take(&mut found.clear) {
-        let proven = matches!(
-            found_match.basis,
-            relocation::Basis::SameChecksum | relocation::Basis::RenamedByEmuWiz
-        );
-        if proven == wanted_checked && !db.combine_conflicts(pair_of(&found_match))? {
-            kept.push(found_match);
+        if !db.combine_conflicts(pair_of(&found_match))? {
+            clear.push(found_match);
         }
     }
-    found.clear = kept;
-    let mut pairs: Vec<Pair> = found.clear.iter().map(pair_of).collect();
-    pairs.sort_by_key(|p| (p.old, p.twin));
-    let sample = found
-        .clear
-        .iter()
-        .take(SAMPLE_PAIRS)
-        .filter_map(|pair| {
-            let (old, twin) = (by_id.get(&pair.old)?, by_id.get(&pair.twin)?);
-            Some(CombinePair {
-                old_path: old.path.clone(),
-                new_path: twin.path.clone(),
-                size_bytes: twin.size.unwrap_or(0),
-                modified_unix: twin.modified.unwrap_or(0),
-                reason: pair.basis.label().to_string(),
-            })
-        })
-        .collect();
-    Ok((pairs, sample))
+    drop(by_id);
+    Ok(Classified {
+        rows,
+        active,
+        clear,
+    })
 }
 
 fn token_of(pairs: &[crate::database::combine_records::CombinePair]) -> PlanToken {

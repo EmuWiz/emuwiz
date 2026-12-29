@@ -33,7 +33,25 @@ pub(super) struct Entry {
 }
 
 /// How Home and the page name this build: the same words in both places.
-pub(super) const HEADING: &str = "New in dev.10.7";
+pub(super) const HEADING: &str = "New in dev.10.8";
+
+/// What dev.10.8 changed for a person, one plain line each. Add a line only for something seen
+/// working in the window; a line for work that was only built and tested says so, as the older
+/// builds' lines do.
+pub(super) fn dev108_lines() -> &'static [&'static str] {
+    &[
+        "Renaming a large list, such as ZX Spectrum, previews, renames and undoes without the window stalling, and the check before a rename takes about a second instead of over a minute.",
+        "Provider keys can be saved and are kept after a restart, also when your home folder holds a leftover Git folder.",
+        "Sources & Providers has its own entry in the sidebar.",
+        "New games placed in a watched folder are listed by themselves when List new games by themselves is on. It is off by default.",
+        "CD32 games are counted under CD32 from the first look.",
+        "A busy drive now reads not answering, never not connected.",
+        "A package that is not installed has no Play button, and PSP packages are listed as PSP.",
+        "Amiga IPF disks start with the plugin installed from the window. The A500+ model set is needed.",
+        "The window title, About and the command-line version now name the exact revision and its commit, for example dev.10.8-r10. This is built and tested, but was not yet seen in a window.",
+        "Identify my games on Organise Library now appears in Activity while it runs. This is built and tested, but was not yet seen in a window.",
+    ]
+}
 
 /// What is new in dev.10.7, at most eight, with the problems reported in
 /// dev.10.6 first. Add an entry only when the feature is merged and was seen
@@ -466,7 +484,7 @@ pub(super) fn earlier_cards() -> Vec<Card> {
 fn home_sentence() -> String {
     format!(
         "{} things new or fixed in this build. The page also says what does not work yet.",
-        entries().len() + smaller_improvements().len()
+        dev108_lines().len()
     )
 }
 
@@ -492,23 +510,7 @@ pub(super) fn home_card(ui: &mut egui::Ui) -> bool {
 pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
     let mut open = None;
     ui.label(RichText::new(HEADING).size(page_kit::H2).strong());
-    let items = entries();
-    page_kit::card_grid(ui, "whats-new-front", 380.0, items.len(), |ui, index| {
-        let item = &items[index];
-        if let Some(bytes) = item.picture {
-            show_picture(ui, item.card.title, bytes);
-        }
-        if card_body(ui, &item.card, item.find) {
-            open = Some(item.card.route.clone());
-        }
-    });
-    ui.add_space(page_kit::GAP);
-    ui.label(
-        RichText::new("Smaller improvements")
-            .size(page_kit::H3)
-            .strong(),
-    );
-    for line in smaller_improvements() {
+    for line in dev108_lines() {
         ui.label(RichText::new(format!("• {line}")).size(page_kit::BODY));
     }
     ui.add_space(page_kit::GAP);
@@ -517,6 +519,24 @@ pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
         ui.label(RichText::new(format!("• {line}")).size(page_kit::BODY));
     }
     ui.add_space(page_kit::GAP);
+    egui::CollapsingHeader::new(RichText::new("Earlier: dev.10.7").size(page_kit::H3))
+        .id_salt("whats-new-earlier-dev107")
+        .show(ui, |ui| {
+            let items = entries();
+            page_kit::card_grid(ui, "whats-new-front", 380.0, items.len(), |ui, index| {
+                let item = &items[index];
+                if let Some(bytes) = item.picture {
+                    show_picture(ui, item.card.title, bytes);
+                }
+                if card_body(ui, &item.card, item.find) {
+                    open = Some(item.card.route.clone());
+                }
+            });
+            ui.add_space(page_kit::GAP);
+            for line in smaller_improvements() {
+                ui.label(RichText::new(format!("• {line}")).size(page_kit::BODY));
+            }
+        });
     egui::CollapsingHeader::new(RichText::new("Earlier: dev.10.6").size(page_kit::H3))
         .id_salt("whats-new-earlier-dev106")
         .show(ui, |ui| {
@@ -668,6 +688,7 @@ mod tests {
     fn smaller_improvements_and_limits_are_one_plain_line_each() {
         let lines = smaller_improvements()
             .iter()
+            .chain(dev108_lines())
             .chain(what_to_know())
             .chain(earlier_dev106_smaller());
         for line in lines {
@@ -781,7 +802,7 @@ mod tests {
     /// page lists as new or fixed, and both earlier builds are still there.
     #[test]
     fn home_and_the_page_name_the_same_build() {
-        assert_eq!(HEADING, "New in dev.10.7");
+        assert_eq!(HEADING, "New in dev.10.8");
         let home = drawn(|ui| {
             home_card(ui);
         });
@@ -794,13 +815,13 @@ mod tests {
                 "{place}: {texts:?}"
             );
         }
-        let count = entries().len() + smaller_improvements().len();
+        let count = dev108_lines().len();
         let start = format!("{count} things new or fixed in this build.");
         assert!(home_sentence().starts_with(&start), "{}", home_sentence());
         assert!(home.contains(&home_sentence()), "{home:?}");
         for heading in [
-            "Smaller improvements",
             "What to know",
+            "Earlier: dev.10.7",
             "Earlier: dev.10.6",
             "Earlier: dev.10.5",
         ] {

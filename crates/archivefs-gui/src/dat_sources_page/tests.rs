@@ -2230,6 +2230,37 @@ fn validating_reports_the_format_and_counts_it_observed() {
     );
 }
 
+/// A check's own result (Checked time, entry count, health) is kept at once,
+/// like the expected list it saved: a restart finds it without a Save press.
+#[test]
+fn a_validation_result_survives_a_restart_without_a_save_press() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("no-intro.dat", LOGIQX);
+
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::AddFile { path: dat });
+    page.apply(DatSourcesPageAction::Save);
+    page.apply(DatSourcesPageAction::Validate {
+        id: "no-intro".to_string(),
+    });
+    run_to_completion(&mut page);
+    assert!(
+        !page.view().dirty,
+        "the check's own result is not an unsaved change"
+    );
+
+    // Drop the page state without a Save press and read the settings again.
+    drop(page);
+    let reloaded = fixture.page();
+    let row = &reloaded.view().rows[0];
+    assert_eq!(row.health_state, DatHealthState::Valid);
+    assert_eq!(row.entry_count, Some(1));
+    assert!(
+        row.last_validated.is_some(),
+        "the Checked time is there after a restart"
+    );
+}
+
 #[test]
 fn validating_a_broken_dat_reports_it_without_touching_the_file() {
     let fixture = Fixture::new();
@@ -2253,8 +2284,11 @@ fn validating_a_broken_dat_reports_it_without_touching_the_file() {
     );
 }
 
+/// Owner requirement (2026-12-29): a validated catalogue's own result is kept
+/// at once. It is no longer an unsaved change; what the person edits still is,
+/// and discarding those edits leaves the recorded result alone.
 #[test]
-fn a_validation_result_becomes_an_unsaved_change_the_user_can_discard() {
+fn a_validation_result_is_recorded_at_once_and_discarding_edits_keeps_it() {
     let fixture = Fixture::new();
     let dat = fixture.write("no-intro.dat", LOGIQX);
     let mut page = fixture.page();
@@ -2266,14 +2300,21 @@ fn a_validation_result_becomes_an_unsaved_change_the_user_can_discard() {
         id: "no-intro".to_string(),
     });
     run_to_completion(&mut page);
-
     assert!(
-        page.view().dirty,
-        "the observed health is a change like any other, not written behind the user's back"
+        !page.view().dirty,
+        "the check's own result is recorded, not left as an unsaved change"
     );
+
+    // An edit the person makes is still an unsaved change, and discarding it
+    // keeps the recorded result.
+    page.apply(DatSourcesPageAction::SetRevisionPolicy {
+        scope: None,
+        policy: RevisionPolicy::LatestVerified,
+    });
+    assert!(page.view().dirty);
     page.apply(DatSourcesPageAction::Revert);
     assert!(!page.view().dirty);
-    assert_eq!(page.view().rows[0].health_state, DatHealthState::NotChecked);
+    assert_eq!(page.view().rows[0].health_state, DatHealthState::Valid);
 }
 
 #[test]
@@ -10640,6 +10681,59 @@ mod persist_expected_inventory {
             .close()
             .unwrap();
         path
+    }
+
+    /// The result line itself names why a save failed; the person is not sent
+    /// to the technical details to find out whether the library was merely busy.
+    #[test]
+    fn a_busy_library_is_named_on_the_result_line() {
+        let report = report(DatHealthState::Valid, "no-intro-nes");
+        let mut result = DatSaveResult::validation(&report);
+        result.failed(
+            "saving expected DAT inventory",
+            archivefs_core::ArchiveFsError::Database(
+                "Not saved: your library is busy right now: other work kept it. (database is locked)"
+                    .to_string(),
+            ),
+        );
+        assert!(result.is_failure());
+        assert!(
+            result.explanation.contains("busy with other work"),
+            "{}",
+            result.explanation
+        );
+        assert!(
+            result.explanation.contains("last saved catalogue"),
+            "{}",
+            result.explanation
+        );
+        assert!(
+            result
+                .technical_details
+                .iter()
+                .any(|line| line.contains("database is locked"))
+        );
+    }
+
+    #[test]
+    fn any_other_save_failure_keeps_its_real_cause_in_the_technical_details() {
+        let report = report(DatHealthState::Valid, "no-intro-nes");
+        let mut result = DatSaveResult::validation(&report);
+        result.failed(
+            "saving expected DAT inventory",
+            archivefs_core::ArchiveFsError::Database(
+                "failed to persist expected DAT entry: no such table: dat_expected_entries"
+                    .to_string(),
+            ),
+        );
+        assert!(
+            result
+                .technical_details
+                .iter()
+                .any(|detail| detail.contains("no such table: dat_expected_entries")),
+            "{:?}",
+            result.technical_details
+        );
     }
 
     #[test]

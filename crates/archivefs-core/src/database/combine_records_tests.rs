@@ -70,8 +70,7 @@ fn moved_library() -> (tempfile::TempDir, Database, Vec<CombinePair>, PathBuf) {
             CombinePair {
                 old: o.0,
                 twin: n.0,
-                date_may_differ: false,
-                renamed: false,
+                basis: crate::library_cleanup::relocation::Basis::NameSizeDate,
             }
         })
         .collect();
@@ -379,8 +378,7 @@ fn combining_a_moved_game_keeps_the_title_the_person_gave_it_and_undo_restores_b
     let pairs = [(quest, quest_twin), (other, other_twin)].map(|(old, twin)| CombinePair {
         old,
         twin,
-        date_may_differ: false,
-        renamed: false,
+        basis: crate::library_cleanup::relocation::Basis::NameSizeDate,
     });
     let cancel = AtomicBool::new(false);
     let result = db

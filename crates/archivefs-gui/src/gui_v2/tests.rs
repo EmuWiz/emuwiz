@@ -147,6 +147,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork_job: None,
         artwork_totals: super::activity::ArtworkTotals::default(),
         index_job: None,
+        catch_up_done: Default::default(),
+        catch_up_context: context.clone(),
         browse_play: Default::default(),
         library_selection: Default::default(),
         batch_selection: super::multi_selection::MultiSelection::with_limit(
@@ -3116,6 +3118,12 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     let mut app = fixture(&context);
     app.library = Arc::new(Library::new(vec![archive(1, "Pac-Man", Some("Arcade"))]));
     app.router.current = Route::Section(Section::Check);
+    // The registry is read in a worker, never in the frame; the answer a worker would bring for a
+    // fixture with no MAME catalogue is given directly so the frame is the same every time.
+    app.identify_games.arcade = Some((
+        std::time::Instant::now(),
+        crate::dat_sources_page::simple::ArcadeSetupState::NoCatalogue,
+    ));
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
     assert!(strings.iter().any(|value| value.contains("Identify Games")));
     // No MAME catalogue is registered in this fixture, so the page must not
@@ -3869,6 +3877,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             amiga_display: Default::default(),
             auto_identify: true,
             auto_identify_remote: false,
+            auto_identify_local_archives: true,
             list_new_games: false,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
