@@ -255,7 +255,7 @@ mod tests {
         let waiter = {
             let mutex = mutex.clone();
             std::thread::spawn(move || {
-                let _ = lock_named(&mutex, "the test lock");
+                let _held = lock_named(&mutex, "the test lock");
             })
         };
         let began = Instant::now();
