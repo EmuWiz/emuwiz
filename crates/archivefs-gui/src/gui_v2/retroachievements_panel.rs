@@ -372,7 +372,8 @@ impl State {
         };
         egui::CollapsingHeader::new(format!("RetroAchievements account — {status}"))
             .id_salt("retroachievements-account")
-            .default_open(!account.key)
+            // Closed: an optional form must not push the page down on every game.
+            .default_open(false)
             .show(ui, |ui| {
                 ui.add(
                     egui::Label::new(
