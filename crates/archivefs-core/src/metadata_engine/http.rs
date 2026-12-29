@@ -149,12 +149,15 @@ impl Default for UreqEngineTransport {
     }
 }
 
+/// The error of a request that never reached the provider.
+pub(crate) const NO_CONNECTION: &str = "no connection could be made (check your network)";
+
 /// What a failed request is called, without the address.
 fn transport_error(error: ureq::Error) -> String {
     match error {
         ureq::Error::Timeout(_) => "the request timed out".to_string(),
         ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
-            "no connection could be made (check your network)".to_string()
+            NO_CONNECTION.to_string()
         }
         ureq::Error::Tls(_) => "the secure connection could not be set up".to_string(),
         _ => "an unexpected transport error occurred".to_string(),

@@ -137,6 +137,8 @@ pub enum RequestOutcome {
     },
     /// A network or server failure.
     Failed,
+    /// The provider was never reached: nothing of its allowance was used.
+    NotReached,
     /// The provider refused the key or the sign-in (401, 403).
     SignInRefused,
 }
@@ -416,6 +418,9 @@ impl Shared {
         entry.in_flight = entry.in_flight.saturating_sub(1);
         match outcome {
             RequestOutcome::Failed => {}
+            RequestOutcome::NotReached => {
+                entry.saved.used_today = entry.saved.used_today.saturating_sub(1);
+            }
             RequestOutcome::Success => {
                 // A usable answer from a key-based provider. ScreenScraper
                 // can answer 200 with an error in the body, so it is marked
@@ -815,6 +820,10 @@ fn hasheous_outcome<R>(
         Err(HasheousRequestError::Authentication { .. })
         | Err(HasheousRequestError::PermissionDenied { .. }) => RequestOutcome::SignInRefused,
         Err(HasheousRequestError::HttpStatus { .. }) => RequestOutcome::Unsuccessful,
+        // A detail that begins with the status is an answer that broke off.
+        Err(HasheousRequestError::Network { detail }) if !detail.starts_with("HTTP ") => {
+            RequestOutcome::NotReached
+        }
         Err(_) => RequestOutcome::Failed,
     }
 }
@@ -1153,7 +1162,11 @@ fn limited_call(
 fn settle_reply(permit: Permit, result: Result<HttpReply, String>) -> Result<HttpReply, String> {
     match result {
         Err(error) => {
-            permit.finish(RequestOutcome::Failed);
+            permit.finish(if error == super::http::NO_CONNECTION {
+                RequestOutcome::NotReached
+            } else {
+                RequestOutcome::Failed
+            });
             Err(error)
         }
         Ok(mut reply) => {
@@ -2106,5 +2119,16 @@ mod tests {
     fn seconds_until_day_end_counts_to_utc_midnight() {
         assert_eq!(seconds_until_day_end(DAY_SECONDS * 3), DAY_SECONDS);
         assert_eq!(seconds_until_day_end(DAY_SECONDS * 3 + 86_399), 1);
+    }
+
+    #[test]
+    fn a_request_that_never_reached_the_provider_is_not_counted() {
+        let (limiter, _) = limiter(limits(2));
+        let permit = limiter.try_acquire(P, Priority::Background).unwrap();
+        permit.finish(RequestOutcome::NotReached);
+        assert_eq!(limiter.status(P).used_today, 0);
+        let permit = limiter.try_acquire(P, Priority::Background).unwrap();
+        permit.finish(RequestOutcome::Failed);
+        assert_eq!(limiter.status(P).used_today, 1);
     }
 }
