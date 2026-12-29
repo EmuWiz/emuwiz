@@ -1406,12 +1406,23 @@ fn a_resumed_rename_keeps_the_approved_names_after_the_naming_choice_changed() {
     use crate::dat::naming_preference::{KEEPS_YOUR_NAMES, NamesBy, NamingPreference};
     use crate::dat::rom_organisation::bulk_request::{BulkRequest, TakeUp, settle_and_check};
     use crate::dat::rom_organisation::name_sources::{NameSource, RuleGame, preview_by_rule};
-    let f = verified_fixture();
-    f.sized();
+    let f = Fixture::new();
+    // Taken in as a scan does, so the game can be renamed.
     let mut db = Database::open_or_create(&f.db).unwrap();
-    let saved = db.library_dat_identities_for_item(1).unwrap().remove(0);
+    db.register_source_folders(std::slice::from_ref(&f.root))
+        .unwrap();
+    let folder = db.list_source_folders().unwrap()[0].id;
+    std::fs::write(f.root.join("a.tap"), MATCHING).unwrap();
+    let archive = crate::Archive::from_path_in_root(f.root.join("a.tap"), &f.root).unwrap();
+    let id = db
+        .upsert_archive(folder, &f.root, &archive)
+        .unwrap()
+        .archive_id;
+    db.set_manual_platform(id, "ZX Spectrum").unwrap();
+    assert_eq!(f.run().verified, 1);
+    let saved = db.library_dat_identities_for_item(id).unwrap().remove(0);
     let row = crate::database::OtherCatalogueNames {
-        archive_id: 1,
+        archive_id: id,
         source_id: saved.source.source_id.clone(),
         name: saved.canonical.canonical_dat_name.clone(),
         hashes: saved.audited_hashes.clone(),
