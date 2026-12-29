@@ -191,7 +191,14 @@ fn a_release_number_in_one_list_of_a_provider_never_leaves_a_game_unconfirmed() 
             other => panic!("expected a match, got {:?}", describe(&other)),
         }
     }
-    // Two numbers, or another edition: still two names.
+    // Two numbers beside the plain name: every list matched the same bytes and
+    // agrees on the name without its number, and no number is claimed.
+    let another_number = v(DatEcosystem::NoIntro, "0124 - Star Miner (Europe)");
+    match settle_of(&[numbered.clone(), another_number, plain.clone()]) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![2]),
+        other => panic!("expected a match, got {:?}", describe(&other)),
+    }
+    // Two numbers without it, or another edition: still two names.
     for other in ["0124 - Star Miner (Europe)", "Star Miner (Europe) (Rev 1)"] {
         let seen = [
             numbered.clone(),
