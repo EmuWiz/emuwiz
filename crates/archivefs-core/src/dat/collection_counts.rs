@@ -143,6 +143,12 @@ pub struct CollectionCounts {
     /// Games an emulator installed itself. They are the person's games, but no
     /// catalogue lists them, so they are in none of the parts below.
     pub installed_games: usize,
+    /// Switch updates and DLC (by the title ID in their names): in the list
+    /// and in their own state, but in no part of the counts and not in the
+    /// total, so the parts still add up to the games.
+    pub updates_and_dlc: usize,
+    /// Of those: known to be missing from their storage (not counted as here).
+    pub updates_and_dlc_missing: usize,
     /// The whole collection, without those.
     pub all: Buckets,
     /// The same, for each system (`"(no system)"` for games without one).
@@ -219,7 +225,8 @@ impl CollectionCounts {
     /// for every system.
     pub fn is_consistent(&self) -> bool {
         self.all.parts() == self.all.current_games
-            && self.archive_records == self.all.current_games + self.historical_records
+            && self.archive_records
+                == self.all.current_games + self.historical_records + self.updates_and_dlc
             && self
                 .by_system
                 .values()
@@ -527,6 +534,15 @@ fn count_gathered(
             ..facts
         };
         counts.states.insert(archive.id, game_state(&facts));
+        if !super::rom_organisation::switch_kind::counts_as_a_game(
+            &archive.absolute_path,
+            platforms.get(&archive.id).map(String::as_str),
+        ) {
+            counts.updates_and_dlc += 1;
+            counts.updates_and_dlc_missing += usize::from(facts.missing);
+            each(archive, &system, None);
+            continue;
+        }
         place(&mut counts.all, &facts);
         let mut one = Buckets::default();
         place(&mut one, &facts);

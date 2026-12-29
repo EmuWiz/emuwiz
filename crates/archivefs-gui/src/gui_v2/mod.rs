@@ -1529,12 +1529,13 @@ impl App {
         // unreadable folders is "Needs attention",
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
-            "{}{} games available to browse. Original game files were not changed.{}{}",
+            "{}{} games{} available to browse. Original game files were not changed.{}{}",
             stopped
                 .as_deref()
                 .map(|stopped| format!("{stopped} "))
                 .unwrap_or_default(),
             browse_play::thousands(library.total()),
+            library.plus_updates_and_dlc(),
             library
                 .scan_note
                 .as_deref()
