@@ -626,6 +626,7 @@ fn with_cover(basis: MatchBasis, url: String) -> ProviderCandidate {
     found.assets.push(AssetReference {
         kind: AssetKind::CoverFront,
         url,
+        region: None,
     });
     found
 }
@@ -949,6 +950,7 @@ fn a_confirmed_game_and_its_artwork_survive_a_later_answer_for_another_game() {
                 assets: vec![AssetReference {
                     kind: AssetKind::CoverFront,
                     url: format!("{origin}{picture}"),
+                    region: None,
                 }],
                 ..candidate(basis, "Super Mario World", &[])
             }])
@@ -1003,6 +1005,7 @@ fn a_confirmed_game_and_its_artwork_survive_a_later_answer_for_another_game() {
                 assets: vec![AssetReference {
                     kind: AssetKind::CoverFront,
                     url: format!("{origin}/b.png"),
+                    region: None,
                 }],
                 ..candidate(MatchBasis::ProviderIdFromHash, "Another Game", &[])
             }])
@@ -1337,6 +1340,7 @@ fn a_refresh_for_one_kind_of_artwork_keeps_the_other_kinds() {
                 .map(|kind| AssetReference {
                     kind: *kind,
                     url: format!("{origin}/{}.png", kind.slug()),
+                    region: None,
                 })
                 .collect(),
             ..candidate(MatchBasis::ProviderIdFromHash, "Super Mario World", &[])
@@ -1402,6 +1406,7 @@ fn a_rate_limited_download_pauses_the_provider_for_the_rest_of_the_run() {
             assets: vec![AssetReference {
                 kind: AssetKind::CoverFront,
                 url: format!("{origin}/cover.png"),
+                region: None,
             }],
             ..candidate(MatchBasis::ProviderIdFromHash, "Any", &[])
         }])

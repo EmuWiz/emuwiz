@@ -148,7 +148,11 @@ impl<'a> SteamGridDb<'a> {
                 .filter_map(|picture| picture.url)
                 .find(|url| approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok())
             {
-                assets.push(AssetReference { kind, url });
+                assets.push(AssetReference {
+                    kind,
+                    url,
+                    region: None,
+                });
             }
         }
         Ok(assets)
@@ -307,10 +311,12 @@ mod tests {
                 AssetReference {
                     kind: AssetKind::CoverFront,
                     url: "https://cdn2.steamgriddb.com/grid/abc.png".to_string(),
+                    region: None,
                 },
                 AssetReference {
                     kind: AssetKind::Logo,
                     url: "https://cdn2.steamgriddb.com/logo/x.png".to_string(),
+                    region: None,
                 },
             ]
         );

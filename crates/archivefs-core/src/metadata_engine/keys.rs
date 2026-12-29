@@ -29,6 +29,12 @@ pub struct ProviderKeyFiles {
     /// Optional: Hasheous hash lookups work without one.
     #[serde(default)]
     pub hasheous_key_file: Option<PathBuf>,
+    /// File holding the user's own IGDB key.
+    #[serde(default)]
+    pub igdb_key_file: Option<PathBuf>,
+    /// File holding the user's own MobyGames API key.
+    #[serde(default)]
+    pub mobygames_key_file: Option<PathBuf>,
 }
 
 pub fn provider_settings_path(engine_root: &Path) -> PathBuf {
@@ -155,6 +161,7 @@ mod tests {
             thegamesdb_key_file: Some(PathBuf::from("/home/u/.config/emuwiz/tgdb-key")),
             steamgriddb_key_file: None,
             hasheous_key_file: Some(PathBuf::from("/home/u/.config/emuwiz/hasheous-key")),
+            ..ProviderKeyFiles::default()
         };
         save_provider_key_files(root.path(), &files).unwrap();
         assert_eq!(load_provider_key_files(root.path()).unwrap(), files);

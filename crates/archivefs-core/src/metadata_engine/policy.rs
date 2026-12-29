@@ -48,6 +48,10 @@ pub struct ProviderPolicy {
     pub mode: ScrapeMode,
     #[serde(default = "default_not_found_days")]
     pub not_found_days: u32,
+    /// Preferred artwork regions, highest first (`wor`, `eu`, `us`, `jp`...).
+    /// Empty means no preference.
+    #[serde(default)]
+    pub regions: Vec<String>,
 }
 
 fn default_not_found_days() -> u32 {
@@ -61,6 +65,7 @@ impl Default for ProviderPolicy {
             disabled: BTreeSet::new(),
             mode: ScrapeMode::MissingOnly,
             not_found_days: DEFAULT_NOT_FOUND_DAYS,
+            regions: Vec::new(),
         }
     }
 }

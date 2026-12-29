@@ -377,7 +377,11 @@ impl<'a> TheGamesDb<'a> {
         }
         let url = format!("{}/{filename}", base.trim_end_matches('/'));
         approved_https_url(&url, approved_hosts(Provider::TheGamesDb)).ok()?;
-        Some(AssetReference { kind, url })
+        Some(AssetReference {
+            kind,
+            url,
+            region: None,
+        })
     }
 
     fn candidate(
