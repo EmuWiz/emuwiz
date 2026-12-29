@@ -44,8 +44,20 @@ pub(super) struct State {
     /// The last titles saved, and the count they were still open in.
     pub(super) titles_saved: Option<(u64, TitlesSaved)>,
     cards: Option<(Made, Vec<Card>)>,
+    /// The first count of each system's identified games (before the full
+    /// check has numbers), worked out off the drawing thread: it reads every
+    /// game of the library, 148,000 in the largest one.
+    first_counts: Option<FirstCounts>,
     rows: Option<(Made, String, Rows)>,
     not_confirmed: Option<(Made, NotConfirmedRows)>,
+}
+
+enum FirstCounts {
+    Working(
+        Made,
+        std::sync::mpsc::Receiver<BTreeMap<String, CheckSummary>>,
+    ),
+    Done(Made, BTreeMap<String, CheckSummary>),
 }
 
 /// One system's games whose file is present, each in one part.
@@ -220,7 +232,7 @@ impl App {
         )
     }
 
-    fn identify_cards(&mut self) -> Vec<Card> {
+    fn identify_cards(&mut self, context: &egui::Context) -> Vec<Card> {
         let made = self.identify_made();
         if let Some((cached, cards)) = &self.identify_games.cards
             && *cached == made
@@ -242,29 +254,88 @@ impl App {
                     tally,
                 })
                 .collect(),
-            None => self
-                .library
-                .totals()
-                .map(|(platform, games)| (platform, games.saturating_sub(installed(platform))))
-                // A game that is not here cannot be read.
-                .filter(|(_, games)| *games > 0)
-                .map(|(platform, games)| Card {
-                    installed: installed(platform),
-                    platform: platform.clone(),
-                    tally: Tally::before_the_count(
-                        games,
-                        &summarize_platform(&self.library, platform),
-                    ),
-                })
-                .collect(),
+            None => {
+                let first = self.first_counts_for(made, context);
+                let waiting = first.is_none();
+                let cards: Vec<Card> = self
+                    .library
+                    .totals()
+                    .map(|(platform, games)| (platform, games.saturating_sub(installed(platform))))
+                    // A game that is not here cannot be read.
+                    .filter(|(_, games)| *games > 0)
+                    .map(|(platform, games)| Card {
+                        installed: installed(platform),
+                        platform: platform.clone(),
+                        tally: Tally::before_the_count(
+                            games,
+                            &first
+                                .as_ref()
+                                .and_then(|done| done.get(platform))
+                                .cloned()
+                                .unwrap_or_default(),
+                        ),
+                    })
+                    .collect();
+                if waiting {
+                    // Not kept: the numbers are still being worked out.
+                    return cards;
+                }
+                cards
+            }
         };
         self.identify_games.cards = Some((made, cards.clone()));
         cards
     }
 
+    /// Every system's first numbers, or `None` while a worker still reads the
+    /// games (the page draws at once and is repainted when it finishes).
+    fn first_counts_for(
+        &mut self,
+        made: Made,
+        context: &egui::Context,
+    ) -> Option<BTreeMap<String, CheckSummary>> {
+        match self.identify_games.first_counts.take() {
+            Some(FirstCounts::Done(at, found)) if at == made => {
+                self.identify_games.first_counts = Some(FirstCounts::Done(at, found.clone()));
+                return Some(found);
+            }
+            Some(FirstCounts::Working(at, receiver)) if at == made => match receiver.try_recv() {
+                Ok(found) => {
+                    self.identify_games.first_counts = Some(FirstCounts::Done(at, found.clone()));
+                    return Some(found);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.identify_games.first_counts = Some(FirstCounts::Working(at, receiver));
+                    context.request_repaint_after(std::time::Duration::from_millis(200));
+                    return None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            },
+            _ => {}
+        }
+        let library = self.library.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let wake = context.clone();
+        std::thread::spawn(move || {
+            let platforms: Vec<String> = library.totals().map(|(name, _)| name.clone()).collect();
+            let found = platforms
+                .into_iter()
+                .map(|platform| {
+                    let summary = summarize_platform(&library, &platform);
+                    (platform, summary)
+                })
+                .collect();
+            let _ = sender.send(found);
+            wake.request_repaint();
+        });
+        self.identify_games.first_counts = Some(FirstCounts::Working(made, receiver));
+        context.request_repaint_after(std::time::Duration::from_millis(200));
+        None
+    }
+
     /// One system's numbers, the same as on its card.
-    pub(super) fn system_tally(&mut self, platform: &str) -> Tally {
-        self.identify_cards()
+    pub(super) fn system_tally(&mut self, platform: &str, context: &egui::Context) -> Tally {
+        self.identify_cards(context)
             .into_iter()
             .find(|card| card.platform == platform)
             .map(|card| card.tally)
@@ -305,7 +376,7 @@ impl App {
 
     /// The system cards, shown where the plain list of systems used to be.
     pub(super) fn identify_system_cards(&mut self, ui: &mut egui::Ui) {
-        let cards = self.identify_cards();
+        let cards = self.identify_cards(ui.ctx());
         if cards.is_empty() {
             ui.label(match self.library.games.is_empty() {
                 true => "Add a game folder first, then come back to identify your games.",
@@ -418,7 +489,7 @@ impl App {
 
     /// Mr Wizzy at the top of the page: what to do next, with the button.
     pub(super) fn identify_wizzy(&mut self, ui: &mut egui::Ui) {
-        let cards = self.identify_cards();
+        let cards = self.identify_cards(ui.ctx());
         let decisions = self.auto_identify.counts.as_ref().map(|counts| {
             (
                 self.open_titles().len(),
