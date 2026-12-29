@@ -5024,6 +5024,7 @@ impl eframe::App for App {
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
         self.folder_check.poll();
+        self.sync_folder_check_activity();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
             // Moved games have new paths: reload, and check again from fresh.
