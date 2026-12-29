@@ -5634,6 +5634,20 @@ impl Archive {
                         Err(problem) => identity.inspection_problems.push(problem.to_string()),
                     }
                 }
+                // Every PSP game folder calls its program EBOOT.PBP: the
+                // folder has the name.
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("eboot.pbp"))
+                    && let Some(folder) = path
+                        .parent()
+                        .filter(|folder| *folder != identity.source_root)
+                        .and_then(Path::file_name)
+                {
+                    identity.display_name = folder.to_string_lossy().into_owned();
+                    identity.normalized_name =
+                        safe_mount_name(&identity.display_name).to_lowercase();
+                }
                 // The same inspectors accepted these in `archive_kind_in_root`.
                 if let Some((platform, name)) = pocket_program(path) {
                     identity.platform = Some(platform.into());
@@ -8994,8 +9008,8 @@ fn row_predates_sony_system_check(path: &Path, fingerprint: &ScanFingerprint) ->
 
 /// The PSP or the Vita, when a file its folder calls PS3 (or a package no
 /// folder names a system for) is really one of theirs: a disc with the PSP's
-/// own `UMD_DATA.BIN` and a verified disc ID, or a package whose header has
-/// the Vita content type and a Vita title ID.
+/// own `UMD_DATA.BIN` and a verified disc ID, or a package whose header says
+/// that it is for the PSP, or has the Vita content type and a Vita title ID.
 fn other_sony_system(path: &Path, platform: Option<&str>) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match (extension.as_str(), platform) {
@@ -9003,9 +9017,7 @@ fn other_sony_system(path: &Path, platform: Option<&str>) -> Option<&'static str
             .verified_psp_disc_id()
             .is_some()
             .then_some("PSP"),
-        ("pkg", Some("PS3") | None) => {
-            package_kind::is_vita_package(path).then_some(package_kind::VITA)
-        }
+        ("pkg", Some("PS3") | None) => package_kind::psp_or_vita_package(path),
         _ => None,
     }
 }

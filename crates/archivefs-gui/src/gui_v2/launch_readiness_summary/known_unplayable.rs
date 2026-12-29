@@ -54,6 +54,10 @@ pub(crate) enum KnownUnplayable {
     Ps3Package,
     /// A PSP or PS Vita install package.
     PspVitaPackage,
+    /// The same, listed under the Vita.
+    VitaPackage,
+    /// The same, listed under the PSP.
+    PspPackage,
 }
 
 fn disc_kind(bytes: u64) -> Option<KnownUnplayable> {
@@ -254,7 +258,17 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::Ps3Package => (
             Cause::FormatUnsupported,
             "RPCS3 can't start an install package (.pkg) directly",
-            "A .pkg file is an installer, not the game itself. Install it once inside RPCS3 (File > Install Packages/Raps/Edats) and start the game from RPCS3's own list. Checking or rescanning the file will not make it playable from here. Your file is fine and nothing was changed.",
+            "A .pkg file is an installer, not the game itself. Install it once inside RPCS3 (File > Install Packages/Raps/Edats), or from the \"PS3 package game\" box on this game's page when it offers that. Once the game is installed, that box starts it. Your file is fine and nothing was changed.",
+        ),
+        KnownUnplayable::VitaPackage => (
+            Cause::FormatUnsupported,
+            "Install this Vita package in Vita3K first",
+            "A .pkg file is an installer, not the game itself. EmuWiz does not install it: open Vita3K, choose File > Install .pkg and pick this file. Vita3K asks for the package's licence, which you supply. Once installed, start the game from All Tools > PlayStation Vita (Vita3K) titles. Your file is fine and nothing was changed.",
+        ),
+        KnownUnplayable::PspPackage => (
+            Cause::FormatUnsupported,
+            "A PSP package (.pkg) can't be started",
+            "PPSSPP plays disc images (.iso, .cso) and EBOOT.PBP files, not packages. The game inside has to be unpacked first, and EmuWiz does not do that. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::PspVitaPackage => (
             Cause::PlatformUnsupported,
@@ -265,9 +279,17 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
 }
 
 /// Replaces a not-ready answer with the file's own reason. A ready game is
-/// never touched.
+/// never touched, but an install package is never ready: that answer only
+/// means the emulator is.
 pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
-    if matches!(summary.status, State::Ready | State::ReadyWithWarnings) {
+    let package = matches!(
+        kind,
+        KnownUnplayable::Ps3Package
+            | KnownUnplayable::PspVitaPackage
+            | KnownUnplayable::VitaPackage
+            | KnownUnplayable::PspPackage
+    );
+    if !package && matches!(summary.status, State::Ready | State::ReadyWithWarnings) {
         return;
     }
     let (cause, title, why) = words(kind);
@@ -304,7 +326,9 @@ pub(crate) fn note_known_unplayable(
     path: &Path,
     filed_system: Option<&str>,
 ) {
-    if matches!(summary.status, State::Ready | State::ReadyWithWarnings) {
+    if matches!(summary.status, State::Ready | State::ReadyWithWarnings)
+        && !has_extension(path, "pkg")
+    {
         return;
     }
     // Decided from the system and the extension alone: nothing is read.
@@ -333,6 +357,8 @@ pub(crate) fn note_known_unplayable(
             archivefs_core::launch::ppsspp_command::PPSSPP_SUPPORTED_PLATFORM_ID,
         )
     });
+    let filed_vita =
+        filed_system.is_some_and(|system| system.eq_ignore_ascii_case("PlayStation Vita"));
     let answer = match media_checks::unplayable(path) {
         // A CUE-and-tracks ZIP is a PlayStation game only when it is filed as one.
         Checked::Known(Some(KnownUnplayable::DiscSetInZip)) if !filed_ps1 => Checked::Known(None),
@@ -348,6 +374,12 @@ pub(crate) fn note_known_unplayable(
         }
         Checked::Known(Some(KnownUnplayable::Xbox360DiscInZip)) if filed_360 => {
             Checked::Known(Some(KnownUnplayable::Xbox360DiscInZipFiled))
+        }
+        Checked::Known(Some(KnownUnplayable::PspVitaPackage)) if filed_psp => {
+            Checked::Known(Some(KnownUnplayable::PspPackage))
+        }
+        Checked::Known(Some(KnownUnplayable::PspVitaPackage)) if filed_vita => {
+            Checked::Known(Some(KnownUnplayable::VitaPackage))
         }
         answer => answer,
     };
@@ -603,6 +635,8 @@ mod tests {
             KnownUnplayable::Xbox360DiscInZip,
             KnownUnplayable::Ps3Package,
             KnownUnplayable::PspVitaPackage,
+            KnownUnplayable::VitaPackage,
+            KnownUnplayable::PspPackage,
         ] {
             let mut summary = super::super::not_started_summary();
             summary.status = State::NeedsIdentityReview;
@@ -626,7 +660,18 @@ mod tests {
             ready.status = State::Ready;
             let before = ready.clone();
             apply(&mut ready, kind);
-            assert_eq!(ready, before, "{kind:?}");
+            let package = matches!(
+                kind,
+                KnownUnplayable::Ps3Package
+                    | KnownUnplayable::PspVitaPackage
+                    | KnownUnplayable::VitaPackage
+                    | KnownUnplayable::PspPackage
+            );
+            if package {
+                assert_eq!(ready.status, State::Blocked, "{kind:?}");
+            } else {
+                assert_eq!(ready, before, "{kind:?}");
+            }
         }
         let (_, title, why) = words(KnownUnplayable::Xbox360DiscInZip);
         assert!(title.contains("Xbox 360"));
@@ -651,6 +696,34 @@ mod tests {
             "RPCS3 can't start an install package (.pkg) directly"
         );
         assert!(summary.explanation.contains("Install Packages/Raps/Edats"));
+    }
+
+    /// Seen in a real window: with the emulator set up, a package that was
+    /// not installed said "You can play".
+    #[test]
+    fn a_package_never_offers_play_and_names_the_emulator_of_its_own_system() {
+        let dir = tempfile::tempdir().unwrap();
+        for (made_for, filed, said, never) in [
+            (1, "PS3", "RPCS3", "Vita3K"),
+            (2, "PlayStation Vita", "Vita3K", "RPCS3"),
+            (2, "PSP", "PPSSPP", "RPCS3"),
+        ] {
+            let path = package(
+                dir.path(),
+                &format!("{filed}.pkg"),
+                &[0x7f, b'P', b'K', b'G', 0x80, 0, 0, made_for],
+            );
+            for status in [State::Ready, State::ReadyWithWarnings] {
+                let mut summary = super::super::not_started_summary();
+                summary.status = status;
+                summary.primary_action = Some(super::super::ReadinessAction::Play);
+                note_known_unplayable(&mut summary, &path, Some(filed));
+                assert_eq!(summary.status, State::Blocked, "{filed}");
+                assert_eq!(summary.primary_action, None, "{filed}");
+                let text = format!("{} {}", summary.headline, summary.explanation);
+                assert!(text.contains(said) && !text.contains(never), "{text}");
+            }
+        }
     }
 
     #[test]

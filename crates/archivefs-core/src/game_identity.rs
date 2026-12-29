@@ -9085,6 +9085,52 @@ mod tests {
     /// A row listed as PS3 before this check existed is looked at again,
     /// though its file did not change.
     #[test]
+    fn a_psp_package_in_a_ps3_folder_is_listed_as_psp() {
+        let library = FixtureDir::new("psp-package-below-ps3");
+        let packages = library.0.join("ps3/packages");
+        fs::create_dir_all(&packages).unwrap();
+        let mut package = vec![0_u8; 0x300];
+        package[..8].copy_from_slice(b"\x7fPKG\x80\0\0\x02");
+        package[8..12].copy_from_slice(&0x280_u32.to_be_bytes());
+        package[12..16].copy_from_slice(&1_u32.to_be_bytes());
+        package[0x30..0x54].copy_from_slice(b"UP0000-NPUH00001_00-MADEUPMADEUP0000");
+        for (at, value) in [2_u32, 4, 0x07].into_iter().enumerate() {
+            package[0x280 + at * 4..0x284 + at * 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fs::write(packages.join("Made Up.pkg"), &package).unwrap();
+        package[7] = 1;
+        fs::write(packages.join("Of the PS3.pkg"), &package).unwrap();
+        let systems: Vec<_> = scanned(&library.0, &[])
+            .into_iter()
+            .map(|(path, platform, _)| (path, platform.unwrap()))
+            .collect();
+        assert_eq!(
+            systems,
+            [
+                ("ps3/packages/Made Up.pkg".to_string(), "PSP".to_string()),
+                ("ps3/packages/Of the PS3.pkg".into(), "PS3".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_psp_program_is_named_by_its_folder() {
+        let library = FixtureDir::new("psp-eboot-name");
+        let game = library.0.join("psp/GAME/Made Up Game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("EBOOT.PBP"), b"\0PBP").unwrap();
+        fs::write(library.0.join("EBOOT.PBP"), b"\0PBP").unwrap();
+        let name = |path: &Path| {
+            crate::Archive::from_path_in_root(path, &library.0)
+                .unwrap()
+                .identity
+                .display_name
+        };
+        assert_eq!(name(&game.join("EBOOT.PBP")), "Made Up Game");
+        assert_eq!(name(&library.0.join("EBOOT.PBP")), "EBOOT");
+    }
+
+    #[test]
     fn a_psp_disc_already_listed_as_ps3_is_corrected_by_the_next_scan() {
         let library = FixtureDir::new("psp-listed-as-ps3");
         fs::create_dir_all(library.0.join("ps3")).unwrap();
