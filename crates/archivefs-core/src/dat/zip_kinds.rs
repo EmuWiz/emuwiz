@@ -64,6 +64,40 @@ fn without_inode(stamp: Stamp) -> Stamp {
     (0, stamp.1, stamp.2, stamp.3, stamp.4, stamp.5)
 }
 
+/// A member's size and modified time with, in place of its inode and change
+/// time (which FUSE cannot be trusted with), the digest of the archives the
+/// collection is made from.
+fn backed(stamp: Stamp, backing: u64) -> Stamp {
+    (0, stamp.1, stamp.2, stamp.3, backing as i64, 1)
+}
+
+/// A digest of the archives behind a local archive collection, each as its
+/// own filesystem shows it (device, inode, size, modified and change time).
+/// `None` when one cannot be looked at, or the mount names none: then no
+/// note about its ZIPs is kept.
+pub(crate) fn backing_digest(sources: &[PathBuf]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if sources.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for source in sources {
+        let meta = std::fs::metadata(source).ok()?;
+        (
+            source,
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+            .hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
 /// `None`: it holds a file no list is needed for (or nothing at all), so it is
 /// never refused. Otherwise the kinds it holds, all of which need a list of
 /// their own.
@@ -186,6 +220,23 @@ impl ZipKinds {
     /// [`zip_unlisted`], opening the ZIP only when it is new or changed. `seen`
     /// is what looking at `path` just now gave (a link itself, not followed).
     pub(crate) fn unlisted(&self, path: &Path, seen: &Metadata, listed: &BTreeSet<String>) -> bool {
+        self.unlisted_backed(path, seen, listed, None)
+    }
+
+    /// [`Self::unlisted`] for a ZIP inside a local archive collection (an
+    /// archive mount whose archives are on this computer's own drives).
+    /// FUSE shows no change time, but such a collection changes only when its
+    /// archives do: `backing` is a digest of their own stamps
+    /// ([`backing_digest`]), and a note keyed on it is kept between starts.
+    /// Otherwise each start opened every ZIP in the collection again
+    /// (owner r9: 3,376 X68000 ZIPs, 60-90 s of every count).
+    pub(crate) fn unlisted_backed(
+        &self,
+        path: &Path,
+        seen: &Metadata,
+        listed: &BTreeSet<String>,
+        backing: Option<u64>,
+    ) -> bool {
         // A link says nothing about the file it leads to.
         let followed;
         let seen = if seen.file_type().is_symlink() {
@@ -204,7 +255,7 @@ impl ZipKinds {
         };
         {
             let notes = self.notes();
-            let now = stamp(seen);
+            let now = backing.map_or_else(|| stamp(seen), |b| backed(stamp(seen), b));
             let holds = |notes: &HashMap<String, (Stamp, Held)>, now: Stamp| {
                 let (then, held) = notes.get(key)?;
                 (*then == now).then(|| unlisted(held, listed))
@@ -234,7 +285,9 @@ impl ZipKinds {
             // A file put in its place meanwhile has another inode; only on
             // FUSE that can be the same file.
             let lasting = storage_shows_every_change(path);
-            if !lasting {
+            if let Some(backing) = backing {
+                self.note(key, backed(before, backing), held, true);
+            } else if !lasting {
                 self.note(key, without_inode(before), held, false);
             } else if before == stamp(&after) {
                 self.note(key, before, held, true);
@@ -443,6 +496,41 @@ mod tests {
         let second = place.start();
         assert!(all(&second));
         assert_eq!(opened(&second), 0);
+    }
+
+    /// A ZIP inside a local archive collection: FUSE cannot be trusted with
+    /// change times, so the note is keyed on the archives behind it. It lasts
+    /// between starts while they are unchanged, and only then.
+    #[test]
+    fn a_zip_in_a_local_archive_collection_is_opened_again_only_when_its_archive_changes() {
+        let place = Place::new();
+        let zip = place.path("game.zip");
+        put(&zip, &[("a.dim", b"disk")]);
+        let archive = place.path("collection.tar");
+        std::fs::write(&archive, b"one").unwrap();
+        let ask_backed = |notes: &ZipKinds| {
+            let seen = std::fs::symlink_metadata(&zip).unwrap();
+            let backing = backing_digest(std::slice::from_ref(&archive));
+            assert!(backing.is_some());
+            notes.unlisted_backed(&zip, &seen, &kinds(&["adf"]), backing)
+        };
+        let first = place.start();
+        assert!(ask_backed(&first));
+        assert_eq!(opened(&first), 1);
+        first.save();
+        let second = place.start();
+        assert!(ask_backed(&second));
+        assert_eq!(opened(&second), 0, "kept between starts");
+        second.save();
+        // The archive behind the collection is replaced: judged again.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&archive, b"two!").unwrap();
+        let third = place.start();
+        assert!(ask_backed(&third));
+        assert_eq!(opened(&third), 1);
+        // No archive to look at: no note can hold.
+        assert_eq!(backing_digest(&[place.path("gone.tar")]), None);
+        assert_eq!(backing_digest(&[]), None);
     }
 
     #[test]
