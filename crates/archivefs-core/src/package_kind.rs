@@ -183,6 +183,45 @@ pub fn vita_game_folder(real: &Path) -> Option<GameFolder> {
     })
 }
 
+/// The size a package gives itself in its first block.
+fn stated_size(block: &[u8]) -> Option<u64> {
+    let at = |offset: usize| {
+        let bytes = block.get(offset..offset + 8)?;
+        Some(u64::from_be_bytes(bytes.try_into().ok()?))
+    };
+    if block.starts_with(b"\x7fPKG") {
+        at(0x18)
+    } else if block.starts_with(b"\x7fCNT") {
+        at(0x430)
+    } else {
+        None
+    }
+}
+
+/// Whether the package of a library row is shorter than its own header says:
+/// a download still under way or broken off. Never said of a part of a
+/// package in several files, whose header counts all of them.
+pub(crate) fn is_shorter_than_it_says(row: &Path) -> bool {
+    let package = |extension: &std::ffi::OsStr| extension.eq_ignore_ascii_case("pkg");
+    if !row.extension().is_some_and(package) {
+        return false;
+    }
+    let one_of_several = row
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.rsplit_once('_').is_some_and(|(_, part)| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+        || row.with_extension("pkg.66600").exists();
+    let length = std::fs::metadata(row).map(|metadata| metadata.len());
+    !one_of_several
+        && first_block(row)
+            .and_then(|block| stated_size(&block))
+            .is_some_and(|stated| length.is_ok_and(|length| length < stated))
+}
+
 fn first_block(row: &Path) -> Option<Vec<u8>> {
     let real = package_read_location(row)?;
     let mut file = open_bounded_read(&real, &TrustedRoots::from_paths(real.parent())).ok()?;
@@ -306,6 +345,31 @@ mod tests {
             Vec::new(),
         ] {
             assert!(!is_vita_first_block(&other));
+        }
+    }
+
+    #[test]
+    fn a_package_shorter_than_it_says_is_not_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut ps3 = pkg(0x05, Some(0x4E));
+        ps3[0x18..0x20].copy_from_slice(&9000_u64.to_be_bytes());
+        ps3.resize(8000, 0);
+        let mut four = ps4(0x1A, 0);
+        four.resize(8000, 0);
+        four[0x430..0x438].copy_from_slice(&9000_u64.to_be_bytes());
+        for (name, bytes) in [("Three.pkg", ps3), ("Four.pkg", four)] {
+            let path = root.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(is_shorter_than_it_says(&path), "{name}");
+            // The first of several files states the size of all of them.
+            let part = root.join(name.replace(".pkg", "_0.pkg"));
+            std::fs::write(&part, &bytes).unwrap();
+            assert!(!is_shorter_than_it_says(&part), "{name}");
+            let mut whole = bytes;
+            whole.resize(9000, 0);
+            std::fs::write(&path, whole).unwrap();
+            assert!(!is_shorter_than_it_says(&path), "{name}");
         }
     }
 

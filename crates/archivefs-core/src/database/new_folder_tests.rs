@@ -259,3 +259,139 @@ fn after_a_search_that_could_not_read_a_folder_nothing_is_marked_missing() {
     f.scan("games");
     assert_eq!(counts(&f), (1, 1));
 }
+
+/// A finished file is not a fresh one.
+fn an_hour_old(path: &Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+}
+
+impl Fixture {
+    /// A game ZIP that has been there for a while.
+    fn finished(&self, folder: &str) -> PathBuf {
+        let game = self.copy(folder).join("Game.zip");
+        an_hour_old(&game);
+        game
+    }
+
+    fn arrive(&self, paths: &[&Path], busy: &[&Path]) -> Arrived {
+        let owned = |paths: &[&Path]| paths.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>();
+        list_arrivals_at(&self.config, &self.database, &owned(paths), &owned(busy)).unwrap()
+    }
+}
+
+#[test]
+fn a_finished_download_is_listed_once_and_its_system_folder_only() {
+    let f = Fixture::new(&[("games", true)]);
+    f.finished("games/snes/Old");
+    f.scan("games");
+    let before = f.rows();
+    let game = f.finished("games/ps3/New");
+    let elsewhere = f.finished("games/gba/Not looked at");
+    let found = f.arrive(&[&game], &[]);
+    assert_eq!(found.added, vec![game.clone()], "{found:?}");
+    assert!(found.updated.is_empty() && found.refused.is_empty());
+    let rows = f.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.absolute_path != elsewhere));
+    let kept = rows.iter().find(|row| row.id == before[0].id).unwrap();
+    assert_eq!(kept, &before[0], "the other systems are left as they were");
+    // The same news again, and the ordinary search after it, add nothing.
+    assert_eq!(f.arrive(&[&game], &[]), Arrived::default());
+    let listed = rows.iter().find(|row| row.absolute_path == game).unwrap();
+    f.scan("games");
+    let after = f.rows();
+    assert_eq!(after.len(), 3, "the search also finds the third folder");
+    assert!(after.iter().any(|row| row.id == listed.id));
+}
+
+#[test]
+fn an_unfinished_download_waits_and_costs_the_finished_one_nothing() {
+    let f = Fixture::new(&[("games", true)]);
+    let done = f.finished("games/ps3/Done");
+    let fresh = f.copy("games/ps3/Fresh").join("Game.zip");
+    let busy = f.finished("games/ps3/Busy");
+    // A package that says it is longer than it is.
+    let short = f.root.join("games/ps3/Short.pkg");
+    let mut package = vec![0_u8; 9000];
+    package[..4].copy_from_slice(b"\x7fPKG");
+    package[0x18..0x20].copy_from_slice(&20_000_u64.to_be_bytes());
+    fs::write(&short, &package).unwrap();
+    an_hour_old(&short);
+    let found = f.arrive(&[&done, &short], &[&busy]);
+    assert_eq!(found.added, vec![done]);
+    assert_eq!(found.fresh, vec![busy, fresh]);
+    assert_eq!(found.unfinished, vec![short.clone()]);
+    assert_eq!(f.rows().len(), 1);
+    package.resize(20_000, 0);
+    fs::write(&short, &package).unwrap();
+    an_hour_old(&short);
+    let found = f.arrive(&[&short], &[]);
+    assert!(found.added.contains(&short), "{found:?}");
+}
+
+#[test]
+fn a_game_moved_while_watched_is_not_left_listed_twice() {
+    let f = Fixture::new(&[("games", true)]);
+    let game = f.finished("games/ps3/Here");
+    let other = f.finished("games/ps3/Other");
+    f.scan("games");
+    let there = f.root.join("games/ps3/Moved.zip");
+    fs::rename(&game, &there).unwrap();
+    let found = f.arrive(&[&game, &there], &[]);
+    assert_eq!((found.added, found.gone), (vec![there.clone()], 1));
+    let present: std::collections::BTreeSet<_> = f
+        .rows()
+        .into_iter()
+        .filter(|row| row.last_verified_missing_at.is_none())
+        .map(|row| row.absolute_path)
+        .collect();
+    assert_eq!(present, [there.clone(), other].into());
+    // Moved back: the entry it had is used again.
+    fs::rename(&there, &game).unwrap();
+    let found = f.arrive(&[&game, &there], &[]);
+    assert_eq!((found.updated, found.gone), (vec![game], 1));
+    assert_eq!(f.rows().len(), 3);
+}
+
+#[test]
+fn a_game_that_arrives_below_a_linked_system_folder_is_listed_at_the_link() {
+    let f = Fixture::new(&[("games", true)]);
+    let real = f.finished("drive/packages");
+    std::os::unix::fs::symlink(f.root.join("drive"), f.root.join("games/ps3")).unwrap();
+    let row = f.root.join("games/ps3/packages/Game.zip");
+    let found = f.arrive(&[&row], &[]);
+    assert_eq!(found.added, vec![row.clone()], "{found:?}");
+    let rows = f.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].absolute_path, row);
+    assert_ne!(rows[0].absolute_path, real);
+    f.scan("games");
+    assert_eq!(f.rows().len(), 1);
+}
+
+#[test]
+fn a_game_folder_that_is_switched_off_or_on_another_drive_lists_nothing() {
+    let off = Fixture::new(&[("games", false)]);
+    let game = off.finished("games/ps3/New");
+    assert_eq!(off.arrive(&[&game], &[]), Arrived::default());
+    assert!(off.rows().is_empty());
+
+    let f = Fixture::new(&[("games", true)]);
+    f.finished("games/ps3/Old");
+    f.scan("games");
+    let before = f.rows();
+    fs::rename(f.root.join("games"), f.root.join("first drive")).unwrap();
+    let game = f.finished("games/ps3/New");
+    let found = f.arrive(&[&game], &[]);
+    assert!(
+        found.added.is_empty() && found.refused.len() == 1,
+        "{found:?}"
+    );
+    assert_eq!(f.rows(), before);
+}

@@ -61,6 +61,12 @@ pub(super) enum FolderAction {
     Rescan(Vec<PathBuf>),
     /// Add `folder` as a game folder, scan it, then read the list again.
     Add(PathBuf),
+    /// List what arrived in the game folders (see [`super::new_arrivals`]);
+    /// `busy` is still being written.
+    Arrivals {
+        paths: Vec<PathBuf>,
+        busy: Vec<PathBuf>,
+    },
     /// Save what the folder is for. No file and no game record is touched.
     SetRole(PathBuf, SourceRole),
 }
@@ -78,17 +84,30 @@ pub(super) enum FolderCheck {
 }
 
 /// What the job found.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct LibraryFolders {
     pub folders: Vec<FolderOverview>,
     pub report: Option<(String, RescanReport)>,
+    /// What arrived by itself, when that was looked at.
+    pub arrived: Option<archivefs_core::Arrived>,
 }
 
 /// Runs `action`. Reads the configured sources and the library read-only,
 /// except that Add and Rescan write what a scan always writes.
 pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
     let mut report = None;
+    let mut arrived = None;
     match action {
+        FolderAction::Arrivals { paths, busy } => {
+            let config =
+                archivefs_core::default_config_path().map_err(|error| error.to_string())?;
+            let database =
+                archivefs_core::default_database_path().map_err(|error| error.to_string())?;
+            arrived = Some(
+                archivefs_core::list_arrivals_at(&config, &database, paths, busy)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
         FolderAction::Load => {}
         FolderAction::SetRole(folder, role) => {
             archivefs_core::set_source_role_default(folder, *role)
@@ -124,7 +143,11 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
         &archivefs_core::source_availability::SourceProber::live(),
     )
     .map_err(|error| error.to_string())?;
-    Ok(LibraryFolders { folders, report })
+    Ok(LibraryFolders {
+        folders,
+        report,
+        arrived,
+    })
 }
 
 /// What follows an accepted folder: only that folder is searched, and only
@@ -262,13 +285,14 @@ impl App {
         }
     }
 
-    fn start_library_folders(&mut self, action: FolderAction) {
+    pub(super) fn start_library_folders(&mut self, action: FolderAction) {
         if self.library_folders.job.is_some() {
             return;
         }
         let label = match &action {
             FolderAction::Load => "Reading your game folders".to_string(),
             FolderAction::Rescan(folders) => format!("Scanning {}", named(folders)),
+            FolderAction::Arrivals { .. } => "Listing new games".to_string(),
             FolderAction::Add(folder) => format!("Adding and scanning {}", folder.display()),
             FolderAction::SetRole(folder, _) => {
                 format!("Saving what {} is for", folder.display())
@@ -278,7 +302,9 @@ impl App {
             self.activity
                 .queue_with(&label, Route::LibraryFolders, CancelPolicy::NotCancellable);
         self.library_folders.job = Some(job);
-        self.library_folders.last_was_load = matches!(action, FolderAction::Load);
+        // Not asked for by a press, so it wipes nothing the page is saying.
+        self.library_folders.last_was_load =
+            matches!(action, FolderAction::Load | FolderAction::Arrivals { .. });
         if !(self.library_folders.last_was_load && self.library_folders.error_from_action) {
             self.library_folders.error = None;
             self.library_folders.error_from_action = false;
@@ -293,6 +319,11 @@ impl App {
         match result {
             Ok(found) => {
                 let scanned = found.report.is_some();
+                if let Some(arrived) = found.arrived {
+                    self.new_arrivals.finished(arrived);
+                } else if !state.last_was_load {
+                    self.new_arrivals.folders_changed();
+                }
                 state.folders = found.folders;
                 if found.report.is_some() {
                     state.report = found.report;
@@ -303,6 +334,7 @@ impl App {
                 }
             }
             Err(error) => {
+                self.new_arrivals.not_listed();
                 state.error = Some(error);
                 state.error_from_action = !state.last_was_load;
             }
@@ -408,6 +440,7 @@ impl App {
                 super::cleanup_folders_ui::open(ui.ctx());
             }
         });
+        self.new_arrivals_card(ui);
         // Links to folders elsewhere that the last scan did not follow: each
         // can be added as a game folder of its own, in one click.
         let mut add_linked = None;
@@ -700,10 +733,7 @@ mod tests {
         app.add_folder("/nowhere/games".into());
         assert_eq!(app.library_folders.job, Some(u64::MAX));
         assert!(app.library_folders.add_next.is_some());
-        app.finish_library_folders(Ok(LibraryFolders {
-            folders: Vec::new(),
-            report: None,
-        }));
+        app.finish_library_folders(Ok(LibraryFolders::default()));
         assert!(app.library_folders.add_next.is_none());
         assert!(app.library_folders.job.is_some_and(|job| job != u64::MAX));
     }
@@ -717,12 +747,7 @@ mod tests {
         let (requests, taken) = std::sync::mpsc::channel();
         let (answers, events) = std::sync::mpsc::channel();
         app.backend = crate::gui_v2::backend::Backend::with_channels(requests, events);
-        let read = || {
-            Ok(LibraryFolders {
-                folders: Vec::new(),
-                report: None,
-            })
-        };
+        let read = || Ok(LibraryFolders::default());
         let library_arrives = |app: &mut App| {
             let library = app.library.clone();
             answers
