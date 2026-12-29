@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn nobody_reachable_nobody_asked_and_nothing_new_read_differently() {
         let report = |steps: Vec<(Provider, ProviderStep)>| ScrapeReport {
-            key: GameKey::for_path(std::path::Path::new("/games/example.sfc")),
+            key: GameKey::from_path(std::path::Path::new("/games/example.sfc")),
             steps,
             missing_fields: Vec::new(),
             missing_assets: vec![AssetKind::CoverFront],
