@@ -357,10 +357,18 @@ impl Review {
             return go.clicked().then(|| {
                 let mut chosen: Vec<usize> = self.ticked.iter().copied().collect();
                 chosen.sort_unstable();
-                chosen
-                    .into_iter()
-                    .map(|i| self.matches[i].clone())
-                    .collect()
+                Picked {
+                    matches: chosen
+                        .into_iter()
+                        .map(|i| self.matches[i].clone())
+                        .collect(),
+                    said_gone: self
+                        .unknown_drives
+                        .iter()
+                        .filter(|(_, said)| **said)
+                        .map(|(folder, _)| folder.clone())
+                        .collect(),
+                }
             });
         }
         let some = !self.ticked.is_empty();
