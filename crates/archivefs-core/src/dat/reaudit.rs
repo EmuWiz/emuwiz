@@ -3464,6 +3464,25 @@ fn run_locked(
                 .is_some_and(|e| crate::media_set::dat_disc_order::dat_order_family(e).is_some())
         })
     });
+    // A ZIP may hold one disk of a set: only a catalogue's word for it says so.
+    let orders_media = orders_media
+        || (report.sets_saved > 0 && {
+            let zips = plan
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .filter(|item| {
+                    item.path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                })
+                .map(|item| item.archive_id)
+                .collect::<Vec<_>>();
+            !zips.is_empty()
+                && Database::open_existing(database_path)
+                    .and_then(|db| db.any_verified_as_one_of_a_set(&zips))
+                    .unwrap_or(true)
+        });
     log::info!(
         "re-check: {} sets saved; {} disc order",
         report.sets_saved,

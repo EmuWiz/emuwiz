@@ -119,7 +119,10 @@ fn normalize(mut record: MediaRecord) -> MediaRepresentation {
         .sort_by(|a, b| b.provenance.kind.cmp(&a.provenance.kind).then(a.cmp(b)));
     record.evidence.dedup();
     let mut conflicts = Vec::new();
-    if super::adapters::family_for_format(&record.format) != record.family {
+    // What is inside a ZIP was named by the catalogue that matched it.
+    if record.source.archive_member.is_none()
+        && super::adapters::family_for_format(&record.format) != record.family
+    {
         conflicts.push(issue(
             ConflictKind::UnsupportedFormat,
             "Declared media family does not match the supported representation format",
