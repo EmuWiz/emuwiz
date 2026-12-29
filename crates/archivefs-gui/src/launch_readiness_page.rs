@@ -10450,7 +10450,7 @@ pub(crate) fn show_dolphin_profile_guidance(ui: &mut egui::Ui, input: &LaunchRea
 mod amiga_retry_tests;
 
 pub(crate) mod amiga_boot;
-mod component_repair;
+pub(crate) mod component_repair;
 pub(crate) mod held_look;
 
 #[cfg(test)]

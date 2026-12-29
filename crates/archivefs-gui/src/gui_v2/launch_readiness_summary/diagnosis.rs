@@ -345,7 +345,7 @@ const RETROARCH_AMIGA_KICKSTART: Wording = Wording {
     fix: Some(ReadinessAction::CheckFirmware),
 };
 
-const AMIGA_IPF_PLUGIN: Wording = Wording {
+pub(super) const AMIGA_IPF_PLUGIN: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "This disk image (.ipf) needs the emulator's IPF plug-in",
     why: "IPF disk images are read through a separate decoder library (CAPS, also called capsimg), and EmuWiz found no proof that this emulator has it. Install the plug-in named in the emulator's own documentation, then check again. Your file is fine and nothing was changed.",
