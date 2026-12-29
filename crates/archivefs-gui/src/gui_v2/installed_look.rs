@@ -29,11 +29,11 @@ static LOOKING: AtomicBool = AtomicBool::new(false);
 /// Runs `look` on a worker thread and waits for it at most `patience`.
 /// `None` when it did not answer in time, when an earlier look (counted by
 /// `running`) has not ended yet, or when no thread could be started.
-pub(super) fn bounded_look(
+pub(super) fn bounded_look<T: Send + 'static>(
     running: &'static AtomicBool,
     patience: Duration,
-    look: impl FnOnce() -> Vec<InstalledFolderReport> + Send + 'static,
-) -> Option<Vec<InstalledFolderReport>> {
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     if running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -121,6 +121,69 @@ pub(super) fn file_cd32_installs(path: &Path) {
             started.elapsed().as_millis()
         ),
         Err(error) => log::warn!("gui_v2 library: CD32 hard-disk games not filed: {error}"),
+    }
+}
+
+/// How long a Library load waits for the disc images of zipped Xbox games.
+const DISC_PATIENCE: Duration = Duration::from_secs(3);
+static LOOKING_AT_DISCS: AtomicBool = AtomicBool::new(false);
+
+/// Files Xbox 360 discs that lie in an Xbox folder under the Xbox 360, from the
+/// index of their ZIP, before the library is read. The files are read on a
+/// worker for [`DISC_PATIENCE`] at most: a drive that does not answer changes
+/// nothing, and the next load looks again. What answered in time counts.
+pub(super) fn file_xbox_360_discs(path: &Path) {
+    use archivefs_core::zipped_disc::{XboxDisc, xbox_disc_in_zip};
+    if !path.exists()
+        || super::installed_retry::needs_repair(path)
+        || super::library_repair::holds_automatic_changes_to(path)
+    {
+        return;
+    }
+    let games = Database::open_read_only(path)
+        .and_then(|database| database.zips_filed_as_xbox_by_folder())
+        .unwrap_or_default();
+    if games.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let found = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&found);
+    let all = bounded_look(&LOOKING_AT_DISCS, DISC_PATIENCE, move || {
+        for (id, zip) in games {
+            if started.elapsed() >= DISC_PATIENCE {
+                return false;
+            }
+            let Ok(_permit) = crate::storage_gate::permit_waiting(&zip, 0) else {
+                continue;
+            };
+            if xbox_disc_in_zip(&zip) == Some(Some(XboxDisc::Xbox360)) {
+                seen.lock()
+                    .unwrap_or_else(|held| held.into_inner())
+                    .push(id);
+            }
+        }
+        true
+    });
+    if all != Some(true) {
+        log::info!("gui_v2 library: not every zipped Xbox disc answered in time; looked at again");
+    }
+    let found = found
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .clone();
+    if found.is_empty() {
+        return;
+    }
+    match Database::open_existing(path)
+        .and_then(|mut database| database.file_xbox_360_discs(&found))
+    {
+        Ok(filed) => log::info!(
+            "gui_v2 library: {filed} disc(s) in an Xbox folder listed under Xbox 360 from their \
+             disc image in {} ms",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => log::warn!("gui_v2 library: Xbox 360 discs not filed: {error}"),
     }
 }
 
@@ -300,5 +363,42 @@ mod tests {
         assert_eq!(rows[0].last_check, InstalledCheck::CouldNotBeChecked);
         // Still a Library entry.
         assert_eq!(database.load_library_archives().unwrap().len(), 1);
+    }
+
+    /// Opening the library files an Xbox 360 disc listed as Xbox before; one
+    /// that cannot be read changes nothing.
+    #[test]
+    fn opening_the_library_files_an_xbox_360_disc_by_its_disc_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("games/xbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        let zip = folder.join("Made Up 360 Game.zip");
+        std::fs::write(&zip, b"PK not readable").unwrap();
+        let path = root.join("library.sqlite3");
+        let mut database = Database::open_or_create(&path).unwrap();
+        let config = archivefs_core::Config {
+            configured_source_roots: None,
+            source_folders: vec![root.join("games")],
+            mount_root: root.join("mounts"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        archivefs_core::scan_and_persist(&mut database, &config, "test").unwrap();
+        drop(database);
+        let system = || {
+            let database = Database::open_read_only(&path).unwrap();
+            let row = database.load_library_archives().unwrap().remove(0);
+            (row.platform.unwrap(), row.platform_source.unwrap())
+        };
+        file_xbox_360_discs(&path);
+        assert_eq!(system().0, "Xbox");
+        crate::gui_v2::launch_readiness_summary::known_unplayable::tests::zip64_with_one_disc(
+            &zip,
+            7_835_492_352,
+        );
+        file_xbox_360_discs(&path);
+        let expected = archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE;
+        assert_eq!(system(), ("Xbox360".into(), expected.into()));
     }
 }

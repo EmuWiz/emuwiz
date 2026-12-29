@@ -14,18 +14,13 @@
 use super::diagnosis::{Cause, Finding};
 use super::{GameReadinessSummary, ReadinessAction, ReadinessPresentationState as State};
 use crate::emulator_setup::media_checks::{self, Checked};
+use archivefs_core::zipped_disc::{MAX_ONE_DISC_ENTRIES, XboxDisc, xbox_disc_of_size};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
 
-/// A redump-sized original Xbox disc image.
-const XBOX_DISC_BYTES: u64 = 7_825_162_240;
-/// Full-size Xbox 360 disc images (two XGD2 layouts and XGD3).
-const XBOX_360_DISC_BYTES: [u64; 3] = [7_835_492_352, 7_838_695_424, 8_738_846_720];
-/// An archive with more entries than this is not a single zipped disc.
-const MAX_ZIP_ENTRIES: usize = 8;
 /// A disc kept as a CUE sheet and its tracks can have many audio tracks; the
-/// index is still bounded (this many entries, and [`MAX_ZIP_INDEX_BYTES`]).
+/// index is still bounded (this many entries).
 const MAX_DISC_SET_ENTRIES: usize = 200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,13 +56,10 @@ pub(crate) enum KnownUnplayable {
 }
 
 fn disc_kind(bytes: u64) -> Option<KnownUnplayable> {
-    if bytes == XBOX_DISC_BYTES {
-        Some(KnownUnplayable::XboxDiscInZip)
-    } else if XBOX_360_DISC_BYTES.contains(&bytes) {
-        Some(KnownUnplayable::Xbox360DiscInZip)
-    } else {
-        None
-    }
+    xbox_disc_of_size(bytes).map(|disc| match disc {
+        XboxDisc::Xbox => KnownUnplayable::XboxDiscInZip,
+        XboxDisc::Xbox360 => KnownUnplayable::Xbox360DiscInZip,
+    })
 }
 
 fn has_extension(path: &Path, wanted: &str) -> bool {
@@ -76,103 +68,16 @@ fn has_extension(path: &Path, wanted: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
 }
 
-/// The index at the end of a ZIP is at most this large here; a longer one is
-/// not a single zipped disc.
-const MAX_ZIP_INDEX_BYTES: u64 = 256 * 1024;
-/// The end record with the longest allowed comment, plus the ZIP64 locator.
-const ZIP_TAIL_BYTES: u64 = 22 + 65_535 + 20;
-
-fn le32(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from(u32::from_le_bytes(
-        bytes.get(at..at + 4)?.try_into().ok()?,
-    )))
-}
-
-fn le64(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
-}
-
-fn le16(bytes: &[u8], at: usize) -> Option<usize> {
-    Some(usize::from(u16::from_le_bytes(
-        bytes.get(at..at + 2)?.try_into().ok()?,
-    )))
-}
-
-fn read_at(file: &mut File, offset: u64, length: u64) -> Option<Vec<u8>> {
-    let mut bytes = vec![0_u8; usize::try_from(length).ok()?];
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    file.read_exact(&mut bytes).ok()?;
-    Some(bytes)
-}
-
-/// Each member's name and uncompressed size, from the ZIP's index alone: the
-/// file's tail, then the index it points to (ZIP64 included). At most three
-/// small reads, whatever the archive's size - the general ZIP reader took
-/// about fifty seconds on an 8 GB archive on a USB drive.
+/// Each member's name and uncompressed size, from the ZIP's index alone.
 #[cfg(test)]
 fn zip_index(path: &Path) -> Option<Vec<(String, u64)>> {
-    zip_index_up_to(path, MAX_ZIP_ENTRIES)
+    zip_index_up_to(path, MAX_ONE_DISC_ENTRIES)
 }
 
-/// [`zip_index`] for an archive of up to `max_entries` members.
+/// The same for an archive of up to `max_entries` members. The general ZIP
+/// reader took about fifty seconds on an 8 GB archive on a USB drive.
 fn zip_index_up_to(path: &Path, max_entries: usize) -> Option<Vec<(String, u64)>> {
-    let mut file = File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    let tail_start = length.saturating_sub(ZIP_TAIL_BYTES);
-    let tail = read_at(&mut file, tail_start, length - tail_start)?;
-    let end = tail
-        .windows(4)
-        .rposition(|window| window == b"PK\x05\x06")?;
-    let mut entries = le16(&tail, end + 10)? as u64;
-    let mut index_bytes = le32(&tail, end + 12)?;
-    let mut index_offset = le32(&tail, end + 16)?;
-    if entries == 0xffff || index_bytes == 0xffff_ffff || index_offset == 0xffff_ffff {
-        let locator = end.checked_sub(20)?;
-        if tail.get(locator..locator + 4)? != b"PK\x06\x07" {
-            return None;
-        }
-        let record = read_at(&mut file, le64(&tail, locator + 8)?, 56)?;
-        if record.get(..4)? != b"PK\x06\x06" {
-            return None;
-        }
-        entries = le64(&record, 32)?;
-        index_bytes = le64(&record, 40)?;
-        index_offset = le64(&record, 48)?;
-    }
-    if entries > max_entries as u64 || index_bytes > MAX_ZIP_INDEX_BYTES {
-        return None;
-    }
-    let index = read_at(&mut file, index_offset, index_bytes)?;
-    let mut members = Vec::new();
-    let mut at = 0;
-    for _ in 0..entries {
-        if index.get(at..at + 4)? != b"PK\x01\x02" {
-            return None;
-        }
-        let mut bytes = le32(&index, at + 24)?;
-        let (name_length, extra_length, comment_length) = (
-            le16(&index, at + 28)?,
-            le16(&index, at + 30)?,
-            le16(&index, at + 32)?,
-        );
-        let name = String::from_utf8_lossy(index.get(at + 46..at + 46 + name_length)?).into_owned();
-        if bytes == 0xffff_ffff {
-            // ZIP64: the real size is the first value of extra field 0x0001.
-            let extra = index.get(at + 46 + name_length..at + 46 + name_length + extra_length)?;
-            let mut field = 0;
-            loop {
-                let (id, size) = (le16(extra, field)?, le16(extra, field + 2)?);
-                if id == 0x0001 {
-                    bytes = le64(extra, field + 4)?;
-                    break;
-                }
-                field += 4 + size;
-            }
-        }
-        members.push((name, bytes));
-        at += 46 + name_length + extra_length + comment_length;
-    }
-    Some(members)
+    archivefs_core::zipped_disc::zip_index(&mut File::open(path).ok()?, max_entries)
 }
 
 /// The file's own answer, or `None` when it proves nothing. Reads a ZIP's
@@ -190,7 +95,7 @@ pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
             .map(|(_, bytes)| *bytes)
             .collect();
         match discs.as_slice() {
-            [bytes] if members.len() <= MAX_ZIP_ENTRIES => {
+            [bytes] if members.len() <= MAX_ONE_DISC_ENTRIES => {
                 disc_kind(*bytes).or(Some(KnownUnplayable::IsoInZip))
             }
             [_] => Some(KnownUnplayable::IsoInZip),
@@ -233,7 +138,7 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
         KnownUnplayable::Xbox360DiscInZipFiled => (
             Cause::FormatUnsupported,
             "Play this disc from its ZIP",
-            "Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. Settings can keep the copy instead. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
+            "The disc image in this ZIP is an Xbox 360 one. Xenia cannot open a ZIP, so EmuWiz makes the disc inside it openable first. A compressed disc is unpacked to a temporary copy (about 8 GB, about two minutes from a local drive), played, and removed when you close Xenia. Settings can keep the copy instead. An uncompressed one is played in place and can take several minutes to appear. Your file is fine and nothing was changed.",
         ),
         KnownUnplayable::DiscSetInZip => (
             Cause::FormatUnsupported,
@@ -415,7 +320,7 @@ fn note_answer(summary: &mut GameReadinessSummary, answer: Checked<Option<KnownU
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use std::path::PathBuf;
@@ -526,7 +431,7 @@ mod tests {
 
     /// The index of an archive like the maintainer's 8 GB ones: one `.iso`
     /// whose size only fits in the ZIP64 fields.
-    fn zip64_with_one_disc(path: &Path, disc_bytes: u64) {
+    pub(crate) fn zip64_with_one_disc(path: &Path, disc_bytes: u64) {
         let name = b"Game (Europe).iso";
         let mut extra = vec![0x01, 0x00, 16, 0];
         extra.extend(disc_bytes.to_le_bytes());

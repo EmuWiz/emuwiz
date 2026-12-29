@@ -1107,7 +1107,8 @@ impl Evidence {
             crate::database::MANUAL_PLATFORM_SOURCE => Self::OwnChoice,
             crate::database::VERIFIED_DAT_PLATFORM_SOURCE
             | crate::database::DAT_ROMM_AGREEMENT_SOURCE => Self::VerifiedCatalogue,
-            crate::database::ARCHIVE_MEMBER_PLATFORM_SOURCE => Self::FileHeader,
+            crate::database::ARCHIVE_MEMBER_PLATFORM_SOURCE
+            | crate::database::DISC_LAYOUT_PLATFORM_SOURCE => Self::FileHeader,
             s if from_folder(s) => Self::FolderName,
             s if s.contains("header") || s.contains("structure") => Self::FileHeader,
             _ => Self::OtherSource,

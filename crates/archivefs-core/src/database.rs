@@ -86,6 +86,7 @@ mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
 mod arrivals;
 mod cd32_installs;
+mod disc_layout;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
@@ -5388,6 +5389,10 @@ pub const VERIFIED_DAT_PLATFORM_SOURCE: &str = "verified_dat";
 pub const DAT_ROMM_AGREEMENT_SOURCE: &str = "verified_dat+romm";
 /// Bounded structural evidence from a member of an archive, never a game or DAT match.
 pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
+/// The console a disc image inside a ZIP is laid out for
+/// ([`crate::zipped_disc`]). It corrects a folder, also one the person
+/// confirmed, never their choice for the game itself. Not verified identity.
+pub const DISC_LAYOUT_PLATFORM_SOURCE: &str = "disc_image_layout";
 
 /// Relative strength of a `platform_assignments.source` value, used by
 /// [`Database::assign_platform`] to decide whether a new assignment may
@@ -5429,7 +5434,7 @@ fn provenance_priority(source: &str) -> u8 {
         ARCHIVE_MEMBER_PLATFORM_SOURCE => 3,
         SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 4,
         CONFIRMED_FOLDER_SOURCE => 5,
-        "header_identity" => 6,
+        "header_identity" | DISC_LAYOUT_PLATFORM_SOURCE => 6,
         ROMM_PLATFORM_SOURCE => 7,
         VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 8,
         MANUAL_PLATFORM_SOURCE => 9,
@@ -6128,6 +6133,7 @@ impl PlatformProvenanceClass {
             | "registry_detector"
             | "heuristic-path-detector"
             | ARCHIVE_MEMBER_PLATFORM_SOURCE
+            | DISC_LAYOUT_PLATFORM_SOURCE
             | ROMM_PLATFORM_SOURCE => Self::Inferred,
             "header_identity" => Self::Header,
             VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => Self::Verified,
@@ -6226,6 +6232,7 @@ pub fn platform_source_words(source: &str) -> &'static str {
         ROMM_PLATFORM_SOURCE => "from RomM earlier",
         VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => "a verified DAT match",
         "header_identity" => "from the game's header",
+        DISC_LAYOUT_PLATFORM_SOURCE => "from the layout of its disc image",
         "folder_alias" => "from its folder",
         FOLDER_NAME_AUTO_SOURCE => "from the folder's name",
         _ => "found by EmuWiz",
@@ -14669,6 +14676,13 @@ fn assign_platform_for_scanned_archive(
         }
         None => None,
     };
+    // An Xbox folder can hold Xbox 360 discs: the image in the ZIP says so.
+    if complete && archive.kind == ArchiveKind::Zip {
+        let from_folder = archive.identity.platform.as_deref() == Some(crate::XBOX_PLATFORM);
+        if database.file_by_disc_layout(archive_id, &archive.path, from_folder)? {
+            return Ok(());
+        }
+    }
     let folder_named =
         archive.identity.platform_provenance == Some(PlatformProvenance::FolderAlias);
     // A folder name never outranks ROMs that are plainly for the other one of
@@ -26277,6 +26291,99 @@ echo "$out"
         let summary = scan_and_persist(&mut database, &config, "initial").unwrap();
 
         assert_eq!(summary.ingestion_stats.amiga_images, 1);
+    }
+
+    /// An Xbox 360 disc in an Xbox folder is filed by its disc image: by a
+    /// scan, and for a game listed before, without one. The original Xbox disc
+    /// beside it and a system chosen for one game are never changed.
+    #[test]
+    fn an_xbox_360_disc_in_an_xbox_folder_is_filed_by_its_disc_image() {
+        use crate::zipped_disc::{XboxDisc, xbox_disc_in_zip, zip64_with_one_disc};
+        let root = temp_dir("xbox-360-disc-layout");
+        let source = root.join("games");
+        let folder = source.join("xbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        let x360 = folder.join("Made Up 360 Game.zip");
+        zip64_with_one_disc(&x360, 8_738_846_720);
+        zip64_with_one_disc(&folder.join("Made Up Xbox Game.zip"), 7_825_162_240);
+        zip64_with_one_disc(&folder.join("Made Up Small Disc.zip"), 700_000_000);
+        std::fs::write(folder.join("Cut Off.zip"), b"PK short").unwrap();
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let system = |database: &Database, name: &str| {
+            let row = database.load_archives().unwrap().into_iter();
+            row.filter(|row| row.absolute_path.ends_with(name))
+                .map(|row| (row.id, row.platform.unwrap(), row.platform_source.unwrap()))
+                .next()
+                .unwrap()
+        };
+        let layout = DISC_LAYOUT_PLATFORM_SOURCE;
+        let (id, platform, from) = system(&database, "Made Up 360 Game.zip");
+        assert_eq!((platform.as_str(), from.as_str()), ("Xbox360", layout));
+        let others = [
+            "Made Up Xbox Game.zip",
+            "Made Up Small Disc.zip",
+            "Cut Off.zip",
+        ];
+        for name in others {
+            assert_eq!(system(&database, name).1, "Xbox", "{name}");
+        }
+
+        // As an earlier version left it, with the folder confirmed as Xbox.
+        let as_before = |database: &Database| {
+            database
+                .connection
+                .execute_batch(&format!(
+                    "DELETE FROM platform_assignments WHERE source = '{layout}';
+                     UPDATE platform_assignments SET is_current = 0;
+                     INSERT INTO platform_assignments
+                     (archive_id, platform, source, is_current, assigned_at)
+                     SELECT id, 'Xbox', 'confirmed_folder', 1, '2026-01-01T00:00:00Z'
+                     FROM archives;"
+                ))
+                .unwrap();
+        };
+        as_before(&database);
+        let asked = database.zips_filed_as_xbox_by_folder().unwrap();
+        assert_eq!(asked.len(), 4);
+        let found: Vec<i64> = asked
+            .iter()
+            .filter(|(_, path)| xbox_disc_in_zip(path) == Some(Some(XboxDisc::Xbox360)))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(found, [id]);
+        assert_eq!(database.file_xbox_360_discs(&found).unwrap(), 1);
+        assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox360");
+        for name in others {
+            assert_eq!(system(&database, name).2, "confirmed_folder", "{name}");
+        }
+        assert_eq!(database.file_xbox_360_discs(&found).unwrap(), 0, "once");
+        assert_eq!(database.zips_filed_as_xbox_by_folder().unwrap().len(), 3);
+        // Confirming the folder again leaves it; so does another scan.
+        assert!(matches!(
+            database.confirm_folder_platform(id, "Xbox", false).unwrap(),
+            confirmed_folders::ConfirmOutcome::Conflict { .. }
+        ));
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
+
+        // The person's own choice for the game stays.
+        as_before(&database);
+        database.set_manual_platform(id, "Xbox").unwrap();
+        assert_eq!(database.file_xbox_360_discs(&found).unwrap(), 0);
+        scan_and_persist(&mut database, &config, "chosen").unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, "manual");
+        database.clear_manual_platform(id).unwrap();
+
+        // Another disc under the same name: the old answer is withdrawn.
+        zip64_with_one_disc(&x360, 7_825_162_240);
+        let file = std::fs::File::options().write(true).open(&x360).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        scan_and_persist(&mut database, &config, "replaced").unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A CD32 game installed on a hard-disk image counts as a CD32 game only

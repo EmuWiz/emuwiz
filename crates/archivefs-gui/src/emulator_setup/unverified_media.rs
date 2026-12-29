@@ -105,6 +105,7 @@ fn source_is_media_evidence(source: &str) -> bool {
         source,
         "header_identity"
             | "archive_member_structure"
+            | archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE
             | archivefs_core::ROMM_PLATFORM_SOURCE
             | archivefs_core::VERIFIED_DAT_PLATFORM_SOURCE
             | archivefs_core::DAT_ROMM_AGREEMENT_SOURCE
