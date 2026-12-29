@@ -24,7 +24,7 @@
 //! replaces an earlier one. It is advisory: a missing or damaged index loses
 //! nothing but the shortcut, never a picture.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -111,7 +111,7 @@ pub struct LocalArtwork {
 pub(super) struct IndexMemo {
     /// Length of the index file this memory was read from.
     length: u64,
-    by_game: HashMap<(GameKey, AssetKind), Vec<CacheEntry>>,
+    by_game: BTreeMap<(GameKey, AssetKind), Vec<CacheEntry>>,
     by_hash: HashMap<String, PathBuf>,
 }
 
