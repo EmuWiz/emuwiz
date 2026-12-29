@@ -17,6 +17,9 @@ use super::App;
 use super::library_folders_page::FolderAction;
 
 pub(super) const TOGGLE: &str = "List new games by themselves";
+/// What no look at the file can tell.
+const HALF_IMAGES: &str = "Some disc images do not say how long they should be. If the copying \
+     of one stopped part way, it can be listed although it is not whole.";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -208,6 +211,7 @@ impl App {
                  the library, including completed downloads found when EmuWiz starts. Files are \
                  not moved, renamed or installed.",
             );
+            ui.label(HALF_IMAGES);
             let state = &self.new_arrivals;
             if let Some(error) = &state.not_started {
                 ui.label(format!("Your game folders cannot be watched: {error}"));
