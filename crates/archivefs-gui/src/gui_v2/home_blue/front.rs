@@ -579,7 +579,17 @@ impl App {
             checking,
             note.clone(),
         );
-        let total_note = if checking { None } else { note };
+        let extra = self.library.updates_and_dlc(None, false);
+        // A drive that is away is said first; it matters more.
+        let total_note = match note {
+            _ if checking => None,
+            Some(note) => Some(note),
+            None => (extra > 0).then(|| {
+                archivefs_core::dat::workflow_status::plus_updates_and_dlc(extra)
+                    .trim_start_matches(", ")
+                    .to_owned()
+            }),
+        };
         vec![
             Figure {
                 label: "Total Games",

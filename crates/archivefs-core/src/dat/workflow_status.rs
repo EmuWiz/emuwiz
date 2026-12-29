@@ -421,6 +421,15 @@ impl VerifiedNow {
     }
 }
 
+/// Follows a number of games: ", plus 2 updates and DLC", or nothing for none.
+pub fn plus_updates_and_dlc(left_out: usize) -> String {
+    match left_out {
+        0 => String::new(),
+        1 => ", plus 1 update or DLC".into(),
+        some => format!(", plus {} updates and DLC", number(some)),
+    }
+}
+
 /// "12 installed games, not checked against catalogues".
 pub fn installed_games(games: usize) -> String {
     format!(
@@ -916,8 +925,9 @@ impl WorkflowStatus {
             }
             Some(g) => {
                 let mut line = format!(
-                    "{}: {} verified, {} checked without a match, {} still to check, {} waiting",
+                    "{}{}: {} verified, {} checked without a match, {} still to check, {} waiting",
                     counted(g.games, "game", "games"),
+                    plus_updates_and_dlc(g.updates_and_dlc),
                     number(g.verified),
                     number(g.checked_without_match),
                     number(g.to_check),

@@ -88,14 +88,16 @@ impl App {
                     if self.loaded {
                         ui.label(match attention {
                             Some(count) => format!(
-                                "{} games · {} systems · {} need attention",
+                                "{} games{} · {} systems · {} need attention",
                                 super::browse_play::thousands(self.library.total()),
+                                self.library.plus_updates_and_dlc(),
                                 super::browse_play::thousands(self.library.platforms.len()),
                                 super::browse_play::thousands(count)
                             ),
                             None => format!(
-                                "{} games · {} systems · checking what needs attention",
+                                "{} games{} · {} systems · checking what needs attention",
                                 super::browse_play::thousands(self.library.total()),
+                                self.library.plus_updates_and_dlc(),
                                 super::browse_play::thousands(self.library.platforms.len())
                             ),
                         });
