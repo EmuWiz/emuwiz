@@ -590,3 +590,16 @@ fn switch_updates_and_dlc_are_left_out_of_the_total_and_counted_apart() {
         "rows keep their state"
     );
 }
+
+/// An update or DLC known to be missing is left out of the total like the
+/// others, but is not said to be here.
+#[test]
+fn a_missing_update_is_left_out_but_not_counted_as_here() {
+    let counts = CollectionCounts {
+        updates_and_dlc: 3,
+        updates_and_dlc_missing: 1,
+        ..Default::default()
+    };
+    let said = crate::dat::workflow_status::GameCounts::from_collection(&counts);
+    assert_eq!(said.updates_and_dlc, 2);
+}
