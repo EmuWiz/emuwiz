@@ -1671,7 +1671,16 @@ impl App {
             self.start_duplicate_scan();
         }
     }
+    #[track_caller]
     fn load(&mut self, scan: bool) {
+        let from = std::panic::Location::caller();
+        log::info!(
+            "gui_v2 library: read asked from {}:{} (scan {scan}; already running {}; reload wanted {})",
+            from.file(),
+            from.line(),
+            self.load_job.is_some(),
+            self.library_reload_wanted
+        );
         self.load_from(scan, None);
     }
 
@@ -5121,7 +5130,7 @@ impl eframe::App for App {
         }
         // Why the library is read again (r4 could not tell; a log line only).
         if !reasons.is_empty() {
-            log::debug!("gui_v2 library: reload asked by {}", reasons.join(", "));
+            log::info!("gui_v2 library: reload asked by {}", reasons.join(", "));
         }
         let reload_library = !reasons.is_empty();
         // Rename Games follows whatever saved something, on its own.
