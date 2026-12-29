@@ -359,3 +359,21 @@ fn the_binding_check_is_the_converters_executable_check() {
         ChdmanBinding::Absent
     );
 }
+
+/// The RVZ conversion restores the original from its result and compares size
+/// and SHA-256 before anything is replaced (`lossless_recompress`), so it is
+/// not labelled "original not reconstructable". CSO keeps its own label.
+#[test]
+fn an_rvz_conversion_is_labelled_as_proven_by_restoring_it_and_not_as_unreconstructable() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("game.iso");
+    fs::write(&iso, vec![0_u8; 2048 * 4]).unwrap();
+    let item = analyse(&iso, "GameCube");
+    assert_eq!(
+        item.opportunity.round_trip,
+        StorageRoundTripClass::ByteIdenticalProvenByRestore
+    );
+    let said = StorageRoundTripClass::ByteIdenticalProvenByRestore.to_string();
+    assert!(said.contains("proven by restoring"), "{said}");
+    assert!(!said.contains("not reconstructable"), "{said}");
+}

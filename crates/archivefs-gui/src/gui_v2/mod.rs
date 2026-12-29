@@ -265,6 +265,7 @@ mod stale_inspection_tests;
 mod start_page;
 mod status_words;
 mod steamgriddb_panel;
+mod steamgriddb_pictures;
 mod storage_recompress;
 mod storage_return;
 mod storage_review;
@@ -814,6 +815,7 @@ pub(super) struct App {
     classic_trainers: classic_trainers::State,
     recording_integrity: recording_integrity::State,
     game_enhancements: game_enhancements_card::State,
+    steamgriddb_pictures: steamgriddb_pictures::State,
     game_detail_facts: game_detail_facts::State,
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
@@ -1058,6 +1060,7 @@ impl App {
             classic_trainers: classic_trainers::State::default(),
             recording_integrity: recording_integrity::State::default(),
             game_enhancements: Default::default(),
+            steamgriddb_pictures: Default::default(),
             game_detail_facts: game_detail_facts::State::default(),
             // The candidate walk runs on the worker at the first Preview, never
             // on the GUI thread at start-up (Night Watch S06-02).
@@ -1530,12 +1533,13 @@ impl App {
         // unreadable folders is "Needs attention",
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
-            "{}{} games available to browse. Original game files were not changed.{}{}",
+            "{}{} games{} available to browse. Original game files were not changed.{}{}",
             stopped
                 .as_deref()
                 .map(|stopped| format!("{stopped} "))
                 .unwrap_or_default(),
             browse_play::thousands(library.total()),
+            library.plus_updates_and_dlc(),
             library
                 .scan_note
                 .as_deref()

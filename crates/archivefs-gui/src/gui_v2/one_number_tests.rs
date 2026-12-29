@@ -231,6 +231,102 @@ fn every_page_names_the_same_number_of_games() {
     assert_eq!(app.library.all_of(&system), "9, including 1 missing");
 }
 
+/// Switch updates and DLC are in the lists, marked, and in no number of games:
+/// the pages and the catalogue count leave out the same ones and say so.
+#[test]
+fn updates_and_dlc_are_listed_and_said_beside_the_number_of_games() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let here = root.join("here");
+    fill(
+        &here.join("switch"),
+        &[
+            "Made Up Game [0100AAAAAAAA8000][v0].nsp",
+            "Made Up Game [0100AAAAAAAA8800][v65536].nsp",
+            "Made Up Game [0100AAAAAAAA9001][v0].nsp",
+            "No ID In Its Name.nsp",
+        ],
+    );
+    let path = root.join("library.sqlite3");
+    let mut db = Database::open_or_create(&path).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![here],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "test").unwrap();
+    drop(db);
+    let library = super::backend::load_library_with_catalogues(&path, &Default::default()).unwrap();
+    const GAMES: usize = 2;
+    const EXTRA: usize = 2;
+    let all = super::library::Filter::default();
+    assert_eq!(library.filter(&all).len(), GAMES + EXTRA, "all are listed");
+    assert_eq!(library.total(), GAMES);
+    assert_eq!(library.updates_and_dlc(None, false), EXTRA);
+    assert_eq!(
+        library.totals().map(|(_, games)| games).sum::<usize>(),
+        GAMES
+    );
+    let marked = |end: &str| {
+        let ends = |title: &String| title.ends_with(end);
+        let titles = library.games.iter();
+        let titles: Vec<_> = titles.map(|game| game.list_title()).filter(ends).collect();
+        titles.len()
+    };
+    assert_eq!((marked(" Update"), marked(" DLC")), (1, 1));
+
+    let counts = collection_counts(
+        &path,
+        CatalogueInventoryInputs {
+            local_registry: &Default::default(),
+            managed_sources: &Default::default(),
+            managed_root: dir.path(),
+            limits: Default::default(),
+        },
+    )
+    .unwrap();
+    let status = GameCounts::from_collection(&counts);
+    assert_eq!((status.games, status.updates_and_dlc), (GAMES, EXTRA));
+    let says = "2 games, plus 2 updates and DLC: ";
+    let line = WorkflowStatus::new(StatusFacts {
+        games: Some(status),
+        ..Default::default()
+    })
+    .count_lines()[1]
+        .clone();
+    assert!(line.starts_with(says), "{line}");
+    let line = super::auto_identify::counts_text(&counts);
+    let says = "2 current games, plus 2 updates and DLC: ";
+    assert!(line.contains(says), "{line}");
+
+    let system = library.platforms.keys().next().unwrap().clone();
+    let parts = summarize_platform(&library, &system);
+    let sum = parts.verified
+        + parts.matched
+        + parts.need_choice
+        + parts.not_checked
+        + parts.no_data
+        + parts.no_match;
+    assert_eq!(sum, GAMES, "Identify Games: its parts");
+    app.library = Arc::new(library);
+    app.loaded = true;
+    let figure = &app.home_figures()[0];
+    assert_eq!(figure.value, GAMES.to_string());
+    assert_eq!(figure.note.as_deref(), Some("plus 2 updates and DLC"));
+    app.filter.platform = system;
+    for page in [
+        draw(&mut app, |app, ui| app.games(ui)),
+        draw(&mut app, |app, ui| app.museum(ui)),
+    ] {
+        let says = "2 catalogued games, plus 2 updates and DLC";
+        assert!(page.join("\n").contains(says), "{page:?}");
+    }
+}
+
 /// While the catalogue results are being read, and when they cannot be, no
 /// page says that none is verified. A 0 that was read is said.
 #[test]

@@ -1482,8 +1482,11 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
         String::new()
     };
     format!(
-        "Your collection: {} current games: {}.{history}{moved}",
+        "Your collection: {} current games{}: {}.{history}{moved}",
         count(a.current_games.saturating_sub(a.file_moved) + c.installed_games),
+        archivefs_core::dat::workflow_status::plus_updates_and_dlc(
+            c.updates_and_dlc.saturating_sub(c.updates_and_dlc_missing)
+        ),
         parts.join(", ")
     )
 }

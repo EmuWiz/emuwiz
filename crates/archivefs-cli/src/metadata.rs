@@ -26,11 +26,13 @@ use archivefs_core::metadata_engine::http::UreqEngineTransport;
 use archivefs_core::metadata_engine::keys::{
     ProviderKey, load_provider_key_files, save_provider_key_files,
 };
+use archivefs_core::metadata_engine::limiter::{LimitedEngineTransport, Priority, RequestLimiter};
 use archivefs_core::metadata_engine::policy::{
     SCRAPE_PROVIDERS, ScrapeMode, load_policy, save_policy,
 };
 use archivefs_core::metadata_engine::provider::ScrapeProvider;
 use archivefs_core::metadata_engine::providers::hasheous::HasheousBridge;
+use archivefs_core::metadata_engine::providers::igdb::Igdb;
 use archivefs_core::metadata_engine::providers::libretro_thumbnails::LibretroThumbnails;
 use archivefs_core::metadata_engine::providers::romm::RommCacheProvider;
 use archivefs_core::metadata_engine::providers::steamgriddb::SteamGridDb;
@@ -487,6 +489,17 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
         ProviderKey::load("TheGamesDB", key_files.thegamesdb_key_file.as_deref()),
         &context.root,
     );
+    // IGDB is POST-only and always asks through the shared limiter; its
+    // credentials come from the private secrets folder.
+    let igdb_limiter = RequestLimiter::shared(&context.root);
+    archivefs_core::metadata_engine::providers::igdb::register_limits(&igdb_limiter);
+    let igdb_transport = LimitedEngineTransport::new(
+        UreqEngineTransport::new(),
+        igdb_limiter,
+        Provider::Igdb,
+        Priority::Foreground,
+    );
+    let igdb = Igdb::new(&igdb_transport, ProviderKey::load_private(Provider::Igdb));
     let steamgriddb = SteamGridDb::new(
         &transport,
         ProviderKey::load("SteamGridDB", key_files.steamgriddb_key_file.as_deref()),
@@ -501,8 +514,14 @@ fn scrape(context: &Context, args: Vec<String>) -> CliResult {
             .ok()
         });
     let romm = RommCacheProvider::new(romm_cache.as_ref());
-    let providers: Vec<&dyn ScrapeProvider> =
-        vec![&hasheous, &thumbnails, &thegamesdb, &steamgriddb, &romm];
+    let providers: Vec<&dyn ScrapeProvider> = vec![
+        &hasheous,
+        &thumbnails,
+        &thegamesdb,
+        &igdb,
+        &steamgriddb,
+        &romm,
+    ];
     let downloader = AssetDownloader::new(&assets, &transport);
     let queue = DownloadQueue::new(&context.root);
     // A provider's rate-limit pause holds across batches and runs.

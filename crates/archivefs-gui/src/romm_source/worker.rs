@@ -601,7 +601,7 @@ fn run_romm_operation_at(
             let counting_facts =
                 |record: &archivefs_core::identity_source::model::ExternalIdentityRecord| {
                     matched += 1;
-                    if matched % 1000 == 0 {
+                    if matched.is_multiple_of(1000) {
                         report(RommProgressEvent::Note(format!(
                             "Matching RomM's games to your local files: {matched} checked."
                         )));

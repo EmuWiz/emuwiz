@@ -207,6 +207,8 @@ pub struct GameCounts {
     /// Of `games`: installed by an emulator itself, which no catalogue lists.
     /// The other games are each in one of the parts that follow.
     pub installed: usize,
+    /// Switch updates and DLC: listed, but in none of the numbers here.
+    pub updates_and_dlc: usize,
     /// A catalogue lists exactly this file, and it is unchanged since.
     pub verified: usize,
     /// The same, on storage that cannot show whether the file changed since.
@@ -306,6 +308,10 @@ impl GameCounts {
             // in none of the parts shown beside it.
             games: all.current_games.saturating_sub(all.file_moved) + counts.installed_games,
             installed: counts.installed_games,
+            // Only those that are here, as the pages count games.
+            updates_and_dlc: counts
+                .updates_and_dlc
+                .saturating_sub(counts.updates_and_dlc_missing),
             verified: all.verified.saturating_sub(all.verified_unconfirmed),
             matched_before: all.verified_unconfirmed,
             by_scummvm: all.identified_by_scummvm,
@@ -419,6 +425,15 @@ impl VerifiedNow {
                 "EmuWiz could not read which of your games are verified.".into()
             }
         })
+    }
+}
+
+/// Follows a number of games: ", plus 2 updates and DLC", or nothing for none.
+pub fn plus_updates_and_dlc(left_out: usize) -> String {
+    match left_out {
+        0 => String::new(),
+        1 => ", plus 1 update or DLC".into(),
+        some => format!(", plus {} updates and DLC", number(some)),
     }
 }
 
@@ -917,8 +932,9 @@ impl WorkflowStatus {
             }
             Some(g) => {
                 let mut line = format!(
-                    "{}: {} verified, {} checked without a match, {} still to check, {} waiting",
+                    "{}{}: {} verified, {} checked without a match, {} still to check, {} waiting",
                     counted(g.games, "game", "games"),
+                    plus_updates_and_dlc(g.updates_and_dlc),
                     number(g.verified),
                     number(g.checked_without_match),
                     number(g.to_check),

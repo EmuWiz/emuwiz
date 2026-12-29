@@ -38,7 +38,7 @@ enum Tested {
 }
 
 /// The key in `path`, with the private folder's own checks when it is there.
-fn read_key(config: Option<&Path>, path: Option<&Path>) -> Result<ProviderKey, String> {
+pub(super) fn read_key(config: Option<&Path>, path: Option<&Path>) -> Result<ProviderKey, String> {
     match config {
         Some(config) if path == Some(&private_key_path_in(config, Provider::SteamGridDb)) => {
             ProviderKey::load_private_in(config, Provider::SteamGridDb)
