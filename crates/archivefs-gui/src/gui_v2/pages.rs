@@ -926,6 +926,13 @@ impl App {
                 if ui.button("Cancel — keep browsing").clicked() { self.confirm_scan = false; }
             });
         }
+        self.share_copy_evidence();
+        if let Some(kind) = super::cleanup_duplicates_ui::take_wanted(context) {
+            super::library_cleanup_ui::close();
+            super::cleanup_folders_ui::close();
+            self.duplicate_review.kind = Some(kind);
+            self.go(Route::Section(Section::Duplicates));
+        }
         if super::library_cleanup_ui::show(context) {
             self.load(false);
         }

@@ -154,7 +154,11 @@ fn ignored_groups_are_remembered_come_back_for_a_new_copy_and_never_overwrite_an
     let strings = text(&frame(&context, &mut app, SIZE));
     assert!(strings.iter().any(|s| s == "Ignored (1)"), "{strings:?}");
     assert!(strings.iter().any(|s| s == "All groups (0)"));
-    assert!(strings.iter().any(|s| s == "Redundant data: 0 B"));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == "Found: stored more than once: 0 B")
+    );
 
     // A new session reads the same choice back.
     let (context, mut app) = app_with(report.clone(), saved.clone());
@@ -218,7 +222,11 @@ fn the_page_totals_sorts_filters_and_pages_every_group() {
             .iter()
             .any(|s| s == &format!("{groups} groups · Page 1 of 2"))
     );
-    assert!(strings.iter().any(|s| s == "Actually recovered: 0 B"));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == "Storage actually reclaimed: 0 B")
+    );
     let view = app.duplicate_review.view.as_ref().unwrap();
     assert_eq!(view.space.redundant, redundant);
     assert!(view.space.recoverable >= redundant - 50, "allocated blocks");

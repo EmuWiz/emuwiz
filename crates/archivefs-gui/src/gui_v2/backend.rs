@@ -2797,6 +2797,9 @@ pub(super) fn prove_duplicate_group_now(
         trusted,
         cancel,
     )?;
+    if let Some(why) = super::duplicates_page::saves_refusal(group) {
+        return Err(why);
+    }
     // Last: a library published while the files were read counts too.
     let published = published().map_err(|why| {
         format!("EmuWiz cannot tell which files your published libraries use: {why}")

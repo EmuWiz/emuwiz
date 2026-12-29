@@ -28,7 +28,7 @@ pub(super) const PAGE_SIZE: usize = 25;
 const IGNORE_FILE: &str = "duplicate-review.json";
 const IGNORE_VERSION: u32 = 1;
 /// Systems whose file names are part of a set's identity.
-pub(super) const SET_NAMED_SYSTEMS: &[&str] = &["Arcade", "NeoGeo"];
+pub(super) use archivefs_core::library_cleanup::duplicates::SET_NAMED_SYSTEMS;
 
 // --- building the report (worker thread) -------------------------------------
 
@@ -122,7 +122,7 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
     {
         protect_group(
             &mut group,
-            "arcade sets depend on each other by file name, so identical sets are kept",
+            archivefs_core::library_cleanup::duplicates::ARCADE_KEPT,
         );
     } else if known.iter().any(|game| game.is_preservation_only()) {
         protect_group(&mut group, "preservation recordings are always kept");
@@ -143,6 +143,43 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
     recommend_keeper(&group, &verified, same_system)
 }
 
+/// RetroArch's save folders, read once per check. Tests never read this
+/// machine's own.
+fn save_locations() -> archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations {
+    #[cfg(test)]
+    return Default::default();
+    #[cfg(not(test))]
+    archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations::discover()
+}
+
+fn paths_of(group: &ExactDuplicateGroup) -> Vec<PathBuf> {
+    group.members.iter().map(|m| m.path.clone()).collect()
+}
+
+/// Why this group may not move now because of the player's saves: a game may
+/// have been played since the check.
+pub(super) fn saves_refusal(group: &ExactDuplicateGroup) -> Option<String> {
+    let paths = paths_of(group);
+    let found = archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
+        std::slice::from_ref(&paths),
+        &save_locations(),
+    )
+    .pop()?;
+    match found {
+        Err(why) => Some(why),
+        Ok(saves) => paths
+            .iter()
+            .zip(saves)
+            .find(|(path, saves)| *saves > 0 && group.redundant_paths.contains(path))
+            .map(|(path, _)| {
+                format!(
+                    "your saves are found by the name and place of '{}', so it is not moved",
+                    path.display()
+                )
+            }),
+    }
+}
+
 /// Joins the core scan with what the library knows, protects groups whose
 /// bytes cannot tell the whole story, and asks core for a keeper suggestion.
 pub(super) fn build_report(
@@ -156,7 +193,11 @@ pub(super) fn build_report(
         .collect();
     let mut groups = Vec::new();
     let mut exact_groups = Vec::new();
-    for mut group in report.groups {
+    let saves = archivefs_core::repair::duplicate_saves::saves_only_one_copy_finds(
+        &report.groups.iter().map(paths_of).collect::<Vec<_>>(),
+        &save_locations(),
+    );
+    for (mut group, saves) in report.groups.into_iter().zip(saves) {
         let known: Vec<&Game> = group
             .members
             .iter()
@@ -174,6 +215,17 @@ pub(super) fn build_report(
             Err(why) => protect_group(
                 &mut group,
                 &format!("EmuWiz cannot tell which files your published libraries use: {why}"),
+            ),
+        }
+        match saves {
+            Ok(saves) => {
+                for (member, own) in group.members.iter_mut().zip(saves) {
+                    member.own_saves = own;
+                }
+            }
+            Err(why) => protect_group(
+                &mut group,
+                &format!("EmuWiz cannot tell which copy your saves belong to: {why}"),
             ),
         }
         let group = judge(group, &known);
@@ -439,6 +491,8 @@ pub(super) struct State {
     page: usize,
     pub(super) view: Option<View>,
     reveal_preview: bool,
+    /// The kind of copies whose files are listed at the top.
+    pub(super) kind: Option<archivefs_core::library_cleanup::duplicates::CopyKind>,
     /// Several groups at once.
     pub(super) bulk: super::duplicates_bulk::State,
     /// Tests: where ignored groups are saved instead of the settings folder.
@@ -688,6 +742,9 @@ pub(super) fn quarantined(history: &[DuplicateRepairRecord]) -> (u64, usize) {
 impl App {
     pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
         // The page header already names the page; the notes sit under Advanced.
+        crate::ui::page_kit::section_title(ui, "What EmuWiz knows about copies");
+        super::cleanup_duplicates_ui::figures(ui, self.duplicate_review.kind);
+        ui.add_space(theme::SPACE_SM);
         self.equivalent_duplicates_section(ui);
         crate::ui::page_kit::advanced_section(ui, "duplicates-explained", |ui| {
             ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
@@ -965,15 +1022,15 @@ impl App {
         ui.add_space(theme::SPACE_SM);
         for (title, amount, meaning) in [
             (
-                "Redundant data",
+                "Found: stored more than once",
                 bytes(space.redundant),
                 "Stored more than once in the groups below, whichever copy you keep.".to_string(),
             ),
             (
-                "Potentially recoverable",
+                "Could be freed one day",
                 bytes(space.recoverable),
                 format!(
-                    "Disk space held by the extra copies in {} ready group(s). Nothing is freed by a quarantine.",
+                    "Held by the extra copies in {} ready group(s). Moving them to quarantine frees nothing yet.",
                     count(view.counts[Show::Ready as usize] as u64)
                 ),
             ),
@@ -986,7 +1043,7 @@ impl App {
                 ),
             ),
             (
-                "Actually recovered",
+                "Storage actually reclaimed",
                 bytes(space.recovered),
                 "EmuWiz has not permanently removed anything.".to_string(),
             ),

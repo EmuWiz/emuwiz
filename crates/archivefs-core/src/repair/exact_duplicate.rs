@@ -314,6 +314,9 @@ pub struct ExactDuplicateMember {
     pub part_of_set: bool,
     /// A scanned library link that points at this file.
     pub linked_from: Option<PathBuf>,
+    /// Saves and save states of the player's that only this copy finds, by
+    /// its name or place ([`super::duplicate_saves`]). The caller fills it in.
+    pub own_saves: usize,
 }
 
 impl ExactDuplicateMember {
@@ -326,6 +329,8 @@ impl ExactDuplicateMember {
             Some("a published playing library uses it")
         } else if self.linked_from.is_some() {
             Some("a link in the library points at it")
+        } else if self.own_saves > 0 {
+            Some("your saves are found by its name and place")
         } else {
             None
         }
@@ -564,7 +569,7 @@ pub fn recommend_keeper(
     if needed.len() > 1 {
         let mut blocked = group.clone();
         let reason = "more than one of these copies is needed where it is: each belongs to a disc \
-                      set, a published library or a library link"
+                      set, a published library, a library link or your saves"
             .to_string();
         blocked.readiness = GroupQuarantineReadiness::Blocked(reason.clone());
         blocked.multi_file = MultiFileProtection::Blocked(reason);
@@ -1199,6 +1204,7 @@ fn scan_on(
                     storage: observed.get(path)?.clone(),
                     part_of_set: ownership.covers(path),
                     linked_from: dependencies.linked_from(path).cloned(),
+                    own_saves: 0,
                 })
             })
             .collect();
