@@ -154,10 +154,33 @@ fn is_vita_first_block(block: &[u8]) -> bool {
             .is_some_and(|id| is_vita_title_id(&id))
 }
 
-/// Whether the `.pkg` of a library row is a Vita package, by its own header:
-/// one small read. Reads the disk.
-pub(crate) fn is_vita_package(row: &Path) -> bool {
-    first_block(row).is_some_and(|block| is_vita_first_block(&block))
+/// Whether the first block is of a package for the PSP: made for the PSP or
+/// the Vita, with a content type only the PSP has (a PSP game, a PSP go
+/// game, a mini, a NEOGEO title). A PS1 Classic is not among them: the PS3
+/// takes those too.
+fn is_psp_first_block(block: &[u8]) -> bool {
+    let Some(header) = parse_pkg_header(block) else {
+        return false;
+    };
+    let table = usize::try_from(header.metadata_offset)
+        .ok()
+        .and_then(|at| block.get(at..))
+        .unwrap_or_default();
+    let content = parse_metadata(table, header.metadata_count).content;
+    header.revision == 0x8000
+        && header.package_type == 2
+        && matches!(content, Some(0x07 | 0x0E | 0x0F | 0x10))
+}
+
+/// The library's name for the PSP or the Vita, when the `.pkg` of a library
+/// row is for one of them by its own header: one small read. Reads the disk.
+pub(crate) fn psp_or_vita_package(row: &Path) -> Option<&'static str> {
+    let block = first_block(row)?;
+    if is_vita_first_block(&block) {
+        Some(VITA)
+    } else {
+        is_psp_first_block(&block).then_some("PSP")
+    }
 }
 
 /// The unpacked Vita game in `real`, from its own `sce_sys/param.sfo`. A
@@ -345,6 +368,26 @@ mod tests {
             Vec::new(),
         ] {
             assert!(!is_vita_first_block(&other));
+        }
+    }
+
+    #[test]
+    fn a_package_only_the_psp_uses_is_one_of_the_psp() {
+        let id = "UP0000-NPUH00001_00-MADEUPMADEUP0000";
+        for content in [0x07, 0x0E, 0x0F, 0x10] {
+            assert!(is_psp_first_block(&pkg_of(content, id)), "{content:#x}");
+            let mut ps3 = pkg_of(content, id);
+            ps3[6..8].copy_from_slice(&1_u16.to_be_bytes());
+            assert!(!is_psp_first_block(&ps3), "made for the PS3");
+        }
+        for other in [
+            pkg_of(0x05, id),
+            pkg_of(0x06, id),
+            pkg_of(0x15, "UP0000-PCSE00001_00-MADEUPMADEUP0000"),
+            ps4(0x1A, 0),
+            Vec::new(),
+        ] {
+            assert!(!is_psp_first_block(&other));
         }
     }
 

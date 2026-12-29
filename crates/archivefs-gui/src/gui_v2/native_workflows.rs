@@ -773,6 +773,24 @@ impl NativeWorkflows {
         }
     }
 
+    /// Whether the PS3 package box is about this file: a package listed
+    /// under the PS3 (or nothing yet) that is not one of the PSP or Vita.
+    fn is_ps3_package(&self, path: &Path) -> bool {
+        use crate::emulator_setup::media_checks::{self, Checked};
+        use launch_readiness_summary::known_unplayable::KnownUnplayable;
+        crate::launch_readiness_page::ps3_package::is_package(path)
+            && self
+                .filed_system(path)
+                .is_none_or(|system| system.eq_ignore_ascii_case("PS3"))
+            && match media_checks::unplayable(path) {
+                Checked::Known(kind) => kind != Some(KnownUnplayable::PspVitaPackage),
+                // Not shown before the file has answered; a box already
+                // open for it stays (it may be following an install).
+                Checked::Checking => self.app.emulator_readiness.ps3_package.is_about(path),
+                Checked::Failed(_) => true,
+            }
+    }
+
     /// The system the library lists `path` under, as last handed over.
     fn filed_system(&self, path: &Path) -> Option<&str> {
         self.app
@@ -1264,7 +1282,11 @@ impl NativeWorkflows {
         self.app.launch_standalone.focus_dosbox_game(Some(path));
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
-        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
+        let ps3_package = self.is_ps3_package(path).then_some(path);
+        self.app
+            .emulator_readiness
+            .ps3_package
+            .show(ui, ps3_package);
         self.app
             .emulator_readiness
             .xroar_cassette
@@ -1778,7 +1800,11 @@ impl NativeWorkflows {
     ) -> Option<Route> {
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
-        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
+        let ps3_package = self.is_ps3_package(path).then_some(path);
+        self.app
+            .emulator_readiness
+            .ps3_package
+            .show(ui, ps3_package);
         self.app
             .emulator_readiness
             .xroar_cassette
