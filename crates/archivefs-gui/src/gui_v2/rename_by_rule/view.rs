@@ -343,6 +343,11 @@ fn progress_and_result(
 }
 
 /// How many rows a filter lists, whatever the system filter says.
+#[cfg(test)]
+pub(super) fn count_for_tests(state: &RuleState, filter: RowFilter) -> usize {
+    count(state, filter)
+}
+
 fn count(state: &RuleState, filter: RowFilter) -> usize {
     state
         .rows

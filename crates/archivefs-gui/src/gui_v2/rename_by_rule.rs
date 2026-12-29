@@ -5261,6 +5261,41 @@ mod second_copy_tests {
             .collect();
         assert_eq!(copies, ["3D Tanx (Europe).zip"]);
     }
+
+    /// A system of tens of thousands of games, many of them second copies,
+    /// is counted and listed on every frame: looking through every row for
+    /// every row took minutes there. Same answers, in a moment.
+    #[test]
+    fn counting_and_listing_second_copies_does_not_look_through_every_row_for_each() {
+        let games = 20_000;
+        let mut rows = Vec::new();
+        for n in 0..games {
+            rows.push(row(
+                &format!("Game {n} (1984)(Acme).zip"),
+                NAME_UNCHANGED,
+                None,
+            ));
+            rows.push(row(
+                &format!("Game {n} (Europe).zip"),
+                TAKEN,
+                Some(&format!("Game {n} (1984)(Acme)")),
+            ));
+        }
+        let state = RuleState {
+            rows,
+            filter: RowFilter::SecondCopy,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let counted = view::count_for_tests(&state, RowFilter::SecondCopy);
+        let listed = state.listed().len();
+        assert_eq!((counted, listed), (games, games));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]
