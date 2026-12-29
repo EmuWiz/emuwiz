@@ -385,6 +385,21 @@ impl RequestLimiter {
             .clone()
     }
 
+    /// The process-wide limiter for callers that do not have the engine
+    /// folder at hand: state in the default engine folder, or kept in memory
+    /// only when that folder cannot be resolved.
+    pub fn shared_default() -> RequestLimiter {
+        if let Some(limiter) = SHARED.get() {
+            return limiter.clone();
+        }
+        match super::default_engine_root() {
+            Ok(root) => Self::shared(&root),
+            Err(_) => SHARED
+                .get_or_init(|| Self::with_clock(Arc::new(SystemClock), None))
+                .clone(),
+        }
+    }
+
     pub fn with_clock(clock: Arc<dyn Clock>, state_file: Option<PathBuf>) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -636,6 +651,38 @@ impl<T: crate::identity_source::screenscraper::ScreenScraperTransport>
                 Ok(response)
             }
         }
+    }
+}
+
+/// The production ScreenScraper transport behind the shared limiter. Every
+/// ScreenScraper request in EmuWiz is made through this.
+pub fn limited_screenscraper_transport(
+    priority: Priority,
+) -> LimitedScreenScraperTransport<crate::identity_source::screenscraper::UreqTransport> {
+    LimitedScreenScraperTransport::new(
+        crate::identity_source::screenscraper::UreqTransport::default(),
+        RequestLimiter::shared_default(),
+        priority,
+    )
+}
+
+/// Feeds an answer's account figures (threads, limits, the service's count
+/// of today's use) to the shared limiter.
+pub fn note_screenscraper_answer(
+    result: &Result<
+        crate::identity_source::screenscraper::LookupOutcome,
+        crate::identity_source::screenscraper::ScreenScraperError,
+    >,
+) {
+    use crate::identity_source::screenscraper::LookupOutcome;
+    if let Ok(
+        LookupOutcome::Candidates {
+            quota: Some(quota), ..
+        }
+        | LookupOutcome::NoResult { quota: Some(quota) },
+    ) = result
+    {
+        RequestLimiter::shared_default().apply_screenscraper_quota(quota);
     }
 }
 

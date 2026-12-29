@@ -10,7 +10,7 @@ use std::thread;
 use archivefs_core::identity_source::screenscraper::{
     IdentityContribution, LookupKind, LookupOutcome, ScreenScraperClient, ScreenScraperConfig,
     ScreenScraperCredentials, ScreenScraperError, ScreenScraperLookup, ScreenScraperSecret,
-    UreqTransport, now_unix,
+    now_unix,
 };
 
 use eframe::egui;
@@ -600,12 +600,18 @@ impl ScreenScraperPageState {
                 enabled: true,
                 ..ScreenScraperConfig::default()
             };
-            let client =
-                ScreenScraperClient::new(config, Some(credentials), UreqTransport::default());
+            let client = ScreenScraperClient::new(
+                config,
+                Some(credentials),
+                archivefs_core::metadata_engine::limiter::limited_screenscraper_transport(
+                    archivefs_core::metadata_engine::limiter::Priority::Foreground,
+                ),
+            );
             // The account-information call: about 1 KB, the same allowance
             // figures, and no title search that can run for minutes.
-            let _ = sender
-                .send(client.lookup(LookupKind::AccountInfo, &ScreenScraperLookup::default()));
+            let result = client.lookup(LookupKind::AccountInfo, &ScreenScraperLookup::default());
+            archivefs_core::metadata_engine::limiter::note_screenscraper_answer(&result);
+            let _ = sender.send(result);
         });
     }
 }
@@ -922,7 +928,7 @@ mod tests {
     struct LocalhostTransport {
         url: String,
         calls: std::sync::atomic::AtomicUsize,
-        inner: UreqTransport,
+        inner: archivefs_core::identity_source::screenscraper::UreqTransport,
     }
 
     impl ScreenScraperTransport for &LocalhostTransport {
@@ -973,7 +979,7 @@ mod tests {
             LocalhostTransport {
                 url,
                 calls: std::sync::atomic::AtomicUsize::new(0),
-                inner: UreqTransport::default(),
+                inner: archivefs_core::identity_source::screenscraper::UreqTransport::default(),
             },
             server,
         )
