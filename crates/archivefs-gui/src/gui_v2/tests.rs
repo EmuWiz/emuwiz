@@ -97,6 +97,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         library: Arc::new(Library::default()),
         moved_game: None,
         library_reload_wanted: false,
+        busy_rereads: 0,
         storage_return: Default::default(),
         active_game: None,
         review: Default::default(),

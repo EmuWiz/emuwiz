@@ -560,6 +560,7 @@ pub(super) enum RowFilter {
 /// The catalogue name this row would take is already the file name of
 /// another game on the page, which itself already has that name (needs no
 /// change): a second copy of the same game, not a game to review.
+#[cfg(test)]
 pub(super) fn second_copy(state: &RuleState, row: &RuleRow) -> bool {
     let Some((dest, file)) = second_copy_destination(row) else {
         return false;

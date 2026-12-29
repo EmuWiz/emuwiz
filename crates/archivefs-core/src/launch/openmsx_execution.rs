@@ -238,14 +238,50 @@ pub fn preflight_openmsx_launch(
             "selected content changed immediately before spawn",
         ));
     }
+    let arguments: Vec<std::ffi::OsString> = vec![
+        "-machine".into(),
+        request.expected_machine.clone().into(),
+        "-carta".into(),
+        request.selected_content_path.clone().into_os_string(),
+    ];
+    if crate::patch_manager::is_flatpak_launcher(&profile.executable.path) {
+        return flatpak_command(&request.selected_content_path, arguments);
+    }
     Ok(PreparedProcessCommand {
         executable: profile.executable.path,
-        arguments: vec![
-            "-machine".into(),
-            request.expected_machine.clone().into(),
-            "-carta".into(),
-            request.selected_content_path.clone().into_os_string(),
-        ],
+        arguments,
+        working_directory: None,
+    })
+}
+
+/// The Flatpak is started with `flatpak run`, not through its launcher script,
+/// so the game's folder can be made visible for this start only (the
+/// Flatpak itself sees only the home folder). Read-only; no override is saved.
+fn flatpak_command(
+    content: &Path,
+    arguments: Vec<std::ffi::OsString>,
+) -> Result<PreparedProcessCommand, OpenMsxLaunchPreflightError> {
+    use crate::launch::installation::{LaunchInstallation, VisibilityPlan};
+    let unavailable =
+        |detail: String| error(OpenMsxLaunchPreflightErrorKind::BindingUnavailable, detail);
+    let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()
+        .ok_or_else(|| unavailable("the home folder could not be found".into()))?;
+    let flatpak = crate::launch::installation_known::flatpak_binary(&roots).ok_or_else(|| {
+        unavailable(
+            "openMSX is installed as a Flatpak, but the flatpak program itself was not found."
+                .into(),
+        )
+    })?;
+    let installation = LaunchInstallation::flatpak(crate::patch_manager::OPENMSX_FLATPAK_APP_ID)
+        .map_err(|e| unavailable(e.to_string()))?;
+    let mut plan = VisibilityPlan::new();
+    plan.content(content);
+    let arguments = installation
+        .wrap_arguments(&plan, arguments)
+        .map_err(|e| unavailable(e.to_string()))?;
+    Ok(PreparedProcessCommand {
+        executable: flatpak,
+        arguments,
         working_directory: None,
     })
 }
@@ -321,6 +357,37 @@ mod tests {
             ),
         };
         (directory, request, roots)
+    }
+
+    #[test]
+    fn the_flatpak_is_started_through_flatpak_run_with_the_games_folder_read_only() {
+        let command = flatpak_command(
+            Path::new("/mnt/games/MSX/game.mx1"),
+            vec!["-machine".into(), "C-BIOS_MSX1".into()],
+        );
+        // `flatpak` may be missing on a build machine: then the refusal is the
+        // plain one, never a launch of something else.
+        match command {
+            Ok(command) => {
+                let args: Vec<String> = command
+                    .arguments
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(args[0], "run");
+                assert!(
+                    args.contains(&"--filesystem=/mnt/games/MSX:ro".to_string()),
+                    "{args:?}"
+                );
+                let app = args
+                    .iter()
+                    .position(|a| a == "org.openmsx.openMSX")
+                    .unwrap();
+                assert_eq!(args[app + 1], "-machine");
+                assert!(command.executable.ends_with("flatpak"));
+            }
+            Err(e) => assert!(e.detail.contains("flatpak program"), "{}", e.detail),
+        }
     }
 
     #[test]

@@ -56,6 +56,10 @@ pub enum SupersessionEvidence {
     /// Same extension and size, same name ignoring case and punctuation, and no
     /// current row with the exact file name.
     NormalisedNameAndSize,
+    /// The whole folder has another name now (several of its files are there
+    /// under their old names, at their old sizes), and there EmuWiz renamed a
+    /// file of this name into a current row of the same size.
+    FolderThenJournalRename,
     /// EmuWiz renamed a file of this name at another path into a current row.
     /// Never proof: the file there may be another copy. Given only by
     /// [`successors`], never by [`derive_supersessions`].
@@ -83,6 +87,9 @@ impl SupersessionEvidence {
             Self::CaseOnlyDifference => "the same file exists with different capital letters",
             Self::NormalisedNameAndSize => {
                 "the same size and a matching name exist at the new location"
+            }
+            Self::FolderThenJournalRename => {
+                "its folder has another name now, and EmuWiz's own rename history records its new name there"
             }
             Self::NameInRenameHistory => {
                 "EmuWiz renamed a file of this name in another folder into a listed file of the same size and system"
@@ -131,6 +138,21 @@ impl RecordedRenames {
 pub fn applied_renames_recorded(dir: &Path) -> RecordedRenames {
     let _unchecked = crate::dat::rename_apply::journal::display_read::DisplayRead::records_only();
     RecordedRenames(applied_renames_from_journals(dir))
+}
+
+/// The applied moves to show the Library by: checked as
+/// [`applied_renames_from_journals`] checks them, except that a drive that did
+/// not answer in time changes nothing. A busy or sleeping drive is no reason
+/// to list every renamed game a second time as missing; a folder that is
+/// known to be redirected still holds its records back.
+pub fn applied_renames_shown(dir: &Path) -> RecordedRenames {
+    let read = crate::dat::rename_apply::journal::display_read::DisplayRead::silent_as_recorded();
+    let renames = applied_renames_from_journals(dir);
+    log::debug!(
+        "library: renames checked, {} folders looked at",
+        read.folders_looked_at()
+    );
+    RecordedRenames(renames)
 }
 
 fn is_missing(archive: &PersistedArchive) -> bool {
@@ -378,7 +400,80 @@ pub fn derive_supersessions(
             );
         }
     }
+    let renamed = through_renamed_folders(archives, &result, &is_old, &configured, &journal_target);
+    result.extend(renamed);
     result
+}
+
+/// How many files must be in a folder's new place, under their old names and
+/// at their old sizes, before the folder itself counts as renamed.
+const FILES_THAT_SHOW_A_RENAMED_FOLDER: usize = 3;
+
+/// Old rows `found` does not explain whose folder was renamed outside EmuWiz
+/// and whose file EmuWiz renamed there afterwards. The folder's new place comes
+/// from the files that kept their names; if they do not all agree on one, or
+/// are too few, nothing is concluded. The size must still be the same.
+fn through_renamed_folders<'a>(
+    archives: &'a [PersistedArchive],
+    found: &BTreeMap<i64, Supersession>,
+    is_old: &dyn Fn(&PersistedArchive) -> bool,
+    configured: &dyn Fn(&PersistedArchive) -> bool,
+    renamed_to: &dyn Fn(&Path) -> Option<&'a PersistedArchive>,
+) -> Vec<(i64, Supersession)> {
+    let by_id: HashMap<i64, &PersistedArchive> = archives.iter().map(|a| (a.id, a)).collect();
+    let mut places: HashMap<(i64, &Path), Option<(&Path, usize)>> = HashMap::new();
+    for link in found.values() {
+        if link.evidence != SupersessionEvidence::SameNameAndSize {
+            continue;
+        }
+        let (Some(old), Some(current)) = (by_id.get(&link.old_id), by_id.get(&link.current_id))
+        else {
+            continue;
+        };
+        let (Some(from), Some(to)) = (old.absolute_path.parent(), current.absolute_path.parent())
+        else {
+            continue;
+        };
+        if old.source_folder_id != current.source_folder_id || from == to {
+            continue;
+        }
+        places
+            .entry((old.source_folder_id, from))
+            .and_modify(|place| {
+                *place = place
+                    .filter(|(known, _)| *known == to)
+                    .map(|(known, files)| (known, files + 1));
+            })
+            .or_insert(Some((to, 1)));
+    }
+    if places.is_empty() {
+        return Vec::new();
+    }
+    archives
+        .iter()
+        .filter(|old| is_old(old) && configured(old) && !found.contains_key(&old.id))
+        .filter_map(|old| {
+            let from = old.absolute_path.parent()?;
+            let (to, files) = (*places.get(&(old.source_folder_id, from))?)?;
+            if files < FILES_THAT_SHOW_A_RENAMED_FOLDER {
+                return None;
+            }
+            let current = renamed_to(&to.join(old.absolute_path.file_name()?))?;
+            let same = current.id != old.id
+                && current.source_folder_id == old.source_folder_id
+                && old.size_bytes.is_some()
+                && current.size_bytes == old.size_bytes
+                && platforms_compatible(old, current);
+            same.then_some((
+                old.id,
+                Supersession {
+                    old_id: old.id,
+                    current_id: current.id,
+                    evidence: SupersessionEvidence::FolderThenJournalRename,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Applied moves indexed by where they started: the one way every caller
@@ -851,6 +946,51 @@ mod tests {
                 (5, Retirement::NotFoundAnywhere)
             ]
         );
+    }
+
+    /// A folder renamed outside EmuWiz, some of whose games EmuWiz then
+    /// renamed: every old record is one of the games in the new folder.
+    #[test]
+    fn games_renamed_after_their_folder_was_renamed_are_the_same_games() {
+        let system = Some("AmigaCD32");
+        let mut rows = vec![
+            row(1, "Old.Name/A.zip", 10, true, system),
+            row(2, "Old.Name/B.zip", 20, true, system),
+            row(3, "Old.Name/C.zip", 30, true, system),
+            row(4, "Old.Name/Long title.zip", 40, true, system),
+            row(5, "Old.Name/Other size.zip", 50, true, system),
+            row(6, "Old.Name/Never renamed.zip", 60, true, system),
+            row(11, "new-name/A.zip", 10, false, system),
+            row(12, "new-name/B.zip", 20, false, system),
+            row(13, "new-name/C.zip", 30, false, system),
+            row(14, "new-name/Short.zip", 40, false, system),
+            row(15, "new-name/Changed.zip", 51, false, system),
+        ];
+        let moved = |from: &str, to: &str| {
+            let root = Path::new("/games/new-name");
+            (root.join(from), root.join(to))
+        };
+        let renames = [
+            moved("Long title.zip", "Short.zip"),
+            moved("Other size.zip", "Changed.zip"),
+        ];
+        let links = derive_supersessions(&rows, &renames, None);
+        assert_eq!(links.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(links[&4].current_id, 14);
+        assert_eq!(
+            links[&4].evidence,
+            SupersessionEvidence::FolderThenJournalRename
+        );
+
+        // Without the rename history nothing says where it went.
+        assert!(!derive_supersessions(&rows, &[], None).contains_key(&4));
+        // The files that kept their names must all be in one folder.
+        rows[8].absolute_path = "/games/elsewhere/C.zip".into();
+        rows[8].relative_path = "elsewhere/C.zip".into();
+        assert!(!derive_supersessions(&rows, &renames, None).contains_key(&4));
+        // Two files are too few.
+        rows.remove(8);
+        assert!(!derive_supersessions(&rows, &renames, None).contains_key(&4));
     }
 
     fn row(
