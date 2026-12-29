@@ -534,8 +534,13 @@ fn put_sheet_hashes(
     {
         put(held);
     }
-    // The first member is the sheet the check is about.
+    // The audited hashes are the sheet's only where the audited file is the
+    // sheet: otherwise they are another file's and stay. Asked before the
+    // recorded paths are moved.
+    let audited = facts.pointer("/audit_file/path");
     if member == 0
+        && audited.is_some()
+        && audited == facts.pointer("/disc_members/0/path")
         && let Some(held) = facts.get_mut("audited_hashes")
     {
         put(held);
