@@ -172,6 +172,8 @@ pub struct LimiterStatus {
     pub used_minute: u32,
     pub used_today: u32,
     pub unsuccessful_today: u32,
+    /// When an answer last came back usable (Unix seconds).
+    pub last_success: Option<u64>,
     /// Why a foreground request would be held right now, if it would.
     pub held: Option<Held>,
 }
@@ -598,6 +600,7 @@ impl RequestLimiter {
             used_minute: entry.saved.recent.len() as u32,
             used_today: entry.saved.used_today,
             unsuccessful_today: entry.saved.unsuccessful_today,
+            last_success: Some(entry.saved.last_success).filter(|at| *at > 0),
             held,
         }
     }
@@ -784,6 +787,92 @@ pub fn note_screenscraper_answer(
     }
     if result.is_ok() {
         RequestLimiter::shared_default().note_success(Provider::ScreenScraper);
+    }
+}
+
+/// What a provider's settings and the library's scraping status show about
+/// the limiter: plain data, every figure one the limiter enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaView {
+    pub provider: Provider,
+    pub in_flight: u32,
+    pub max_concurrent: u32,
+    pub used_today: u32,
+    pub per_day: Option<u32>,
+    pub used_minute: u32,
+    pub per_minute: Option<u32>,
+    pub unsuccessful_today: u32,
+    pub unsuccessful_limit: Option<u32>,
+    /// When requests may start again, if they are held until a known time.
+    pub held_until: Option<u64>,
+    /// Why requests are held right now, in plain English.
+    pub held_reason: Option<&'static str>,
+    pub last_success: Option<u64>,
+}
+
+fn with_commas(figure: u32) -> String {
+    let digits = figure.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+impl QuotaView {
+    /// Plain English, one line per figure; no raw time stamps (the caller
+    /// formats `held_until` and `last_success` as local date and time).
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let of = |used: u32, limit: Option<u32>| match limit {
+            Some(limit) => format!("{} of {}", with_commas(used), with_commas(limit)),
+            None => with_commas(used),
+        };
+        lines.push(format!(
+            "Requests today: {}",
+            of(self.used_today, self.per_day)
+        ));
+        lines.push(format!(
+            "Requests this minute: {}",
+            of(self.used_minute, self.per_minute)
+        ));
+        lines.push(format!(
+            "Requests at the same time: {} running, up to {}",
+            self.in_flight, self.max_concurrent
+        ));
+        if let Some(limit) = self.unsuccessful_limit {
+            lines.push(format!(
+                "Unsuccessful requests today: {}",
+                of(self.unsuccessful_today, Some(limit))
+            ));
+        }
+        if let Some(reason) = self.held_reason {
+            lines.push(format!("Waiting: {reason}"));
+        }
+        lines
+    }
+}
+
+impl RequestLimiter {
+    pub fn quota_view(&self, provider: Provider) -> QuotaView {
+        let status = self.status(provider);
+        QuotaView {
+            provider,
+            in_flight: status.in_flight,
+            max_concurrent: status.limits.max_concurrent,
+            used_today: status.used_today,
+            per_day: status.limits.per_day,
+            used_minute: status.used_minute,
+            per_minute: status.limits.per_minute,
+            unsuccessful_today: status.unsuccessful_today,
+            unsuccessful_limit: status.limits.unsuccessful_per_day,
+            held_until: status.held.and_then(Held::resume_at),
+            held_reason: status.held.map(Held::describe),
+            last_success: status.last_success,
+        }
     }
 }
 
@@ -1632,6 +1721,46 @@ mod tests {
         limiter.set_person_present(false);
         worker.join().unwrap();
         assert!(started.load(Ordering::SeqCst), "resumed without a restart");
+    }
+
+    #[test]
+    fn the_quota_view_shows_only_figures_the_limiter_enforces() {
+        // The owner's ScreenScraper account: one request at a time,
+        // 3,072 a minute, 20,000 a day.
+        let (limiter, _) = limiter(ProviderLimits {
+            max_concurrent: 1,
+            per_minute: Some(3_072),
+            per_day: Some(20_000),
+            unsuccessful_per_day: None,
+        });
+        let running = limiter.try_acquire(P, Priority::Foreground).unwrap();
+        let view = limiter.quota_view(P);
+        assert_eq!(
+            (
+                view.in_flight,
+                view.max_concurrent,
+                view.used_today,
+                view.per_day
+            ),
+            (1, 1, 1, Some(20_000))
+        );
+        assert_eq!(
+            view.lines(),
+            vec![
+                "Requests today: 1 of 20,000".to_string(),
+                "Requests this minute: 1 of 3,072".to_string(),
+                "Requests at the same time: 1 running, up to 1".to_string(),
+                "Waiting: the provider's limit on requests at the same time is reached".to_string(),
+            ]
+        );
+        running.finish(RequestOutcome::RateLimited {
+            retry_after: Some(Duration::from_secs(90)),
+        });
+        let held = limiter.quota_view(P);
+        assert!(held.held_until.is_some());
+        assert_eq!(held.held_reason, Some("the provider asked EmuWiz to wait"));
+        limiter.note_success(P);
+        assert!(limiter.quota_view(P).last_success.is_some());
     }
 
     #[test]
