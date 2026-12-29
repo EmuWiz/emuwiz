@@ -243,7 +243,8 @@ pub struct EverythingTotals {
     pub combine: usize,
     /// Records of games certainly gone from a folder of the library.
     pub missing: usize,
-    /// Records of folders taken out of the settings.
+    /// Records of folders taken out of the settings: left alone, as nothing
+    /// proves where their games went.
     pub obsolete: usize,
     /// Empty folders games left (only when they are asked for).
     pub empty_folders: usize,
@@ -256,7 +257,7 @@ pub struct EverythingTotals {
 
 impl EverythingTotals {
     pub fn records(&self) -> usize {
-        self.combine + self.missing + self.obsolete
+        self.combine + self.missing
     }
     pub fn nothing_to_do(&self) -> bool {
         self.records() + self.empty_folders == 0
@@ -275,12 +276,11 @@ impl FolderList {
                 continue;
             }
             totals.combine += row.combine.len();
-            totals.left_for_review += row.review.len();
-            let certain = row.certain().count();
             match row.kind {
-                FolderKind::RemovedFromSettings => totals.obsolete += certain,
-                _ => totals.missing += certain,
+                FolderKind::RemovedFromSettings => totals.obsolete += row.review.len(),
+                _ => totals.left_for_review += row.review.len(),
             }
+            totals.missing += row.certain().count();
             totals.empty_folders += usize::from(empty_folders && left_empty(row));
         }
         totals
@@ -604,6 +604,11 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Vec<Fo
                     && class != MissingClassification::SubsumedBySet =>
             {
                 group.retire.push(entry.archive_id);
+                // Taking a folder out of the settings says nothing about its
+                // games: the person looks at the folder first.
+                if group.removed {
+                    group.review.insert(entry.archive_id);
+                }
                 if successors.contains_key(&entry.archive_id) {
                     group.retired_possible_moves += 1;
                     group.review.insert(entry.archive_id);
@@ -805,9 +810,9 @@ pub fn clean_up_folders(
 
 /// "Clean Up Everything": one run over the whole of `list`, for what is
 /// certain only ([`FolderList::everything`] counts it): proven moves are
-/// combined, records of games certainly gone and of folders taken out of the
-/// settings are retired and, with `empty_folders`, the empty folders games
-/// left are removed. Records with a possible match, folders lost whole and
+/// combined, records of games certainly gone are retired and, with `empty_folders`, the empty folders games
+/// left are removed. Records of folders taken out of the settings, records
+/// with a possible match, folders lost whole and
 /// storage that is not connected are left as they are. No game file is ever
 /// touched. One receipt like any folder clean-up: one History entry, and
 /// [`undo_folder_cleanup`] puts all of it back.

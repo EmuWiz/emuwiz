@@ -342,6 +342,16 @@ fn games_moved_out_of_a_removed_folder_are_offered_only_while_it_can_be_read() {
         (8, 8, 8, 8),
         "{summary:?}"
     );
+    // The folder is named; no stored checksum, so none is called proven.
+    assert_eq!(
+        summary.removed_folders,
+        [RemovedFolder {
+            folder: elsewhere,
+            records: 8,
+            same_name_and_size: 8,
+            ..RemovedFolder::default()
+        }]
+    );
 }
 
 /// A content digest of every ordinary table, row by row and column by column.

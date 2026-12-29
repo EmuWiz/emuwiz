@@ -359,6 +359,55 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
     assert_eq!(super::super::tests::content_digest(&lib.db), digest_before);
 }
 
+/// A folder taken out of the settings: nothing proves where its games went,
+/// so only a person who chose that folder takes its records off the list.
+#[test]
+fn records_of_a_removed_game_folder_are_never_certain() {
+    let mut lib = reorganised_library();
+    let elsewhere = lib.root.join("removed");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("something else"), "x").unwrap();
+    let conn = lib.db.connection_for_tests();
+    conn.execute(
+        "INSERT INTO source_folders (id,path,source_role,removed_from_config_at,first_seen_at,last_seen_in_config_at) \
+         SELECT 99,?1,source_role,'t',first_seen_at,last_seen_in_config_at FROM source_folders LIMIT 1",
+        [elsewhere.as_os_str().as_bytes()],
+    )
+    .unwrap();
+    let moved = conn
+        .execute(
+            "UPDATE archives SET source_folder_id=99, \
+             absolute_path_cached=CAST(replace(CAST(absolute_path_cached AS TEXT),?1,?2) AS BLOB) \
+             WHERE CAST(absolute_path_cached AS TEXT) LIKE '%/gone/lost %'",
+            [
+                lib.games.to_string_lossy().into_owned(),
+                elsewhere.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(moved, 2);
+    let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let removed = row(&list, &elsewhere);
+    assert_eq!(removed.kind, FolderKind::RemovedFromSettings);
+    assert_eq!((removed.retire_count(), removed.certain().count()), (2, 0));
+    let totals = list.everything(false);
+    assert_eq!((totals.combine, totals.missing, totals.obsolete), (1, 0, 2));
+    let before = records(&lib.db);
+    let done = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &lib.places,
+        &list,
+        false,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!((done.combined, done.retired), (1, 0));
+    assert_eq!(records(&lib.db), before - 1);
+}
+
 #[test]
 fn a_clean_up_stopped_after_its_first_part_is_listed_as_stopped_and_undone_exactly() {
     let mut lib = reorganised_library();
