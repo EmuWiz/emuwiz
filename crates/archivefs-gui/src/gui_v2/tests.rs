@@ -10688,7 +10688,7 @@ fn identify_games_lists_no_missing_file_and_offers_no_rename() {
         ..Default::default()
     });
     assert_eq!(app.system_rows("SNES").len(), 1);
-    assert_eq!(app.system_tally("SNES").games, 1);
+    assert_eq!(app.system_tally("SNES", &egui::Context::default()).games, 1);
     for listed in [
         Listed::Titles,
         Listed::Folders,

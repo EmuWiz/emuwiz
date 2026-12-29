@@ -2668,7 +2668,7 @@ impl App {
             "{} games",
             archivefs_core::platform::display_name_for(&platform)
         )));
-        let tally = self.system_tally(&platform);
+        let tally = self.system_tally(&platform, ui.ctx());
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
