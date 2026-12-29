@@ -1837,7 +1837,7 @@ fn production_pass(
 
 impl super::App {
     /// Other work a background pass must not run beside.
-    fn other_library_work(&self) -> bool {
+    pub(super) fn other_library_work(&self) -> bool {
         self.activity.library_work_active() || self.library_work_beside_activity()
     }
 
