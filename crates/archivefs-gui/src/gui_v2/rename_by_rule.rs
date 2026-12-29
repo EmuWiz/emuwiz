@@ -787,6 +787,9 @@ pub(super) struct RuleState {
     >,
     /// The games of the preview on show, to rebuild it when it has expired.
     last_games: Vec<RuleGame>,
+    /// When the running preview began, and when it was last said to be quiet.
+    preview_began: Option<std::time::Instant>,
+    preview_quiet_said: Option<std::time::Instant>,
     /// Set while an expired preview is rebuilt for Apply: what it looked like.
     revalidating: Option<u64>,
     applying: Option<Receiver<Vec<AppliedRow>>>,
@@ -974,6 +977,9 @@ impl RuleState {
         self.confirming = false;
         let (sender, receiver) = std::sync::mpsc::channel();
         self.last_games = games.clone();
+        self.preview_began = Some(std::time::Instant::now());
+        self.preview_quiet_said = None;
+        log::info!("rename preview: started: {} games", games.len());
         self.platforms = games
             .iter()
             .map(|game| (game.path.clone(), game.platform.clone()))
@@ -1144,7 +1150,51 @@ impl RuleState {
                     Err(TryRecvError::Empty) => break,
                 }
             }
+            if !finished
+                && let Some(began) = self.preview_began
+                && began.elapsed() >= std::time::Duration::from_secs(30)
+                && self
+                    .preview_quiet_said
+                    .is_none_or(|said| said.elapsed() >= std::time::Duration::from_secs(30))
+            {
+                // Said every half minute while it runs: how far it is, and the
+                // last game it answered for, so a long preview is never silent.
+                self.preview_quiet_said = Some(std::time::Instant::now());
+                log::info!(
+                    "rename preview: running for {:.0} s: {} of {} games answered; last: {}",
+                    began.elapsed().as_secs_f32(),
+                    self.rows.len(),
+                    self.total,
+                    self.rows.last().map_or(String::from("none yet"), |row| row
+                        .source
+                        .display()
+                        .to_string())
+                );
+            }
             if finished {
+                if let Some(began) = self.preview_began.take() {
+                    // The exact games that got no answer, when some did not.
+                    let answered: std::collections::HashSet<&std::path::Path> =
+                        self.rows.iter().map(|row| row.source.as_path()).collect();
+                    let lacking: Vec<String> = self
+                        .last_games
+                        .iter()
+                        .filter(|game| !answered.contains(game.path.as_path()))
+                        .take(3)
+                        .map(|game| game.path.display().to_string())
+                        .collect();
+                    log::info!(
+                        "rename preview: finished in {:.1} s: {} of {} games answered{}",
+                        began.elapsed().as_secs_f32(),
+                        self.rows.len(),
+                        self.total,
+                        if lacking.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; no answer for: {}", lacking.join(" | "))
+                        }
+                    );
+                }
                 let cancelled = self
                     .control
                     .as_ref()
