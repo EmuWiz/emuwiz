@@ -428,3 +428,39 @@ fn identify_games_is_not_final_while_folder_names_are_looked_at() {
     app.folder_names_reload = false;
     assert!(app.identify_settled());
 }
+
+/// While the start carries the earlier checks over, its writer holds the
+/// library for a moment: a read that meets it is early, not a failure. No
+/// failure card; the library is read again.
+/// Any other error is still shown.
+#[test]
+fn a_library_read_that_meets_the_carry_over_writer_waits_instead_of_failing() {
+    use super::backend::{Backend, Event};
+    let busy = "database error: failed to read current DAT evidence: your library is busy right \
+                now because another task is saving to it (database is locked)";
+    for (error, waits) in [
+        (busy, true),
+        ("database error: the disk could not be read", false),
+    ] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        let (requests, _seen) = std::sync::mpsc::channel();
+        let (answers, events) = std::sync::mpsc::channel();
+        app.backend = Backend::with_channels(requests, events);
+        app.loaded = false;
+        app.load_job = Some(21);
+        assert!(
+            app.auto_identify.carrying_over(),
+            "a fresh start carries over"
+        );
+        answers
+            .send(Event::Finished {
+                id: 21,
+                outcome: Err(error.into()),
+            })
+            .unwrap();
+        app.poll(&context);
+        assert_eq!(app.library_failure.is_none(), waits, "{error}");
+        assert_eq!(app.library_reload_wanted, waits, "{error}");
+    }
+}
