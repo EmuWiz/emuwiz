@@ -688,3 +688,16 @@ fn only_a_cd32_hard_disk_install_starts_as_an_amiga() {
         );
     }
 }
+
+#[test]
+fn the_zip_note_names_both_emulators_and_the_fsuae_menu_not_one_core_only() {
+    assert!(ZIP_DISKS_NOTE.contains("With RetroArch (PUAE)"));
+    assert!(ZIP_DISKS_NOTE.contains("With FS-UAE the first disk starts in the drive"));
+    assert!(ZIP_DISKS_NOTE.contains("press F12"));
+    // Not said of every emulator: only RetroArch starts every disk in a drive.
+    assert!(
+        !ZIP_DISKS_NOTE.starts_with(
+            "Play copies this game's disks to a private temporary folder for RetroArch"
+        )
+    );
+}
