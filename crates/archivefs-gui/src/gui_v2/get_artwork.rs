@@ -7,54 +7,20 @@ use super::library::Game;
 use super::media_sources::MediaIndex;
 use archivefs_core::PersistedArchive;
 use archivefs_core::game_identity_view::GameIdentityView;
-use archivefs_core::identity_source::cache::{IdentityCacheLocation, load_cache};
-use archivefs_core::identity_source::hasheous::client::UreqTransport as HasheousTransport;
-use archivefs_core::identity_source::model::IdentityProvider;
-use archivefs_core::identity_source::screenscraper::{
-    ScreenScraperClient, ScreenScraperConfig, ScreenScraperCredentials,
-};
+use archivefs_core::identity_source::screenscraper::ScreenScraperCredentials;
 use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
-    EngineLock,
-    assets::{AssetCache, AssetDownloader, DownloadQueue},
-    default_engine_root,
-    engine::{KnownFacts, ScrapeReport, ScrapeRequest, Scraper},
+    engine::{KnownFacts, ScrapeReport, ScrapeRequest},
     evidence::{GameEvidence, evidence_from_view},
-    http::UreqEngineTransport,
-    limiter::{
-        LimitedEngineTransport, LimitedHasheousTransport, Priority, RequestLimiter,
-        RoutedEngineTransport, limited_screenscraper_transport,
-    },
+    limiter::Priority,
     now_unix,
-    policy::load_policy,
-    provider::ScrapeProvider,
-    provider_registry::load_credential,
-    providers::{
-        hasheous::HasheousBridge,
-        igdb::{self, Igdb},
-        libretro_thumbnails::LibretroThumbnails,
-        romm::RommCacheProvider,
-        screenscraper::ScreenScraperProvider,
-        steamgriddb::SteamGridDb,
-        thegamesdb::TheGamesDb,
-    },
-    store::{GameRecord, MetadataStore},
+    providers::igdb,
+    runner::{RunSettings, engine_root, with_engine},
+    store::GameRecord,
 };
 use eframe::egui;
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::mpsc;
-
-type Limited = LimitedEngineTransport<UreqEngineTransport>;
-
-fn limited(engine: &Path, provider: Provider) -> Limited {
-    LimitedEngineTransport::new(
-        UreqEngineTransport::new(),
-        RequestLimiter::shared(engine),
-        provider,
-        Priority::Foreground,
-    )
-}
 
 fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
     let path = archivefs_core::default_database_path().map_err(|error| error.to_string())?;
@@ -154,90 +120,33 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
         known,
         screenscraper,
     } = asked;
-    let root = default_engine_root()?;
+    let root = engine_root()?;
     let mut evidence = evidence_of(&archive)?;
     evidence.send_unverified_name = by_file_name;
-    // One scrape or download run at a time, in any EmuWiz process.
-    let _job = EngineLock::try_job(&root)?;
-    let policy = load_policy(&root)?;
-    let store = MetadataStore::new(&root);
-    let assets = AssetCache::new(&root);
-    let hasheous_transport = LimitedHasheousTransport::new(
-        HasheousTransport::default(),
-        RequestLimiter::shared(&root),
-        Priority::Foreground,
-    );
-    let hasheous_key = load_credential(&root, Provider::Hasheous).ok();
-    let hasheous = HasheousBridge::new(&hasheous_transport).with_client_key(hasheous_key);
-    let thumbnails = LibretroThumbnails;
-    let tgdb_transport = limited(&root, Provider::TheGamesDb);
-    let thegamesdb = TheGamesDb::new(
-        &tgdb_transport,
-        load_credential(&root, Provider::TheGamesDb),
-        &root,
-    );
-    let sgdb_transport = limited(&root, Provider::SteamGridDb);
-    let steamgriddb = SteamGridDb::new(
-        &sgdb_transport,
-        load_credential(&root, Provider::SteamGridDb),
-    );
-    let screenscraper_client = screenscraper.map(|credentials| {
-        ScreenScraperClient::new(
-            ScreenScraperConfig {
-                enabled: true,
-                ..ScreenScraperConfig::default()
-            },
-            Some(credentials),
-            limited_screenscraper_transport(Priority::Foreground),
-        )
-    });
-    let screenscraper = screenscraper_client
-        .as_ref()
-        .map(ScreenScraperProvider::new);
-    igdb::register_limits(&RequestLimiter::shared(&root));
-    let igdb_transport = limited(&root, Provider::Igdb);
-    let igdb = Igdb::new(&igdb_transport, load_credential(&root, Provider::Igdb));
-    let romm_cache = archivefs_core::identity_source::settings::default_identity_root()
-        .ok()
-        .and_then(|root| {
-            load_cache(
-                &IdentityCacheLocation::new(&root, IdentityProvider::Romm),
+    // The engine's one runner: consent, limits, keys and the one-run lock.
+    let mut notes = Vec::new();
+    let (report, mut lines) = with_engine(
+        RunSettings {
+            engine_root: &root,
+            priority: Priority::Foreground,
+            queue_artwork: false,
+            screenscraper: screenscraper.as_ref(),
+        },
+        &mut |note| notes.push(note.to_string()),
+        |scraper, store, policy| {
+            let report = scraper.scrape_game(
+                &evidence,
+                &known,
+                &ScrapeRequest::default(),
+                now_unix(),
                 None,
-            )
-            .ok()
-        });
-    let romm = RommCacheProvider::new(romm_cache.as_ref());
-    let mut providers: Vec<&dyn ScrapeProvider> = vec![
-        &hasheous,
-        &thumbnails,
-        &thegamesdb,
-        &steamgriddb,
-        &igdb,
-        &romm,
-    ];
-    if let Some(screenscraper) = &screenscraper {
-        providers.push(screenscraper);
-    }
-    // Each file is counted against the provider whose picture host it names.
-    let by_host = RoutedEngineTransport::new(
-        UreqEngineTransport::new(),
-        RequestLimiter::shared(&root),
-        Priority::Foreground,
-    );
-    let downloader = AssetDownloader::new(&assets, &by_host);
-    let queue = DownloadQueue::new(&root);
-    let report = Scraper::new(&store, &assets, &policy, providers)
-        .with_downloads(Some(&downloader), Some(&queue))
-        .with_saved_pauses(&root)?
-        .scrape_game(
-            &evidence,
-            &known,
-            &ScrapeRequest::default(),
-            now_unix(),
-            None,
-        )?;
-    let supplied = suppliers(&store.load(&report.key)?, &policy.enabled_order());
-    Ok((report, supplied))
+            )?;
+            let supplied = suppliers(&store.load(&report.key)?, &policy.enabled_order());
+            Ok::<_, String>((report, supplied))
+        },
+    )??;
+    lines.append(&mut notes);
+    Ok((report, lines))
 }
 
 /// What the person is told afterwards.
