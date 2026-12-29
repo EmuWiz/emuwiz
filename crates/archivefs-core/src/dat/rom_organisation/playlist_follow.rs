@@ -1247,8 +1247,7 @@ pub fn finish_follows(
     // re-pointed once for all of them (see [`FollowStage`]).
     let staged = ids.len() > 1;
     // (history id, moves) of the batches whose lists are still to follow.
-    let mut later: [Vec<(&str, (String, usize), BTreeMap<PathBuf, PathBuf>)>; 2] =
-        [Vec::new(), Vec::new()];
+    let mut later: [Vec<LaterBatch<'_>>; 2] = [Vec::new(), Vec::new()];
     let mut games_away = unreadable
         .iter()
         .any(|problem| crate::dat::rename_apply::journal::drive_did_not_answer(problem));
@@ -1371,6 +1370,9 @@ pub fn finish_follows(
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
+
+/// A batch whose lists follow later: history id, (group, step), moves.
+type LaterBatch<'a> = (&'a str, (String, usize), BTreeMap<PathBuf, PathBuf>);
 
 /// The group a rename belongs to and its step (`("", 0)` for a rename alone).
 fn group_step(transaction: &RenameTransaction) -> (String, usize) {
