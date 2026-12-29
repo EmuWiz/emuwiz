@@ -2442,7 +2442,13 @@ fn with_its_release_number(seen: &[Seen], best: usize) -> Vec<usize> {
 /// What every other catalogue that verified the file calls it, for the saved
 /// result of `index`. The settled answer already proved that all of them read
 /// the same contents by an exact hash.
-fn listed_elsewhere(seen: &[Seen], names: &[String], index: usize) -> Vec<CatalogueListing> {
+/// A MAME software list names by short codes and is left out.
+fn listed_elsewhere(
+    seen: &[Seen],
+    names: &[String],
+    ranks: &[u8],
+    index: usize,
+) -> Vec<CatalogueListing> {
     let own = match &seen[index] {
         Seen::Verified(identity) => identity.canonical.canonical_dat_name.as_deref(),
         _ => None,
@@ -2460,6 +2466,7 @@ fn listed_elsewhere(seen: &[Seen], names: &[String], index: usize) -> Vec<Catalo
             name: name.to_string(),
         };
         if other != index
+            && ranks.get(other) != Some(&u8::MAX)
             && Some(name) != own
             && identity.verification_state.exact_match()
             && !listed.contains(&entry)
@@ -3060,9 +3067,15 @@ fn run_pool_set(
         match settle(seen, &names, &ranks) {
             Settled::Match(verified) => {
                 for index in verified {
-                    let listed = listed_elsewhere(seen, &names, index);
-                    if !listed.is_empty() {
-                        elsewhere.push((*id, group.pool[index].source_id.clone(), listed));
+                    let listed = listed_elsewhere(seen, &names, &ranks, index);
+                    if let (false, Seen::Verified(read)) = (listed.is_empty(), &seen[index]) {
+                        elsewhere.push(crate::database::OtherCatalogueNames {
+                            archive_id: *id,
+                            source_id: group.pool[index].source_id.clone(),
+                            name: read.canonical.canonical_dat_name.clone(),
+                            hashes: read.audited_hashes.clone(),
+                            listed,
+                        });
                     }
                     to_save.entry(index).or_default().insert(*id, path.clone());
                 }
@@ -3193,7 +3206,7 @@ fn run_pool_set(
             let written =
                 db.record_catalogue_set_no_matches(&catalogue_set, &not_listed, &verified_ids)?;
             // Only added detail: a failure here never undoes a saved result.
-            elsewhere.retain(|(id, ..)| verified.contains(id));
+            elsewhere.retain(|one| verified.contains(&one.archive_id));
             if let Err(error) = db.record_other_catalogue_names(&elsewhere) {
                 log::warn!("other catalogues' names were not saved: {error}");
             }

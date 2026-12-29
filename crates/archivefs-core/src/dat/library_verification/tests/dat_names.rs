@@ -1301,12 +1301,36 @@ fn another_catalogues_name_is_kept_word_for_word_with_the_saved_match() {
         catalogue: "Years".into(),
         name: "Star Miner (1988)(Acme)[a][0123]".into(),
     }];
+    let about = |archive_id: i64, source_id: &str| crate::database::OtherCatalogueNames {
+        archive_id,
+        source_id: source_id.into(),
+        name: before[0].canonical.canonical_dat_name.clone(),
+        hashes: before[0].audited_hashes.clone(),
+        listed: listed.clone(),
+    };
+    // Saved again since, from other contents or under another name: these
+    // names are not about that result.
+    let mut other_contents = about(1, &source);
+    other_contents.hashes.sha1 = Some("0".repeat(40));
+    let mut other_name = about(1, &source);
+    other_name.name = Some("Another Game".into());
     let rows = [
-        (1, source.clone(), listed.clone()),
-        (1, "no such list".into(), listed.clone()),
-        (999, source, listed.clone()),
+        about(1, "no such list"),
+        about(999, &source),
+        other_contents,
+        other_name,
     ];
+    assert_eq!(db.record_other_catalogue_names(&rows).unwrap(), 0);
+    assert_eq!(db.library_dat_identities_for_item(1).unwrap(), before);
+    let rows = [about(1, &source)];
     assert_eq!(db.record_other_catalogue_names(&rows).unwrap(), 1);
     before[0].also_listed_as = listed;
-    assert_eq!(db.library_dat_identities_for_item(1).unwrap(), before);
+    let after = db.library_dat_identities_for_item(1).unwrap();
+    assert_eq!(after, before);
+    // A build that does not know a field reads the rest.
+    let mut newer = serde_json::to_value(&after[0]).unwrap();
+    newer["a_later_field"] = serde_json::json!(["x"]);
+    let read: crate::dat::library_identity_summary::PersistedLibraryDatIdentity =
+        serde_json::from_value(newer).unwrap();
+    assert_eq!(read, after[0]);
 }

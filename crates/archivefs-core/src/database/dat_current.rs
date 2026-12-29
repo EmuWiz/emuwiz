@@ -1262,6 +1262,16 @@ pub struct SavedDatNameRow {
     pub file_stem: Option<String>,
 }
 
+/// What other catalogues call the contents of one saved match, and the very
+/// read it is about.
+pub(crate) struct OtherCatalogueNames {
+    pub archive_id: i64,
+    pub source_id: String,
+    pub name: Option<String>,
+    pub hashes: crate::dat::library_identity_summary::LibraryItemHashes,
+    pub listed: Vec<crate::dat::library_identity_summary::CatalogueListing>,
+}
+
 /// The one rule: a catalogue of this kind (a MAME software list) names games by
 /// short codes, so a match from it verifies a file but gives no title and no
 /// file name. Arcade catalogues are different: there the short name is right.
@@ -2006,15 +2016,12 @@ impl Database {
     }
 
     /// Adds to saved verified results what the other catalogues call the same
-    /// contents (`archive id, catalogue, names`). Nothing else in a result
-    /// changes, and a result that is no longer a match is left alone.
+    /// contents. Nothing else in a result changes. A result that is no longer
+    /// the one read (another writer replaced it) is left alone: the names are
+    /// about those contents only.
     pub(crate) fn record_other_catalogue_names(
         &mut self,
-        listed: &[(
-            i64,
-            String,
-            Vec<crate::dat::library_identity_summary::CatalogueListing>,
-        )],
+        listed: &[OtherCatalogueNames],
     ) -> Result<usize> {
         if listed.is_empty() {
             return Ok(0);
@@ -2025,13 +2032,13 @@ impl Database {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(failed)?;
         let mut written = 0;
-        for (archive_id, source_id, names) in listed {
+        for one in listed {
             let saved: Option<Vec<u8>> = tx
                 .query_row(
                     "SELECT facts_json FROM library_dat_identities \
                      WHERE archive_id = ?1 AND dat_source_id = ?2 \
                      AND verification_state = 'verified_single_match'",
-                    params![archive_id, source_id],
+                    params![one.archive_id, one.source_id],
                     |row| row.get(0),
                 )
                 .optional()
@@ -2044,7 +2051,11 @@ impl Database {
             }) else {
                 continue;
             };
-            facts.also_listed_as.clone_from(names);
+            if facts.audited_hashes != one.hashes || facts.canonical.canonical_dat_name != one.name
+            {
+                continue;
+            }
+            facts.also_listed_as.clone_from(&one.listed);
             let facts = serde_json::to_vec(&facts).map_err(|error| {
                 ArchiveFsError::Database(format!("catalogue names not encodable: {error}"))
             })?;
@@ -2052,7 +2063,7 @@ impl Database {
                 .execute(
                     "UPDATE library_dat_identities SET facts_json = ?3 \
                      WHERE archive_id = ?1 AND dat_source_id = ?2",
-                    params![archive_id, source_id, facts],
+                    params![one.archive_id, one.source_id, facts],
                 )
                 .map_err(failed)?;
         }
