@@ -235,7 +235,7 @@ fn planned_openmsx_mx1_candidate_hands_core_machine_to_shared_launcher() {
 #[test]
 fn openmsx_request_refuses_an_unsupported_cartridge_extension() {
     let directory = tempfile::tempdir().unwrap();
-    let content = directory.path().join("unknown.rom");
+    let content = directory.path().join("unknown.xyz");
     std::fs::write(&content, vec![0x41; 0x8000]).unwrap();
     let executable = directory.path().join("openmsx");
     crate::launch_readiness_page::script_for_tests::write_executable(
