@@ -590,13 +590,20 @@ impl Database {
             .to_string_lossy()
             .into_owned();
         let stamp = now_utc_string().replace([':', '-'], "");
-        let receipt_path = self.path.with_file_name(format!(
-            "{name}.combine-records-{stamp}-{}.json",
-            pairs.len()
-        ));
-        if receipt_path.exists() {
-            return Err(error("start", "a receipt with that name already exists"));
-        }
+        // The stamp counts seconds: a second run within one gets a number.
+        let receipt_path = (0..100)
+            .map(|again| {
+                let again = match again {
+                    0 => String::new(),
+                    again => format!("-{again}"),
+                };
+                self.path.with_file_name(format!(
+                    "{name}.combine-records-{stamp}-{}{again}.json",
+                    pairs.len()
+                ))
+            })
+            .find(|path| !path.exists())
+            .ok_or_else(|| error("start", "a receipt with that name already exists"))?;
         let mut receipt = CombineReceipt {
             version: 1,
             state: ReceiptState::Pending,

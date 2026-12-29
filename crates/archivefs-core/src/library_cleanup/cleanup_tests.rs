@@ -307,6 +307,15 @@ fn games_moved_out_of_a_removed_folder_are_offered_only_while_it_can_be_read() {
             [elsewhere.as_os_str().as_bytes()],
         )
         .unwrap();
+    // An earlier scan recorded the storage; without that nothing is counted.
+    let storage = crate::catalogue_health::SourceRootBinding::inspect(&elsewhere).unwrap();
+    db.connection_for_tests()
+        .execute(
+            "INSERT INTO source_scan_bindings(source_folder_id,root_identity_json,generation) \
+             VALUES(99,?1,1)",
+            [serde_json::to_string(&storage).unwrap()],
+        )
+        .unwrap();
     db.connection_for_tests()
         .execute(
             "UPDATE archives SET source_folder_id=99, \
