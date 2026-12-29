@@ -4034,6 +4034,10 @@ impl App {
             Some(super::hasheous_check::Request::Cancel) => self.hasheous_check.cancel(game),
             None => {}
         }
+        // RetroAchievements: only an explicit click contacts the service.
+        ui.add_space(theme::SPACE_MD);
+        ui.label(theme::section_title("Achievements"));
+        self.retroachievements.show(ui, game);
         // Everything below is reference material, closed by default and
         // always last so it never pushes the useful parts down.
         if super::dreamcast_ipbin::applies(game)

@@ -32,10 +32,14 @@ pub enum Provider {
     Igdb,
     MobyGames,
     OpenRetro,
+    /// RetroAchievements: achievement lists and the owner's own progress,
+    /// looked up only when the owner asks for one game. Never an artwork
+    /// or metadata scrape source, and never identity evidence.
+    RetroAchievements,
 }
 
 impl Provider {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Local,
         Self::EsDe,
         Self::Romm,
@@ -49,6 +53,7 @@ impl Provider {
         Self::Igdb,
         Self::MobyGames,
         Self::OpenRetro,
+        Self::RetroAchievements,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -66,6 +71,7 @@ impl Provider {
             Self::Igdb => "IGDB",
             Self::MobyGames => "MobyGames",
             Self::OpenRetro => "OpenRetro",
+            Self::RetroAchievements => "RetroAchievements",
         }
     }
 
@@ -85,6 +91,7 @@ impl Provider {
             Self::Igdb => "igdb",
             Self::MobyGames => "mobygames",
             Self::OpenRetro => "openretro",
+            Self::RetroAchievements => "retroachievements",
         }
     }
 
@@ -92,7 +99,10 @@ impl Provider {
     /// application's folders (the export to front ends). The provider's terms
     /// decide; `false` means cache for EmuWiz's own display only.
     pub const fn may_export(self) -> bool {
-        !matches!(self, Self::SteamGridDb | Self::Igdb)
+        !matches!(
+            self,
+            Self::SteamGridDb | Self::Igdb | Self::RetroAchievements
+        )
     }
 
     pub fn from_slug(slug: &str) -> Option<Self> {

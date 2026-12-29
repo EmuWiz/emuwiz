@@ -72,6 +72,7 @@ mod graphics_page;
 mod guidance;
 mod hackhash;
 mod hasheous_check;
+mod retroachievements_panel;
 mod hdf_contents;
 pub(crate) mod hero_panel;
 mod hex_view;
@@ -761,6 +762,7 @@ pub(super) struct App {
     dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
     hasheous_check: hasheous_check::State,
+    retroachievements: retroachievements_panel::State,
     notice: Option<Notice>,
     /// Non-alarming confirmation that a separate window was opened; cleared on
     /// navigation or dismissal.
@@ -1018,6 +1020,7 @@ impl App {
             dat_auto_update: Default::default(),
             folder_check: Default::default(),
             hasheous_check: Default::default(),
+            retroachievements: Default::default(),
             notice: None,
             handoff_status: None,
             confirm_scan: false,
