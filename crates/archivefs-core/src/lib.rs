@@ -312,6 +312,7 @@ pub use database::{
 pub use database::{KeptElsewhere, SourceRecordsPreview, SourceRecordsRemoved};
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
+pub use database::{SameContentsGroup, VerifiedContents, group_same_game_contents};
 pub use database::{
     VerifiedLibraryBackup, create_verified_library_backup,
     create_verified_library_backup_unless_stopped,

@@ -128,58 +128,284 @@ pub fn record_standings(
         .collect()
 }
 
-/// [`record_standings`] for the library at `database_path`: its own rename
-/// journals, its configured folders, and one bounded look per path of a
-/// removed folder (a folder whose storage is not there at all is not looked
-/// into file by file). For a worker thread, never the window's.
+/// [`record_standings`] for the library at `database_path`, shared by every
+/// page and kept between calls (owner, r11: moving between pages must not
+/// look at the drives again).
+///
+/// What it looks at, and how often:
+/// * nothing at all for records of folders in the settings (their missing
+///   mark comes from the scans) or for records an applied rename replaced;
+/// * for records of a removed folder: one listing per folder they are in
+///   (never one look per record), each bounded, kept and looked at again only
+///   when its folder's change time moved, checked at most every
+///   [`FOLDER_RECHECK`];
+/// * never inside network storage or a collection mount (Ratarmount): told
+///   from the mount table alone, such records are "unavailable" unread.
+///
+/// The answer is kept until the records, the folders in the settings, the
+/// rename journals or the mounts change. A kept answer is for listing and
+/// counting only: clean-up and any removal check the file again first
+/// ([`crate::storage_state::StorageState::confirmed_gone`]). For a worker
+/// thread, never the window's.
 pub fn library_record_standings(
     db: &crate::Database,
     database_path: &Path,
     archives: &[PersistedArchive],
-) -> crate::Result<HashMap<i64, RecordStanding>> {
-    let renames = database_path
+) -> crate::Result<Arc<HashMap<i64, RecordStanding>>> {
+    let journals = database_path
         .parent()
-        .map(|dir| {
-            supersession::applied_renames_from_journals(
-                &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
-            )
-        })
-        .unwrap_or_default();
+        .map(|dir| dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY));
     let configured: HashSet<i64> = db
         .list_source_folders()?
         .into_iter()
         .map(|source| source.id)
         .collect();
-    let gate = crate::bounded_paths::PathGate::new();
-    // A removed folder's root, from its records: when it is not there (an
-    // unplugged drive, an unmounted collection) or empty, none of its files
-    // is looked at one by one.
-    let roots: std::cell::RefCell<HashMap<PathBuf, bool>> = Default::default();
-    let look = |archive: &PersistedArchive| {
-        if let Some(root) = source_root(archive) {
-            let known = roots.borrow().get(&root).copied();
-            let present = known.unwrap_or_else(|| {
-                let owned = root.clone();
-                let present = gate.ask(&root, move || {
-                    std::fs::read_dir(&owned).is_ok_and(|mut entries| entries.next().is_some())
-                }) == Some(true);
-                roots.borrow_mut().insert(root, present);
-                present
-            });
-            if !present {
-                return PathLook::NoAnswer;
-            }
+    let key = Key {
+        database: database_path.to_path_buf(),
+        records: fingerprint_records(archives),
+        configured: {
+            let mut ids: Vec<i64> = configured.iter().copied().collect();
+            ids.sort_unstable();
+            ids
+        },
+        journals: journals.as_deref().map(journals_stamp).unwrap_or_default(),
+        mounts: std::fs::read_to_string("/proc/self/mountinfo")
+            .map(|table| fingerprint_text(&table))
+            .unwrap_or_default(),
+    };
+    // Kept folder listings that are due are checked first (one look at
+    // each one's change time); a changed folder is listed again below.
+    let folders_moved = folders_changed();
+    {
+        let kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((kept_key, standings)) = kept.as_ref()
+            && *kept_key == key
+            && !folders_moved
+        {
+            return Ok(standings.clone());
         }
-        let owned = archive.absolute_path.clone();
-        match gate.ask(&archive.absolute_path, move || {
-            std::fs::symlink_metadata(&owned).map_err(|e| e.kind())
-        }) {
-            Some(Ok(_)) => PathLook::There,
-            Some(Err(std::io::ErrorKind::NotFound)) => PathLook::Gone,
-            _ => PathLook::NoAnswer,
+    }
+    let renames = journals
+        .as_deref()
+        .map(supersession::applied_renames_from_journals)
+        .unwrap_or_default();
+    let resolver = crate::scan_links::LinkResolver::live(None);
+    let gate = crate::bounded_paths::PathGate::new();
+    let look = |archive: &PersistedArchive| {
+        if resolver.is_remote(&archive.absolute_path) {
+            return PathLook::NoAnswer;
+        }
+        let (Some(folder), Some(name)) = (
+            archive.absolute_path.parent(),
+            archive.absolute_path.file_name(),
+        ) else {
+            return PathLook::NoAnswer;
+        };
+        match folder_listing(&gate, folder, source_root(archive).as_deref()) {
+            Listing::Names(names) if names.contains(name) => PathLook::There,
+            Listing::Names(_) | Listing::Gone => PathLook::Gone,
+            Listing::NoAnswer => PathLook::NoAnswer,
         }
     };
-    Ok(record_standings(archives, &renames, &configured, look))
+    let standings = Arc::new(record_standings(archives, &renames, &configured, look));
+    *KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, standings.clone()));
+    Ok(standings)
+}
+
+use std::sync::{Arc, Mutex};
+
+/// How often a kept folder listing is checked for a change (one look at
+/// its change time).
+pub const FOLDER_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// What the kept answer was worked out from.
+#[derive(Clone, PartialEq, Eq, Default)]
+struct Key {
+    database: PathBuf,
+    records: u64,
+    configured: Vec<i64>,
+    journals: (u64, u64),
+    mounts: u64,
+}
+
+type Standings = Arc<HashMap<i64, RecordStanding>>;
+static KEPT: Mutex<Option<(Key, Standings)>> = Mutex::new(None);
+
+/// A folder's names as last listed, with its change time then.
+struct Listed {
+    changed: Option<std::time::SystemTime>,
+    listing: Listing,
+    checked: std::time::Instant,
+}
+
+#[derive(Clone)]
+enum Listing {
+    Names(Arc<HashSet<std::ffi::OsString>>),
+    /// The folder is not there although the drive it was on is.
+    Gone,
+    /// No answer in time, or its drive or collection is not there.
+    NoAnswer,
+}
+
+static FOLDERS: Mutex<Option<HashMap<PathBuf, Listed>>> = Mutex::new(None);
+
+/// Folder looks taken since the start (for measuring; tests and the CLI).
+static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many bounded folder looks were taken so far.
+pub fn folder_looks_taken() -> usize {
+    LOOKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a kept listing is due for its change-time check and its folder
+/// changed (one bounded look per due folder): the kept answer is then
+/// worked out again, reusing every unchanged listing.
+fn folders_changed() -> bool {
+    let due: Vec<(PathBuf, Option<std::time::SystemTime>)> = {
+        let folders = FOLDERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        folders
+            .iter()
+            .flatten()
+            .filter(|(_, listed)| listed.checked.elapsed() >= FOLDER_RECHECK)
+            .map(|(folder, listed)| (folder.clone(), listed.changed))
+            .collect()
+    };
+    if due.is_empty() {
+        return false;
+    }
+    let gate = crate::bounded_paths::PathGate::new();
+    let mut changed = false;
+    for (folder, was) in due {
+        LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owned = folder.clone();
+        let now = gate.ask(&folder, move || {
+            std::fs::metadata(&owned)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        });
+        let mut folders = FOLDERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let folders = folders.get_or_insert_with(Default::default);
+        match now {
+            Some(now) if now == was => {
+                if let Some(listed) = folders.get_mut(&folder) {
+                    listed.checked = std::time::Instant::now();
+                }
+            }
+            _ => {
+                folders.remove(&folder);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// The names in `folder`, listed once and kept. A folder that is not there
+/// is "gone" only when `root` (the removed folder's own root) answers with
+/// something in it; otherwise its drive or collection is away.
+fn folder_listing(
+    gate: &crate::bounded_paths::PathGate,
+    folder: &Path,
+    root: Option<&Path>,
+) -> Listing {
+    if let Some(listed) = FOLDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|folders| folders.get(folder))
+    {
+        return listed.listing.clone();
+    }
+    LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owned = folder.to_path_buf();
+    let answer = gate.ask(folder, move || {
+        let changed = std::fs::metadata(&owned)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        match std::fs::read_dir(&owned) {
+            Ok(entries) => Ok((
+                changed,
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .collect::<HashSet<_>>(),
+            )),
+            Err(error) => Err(error.kind()),
+        }
+    });
+    let (changed, listing) = match answer {
+        Some(Ok((changed, names))) => (changed, Listing::Names(Arc::new(names))),
+        Some(Err(std::io::ErrorKind::NotFound)) => {
+            let root_answers = root.is_some_and(|root| {
+                root != folder
+                    && matches!(folder_listing(gate, root, None), Listing::Names(names) if !names.is_empty())
+            });
+            (
+                None,
+                if root_answers {
+                    Listing::Gone
+                } else {
+                    Listing::NoAnswer
+                },
+            )
+        }
+        _ => (None, Listing::NoAnswer),
+    };
+    FOLDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Default::default)
+        .insert(
+            folder.to_path_buf(),
+            Listed {
+                changed,
+                listing: listing.clone(),
+                checked: std::time::Instant::now(),
+            },
+        );
+    listing
+}
+
+/// A cheap fingerprint of what the records say (no file is looked at).
+fn fingerprint_records(archives: &[PersistedArchive]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    archives.len().hash(&mut hasher);
+    for archive in archives {
+        archive.id.hash(&mut hasher);
+        archive.source_folder_id.hash(&mut hasher);
+        archive.absolute_path.hash(&mut hasher);
+        archive.archive_kind.hash(&mut hasher);
+        archive.size_bytes.hash(&mut hasher);
+        archive.last_verified_missing_at.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn fingerprint_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The rename journals' folder: its change time and how many entries.
+fn journals_stamp(dir: &Path) -> (u64, u64) {
+    let changed = std::fs::metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    let entries = std::fs::read_dir(dir).map_or(0, |entries| entries.count() as u64);
+    (changed, entries)
 }
 
 /// The library's records that are current games ([`RecordStanding::is_current_game`]),

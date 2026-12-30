@@ -809,9 +809,9 @@ pub(crate) fn old_location_rows(
     Ok(
         crate::record_standing::library_record_standings(db, database_path, archives)
             .map_err(|e| e.to_string())?
-            .into_iter()
+            .iter()
             .filter(|(_, standing)| !standing.is_current_game())
-            .map(|(id, _)| id)
+            .map(|(id, _)| *id)
             .collect(),
     )
 }
