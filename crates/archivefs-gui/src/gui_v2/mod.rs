@@ -76,7 +76,7 @@ mod graphics_page;
 mod grouped_reasons;
 mod guidance;
 mod hackhash;
-mod hasheous_check;
+pub(crate) mod hasheous_check;
 mod hdf_contents;
 pub(crate) mod hero_panel;
 mod hex_view;

@@ -1927,7 +1927,9 @@ fn show_ready_report(
 
     // Hasheous - explicit button only.
     widgets::section_header(ui, "Hasheous", Some("Never called automatically."));
-    let has_sha1 = report.hashes.is_some();
+    // A compressed image's or disc list's own checksum is not the game's.
+    let not_the_games = crate::gui_v2::hasheous_check::unsupported_format(&report.path);
+    let has_sha1 = report.hashes.is_some() && not_the_games.is_none();
     // Whether it may go online is found off this thread; asked ahead so a
     // click finds the answer ready.
     let _ = crate::online_permission::online_answer(&report.path);
@@ -1943,7 +1945,9 @@ fn show_ready_report(
             {
                 *action = Some(SelectedEvidenceAction::CheckHasheous);
             }
-            if !has_sha1 {
+            if let Some(reason) = not_the_games {
+                ui.label(reason);
+            } else if !has_sha1 {
                 let reason = match &report.enrichment {
                     SelectedEvidenceEnrichmentStatus::SkippedArchive => {
                         "Hasheous is unavailable because whole-archive hashing is not started automatically."
