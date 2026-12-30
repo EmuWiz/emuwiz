@@ -1704,12 +1704,27 @@ fn what_still_waits(
     };
     // The person's own RetroArch playlists and ES-DE gamelists: done only
     // when each could be read and none still names a path these moves left.
+    // A path that is also another game's new name (games that trade names)
+    // is named by a correctly rewritten list as well: only a path that no
+    // move leads to can show a list left behind.
+    let taken: std::collections::HashSet<&PathBuf> = moves.values().collect();
+    let left_behind: std::collections::BTreeSet<PathBuf> = moves
+        .keys()
+        .filter(|old| !taken.contains(old))
+        .cloned()
+        .collect();
     if let Some(home) = home
-        && let Some(list) = home_list_left(home, &moves.keys().cloned().collect())
+        && let Some(list) = home_list_left(home, &left_behind)
     {
         return Some(held(&list, Waiting::List(list.clone())));
     }
-    let mut pointed = moves.clone();
+    // A list entry of a game whose old name another game took cannot be told
+    // from its neighbour's by name: only the others show a list left behind.
+    let mut pointed: BTreeMap<PathBuf, PathBuf> = moves
+        .iter()
+        .filter(|(old, _)| !taken.contains(old))
+        .map(|(old, new)| (old.clone(), new.clone()))
+        .collect();
     pointed.extend(crate::rom_folder_media::folder_moves(moves));
     pointed.extend(renamed_before(journal_dir, history_ids, kind, moves));
     let left = match kind {
@@ -1777,8 +1792,10 @@ fn home_list_left(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> Op
             }
         }
     }
+    // The playlist that names a game, not the game.
     if let Some(list) = crate::retroarch_playlist_relink::playlists_listing(&dirs, left)
-        .into_keys()
+        .into_values()
+        .flatten()
         .next()
     {
         return Some(list);
@@ -1802,7 +1819,8 @@ fn home_list_left(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> Op
         &es_de::rom_roots(home),
         left,
     )
-    .into_keys()
+    .into_values()
+    .flatten()
     .next()
 }
 

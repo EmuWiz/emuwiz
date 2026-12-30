@@ -1155,3 +1155,22 @@ fn pending_updates_of_a_ring_count_each_game_once() {
     let said = waiting_words(&journal);
     assert!(said.contains("3 renamed files"), "{said}");
 }
+
+/// A ring leaves no waiting mark of its own making: the old name of one game is
+/// the new name of another, which a rewritten list names too.
+#[test]
+fn a_finished_ring_is_not_kept_waiting_by_the_names_it_traded() {
+    use crate::dat::rom_organisation::playlist_follow::finish_follows;
+    let names = ["A [a].nes", "A [a2].nes", "A [a3].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let journal = lib.journal();
+    for id in &ids {
+        crate::dat::rom_organisation::playlist_follow::mark_follow_pending(&journal, id);
+    }
+    let _ = finish_follows(None, &journal, None);
+    assert_eq!(
+        crate::dat::rom_organisation::playlist_follow::pending_follow_count(&journal),
+        0
+    );
+}
