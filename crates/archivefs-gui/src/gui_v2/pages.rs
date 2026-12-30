@@ -403,16 +403,12 @@ impl App {
                     if let Some(note) = note {
                         ui.label(note);
                         context.request_repaint_after(std::time::Duration::from_secs(31));
-                    } else if let Some(line) = self.library_work_line() {
-                        // Moves, an Undo or another change to the library are
-                        // running: never "Ready" then.
+                    } else if let Some(line) = self.unlisted_work().into_iter().next() {
+                        // Moves, an Undo, a rename preview, another change to
+                        // the library or the collection count are running:
+                        // never "Ready" then. Activity reads the same list.
                         super::busy_symbol::show(ui);
                         ui.label(line);
-                        context.request_repaint_after(std::time::Duration::from_millis(500));
-                    } else if self.auto_identify.counting_now() {
-                        // Counting the collection is work too, even with no job listed.
-                        super::busy_symbol::show(ui);
-                        ui.label("Counting your collection…");
                         context.request_repaint_after(std::time::Duration::from_millis(500));
                     } else {
                         ui.label("Ready · browsing does not change your game files");
@@ -1037,9 +1033,8 @@ impl App {
                 }
             }
             Route::Section(Section::Activity) => {
-                // The collection count is running work although it is not a listed job.
-                context.evidence.jobs_running =
-                    Some(self.activity.running() + usize::from(self.auto_identify.counting_now()));
+                // Work with no job card counts too: the status bar reads the same list.
+                context.evidence.jobs_running = Some(self.running_work_count());
             }
             Route::CheatFinder(_) => super::guidance::add_cheat_finder(&mut context),
             _ => {}
@@ -5120,7 +5115,20 @@ impl App {
                 self.show_auto_identify(ui);
             });
         self.show_unlisted_catalogues(ui);
+        // Work with no job card, as the status bar names it.
+        let unlisted = self.unlisted_work();
+        for line in &unlisted {
+            ui.horizontal(|ui| {
+                super::busy_symbol::show(ui);
+                ui.label(line);
+            });
+        }
+        if !unlisted.is_empty() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
         if self.activity.jobs.is_empty()
+            && unlisted.is_empty()
             && empty_state(
                 ui,
                 &mut self.imagery,

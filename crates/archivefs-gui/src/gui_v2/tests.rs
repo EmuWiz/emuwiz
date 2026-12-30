@@ -5807,6 +5807,32 @@ fn gui_v2_game_details_keep_artwork_actions_and_metadata_together() {
 }
 
 #[test]
+fn activity_and_the_status_bar_name_the_same_unlisted_work() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Section(Section::Activity);
+    assert!(app.unlisted_work().is_empty());
+    assert_eq!(app.running_work_count(), 0);
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    app.auto_identify.counts_receiver = Some(receiver);
+    assert_eq!(app.unlisted_work(), ["Counting your collection…"]);
+    assert_eq!(app.running_work_count(), 1);
+    let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value == "Counting your collection…"),
+        "Activity names the work the bar names: {strings:?}"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value == "Nothing is running yet"),
+        "{strings:?}"
+    );
+}
+
+#[test]
 fn gui_v2_empty_states_explain_in_plain_english() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
