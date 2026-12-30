@@ -103,8 +103,10 @@ impl Ring {
             &RetroArchSaveLocations::default(),
             chunk,
             &AtomicBool::new(false),
-            &mut |_| {},
-            &mut |_| {},
+            Hooks {
+                after_batch: &mut |_| {},
+                progress: &mut |_| {},
+            },
         );
         match applied
             .results
@@ -413,8 +415,10 @@ fn a_ring_that_changed_is_left_out_and_the_other_ring_is_renamed() {
         &RetroArchSaveLocations::default(),
         1000,
         &AtomicBool::new(false),
-        &mut |_| {},
-        &mut |_| {},
+        Hooks {
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
     );
     let ok = |name: &str| {
         applied
@@ -655,13 +659,15 @@ fn a_stop_ends_the_run_after_the_block_under_way_and_undo_puts_that_part_back() 
         &RetroArchSaveLocations::default(),
         2,
         &stop,
-        &mut |_| {},
-        &mut |now| {
-            stages.push((now.step, now.stage, now.games_done));
-            // Stop pressed while the first block is under way.
-            if now.step == 2 {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+        Hooks {
+            after_batch: &mut |_| {},
+            progress: &mut |now| {
+                stages.push((now.step, now.stage, now.games_done));
+                // Stop pressed while the first block is under way.
+                if now.step == 2 {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
         },
     );
     let after = lib.listing();

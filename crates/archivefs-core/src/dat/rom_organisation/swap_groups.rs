@@ -284,6 +284,14 @@ pub struct Progress {
     pub games_total: usize,
 }
 
+/// What a run tells its caller as it goes.
+pub struct Hooks<'a> {
+    /// Told each journal's id as soon as its batch is made.
+    pub after_batch: &'a mut dyn FnMut(&str),
+    /// Told the stage of each step (see [`Progress`]).
+    pub progress: &'a mut dyn FnMut(&Progress),
+}
+
 /// One rename of a run: which ring it is a step of.
 struct Hop {
     ring: usize,
@@ -307,9 +315,12 @@ pub fn apply_rings(
     save_locations: &RetroArchSaveLocations,
     chunk: usize,
     cancel: &AtomicBool,
-    after_batch: &mut dyn FnMut(&str),
-    progress: &mut dyn FnMut(&Progress),
+    hooks: Hooks<'_>,
 ) -> Applied {
+    let Hooks {
+        after_batch,
+        progress,
+    } = hooks;
     let mut out = Applied::default();
     let mut by_ring: BTreeMap<String, Vec<&GameRenamePreview>> = BTreeMap::new();
     for preview in members {
@@ -619,9 +630,9 @@ fn one_batch(
         }
         Ok(previews)
     };
-    let previews = match database.with_path_lookup(|| super::run_cache::scoped(&make)) {
+    let previews = match database.with_path_lookup(|| super::run_cache::scoped(make)) {
         Ok(done) => done?,
-        Err(_) => super::run_cache::scoped(&make)?,
+        Err(_) => super::run_cache::scoped(make)?,
     };
     let previewed = began.elapsed();
     let times = super::game_rename::take_preview_times();

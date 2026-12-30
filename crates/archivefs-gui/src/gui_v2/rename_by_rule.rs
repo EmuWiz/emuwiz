@@ -298,27 +298,29 @@ fn apply_swaps(
         saves,
         chunk,
         &control.cancel,
-        &mut |id| {
-            if let Some(line) = follow_renamed(journal, &[id], follow::FollowStage::Artwork) {
-                lines.push(line);
-            }
-        },
-        &mut |now| {
-            use archivefs_core::dat::rom_organisation::swap_groups::Stage;
-            use std::sync::atomic::Ordering::Relaxed;
-            control.swaps_began.get_or_init(std::time::Instant::now);
-            control.steps.store(now.of, Relaxed);
-            control.step.store(now.step, Relaxed);
-            control.renamed_now.store(now.games_done, Relaxed);
-            control.phase.store(
-                match now.stage {
-                    Stage::Preparing => 1,
-                    Stage::Parking => 2,
-                    Stage::Renaming => 3,
-                    Stage::Updating => 4,
-                },
-                Relaxed,
-            );
+        archivefs_core::dat::rom_organisation::swap_groups::Hooks {
+            after_batch: &mut |id| {
+                if let Some(line) = follow_renamed(journal, &[id], follow::FollowStage::Artwork) {
+                    lines.push(line);
+                }
+            },
+            progress: &mut |now| {
+                use archivefs_core::dat::rom_organisation::swap_groups::Stage;
+                use std::sync::atomic::Ordering::Relaxed;
+                control.swaps_began.get_or_init(std::time::Instant::now);
+                control.steps.store(now.of, Relaxed);
+                control.step.store(now.step, Relaxed);
+                control.renamed_now.store(now.games_done, Relaxed);
+                control.phase.store(
+                    match now.stage {
+                        Stage::Preparing => 1,
+                        Stage::Parking => 2,
+                        Stage::Renaming => 3,
+                        Stage::Updating => 4,
+                    },
+                    Relaxed,
+                );
+            },
         },
     );
     control.phase.store(0, std::sync::atomic::Ordering::Relaxed);
