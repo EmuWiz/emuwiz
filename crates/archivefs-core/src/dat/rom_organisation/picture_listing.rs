@@ -53,7 +53,16 @@ pub enum Action {
     /// A proven stuck picture byte-identical to the one placed at the name
     /// both claim: taken away once that one is there.
     Duplicate,
+    /// Its name has a different picture: copied beside it as an alternative.
+    AlternativeCopy,
+    /// Its name has a different picture: moved beside it as an alternative.
+    AlternativeMove,
 }
+
+/// The rule that decides which of two different pictures takes a name.
+pub const DEFAULT_PICTURE_RULE: &str = "A picture already at the name stays; otherwise one \
+     EmuWiz's records tie to the game is used before one matched by file name, and between equals \
+     the one whose present file name comes first in the alphabet. The others are kept beside it.";
 
 /// One proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +93,12 @@ pub struct PictureListing {
     /// Names claimed by different pictures: a conflict unless one claim is
     /// proven and the others are not.
     pub contested_different: usize,
+    /// Names already holding a different picture that nothing moves away.
+    pub occupied: usize,
+    /// (the name, the different picture kept beside it as an alternative)
+    pub alternatives: Vec<(PathBuf, PathBuf)>,
+    /// Moves refused a name, until they are given an alternative one.
+    refused_moves: BTreeSet<(PathBuf, PathBuf)>,
     /// Games for which no picture could be found.
     pub without_picture: usize,
 }
@@ -394,16 +409,68 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
                 .any(|(from, to)| from == &line.from && line.to.as_ref() == Some(to))
         {
             line.action = Action::Conflict;
+            out.refused_moves
+                .extend(blocked.iter().filter(|b| b.0 == line.from).cloned());
         }
     }
-    out.blocked = blocked;
+    out.moves.retain(|one| !blocked.contains(one));
+    keep_both(&mut out);
     out
 }
 
+/// Every picture refused its name is kept beside it under an alternative one:
+/// the same bytes are never kept twice, and nothing is overwritten.
+fn keep_both(out: &mut PictureListing) {
+    let mut planned: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut occupied = BTreeSet::new();
+    for line in &mut out.lines {
+        let (Action::Conflict, Some(to)) = (line.action, line.to.clone()) else {
+            continue;
+        };
+        let moving = out.refused_moves.contains(&(line.from.clone(), to.clone()));
+        if std::fs::symlink_metadata(&to).is_ok() {
+            occupied.insert(to.clone());
+        }
+        let (Some(stem), Some(kind)) = (stem(&to), to.extension()) else {
+            continue;
+        };
+        for number in 1..100 {
+            let marker = match number {
+                1 => " (alternative)".to_string(),
+                n => format!(" (alternative {n})"),
+            };
+            let mut name = std::ffi::OsString::from(format!("{stem}{marker}."));
+            name.push(kind);
+            let beside = to.with_file_name(name);
+            let there = std::fs::symlink_metadata(&beside).is_ok();
+            let holder = planned.get(&beside).or(there.then_some(&beside));
+            let held = match holder {
+                Some(held) if !same_bytes(held, &line.from) => continue,
+                held => held.is_some(),
+            };
+            line.action = match (moving, held) {
+                (false, false) => Action::AlternativeCopy,
+                (false, true) => Action::Reuse,
+                (true, false) => Action::AlternativeMove,
+                (true, true) => Action::Duplicate,
+            };
+            if !held {
+                planned.insert(beside.clone(), line.from.clone());
+                out.alternatives.push((to.clone(), beside.clone()));
+                if moving {
+                    out.moves.push((line.from.clone(), beside.clone()));
+                }
+            }
+            line.to = Some(beside);
+            break;
+        }
+    }
+    out.occupied = occupied.len();
+}
+
 /// One picture is found once, however many ways it is reached, and a name has
-/// one picture. Where two different pictures claim one name (two formats of a
-/// title), a proven claim beats one taken from a file name; equal claims are
-/// all conflicts, for the person to choose.
+/// one picture: see [`DEFAULT_PICTURE_RULE`]. Identical claimants are one
+/// picture; different ones are all kept.
 fn one_claim_each(out: &mut PictureListing) {
     let claiming = |action| matches!(action, Action::Move | Action::Copy);
     let mut seen = BTreeSet::new();
@@ -426,23 +493,24 @@ fn one_claim_each(out: &mut PictureListing) {
             ));
         }
     }
-    // For a name all of whose claimants hold the same bytes, the one placed.
-    let mut placed: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
+    let mut winners = BTreeMap::new();
     for (to, all) in claims.iter().filter(|(_, all)| all.len() > 1) {
-        if all[1..]
+        let identical = all[1..]
             .iter()
-            .all(|(from, ..)| same_bytes(&all[0].0, from))
-        {
+            .all(|(from, ..)| same_bytes(&all[0].0, from));
+        if identical {
             out.contested_identical += 1;
-            // A proven move first: it clears the file it comes from.
-            let first = all
-                .iter()
-                .min_by_key(|(_, proven, moves)| (!proven, !moves))
-                .unwrap_or(&all[0]);
-            placed.insert(to.clone(), (first.0.clone(), first.2));
         } else {
             out.contested_different += 1;
         }
+        // For identical ones a move first: it clears the file it comes from.
+        let first = all
+            .iter()
+            .min_by_key(|(from, proven, moves)| {
+                (!proven, identical && !moves, from.file_name(), from)
+            })
+            .unwrap_or(&all[0]);
+        winners.insert(to.clone(), (first.0.clone(), first.2));
     }
     let mut refused = BTreeSet::new();
     for line in &mut out.lines {
@@ -450,35 +518,35 @@ fn one_claim_each(out: &mut PictureListing) {
             continue;
         };
         let moving = line.action == Action::Move;
-        let all = &claims[to];
-        let proven = line.evidence == Evidence::Proven;
-        let refuse = match placed.get(to) {
-            Some((winner, winner_moves)) => {
-                let lost = winner != &line.from || *winner_moves != moving;
-                if lost {
-                    line.action = if proven && moving {
-                        Action::Duplicate
-                    } else {
-                        Action::Reuse
-                    };
-                }
-                lost
-            }
-            None => {
-                let lone = proven && all.iter().filter(|(_, p, _)| *p).count() == 1;
-                if all.len() > 1 && !lone {
-                    line.action = Action::Conflict;
-                }
-                all.len() > 1 && !lone
-            }
+        let Some((winner, winner_moves)) = winners.get(to) else {
+            continue;
         };
-        if refuse && moving {
-            refused.insert((line.from.clone(), to.clone()));
+        if winner == &line.from && *winner_moves == moving {
+            continue;
+        }
+        let pair = (line.from.clone(), to.clone());
+        line.action = if !same_bytes(winner, &line.from) {
+            Action::Conflict
+        } else if line.evidence == Evidence::Proven && moving {
+            Action::Duplicate
+        } else {
+            Action::Reuse
+        };
+        if moving {
+            refused.insert(pair);
         }
     }
     let mut kept = BTreeSet::new();
     out.moves
         .retain(|one| !refused.contains(one) && kept.insert(one.clone()));
+    for line in &out.lines {
+        if line.action == Action::Conflict
+            && let Some(to) = &line.to
+            && refused.contains(&(line.from.clone(), to.clone()))
+        {
+            out.refused_moves.insert((line.from.clone(), to.clone()));
+        }
+    }
 }
 
 /// Whether the file at `path` was last written before `unix_seconds`.
@@ -515,21 +583,25 @@ mod claim_tests {
     }
 
     #[test]
-    fn a_name_has_one_picture_and_equal_claims_are_left_to_the_person() {
+    fn a_name_has_one_picture_and_the_choice_does_not_depend_on_order() {
         let mut out = PictureListing::default();
         claim(&mut out, "a", "x", Evidence::Proven);
         claim(&mut out, "a", "x", Evidence::Proven);
         claim(&mut out, "b", "x", Evidence::Inferred);
-        claim(&mut out, "c", "y", Evidence::Proven);
         claim(&mut out, "d", "y", Evidence::Proven);
+        claim(&mut out, "c", "y", Evidence::Proven);
         one_claim_each(&mut out);
-        assert_eq!(out.moves, [(PathBuf::from("a"), PathBuf::from("x"))]);
+        out.moves.sort();
+        assert_eq!(
+            out.moves,
+            [("a", "x"), ("c", "y")].map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)))
+        );
         let conflicts = out
             .lines
             .iter()
             .filter(|line| line.action == Action::Conflict)
             .count();
-        assert_eq!((out.lines.len(), conflicts), (4, 3));
+        assert_eq!((out.lines.len(), conflicts), (4, 2));
     }
 
     #[test]
@@ -549,18 +621,28 @@ mod claim_tests {
     }
 
     #[test]
-    fn two_different_copies_wanting_one_name_are_both_left_to_the_person() {
-        let mut out = PictureListing::default();
-        for from in ["a", "b"] {
-            out.lines.push(Line {
-                action: Action::Copy,
-                from: from.into(),
-                to: Some("x".into()),
-                evidence: Evidence::Inferred,
-            });
+    fn a_different_picture_is_kept_beside_the_one_at_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for (name, text) in [("x.png", "there"), ("a.png", "moving"), ("b.png", "moving")] {
+            std::fs::write(path(name), text).unwrap();
         }
-        one_claim_each(&mut out);
-        assert!(out.lines.iter().all(|line| line.action == Action::Conflict));
-        assert_eq!(out.contested_different, 1);
+        let mut out = PictureListing::default();
+        for from in ["a.png", "b.png"] {
+            out.lines.push(Line {
+                action: Action::Conflict,
+                from: path(from),
+                to: Some(path("x.png")),
+                evidence: Evidence::Proven,
+            });
+            out.refused_moves.insert((path(from), path("x.png")));
+        }
+        keep_both(&mut out);
+        let beside = path("x (alternative).png");
+        assert_eq!(out.occupied, 1);
+        assert_eq!(out.alternatives, [(path("x.png"), beside.clone())]);
+        assert_eq!(out.moves, [(path("a.png"), beside)]);
+        assert_eq!(out.lines[0].action, Action::AlternativeMove);
+        assert_eq!(out.lines[1].action, Action::Duplicate);
     }
 }

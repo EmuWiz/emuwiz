@@ -46,6 +46,9 @@ pub struct RepairPlan {
     /// Files left exactly as they are because their place holds something
     /// different; told to the person, never hidden.
     pub conflicts: Vec<(PathBuf, PathBuf)>,
+    /// (the name, the different picture kept beside it): for a later choice.
+    #[serde(default)]
+    pub alternatives: Vec<(PathBuf, PathBuf)>,
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -94,7 +97,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
     // Copies first, while every original is where it was.
     for line in &listing.lines {
         match (line.action, &line.to) {
-            (Action::Copy, Some(to)) => {
+            (Action::Copy | Action::AlternativeCopy, Some(to)) => {
                 plan.steps
                     .extend(step(StepKind::Copy, &line.from, to.clone()));
             }
@@ -116,7 +119,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         };
         let kept = listing.lines.iter().find_map(|other| {
             let to = other.to.as_ref()?;
-            let copied = other.action == Action::Copy
+            let copied = matches!(other.action, Action::Copy | Action::AlternativeCopy)
                 || (other.action == Action::Reuse
                     && (checksum(to).as_ref() == Some(&sha256)
                         || plan
@@ -203,12 +206,15 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
     for line in &listing.lines {
         if line.action == Action::Duplicate
             && let Some(to) = &line.to
-            && (taken.contains(to) || plan.steps.iter().any(|made| &made.to == to))
+            && (taken.contains(to)
+                || plan.steps.iter().any(|made| &made.to == to)
+                || checksum(to).is_some_and(|sum| Some(sum) == checksum(&line.from)))
         {
             plan.steps
                 .extend(step(StepKind::GiveWay, &line.from, to.clone()));
         }
     }
+    plan.alternatives.clone_from(&listing.alternatives);
     plan.conflicts.sort();
     plan.conflicts.dedup();
     plan

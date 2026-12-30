@@ -15,6 +15,8 @@ pub struct Settled {
     pub created: Vec<PathBuf>,
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub removed: Vec<PathBuf>,
+    /// (the name, the different picture kept beside it)
+    pub alternatives: Vec<(PathBuf, PathBuf)>,
     /// Kept both: the file that stayed, and the name it could not take.
     pub conflicts: Vec<(PathBuf, PathBuf)>,
 }
@@ -53,6 +55,7 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
     let mut record = Settled {
         repair_operation: plan.operation.clone(),
         conflicts: plan.conflicts.clone(),
+        alternatives: plan.alternatives.clone(),
         ..Settled::default()
     };
     for step in &plan.steps {

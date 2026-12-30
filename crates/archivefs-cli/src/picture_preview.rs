@@ -1,7 +1,9 @@
 //! `rename-picture-preview`: where the artwork and manuals of a rename in
 //! which games traded names lie, and where they belong. Read only: it opens
 //! no database, takes no lock and writes, renames and fetches nothing.
-use archivefs_core::dat::rom_organisation::picture_listing::{Action, Evidence, list_pictures};
+use archivefs_core::dat::rom_organisation::picture_listing::{
+    Action, DEFAULT_PICTURE_RULE, Evidence, list_pictures,
+};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -50,9 +52,13 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     );
     let _ = writeln!(
         out,
-        "Names claimed by more than one picture: {} identical (one is used), {} different (kept, for you to choose).",
-        listing.contested_identical, listing.contested_different
+        "Names claimed by more than one picture: {} identical (one is used), {} different (one is used, the others kept beside it). Names already holding a different picture: {}. Alternatives kept: {}.",
+        listing.contested_identical,
+        listing.contested_different,
+        listing.occupied,
+        listing.alternatives.len()
     );
+    let _ = writeln!(out, "Rule: {}", DEFAULT_PICTURE_RULE);
     for line in &listing.lines {
         let action = match line.action {
             Action::Move => "MOVE",
@@ -62,6 +68,8 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
             Action::Retain => "KEEP (another game file still carries this name)",
             Action::Remove => "REMOVE ORIGINAL (no game file carries this name)",
             Action::Duplicate => "DUPLICATE (identical picture placed at that name)",
+            Action::AlternativeCopy => "COPY AS ALTERNATIVE (a different picture has the name)",
+            Action::AlternativeMove => "MOVE AS ALTERNATIVE (a different picture has the name)",
             Action::GiveWay => "GIVE WAY (identical copies made; the name goes to another game)",
         };
         let evidence = match line.evidence {
