@@ -3609,6 +3609,7 @@ fn a_failure_inside_a_window_leaves_the_rest_planned() {
 /// that check.
 #[test]
 fn a_case_only_collision_between_two_windowed_renames_is_caught() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (lib, games, _) = three_games();
     let previews: Vec<_> = [("Same", &games[0].0), ("SAME", &games[1].0)]

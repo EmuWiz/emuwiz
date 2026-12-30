@@ -2100,6 +2100,7 @@ fn destination_directory_removed_and_replaced_with_a_file_before_the_rename_fail
 
 #[test]
 fn a_case_only_collision_that_appears_between_preview_and_apply_is_refused() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let fx = fixture();
     let source = fx.root.join("a.bin");
     std::fs::write(&source, b"data").unwrap();
