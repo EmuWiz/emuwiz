@@ -145,6 +145,7 @@ mod http_agent;
 pub mod lock_note;
 pub(crate) mod only_owner_writes;
 pub mod phase_log;
+pub mod record_standing;
 pub mod release_feed;
 pub mod research_launch;
 pub mod research_launch_mame;
