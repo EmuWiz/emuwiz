@@ -1132,3 +1132,26 @@ fn the_picture_listing_proposes_copies_for_a_shared_picture_and_keeps_both_when_
         "different"
     );
 }
+
+/// Pending artwork of a ring that finished: every step waits, and the count
+/// said is the games once each, not the games times the steps.
+#[test]
+fn pending_updates_of_a_ring_count_each_game_once() {
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note, waiting_words};
+    use crate::dat::rom_organisation::playlist_follow::mark_follow_pending;
+    let names = ["A [a].nes", "A [a2].nes", "A [a3].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let journal = lib.journal();
+    let every: BTreeMap<PathBuf, PathBuf> = BTreeMap::from([
+        (lib.path("A [a].nes"), lib.path("A [a2].nes")),
+        (lib.path("A [a2].nes"), lib.path("A [a3].nes")),
+        (lib.path("A [a3].nes"), lib.path("A [a].nes")),
+    ]);
+    for id in &ids {
+        mark_follow_pending(&journal, id);
+        note(&journal, id, &Waiting::EsDeOpen, &every);
+    }
+    let said = waiting_words(&journal);
+    assert!(said.contains("3 renamed files"), "{said}");
+}
