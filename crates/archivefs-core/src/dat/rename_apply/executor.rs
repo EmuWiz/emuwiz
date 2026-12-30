@@ -622,6 +622,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
 
     // Preflight the whole batch first.
     let mut hard_conflicts: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let batch_folders = super::preflight::BatchCanonical::enter();
     for entry in &mut transaction.entries {
         if let Err(failures) = run_preflight(entry, &preflight_options) {
             entry.preflight_failures = failures.iter().map(|f| f.reason()).collect();
@@ -632,6 +633,7 @@ fn apply_transaction_inner(execution: &mut ApplyExecution<'_>) -> Result<ApplyOu
         }
     }
 
+    drop(batch_folders);
     match execution.hard_conflict_mode {
         HardConflictMode::AbortAll => {
             if !hard_conflicts.is_empty() {
