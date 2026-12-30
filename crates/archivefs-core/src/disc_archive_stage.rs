@@ -213,7 +213,16 @@ mod tests {
             .zip(&bodies)
             .map(|((name, _), body)| (*name, body.as_slice()))
             .collect();
-        crate::archive_mount_stage::tests::write_7z(&path, &files);
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let mut writer = ArchiveWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
+        for (name, bytes) in &files {
+            let mut entry = ArchiveEntry::new_file(name);
+            entry.size = bytes.len() as u64;
+            writer
+                .push_archive_entry(entry, Some(std::io::Cursor::new(*bytes)))
+                .unwrap();
+        }
+        writer.finish().unwrap();
         path
     }
 
