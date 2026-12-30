@@ -1565,8 +1565,7 @@ impl Database {
                 }
                 for (what, sql) in KEPT_STATE {
                     let n: i64 = tx
-                        .prepare_cached(sql)
-                        .and_then(|mut statement| statement.query_row([e.archive_id], |r| r.get(0)))
+                        .query_row(sql, [e.archive_id], |r| r.get(0))
                         .map_err(|e| db_error("revalidate kept state", e))?;
                     if n > 0 {
                         return Err(stale(&format!("an entry now carries {what}")));
@@ -1901,8 +1900,7 @@ fn recheck_removed_source_row(
     }
     for (what, sql) in KEPT_STATE {
         let n: i64 = tx
-            .prepare_cached(sql)
-            .and_then(|mut statement| statement.query_row([e.archive_id], |r| r.get(0)))
+            .query_row(sql, [e.archive_id], |r| r.get(0))
             .map_err(|e| db_error("revalidate kept state", e))?;
         if n > 0 {
             return Err(stale(&format!("an entry now carries {what}")));
@@ -2206,8 +2204,7 @@ fn recheck_set_member_row(tx: &rusqlite::Transaction<'_>, e: &ForgetMissingEntry
     }
     for (what, sql) in KEPT_STATE {
         let n: i64 = tx
-            .prepare_cached(sql)
-            .and_then(|mut statement| statement.query_row([e.archive_id], |r| r.get(0)))
+            .query_row(sql, [e.archive_id], |r| r.get(0))
             .map_err(|e| db_error("revalidate kept state", e))?;
         if n > 0 {
             return Err(stale(&format!("an entry now carries {what}")));
