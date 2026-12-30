@@ -2124,7 +2124,7 @@ mod tests {
         ));
         let game = Game::from_archive(archive);
         assert!(!game.has_current_dat_verification());
-        assert_eq!(game.identity_summary(), IDENTIFIED_BY_FILE_HEADER);
+        assert_eq!(game.identity_summary(), super::IDENTIFIED_BY_FILE_HEADER);
         assert_ne!(game.identity_summary(), "Verified");
     }
 
