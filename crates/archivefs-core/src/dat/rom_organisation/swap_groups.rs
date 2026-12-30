@@ -34,6 +34,7 @@ use crate::Database;
 use crate::dat::rename_apply::model::TransactionState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -463,6 +464,29 @@ pub fn apply_rings(
     cancel: &AtomicBool,
     hooks: Hooks<'_>,
 ) -> Applied {
+    // One file-name index for the whole Apply, kept in step batch by batch.
+    super::run_cache::with_operation_names(|| {
+        apply_rings_in_operation(
+            members,
+            database,
+            journal_dir,
+            save_locations,
+            chunk,
+            cancel,
+            hooks,
+        )
+    })
+}
+
+fn apply_rings_in_operation(
+    members: &[&GameRenamePreview],
+    database: &Database,
+    journal_dir: &Path,
+    save_locations: &RetroArchSaveLocations,
+    chunk: usize,
+    cancel: &AtomicBool,
+    hooks: Hooks<'_>,
+) -> Applied {
     let Hooks {
         parent,
         after_batch,
@@ -756,6 +780,22 @@ fn one_batch(
         super::run_cache::take_reads(),
         super::game_rename::take_preview_times(),
     );
+    // Each move's library row and the file names it is listed under now and
+    // will be after the move, so the operation's file-name index follows it.
+    let listed: Vec<(i64, Vec<Vec<u8>>)> = hops
+        .iter()
+        .filter_map(|hop| {
+            let id = database
+                .find_archive_id_by_absolute_path(&hop.from)
+                .ok()??;
+            let names = [&hop.from, &hop.to]
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.as_bytes().to_vec())
+                .collect();
+            Some((id, names))
+        })
+        .collect();
     // One scope for the whole batch's previews: the library folders, each
     // folder's listing and sidecar texts, the History journals and the save
     // folders are read once for the batch, not once per move. Nothing is
@@ -799,6 +839,8 @@ fn one_batch(
         Some(group),
     )
     .map(|outcome| outcome.transaction.transaction_id);
+    // Made, failed or half made: the index follows what the library holds now.
+    super::run_cache::names_changed(database, &listed);
     let (writes, write_seconds, write_bytes) =
         crate::dat::rename_apply::journal::take_checkpoint_stats();
     log::info!(

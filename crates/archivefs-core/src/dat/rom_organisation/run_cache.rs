@@ -23,9 +23,11 @@ type Journals = Rc<(
     Vec<String>,
 )>;
 
-/// Every present library file: `(file name bytes, row id, path bytes)`, sorted
-/// by name bytes, so the files whose name starts with a prefix are one run.
-pub(crate) type NameIndex = Vec<(Vec<u8>, i64, Vec<u8>)>;
+/// The file names of the library's present files, `(name bytes, row id)`,
+/// ordered by name: the files whose name starts with a prefix are one range.
+/// Names and ids only (about 7 MB for 150,000 games); a path is fetched by id
+/// for the few that match.
+pub(crate) type NameIndex = std::collections::BTreeSet<(Vec<u8>, i64)>;
 
 /// A folder's names, lowercased name -> names as spelled; `None` when the
 /// folder could not be listed.
@@ -38,7 +40,7 @@ struct RunCache {
     sidecars: HashMap<PathBuf, Result<Sidecars, String>>,
     journals: HashMap<PathBuf, Journals>,
     saves: SaveSearchIndex,
-    present_names: Option<Rc<NameIndex>>,
+    present_names: Option<NameIndex>,
 }
 
 thread_local! {
@@ -205,54 +207,131 @@ pub(crate) fn with_save_index<T>(work: impl FnOnce(&mut SaveSearchIndex) -> T) -
     }
 }
 
-/// The paths of `rows` (sorted by name bytes) whose name starts with
-/// `prefix`, in row-id order: byte for byte what
-/// `substr(CAST(file_name_cached AS BLOB), 1, n) = CAST(prefix AS BLOB)` selects.
-pub(crate) fn named_with_prefix(rows: &NameIndex, prefix: &[u8]) -> Vec<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let from = rows.partition_point(|(name, _, _)| name.as_slice() < prefix);
-    let mut found: Vec<&(Vec<u8>, i64, Vec<u8>)> = rows[from..]
+thread_local! {
+    /// The file-name index of one whole operation (an Apply of many batches):
+    /// `None` outside one, `Some(None)` inside one before it is first needed.
+    static OPERATION_NAMES: RefCell<Option<Option<NameIndex>>> = const { RefCell::new(None) };
+}
+
+/// Runs `work` (a whole Apply, many batches, each with its own scope) with ONE
+/// file-name index for the operation: read once, then kept in step with each
+/// batch's own renames by [`names_changed`], instead of read again per batch.
+pub(crate) fn with_operation_names<T>(work: impl FnOnce() -> T) -> T {
+    let started = OPERATION_NAMES.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_some() {
+            false
+        } else {
+            *held = Some(None);
+            true
+        }
+    });
+    struct End(bool);
+    impl Drop for End {
+        fn drop(&mut self) {
+            if self.0 {
+                OPERATION_NAMES.with(|held| *held.borrow_mut() = None);
+            }
+        }
+    }
+    let _end = End(started);
+    work()
+}
+
+/// The names of the present library files, read in one pass.
+fn read_name_index(database: &crate::Database) -> crate::Result<NameIndex> {
+    Ok(database.present_archive_names()?.into_iter().collect())
+}
+
+/// Brings the operation's index in step with the library after a batch (made,
+/// failed or put back): for each `(id, names it may have been listed under)`,
+/// drops those entries and lists the name the library has now. Does nothing
+/// outside an operation or before the index was first needed.
+pub(crate) fn names_changed(database: &crate::Database, changed: &[(i64, Vec<Vec<u8>>)]) {
+    let built = OPERATION_NAMES.with(|held| matches!(&*held.borrow(), Some(Some(_))));
+    if !built {
+        return;
+    }
+    let now: Vec<(i64, Option<Vec<u8>>)> = changed
         .iter()
-        .take_while(|(name, _, _)| name.starts_with(prefix))
+        .map(|(id, _)| (*id, database.present_archive_name_of(*id).ok().flatten()))
         .collect();
-    found.sort_by_key(|(_, id, _)| *id);
-    found
-        .into_iter()
-        .map(|(_, _, path)| PathBuf::from(std::ffi::OsString::from_vec(path.clone())))
-        .collect()
+    OPERATION_NAMES.with(|held| {
+        if let Some(Some(index)) = held.borrow_mut().as_mut() {
+            for ((id, before), (_, name)) in changed.iter().zip(now) {
+                for old in before {
+                    index.remove(&(old.clone(), *id));
+                }
+                if let Some(name) = name {
+                    index.insert((name, *id));
+                }
+            }
+        }
+    });
+}
+
+/// The ids of the entries of `index` whose name starts with `prefix`, in
+/// row-id order: what `substr(CAST(file_name_cached AS BLOB), 1, n) = prefix`
+/// selects, byte for byte.
+pub(crate) fn ids_with_prefix(index: &NameIndex, prefix: &[u8]) -> Vec<i64> {
+    let mut ids: Vec<i64> = index
+        .range((prefix.to_vec(), i64::MIN)..)
+        .take_while(|(name, _)| name.starts_with(prefix))
+        .map(|(_, id)| *id)
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// [`crate::Database::present_archive_paths_named_after`] (the present library
-/// files named `<stem>.…`). Inside a scope the library's file names are read
-/// once and every question is a binary search; the answers are those at the
-/// start of the scope, which is right because nothing that renames a file or
-/// changes the library runs inside a scope (the next run builds its own).
-/// Outside a scope it asks the library directly, as before.
+/// files named `<stem>.…`). Inside an operation, or else a scope, the library's
+/// file names are read once and each question is a range lookup; the answers
+/// are those at the start of the operation or scope, kept right across the
+/// batches of an operation by [`names_changed`] (nothing renames a file inside
+/// a scope itself). Outside both it asks the library directly, as before.
 pub(crate) fn present_paths_named_after(
     database: &crate::Database,
     stem: &str,
 ) -> crate::Result<Vec<PathBuf>> {
+    let prefix = format!("{stem}.").into_bytes();
+    let in_operation = OPERATION_NAMES.with(|held| held.borrow().is_some());
+    if in_operation {
+        let ready = OPERATION_NAMES.with(|held| matches!(&*held.borrow(), Some(Some(_))));
+        if !ready {
+            let index = read_name_index(database)?;
+            OPERATION_NAMES.with(|held| *held.borrow_mut() = Some(Some(index)));
+        }
+        let ids = OPERATION_NAMES.with(|held| {
+            held.borrow()
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|index| ids_with_prefix(index, &prefix))
+                .unwrap_or_default()
+        });
+        return database.present_archive_paths_of(&ids);
+    }
     if !active() {
         return database.present_archive_paths_named_after(stem);
     }
     let held = RUN.with(|run| {
         run.borrow()
             .as_ref()
-            .and_then(|run| run.present_names.clone())
+            .map(|run| run.present_names.is_some())
     });
-    let index = match held {
-        Some(index) => index,
-        None => {
-            let mut rows = database.present_archive_names()?;
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-            let index = Rc::new(rows);
-            RUN.with(|run| {
-                if let Some(run) = run.borrow_mut().as_mut() {
-                    run.present_names = Some(index.clone());
-                }
-            });
-            index
-        }
-    };
-    Ok(named_with_prefix(&index, format!("{stem}.").as_bytes()))
+    if held != Some(true) {
+        let index = read_name_index(database)?;
+        RUN.with(|run| {
+            if let Some(run) = run.borrow_mut().as_mut() {
+                run.present_names = Some(index);
+            }
+        });
+    }
+    let ids = RUN.with(|run| {
+        run.borrow()
+            .as_ref()
+            .and_then(|run| run.present_names.as_ref())
+            .map(|index| ids_with_prefix(index, &prefix))
+            .unwrap_or_default()
+    });
+    database.present_archive_paths_of(&ids)
 }

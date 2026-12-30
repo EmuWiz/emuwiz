@@ -9110,3 +9110,57 @@ fn scoped_same_name_lookups_are_not_carried_to_the_next_scope() {
     assert!(next.contains(added.as_ref().unwrap()));
     assert_eq!(ask(), next, "outside a scope it asks the library directly");
 }
+
+/// One Apply keeps one file-name index across its batches: a second batch
+/// sees the first batch's new names without the library being read again, and
+/// a batch that changed nothing (failed and put back) leaves the index
+/// matching the library.
+#[test]
+fn an_operations_name_index_follows_each_batchs_renames() {
+    let (lib, games, _) = three_games();
+    add_named_game(&lib, "Bros.nes");
+    add_named_game(&lib, "Bros. 3.nes");
+    let (b_path, _, b_id) = games[1].clone();
+    let ask = |stem: &str| super::run_cache::present_paths_named_after(&lib.db, stem).unwrap();
+    let files = |paths: Vec<PathBuf>| -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    super::run_cache::with_operation_names(|| {
+        assert_eq!(files(ask("Bros")), ["Bros.nes", "Bros. 3.nes"]);
+        assert_eq!(files(ask("B")), ["B.nes"]);
+        // Batch one renames B to "Bros. 2".
+        let preview = preview_game_rename(&lib.db, &b_path, "Bros. 2", 1, &none()).unwrap();
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        // Until the batch is told, the index is the one read at the start.
+        assert_eq!(files(ask("B")), ["B.nes"], "the list is not read again");
+        super::run_cache::names_changed(
+            &lib.db,
+            &[(b_id, vec![b"B.nes".to_vec(), b"Bros. 2.nes".to_vec()])],
+        );
+        // Batch two's previews see batch one's names, with no rebuild.
+        assert_eq!(files(ask("B")), Vec::<String>::new());
+        assert_eq!(
+            files(ask("Bros")),
+            ["Bros.nes", "Bros. 3.nes", "Bros. 2.nes"]
+        );
+        // A batch that changed nothing: the index still equals the library.
+        super::run_cache::names_changed(
+            &lib.db,
+            &[(b_id, vec![b"Bros. 2.nes".to_vec(), b"Zzz.nes".to_vec()])],
+        );
+        for stem in ["Bros", "B", "Bros. 2", "Bros. 3", "Zzz"] {
+            assert_eq!(
+                ask(stem),
+                lib.db.present_archive_paths_named_after(stem).unwrap(),
+                "stem {stem:?}"
+            );
+        }
+    });
+    // The next operation reads the library afresh.
+    super::run_cache::with_operation_names(|| {
+        assert_eq!(files(ask("Bros. 2")), ["Bros. 2.nes"]);
+    });
+}
