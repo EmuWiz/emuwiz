@@ -3160,7 +3160,7 @@ mod bulk_build_error_tests {
         assert!(said.starts_with(error), "{said}");
         assert!(said.contains("regenerate the plan"), "{said}");
         assert!(said.contains("1 kept their file name"), "{said}");
-        assert_eq!(bulk_build_error(error.to_string(), &[], false), error);
+        assert_eq!(bulk_build_error(error.to_string(), &[], &[], false), error);
     }
 }
 
