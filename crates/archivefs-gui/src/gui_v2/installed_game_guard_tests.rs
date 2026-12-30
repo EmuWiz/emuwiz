@@ -379,3 +379,23 @@ fn toggling_installed_in_browse_play_refreshes_the_list_at_once() {
     app.filter.installed_only = false;
     assert_eq!(app.browse_play_indices().len(), 2);
 }
+
+#[test]
+fn the_artwork_filter_keeps_only_the_games_the_coverage_store_names() {
+    use super::library::Filter;
+    let library = library(Some("PS3"));
+    assert_eq!(
+        titles(&library, &Filter::default()),
+        ["Installed Game", "Ordinary Game"]
+    );
+    let only_ordinary = Filter {
+        artwork_matching: Some(std::sync::Arc::new([ORDINARY].into())),
+        ..Default::default()
+    };
+    assert_eq!(titles(&library, &only_ordinary), ["Ordinary Game"]);
+    let nothing = Filter {
+        artwork_matching: Some(std::sync::Arc::default()),
+        ..Default::default()
+    };
+    assert!(titles(&library, &nothing).is_empty());
+}

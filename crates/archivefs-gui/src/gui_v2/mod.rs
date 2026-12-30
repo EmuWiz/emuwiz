@@ -9,6 +9,7 @@ mod arcade_input_details;
 mod archive_inspector;
 mod archive_unsupported;
 mod artwork;
+mod artwork_coverage;
 mod artwork_fallback;
 mod ask_wizzy;
 mod ask_wizzy_state;

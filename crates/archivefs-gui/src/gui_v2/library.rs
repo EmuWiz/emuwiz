@@ -1575,6 +1575,10 @@ impl Library {
                 (filter.platform.is_empty() || game.platform == filter.platform)
                     && filter.admits_before_check(game)
                     && (!filter.installed_only || game.is_installed_game())
+                    && filter
+                        .artwork_matching
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&game.archive.id))
                     && (!filter.unverified_only || !game.identified)
                     && words.iter().all(|word| game.search.contains(word))
             })
@@ -1739,6 +1743,11 @@ pub(super) struct Filter {
     /// never written.
     #[serde(skip)]
     pub installed_twins: std::sync::Arc<std::collections::HashMap<i64, i64>>,
+    /// Keeps only games this set of ids names, read from the shared artwork
+    /// coverage store on a worker. `None`: no artwork filter. A choice for
+    /// this session: never written.
+    #[serde(skip)]
+    pub artwork_matching: Option<std::sync::Arc<std::collections::HashSet<i64>>>,
     /// Browse order. Saved with the view, so the Library opens as it was
     /// left. The default is not written, so a first-start save is unchanged.
     #[serde(skip_serializing_if = "SortOrder::is_default")]
@@ -1778,6 +1787,7 @@ impl From<SavedFilter> for Filter {
             show_missing: saved.show_missing,
             installed_only: false,
             installed_twins: std::sync::Arc::default(),
+            artwork_matching: None,
             sort: saved.sort,
         }
     }
