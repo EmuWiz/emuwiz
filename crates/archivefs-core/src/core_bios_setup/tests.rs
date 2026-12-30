@@ -194,3 +194,31 @@ fn every_table_row_names_files_and_a_known_system_has_a_row() {
     assert!(system_for("sharp x68000").is_some());
     assert!(system_for("Dreamcast").is_none());
 }
+
+#[test]
+fn a_collection_is_proposed_from_the_mame_rompath_with_a_count_of_known_files() {
+    let lab = lab();
+    put(&lab.bios, "keropi/iplrom.dat", b"a");
+    put(&lab.bios, "quasi88/n88_0.rom", b"b");
+    put(&lab.bios, "readme.txt", b"c");
+    let empty = lab.system.clone();
+    let text = format!(
+        "# comment\nrompath                   {};{}\nrompath_other x\n",
+        empty.display(),
+        lab.bios.display()
+    );
+    let folders = folders_from_mame_ini(&text);
+    assert_eq!(folders, vec![empty, lab.bios.clone()]);
+    let proposal = propose_collection(&folders).unwrap();
+    assert_eq!(proposal.folder, lab.bios);
+    assert_eq!(proposal.recognised, 2);
+}
+
+#[test]
+fn no_proposal_when_no_folder_holds_a_known_file_and_relative_paths_are_ignored() {
+    let lab = lab();
+    put(&lab.bios, "notes.txt", b"x");
+    assert_eq!(propose_collection(std::slice::from_ref(&lab.bios)), None);
+    assert!(folders_from_mame_ini("rompath roms;/abs/path").len() == 1);
+    assert!(folders_from_mame_ini("rompath_x roms").is_empty());
+}

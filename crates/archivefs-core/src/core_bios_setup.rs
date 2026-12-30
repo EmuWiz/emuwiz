@@ -88,6 +88,7 @@ pub const CORE_BIOS: &[CoreBiosSystem] = &[
             file("N88KNJ1.ROM"),
             file("N88KNJ2.ROM"),
             file("N88JISHO.ROM"),
+            file("N88SUB.ROM"),
             file("N80.ROM"),
             file("DISK.ROM"),
             file("FONT.ROM"),
@@ -450,6 +451,93 @@ pub fn undo(journal_file: &Path) -> Result<(usize, usize), String> {
         let _ = fs::remove_file(journal_file);
     }
     Ok((removed, kept))
+}
+
+/// A folder EmuWiz found that looks like the player's BIOS collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub folder: PathBuf,
+    /// How many of the files the cores want it holds (by name).
+    pub recognised: usize,
+}
+
+/// Folders named by a MAME settings file's `rompath` line (the first
+/// `rompath` only; `;` separates folders, and ones that are not absolute are
+/// ignored). Pure text: nothing is read from disk.
+#[must_use]
+pub fn folders_from_mame_ini(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("rompath"))
+        .find(|rest| rest.starts_with(char::is_whitespace))
+        .map(|rest| {
+            rest.trim()
+                .split(';')
+                .map(|folder| PathBuf::from(folder.trim().trim_matches('"')))
+                .filter(|folder| folder.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const MAX_ENTRIES_LOOKED_AT: usize = 20_000;
+
+/// How many distinct BIOS file names from [`CORE_BIOS`] the folder holds,
+/// looking at most [`SEARCH_DEPTH`] folders down and at a bounded number of
+/// entries. Links are not followed.
+#[must_use]
+pub fn recognised_files(folder: &Path) -> usize {
+    use std::collections::BTreeSet;
+    let wanted: BTreeSet<String> = CORE_BIOS
+        .iter()
+        .flat_map(|system| system.files)
+        .flat_map(|f| std::iter::once(f.name).chain(f.also_called.iter().copied()))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut found = BTreeSet::new();
+    let mut level = vec![folder.to_path_buf()];
+    let mut looked = 0;
+    for _ in 0..=SEARCH_DEPTH {
+        let mut next = Vec::new();
+        for dir in &level {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                looked += 1;
+                if looked > MAX_ENTRIES_LOOKED_AT {
+                    return found.len();
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    next.push(entry.path());
+                } else if kind.is_file() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if wanted.contains(&name) {
+                        found.insert(name);
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    found.len()
+}
+
+/// The best folder among `candidates` (the one holding most recognised
+/// files), or `None` when none holds any. Read-only.
+#[must_use]
+pub fn propose_collection(candidates: &[PathBuf]) -> Option<Proposal> {
+    candidates
+        .iter()
+        .filter(|folder| folder.is_dir())
+        .map(|folder| Proposal {
+            folder: folder.clone(),
+            recognised: recognised_files(folder),
+        })
+        .filter(|proposal| proposal.recognised > 0)
+        .max_by_key(|proposal| proposal.recognised)
 }
 
 #[cfg(test)]

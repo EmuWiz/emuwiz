@@ -146,10 +146,13 @@ impl BiosProjectionPageState {
             }
             ui.small("Undo removes only links created by this setup and never removes source BIOS files.");
         }
-        self.core_setup.show(
+        if let Some(folder) = self.core_setup.show(
             ui,
             self.remembered.as_ref().map(|(folder, _)| folder.as_path()),
-        );
+        ) {
+            self.master_root = folder.display().to_string();
+            self.remember(ui.ctx(), Some(folder));
+        }
         let Some(result) = &self.result else {
             ui.separator();
             ui.label("Pick your BIOS folder above to see what is in it. EmuWiz only reads it.");

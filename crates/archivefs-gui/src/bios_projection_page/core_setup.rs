@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 type Previews = Vec<(&'static str, Vec<PlanItem>)>;
 
 enum Answer {
+    Proposal(Option<core_bios_setup::Proposal>),
     Previews(Previews),
     Done(String),
 }
@@ -25,6 +26,24 @@ pub(super) struct CoreSetup {
     previews: Option<Previews>,
     working: Option<Receiver<Answer>>,
     message: Option<String>,
+    /// Looked for once, when no folder is remembered yet.
+    proposal: Option<core_bios_setup::Proposal>,
+    proposal_asked: bool,
+}
+
+/// Worker only: folders MAME already reads ROMs and BIOS from.
+fn mame_folders() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    [
+        home.join(".mame/mame.ini"),
+        home.join(".config/mame/mame.ini"),
+    ]
+    .iter()
+    .filter_map(|file| std::fs::read_to_string(file).ok())
+    .flat_map(|text| core_bios_setup::folders_from_mame_ini(&text))
+    .collect()
 }
 
 fn journal_file() -> Option<PathBuf> {
@@ -53,10 +72,17 @@ impl CoreSetup {
         self.working = Some(receiver);
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, bios_folder: Option<&Path>) {
+    /// Returns the folder the person confirmed as their BIOS collection.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        bios_folder: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let mut chosen = None;
         if let Some(Ok(answer)) = self.working.as_ref().map(Receiver::try_recv) {
             self.working = None;
             match answer {
+                Answer::Proposal(found) => self.proposal = found,
                 Answer::Previews(previews) => self.previews = Some(previews),
                 Answer::Done(text) => {
                     self.message = Some(text);
@@ -67,8 +93,27 @@ impl CoreSetup {
         ui.separator();
         ui.strong("BIOS files for RetroArch cores");
         let Some(bios) = bios_folder.map(Path::to_path_buf) else {
-            ui.small("Pick your BIOS folder above first. EmuWiz then shows what it can set up for RetroArch.");
-            return;
+            if !self.proposal_asked && !cfg!(test) {
+                self.proposal_asked = true;
+                self.start(ui.ctx(), || {
+                    Answer::Proposal(core_bios_setup::propose_collection(&mame_folders()))
+                });
+            }
+            if let Some(found) = &self.proposal {
+                ui.label(format!(
+                    "EmuWiz found a folder that looks like your BIOS collection: {} ({} files \
+                     recognised by name).",
+                    found.folder.display(),
+                    found.recognised
+                ));
+                if ui.button("Use this folder").clicked() {
+                    chosen = Some(found.folder.clone());
+                }
+                ui.small("EmuWiz only reads it. Or pick another folder above.");
+            } else {
+                ui.small("Pick your BIOS folder above first. EmuWiz then shows what it can set up for RetroArch.");
+            }
+            return chosen;
         };
         crate::widgets::folder_picker(ui, "RetroArch system folder", &mut self.destination);
         for dir in self.system_dirs.clone() {
@@ -170,5 +215,6 @@ impl CoreSetup {
         if let Some(message) = &self.message {
             ui.colored_label(egui::Color32::from_rgb(70, 150, 85), message);
         }
+        chosen
     }
 }
