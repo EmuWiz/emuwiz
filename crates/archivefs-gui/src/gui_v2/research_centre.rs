@@ -45,6 +45,8 @@ pub(super) struct Form {
     pub system: String,
     pub mode: String,
     pub chosen_profiles: BTreeSet<String>,
+    /// The model that was ticked for the person because it was the only ready one.
+    pub offered_model: Option<String>,
     pub chosen_games: BTreeSet<i64>,
     pub filter: String,
     /// Same budget for every model in a comparison; empty = each profile's own.
@@ -74,6 +76,7 @@ impl Default for Form {
             system: "megadrive".into(),
             mode: "independent".into(),
             chosen_profiles: BTreeSet::new(),
+            offered_model: None,
             chosen_games: BTreeSet::new(),
             filter: String::new(),
             minutes: String::new(),
@@ -250,6 +253,25 @@ impl App {
     /// Whether an AI model is ready for research, shown at the top of the page: a clear "ready" line, or a card with a button
     /// that opens provider setup. Returns true when that button was pressed.
     fn research_model_state(&mut self, ui: &mut egui::Ui) -> bool {
+        // Exactly one model is ready and none is chosen yet: choose it, so Start works at once.
+        // A person who unticks it is respected: this only runs while nothing is ticked and
+        // the sole ready model has not been offered before.
+        {
+            let r = &mut self.rosetta;
+            let sole: Vec<String> = r
+                .profiles
+                .iter()
+                .filter(|p| p.tools_ok == Some(true) && !p.model.is_empty())
+                .map(|p| p.name.clone())
+                .collect();
+            if let [only] = sole.as_slice()
+                && r.research.chosen_profiles.is_empty()
+                && r.research.offered_model.as_deref() != Some(only.as_str())
+            {
+                r.research.chosen_profiles.insert(only.clone());
+                r.research.offered_model = Some(only.clone());
+            }
+        }
         let r = &self.rosetta;
         let ready: Vec<String> = r
             .profiles
@@ -535,6 +557,9 @@ impl App {
                 cancel.store(true, Ordering::Relaxed);
             }
         } else if !running {
+            if let Some(need) = self.unmet_before_start() {
+                wrapped(ui, need, kit::SMALL);
+            }
             if kit::primary_button(ui, "Start research").clicked() {
                 self.start_research(ctx);
             }
@@ -545,11 +570,43 @@ impl App {
                 _ => self.rosetta.stop(ctx),
             }
         }
+        // What the last clicks said: refusals, helper errors and "Research started" were kept
+        // but never drawn here (they only show under Settings > AI Providers).
+        for note in self.rosetta.notes.iter().rev().take(3).rev() {
+            wrapped(ui, note.as_str(), kit::SMALL);
+        }
         wrapped(
             ui,
             "Research uses disposable copies of your game files; your originals, saves and settings are never touched. Anything found is saved turned off, for you to try.",
             kit::SMALL,
         );
+    }
+
+    /// What Start is still missing, in plain words, or `None` when it can go.
+    fn unmet_before_start(&self) -> Option<String> {
+        let r = &self.rosetta;
+        let system = r.research.system.as_str();
+        let ticked = self
+            .library
+            .games
+            .iter()
+            .filter(|g| r.research.chosen_games.contains(&g.archive.id))
+            .filter(|g| {
+                research_system_of(g) == Some(system)
+                    || archived_research_system_of(g) == Some(system)
+            })
+            .count()
+            + r.research.manual.len();
+        if ticked == 0 {
+            return Some("Before you start: tick at least one game of this system above.".into());
+        }
+        if r.research.mode != "documented" && r.research.chosen_profiles.is_empty() {
+            return Some(
+                "Before you start: choose an AI model above, or switch to \"Previously documented discoveries\", which needs none."
+                    .into(),
+            );
+        }
+        None
     }
 
     pub(super) fn start_research(&mut self, ctx: &egui::Context) {
