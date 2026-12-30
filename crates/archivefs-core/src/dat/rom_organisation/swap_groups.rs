@@ -508,6 +508,10 @@ fn one_batch(
     group: &RenameGroup,
 ) -> Result<String, String> {
     let began = std::time::Instant::now();
+    let _ = (
+        super::run_cache::take_reads(),
+        super::game_rename::take_preview_times(),
+    );
     // One scope for the whole batch's previews: the library folders, each
     // folder's listing and sidecar texts, the History journals and the save
     // folders are read once for the batch, not once per move. Nothing is
@@ -536,6 +540,7 @@ fn one_batch(
     };
     let previewed = began.elapsed();
     let times = super::game_rename::take_preview_times();
+    let reads = super::run_cache::take_reads();
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
     let made = apply_game_rename_batch_in_group(
@@ -566,6 +571,16 @@ fn one_batch(
         times[3],
         times[4],
         times[5]
+    );
+    log::info!(
+        "swap rename step {} of {}: disk and library reads for {} moves' previews (library folder lists {}, folder listings {}, sidecar folders {}, journal folders {})",
+        group.step,
+        group.of,
+        hops.len(),
+        reads[0],
+        reads[1],
+        reads[2],
+        reads[3]
     );
     made
 }
