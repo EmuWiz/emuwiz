@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::bounded_paths::Storage;
-use crate::catalogue_health::{FolderState, SourceRootBinding};
+use crate::catalogue_health::{FolderState, SourceRootBinding, own_filesystem_id};
 use crate::source_availability::{Availability, ProbeResult};
 
 /// Where a game's file stands, in the eight states the owner named.
@@ -299,9 +299,14 @@ pub(crate) fn look_for_all(
         }
         Ok(_) => return all(StorageState::Offline),
         Err(error) => match (Storage::from_error(&error), recorded) {
-            // The folder itself was deleted: its drive may still be there.
-            (Storage::Missing, Some(_)) => None,
-            (Storage::Missing, None) => return all(StorageState::Offline),
+            // The folder itself was deleted: its drive may still be there, if
+            // that drive can be told from another one connected in its place.
+            (Storage::Missing, Some(recorded))
+                if own_filesystem_id(recorded.device, &recorded.filesystem_id) =>
+            {
+                None
+            }
+            (Storage::Missing, _) => return all(StorageState::Offline),
             (storage, _) => return all(no_answer(storage)),
         },
     };
@@ -633,6 +638,17 @@ mod tests {
         assert_eq!(deleted.states, [StorageState::Missing]);
         let away = states(&root, Some(&other), false, &["a/b"]);
         assert_eq!(away.states, [StorageState::Offline]);
+        // A drive numbered only by its device: another of its kind in the same
+        // place has the same number, so nothing is proven.
+        let number = crate::catalogue_health::device_number_as_filesystem_id(recorded.device);
+        let halves = [number as u32, (number >> 32) as u32].map(u32::to_ne_bytes);
+        let numbered = SourceRootBinding {
+            filesystem_id: halves.concat(),
+            ..recorded.clone()
+        };
+        assert_eq!(numbered.same_filesystem(&numbered), Some(true));
+        let swapped = states(&root, Some(&numbered), false, &["a/b"]);
+        assert_eq!(swapped.states, [StorageState::Offline]);
         let unknown = states(&root, None, false, &["a/b"]);
         assert_eq!(unknown.states, [StorageState::Offline]);
     }
