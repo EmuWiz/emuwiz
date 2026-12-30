@@ -492,11 +492,17 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // two `SELECT COUNT(*) FROM archives` that make a reader hold the library, and one
     // `SELECT display_name FROM archives WHERE id = ?1` that reads a name back by id.
     // Test code only; none plans a change to any game.
-    ("database.rs", 43),
+    // 44th: test code only, a scratch library set back to an earlier version's Xbox filing.
+    ("database.rs", 44),
     ("database/amiga_adf_identity.rs", 1),
+    // The missing files of one scanned source folder, read only; no installed game is in one.
+    ("database/arrivals.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),
     ("database/bounded_import.rs", 1),
+    // Records filed as Amiga disks by their own header; an installed game is none. Only the
+    // system filed for them changes.
+    ("database/cd32_installs.rs", 1),
     // 4th: `games_found_in`, read-only: which listed games are in the folder as it is now;
     // installed games excluded.
     ("database/catalogue_health.rs", 4),
@@ -517,7 +523,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/discovery_import.rs", 4),
     // Two more, by archive id only: the re-check at apply of a file listed twice inside a game
     // folder, reading that row and its folder's row again before anything is taken off.
-    ("database/forget_missing.rs", 9),
+    // Two more: the records a clean-up must keep, which names every installed game as one of
+    // them; and one record's own path, by its id.
+    ("database/forget_missing.rs", 11),
     // Folder clean-up reads, read only: every record id (narrowing Forget's own plan, which
     // decides what an installed game may be), records by id, and the records a scan added and
     // those sharing their file name or at an old place (they feed the relocation rows, where
@@ -553,11 +561,16 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // record's names by its own id, and the update that writes it looks up the record's source
     // folder and path by id inside the same statement. Neither selects a set of rows, so
     // neither can plan a change to an installed game.
-    ("database/combine_records.rs", 14),
+    // 15th: read only, inside the transaction: whether another present file has the contents of
+    // a game to combine; installed games excluded.
+    ("database/combine_records.rs", 15),
     // Read-only by id: names the path of the record a kept result belonged to, as a line of
     // the history row written before a relink moves the result to another list; it selects no
     // set of library rows and plans no change to any game.
-    ("database/dat_relink.rs", 1),
+    // 2nd: the same line, by the same id, for a result kept because its entry is unchanged.
+    ("database/dat_relink.rs", 2),
+    // `archive_kind = 'zip'` only, and only the system filed for them changes.
+    ("database/disc_layout.rs", 1),
     // Read-only: the count of games per system for the Catalogues page, and the file names of
     // one system's games (to learn which file formats the person owns); neither plans a change.
     ("database/library_platforms.rs", 2),
@@ -570,6 +583,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/system_choices.rs", 1),
     ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
+    // Read only, inside the transaction that removes: which records still hold nothing.
+    // Installed games excluded.
+    ("library_cleanup/empty_records.rs", 1),
 ];
 
 fn count_row_selections(folder: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {

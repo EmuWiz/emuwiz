@@ -134,6 +134,9 @@ pub struct FolderRow {
     pub moved_to: Option<PathBuf>,
     /// Out-of-date records of this folder.
     pub records: usize,
+    /// Of `records`: games the library has now, listed here only because
+    /// their storage gave no clear answer just now. No old records.
+    pub current: usize,
     /// Rows that go into the receipt with the retired records.
     pub retired_with_them: RelatedRows,
     pub kept: Vec<KeptRecord>,
@@ -196,6 +199,11 @@ pub struct FolderList {
     /// Of the old records that are no proven move, those kept for what they
     /// are: something is on them, or they are the only trace of a game.
     pub preserved: usize,
+    /// Moves only the checksums of an earlier RomM import show, with the old
+    /// record's folder. Combined only with `use_romm`.
+    pub(super) romm: Vec<(PathBuf, Pair)>,
+    /// The person chose to combine those too. Off in every new list.
+    pub use_romm: bool,
     /// Library folders that are not there now (their drive may be away).
     pub not_there: Vec<PathBuf>,
     /// Empty folders where a drive is mounted when it is connected (the
@@ -229,6 +237,11 @@ pub struct FolderTotals {
 }
 
 impl FolderList {
+    /// How many moves only RomM's checksums show ([`FolderList::use_romm`]).
+    pub fn romm_moves(&self) -> usize {
+        self.romm.len()
+    }
+
     pub fn totals(&self, chosen: &BTreeSet<String>) -> FolderTotals {
         let mut totals = FolderTotals::default();
         for row in self
@@ -275,13 +288,16 @@ pub struct EverythingTotals {
     /// Empty folders games left (only when they are asked for).
     pub empty_folders: usize,
     /// Every other old record: left exactly as it is. It is the sum of
-    /// `preserved`, `waiting` and `uncertain`.
+    /// `preserved`, `waiting`, `romm_waiting` and `uncertain`.
     pub stays: usize,
     /// Of `stays`: something is on the record, or it is the only trace of a
     /// game.
     pub preserved: usize,
     /// Of `stays`: holds nothing, but its folder was not chosen.
     pub waiting: usize,
+    /// Of `stays`: RomM's checksums show where the game is now, and the person
+    /// did not choose to use them.
+    pub romm_waiting: usize,
     /// Of `stays`: it is not certain enough what became of it.
     pub uncertain: usize,
     /// Of `stays`: the contents are here more than once, as copies.
@@ -313,19 +329,25 @@ impl FolderList {
             copies: self.copies,
             ..EverythingTotals::default()
         };
-        totals.stays = self.kept.total().saturating_sub(totals.retire);
+        if self.use_romm {
+            totals.combine = self.romm.len();
+            totals.proofs.romm = self.romm.len();
+        } else {
+            totals.romm_waiting = self.romm.len();
+        }
+        totals.stays = (self.kept.total() + totals.romm_waiting).saturating_sub(totals.retire);
         let offered: usize = self.empty_records.groups.iter().map(|g| g.count()).sum();
         totals.waiting = offered - totals.retire;
         totals.preserved = self.preserved;
         totals.uncertain = totals
             .stays
-            .saturating_sub(totals.waiting + totals.preserved);
+            .saturating_sub(totals.waiting + totals.preserved + totals.romm_waiting);
         for row in &self.rows {
             if matches!(row.kind, FolderKind::NotConnected(_)) {
-                totals.not_connected += row.records;
+                totals.not_connected += row.records - row.current;
             }
             if row.kind == FolderKind::DriveBusy {
-                totals.drive_busy += row.records;
+                totals.drive_busy += row.records - row.current;
             }
             if !row.eligible() {
                 continue;
@@ -423,6 +445,7 @@ fn folder_list_with(
         empty_records,
         copies,
         preserved,
+        romm,
         plan: _,
     } = record_rows(db, gate, places, &follow)?;
     let records_took = started.elapsed();
@@ -500,6 +523,7 @@ fn folder_list_with(
             kind,
             moved_to: None,
             records: 0,
+            current: 0,
             retired_with_them: RelatedRows::default(),
             kept: Vec::new(),
             retired_possible_moves: 0,
@@ -520,6 +544,8 @@ fn folder_list_with(
         empty_records,
         copies,
         preserved,
+        romm,
+        use_romm: false,
         not_there,
         drive_places,
         stopped: found.stopped,
@@ -575,7 +601,7 @@ fn record_rows(
     places: &Places,
     follow: &super::Follow,
 ) -> Result<Records> {
-    let looked = super::classified(db, gate, None, None, follow)?;
+    let looked = super::classified(db, gate, None, true, None, follow)?;
     let combine = proven_pairs(db, &looked)?;
     let combined: HashMap<i64, Pair> = combine.iter().map(|pair| (pair.old, *pair)).collect();
     let all = db.all_record_ids()?;
@@ -634,7 +660,9 @@ fn record_rows(
         folder: PathBuf,
         removed: bool,
         records: usize,
+        current: usize,
         combine: Vec<Pair>,
+        romm: Vec<Pair>,
         retire: Vec<i64>,
         review: BTreeSet<i64>,
         retired_possible_moves: usize,
@@ -670,8 +698,13 @@ fn record_rows(
                 ..Group::default()
             });
         group.records += 1;
+        group.current += usize::from(!removed && entry.historical_missing_at.is_none());
         if let Some(pair) = combined.get(&entry.archive_id) {
-            group.combine.push(*pair);
+            if pair.basis == super::relocation::Basis::SameContentsByRomm {
+                group.romm.push(*pair);
+            } else {
+                group.combine.push(*pair);
+            }
             if let Some(to) = twin_paths.get(&entry.archive_id).and_then(|p| p.parent()) {
                 *group.to.entry(to.to_path_buf()).or_default() += 1;
             }
@@ -743,8 +776,12 @@ fn record_rows(
             }),
         }
     }
-    let mut rows = Vec::new();
+    let (mut rows, mut romm) = (Vec::new(), Vec::new());
     for ((source, _), group) in groups {
+        // By the same rule as the row: storage that is away shows nothing.
+        if group.unavailable.is_none() && !group.incomplete {
+            romm.extend(group.romm.iter().map(|pair| (group.folder.clone(), *pair)));
+        }
         if group.combine.is_empty() && group.retire.is_empty() && group.unavailable.is_none() {
             // Nothing out of date that a clean-up could change, and nothing
             // away: a folder of kept records only is Missing review's work.
@@ -802,6 +839,7 @@ fn record_rows(
             kind,
             moved_to,
             records: group.records,
+            current: group.current,
             retired_with_them: group.retired_with_them,
             kept: group.kept,
             retired_possible_moves: group.retired_possible_moves,
@@ -819,6 +857,7 @@ fn record_rows(
         .iter()
         .filter(|row| row.eligible())
         .flat_map(|row| row.combine.iter().map(|pair| pair.old))
+        .chain(romm.iter().map(|(_, pair): &(PathBuf, Pair)| pair.old))
         .collect();
     let kept = super::kept_reasons::count(db, &looked.rows, &looked.active, &settled)?;
     // What is gone is offered when it holds nothing and is not the only
@@ -878,6 +917,7 @@ fn record_rows(
         empty_records,
         copies: looked.copies.len(),
         preserved,
+        romm,
         plan,
     })
 }
@@ -889,6 +929,7 @@ struct Records {
     empty_records: EmptyRecords,
     copies: usize,
     preserved: usize,
+    romm: Vec<(PathBuf, Pair)>,
     /// What retiring every one of the records would do.
     plan: crate::catalogue_health::ForgetMissingPlan,
 }
@@ -1009,9 +1050,12 @@ pub fn clean_up_folders(
 
 /// "Clean Up Everything": one run over the whole of `list`
 /// ([`FolderList::everything`] counts it). Proven moves are combined, the old
-/// records that hold nothing are retired for the folders in `old`
+/// records that hold nothing are retired for the folders in `old`: those the
+/// person ticked, which for a folder whose drive was never recorded is their
+/// word that no drive is missing
 /// ([`EmptyRecords`] says which qualify) and, with `empty_folders`, the empty
-/// folders games left are removed. A match by name, size and date is never a
+/// folders games left are removed. Moves only RomM's checksums show are
+/// combined when the person chose that ([`FolderList::use_romm`]). A match by name, size and date is never a
 /// proof here. Everything else stays: a record with anything of its own, the
 /// only trace of a game or of a version of it, and every record whose storage cannot be judged.
 /// One backup, one receipt and so one History entry, and
@@ -1034,12 +1078,15 @@ pub fn clean_up_everything(
                 .into(),
         )
     };
-    let proven = |rows: &[FolderRow]| -> Vec<Pair> {
+    let proven = |rows: &[FolderRow], romm: &[(PathBuf, Pair)]| -> Vec<Pair> {
         let mut pairs: Vec<Pair> = rows
             .iter()
             .filter(|row| row.eligible())
             .flat_map(|row| row.combine.iter().copied())
             .collect();
+        if list.use_romm {
+            pairs.extend(romm.iter().map(|(_, pair)| *pair));
+        }
         pairs.sort_by_key(|pair| (pair.old, pair.twin));
         pairs
     };
@@ -1047,7 +1094,7 @@ pub fn clean_up_everything(
         let chosen = |group: &&super::empty_records::EmptyGroup| old.contains(&group.folder);
         records.groups.iter().filter(chosen).cloned().collect()
     };
-    let (mut combine, retire) = (proven(&list.rows), picked(&list.empty_records));
+    let (mut combine, retire) = (proven(&list.rows, &list.romm), picked(&list.empty_records));
     let empty: Vec<EmptyFolder> = list
         .rows
         .iter()
@@ -1067,6 +1114,9 @@ pub fn clean_up_everything(
             .filter(|row| row.eligible() && !row.combine.is_empty())
             .map(|row| row.folder.clone()),
     );
+    if list.use_romm {
+        folders.extend(list.romm.iter().map(|(folder, _)| folder.clone()));
+    }
     let (mut plan, mut left) = (None, 0);
     if !(combine.is_empty() && retire.is_empty()) {
         let again = look_again(db, gate, places, progress, cancel)?;
@@ -1075,7 +1125,7 @@ pub fn clean_up_everything(
         };
         let shown = (combine.len(), ids(&retire));
         // Only what was shown and still holds; nothing new is added.
-        let still = proven(&again.rows);
+        let still = proven(&again.rows, &again.romm);
         combine.retain(|pair| still.contains(pair));
         let hold: Vec<i64> = ids(&picked(&again.empty_records))
             .intersection(&shown.1)
@@ -1098,6 +1148,7 @@ pub fn clean_up_everything(
     }
     run_parts(
         db,
+        gate,
         places,
         folders.into_iter().collect(),
         combine,
@@ -1109,7 +1160,7 @@ pub fn clean_up_everything(
         cancel,
     )
     .map(|done| FolderCleanup {
-        changed: left,
+        changed: left + done.changed,
         ..done
     })
 }
@@ -1186,6 +1237,7 @@ fn clean_up_rows(
     let folders = picked.iter().map(|row| row.folder.clone()).collect();
     run_parts(
         db,
+        gate,
         places,
         folders,
         combine,
@@ -1204,9 +1256,10 @@ fn clean_up_rows(
 #[allow(clippy::too_many_arguments)]
 fn run_parts(
     db: &mut Database,
+    gate: &PathGate,
     places: &Places,
     folders: Vec<PathBuf>,
-    combine: Vec<Pair>,
+    mut combine: Vec<Pair>,
     retire_plan: Option<crate::catalogue_health::ForgetMissingPlan>,
     empty: Vec<EmptyFolder>,
     automatic: bool,
@@ -1234,6 +1287,14 @@ fn run_parts(
     } else {
         None
     };
+    let shown = combine.len();
+    // The safe copy of a large library takes a while: an old file that came
+    // back meanwhile, or whose drive went, is no move any more.
+    let mut came_back = 0;
+    if backup.is_some() && !combine.is_empty() {
+        combine = super::still_gone(db, gate, combine)?;
+        came_back = shown - combine.len();
+    }
     let id = empty_folders::new_removal_id();
     let name = db
         .path()
@@ -1268,7 +1329,7 @@ fn run_parts(
         combined: 0,
         retired: 0,
         not_checked: 0,
-        changed: 0,
+        changed: came_back,
         folders_removed: 0,
         folders_left: Vec::new(),
         stopped: None,
@@ -1293,12 +1354,25 @@ fn run_parts(
             None => db.combine_records_part_of(&combine, &id, &mut step, cancel)?,
         };
         done.combined = result.combined;
+        done.changed += result.changed;
+        if done.combined == 0 && result.failed.is_none() && !result.cancelled {
+            // Every one of them changed meanwhile: there is nothing to undo.
+            receipt.combine = None;
+            if retire_plan.is_none() && empty.is_empty() {
+                let _ = fs::remove_file(&receipt_path);
+                return Err(ArchiveFsError::Config(
+                    "The library changed since you looked. Nothing was changed; look again.".into(),
+                ));
+            }
+        }
         let state = if result.combined == total {
             PartState::Done
         } else {
             PartState::Partly
         };
-        receipt.combine = Some((state, Some(result.receipt_path.clone()), result.combined));
+        if receipt.combine.is_some() {
+            receipt.combine = Some((state, Some(result.receipt_path.clone()), result.combined));
+        }
         write_receipt(&receipt_path, &receipt)?;
         if let Some(why) = result.failed {
             stop(&mut receipt, &mut done, why)?;
@@ -1327,26 +1401,32 @@ fn run_parts(
             total: retiring,
             step: "Removing old records (kept in the receipt for Undo)",
         });
-        // Combining changed the library, so the plan made before it is out
-        // of date: plan the very same records again, and go on only if that
-        // removes exactly them (anything else: nothing is removed).
-        if done.combined > 0 {
-            let chosen: Vec<i64> = plan.removable().map(|e| e.archive_id).collect();
+        // The plan was made before the safe copy, and combining changed the
+        // library: the very same records are planned again.
+        if everything || done.combined > 0 {
+            let removes = |plan: &crate::catalogue_health::ForgetMissingPlan| -> Vec<_> {
+                let rows = plan.removable();
+                rows.map(|e| (e.archive_id, e.removes.clone())).collect()
+            };
+            let before = removes(&plan);
+            let chosen: Vec<i64> = before.iter().map(|(id, _)| *id).collect();
             let again = db
                 .preview_retire_chosen_records(&places.library_roots, &chosen)
                 .map_err(|e| e.to_string())
                 .and_then(|again| {
-                    let same = again
-                        .removable()
-                        .map(|e| e.archive_id)
-                        .collect::<BTreeSet<_>>()
-                        == chosen.iter().copied().collect();
-                    same.then_some(again).ok_or_else(|| {
-                        "the library changed while combining; look again".to_string()
-                    })
+                    // Of old records with nothing on them, those that changed
+                    // are left out one by one; anything else only as shown.
+                    (everything || removes(&again) == before)
+                        .then_some(again)
+                        .ok_or_else(|| {
+                            "the library changed while combining; look again".to_string()
+                        })
                 });
             match again {
-                Ok(again) => plan = again,
+                Ok(again) => {
+                    done.changed += before.len() - again.removable().count();
+                    plan = again;
+                }
                 Err(why) => {
                     stop(
                         &mut receipt,
@@ -1357,7 +1437,17 @@ fn run_parts(
                 }
             }
         }
-        match db.apply_forget_confirmed_missing(&plan) {
+        let retired = if everything {
+            db.retire_still_empty(&plan)
+        } else {
+            db.apply_forget_confirmed_missing(&plan)
+                .map(|result| (result, 0))
+        };
+        let retired = retired.map(|(result, changed)| {
+            done.changed += changed;
+            result
+        });
+        match retired {
             Ok(result) if result.receipt_path.is_none() && !result.not_checked.is_empty() => {
                 done.not_checked = result.not_checked.len();
                 stop(
@@ -1368,6 +1458,11 @@ fn run_parts(
                         .into(),
                 )?;
                 return Ok(done);
+            }
+            Ok(result) if result.receipt_path.is_none() => {
+                // All of them changed: they stay, and there is nothing to undo.
+                receipt.retire = None;
+                write_receipt(&receipt_path, &receipt)?;
             }
             Ok(result) => {
                 done.retired = result.forgotten;
@@ -1493,6 +1588,7 @@ pub fn reconcile_proven_moves_after_scan(
     }
     run_parts(
         db,
+        gate,
         places,
         folders.into_iter().collect(),
         kept,

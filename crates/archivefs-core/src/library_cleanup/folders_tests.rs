@@ -276,6 +276,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             stays: 5,
             preserved: totals.preserved,
             waiting: totals.waiting,
+            romm_waiting: 0,
             uncertain: totals.uncertain,
             copies: 0,
             not_connected: 0,
@@ -526,13 +527,18 @@ fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
         ..lib.places.clone()
     };
     let list = folder_list_everywhere(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
-    assert_eq!(list.everything(true, &BTreeSet::new()).not_connected, 1);
+    // Its game is one the library has now, so it is no old record; that the
+    // folder is away is still said.
+    assert_eq!(list.everything(true, &BTreeSet::new()).not_connected, 0);
+    assert_eq!(list.not_there, [other.clone()]);
     let away: Vec<&FolderRow> = list
         .rows
         .iter()
         .filter(|row| row.folder.starts_with(&other))
         .collect();
     assert!(!away.is_empty(), "the away folder is shown: {list:#?}");
+    let games = |count: fn(&FolderRow) -> usize| away.iter().map(|row| count(row)).sum::<usize>();
+    assert_eq!((games(|row| row.records), games(|row| row.current)), (1, 1));
     for row in &away {
         assert!(!row.eligible(), "{row:?}");
         assert!(row.kind != FolderKind::Gone && row.kind != FolderKind::GamesMissing);

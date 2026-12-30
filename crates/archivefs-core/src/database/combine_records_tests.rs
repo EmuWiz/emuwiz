@@ -179,7 +179,7 @@ fn combining_carries_the_old_records_data_to_the_twin_and_undo_restores_exactly(
 }
 
 #[test]
-fn a_stored_checksum_that_differs_blocks_the_pair_and_changes_nothing() {
+fn a_stored_checksum_that_differs_leaves_the_pair_as_it_is() {
     let (_dir, mut db, pairs, _path) = moved_library();
     db.connection
         .execute(
@@ -195,18 +195,20 @@ fn a_stored_checksum_that_differs_blocks_the_pair_and_changes_nothing() {
         .unwrap();
     let before = count(&db, "SELECT count(*) FROM archives");
     let cancel = AtomicBool::new(false);
-    let err = db
+    let result = db
         .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("different stored checksums"),
-        "{err}"
-    );
+        .unwrap();
+    // That pair is left and counted; the two others go on.
+    assert_eq!((result.combined, result.changed), (2, 1));
+    let left = format!("SELECT count(*) FROM archives WHERE id={}", pairs[0].old);
+    assert_eq!(count(&db, &left), 1);
+    db.undo_combine_records(&result.receipt_path, &cancel)
+        .unwrap();
     assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
 }
 
 #[test]
-fn a_failure_after_earlier_chunks_returns_the_receipt_so_undo_stays_possible() {
+fn a_pair_that_changed_is_left_out_of_the_receipt_and_undo_stays_possible() {
     let (_dir, mut db, mut pairs, _path) = moved_library();
     let other = pairs[1].twin;
     pairs[2].twin = other; // the third pair no longer holds
@@ -222,8 +224,8 @@ fn a_failure_after_earlier_chunks_returns_the_receipt_so_undo_stays_possible() {
             1,
         )
         .unwrap();
-    assert_eq!(result.combined, 2);
-    assert!(result.failed.as_deref().unwrap().contains("Stopped early"));
+    assert_eq!((result.combined, result.changed), (2, 1));
+    assert_eq!(result.failed, None);
     assert_eq!(count(&db, "SELECT count(*) FROM archives"), before - 2);
     assert_eq!(
         db.undo_combine_records(&result.receipt_path, &cancel)
@@ -278,6 +280,71 @@ fn undo_finds_the_copies_even_if_the_receipt_was_never_updated_after_the_commit(
     assert_eq!(meta_of(&db, pairs[0].old).as_deref(), Some("old"));
 }
 
+/// The look before the backup found one present copy. A scan during the backup
+/// adds a second one: the game did not simply move, so that pair is left and
+/// counted, the others go on, and Undo puts back exactly what was combined.
+#[test]
+fn a_second_copy_that_appears_before_the_write_leaves_its_pair_alone() {
+    let (_dir, mut db, mut pairs, _path) = moved_library();
+    for (n, pair) in pairs.iter_mut().enumerate() {
+        pair.basis = Basis::SameChecksum;
+        for id in [pair.old, pair.twin] {
+            db.connection
+                .execute(
+                    "UPDATE archives SET archive_hash=?2 WHERE id=?1",
+                    rusqlite::params![id, (n + 1).to_string().repeat(64)],
+                )
+                .unwrap();
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    // With one copy each, all of them hold.
+    let all = db
+        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap();
+    assert_eq!((all.combined, all.changed), (3, 0));
+    db.undo_combine_records(&all.receipt_path, &cancel).unwrap();
+    fs::remove_file(&all.receipt_path).unwrap();
+    let before = count(&db, "SELECT count(*) FROM archives");
+
+    // One pair to a transaction, and the second copy comes from another
+    // program after the first pair was written: the later look sees it.
+    let path = db.path().to_path_buf();
+    let hash = "3".repeat(64);
+    let result = db
+        .combine_records_in_chunks(
+            &pairs,
+            Some(Path::new("b")),
+            None,
+            &mut |done, _| {
+                if done == 1 {
+                    let other = rusqlite::Connection::open(&path).unwrap();
+                    // Any present record of other contents becomes a copy.
+                    let twin_of_another = pairs[0].twin;
+                    other
+                        .execute(
+                            "UPDATE archives SET archive_hash=?2 WHERE id=?1",
+                            rusqlite::params![twin_of_another, hash],
+                        )
+                        .unwrap();
+                }
+            },
+            &cancel,
+            1,
+        )
+        .unwrap();
+    assert_eq!((result.combined, result.changed), (2, 1));
+    assert_eq!(result.failed, None);
+    let left = format!("SELECT count(*) FROM archives WHERE id={}", pairs[2].old);
+    assert_eq!(count(&db, &left), 1, "both records stay");
+    assert_eq!(
+        db.undo_combine_records(&result.receipt_path, &cancel)
+            .unwrap(),
+        2
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
+}
+
 #[test]
 fn a_receipt_that_names_another_table_is_refused() {
     let (_dir, mut db, pairs, _path) = moved_library();
@@ -297,17 +364,18 @@ fn a_receipt_that_names_another_table_is_refused() {
 }
 
 #[test]
-fn a_pair_that_no_longer_holds_changes_nothing() {
+fn when_no_pair_holds_nothing_changes_and_no_receipt_is_left() {
     let (_dir, mut db, mut pairs, _path) = moved_library();
     // Pair the first old record with a twin of another name.
     let other = pairs[1].twin;
     pairs[0].twin = other;
     let before = count(&db, "SELECT count(*) FROM archives");
     let cancel = AtomicBool::new(false);
-    let err = db
-        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
-        .unwrap_err();
-    assert!(err.to_string().contains("preview again"), "{err}");
+    let result = db
+        .combine_records(&pairs[..1], Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap();
+    assert_eq!((result.combined, result.changed), (0, 1));
+    assert!(!result.receipt_path.exists());
     assert_eq!(count(&db, "SELECT count(*) FROM archives"), before);
 }
 
@@ -403,4 +471,26 @@ fn combining_a_moved_game_keeps_the_title_the_person_gave_it_and_undo_restores_b
     assert_eq!(title_of(&db, quest_twin), derived);
     assert_eq!(title_of(&db, other), "Old Other");
     assert_eq!(title_of(&db, other_twin), "New Other");
+}
+
+/// A present file of that size with no checksum may be a second copy.
+#[test]
+fn a_file_of_the_same_size_without_a_checksum_leaves_the_pairs_by_contents_alone() {
+    let (_dir, mut db, mut pairs, _path) = moved_library();
+    for (n, pair) in pairs.iter_mut().enumerate().skip(1) {
+        pair.basis = Basis::SameChecksum;
+        for id in [pair.old, pair.twin] {
+            db.connection
+                .execute(
+                    "UPDATE archives SET archive_hash=?2 WHERE id=?1",
+                    rusqlite::params![id, n.to_string().repeat(64)],
+                )
+                .unwrap();
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    let result = db
+        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap();
+    assert_eq!((result.combined, result.changed), (1, 2));
 }

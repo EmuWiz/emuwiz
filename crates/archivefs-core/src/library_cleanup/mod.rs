@@ -338,8 +338,9 @@ pub fn summarize_library_cleanup(
     );
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
+    // RomM's checksums show no move here: following them is the person's own
+    // choice in Clean Up Everything. They still tell copies apart.
     let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, &active, None);
-    romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
     one_copy::keep_single_copies(db, &rows, &active, &read, false, &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     mark("old places", &mut since);
@@ -594,6 +595,31 @@ fn drop_unproven_old_places(
     Ok(())
 }
 
+/// The pairs whose old file is still seen to be gone.
+fn still_gone(
+    db: &Database,
+    gate: &PathGate,
+    pairs: Vec<crate::database::combine_records::CombinePair>,
+) -> Result<Vec<crate::database::combine_records::CombinePair>> {
+    let ids: Vec<i64> = pairs.iter().map(|pair| pair.old).collect();
+    let (rows, active, roots) = relocation::load_rows_by_id(db, &ids)?;
+    let clear = pairs.iter().map(|pair| relocation::Match {
+        old: pair.old,
+        twin: pair.twin,
+        basis: pair.basis,
+    });
+    let mut found = relocation::Relocation {
+        clear: clear.collect(),
+        ..Default::default()
+    };
+    drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
+    let gone: std::collections::HashSet<i64> = found.clear.iter().map(|m| m.old).collect();
+    Ok(pairs
+        .into_iter()
+        .filter(|pair| gone.contains(&pair.old))
+        .collect())
+}
+
 fn pair_of(found: &relocation::Match) -> crate::database::combine_records::CombinePair {
     crate::database::combine_records::CombinePair {
         old: found.old,
@@ -635,7 +661,7 @@ fn pairs_among(
         ));
     }
     let never = AtomicBool::new(false);
-    let looked = classified(db, gate, only, None, &Follow::new(&never, &|_| {}))?;
+    let looked = classified(db, gate, only, false, None, &Follow::new(&never, &|_| {}))?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         looked.rows.iter().map(|row| (row.id, row)).collect();
     let wanted_checked = group == CleanupGroup::RelocatedClear;
@@ -674,11 +700,14 @@ struct Classified {
 }
 
 /// Every match among the records (or the given ones), proven or probable.
-/// `more`: checksums to count as well, for a preview.
+/// `follow_romm`: also the moves only RomM's checksums show, which are never
+/// combined unless the person chose it. `more`: checksums to count as well,
+/// for a preview.
 fn classified(
     db: &Database,
     gate: &PathGate,
     only: Option<&[i64]>,
+    follow_romm: bool,
     more: Option<&crate::identity_source::earlier_checksums::KeptFile>,
     follow: &Follow,
 ) -> Result<Classified> {
@@ -698,7 +727,9 @@ fn classified(
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     follow.at("Comparing the checksums RomM read", 0, 0)?;
     let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, &active, more);
-    romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
+    if follow_romm {
+        romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
+    }
     let copies =
         one_copy::keep_single_copies(db, &rows, &active, &read, only.is_some(), &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
@@ -809,6 +840,11 @@ pub fn apply_cleanup(
         },
         cancel,
     )?;
+    if result.combined == 0 && result.changed > 0 {
+        return Err(ArchiveFsError::Config(
+            "The library changed since you looked. Nothing was changed; look again.".into(),
+        ));
+    }
     // A failure or a cancel after some chunks still returns the receipt, so
     // what was done can be undone.
     let stopped = result.failed.clone().or_else(|| {

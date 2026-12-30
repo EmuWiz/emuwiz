@@ -371,22 +371,33 @@ fn everything_at_once_has_one_backup_and_one_undo() {
     let mut lib = library();
     let folder = lib.root.join("identity/romm/earlier-checksums");
     fs::create_dir_all(&folder).unwrap();
-    let read = |place: &str| {
+    let read = |place: &str, number: usize| {
+        let name = format!("game {number}.zip");
         serde_json::json!({
-            "path": lib.root.join("games").join(place).join("game 0.zip"),
-            "size_bytes": 6, "sha1": "1".repeat(40)
+            "path": lib.root.join("games").join(place).join(name),
+            "size_bytes": 6, "sha1": (number + 1).to_string().repeat(40)
         })
     };
+    let read = [
+        ("old", 0),
+        ("new", 0),
+        ("new", 1),
+        ("new", 2),
+        ("new", 3),
+        ("new", 5),
+    ]
+    .map(|(place, number)| read(place, number));
     fs::write(
         folder.join("import-1-0.json"),
         serde_json::json!({
             "format_version": 1, "imported_at_unix_seconds": 1,
-            "checksums": [read("old"), read("new")]
+            "checksums": read
         })
         .to_string(),
     )
     .unwrap();
-    let list = lib.look();
+    let mut list = lib.look();
+    list.use_romm = true;
     // `before` was taken out of the settings; it is not chosen here.
     let chosen = BTreeSet::from([lib.root.join("games")]);
     let totals = list.everything(false, &chosen);
@@ -578,6 +589,133 @@ fn a_file_that_came_back_since_the_look_keeps_its_record() {
     undo_folder_cleanup(&mut lib.db, &places, &done.receipt, &cancel).unwrap();
     assert_eq!(lib.everything(), before);
     scan_and_persist(&mut lib.db, &lib.config, "third").unwrap();
+}
+
+/// The plan is made, and then, before the write, another program puts a game
+/// in a collection, gives one a title, and drops the present file one of them
+/// was like. Those three stay and are counted; the fourth goes; Undo fits.
+#[test]
+fn records_that_changed_after_the_plan_are_left_and_counted() {
+    let mut lib = library();
+    let id = |lib: &Library, name: &str, old: bool| -> i64 {
+        let not = if old { "NOT" } else { "" };
+        lib.db
+            .connection_for_tests()
+            .query_row(
+                &format!(
+                    "SELECT id FROM archives WHERE CAST(relative_path AS TEXT) LIKE ?1 \
+                     AND last_verified_missing_at IS {not} NULL"
+                ),
+                [format!("%{name}")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let chosen: Vec<i64> = (0..4)
+        .map(|number| id(&lib, &format!("game {number}.zip"), true))
+        .collect();
+    let roots = lib.places().library_roots;
+    let plan = lib
+        .db
+        .preview_retire_chosen_records(&roots, &chosen)
+        .unwrap();
+    assert_eq!(plan.removable().count(), 4, "{plan:#?}");
+
+    let twin = id(&lib, "game 2.zip", false);
+    let other = rusqlite::Connection::open(lib.db.path()).unwrap();
+    other
+        .execute(
+            "INSERT OR IGNORE INTO game_collections (id,kind,name,name_key,created_at,updated_at) \
+             VALUES (1,'favourites','Favourites','favourites','t','t')",
+            [],
+        )
+        .unwrap();
+    other
+        .execute(
+            "INSERT INTO game_collection_items (collection_id,archive_id,archive_created_at,\
+             source_folder_id,relative_path,absolute_path,size_bytes,title,platform,added_at) \
+             SELECT 1,id,created_at,source_folder_id,relative_path,absolute_path_cached,\
+             size_bytes,'T',NULL,'t' FROM archives WHERE id=?1",
+            [chosen[0]],
+        )
+        .unwrap();
+    other
+        .execute(
+            "UPDATE archives SET display_name='Mine' WHERE id=?1",
+            [chosen[1]],
+        )
+        .unwrap();
+    other
+        .execute("UPDATE archives SET size_bytes=999 WHERE id=?1", [twin])
+        .unwrap();
+    drop(other);
+    let before = lib.everything();
+
+    let (result, changed) = lib.db.retire_still_empty(&plan).unwrap();
+    assert_eq!((result.forgotten, changed), (1, 3));
+    assert_eq!(result.archive_ids, [chosen[3]]);
+    lib.db
+        .undo_forget_missing(&result.receipt_path.unwrap())
+        .unwrap();
+    assert_eq!(lib.everything(), before);
+
+    // When none of them holds any more, nothing is written at all.
+    let none = plan.narrowed(&chosen[..3]);
+    let (result, changed) = lib.db.retire_still_empty(&none).unwrap();
+    assert_eq!((result.forgotten, changed), (0, 3));
+    assert_eq!(result.receipt_path, None);
+    assert_eq!(lib.everything(), before);
+}
+
+/// The same through Clean Up Everything: the change comes while the safe copy
+/// is made, after the last look at the whole library.
+#[test]
+fn a_change_during_the_safe_copy_is_seen_before_anything_is_removed() {
+    let mut lib = library();
+    let list = lib.look();
+    let (places, chosen) = (lib.places(), BTreeSet::from([lib.root.join("games")]));
+    let path = lib.db.path().to_path_buf();
+    let done = retire_empty_records(
+        &mut lib.db,
+        &PathGate::new(),
+        &places,
+        &list,
+        &chosen,
+        &mut |now| {
+            if now.step.starts_with("Making a safe copy") {
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE archives SET display_name='Mine' \
+                         WHERE CAST(relative_path AS TEXT)='old/game 1.zip'",
+                        [],
+                    )
+                    .unwrap();
+            }
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!((done.retired, done.changed), (3, 1), "{done:?}");
+    assert_eq!(done.stopped, None);
+}
+
+/// A collection that answers slowly withholds the games in it that are here
+/// now. They are no old records, so they are not counted as such.
+#[test]
+fn games_on_slow_storage_are_not_counted_among_the_old_records() {
+    use crate::library_cleanup::folders::FolderKind;
+    let mut list = library().look();
+    let mut row = list.rows[0].clone();
+    row.kind = FolderKind::NotConnected("slow".into());
+    row.why_not = Some("slow".into());
+    (row.records, row.current) = (7, 5);
+    let mut busy = row.clone();
+    busy.kind = FolderKind::DriveBusy;
+    busy.current = 7;
+    list.rows = vec![row, busy];
+    let totals = list.everything(false, &BTreeSet::new());
+    assert_eq!((totals.not_connected, totals.drive_busy), (2, 0));
 }
 
 /// The step in which every game is looked for: the long one.

@@ -40,7 +40,7 @@ pub fn preview(
     let _once = crate::catalogue_supersession::read_journals_once();
     let proven = |more: Option<&KeptFile>| -> Result<HashSet<i64>> {
         let follow = super::Follow::new(cancel, progress);
-        let looked = super::classified(db, gate, None, more, &follow)?;
+        let looked = super::classified(db, gate, None, true, more, &follow)?;
         let clear = looked.clear.iter().filter(|m| m.basis.is_proof());
         Ok(clear.map(|m| m.old).collect())
     };
