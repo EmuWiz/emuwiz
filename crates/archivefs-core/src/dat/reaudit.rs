@@ -3196,16 +3196,6 @@ fn screen_pool(
     Ok(screen)
 }
 
-/// One set read against every catalogue of its system's set, settled per
-/// game ([`settle`]) and saved:
-/// - one identity the catalogues agree on: the ordinary verification is run
-///   and saved for each catalogue that verified it, exactly as a check
-///   against that catalogue alone would save it (its own source id, bytes
-///   and proof);
-/// - listed in none: one catalogue-set record for the game (schema 29);
-/// - catalogues disagree or one is ambiguous: nothing saved, a reason kept;
-/// - anything else: nothing saved, a reason kept.
-#[allow(clippy::too_many_arguments)]
 /// For a trial of catalogues the person chose: each game none of them
 /// lists gets a re-check note per catalogue tried, so the selector can say
 /// it was tried. A note is an explanation, never a result.
@@ -3240,6 +3230,16 @@ fn note_tried_not_listed(
     }
 }
 
+/// One set read against every catalogue of its system's set, settled per
+/// game ([`settle`]) and saved:
+/// - one identity the catalogues agree on: the ordinary verification is run
+///   and saved for each catalogue that verified it, exactly as a check
+///   against that catalogue alone would save it (its own source id, bytes
+///   and proof);
+/// - listed in none: one catalogue-set record for the game (schema 29);
+/// - catalogues disagree or one is ambiguous: nothing saved, a reason kept;
+/// - anything else: nothing saved, a reason kept.
+#[allow(clippy::too_many_arguments)]
 fn run_pool_set(
     database_path: &Path,
     group: &ReauditGroup,
