@@ -907,3 +907,67 @@ fn the_pictures_of_longer_rings_follow_their_games_batch_by_batch() {
         }
     }
 }
+
+/// One title in two formats (the same name as .tzx and as .z80) with one
+/// picture between them, each file in a ring of its own: the picture must not
+/// be left under a temporary name, whatever is done with it.
+#[test]
+fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_name() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let rings: [&[&str]; 2] = [
+        &["Game [a].tzx", "Game [a2].tzx"],
+        &["Game [a].z80", "Game [a3].z80"],
+    ];
+    let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
+    let lib = Ring::new(&names);
+    std::fs::create_dir_all(lib.folder.join("covers")).unwrap();
+    for stem in ["Game [a]", "Game [a2]", "Game [a3]"] {
+        std::fs::write(
+            lib.folder.join("covers").join(format!("{stem}.png")),
+            format!("cover of {stem}"),
+        )
+        .unwrap();
+    }
+    let mut previews = Vec::new();
+    for (number, ring) in rings.iter().enumerate() {
+        previews.extend(lib.previews_of(ring, &format!("shared-{number}")));
+    }
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "shared-test",
+            after_batch: &mut |id| {
+                let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                let moves: BTreeMap<PathBuf, PathBuf> = journals
+                    .iter()
+                    .filter(|journal| journal.transaction_id == id)
+                    .flat_map(follow::applied_moves)
+                    .collect();
+                follow::follow_in_home_stage(
+                    follow::FollowStage::Artwork,
+                    None,
+                    &journal,
+                    &[id],
+                    follow::FollowKind::Follow,
+                    &moves,
+                );
+            },
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let left: Vec<String> = std::fs::read_dir(lib.folder.join("covers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("(swapping"))
+        .collect();
+    assert!(left.is_empty(), "left under a temporary name: {left:?}");
+}
