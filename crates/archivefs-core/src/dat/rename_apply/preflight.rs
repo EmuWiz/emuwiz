@@ -759,10 +759,12 @@ pub(crate) fn folder_ignores_case(folder: &Path) -> bool {
     }
     use std::os::unix::fs::MetadataExt;
     // A drive mounted later at the same path has another device number.
-    let key = (
-        std::fs::metadata(folder).map_or(0, |meta| meta.dev()),
-        folder.to_path_buf(),
-    );
+    // A folder that is not there yet (a rename about to make it) is not
+    // remembered: the answer comes once it exists.
+    let Ok(meta) = std::fs::metadata(folder) else {
+        return true;
+    };
+    let key = (meta.dev(), folder.to_path_buf());
     if let Some(known) = CASE_BY_FOLDER.with(|map| map.borrow().get(&key).copied()) {
         return known;
     }
