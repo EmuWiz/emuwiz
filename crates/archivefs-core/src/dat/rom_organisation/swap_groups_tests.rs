@@ -1174,3 +1174,47 @@ fn a_finished_ring_is_not_kept_waiting_by_the_names_it_traded() {
         0
     );
 }
+
+/// The listing of a big library costs a lookup per picture, not a walk of the
+/// folder per game: 600 pairs and 1,200 pictures plus 20,000 other pictures
+/// finish in seconds (a walk per game would be 1,200 x 21,200 entries).
+#[test]
+fn the_picture_listing_of_a_big_folder_is_not_quadratic() {
+    use crate::dat::rom_organisation::picture_listing::list_pictures;
+    let names: Vec<String> = (0..600)
+        .flat_map(|i| [format!("T{i:04} [a].nes"), format!("T{i:04} [a2].nes")])
+        .collect();
+    let refs_names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let lib = Ring::new(&refs_names);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    for name in &names {
+        let stem = name.trim_end_matches(".nes");
+        std::fs::write(covers.join(format!("{stem}.png")), stem).unwrap();
+    }
+    for i in 0..20_000 {
+        std::fs::write(covers.join(format!("Other {i}.png")), "x").unwrap();
+    }
+    let previews = lib.previews(&refs_names);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "listing-big",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let began = std::time::Instant::now();
+    let listing = list_pictures(&journal, "listing-big");
+    let spent = began.elapsed();
+    assert_eq!(listing.moves.len(), 1200, "{}", listing.lines.len());
+    assert!(spent.as_secs() < 20, "took {spent:?}");
+}
