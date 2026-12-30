@@ -228,3 +228,39 @@ fn a_release_number_in_one_list_of_a_provider_never_leaves_a_game_unconfirmed() 
         assert!(matches!(settle_of(&seen), Settled::Ambiguous(_)), "{other}");
     }
 }
+
+fn with_algorithm(mut answer: (Seen, DatEcosystem), algorithm: &str) -> (Seen, DatEcosystem) {
+    if let Seen::Verified(identity) = &mut answer.0 {
+        identity.verification_state = DatVerificationState::VerifiedSingleMatch {
+            algorithm: algorithm.into(),
+        };
+    }
+    answer
+}
+
+/// X68000: No-Intro and TOSEC both match the raw disk as the DIM image they
+/// list (the whole image's SHA-1 with its DIM header) and name it in their
+/// own styles. One exact file: No-Intro names it, as for SHA-1 matches; it
+/// is not "the catalogues disagree" (1,214 X68000 games in the owner's
+/// library). A CRC-only match still decides nothing.
+#[test]
+fn a_dim_image_matched_exactly_by_two_lists_is_named_by_the_primary_one() {
+    let dim = crate::dat::dim_contents::ALGORITHM;
+    let seen = [
+        with_algorithm(v(DatEcosystem::Tosec, "Santakun (199x)(Active)"), dim),
+        with_algorithm(v(DatEcosystem::NoIntro, "Santakun"), dim),
+    ];
+    match settle_of(&seen) {
+        Settled::Match(verified) => assert_eq!(verified, vec![1]),
+        other => panic!("{other:?}"),
+    }
+    let weak = [
+        with_algorithm(v(DatEcosystem::Tosec, "Santakun (199x)(Active)"), "CRC32"),
+        with_algorithm(v(DatEcosystem::NoIntro, "Santakun"), dim),
+    ];
+    assert!(
+        !matches!(settle_of(&weak), Settled::Match(_)),
+        "{:?}",
+        settle_of(&weak)
+    );
+}

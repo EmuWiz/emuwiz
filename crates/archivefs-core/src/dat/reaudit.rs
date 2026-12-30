@@ -2713,7 +2713,7 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                     return None;
                 };
                 let name = identity.canonical.canonical_dat_name.as_deref()?;
-                if !["SHA-1", "SHA-256"].contains(&algorithm.as_str()) {
+                if !exact_by_full_hash(algorithm) {
                     return None;
                 }
                 let rank = *ranks.get(index)?;
@@ -2732,6 +2732,15 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     let names: Vec<&str> = best.iter().map(|(_, name)| *name).collect();
     let plain = super::release_names::plain_name(&names)?;
     best.get(plain).map(|(index, _)| *index)
+}
+
+/// A match by the full SHA-1 or SHA-256 of the contents. An X68000 disk read
+/// raw and matched as the DIM image the catalogue lists (the SHA-1 of the
+/// whole image with its DIM header, [`super::dim_contents::ALGORITHM`]) is
+/// such a match too: it already verifies a game against one list, so lists
+/// that name it differently by convention do not make it a disagreement.
+fn exact_by_full_hash(algorithm: &str) -> bool {
+    ["SHA-1", "SHA-256", super::dim_contents::ALGORITHM].contains(&algorithm)
 }
 
 /// `best` and every verified answer that is the same name with a release
@@ -2782,7 +2791,8 @@ fn listed_elsewhere(
         if other != index
             && ranks.get(other) != Some(&u8::MAX)
             && Some(name) != own
-            && identity.verification_state.exact_match()
+            && matches!(&identity.verification_state,
+                DatVerificationState::VerifiedSingleMatch { algorithm } if exact_by_full_hash(algorithm))
             && !listed.contains(&entry)
         {
             listed.push(entry);
