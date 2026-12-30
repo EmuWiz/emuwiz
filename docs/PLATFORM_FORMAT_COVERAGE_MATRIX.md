@@ -16,8 +16,8 @@ GENERATED from the live registries by `archivefs_core::format_coverage_matrix` -
 | Measure | Count |
 |---|---:|
 | Registered platforms | 98 |
-| PLATFORM × EXTENSION rows | 472 |
-| Strong claims | 111 |
+| PLATFORM × EXTENSION rows | 473 |
+| Strong claims | 112 |
 | Strong claims the plain scan does not store | 4 |
 | Platforms with no Library route at all | 0 |
 | Platforms claiming no extension | 5 |
@@ -360,6 +360,7 @@ None.
 | Nintendo Wii | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Acorn Atom, Acorn Risc PC, Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, J2ME, MSX, MSX turboR, MSX2, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PC-98, PS2, PS3, PSP, PSX, Palm OS, PlayStation Vita, SNES, ScummVM, Sega 32X, Sega Pico, Sharp X68000, Switch, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, WiiU, WonderSwan, WonderSwan Color, Xbox, Xbox360, ZX Spectrum | standalone (strongly known) | real-validated |
 | Nintendo Wii U | `.wud` | strong | stored (extension) | Disc image | - | WiiU (probable) | WiiU | - | - | standalone (exact) | none |
 | Nintendo Wii U | `.wux` | strong | stored (extension) | Disc image | - | WiiU (probable) | WiiU | - | - | standalone (exact) | none |
+| Nintendo Wii U | `.wua` | strong | stored (extension) | Disc image | - | WiiU (probable) | WiiU | - | - | standalone (exact) | none |
 | Nintendo Wii U | `.rpx` | strong | stored (structural gate) | Game executable | content | WiiU (probable) | WiiU | - | - | standalone (exact) | none |
 | Nintendo Wii U | `.iso` | weak (shared) | stored (extension) | Disc image | content | ambiguous | - | - | 3DO, Amiga, AmigaCD32, Commodore CDTV, Dreamcast, FM Towns, GameCube, Macintosh, Neo Geo CD, PC, PC Engine CD, PC-FX, PS2, PS3, PSP, PSX, Philips CD-i, Saturn, Sega CD, Wii, Xbox, Xbox360 | standalone (exact) | none |
 | Nintendo Wii U | `.wad` | weak | NOT STORED | - | content | Wii (probable) | - | Wii | - | standalone (exact) | none |
