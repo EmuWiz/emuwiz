@@ -1132,7 +1132,7 @@ pub fn plan_first_matching_in(
         let prior = note.zip(digest.as_deref()).and_then(|(note, digest)| {
             prior_attempt(note, Some(digest), &archive.absolute_path, now_unix)
         });
-        if prior.is_none()
+        if !matches!(prior, Some(PriorAttempt::Settled))
             && let Some((note, digest)) = note.zip(digest.as_deref())
             && checked_before_other_catalogues(note, digest, &archive.absolute_path)
         {
@@ -2418,6 +2418,26 @@ pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool
     super::disk_audit::is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
 }
 
+/// X68000 "catalogues disagree" notes written before a DIM image matched
+/// exactly by two lists was named by the primary one are asked again, as a
+/// failure that can pass is (once, after the usual wait). Only those notes:
+/// no other X68000 answer and no other system is touched.
+const DIM_NAMING_FROM: &str = "2027-01-01T00:00:00Z";
+
+fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
+    note.dat_source_id == catalogue_set_key(super::dim_contents::PLATFORM)
+        && note.reason.starts_with(CATALOGUES_DISAGREE)
+        && note.attempted_at.as_str() < DIM_NAMING_FROM
+}
+
+/// Disagreements saved in the wording used before exact hashes settled names
+/// (2026-12-18). They are asked again, and meanwhile they are "checked
+/// before", never "not checked yet".
+const EARLIER_DISAGREEMENT_WORDINGS: [&str; 2] = [
+    "The catalogues disagree: ",
+    "The catalogues name it differently: ",
+];
+
 /// Whether `note` gave a definitive answer for the file at `path` as it is
 /// now, but against other catalogue bytes than `catalogue_sha256`: the game
 /// was checked, and only the catalogues changed since.
@@ -2426,10 +2446,16 @@ fn checked_before_other_catalogues(
     catalogue_sha256: &str,
     path: &Path,
 ) -> bool {
-    note.catalogue_sha256
+    let outdated_answer = note
+        .catalogue_sha256
         .as_deref()
         .is_some_and(|then| then != catalogue_sha256)
-        && reason_is_definitive(&note.reason)
+        && reason_is_definitive(&note.reason);
+    let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
+        .iter()
+        .any(|wording| note.reason.starts_with(wording))
+        || disagreement_before_dim_naming(note);
+    (outdated_answer || earlier_disagreement)
         && !note_predates_chd_file_rules(path, &note.attempted_at)
         && !changed_since(path, &note.attempted_at)
 }
@@ -2451,7 +2477,10 @@ pub fn prior_attempt(
     if note_predates_chd_file_rules(path, &note.attempted_at) {
         return None;
     }
-    if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {
+    if catalogue_sha256 == Some(then)
+        && reason_is_definitive(&note.reason)
+        && !disagreement_before_dim_naming(note)
+    {
         return Some(PriorAttempt::Settled);
     }
     let wait = if timeouts(&note.reason) >= TIMEOUTS_BEFORE_A_LONG_WAIT {

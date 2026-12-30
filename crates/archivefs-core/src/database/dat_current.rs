@@ -2064,11 +2064,9 @@ impl CatalogueSet {
         });
         // Raw disks are compared with DIM images now: an answer saved before
         // that is not the answer the same lists give today. (2: nor is one
-        // from before libretro's lists could verify any. 3: nor a "catalogues
-        // disagree" from before a DIM image matched exactly by two lists was
-        // named by the primary one.)
+        // from before libretro's lists could verify any.)
         if crate::dat::dim_contents::is_x68000(Some(&self.platform)) {
-            set["raw_disks_as_dim"] = 3.into();
+            set["raw_disks_as_dim"] = 2.into();
         }
         serde_json::to_vec(&set).unwrap_or_default()
     }
