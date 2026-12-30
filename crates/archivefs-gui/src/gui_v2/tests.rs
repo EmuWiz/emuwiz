@@ -12928,7 +12928,7 @@ mod history_page {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let mut entries = Vec::new();
-        let group = serde_json::json!({"id": "g", "step": 1, "of": 1, "games": 9});
+        let group = serde_json::json!({"id": "g", "step": 1, "of": 4, "games": 9});
         let stamp =
             |path: &std::path::Path,
              entry: &mut archivefs_core::dat::rename_apply::model::TransactionEntry| {
