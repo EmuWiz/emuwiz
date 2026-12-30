@@ -276,6 +276,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             stays: 5,
             preserved: totals.preserved,
             waiting: totals.waiting,
+            romm_waiting: 0,
             uncertain: totals.uncertain,
             copies: 0,
             not_connected: 0,
