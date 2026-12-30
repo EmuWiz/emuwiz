@@ -105,7 +105,7 @@ pub enum FolderKind {
 impl FolderKind {
     pub fn words(&self) -> String {
         match self {
-            Self::RemovedFromSettings => "removed from your game folders".into(),
+            Self::RemovedFromSettings => "taken out of your settings".into(),
             Self::Gone => "no longer on its drive".into(),
             Self::GamesMissing => "some games are no longer in it".into(),
             Self::NotConnected(why) => format!("storage not connected: {why}"),

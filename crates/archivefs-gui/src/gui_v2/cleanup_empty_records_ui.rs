@@ -105,8 +105,8 @@ pub(super) fn card(ui: &mut egui::Ui, offer: &EmptyRecords, chosen: &mut BTreeSe
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong("Old records with nothing on them");
         ui.label(
-            "Their files are gone, and nothing proves where the games went. They hold no identity, \
-             details, saves, collection or choice of yours. Clean Up Everything removes the ticked ones.",
+            "Their files were already gone, and nothing proves where the games went. They hold no identity, \
+             details, saves, collection or choice of yours. Clean Up Everything removes the ticked records, never a game file.",
         );
         for group in &offer.groups {
             let mut ticked = chosen.contains(&group.folder);
