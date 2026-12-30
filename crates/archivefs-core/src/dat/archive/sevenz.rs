@@ -963,6 +963,12 @@ impl SevenZArchiveSource {
         let mut failure: Option<MemberStreamError> = None;
 
         let result = self.reader.for_each_entries(|entry, stream| {
+            // The reader may call again after `Ok(false)` (the next member
+            // of the same solid block): the target was already delivered, and
+            // nothing after it may reach the sink.
+            if written.is_some() {
+                return Ok(false);
+            }
             let Some(meta) = members.get(cursor) else {
                 return Ok(true);
             };
