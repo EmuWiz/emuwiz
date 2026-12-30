@@ -209,11 +209,12 @@ fn a_title_the_person_chose_is_not_overwritten_by_a_rename() {
 
 #[test]
 fn existing_destination_is_refused_at_preview_and_at_apply() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let lib = Lib::new("Old.nes", Some("nes"));
     let taken = lib.root.join("nes").join("Taken.nes");
     std::fs::write(&taken, b"someone else").unwrap();
     assert!(preview_game_rename(&lib.db, &lib.game, "Taken", 1, &none()).is_err());
-    // Case-only clash on a case-insensitive name is also a clash.
+    // On a drive that ignores capital letters, those alone are a clash too.
     assert!(preview_game_rename(&lib.db, &lib.game, "taken", 1, &none()).is_err());
 
     // Created after the preview: apply refuses and nothing moves.
