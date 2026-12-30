@@ -5836,7 +5836,7 @@ mod scummvm_tests {
         // Nothing applies by itself.
         assert!(
             titles::pending(
-                &[row.clone()],
+                std::slice::from_ref(&row),
                 &Default::default(),
                 RuleKind::Catalogue,
                 &state.titles
