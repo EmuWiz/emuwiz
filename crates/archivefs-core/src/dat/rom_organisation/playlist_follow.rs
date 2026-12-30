@@ -633,7 +633,7 @@ pub fn follow_media_and_record(
 
 /// Every artwork rename recorded for `history_ids` (planned or made, with
 /// the file's identity), newest first, once each.
-fn recorded_artwork(
+pub(super) fn recorded_artwork(
     target: Target,
     journal_dir: &Path,
     history_ids: &[&str],

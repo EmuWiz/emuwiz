@@ -61,7 +61,7 @@ fn entries(folder: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn media_folders(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn media_folders(folder: &Path) -> Vec<PathBuf> {
     let named_kind = |path: &Path| {
         path.file_name().is_some_and(|name| {
             KINDS

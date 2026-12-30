@@ -126,6 +126,35 @@ pub fn rings(wishes: &[(PathBuf, PathBuf)]) -> Vec<Vec<usize>> {
     found
 }
 
+/// Whether `path` is a save, a picture, a state or another file kept beside a
+/// game, and so not another game of its name.
+#[must_use]
+pub fn is_sidecar(path: &Path) -> bool {
+    let kind = path
+        .extension()
+        .map(|kind| kind.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        kind.as_str(),
+        "srm"
+            | "sav"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "pdf"
+            | "xml"
+            | "txt"
+            | "cfg"
+            | "bak"
+            | "auto"
+            | "mp4"
+            | "webp"
+            | "gif"
+            | "json"
+    ) || kind.starts_with("state")
+        || kind.starts_with("ss")
+}
+
 /// The pictures and manuals of rings that hold two formats of one title (the
 /// same name as .tzx and as .z80): one picture is shared by both files, which
 /// go to different names, so it can follow neither. Such a ring's pictures
@@ -188,29 +217,7 @@ impl PictureHold {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                let kind = path
-                    .extension()
-                    .map(|kind| kind.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                let sidecar = matches!(
-                    kind.as_str(),
-                    "srm"
-                        | "sav"
-                        | "png"
-                        | "jpg"
-                        | "jpeg"
-                        | "pdf"
-                        | "xml"
-                        | "txt"
-                        | "cfg"
-                        | "bak"
-                        | "auto"
-                        | "mp4"
-                        | "webp"
-                        | "gif"
-                        | "json"
-                ) || kind.starts_with("state")
-                    || kind.starts_with("ss");
+                let sidecar = is_sidecar(&path);
                 if sidecar || ours.contains(&path) || !entry.file_type().is_ok_and(|t| t.is_file())
                 {
                     continue;

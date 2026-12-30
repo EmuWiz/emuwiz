@@ -304,7 +304,7 @@ fn held_pictures_line(
     }
     let shown: Vec<&str> = titles.iter().take(3).copied().collect();
     Some(format!(
-        "{} game{} share{} their name with another game file (another format of the same title), so their artwork and manuals were left where they are and may now belong to another game: {}{}. Choose what to do with them from the Artwork list.",
+        "{} game{} share{} their name with another game file (another format of the same title). Their artwork and manuals were not moved and may now show for another version of the same title: {}{}. Nothing was deleted.",
         titles.len(),
         if titles.len() == 1 { "" } else { "s" },
         if titles.len() == 1 { "s" } else { "" },

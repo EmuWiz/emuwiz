@@ -1014,3 +1014,58 @@ fn a_stem_shared_with_a_game_outside_the_ring_holds_the_ring() {
         "or found in the folder"
     );
 }
+
+/// The listing of where the pictures of a finished ring lie, read only: a
+/// ring whose pictures were all followed lists nothing to move, and one whose
+/// cover was left under a temporary name lists it with its place.
+#[test]
+fn the_picture_listing_names_a_cover_left_under_a_temporary_name() {
+    use crate::dat::rom_organisation::picture_listing::list_pictures;
+    let names = ["Game [a].nes", "Game [a2].nes"];
+    let lib = Ring::new(&names);
+    std::fs::create_dir_all(lib.folder.join("covers")).unwrap();
+    for stem in ["Game [a]", "Game [a2]"] {
+        std::fs::write(
+            lib.folder.join("covers").join(format!("{stem}.png")),
+            format!("cover of {stem}"),
+        )
+        .unwrap();
+    }
+    let previews = lib.previews(&names);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    // Games only: no picture follows at all, as if every follow was held.
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "listing-test",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let listing = list_pictures(&journal, "listing-test");
+    let covers = lib.folder.join("covers");
+    assert_eq!(listing.moves.len(), 2, "{listing:?}");
+    assert!(
+        listing
+            .moves
+            .contains(&(covers.join("Game [a].png"), covers.join("Game [a2].png")))
+    );
+    assert!(
+        listing
+            .moves
+            .contains(&(covers.join("Game [a2].png"), covers.join("Game [a].png")))
+    );
+    // Nothing was written.
+    assert!(covers.join("Game [a].png").exists());
+    assert!(
+        listing.blocked.is_empty(),
+        "each place is freed by the other"
+    );
+}
