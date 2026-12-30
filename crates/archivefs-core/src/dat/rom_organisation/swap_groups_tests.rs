@@ -1467,3 +1467,53 @@ fn a_run_put_back_after_a_stop_part_way_still_says_which_pictures_go_back() {
     let none_moved = ring_moves(&journals[last], &journals).expect("settled too");
     assert!(none_moved.1.is_empty() && none_moved.0.is_empty());
 }
+
+#[test]
+fn the_counts_of_a_run_come_from_its_journals_and_never_go_negative() {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::dat::rom_organisation::game_rename::{RunCounts, rename_group_of, run_counts};
+    let names = ["K [a].nes", "K [a2].nes", "K [a3].nes", "K [a4].nes"];
+    let lib = Ring::new(&names);
+    lib.apply_in_chunks(&lib.previews(&names), 1).unwrap();
+    let journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    let group = rename_group_of(&journals[0]).expect("a group").id;
+    // A complete run: every game renamed, none left.
+    let whole = run_counts(&journals, &group, None);
+    assert_eq!(whole.total, names.len(), "{whole:?}");
+    assert_eq!(whole.renamed, names.len(), "{whole:?}");
+    assert_eq!((whole.in_flight, whole.not_started), (0, 0), "{whole:?}");
+    assert_eq!(whole.parts_done, whole.parts_total, "{whole:?}");
+    // Stopped: the last parts never ran (planned), one was in flight.
+    let mut stopped = journals.clone();
+    let count = stopped.len();
+    for (at, journal) in stopped.iter_mut().enumerate() {
+        for entry in &mut journal.entries {
+            entry.state = match at {
+                at if at + 2 < count => EntryState::Applied,
+                at if at + 1 < count => EntryState::Applying,
+                _ => EntryState::Planned,
+            };
+        }
+    }
+    let part = run_counts(&stopped, &group, None);
+    assert_eq!(part.total, names.len(), "{part:?}");
+    assert_eq!(
+        part.renamed + part.in_flight + part.not_started,
+        part.total,
+        "{part:?}"
+    );
+    assert!(part.renamed < part.total && part.parts_done < part.parts_total);
+    // Journals missing (never journaled in full): the request's total stands.
+    let none = run_counts(&[], &group, Some(740));
+    assert_eq!(
+        none,
+        RunCounts {
+            total: 740,
+            not_started: 740,
+            ..RunCounts::default()
+        }
+    );
+    // A bigger count than the total never makes "not started" negative.
+    let shrunk = run_counts(&journals, &group, Some(1));
+    assert_eq!(shrunk.not_started, 0);
+}
