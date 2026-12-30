@@ -2221,6 +2221,52 @@ enum Extra {
     DiscSet,
 }
 
+/// The parts of a game's rename preview that are timed (see
+/// [`take_preview_times`]).
+#[derive(Clone, Copy)]
+enum PreviewPart {
+    Library,
+    Sidecars,
+    Saves,
+    SaveOwners,
+    Plan,
+    Catalogue,
+}
+
+thread_local! {
+    static PREVIEW_NANOS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+}
+
+/// Times the parts of one preview, adding each to this thread's totals.
+struct PreviewLap(std::time::Instant);
+
+impl PreviewLap {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    fn mark(&mut self, part: PreviewPart) {
+        let now = std::time::Instant::now();
+        let spent = u64::try_from(now.duration_since(self.0).as_nanos()).unwrap_or(u64::MAX);
+        self.0 = now;
+        PREVIEW_NANOS.with(|all| {
+            let mut all_now = all.get();
+            all_now[part as usize] = all_now[part as usize].saturating_add(spent);
+            all.set(all_now);
+        });
+    }
+}
+
+/// The seconds this thread's previews spent since the last call, as
+/// `(library lookups, sidecar scan, save search, save owners, plan, catalogue)`,
+/// and reset.
+pub(crate) fn take_preview_times() -> [f64; 6] {
+    PREVIEW_NANOS.with(|all| {
+        let now = all.replace([0; 6]);
+        now.map(|nanos| nanos as f64 / 1e9)
+    })
+}
+
 fn preview_game_rename_with(
     database: &crate::Database,
     source: &Path,
@@ -2256,14 +2302,17 @@ fn preview_game_rename_with(
     if !registered && !(extra == Extra::DiscSet && playlist_has_library_disc(database, source)) {
         return Err("This file is not in the library any more. Rescan, then try again.".into());
     }
+    let mut lap = PreviewLap::start();
     let source_root = owning_source_root(database, source)?;
     refuse_arcade_set(database, source, &source_root, generation)?;
+    lap.mark(PreviewPart::Library);
     if let Some(referrer) = referencing_sidecar(source, &source_root)? {
         return Err(format!(
             "{} names this file, so renaming it alone would stop the game launching. Nothing was changed.",
             referrer.display()
         ));
     }
+    lap.mark(PreviewPart::Sidecars);
     let found = find_retroarch_saves(source, save_locations)?;
     // O8: no save yet, but RetroArch may be playing it.
     let mut first_save_notice = if found.is_empty() {
@@ -2275,6 +2324,7 @@ fn preview_game_rename_with(
     } else {
         None
     };
+    lap.mark(PreviewPart::Saves);
     let (saves, uncertain_saves) = plan_save_renames_sorting(
         database,
         source,
@@ -2283,6 +2333,7 @@ fn preview_game_rename_with(
         save_locations.retroarch_running,
         ask,
     )?;
+    lap.mark(PreviewPart::SaveOwners);
     let candidate = OrganisationCandidate {
         source_path: source.to_path_buf(),
         resolution: live_resolution_for(database, source, generation),
@@ -2366,7 +2417,9 @@ fn preview_game_rename_with(
     } else {
         None
     };
+    lap.mark(PreviewPart::Plan);
     prepare_organisation_catalogue(&mut plan, database)?;
+    lap.mark(PreviewPart::Catalogue);
     if let Some(entry) = plan
         .entries
         .first()

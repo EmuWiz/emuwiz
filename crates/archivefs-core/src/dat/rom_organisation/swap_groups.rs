@@ -524,6 +524,7 @@ fn one_batch(
         )?);
     }
     let previewed = began.elapsed();
+    let times = super::game_rename::take_preview_times();
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
     let made = apply_game_rename_batch_in_group(
@@ -543,6 +544,17 @@ fn one_batch(
         hops.len(),
         previewed.as_secs_f64(),
         (began.elapsed() - previewed).as_secs_f64()
+    );
+    log::info!(
+        "swap rename step {} of {}: preview seconds by part (library lookups {:.1}, sidecars {:.1}, save search {:.1}, save owners {:.1}, plan {:.1}, catalogue {:.1})",
+        group.step,
+        group.of,
+        times[0],
+        times[1],
+        times[2],
+        times[3],
+        times[4],
+        times[5]
     );
     made
 }
