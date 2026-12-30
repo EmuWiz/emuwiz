@@ -229,6 +229,7 @@ fn the_media_look_tells_its_progress_and_stops_when_cancelled() {
         &folder.moves,
         &mut |done, of| told.push((done, of)),
         &AtomicBool::new(false),
+        false,
     );
     assert_eq!(all.renames.len(), 3, "an uncancelled look finds the media");
     assert!(!told.is_empty(), "progress is told");
@@ -238,6 +239,7 @@ fn the_media_look_tells_its_progress_and_stops_when_cancelled() {
         &folder.moves,
         &mut |_, _| after_stop += 1,
         &AtomicBool::new(true),
+        false,
     );
     assert!(stopped.renames.is_empty(), "a stopped look finds nothing");
     assert_eq!(after_stop, 0, "a stopped look tells nothing more");

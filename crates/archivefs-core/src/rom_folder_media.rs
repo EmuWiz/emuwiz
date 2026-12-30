@@ -172,11 +172,16 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
 /// [`plan`] that tells `progress(done, of)` as it goes (moves looked at, then
 /// folders listed) and stops early, with what it has so far, once `cancel` is
 /// set: the caller that set it ignores the result. Each folder's facts are
-/// looked at once for the whole operation.
+/// looked at once for the whole operation. `with_identities` false skips the
+/// per-file look that proves each file again at Apply (a permission check
+/// only needs which files would be renamed: on a cold drive that look was
+/// one stat per picture); then `identities` stays empty and a file that is
+/// not a regular file is not told apart.
 pub fn plan_watching(
     moves: &BTreeMap<PathBuf, PathBuf>,
     progress: &mut dyn FnMut(usize, usize),
     cancel: &std::sync::atomic::AtomicBool,
+    with_identities: bool,
 ) -> MediaPlan {
     use std::sync::atomic::Ordering::Relaxed;
     let mut plan = MediaPlan::default();
@@ -276,8 +281,12 @@ pub fn plan_watching(
             })
         };
         let mut files_named: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();
+        // Every name seen in the media folders, from the listing already
+        // made: whether a new name is taken needs no look at the file.
+        let mut listed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for directory in &media {
             for path in entries(directory) {
+                listed.insert(path.clone());
                 if let Some(name) = stem(&path)
                     && names.contains_key(&name)
                 {
@@ -319,13 +328,27 @@ pub fn plan_watching(
                 }
                 let to = file.with_file_name(name);
                 let why = why.clone().or_else(|| {
-                    (std::fs::symlink_metadata(&to).is_ok() || taken.contains(&to))
+                    // On a drive where capitals make another name, a name
+                    // not in the listing is free; where they do not, only a
+                    // look at the name itself can tell.
+                    let exists = listed.contains(&to)
+                        || to.parent().is_none_or(|folder| {
+                            crate::dat::rename_apply::preflight::folder_ignores_case(folder)
+                        }) && std::fs::symlink_metadata(&to).is_ok();
+                    (exists || taken.contains(&to))
                         .then(|| format!("{} already exists and was kept", to.display()))
                 });
-                match (why, identity(&file)) {
+                let proof = if with_identities {
+                    identity(&file)
+                } else {
+                    Some((0, 0, 0))
+                };
+                match (why, proof) {
                     (None, Some(id)) => {
                         taken.insert(to.clone());
-                        plan.identities.push(id);
+                        if with_identities {
+                            plan.identities.push(id);
+                        }
                         plan.renames.push((file, to));
                     }
                     (why, _) => plan.refused.push((

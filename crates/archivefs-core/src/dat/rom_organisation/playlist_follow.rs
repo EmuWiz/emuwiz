@@ -866,7 +866,7 @@ pub(super) fn media_beside_watching(
     progress: &mut dyn FnMut(usize, usize),
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<(PathBuf, PathBuf)> {
-    crate::rom_folder_media::plan_watching(moves, progress, cancel).renames
+    crate::rom_folder_media::plan_watching(moves, progress, cancel, false).renames
 }
 
 /// The game lists in those folders.
