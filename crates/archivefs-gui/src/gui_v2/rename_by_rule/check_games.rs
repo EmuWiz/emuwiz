@@ -394,10 +394,14 @@ impl CheckGames {
         }
     }
 
-    /// Starts the check for exactly `paths` on a worker.
-    pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>, scope: ScopeKey) {
-        if self.running.is_some() || paths.is_empty() {
-            return;
+    /// Starts the check for exactly `paths` on a worker, and says whether it
+    /// did, so a press never ends in silence.
+    pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>, scope: ScopeKey) -> Started {
+        if self.running.is_some() {
+            return Started::AlreadyRunning;
+        }
+        if paths.is_empty() {
+            return Started::NothingToCheck;
         }
         self.summary = None;
         let (sender, receiver) = channel();
@@ -421,6 +425,7 @@ impl CheckGames {
             told,
             seen: 0,
         });
+        Started::Yes
     }
 
     /// The games that were checked, once, when the worker has finished.
@@ -1015,6 +1020,25 @@ mod tests {
     }
 
     #[test]
+    fn a_check_that_starts_nothing_says_why() {
+        let mut checks = CheckGames::default();
+        let database = PathBuf::from("/nonexistent/library.sqlite3");
+        let nothing = checks.start(database.clone(), Vec::new(), 1);
+        assert_eq!(nothing, Started::NothingToCheck);
+        assert!(nothing.message().unwrap().contains("Nothing new to check"));
+        assert!(checks.running.is_none());
+        let (_held, _told) = checks.start_held(vec![PathBuf::from("/g/a.dsk")], 1);
+        let busy = checks.start(database, vec![PathBuf::from("/g/b.dsk")], 1);
+        assert_eq!(busy, Started::AlreadyRunning);
+        assert!(busy.message().unwrap().contains("already running"));
+        assert_eq!(
+            checks.running.as_ref().unwrap().total,
+            1,
+            "the running check is untouched"
+        );
+    }
+
+    #[test]
     fn each_checked_game_says_which_case_it_is() {
         let mut checks = CheckGames::default();
         let missing = PathBuf::from("/g/a.dsk");
@@ -1390,5 +1414,33 @@ mod scope_tests {
             checks.summary_for(key_of(vec![&a1])).is_none(),
             "nor for a different set of games"
         );
+    }
+}
+
+/// What pressing a check did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Started {
+    Yes,
+    /// One check runs at a time; this press started nothing.
+    AlreadyRunning,
+    /// Every game asked about already has an answer that a new check would
+    /// only repeat (or none was asked about).
+    NothingToCheck,
+}
+
+impl Started {
+    /// What the page says after the press; nothing when a check started (its
+    /// progress shows instead).
+    pub fn message(self) -> Option<String> {
+        match self {
+            Self::Yes => None,
+            Self::AlreadyRunning => Some(
+                "A check is already running. Its results appear when it finishes; press Check again then for anything still waiting.".into(),
+            ),
+            Self::NothingToCheck => Some(
+                "Nothing new to check: every game on show already has its answer. A game is offered again when its catalogue changes or its drive comes back.".into(),
+            ),
+        }
     }
 }

@@ -249,14 +249,6 @@ impl SourceCheck {
         archivefs_core::storage_state::StorageState::from_probe(result, local)
     }
 
-    /// The card's answer in the owner's eight states: Checking while asked.
-    pub(crate) fn storage_state(&self) -> archivefs_core::storage_state::StorageState {
-        match &self.result {
-            Some((result, _)) => self.state_of(result),
-            None => archivefs_core::storage_state::StorageState::Checking,
-        }
-    }
-
     /// Local storage, or no probe to ask: answered without one.
     fn unprobed(&self) -> Option<ProbeResult> {
         (self.storage == Storage::Local || self.prober.is_none()).then(|| ProbeResult {
