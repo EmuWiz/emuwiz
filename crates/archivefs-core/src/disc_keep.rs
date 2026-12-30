@@ -18,6 +18,8 @@ const NOTE_FILE: &str = "emuwiz-kept.json";
 /// so an interrupted copy can be cleaned up without touching anything else.
 const UNFINISHED_FILE: &str = "emuwiz-kept-unfinished.json";
 pub const DEFAULT_LIMIT_GB: u64 = 50;
+/// The largest disc image one temporary extraction from a 7z or RAR may make.
+pub const DEFAULT_TEMPORARY_LIMIT_GB: u64 = 20;
 
 /// How to make a zipped disc openable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct DiscPlaySettings {
     pub keep_folder: Option<PathBuf>,
     /// The most space kept copies may use, in GB.
     pub limit_gb: u64,
+    /// The largest disc image unpacked for one play from a 7z or RAR, in GB.
+    pub temporary_limit_gb: u64,
 }
 
 impl Default for DiscPlaySettings {
@@ -50,6 +54,7 @@ impl Default for DiscPlaySettings {
             mode: DiscPlayMode::Automatic,
             keep_folder: None,
             limit_gb: DEFAULT_LIMIT_GB,
+            temporary_limit_gb: DEFAULT_TEMPORARY_LIMIT_GB,
         }
     }
 }
@@ -81,6 +86,10 @@ impl DiscPlaySettings {
             Some(_) => Err("the folder for kept copies must be a full path".into()),
             None => Ok(crate::disc_zip_stage::emuwiz_cache()?.join("disc-kept")),
         }
+    }
+
+    pub fn temporary_limit_bytes(&self) -> u64 {
+        self.temporary_limit_gb.saturating_mul(1_000_000_000)
     }
 
     pub fn limit_bytes(&self) -> u64 {
