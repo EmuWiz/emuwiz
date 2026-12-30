@@ -480,8 +480,8 @@ fn three_rings_of_three_read_as_nine_games_with_no_temporary_names() {
     let all: Vec<&str> = sets.iter().flatten().copied().collect();
     let lib = Ring::new(&all);
     let mut previews = Vec::new();
-    for set in &sets {
-        previews.extend(lib.previews(set));
+    for (i, set) in sets.iter().enumerate() {
+        previews.extend(lib.previews_of(set, &format!("ring-{i}")));
     }
     lib.apply(&previews).unwrap();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
