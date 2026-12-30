@@ -799,7 +799,7 @@ mod tests {
 }
 
 thread_local! {
-    static CASE_BY_FOLDER: std::cell::RefCell<HashMap<std::path::PathBuf, bool>> =
+    static CASE_BY_FOLDER: std::cell::RefCell<HashMap<(u64, std::path::PathBuf), bool>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -840,11 +840,17 @@ pub(crate) fn folder_ignores_case(folder: &Path) -> bool {
     if let Some(forced) = FORCED_CASE.with(std::cell::Cell::get) {
         return forced;
     }
-    if let Some(known) = CASE_BY_FOLDER.with(|map| map.borrow().get(folder).copied()) {
+    use std::os::unix::fs::MetadataExt;
+    // A drive mounted later at the same path has another device number.
+    let key = (
+        std::fs::metadata(folder).map_or(0, |meta| meta.dev()),
+        folder.to_path_buf(),
+    );
+    if let Some(known) = CASE_BY_FOLDER.with(|map| map.borrow().get(&key).copied()) {
         return known;
     }
     let found = probe_ignores_case(folder);
-    CASE_BY_FOLDER.with(|map| map.borrow_mut().insert(folder.to_path_buf(), found));
+    CASE_BY_FOLDER.with(|map| map.borrow_mut().insert(key, found));
     found
 }
 

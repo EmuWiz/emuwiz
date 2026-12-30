@@ -1069,7 +1069,9 @@ pub(crate) fn detect_collisions_pairwise(
         if file_name.is_empty() {
             continue;
         }
-        if let Ok(dir_entries) = std::fs::read_dir(parent) {
+        if crate::dat::rename_apply::preflight::folder_ignores_case(parent)
+            && let Ok(dir_entries) = std::fs::read_dir(parent)
+        {
             let own = own_name_in(&entries[index], parent);
             let existing = dir_entries.flatten().find_map(|dir_entry| {
                 let name = dir_entry.file_name().to_string_lossy().into_owned();

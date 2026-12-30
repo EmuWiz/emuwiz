@@ -209,11 +209,12 @@ fn a_title_the_person_chose_is_not_overwritten_by_a_rename() {
 
 #[test]
 fn existing_destination_is_refused_at_preview_and_at_apply() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let lib = Lib::new("Old.nes", Some("nes"));
     let taken = lib.root.join("nes").join("Taken.nes");
     std::fs::write(&taken, b"someone else").unwrap();
     assert!(preview_game_rename(&lib.db, &lib.game, "Taken", 1, &none()).is_err());
-    // Case-only clash on a case-insensitive name is also a clash.
+    // On a drive that ignores capital letters, those alone are a clash too.
     assert!(preview_game_rename(&lib.db, &lib.game, "taken", 1, &none()).is_err());
 
     // Created after the preview: apply refuses and nothing moves.
@@ -3612,6 +3613,7 @@ fn a_failure_inside_a_window_leaves_the_rest_planned() {
 /// that check.
 #[test]
 fn a_case_only_collision_between_two_windowed_renames_is_caught() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (lib, games, _) = three_games();
     let previews: Vec<_> = [("Same", &games[0].0), ("SAME", &games[1].0)]

@@ -2001,6 +2001,7 @@ fn injected_failure_before_the_next_operation_stops_only_that_entry_leaving_the_
 
 #[test]
 fn in_batch_case_only_collision_is_still_caught_before_the_second_entrys_mutation() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let fx = fixture();
     let a = fx.root.join("Game.bin");
     let b = fx.root.join("other-source.bin");
@@ -2100,6 +2101,7 @@ fn destination_directory_removed_and_replaced_with_a_file_before_the_rename_fail
 
 #[test]
 fn a_case_only_collision_that_appears_between_preview_and_apply_is_refused() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let fx = fixture();
     let source = fx.root.join("a.bin");
     std::fs::write(&source, b"data").unwrap();
