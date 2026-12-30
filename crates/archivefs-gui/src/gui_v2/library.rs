@@ -394,6 +394,10 @@ pub(super) struct VerifiedContent {
 }
 
 pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";
+/// A resolved identity read from the file itself (its header, contents or
+/// structure, depending on the system) with no catalogue proof behind it: never shown as plain "Verified" (owner rule).
+pub(super) const IDENTIFIED_FROM_FILE_ONLY: &str =
+    "Identified from the file itself · not checked against a catalogue";
 pub(super) const PREVIOUSLY_MATCHED: &str = "Previously matched";
 pub(super) const NOT_MATCHED: &str = "Not matched";
 const AMBIGUOUS_MATCH: &str = "Ambiguous match";
@@ -868,7 +872,7 @@ impl Game {
             return "Rescan needed";
         }
         match canonical_identity_for_saved_report(report, freshness).0 {
-            CanonicalIdentityStatus::Resolved(_) => "Verified",
+            CanonicalIdentityStatus::Resolved(_) => IDENTIFIED_FROM_FILE_ONLY,
             CanonicalIdentityStatus::Conflicting => "Mismatch",
             CanonicalIdentityStatus::Unknown if self.platform != UNKNOWN_PLATFORM => {
                 "Platform recognised · Game not yet identified"
@@ -2471,6 +2475,38 @@ mod tests {
             game.status(),
             "Platform recognised · Game not yet identified"
         );
+    }
+
+    #[test]
+    fn a_file_only_identity_is_never_shown_as_plain_verified() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut wii = vec![0u8; 0x100];
+        wii[..6].copy_from_slice(b"SMNE01");
+        wii[0x18..0x1c].copy_from_slice(&[0x5D, 0x1C, 0x9E, 0xA3]);
+        let mut cube = vec![0u8; 0x100];
+        cube[..6].copy_from_slice(b"GALE01");
+        cube[0x1c..0x20].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
+        for (name, bytes, platform) in [
+            ("Fixture [SMNE01].iso", wii, "Nintendo Wii"),
+            ("Fixture [GALE01].iso", cube, "Nintendo GameCube"),
+        ] {
+            let path = folder.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let mut archive = fixture_archive();
+            archive.platform = Some(platform.into());
+            archive.identity_report = Some(archivefs_core::game_identity::inspect_game_identity(
+                &path,
+                Some(platform),
+            ));
+            let game = Game::from_archive(archive);
+            assert!(!game.has_current_dat_verification());
+            assert_eq!(
+                game.identity_summary(),
+                super::IDENTIFIED_FROM_FILE_ONLY,
+                "{platform}"
+            );
+            assert_ne!(game.identity_summary(), "Verified");
+        }
     }
 
     #[test]
