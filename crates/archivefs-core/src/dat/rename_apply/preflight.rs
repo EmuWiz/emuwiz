@@ -8,7 +8,7 @@
 //! **not** renamed - the executor marks it Skipped or ApplyFailed and stops
 //! rather than continuing blindly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path};
 
 use crate::safe_read::TrustedRoots;
@@ -305,6 +305,7 @@ pub fn run_preflight(
         // directory: a file whose name differs from the destination only by
         // case may have appeared since the plan was built.
         if let Some(parent) = entry.destination_path.parent()
+            && folder_ignores_case(parent)
             && let Ok(entries) = std::fs::read_dir(parent)
         {
             let proposed_lower = entry.proposed_basename.to_ascii_lowercase();
@@ -711,5 +712,118 @@ mod tests {
                 .iter()
                 .any(|f| f == &PreflightFailure::NotApproved)
         );
+    }
+}
+
+thread_local! {
+    static CASE_BY_FOLDER: std::cell::RefCell<HashMap<std::path::PathBuf, bool>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_CASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: answer every folder as case-insensitive (`true`) or sensitive
+/// until the returned guard drops, whatever drive the test runs on.
+#[cfg(test)]
+pub(crate) struct ForcedCase;
+
+#[cfg(test)]
+impl ForcedCase {
+    pub(crate) fn insensitive() -> Self {
+        FORCED_CASE.with(|forced| forced.set(Some(true)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedCase {
+    fn drop(&mut self) {
+        FORCED_CASE.with(|forced| forced.set(None));
+    }
+}
+
+/// Whether two names in `folder` that differ only by case are the same file
+/// there (a case-insensitive drive such as exFAT, NTFS, or a case-folded
+/// folder). On a case-sensitive drive such as ext4 they are two files and the
+/// one is no collision with the other. Read only: a name already in the
+/// folder is looked up again with its case swapped, and the two answers
+/// compared by device and inode. Unknown (no name with letters, or nothing
+/// readable) counts as insensitive, the safe answer for a rename.
+pub(crate) fn folder_ignores_case(folder: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_CASE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    if let Some(known) = CASE_BY_FOLDER.with(|map| map.borrow().get(folder).copied()) {
+        return known;
+    }
+    let found = probe_ignores_case(folder);
+    CASE_BY_FOLDER.with(|map| map.borrow_mut().insert(folder.to_path_buf(), found));
+    found
+}
+
+fn probe_ignores_case(folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return true;
+    };
+    for entry in entries.flatten().take(64) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let swapped: String = name
+            .chars()
+            .map(|c| {
+                if c.is_lowercase() {
+                    c.to_uppercase().next().unwrap_or(c)
+                } else if c.is_uppercase() {
+                    c.to_lowercase().next().unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if swapped == name {
+            continue;
+        }
+        let Ok(own) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        return match std::fs::symlink_metadata(folder.join(&swapped)) {
+            Ok(other) => other.dev() == own.dev() && other.ino() == own.ino(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+    }
+    true
+}
+
+#[cfg(test)]
+mod case_probe_tests {
+    use super::folder_ignores_case;
+
+    #[test]
+    fn a_case_sensitive_folder_is_told_from_the_name_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Game.nes"), b"x").unwrap();
+        // The test drive is ext4 or tmpfs: case-sensitive. Where it is not,
+        // the swapped name is the same file and the answer is true.
+        let sensitive = !dir.path().join("gAME.NES").exists();
+        assert_eq!(folder_ignores_case(dir.path()), !sensitive);
+        // Two files differing only by case prove it on their own.
+        if sensitive {
+            let other = tempfile::tempdir().unwrap();
+            std::fs::write(other.path().join("Game.nes"), b"a").unwrap();
+            std::fs::write(other.path().join("gAME.NES"), b"b").unwrap();
+            assert!(!folder_ignores_case(other.path()));
+        }
+    }
+
+    #[test]
+    fn a_folder_with_no_name_to_swap_counts_as_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1234"), b"x").unwrap();
+        assert!(folder_ignores_case(dir.path()));
     }
 }

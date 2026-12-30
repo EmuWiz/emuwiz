@@ -3319,6 +3319,7 @@ fn a_big_next_file_does_not_delay_the_record_of_the_one_before() {
 #[test]
 fn a_shared_folder_listing_still_refuses_a_case_only_clash() {
     let (lib, games, _) = three_games();
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let taken = lib.root.join("nes/TAKEN.nes");
     std::fs::write(&taken, b"other").unwrap();
     super::run_cache::scoped(|| {
