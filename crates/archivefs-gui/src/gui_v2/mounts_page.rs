@@ -1735,9 +1735,13 @@ fn outside_tone(availability: Availability) -> StatusTone {
     match availability {
         Availability::Available => StatusTone::Success,
         Availability::Slow => StatusTone::Info,
-        Availability::Unavailable | Availability::AgedOut | Availability::NotChecked => {
-            StatusTone::Warning
-        }
+        Availability::Unavailable
+        | Availability::AgedOut
+        | Availability::NotChecked
+        | Availability::TimedOut
+        | Availability::Offline
+        | Availability::Denied
+        | Availability::Missing => StatusTone::Warning,
     }
 }
 
