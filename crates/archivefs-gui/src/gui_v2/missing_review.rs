@@ -739,8 +739,17 @@ impl App {
                 "Forgot {}. No files were deleted.",
                 plural(result.forgotten)
             ),
-            None => "Nothing to forget.".into(),
+            None if result.not_checked.is_empty() => "Nothing to forget.".into(),
+            None => "Nothing was forgotten.".into(),
         });
+        if !result.not_checked.is_empty()
+            && let Some(said) = &mut self.missing.result
+        {
+            said.push_str(&format!(
+                " Left as they were, because their drive gave no clear answer: {}.",
+                plural(result.not_checked.len())
+            ));
+        }
         // "Nothing to forget" wrote no receipt: the earlier one is still the
         // one that can be undone.
         if let Some(receipt) = result.receipt_path {
@@ -1078,6 +1087,7 @@ mod tests {
             forgotten,
             archive_ids: Vec::new(),
             removed: Default::default(),
+            not_checked: Vec::new(),
             receipt_path: receipt,
         }
     }

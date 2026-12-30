@@ -751,6 +751,12 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     if done.retired > 0 {
                         ui.label(format!("{} removed", plural(done.retired, "old record", "old records")));
                     }
+                    if done.not_checked > 0 {
+                        ui.label(format!(
+                            "{} left as they were: the drive gave no clear answer, so nobody can say the files are gone",
+                            plural(done.not_checked, "old record", "old records")
+                        ));
+                    }
                     if done.folders_removed > 0 {
                         ui.label(format!("{} removed", plural(done.folders_removed, "empty folder", "empty folders")));
                     }

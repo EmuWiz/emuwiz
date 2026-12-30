@@ -5404,14 +5404,18 @@ fn run_library_forget_missing_with(
                 )
             })
             .unwrap_or_default();
+        let left = match result.not_checked.len() {
+            0 => String::new(),
+            n => format!("Left, because their storage gave no clear answer: {n}.\n"),
+        };
         return Ok(match &result.receipt_path {
             Some(receipt) => format!(
-                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\nNo archive files were deleted.\n{backup_line}Undo receipt: {}\n",
+                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\n{left}No archive files were deleted.\n{backup_line}Undo receipt: {}\n",
                 result.forgotten,
                 if result.forgotten == 1 { "y" } else { "ies" },
                 receipt.display()
             ),
-            None => "EmuWiz Library Forget Missing\nNothing to forget.\n".to_string(),
+            None => format!("EmuWiz Library Forget Missing\nNothing to forget.\n{left}"),
         });
     }
     if token.is_some() {

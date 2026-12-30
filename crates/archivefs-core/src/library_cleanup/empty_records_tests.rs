@@ -353,3 +353,53 @@ fn a_removal_looks_once_and_a_stopped_one_changes_nothing() {
         }
     }
 }
+
+/// Between the last plan and the removal the place of one record stops
+/// giving a clear answer (here a link that leads to itself, an error that is
+/// not "not found"): that record stays, the other goes, and Undo fits.
+#[cfg(unix)]
+#[test]
+fn a_record_whose_drive_gives_no_clear_answer_is_left_and_named() {
+    let mut lib = library();
+    let id = |lib: &Library, name: &str| -> i64 {
+        lib.db
+            .connection_for_tests()
+            .query_row(
+                "SELECT id FROM archives WHERE relative_path LIKE ?1 \
+                 AND last_verified_missing_at IS NOT NULL",
+                [format!("%{name}")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let (unclear, gone) = (id(&lib, "early.zip"), id(&lib, "game 0.zip"));
+    let before = lib.everything();
+    let roots = lib.places().library_roots;
+    let plan = lib
+        .db
+        .preview_retire_chosen_records(&roots, &[unclear, gone])
+        .unwrap();
+    assert_eq!(plan.removable().count(), 2, "{plan:#?}");
+
+    let place = lib.root.join("before/a");
+    fs::remove_dir(&place).unwrap();
+    std::os::unix::fs::symlink(&place, &place).unwrap();
+    let result = lib.db.forget_reviewed(&plan).unwrap();
+    assert_eq!(result.not_checked, [unclear]);
+    assert_eq!(result.archive_ids, [gone]);
+    assert_eq!(id(&lib, "early.zip"), unclear, "it is still listed");
+
+    let restored = lib
+        .db
+        .undo_forget_missing(&result.receipt_path.unwrap())
+        .unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(lib.everything(), before);
+
+    // A plan made while the place gives no clear answer keeps it as well.
+    let plan = lib
+        .db
+        .preview_retire_chosen_records(&roots, &[unclear])
+        .unwrap();
+    assert_eq!(plan.removable().count(), 0);
+}

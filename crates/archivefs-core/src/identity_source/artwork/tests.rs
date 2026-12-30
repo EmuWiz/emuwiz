@@ -913,6 +913,36 @@ fn an_uncached_thumbnail_is_simply_absent_offline() {
 }
 
 #[test]
+fn a_thumbnail_that_cannot_be_read_just_now_is_kept() {
+    let tree = Tree::new("unreadable-now");
+    let cache = tree.cache();
+    let wanted = request("1", Some("/assets/cover.png"), None);
+    let stored = cache
+        .fetch(
+            &source(),
+            &FakeArtworkServer::serving(synthetic_png(40, 56)),
+            &wanted,
+            1_000,
+            None,
+        )
+        .expect("stored");
+
+    // Reading a folder fails with an error that is not "not found".
+    let aside = stored.path.with_extension("aside");
+    fs::rename(&stored.path, &aside).expect("fixture");
+    fs::create_dir(&stored.path).expect("fixture");
+    assert!(cache.lookup(SERVER, &wanted).is_none());
+    assert_eq!(cache.keys(SERVER).len(), 1, "it is not forgotten");
+
+    fs::remove_dir(&stored.path).expect("fixture");
+    fs::rename(&aside, &stored.path).expect("fixture");
+    assert!(
+        cache.lookup(SERVER, &wanted).is_some(),
+        "and is used again without fetching"
+    );
+}
+
+#[test]
 fn a_thumbnail_whose_file_has_been_corrupted_is_dropped_and_refetched() {
     let tree = Tree::new("corrupt-on-disk");
     let cache = tree.cache();

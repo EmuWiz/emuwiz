@@ -882,6 +882,8 @@ pub struct FolderCleanup {
     pub receipt: PathBuf,
     pub combined: usize,
     pub retired: usize,
+    /// Old records left because their drive gave no clear answer.
+    pub not_checked: usize,
     pub folders_removed: usize,
     /// Empty folders left, each with why (something arrived, it changed).
     pub folders_left: Vec<(PathBuf, String)>,
@@ -1173,6 +1175,7 @@ fn run_parts(
         receipt: receipt_path.clone(),
         combined: 0,
         retired: 0,
+        not_checked: 0,
         folders_removed: 0,
         folders_left: Vec::new(),
         stopped: None,
@@ -1262,8 +1265,20 @@ fn run_parts(
             }
         }
         match db.apply_forget_confirmed_missing(&plan) {
+            Ok(result) if result.receipt_path.is_none() => {
+                done.not_checked = result.not_checked.len();
+                stop(
+                    &mut receipt,
+                    &mut done,
+                    "Old records were not removed: their drive gave no clear answer. Look again \
+                     when it responds."
+                        .into(),
+                )?;
+                return Ok(done);
+            }
             Ok(result) => {
                 done.retired = result.forgotten;
+                done.not_checked = result.not_checked.len();
                 if let Some(part) = receipt.retire.as_mut() {
                     part.0 = PartState::Done;
                     part.1 = result.receipt_path;
