@@ -30,6 +30,15 @@ pub struct DiscInArchive {
     pub size: u64,
 }
 
+/// Where the unpacked copies are made: in the cache, never beside the game
+/// and never on the game drive.
+pub fn archive_play_folder() -> Result<PathBuf, String> {
+    let folder = crate::disc_zip_stage::emuwiz_cache()?.join("disc-archive-play");
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("the cache folder could not be made: {error}"))?;
+    Ok(folder)
+}
+
 /// Whether `path` is a 7z or RAR.
 pub fn is_sevenz_or_rar(path: &Path) -> bool {
     path.extension()

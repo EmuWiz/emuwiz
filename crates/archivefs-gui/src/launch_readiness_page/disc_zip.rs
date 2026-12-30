@@ -36,6 +36,17 @@ pub(crate) enum DiscZipRoots {
     Ps2(Box<Ps2ZipSetup>),
     /// A PSP disc image: the PSP emulator profile that can be started.
     Psp(Box<PspZipSetup>),
+    /// A GameCube or Wii disc image: the Dolphin profile that can be started.
+    Dolphin(Box<DolphinZipSetup>),
+}
+
+/// What starts Dolphin on a disc unpacked from an archive.
+#[derive(Clone, Debug)]
+pub(crate) struct DolphinZipSetup {
+    pub(crate) roots: archivefs_core::patch_manager::DolphinLocalDiscoveryRoots,
+    pub(crate) profile: archivefs_core::patch_manager::DolphinLocalProfile,
+    /// The game ID the library knows for this game, if any.
+    pub(crate) known_game_id: Option<String>,
 }
 
 /// What starts the PSP emulator on a disc unpacked from a ZIP.
@@ -80,6 +91,7 @@ impl DiscZipRoots {
             Self::Ps1(setup) => setup.known_serial = serial,
             Self::Ps2(setup) => setup.known_serial = serial,
             Self::Psp(setup) => setup.known_disc_id = serial,
+            Self::Dolphin(setup) => setup.known_game_id = serial,
             _ => {}
         }
         self
@@ -237,7 +249,10 @@ impl DiscZipRoots {
             }
             DiscZipRoots::Xbox360(roots) => archivefs_core::launch::xenia_for_disc(roots).map(drop),
             // The profile was resolved when Play was pressed; the start checks it again.
-            DiscZipRoots::Ps1(_) | DiscZipRoots::Ps2(_) | DiscZipRoots::Psp(_) => Ok(()),
+            DiscZipRoots::Ps1(_)
+            | DiscZipRoots::Ps2(_)
+            | DiscZipRoots::Psp(_)
+            | DiscZipRoots::Dolphin(_) => Ok(()),
         }
     }
 }
@@ -265,6 +280,7 @@ impl DiscZipRequest {
             DiscZipRoots::Ps1(_) => "duckstation",
             DiscZipRoots::Ps2(_) => "pcsx2",
             DiscZipRoots::Psp(_) => "ppsspp",
+            DiscZipRoots::Dolphin(_) => "dolphin",
         }
     }
 
@@ -283,26 +299,48 @@ impl DiscZipRequest {
             DiscZipRoots::Ps1(_) => unreachable!("a PlayStation disc is started by execute_ps1"),
             DiscZipRoots::Ps2(_) => "PS2",
             DiscZipRoots::Psp(_) => "PSP",
+            DiscZipRoots::Dolphin(_) => "GameCube",
         };
         let folder = disc_zip_stage::disc_play_folder()?;
         let settings = archivefs_core::disc_keep::DiscPlaySettings::load();
-        match &self.roots {
-            DiscZipRoots::Ps2(_) => check_room_for_iso(&self.zip, &folder, &settings, "PS2")?,
-            DiscZipRoots::Psp(_) => check_room_for_iso(&self.zip, &folder, &settings, "PSP")?,
-            _ => {}
+        // A 7z or RAR is unpacked by its own bounded stage (cap, free space,
+        // progress, Cancel); a ZIP by the ZIP stage.
+        let archive = archivefs_core::disc_archive_stage::is_sevenz_or_rar(&self.zip);
+        if !archive {
+            match &self.roots {
+                DiscZipRoots::Ps2(_) => check_room_for_iso(&self.zip, &folder, &settings, "PS2")?,
+                DiscZipRoots::Psp(_) => check_room_for_iso(&self.zip, &folder, &settings, "PSP")?,
+                _ => {}
+            }
+        } else if matches!(self.roots, DiscZipRoots::Ps2(_)) {
+            let disc = archivefs_core::disc_archive_stage::disc_in_archive(&self.zip)?;
+            if super::library_cheats::ps2_cheats_may_be_on_for_size(disc.size) {
+                return Err(PS2_CHEATS_FROM_ZIP.into());
+            }
         }
         let progress = &self.progress;
-        let staged = disc_zip_stage::stage_disc_for_play(
-            &self.zip,
-            platform,
-            &folder,
-            &settings,
-            &progress.cancel,
-            &mut |done, total| {
-                progress.total.store(total, Ordering::Relaxed);
-                progress.done.store(done, Ordering::Relaxed);
-            },
-        )?;
+        let mut report = |done: u64, total: u64| {
+            progress.total.store(total, Ordering::Relaxed);
+            progress.done.store(done, Ordering::Relaxed);
+        };
+        let staged = if archive {
+            archivefs_core::disc_archive_stage::stage_disc_archive_for_play(
+                &self.zip,
+                &archivefs_core::disc_archive_stage::archive_play_folder()?,
+                &settings,
+                &progress.cancel,
+                &mut report,
+            )?
+        } else {
+            disc_zip_stage::stage_disc_for_play(
+                &self.zip,
+                platform,
+                &folder,
+                &settings,
+                &progress.cancel,
+                &mut report,
+            )?
+        };
         // Cancel pressed as the disc became ready: start nothing.
         if progress.cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
@@ -349,6 +387,13 @@ impl DiscZipRequest {
                 setup.known_disc_id.as_deref(),
             )
             .map(StandaloneProcess::Ppsspp),
+            DiscZipRoots::Dolphin(setup) => archivefs_core::launch::launch_dolphin_from_archive(
+                staged,
+                &setup.profile,
+                &setup.roots,
+                setup.known_game_id.as_deref(),
+            )
+            .map(StandaloneProcess::Dolphin),
         }
     }
 

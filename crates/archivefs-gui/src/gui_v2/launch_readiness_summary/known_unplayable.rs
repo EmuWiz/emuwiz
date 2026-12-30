@@ -37,6 +37,9 @@ pub(crate) enum KnownUnplayable {
     /// A ZIP holding one disc image (.iso). Only a PlayStation 2 or PSP game is
     /// played from it (the game must be filed as one of those).
     IsoInZip,
+    /// A 7z or RAR holding one disc image, for a system whose emulator cannot
+    /// open an archive. EmuWiz unpacks the one image to a temporary copy.
+    DiscInArchive,
     /// A ZIP whose file list could not be used to decide (more files than are
     /// looked at, or unreadable). Said only for a PlayStation or PlayStation 2
     /// game, so the person knows why no "Play from ZIP" is offered.
@@ -109,6 +112,16 @@ pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
             }
             _ => None,
         }
+    } else if has_extension(path, "7z") || has_extension(path, "rar") {
+        // A link into storage that has not been agreed to is never opened to
+        // look inside: that would download it.
+        let trusted = archivefs_core::scan_links::library_link_roots(path);
+        if archivefs_core::safe_read::library_link_cause(path, &trusted).is_some() {
+            return None;
+        }
+        archivefs_core::disc_archive_stage::disc_in_archive(path)
+            .ok()
+            .map(|_| KnownUnplayable::DiscInArchive)
     } else if has_extension(path, "pkg") {
         let mut header = [0_u8; 8];
         File::open(path).ok()?.read_exact(&mut header).ok()?;
@@ -151,6 +164,11 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
             Cause::FormatUnsupported,
             "Play this disc from its ZIP",
             "The emulator cannot open a ZIP, so EmuWiz unpacks the disc image to a temporary copy (several GB; the space needed and free is checked first), plays it, and removes the copy when you close the emulator. Your file is fine and nothing was changed.",
+        ),
+        KnownUnplayable::DiscInArchive => (
+            Cause::FormatUnsupported,
+            "Play this disc from its archive",
+            "The emulator cannot open a 7z or RAR, so EmuWiz unpacks the one disc image to a temporary copy in its cache (the size is shown first and the space needed and free is checked), plays it, and removes the copy when you close the emulator. Your archive is never changed, and saves and save states follow the game, not the copy. You can cancel while it unpacks.",
         ),
         KnownUnplayable::ZipNotLookedAt => (
             Cause::FormatUnsupported,
@@ -215,7 +233,8 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
         KnownUnplayable::XboxDiscInZip
         | KnownUnplayable::Xbox360DiscInZipFiled
         | KnownUnplayable::DiscSetInZip
-        | KnownUnplayable::IsoInZip => Some(super::ReadinessAction::PlayFromZip),
+        | KnownUnplayable::IsoInZip
+        | KnownUnplayable::DiscInArchive => Some(super::ReadinessAction::PlayFromZip),
         _ => None,
     };
     summary.warnings.clear();
@@ -256,7 +275,16 @@ pub(crate) fn note_known_unplayable(
         apply(summary, KnownUnplayable::WiiUArchive);
         return;
     }
-    if !has_extension(path, "zip") && !has_extension(path, "pkg") {
+    let archive_disc_system = filed_system.is_some_and(|system| {
+        ["GameCube", "Wii", "PS2", "PSP"]
+            .iter()
+            .any(|known| system.eq_ignore_ascii_case(known))
+    });
+    let archived = has_extension(path, "7z") || has_extension(path, "rar");
+    if !has_extension(path, "zip")
+        && !has_extension(path, "pkg")
+        && !(archived && archive_disc_system)
+    {
         return;
     }
     let filed_360 = filed_system.is_some_and(|system| system.eq_ignore_ascii_case("Xbox360"));

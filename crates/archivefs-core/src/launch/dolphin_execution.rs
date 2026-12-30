@@ -712,6 +712,22 @@ pub struct LaunchedDolphinProcess {
     started: std::time::Instant,
     /// How long it ran, once it has ended.
     ran: Option<std::time::Duration>,
+    /// A disc unpacked from an archive for this play: held while Dolphin runs
+    /// and removed when its exit is seen.
+    staged: Option<crate::zip_cartridge_stage::StagedCartridge>,
+}
+
+impl Drop for LaunchedDolphinProcess {
+    /// Closing EmuWiz while Dolphin still plays from an unpacked copy must not
+    /// take the disc away: the copy stays, and a later sweep removes it once
+    /// no process has it open.
+    fn drop(&mut self) {
+        if self.watched.is_running()
+            && let Some(copy) = self.staged.take()
+        {
+            std::mem::forget(copy);
+        }
+    }
 }
 
 impl LaunchedDolphinProcess {
@@ -720,6 +736,7 @@ impl LaunchedDolphinProcess {
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
         if self.watched.poll().is_some() {
+            self.staged = None;
             self.ran.get_or_insert_with(|| self.started.elapsed());
         }
         self.watched.poll()
@@ -771,6 +788,68 @@ pub fn spawn_dolphin(
         watched,
         started: std::time::Instant::now(),
         ran: None,
+        staged: None,
+    })
+}
+
+/// Starts Dolphin on a disc image unpacked from an archive. The game's ID is
+/// read from the unpacked image itself; when the library knows the game's ID
+/// the two must agree, or nothing is started. Dolphin keeps memory cards and
+/// save states by the game's ID (region and game code), never by the file's
+/// path or name, so the copy's name and place do not matter to them. The copy
+/// is held by the returned process and removed when it exits.
+pub fn launch_dolphin_from_archive(
+    staged: crate::zip_cartridge_stage::StagedCartridge,
+    profile: &crate::patch_manager::DolphinLocalProfile,
+    roots: &DolphinLocalDiscoveryRoots,
+    known_game_id: Option<&str>,
+) -> Result<LaunchedDolphinProcess, String> {
+    let request = dolphin_archive_request(staged.path(), profile, roots)?;
+    if let Some(known) = known_game_id
+        && known != request.expected_game_id
+    {
+        return Err(
+            "the disc in this archive is not the game the library has for it. Nothing was started."
+                .into(),
+        );
+    }
+    let mut process =
+        preflight_and_launch_dolphin(&request, roots).map_err(|error| format!("{error:?}"))?;
+    process.staged = Some(staged);
+    Ok(process)
+}
+
+/// The launch request for a disc image unpacked from an archive. Starts
+/// nothing.
+pub fn dolphin_archive_request(
+    iso: &Path,
+    profile: &crate::patch_manager::DolphinLocalProfile,
+    roots: &DolphinLocalDiscoveryRoots,
+) -> Result<DolphinLaunchRequest, String> {
+    let mut status = CanonicalIdentityStatus::Unknown;
+    for platform in ["GameCube", "Wii"] {
+        let report = crate::launch::linked_content::inspect_row_identity(iso, Some(platform));
+        (status, _) = canonical_identity_from_game_report(&report);
+        if matches!(status, CanonicalIdentityStatus::Resolved(_)) {
+            break;
+        }
+    }
+    let CanonicalIdentityStatus::Resolved(identity) = status else {
+        return Err(
+            "the disc in this archive could not be identified as a GameCube or Wii game".into(),
+        );
+    };
+    if !dolphin_supported_platform(&identity.platform_id) {
+        return Err("the disc in this archive is not a GameCube or Wii game".into());
+    }
+    let binding = resolve_dolphin_native_launch_binding(profile, roots)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(DolphinLaunchRequest {
+        selected_content_path: iso.to_path_buf(),
+        expected_game_id: identity.game_key.clone(),
+        profile_id: profile.profile_id.clone(),
+        expected_executable: binding.executable,
+        expected_user_directory_mode: binding.user_directory_mode,
     })
 }
 
