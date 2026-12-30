@@ -15,7 +15,7 @@ use crate::dat::rename_apply::noclobber::rename_noreplace;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const PASSING: &str = ".repairing";
@@ -61,8 +61,15 @@ fn checksum(path: &Path) -> Option<String> {
     }
     let mut file = std::fs::File::open(path).ok()?;
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).ok()?;
-    Some(format!("{:x}", hash.finalize()))
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk).ok()?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&chunk[..read]);
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn there(path: &Path) -> bool {
